@@ -24,6 +24,9 @@ pub enum StoreError {
     #[error("byte offset `{offset}` exceeds JSON-safe integer limit `{max}`")]
     OffsetOutOfRange { offset: u64, max: u64 },
 
+    #[error("cannot ingest `{event_count}` event(s) with zero consumed bytes")]
+    ZeroByteEventBatch { event_count: usize },
+
     #[error(
         "stale event offset for attempt `{attempt_id}`: expected `{expected}`, stored `{actual}`"
     )]

@@ -20,6 +20,8 @@ pub enum WorkspaceError {
     EmptyRepoPath(String),
     #[error("invalid active_cwd `{actual}`; expected `{expected}`")]
     InvalidActiveCwd { expected: String, actual: String },
+    #[error("path `{0}` must not contain parent directory (`..`) traversal components")]
+    ParentTraversalNotAllowed(String),
     #[error("multi-repo worktree `{slug}` path `{path}` must reside under workspace root `{root}`")]
     WorktreeOutsideRoot {
         slug: String,
@@ -177,8 +179,8 @@ impl RequirementWorkspace {
     }
 
     pub fn validate(&self) -> Result<(), WorkspaceError> {
-        let root_trimmed = self.root.trim_end_matches('/');
-        if root_trimmed.is_empty() {
+        let root_comps = lexical_components(&self.root)?;
+        if root_comps.is_empty() {
             return Err(WorkspaceError::EmptyRoot);
         }
         if self.repos.is_empty() {
@@ -197,14 +199,18 @@ impl RequirementWorkspace {
             if repo.path.trim().is_empty() {
                 return Err(WorkspaceError::EmptyRepoPath(repo.slug.clone()));
             }
+            // Reject any `..` traversal components in repo worktree paths.
+            let _ = lexical_components(&repo.path)?;
         }
 
         let expected_cwd = if self.repos.len() == 1 {
             &self.repos[0].path
         } else {
-            let root_prefix = format!("{root_trimmed}/");
             for repo in &self.repos {
-                if !repo.path.starts_with(&root_prefix) {
+                let repo_comps = lexical_components(&repo.path)?;
+                let is_strict_descendant = repo_comps.len() > root_comps.len()
+                    && repo_comps[..root_comps.len()] == root_comps[..];
+                if !is_strict_descendant {
                     return Err(WorkspaceError::WorktreeOutsideRoot {
                         slug: repo.slug.clone(),
                         path: repo.path.clone(),
@@ -228,6 +234,31 @@ impl RequirementWorkspace {
     pub fn is_multi_repo(&self) -> bool {
         self.repos.len() > 1
     }
+}
+
+/// Pure lexical path tokenization (zero filesystem I/O) that rejects `..` traversal components
+/// and collapses redundant `.` / repeated `/` separators.
+fn lexical_components(path: &str) -> Result<Vec<String>, WorkspaceError> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut parts = Vec::new();
+    if trimmed.starts_with('/') {
+        parts.push("/".to_string());
+    }
+    for seg in trimmed.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => return Err(WorkspaceError::ParentTraversalNotAllowed(path.to_string())),
+            normal => parts.push(normal.to_string()),
+        }
+    }
+    // Reject bare "/" as an empty root
+    if parts.len() == 1 && parts[0] == "/" {
+        return Ok(Vec::new());
+    }
+    Ok(parts)
 }
 
 impl TryFrom<RequirementWorkspaceRaw> for RequirementWorkspace {

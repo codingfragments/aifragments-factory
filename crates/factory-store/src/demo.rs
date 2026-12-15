@@ -832,7 +832,7 @@ fn seed_requirements_and_runs(store: &FactoryStore) -> StoreResult<()> {
         run_id: "run-m0-domain".into(),
         attempt_id: "att-m0-domain-pr-1".into(),
         gate_type: GateType::Grill,
-        status: GateStatus::Resolved,
+        status: GateStatus::Pending,
         request: GatePayload::Grill {
             topic: "Transactional Event Ingestion".into(),
             round: 1,
@@ -863,12 +863,17 @@ fn seed_requirements_and_runs(store: &FactoryStore) -> StoreResult<()> {
             },
             prior_decisions: vec![],
         },
-        response: Some(serde_json::json!({
-            "selected": "Single IMMEDIATE Transaction + Optimistic Offset Check (Recommended)"
-        })),
+        response: None,
         created_at_ms: BASE_TS + 6_000,
-        resolved_at_ms: Some(BASE_TS + 7_000),
+        resolved_at_ms: None,
     })?;
+    store.resolve_gate(
+        "gate-m0-grill",
+        &serde_json::json!({
+            "selected": "Single IMMEDIATE Transaction + Optimistic Offset Check (Recommended)"
+        }),
+        BASE_TS + 7_000,
+    )?;
 
     Ok(())
 }

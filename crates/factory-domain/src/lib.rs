@@ -154,7 +154,7 @@ mod tests {
             Err(WorkspaceError::WorktreeOutsideRoot { .. })
         ));
 
-        // Deserialization must reject mismatched active_cwd or empty repos
+        // Deserialization must reject mismatched active_cwd, empty repos, and `..` traversal
         let bad_cwd_json = r#"{
             "root": "/work/p1/req-1",
             "repos": [{"repo_id":"r1","slug":"factory","path":"/work/p1/req-1/repos/factory","branch":"b","base_ref":"main"}],
@@ -164,6 +164,40 @@ mod tests {
 
         let empty_json = r#"{"root":"/work/p1","repos":[],"active_cwd":"/work/p1"}"#;
         assert!(serde_json::from_str::<RequirementWorkspace>(empty_json).is_err());
+
+        let traversal_json = r#"{
+            "root": "/work/run",
+            "repos": [
+                {"repo_id":"r1","slug":"api","path":"/work/run/repos/api","branch":"b","base_ref":"main"},
+                {"repo_id":"r2","slug":"web","path":"/work/run/../outside","branch":"b","base_ref":"main"}
+            ],
+            "active_cwd": "/work/run"
+        }"#;
+        assert!(serde_json::from_str::<RequirementWorkspace>(traversal_json).is_err());
+
+        let same_as_root = RequirementWorkspace::new(
+            "/work/run",
+            vec![
+                RepoWorktree {
+                    repo_id: "r1".into(),
+                    slug: "api".into(),
+                    path: "/work/run/repos/api".into(),
+                    branch: "b".into(),
+                    base_ref: "main".into(),
+                },
+                RepoWorktree {
+                    repo_id: "r2".into(),
+                    slug: "web".into(),
+                    path: "/work/run".into(),
+                    branch: "b".into(),
+                    base_ref: "main".into(),
+                },
+            ],
+        );
+        assert!(matches!(
+            same_as_root,
+            Err(WorkspaceError::WorktreeOutsideRoot { .. })
+        ));
     }
 
     #[test]
@@ -413,6 +447,30 @@ mod tests {
         assert!(matches!(
             mismatched.validate(),
             Err(GateValidationError::DiscriminatorMismatch { .. })
+        ));
+
+        // Incomplete Resolved gate (missing response / resolved_at_ms) rejected
+        let incomplete_resolved = GateRecord {
+            id: "g2".into(),
+            run_id: "r1".into(),
+            attempt_id: "a1".into(),
+            gate_type: GateType::StageApproval,
+            status: GateStatus::Resolved,
+            request: GatePayload::StageApproval {
+                stage_id: "review".into(),
+                artifact_ids: vec![],
+                memory_proposal_ids: vec![],
+            },
+            response: None,
+            created_at_ms: 1,
+            resolved_at_ms: None,
+        };
+        assert!(matches!(
+            incomplete_resolved.validate(),
+            Err(GateValidationError::InvalidLifecycleState {
+                status: GateStatus::Resolved,
+                ..
+            })
         ));
 
         // Command envelope JS-safe integer bounds

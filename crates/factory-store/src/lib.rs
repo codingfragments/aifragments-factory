@@ -4,7 +4,9 @@ pub mod error;
 use std::path::Path;
 
 use factory_domain::*;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 
 pub use error::{StoreError, StoreResult};
 
@@ -37,10 +39,30 @@ impl FactoryStore {
     }
 
     fn configure_pragmas(&self, in_memory: bool) -> StoreResult<()> {
-        // Set busy_timeout BEFORE journal_mode so concurrent first-opens wait cleanly.
+        // Set busy_timeout BEFORE journal_mode so normal statements wait cleanly.
         self.conn.pragma_update(None, "busy_timeout", 5000i64)?;
         if !in_memory {
-            self.conn.pragma_update(None, "journal_mode", "WAL")?;
+            // SQLite's WAL-mode conversion upgrades a read lock to a write lock and can return
+            // SQLITE_BUSY without invoking the busy handler during concurrent first-opens.
+            const MAX_WAL_RETRIES: u32 = 25;
+            let mut attempt = 0u32;
+            loop {
+                match self.conn.pragma_update(None, "journal_mode", "WAL") {
+                    Ok(()) => break,
+                    Err(rusqlite::Error::SqliteFailure(err, _))
+                        if matches!(
+                            err.code,
+                            ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
+                        ) && attempt < MAX_WAL_RETRIES =>
+                    {
+                        attempt += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            u64::from(attempt.min(10)) * 5,
+                        ));
+                    }
+                    Err(err) => return Err(StoreError::Sqlite(err)),
+                }
+            }
             self.conn.pragma_update(None, "synchronous", "NORMAL")?;
         }
         self.conn.pragma_update(None, "foreign_keys", "ON")?;
@@ -474,6 +496,11 @@ impl FactoryStore {
         consumed_bytes: u64,
         events: &[HarnessEvent],
     ) -> StoreResult<u64> {
+        if !events.is_empty() && consumed_bytes == 0 {
+            return Err(StoreError::ZeroByteEventBatch {
+                event_count: events.len(),
+            });
+        }
         let expected_i64 = validate_safe_offset(expected_offset)?;
         let next_offset =
             expected_offset
@@ -654,6 +681,15 @@ impl FactoryStore {
     /// - If `gate.id` already exists with a *different* request or attempt, returns `GateConflict`.
     pub fn register_gate_request(&self, gate: &GateRecord) -> StoreResult<GateRecord> {
         gate.validate()?;
+        if gate.status != GateStatus::Pending {
+            return Err(StoreError::GateInvalid(
+                GateValidationError::InvalidLifecycleState {
+                    status: gate.status,
+                    has_response: gate.response.is_some(),
+                    has_resolved_at: gate.resolved_at_ms.is_some(),
+                },
+            ));
+        }
         let gate_type_s = encode_enum(&gate.gate_type)?;
         let status_s = encode_enum(&gate.status)?;
         let request_json = serde_json::to_string(&gate.request)?;
@@ -1456,6 +1492,25 @@ mod tests {
             .len();
         assert_eq!(count_before, count_after);
 
+        // Zero-byte nonempty event batch MUST be rejected without mutating telemetry or offset
+        let count_before_zero = store
+            .list_telemetry_events("run-atlas-checkout")
+            .unwrap()
+            .len();
+        let zero_err =
+            store.ingest_stage_events("run-atlas-checkout", "att-atlas-rev-1", next, 0, &decoded);
+        assert!(matches!(
+            zero_err,
+            Err(StoreError::ZeroByteEventBatch { event_count: 1 })
+        ));
+        assert_eq!(
+            store
+                .list_telemetry_events("run-atlas-checkout")
+                .unwrap()
+                .len(),
+            count_before_zero
+        );
+
         // Out-of-range offset rejected without mutation
         let overflow = store.ingest_stage_events(
             "run-atlas-checkout",
@@ -1515,6 +1570,19 @@ mod tests {
         assert!(matches!(
             store.register_gate_request(&tampered),
             Err(StoreError::GateConflict { .. })
+        ));
+
+        // Registering a pre-resolved or incomplete gate directly MUST fail validation
+        let mut pre_resolved = original.clone();
+        pre_resolved.id = "gate-pre-resolved".into();
+        pre_resolved.status = GateStatus::Resolved;
+        pre_resolved.response = None;
+        pre_resolved.resolved_at_ms = None;
+        assert!(matches!(
+            store.register_gate_request(&pre_resolved),
+            Err(StoreError::GateInvalid(
+                GateValidationError::InvalidLifecycleState { .. }
+            ))
         ));
 
         // Cancelling a pending gate then trying to resolve it MUST fail with GateAlreadyClosed
@@ -1698,34 +1766,40 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
-        let db_path = tmp_dir.join("state.db");
+        // Stress concurrent first-open across 5 fresh databases x 4 threads (WAL lock-upgrade retry)
+        for round in 0..5 {
+            let db_path = tmp_dir.join(format!("state-{round}.db"));
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let p = db_path.clone();
+                let b = barrier.clone();
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    FactoryStore::open(&p).expect("concurrent first open must succeed")
+                }));
+            }
+            let stores: Vec<FactoryStore> =
+                handles.into_iter().map(|h| h.join().unwrap()).collect();
 
-        // Spawn 4 concurrent threads opening the brand-new DB simultaneously (P1-5)
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
-        let mut handles = Vec::new();
-        for _ in 0..4 {
-            let p = db_path.clone();
-            let b = barrier.clone();
-            handles.push(std::thread::spawn(move || {
-                b.wait();
-                FactoryStore::open(&p).expect("concurrent first open must succeed")
-            }));
+            if round == 0 {
+                let mode: String = stores[0]
+                    .conn
+                    .pragma_query_value(None, "journal_mode", |r| r.get(0))
+                    .expect("query journal_mode");
+                assert_eq!(mode.to_lowercase(), "wal");
+                let fk: i64 = stores[0]
+                    .conn
+                    .pragma_query_value(None, "foreign_keys", |r| r.get(0))
+                    .expect("query foreign_keys");
+                assert_eq!(fk, 1);
+
+                demo::seed_demo(&stores[0]).expect("seed demo on disk");
+            }
+            drop(stores);
         }
-        let stores: Vec<FactoryStore> = handles.into_iter().map(|h| h.join().unwrap()).collect();
 
-        let mode: String = stores[0]
-            .conn
-            .pragma_query_value(None, "journal_mode", |r| r.get(0))
-            .expect("query journal_mode");
-        assert_eq!(mode.to_lowercase(), "wal");
-        let fk: i64 = stores[0]
-            .conn
-            .pragma_query_value(None, "foreign_keys", |r| r.get(0))
-            .expect("query foreign_keys");
-        assert_eq!(fk, 1);
-
-        demo::seed_demo(&stores[0]).expect("seed demo on disk");
-        drop(stores);
+        let db_path = tmp_dir.join("state-0.db");
 
         let reopened = FactoryStore::open(&db_path).expect("reopen file store");
         let snap = reopened

@@ -25,6 +25,14 @@ pub enum GateValidationError {
     InvalidGrillHeader,
     #[error("stage approval gate must specify a non-empty stage_id")]
     EmptyStageId,
+    #[error(
+        "invalid gate lifecycle state for status `{status:?}` (has_response={has_response}, has_resolved_at={has_resolved_at})"
+    )]
+    InvalidLifecycleState {
+        status: GateStatus,
+        has_response: bool,
+        has_resolved_at: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -251,6 +259,20 @@ impl GateRecord {
             return Err(GateValidationError::DiscriminatorMismatch {
                 declared: self.gate_type,
                 actual,
+            });
+        }
+        let has_response = self.response.is_some();
+        let has_resolved_at = self.resolved_at_ms.is_some();
+        let lifecycle_ok = match self.status {
+            GateStatus::Pending => !has_response && !has_resolved_at,
+            GateStatus::Resolved => has_response && has_resolved_at,
+            GateStatus::Cancelled => !has_response && has_resolved_at,
+        };
+        if !lifecycle_ok {
+            return Err(GateValidationError::InvalidLifecycleState {
+                status: self.status,
+                has_response,
+                has_resolved_at,
             });
         }
         self.request.validate()
