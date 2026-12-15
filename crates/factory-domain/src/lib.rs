@@ -198,6 +198,17 @@ mod tests {
             same_as_root,
             Err(WorkspaceError::WorktreeOutsideRoot { .. })
         ));
+
+        // Leading whitespace must NOT turn a relative path into an accepted absolute descendant
+        let leading_space_json = r#"{
+            "root": "/work/run",
+            "repos": [
+                {"repo_id":"r1","slug":"api","path":" /work/run/api","branch":"b","base_ref":"main"},
+                {"repo_id":"r2","slug":"web","path":"/work/run/web","branch":"b","base_ref":"main"}
+            ],
+            "active_cwd": "/work/run"
+        }"#;
+        assert!(serde_json::from_str::<RequirementWorkspace>(leading_space_json).is_err());
     }
 
     #[test]

@@ -237,17 +237,17 @@ impl RequirementWorkspace {
 }
 
 /// Pure lexical path tokenization (zero filesystem I/O) that rejects `..` traversal components
-/// and collapses redundant `.` / repeated `/` separators.
+/// and collapses redundant `.` / repeated `/` separators while preserving exact path text
+/// (never trimming leading/trailing whitespace into an unintended absolute path).
 fn lexical_components(path: &str) -> Result<Vec<String>, WorkspaceError> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
+    if path.trim().is_empty() {
         return Ok(Vec::new());
     }
     let mut parts = Vec::new();
-    if trimmed.starts_with('/') {
+    if path.starts_with('/') {
         parts.push("/".to_string());
     }
-    for seg in trimmed.split('/') {
+    for seg in path.split('/') {
         match seg {
             "" | "." => continue,
             ".." => return Err(WorkspaceError::ParentTraversalNotAllowed(path.to_string())),
