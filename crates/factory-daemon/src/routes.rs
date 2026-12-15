@@ -11,7 +11,6 @@ use factory_domain::*;
 use factory_engine::StartRequirementInput;
 use factory_harness::HarnessAdapter;
 use factory_memory::{MemoryRepository, apply_memory_promotion};
-use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult};
@@ -224,9 +223,12 @@ async fn post_launch_stage(
                 .find(|p| p.id == *pid)
                 .ok_or_else(|| ApiError::NotFound(format!("persona `{pid}`")))?
         } else {
+            // P1 #7: Deliberate quick-launch default (never alphabetical `adversarial-reviewer`).
             personas
-                .into_iter()
-                .next()
+                .iter()
+                .find(|p| p.id == "staff-explorer" || p.id == "staff-engineer")
+                .cloned()
+                .or_else(|| personas.into_iter().next())
                 .ok_or_else(|| ApiError::Internal("no default persona configured".into()))?
         }
     };
@@ -542,18 +544,59 @@ async fn post_resolve_gate(
             .into_iter()
             .find(|g| g.id == gate_id)
             .ok_or_else(|| ApiError::NotFound(format!("gate `{gate_id}`")))?;
-        store.resolve_gate(&gate_id, &req.response, now_ms)?;
         (gate.run_id, gate.attempt_id, gate.gate_type)
     };
 
     if gate_type == GateType::StageApproval && !state.demo_mode {
+        // P0 #3: Validate boolean `approved` AND acquire per-run lock BEFORE persisting!
+        if req
+            .response
+            .get("approved")
+            .and_then(|v| v.as_bool())
+            .is_none()
+        {
+            return Err(ApiError::BadRequest(
+                "StageApproval gate response requires boolean `approved` field".into(),
+            ));
+        }
         let run_lock = state.run_lock(&run_id)?;
         let _guard = run_lock.lock().await;
+
+        let already_consumed_same = {
+            let store = state
+                .store
+                .lock()
+                .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+            store.is_stage_approval_consumed_with_response(&gate_id, &req.response)?
+        };
+        if already_consumed_same {
+            return Ok(Json(ResolveGateResponse {
+                ok: true,
+                gate_id,
+                delivered: true,
+            }));
+        }
+
+        {
+            let store = state
+                .store
+                .lock()
+                .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+            store.resolve_gate(&gate_id, &req.response, now_ms)?;
+        }
+
         let _ = state
             .engine
             .advance_after_stage_gate(&state.store, &run_id, &gate_id)
             .await?;
     } else {
+        {
+            let store = state
+                .store
+                .lock()
+                .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+            store.resolve_gate(&gate_id, &req.response, now_ms)?;
+        }
         if !state.demo_mode {
             let res_path = state.gate_response_path(&attempt_id, &gate_id)?;
             let payload = serde_json::to_vec_pretty(&req.response)
@@ -603,8 +646,16 @@ async fn post_create_project(
             "project name and at least one repository are required".into(),
         ));
     }
+    // P1 #8: Reject duplicate repository slugs in the request up front!
+    let mut seen_repo_slugs = std::collections::BTreeSet::new();
     for repo in &req.repositories {
         validate_safe_id(&repo.slug, "repository.slug")?;
+        if !seen_repo_slugs.insert(repo.slug.as_str()) {
+            return Err(ApiError::BadRequest(format!(
+                "duplicate repository slug `{}` in request",
+                repo.slug
+            )));
+        }
         if !StdPath::new(&repo.local_path).is_absolute() {
             return Err(ApiError::BadRequest(format!(
                 "repository `{}` local_path must be an absolute path",
@@ -620,7 +671,7 @@ async fn post_create_project(
     }
 
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let project_id = format!("proj-{}", req.slug);
+    let project_id = format!("proj-{}", Uuid::new_v4().simple());
     let memory_root = req
         .memory_root
         .filter(|s| !s.trim().is_empty())
@@ -642,7 +693,7 @@ async fn post_create_project(
         slug: req.slug.clone(),
         name: req.name.trim().to_string(),
         workflow_id: "default-sdlc-v1".into(),
-        memory_root: memory_root.clone(),
+        memory_root,
         trust_project_pi: req.trust_project_pi,
         strict_arch_blocking: req.strict_arch_blocking,
         created_at_ms: now_ms,
@@ -651,7 +702,7 @@ async fn post_create_project(
     let mut repositories = Vec::with_capacity(req.repositories.len());
     for repo in req.repositories {
         repositories.push(Repository {
-            id: format!("repo-{}-{}", req.slug, repo.slug),
+            id: format!("repo-{}", Uuid::new_v4().simple()),
             project_id: project_id.clone(),
             slug: repo.slug,
             local_path: repo.local_path,
@@ -669,13 +720,10 @@ async fn post_create_project(
             .store
             .lock()
             .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-        store.upsert_project(&project)?;
-        for repo in &repositories {
-            store.upsert_repository(repo)?;
-        }
+        store.create_project_with_repositories(&project, &repositories)?;
     }
 
-    let _ = state.sync_memory_root_to_store(StdPath::new(&memory_root));
+    state.sync_all_memory_roots()?;
     state.broadcast(DaemonSseEvent::StateUpdated {
         reason: "project_created".into(),
         ts_ms: now_ms,
@@ -751,47 +799,46 @@ async fn get_artifact_content(
         }));
     }
 
-    if !artifact.rel_path.starts_with("artifacts/")
-        || artifact
-            .rel_path
-            .split(['/', '\\'])
-            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-    {
-        return Err(ApiError::BadRequest(format!(
-            "artifact `{}` has unsafe relative path `{}`",
-            artifact.id, artifact.rel_path
-        )));
-    }
-    let stage_dir = state.stage_dir(&artifact.attempt_id)?;
-    let abs_path = stage_dir.join(&artifact.rel_path);
-    let (_, raw_bytes) = state.transport.read_from_offset(&abs_path, 0).await?;
-    if raw_bytes.is_empty() && !state.transport.path_exists(&abs_path).await? {
+    let rel_within = artifact
+        .rel_path
+        .strip_prefix("artifacts/")
+        .ok_or_else(|| {
+            ApiError::BadRequest(format!(
+                "artifact `{}` has unsafe relative path `{}`",
+                artifact.id, artifact.rel_path
+            ))
+        })?;
+    let artifacts_root = state.stage_dir(&artifact.attempt_id)?.join("artifacts");
+
+    // P0 #5: True bounded, symlink-safe contained read at the transport boundary!
+    let Some((bytes, truncated)) = state
+        .transport
+        .read_bounded_contained_file(&artifacts_root, rel_within, MAX_ARTIFACT_READ_BYTES)
+        .await?
+    else {
         return Err(ApiError::NotFound(format!(
             "artifact file `{}`",
             artifact.rel_path
         )));
+    };
+
+    // P1 #11: Verify stored digest matches bytes on disk for complete reads!
+    if !truncated {
+        let actual_sha = factory_memory::sha256_hex(&bytes);
+        if actual_sha != artifact.sha256 {
+            return Err(ApiError::Conflict(format!(
+                "artifact `{}` content digest `{actual_sha}` does not match recorded `{}`",
+                artifact.id, artifact.sha256
+            )));
+        }
     }
 
-    let truncated = raw_bytes.len() > MAX_ARTIFACT_READ_BYTES;
-    let slice = if truncated {
-        &raw_bytes[..MAX_ARTIFACT_READ_BYTES]
-    } else {
-        &raw_bytes[..]
-    };
-    let content = String::from_utf8_lossy(slice).into_owned();
-
+    let content = String::from_utf8_lossy(&bytes).into_owned();
     Ok(Json(ArtifactContentResponse {
         artifact,
         content,
         truncated,
     }))
-}
-
-#[derive(Debug, Deserialize)]
-struct MemorySearchQuery {
-    #[serde(default)]
-    q: String,
-    limit: Option<usize>,
 }
 
 async fn get_memory_search(
@@ -828,6 +875,10 @@ async fn post_accept_memory_proposal(
     Path(proposal_id): Path<String>,
 ) -> ApiResult<Json<MemoryProposalDecisionResponse>> {
     validate_safe_id(&proposal_id, "proposal_id")?;
+
+    // P0 #4: Serialize concurrent Accept vs. Reject decisions on this proposal!
+    let prop_lock = state.proposal_lock(&proposal_id)?;
+    let _prop_guard = prop_lock.lock().await;
 
     let (proposal, project_memory_root, target_slug) = {
         let store = state
@@ -890,6 +941,11 @@ async fn post_accept_memory_proposal(
         (proposal, mem_root, slug)
     };
 
+    // Serialize same-target file promotions & FTS5 doc upserts in strict order (P0 #4).
+    let target_key = format!("{project_memory_root}:{}", proposal.target_path);
+    let target_lock = state.memory_target_lock(&target_key)?;
+    let _target_guard = target_lock.lock().await;
+
     let mut accepted = proposal.clone();
     accepted.status = MemoryProposalStatus::Accepted;
 
@@ -909,8 +965,7 @@ async fn post_accept_memory_proposal(
             .store
             .lock()
             .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-        store.set_memory_proposal_status(&proposal_id, MemoryProposalStatus::Accepted)?;
-        store.upsert_memory_doc(&doc)?;
+        store.accept_memory_proposal_and_upsert_doc(&proposal_id, &doc)?;
         Some(doc)
     } else {
         let mem_repo = MemoryRepository::open(&project_memory_root)?;
@@ -919,8 +974,7 @@ async fn post_accept_memory_proposal(
             .store
             .lock()
             .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-        store.set_memory_proposal_status(&proposal_id, MemoryProposalStatus::Accepted)?;
-        store.upsert_memory_doc(&doc)?;
+        store.accept_memory_proposal_and_upsert_doc(&proposal_id, &doc)?;
         Some(doc)
     };
 
@@ -942,22 +996,15 @@ async fn post_reject_memory_proposal(
     Path(proposal_id): Path<String>,
 ) -> ApiResult<Json<MemoryProposalDecisionResponse>> {
     validate_safe_id(&proposal_id, "proposal_id")?;
+    let prop_lock = state.proposal_lock(&proposal_id)?;
+    let _prop_guard = prop_lock.lock().await;
+
     {
         let store = state
             .store
             .lock()
             .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-        let existing = store
-            .list_memory_proposals()?
-            .into_iter()
-            .find(|p| p.id == proposal_id)
-            .ok_or_else(|| ApiError::NotFound(format!("memory_proposal `{proposal_id}`")))?;
-        if existing.status == MemoryProposalStatus::Accepted {
-            return Err(ApiError::Conflict(format!(
-                "memory proposal `{proposal_id}` was already accepted"
-            )));
-        }
-        store.set_memory_proposal_status(&proposal_id, MemoryProposalStatus::Rejected)?;
+        store.reject_memory_proposal_if_pending(&proposal_id)?;
     }
 
     state.broadcast(DaemonSseEvent::StateUpdated {
@@ -973,10 +1020,13 @@ async fn post_reject_memory_proposal(
     }))
 }
 
+/// Build a literal, injection-safe FTS5 query quoting every Unicode alphanumeric token
+/// so uppercase FTS5 keywords (`AND`, `OR`, `NOT`, `NEAR`) never trigger syntax errors (P1 #10).
 fn build_safe_fts_query(raw: &str) -> String {
-    raw.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+    raw.split(|c: char| !c.is_alphanumeric() && c != '_')
         .filter(|tok| !tok.is_empty())
         .take(8)
+        .map(|tok| format!("\"{tok}\""))
         .collect::<Vec<_>>()
         .join(" ")
 }

@@ -361,7 +361,7 @@ impl FactoryEngine {
                 evaluated_artifacts.push(ArtifactRecord {
                     id: art_id,
                     attempt_id: completed_attempt.id.clone(),
-                    name: "arch-check.json".into(),
+                    name: "engine-arch-check.json".into(),
                     sha256: sha,
                     rel_path,
                     mime_type: "application/json".into(),

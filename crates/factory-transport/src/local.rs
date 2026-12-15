@@ -229,6 +229,83 @@ impl NodeTransport for LocalTransport {
         Ok((end, bytes))
     }
 
+    async fn read_bounded_contained_file(
+        &self,
+        root_dir: &Path,
+        rel_path: &str,
+        max_bytes: usize,
+    ) -> TransportResult<Option<(Vec<u8>, bool)>> {
+        if rel_path.is_empty()
+            || rel_path != rel_path.trim()
+            || rel_path.starts_with('/')
+            || rel_path.starts_with('\\')
+        {
+            return Err(TransportError::SymlinkNotAllowed(rel_path.to_string()));
+        }
+        let segments: Vec<&str> = rel_path.split(['/', '\\']).collect();
+        if segments
+            .iter()
+            .any(|s| s.is_empty() || *s == "." || *s == "..")
+        {
+            return Err(TransportError::SymlinkNotAllowed(rel_path.to_string()));
+        }
+
+        let root_meta = match fs::symlink_metadata(root_dir).await {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(TransportError::Io(err)),
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            return Err(TransportError::SymlinkNotAllowed(
+                root_dir.to_string_lossy().into_owned(),
+            ));
+        }
+        let canonical_root = fs::canonicalize(root_dir).await?;
+
+        let mut cur = canonical_root.clone();
+        for (idx, seg) in segments.iter().enumerate() {
+            cur.push(seg);
+            let meta = match fs::symlink_metadata(&cur).await {
+                Ok(m) => m,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(TransportError::Io(err)),
+            };
+            if meta.file_type().is_symlink() {
+                return Err(TransportError::SymlinkNotAllowed(
+                    cur.to_string_lossy().into_owned(),
+                ));
+            }
+            let is_last = idx == segments.len() - 1;
+            if !is_last && !meta.is_dir() {
+                return Err(TransportError::SymlinkNotAllowed(
+                    cur.to_string_lossy().into_owned(),
+                ));
+            }
+            if is_last && !meta.is_file() {
+                return Err(TransportError::SymlinkNotAllowed(
+                    cur.to_string_lossy().into_owned(),
+                ));
+            }
+        }
+
+        let canonical_file = fs::canonicalize(&cur).await?;
+        if !canonical_file.starts_with(&canonical_root) {
+            return Err(TransportError::SymlinkNotAllowed(
+                cur.to_string_lossy().into_owned(),
+            ));
+        }
+
+        let file = fs::File::open(&canonical_file).await?;
+        let limit = (max_bytes as u64).saturating_add(1);
+        let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
+        file.take(limit).read_to_end(&mut buf).await?;
+        let truncated = buf.len() > max_bytes;
+        if truncated {
+            buf.truncate(max_bytes);
+        }
+        Ok(Some((buf, truncated)))
+    }
+
     async fn list_dir(&self, remote: &Path) -> TransportResult<Vec<String>> {
         let mut rd = match fs::read_dir(remote).await {
             Ok(rd) => rd,

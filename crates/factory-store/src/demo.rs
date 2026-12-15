@@ -574,9 +574,9 @@ fn seed_requirements_and_runs(store: &FactoryStore) -> StoreResult<()> {
     store.upsert_artifact(&ArtifactRecord {
         id: "art-atlas-arch".into(),
         attempt_id: "att-atlas-rev-1".into(),
-        name: "arch-check.json".into(),
+        name: "engine-arch-check.json".into(),
         sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
-        rel_path: "runs/run-atlas-checkout/att-atlas-rev-1/arch-check.json".into(),
+        rel_path: "artifacts/engine-arch-check.json".into(),
         mime_type: "application/json".into(),
         created_at_ms: BASE_TS + 47_000,
     })?;

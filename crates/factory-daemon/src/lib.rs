@@ -174,6 +174,22 @@ mod tests {
             }
             self.inner.read_from_offset(remote, offset).await
         }
+        async fn read_bounded_contained_file(
+            &self,
+            root_dir: &Path,
+            rel_path: &str,
+            max_bytes: usize,
+        ) -> TransportResult<Option<(Vec<u8>, bool)>> {
+            if self.fail_reads.load(Ordering::SeqCst) {
+                return Err(TransportError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated read error",
+                )));
+            }
+            self.inner
+                .read_bounded_contained_file(root_dir, rel_path, max_bytes)
+                .await
+        }
         async fn list_dir(&self, remote: &Path) -> TransportResult<Vec<String>> {
             self.inner.list_dir(remote).await
         }
@@ -1106,6 +1122,291 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fts_body.results.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn m1a_regression_guards_symlinks_fts_keywords_projects_takeover_and_stage_approval() {
+        let tmp =
+            std::env::temp_dir().join(format!("factory-m1a-reg-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mem_root = tmp.join("custom-memory");
+        std::fs::create_dir_all(mem_root.join("global")).unwrap();
+        let doc_path = mem_root.join("global/style.md");
+        std::fs::write(
+            &doc_path,
+            "# Style\nNever bypass AND OR NOT rules in café.\n",
+        )
+        .unwrap();
+
+        let store = FactoryStore::open_in_memory().unwrap();
+        let state = AppState::new(
+            store,
+            Arc::new(LocalTransport::local()),
+            Arc::new(RexAdapter::local()),
+            Arc::new(PiHarnessAdapter::new()),
+            tmp.clone(),
+            false,
+        );
+        // P1 #7: Existing DB with only 1 persona still receives all 6 default workflow personas!
+        state.ensure_live_defaults().unwrap();
+        {
+            let personas = state.store.lock().unwrap().list_personas().unwrap();
+            assert!(personas.len() >= 6);
+            assert!(personas.iter().any(|p| p.id == "staff-explorer"));
+            assert!(personas.iter().any(|p| p.id == "release-operator"));
+        }
+
+        let app = build_app(state.clone());
+
+        // P1 #8: Create project with custom memory_root; reject duplicate slug & duplicate repo slug!
+        let repo_dir = tmp.join("repo-a");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let create_payload = serde_json::json!({
+            "slug": "alpha",
+            "name": "Alpha",
+            "memory_root": mem_root.to_string_lossy(),
+            "trust_project_pi": false,
+            "strict_arch_blocking": false,
+            "repositories": [{
+                "slug": "api",
+                "local_path": repo_dir.to_string_lossy(),
+                "default_branch": "main",
+                "arch_role": "api"
+            }]
+        });
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::post("/api/projects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(create_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+
+        // Duplicate project slug -> 409 Conflict!
+        let r_dup = app
+            .clone()
+            .oneshot(
+                Request::post("/api/projects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(create_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_dup.status(), StatusCode::CONFLICT);
+
+        // P1 #10: FTS5 reserved keywords (`AND`, `OR`, `NOT`) and Unicode (`café`) never return 500!
+        for q in ["AND", "OR", "NOT", "AND%20OR%20NOT", "caf%C3%A9"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/api/memory/search?q={q}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "query `{q}` must not 500");
+        }
+
+        // P1 #9: Deleting a file from custom memory_root and resyncing prunes it from SQLite FTS5!
+        std::fs::remove_file(&doc_path).unwrap();
+        state.sync_all_memory_roots().unwrap();
+        assert!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .list_memory_docs()
+                .unwrap()
+                .is_empty()
+        );
+
+        // P0 #5: Artifact read rejects symlinks & digest mismatch and truncates oversized files!
+        let seed_store = FactoryStore::open_in_memory().unwrap();
+        demo::seed_demo(&seed_store).unwrap();
+        let art_state = AppState::new(
+            seed_store,
+            Arc::new(LocalTransport::local()),
+            Arc::new(RexAdapter::local()),
+            Arc::new(PiHarnessAdapter::new()),
+            tmp.clone(),
+            false,
+        );
+        let art_dir = art_state
+            .stages_root()
+            .join("att-atlas-rev-1")
+            .join("artifacts");
+        std::fs::create_dir_all(&art_dir).unwrap();
+        let secret_file = tmp.join("secret.txt");
+        std::fs::write(&secret_file, "TOP_SECRET").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&secret_file, art_dir.join("leak.txt")).unwrap();
+        art_state
+            .store
+            .lock()
+            .unwrap()
+            .upsert_artifact(&ArtifactRecord {
+                id: "art-symlink".into(),
+                attempt_id: "att-atlas-rev-1".into(),
+                name: "leak.txt".into(),
+                sha256: factory_memory::sha256_hex(b"TOP_SECRET"),
+                rel_path: "artifacts/leak.txt".into(),
+                mime_type: "text/plain".into(),
+                created_at_ms: 1,
+            })
+            .unwrap();
+        let art_app = build_app(art_state.clone());
+        #[cfg(unix)]
+        {
+            let leak_resp = art_app
+                .clone()
+                .oneshot(
+                    Request::get("/api/artifacts/art-symlink/content")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_ne!(
+                leak_resp.status(),
+                StatusCode::OK,
+                "symlink escape MUST be rejected"
+            );
+        }
+
+        // P1 #11: Tampered artifact digest returns 409 Conflict!
+        std::fs::write(art_dir.join("tampered.md"), "modified-content").unwrap();
+        art_state
+            .store
+            .lock()
+            .unwrap()
+            .upsert_artifact(&ArtifactRecord {
+                id: "art-tampered".into(),
+                attempt_id: "att-atlas-rev-1".into(),
+                name: "tampered.md".into(),
+                sha256: factory_memory::sha256_hex(b"original-content"),
+                rel_path: "artifacts/tampered.md".into(),
+                mime_type: "text/markdown".into(),
+                created_at_ms: 2,
+            })
+            .unwrap();
+        let tamper_resp = art_app
+            .clone()
+            .oneshot(
+                Request::get("/api/artifacts/art-tampered/content")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tamper_resp.status(), StatusCode::CONFLICT);
+
+        // P0 #3: StageApproval gate rejects missing boolean `approved` BEFORE mutating SQLite!
+        let bad_gate = art_app
+            .clone()
+            .oneshot(
+                Request::post("/api/gates/gate-atlas-pr/resolve")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"response":{"notes":"missing approved bool"}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_gate.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            art_state
+                .store
+                .lock()
+                .unwrap()
+                .list_gates(true)
+                .unwrap()
+                .iter()
+                .any(|g| g.id == "gate-atlas-pr"),
+            "invalid StageApproval payload MUST leave gate pending"
+        );
+
+        // P0 #3: reconcile_undelivered_gates MUST NOT touch StageApproval gates!
+        assert_eq!(
+            watcher::reconcile_undelivered_gates(&art_state)
+                .await
+                .unwrap(),
+            0
+        );
+
+        // P0 #6: Same-batch [StageCompleted(Pass), HumanTakeoverStarted] projects to PausedForTakeover!
+        let dummy_attempt = art_state
+            .store
+            .lock()
+            .unwrap()
+            .list_stage_attempts(Some("run-atlas-checkout"))
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let mut active_att = dummy_attempt.clone();
+        active_att.status = StageAttemptStatus::Running;
+        active_att.verdict = None;
+        active_att.transition_reason = Some("initial_requirement".into());
+        let proj = watcher::project_lifecycle(
+            &active_att,
+            &[
+                HarnessEvent::StageCompleted {
+                    verdict: StageVerdict::Pass,
+                    summary: "done".into(),
+                    ts_ms: 10,
+                },
+                HarnessEvent::HumanTakeoverStarted {
+                    trigger: "operator_input".into(),
+                    ts_ms: 11,
+                },
+            ],
+            &std::collections::BTreeSet::new(),
+            0,
+        )
+        .unwrap();
+        assert_eq!(proj.attempt_status, StageAttemptStatus::PausedForTakeover);
+        assert_eq!(proj.run_status, RunStatus::PausedForTakeover);
+        assert_eq!(proj.verdict, Some(StageVerdict::Pass));
+
+        // P0 #2: Intermediate DAG StageCompleted(Pass) keeps RunStatus::Running (not Completed)!
+        let proj_mid = watcher::project_lifecycle(
+            &active_att,
+            &[HarnessEvent::StageCompleted {
+                verdict: StageVerdict::Pass,
+                summary: "discover complete".into(),
+                ts_ms: 12,
+            }],
+            &std::collections::BTreeSet::new(),
+            0,
+        )
+        .unwrap();
+        assert_eq!(proj_mid.attempt_status, StageAttemptStatus::Succeeded);
+        assert_eq!(proj_mid.run_status, RunStatus::Running);
+
+        // P0 #1: manual_m0_launch StageCompleted(Pass) DOES set RunStatus::Completed!
+        let mut m0_att = active_att.clone();
+        m0_att.transition_reason = Some("manual_m0_launch".into());
+        let proj_m0 = watcher::project_lifecycle(
+            &m0_att,
+            &[HarnessEvent::StageCompleted {
+                verdict: StageVerdict::Pass,
+                summary: "m0 done".into(),
+                ts_ms: 13,
+            }],
+            &std::collections::BTreeSet::new(),
+            0,
+        )
+        .unwrap();
+        assert_eq!(proj_m0.run_status, RunStatus::Completed);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

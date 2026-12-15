@@ -27,6 +27,8 @@ pub struct AppState {
     inbox_seqs: Mutex<BTreeMap<String, u64>>,
     attempt_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     run_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
+    proposal_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
+    memory_target_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
 }
 
 impl AppState {
@@ -60,7 +62,34 @@ impl AppState {
             inbox_seqs: Mutex::new(BTreeMap::new()),
             attempt_locks: Mutex::new(BTreeMap::new()),
             run_locks: Mutex::new(BTreeMap::new()),
+            proposal_locks: Mutex::new(BTreeMap::new()),
+            memory_target_locks: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    /// Per-proposal async lock serializing concurrent Accept vs. Reject decisions (P0 #4).
+    pub fn proposal_lock(&self, proposal_id: &str) -> ApiResult<Arc<AsyncMutex<()>>> {
+        let mut locks = self
+            .proposal_locks
+            .lock()
+            .map_err(|_| ApiError::Internal("proposal_locks mutex poisoned".into()))?;
+        Ok(locks
+            .entry(proposal_id.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone())
+    }
+
+    /// Per-target-file async lock preventing out-of-order SQLite FTS5 doc publication across
+    /// concurrent accepted promotions targeting the same file (P0 #4).
+    pub fn memory_target_lock(&self, target_key: &str) -> ApiResult<Arc<AsyncMutex<()>>> {
+        let mut locks = self
+            .memory_target_locks
+            .lock()
+            .map_err(|_| ApiError::Internal("memory_target_locks mutex poisoned".into()))?;
+        Ok(locks
+            .entry(target_key.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone())
     }
 
     /// Per-run async lock serializing DAG advancement & gate progression for `run_id`.
@@ -75,21 +104,50 @@ impl AppState {
             .clone())
     }
 
-    /// Scan a Git-backed Layers 0–2 memory directory and upsert its docs into SQLite FTS5.
-    pub fn sync_memory_root_to_store(&self, memory_root: &std::path::Path) -> ApiResult<usize> {
-        if !memory_root.exists() {
-            return Ok(0);
+    /// Scan the canonical memory root AND all distinct configured project memory roots,
+    /// reconciling additions/updates AND pruning deleted files from SQLite FTS5 (P1 #9).
+    pub fn sync_all_memory_roots(&self) -> ApiResult<usize> {
+        let mut roots = std::collections::BTreeSet::new();
+        roots.insert(self.work_root.join("memory"));
+        {
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+            for proj in store.list_projects()? {
+                let p = PathBuf::from(&proj.memory_root);
+                if p.is_absolute() {
+                    roots.insert(p);
+                }
+            }
         }
-        let repo = MemoryRepository::open(memory_root)?;
-        let docs = repo.scan_all()?;
-        let count = docs.len();
+
+        let mut all_docs: BTreeMap<String, MemoryDoc> = BTreeMap::new();
+        for root in roots {
+            if !root.exists() {
+                continue;
+            }
+            let repo = MemoryRepository::open(&root)?;
+            let canonical_root_s = repo.root().to_string_lossy().into_owned();
+            for mut doc in repo.scan_all()? {
+                // Namespace doc ID by canonical root when multiple custom roots exist so
+                // distinct roots with identical rel_path never overwrite each other (P1 #9).
+                let scoped_seed = format!("{canonical_root_s}:{:?}:{}", doc.layer, doc.rel_path);
+                doc.id = format!(
+                    "mem-{}",
+                    &factory_memory::sha256_hex(scoped_seed.as_bytes())[..16]
+                );
+                all_docs.insert(doc.id.clone(), doc);
+            }
+        }
+
+        let docs_vec: Vec<MemoryDoc> = all_docs.into_values().collect();
+        let count = docs_vec.len();
         let store = self
             .store
             .lock()
             .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-        for doc in &docs {
-            store.upsert_memory_doc(doc)?;
-        }
+        store.replace_synced_memory_docs(&docs_vec)?;
         Ok(count)
     }
 
@@ -307,15 +365,18 @@ impl AppState {
             }
         }
 
-        if store.list_personas()?.is_empty() {
-            for persona in default_live_personas() {
+        // P1 #7: Insert each missing built-in workflow persona individually so existing M0 databases
+        // receive all 6 required workflow personas without overwriting user-customized records!
+        let existing_persona_ids: std::collections::BTreeSet<String> =
+            store.list_personas()?.into_iter().map(|p| p.id).collect();
+        for persona in default_live_personas() {
+            if !existing_persona_ids.contains(&persona.id) {
                 store.upsert_persona(&persona)?;
             }
         }
 
         drop(store);
-        let default_mem_dir = self.work_root.join("memory");
-        let _ = self.sync_memory_root_to_store(&default_mem_dir);
+        let _ = self.sync_all_memory_roots();
 
         Ok(())
     }

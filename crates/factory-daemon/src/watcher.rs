@@ -41,6 +41,8 @@ pub fn spawn_stage_watcher(state: Arc<AppState>) -> Option<JoinHandle<()>> {
                 debug!("startup reconcile error for {attempt_id}: {err}");
             }
         }
+        let _ = reconcile_unconsumed_completions(&state).await;
+        let _ = reconcile_unconsumed_stage_approvals(&state).await;
 
         let stages_root = state.stages_root();
         let mut watch_handle = match state.transport.watch_stages(&stages_root).await {
@@ -81,6 +83,8 @@ pub fn spawn_stage_watcher(state: Arc<AppState>) -> Option<JoinHandle<()>> {
                             debug!("periodic reconcile error for {attempt_id}: {err}");
                         }
                     }
+                    let _ = reconcile_unconsumed_completions(&state).await;
+                    let _ = reconcile_unconsumed_stage_approvals(&state).await;
                 }
             }
         }
@@ -141,7 +145,254 @@ pub fn reconcile_stranded_launch_intents(state: &AppState) -> Result<usize, Stri
     Ok(count)
 }
 
-/// Repair any resolved gates whose `.res.json` file write failed or was interrupted before crash (P0-4).
+/// Reconcile any DAG stage completions whose event was ingested before a daemon crash or
+/// transient failure (excludes `manual_m0_launch` and `PausedForTakeover` — P0 #1, #2, #6).
+pub async fn reconcile_unconsumed_completions(state: &AppState) -> Result<usize, String> {
+    if state.demo_mode {
+        return Ok(0);
+    }
+    let pending = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| "store mutex poisoned".to_string())?;
+        store
+            .list_unconsumed_completed_dag_attempts()
+            .map_err(|e| e.to_string())?
+    };
+
+    let mut advanced = 0usize;
+    for (run_id, attempt_id) in pending {
+        if advance_dag_attempt_serialized(state, &run_id, &attempt_id)
+            .await
+            .unwrap_or(false)
+        {
+            advanced += 1;
+        }
+    }
+    Ok(advanced)
+}
+
+/// Reconcile any coordinator-owned `StageApproval` gates that were durably resolved before a crash
+/// but not yet consumed by `FactoryEngine::advance_after_stage_gate` (P0 #3).
+pub async fn reconcile_unconsumed_stage_approvals(state: &AppState) -> Result<usize, String> {
+    if state.demo_mode {
+        return Ok(0);
+    }
+    let pending = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| "store mutex poisoned".to_string())?;
+        store
+            .list_unconsumed_resolved_stage_approvals()
+            .map_err(|e| e.to_string())?
+    };
+
+    let mut advanced = 0usize;
+    for (run_id, gate_id) in pending {
+        let Ok(run_lock) = state.run_lock(&run_id) else {
+            continue;
+        };
+        let _guard = run_lock.lock().await;
+        match state
+            .engine
+            .advance_after_stage_gate(&state.store, &run_id, &gate_id)
+            .await
+        {
+            Ok(_) => {
+                advanced += 1;
+                state.broadcast(DaemonSseEvent::StateUpdated {
+                    reason: "stage_approval_reconciled".into(),
+                    ts_ms: chrono::Utc::now().timestamp_millis(),
+                });
+            }
+            Err(err) => {
+                warn!("stage approval reconciliation failed for {run_id}/{gate_id}: {err}");
+            }
+        }
+    }
+    Ok(advanced)
+}
+
+async fn advance_dag_attempt_serialized(
+    state: &AppState,
+    run_id: &str,
+    attempt_id: &str,
+) -> Result<bool, String> {
+    const MAX_CHECK_ARTIFACT_BYTES: usize = 256 * 1024;
+    let run_lock = state.run_lock(run_id).map_err(|e| e.to_string())?;
+    let _guard = run_lock.lock().await;
+
+    let (is_manual_m0, is_takeover) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| "store mutex poisoned".to_string())?;
+        let att = store
+            .list_stage_attempts(Some(run_id))
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|a| a.id == attempt_id);
+        let run = store
+            .list_runs()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|r| r.id == run_id);
+        match (att, run) {
+            (Some(a), Some(r)) => (
+                a.transition_reason.as_deref() == Some("manual_m0_launch"),
+                a.status == StageAttemptStatus::PausedForTakeover
+                    || r.status == RunStatus::PausedForTakeover,
+            ),
+            _ => return Ok(false),
+        }
+    };
+    if is_manual_m0 || is_takeover {
+        return Ok(false);
+    }
+
+    let artifacts_dir = state.stages_root().join(attempt_id).join("artifacts");
+
+    struct StageCompletionArtifacts {
+        llm_arch: Option<ArchCheckReport>,
+        docs_diff: Option<String>,
+        mem_props: Option<String>,
+    }
+
+    let read_res: Result<StageCompletionArtifacts, String> = async {
+        let llm_arch = match state
+            .transport
+            .read_bounded_contained_file(
+                &artifacts_dir,
+                "arch-check.json",
+                MAX_CHECK_ARTIFACT_BYTES,
+            )
+            .await
+            .map_err(|e| format!("failed reading arch-check.json: {e}"))?
+        {
+            Some((bytes, false)) if !bytes.is_empty() => {
+                let parsed: ArchCheckReport = serde_json::from_slice(&bytes)
+                    .map_err(|e| format!("malformed arch-check.json: {e}"))?;
+                Some(parsed)
+            }
+            Some((_, true)) => return Err("arch-check.json exceeded 256 KiB bound".into()),
+            _ => None,
+        };
+
+        let docs_diff = match state
+            .transport
+            .read_bounded_contained_file(&artifacts_dir, "docs-diff.md", MAX_CHECK_ARTIFACT_BYTES)
+            .await
+            .map_err(|e| format!("failed reading docs-diff.md: {e}"))?
+        {
+            Some((bytes, _)) if !bytes.is_empty() => {
+                Some(String::from_utf8_lossy(&bytes).into_owned())
+            }
+            _ => None,
+        };
+
+        let mem_props = match state
+            .transport
+            .read_bounded_contained_file(
+                &artifacts_dir,
+                "memory-proposals.json",
+                MAX_CHECK_ARTIFACT_BYTES,
+            )
+            .await
+            .map_err(|e| format!("failed reading memory-proposals.json: {e}"))?
+        {
+            Some((bytes, false)) if !bytes.is_empty() => {
+                let text = String::from_utf8(bytes)
+                    .map_err(|e| format!("non-UTF-8 memory-proposals.json: {e}"))?;
+                Some(text)
+            }
+            Some((_, true)) => {
+                return Err("memory-proposals.json exceeded 256 KiB bound".into());
+            }
+            _ => None,
+        };
+
+        Ok(StageCompletionArtifacts {
+            llm_arch,
+            docs_diff,
+            mem_props,
+        })
+    }
+    .await;
+
+    let StageCompletionArtifacts {
+        llm_arch,
+        docs_diff,
+        mem_props,
+    } = match read_res {
+        Ok(vals) => vals,
+        Err(reason) => {
+            warn!("DAG completion artifact read/parse error for {run_id}/{attempt_id}: {reason}");
+            if let Ok(store) = state.store.lock() {
+                let _ = store.update_run_status(
+                    run_id,
+                    RunStatus::NeedsIntervention,
+                    None,
+                    chrono::Utc::now().timestamp_millis(),
+                );
+            }
+            state.broadcast(DaemonSseEvent::StateUpdated {
+                reason: "dag_advance_artifact_error".into(),
+                ts_ms: chrono::Utc::now().timestamp_millis(),
+            });
+            return Err(reason);
+        }
+    };
+
+    match state
+        .engine
+        .advance_after_stage_completion(
+            &state.store,
+            run_id,
+            attempt_id,
+            llm_arch,
+            docs_diff.as_deref(),
+            mem_props.as_deref(),
+        )
+        .await
+    {
+        Ok(outcome) => {
+            if let Some(gate) = outcome.opened_gate {
+                state.broadcast(DaemonSseEvent::GatePending {
+                    run_id: gate.run_id,
+                    attempt_id: gate.attempt_id,
+                    gate_id: gate.id,
+                    gate_type: gate.gate_type,
+                });
+            }
+            state.broadcast(DaemonSseEvent::StateUpdated {
+                reason: "dag_stage_advanced".into(),
+                ts_ms: chrono::Utc::now().timestamp_millis(),
+            });
+            Ok(true)
+        }
+        Err(factory_engine::EngineError::Store(StoreError::TransitionConflict(_))) => Ok(false),
+        Err(err) => {
+            warn!("DAG auto-advance failed for {run_id}/{attempt_id}: {err}");
+            if let Ok(store) = state.store.lock() {
+                let _ = store.update_run_status(
+                    run_id,
+                    RunStatus::NeedsIntervention,
+                    None,
+                    chrono::Utc::now().timestamp_millis(),
+                );
+            }
+            state.broadcast(DaemonSseEvent::StateUpdated {
+                reason: "dag_advance_failed".into(),
+                ts_ms: chrono::Utc::now().timestamp_millis(),
+            });
+            Err(err.to_string())
+        }
+    }
+}
+
+/// Repair any resolved worker-blocking gates whose `.res.json` file write failed or was interrupted (P0-4).
 pub async fn reconcile_undelivered_gates(state: &AppState) -> Result<usize, String> {
     if state.demo_mode {
         return Ok(0);
@@ -276,9 +527,42 @@ pub async fn reconcile_stage_dir(
             );
         }
 
-        // Compute lifecycle projection BEFORE entering SQLite transaction, then commit
-        // telemetry + offset + attempt status + run status in ONE atomic IMMEDIATE tx (P0-3).
+        // Build ArtifactRecord list from ArtifactEmitted events so they commit atomically WITH events (P0 #2 & P1 #11).
         let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut emitted_artifacts = Vec::new();
+        for evt in &batch.events {
+            if let HarnessEvent::ArtifactEmitted {
+                name,
+                rel_path,
+                sha256,
+                ts_ms,
+            } = evt
+            {
+                let art_id = format!(
+                    "art-{}",
+                    &factory_memory::sha256_hex(
+                        format!("{}:{rel_path}:{sha256}", attempt.id).as_bytes()
+                    )[..16]
+                );
+                let mime_type = if name.ends_with(".json") {
+                    "application/json"
+                } else {
+                    "text/markdown"
+                };
+                emitted_artifacts.push(ArtifactRecord {
+                    id: art_id,
+                    attempt_id: attempt.id.clone(),
+                    name: name.clone(),
+                    sha256: sha256.clone(),
+                    rel_path: rel_path.clone(),
+                    mime_type: mime_type.into(),
+                    created_at_ms: *ts_ms,
+                });
+            }
+        }
+
+        // Compute lifecycle projection BEFORE entering SQLite transaction, then commit
+        // telemetry + offset + emitted artifacts + attempt status + run status in ONE atomic IMMEDIATE tx.
         let projected = project_lifecycle(
             &attempt,
             &batch.events,
@@ -298,13 +582,14 @@ pub async fn reconcile_stage_dir(
                 .store
                 .lock()
                 .map_err(|_| "store mutex poisoned".to_string())?;
-            match store.ingest_stage_events_with_transition(
+            match store.ingest_stage_events_with_transition_and_artifacts(
                 &attempt.run_id,
                 &attempt.id,
                 attempt.last_event_offset,
                 consumed_bytes,
                 &batch.events,
                 transition_arg,
+                &emitted_artifacts,
             ) {
                 Ok(next_off) => {
                     attempt.last_event_offset = next_off;
@@ -327,39 +612,13 @@ pub async fn reconcile_stage_dir(
         if committed {
             ingested_count = batch.events.len();
             let mut saw_stage_completed = false;
+            let mut saw_takeover_released = false;
             for evt in &batch.events {
-                if let HarnessEvent::ArtifactEmitted {
-                    name,
-                    rel_path,
-                    sha256,
-                    ts_ms,
-                } = evt
-                {
-                    let art_id = format!(
-                        "art-{}",
-                        &factory_memory::sha256_hex(
-                            format!("{}:{rel_path}:{sha256}", attempt.id).as_bytes()
-                        )[..16]
-                    );
-                    let mime_type = if name.ends_with(".json") {
-                        "application/json"
-                    } else {
-                        "text/markdown"
-                    };
-                    if let Ok(store) = state.store.lock() {
-                        let _ = store.upsert_artifact(&ArtifactRecord {
-                            id: art_id,
-                            attempt_id: attempt.id.clone(),
-                            name: name.clone(),
-                            sha256: sha256.clone(),
-                            rel_path: rel_path.clone(),
-                            mime_type: mime_type.into(),
-                            created_at_ms: *ts_ms,
-                        });
-                    }
-                }
                 if matches!(evt, HarnessEvent::StageCompleted { .. }) {
                     saw_stage_completed = true;
+                }
+                if matches!(evt, HarnessEvent::HumanTakeoverReleased { .. }) {
+                    saw_takeover_released = true;
                 }
                 state.broadcast(DaemonSseEvent::HarnessEvent {
                     run_id: attempt.run_id.clone(),
@@ -372,83 +631,10 @@ pub async fn reconcile_stage_dir(
                 ts_ms: now_ms,
             });
 
-            // Auto-advance the 6-stage DAG cleanly when StageCompleted arrived and takeover is not active!
-            if saw_stage_completed
+            if (saw_stage_completed || (saw_takeover_released && attempt.verdict.is_some()))
                 && attempt.status != StageAttemptStatus::PausedForTakeover
-                && let Ok(run_lock) = state.run_lock(&attempt.run_id)
             {
-                let _guard = run_lock.lock().await;
-                let artifacts_dir = stage_dir.join("artifacts");
-                let llm_arch: Option<ArchCheckReport> = state
-                    .transport
-                    .read_from_offset(&artifacts_dir.join("arch-check.json"), 0)
-                    .await
-                    .ok()
-                    .and_then(|(_, b)| {
-                        if b.is_empty() {
-                            None
-                        } else {
-                            serde_json::from_slice(&b).ok()
-                        }
-                    });
-                let docs_diff: Option<String> = state
-                    .transport
-                    .read_from_offset(&artifacts_dir.join("docs-diff.md"), 0)
-                    .await
-                    .ok()
-                    .and_then(|(_, b)| {
-                        if b.is_empty() {
-                            None
-                        } else {
-                            String::from_utf8(b).ok()
-                        }
-                    });
-                let mem_props: Option<String> = state
-                    .transport
-                    .read_from_offset(&artifacts_dir.join("memory-proposals.json"), 0)
-                    .await
-                    .ok()
-                    .and_then(|(_, b)| {
-                        if b.is_empty() {
-                            None
-                        } else {
-                            String::from_utf8(b).ok()
-                        }
-                    });
-
-                match state
-                    .engine
-                    .advance_after_stage_completion(
-                        &state.store,
-                        &attempt.run_id,
-                        &attempt.id,
-                        llm_arch,
-                        docs_diff.as_deref(),
-                        mem_props.as_deref(),
-                    )
-                    .await
-                {
-                    Ok(outcome) => {
-                        if let Some(gate) = outcome.opened_gate {
-                            state.broadcast(DaemonSseEvent::GatePending {
-                                run_id: gate.run_id,
-                                attempt_id: gate.attempt_id,
-                                gate_id: gate.id,
-                                gate_type: gate.gate_type,
-                            });
-                        }
-                        state.broadcast(DaemonSseEvent::StateUpdated {
-                            reason: "dag_stage_advanced".into(),
-                            ts_ms: chrono::Utc::now().timestamp_millis(),
-                        });
-                    }
-                    Err(err) => {
-                        debug!(
-                            "DAG auto-advance skipped or failed for {}/{}: {err}",
-                            attempt.run_id, attempt.id
-                        );
-                    }
-                }
+                let _ = advance_dag_attempt_serialized(state, &attempt.run_id, &attempt.id).await;
             }
         }
     }
@@ -624,10 +810,7 @@ pub fn project_lifecycle(
     initial_outstanding_gate_ids: &BTreeSet<String>,
     initial_open_prompts: usize,
 ) -> Option<ProjectedLifecycle> {
-    if is_terminal_attempt_status(attempt.status) {
-        return None;
-    }
-
+    let is_manual_m0 = attempt.transition_reason.as_deref() == Some("manual_m0_launch");
     let mut status = attempt.status;
     let mut verdict = attempt.verdict;
     let mut ended_at_ms = attempt.ended_at_ms;
@@ -636,12 +819,9 @@ pub fn project_lifecycle(
     let mut changed = false;
 
     for event in events {
-        if is_terminal_attempt_status(status) {
-            break;
-        }
-        // After a `NeedsHuman` completion verdict, only human takeover/release transitions apply
-        // (preserving verdict and never reviving automated execution to `Running`).
-        if verdict == Some(StageVerdict::NeedsHuman) {
+        // P0 #6: Honor HumanTakeoverStarted / HumanTakeoverReleased EVEN AFTER a stage verdict
+        // so completion followed immediately by human takeover defers DAG advancement!
+        if verdict.is_some() || is_terminal_attempt_status(status) {
             match event {
                 HarnessEvent::HumanTakeoverStarted { .. } => {
                     status = StageAttemptStatus::PausedForTakeover;
@@ -650,15 +830,19 @@ pub fn project_lifecycle(
                 HarnessEvent::HumanTakeoverReleased { .. }
                     if status == StageAttemptStatus::PausedForTakeover =>
                 {
-                    status = StageAttemptStatus::WaitingForHuman;
+                    status = match verdict {
+                        Some(StageVerdict::Pass) => StageAttemptStatus::Succeeded,
+                        Some(StageVerdict::NeedsHuman) => StageAttemptStatus::WaitingForHuman,
+                        Some(StageVerdict::BacktrackImplement | StageVerdict::BacktrackPlan) => {
+                            StageAttemptStatus::Failed
+                        }
+                        None => status,
+                    };
                     changed = true;
                 }
                 _ => {}
             }
             continue;
-        }
-        if verdict.is_some() {
-            break;
         }
         match event {
             HarnessEvent::HumanTakeoverStarted { .. } => {
@@ -756,7 +940,13 @@ pub fn project_lifecycle(
         StageAttemptStatus::WaitingForHuman => RunStatus::WaitingForHuman,
         StageAttemptStatus::PausedForTakeover => RunStatus::PausedForTakeover,
         StageAttemptStatus::NeedsIntervention => RunStatus::NeedsIntervention,
-        StageAttemptStatus::Succeeded => RunStatus::Completed,
+        StageAttemptStatus::Succeeded => {
+            if is_manual_m0 {
+                RunStatus::Completed
+            } else {
+                RunStatus::Running
+            }
+        }
         StageAttemptStatus::Failed => RunStatus::NeedsIntervention,
         StageAttemptStatus::Aborted => RunStatus::Cancelled,
     };

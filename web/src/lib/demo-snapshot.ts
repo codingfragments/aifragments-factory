@@ -537,9 +537,9 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 			{
 				id: 'art-atlas-arch',
 				attempt_id: 'att-atlas-rev-1',
-				name: 'arch-check.json',
+				name: 'engine-arch-check.json',
 				sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
-				rel_path: 'runs/run-atlas-checkout/att-atlas-rev-1/arch-check.json',
+				rel_path: 'artifacts/engine-arch-check.json',
 				mime_type: 'application/json',
 				created_at_ms: BASE + 47_000
 			},

@@ -24,6 +24,7 @@
 	let selectedRepoIds = $state<string[]>([]);
 	let newReqTitle = $state('');
 	let newReqDescription = $state('');
+	let newReqError = $state<string | null>(null);
 	let startingReq = $state(false);
 
 	const projectRepos = $derived(
@@ -36,6 +37,7 @@
 		selectedRepoIds = missionStore.snapshot.repositories
 			.filter((r) => r.project_id === selectedProjectId)
 			.map((r) => r.id);
+		newReqError = null;
 		newReqOpen = true;
 	}
 
@@ -56,6 +58,7 @@
 		e.preventDefault();
 		if (!selectedProjectId || selectedRepoIds.length === 0) return;
 		startingReq = true;
+		newReqError = null;
 		try {
 			const runId = await missionStore.startRequirement({
 				project_id: selectedProjectId,
@@ -69,6 +72,11 @@
 				newReqTitle = '';
 				newReqDescription = '';
 				await goto(`/runs/${runId}`);
+			} else {
+				newReqError =
+					missionStore.notice?.detail ??
+					missionStore.notice?.title ??
+					'Failed to start 6-stage requirement pipeline.';
 			}
 		} finally {
 			startingReq = false;
@@ -255,6 +263,13 @@
 			</div>
 
 			<form onsubmit={handleStartRequirement} class="p-5 space-y-3 text-xs">
+				{#if newReqError}
+					<div
+						class="rounded-md border border-ctp-red/50 bg-ctp-red/15 px-3 py-2 text-xs text-ctp-status-red"
+					>
+						{newReqError}
+					</div>
+				{/if}
 				<label class="space-y-1 block">
 					<span class="text-ctp-subtext0">Project</span>
 					<select

@@ -474,10 +474,18 @@
 										</div>
 										{#each linkedArtifacts as art (art.id)}
 											{@const loaded = missionStore.artifactContents[art.id]}
-											{@const arch = art.name === 'arch-check.json' ? tryParseArchReport(loaded?.content) : null}
+											{@const isEngineArch = art.name === 'engine-arch-check.json'}
+											{@const arch = isEngineArch ? tryParseArchReport(loaded?.content) : null}
 											<div class="rounded-lg border border-ctp-surface0 bg-ctp-base p-3 space-y-2">
 												<div class="flex items-center justify-between text-[11px] font-mono">
-													<span class="text-ctp-lavender font-semibold">{art.name}</span>
+													<span class="text-ctp-lavender font-semibold">
+														{art.name}
+														{#if isEngineArch}
+															<span class="ml-1.5 rounded bg-ctp-lavender/18 px-1.5 py-0.5 text-[10px] font-normal">
+																Engine Evaluated
+															</span>
+														{/if}
+													</span>
 													<span class="text-ctp-overlay1">sha256:{art.sha256.slice(0, 12)}…</span>
 												</div>
 												{#if arch}

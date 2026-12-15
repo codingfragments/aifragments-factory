@@ -46,6 +46,7 @@ export type * from './MemoryLayer';
 export type * from './MemoryProposal';
 export type * from './MemoryProposalDecisionResponse';
 export type * from './MemoryProposalStatus';
+export type * from './MemorySearchQuery';
 export type * from './MemorySearchResponse';
 export type * from './ModelSpec';
 export type * from './ModelSwitchKind';

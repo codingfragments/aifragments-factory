@@ -546,6 +546,7 @@ mod tests {
         ArtifactContentResponse::export_all_to(&out_dir).expect("export ArtifactContentResponse");
         MemoryProposalDecisionResponse::export_all_to(&out_dir)
             .expect("export MemoryProposalDecisionResponse");
+        MemorySearchQuery::export_all_to(&out_dir).expect("export MemorySearchQuery");
         MemorySearchResponse::export_all_to(&out_dir).expect("export MemorySearchResponse");
 
         let mut stems = vec![
@@ -595,6 +596,7 @@ mod tests {
             "MemoryProposal",
             "MemoryProposalDecisionResponse",
             "MemoryProposalStatus",
+            "MemorySearchQuery",
             "MemorySearchResponse",
             "ModelSpec",
             "ModelSwitchKind",
