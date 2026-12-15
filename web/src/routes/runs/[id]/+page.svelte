@@ -17,7 +17,8 @@
 	const latestAttempt = $derived(attempts.length > 0 ? attempts[attempts.length - 1] : undefined);
 	const isTerminal = $derived(
 		latestAttempt
-			? (['succeeded', 'failed', 'aborted'] as StageAttemptStatus[]).includes(latestAttempt.status)
+			? latestAttempt.verdict !== null ||
+				(['succeeded', 'failed', 'aborted'] as StageAttemptStatus[]).includes(latestAttempt.status)
 			: true
 	);
 	const gates = $derived(missionStore.snapshot.gates.filter((g) => g.run_id === runId));

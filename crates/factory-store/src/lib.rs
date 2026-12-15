@@ -772,6 +772,74 @@ impl FactoryStore {
         Ok(out)
     }
 
+    /// Atomically attach `mux_handle` after spawn completes and transition `Queued` -> `Running`
+    /// WITHOUT overwriting any lifecycle transition (e.g. `PausedForTakeover` or terminal verdict)
+    /// already ingested by the watcher while spawn was in flight (P0-2).
+    pub fn finalize_stage_launch(
+        &self,
+        run_id: &str,
+        attempt_id: &str,
+        mux_handle: &MuxHandle,
+        started_at_ms: i64,
+    ) -> StoreResult<()> {
+        let mux_json = serde_json::to_string(mux_handle)?;
+        let running_att = encode_enum(&StageAttemptStatus::Running)?;
+        let running_run = encode_enum(&RunStatus::Running)?;
+        self.with_write_tx(|tx| {
+            let affected = tx.execute(
+                "UPDATE stage_attempts
+                 SET mux_handle_json = ?1,
+                     status = CASE WHEN status = 'queued' THEN ?2 ELSE status END
+                 WHERE id = ?3 AND run_id = ?4",
+                params![mux_json, running_att, attempt_id, run_id],
+            )?;
+            if affected == 0 {
+                return Err(StoreError::NotFound {
+                    entity: "stage_attempt",
+                    id: format!("{run_id}/{attempt_id}"),
+                });
+            }
+            tx.execute(
+                "UPDATE runs
+                 SET status = CASE WHEN status = 'queued' THEN ?1 ELSE status END,
+                     updated_at_ms = ?2
+                 WHERE id = ?3",
+                params![running_run, started_at_ms, run_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Return all gate IDs for `run_id` that are either still `pending` or `resolved`
+    /// awaiting `.res.json` delivery (P1-3).
+    pub fn list_outstanding_gate_ids(&self, run_id: &str) -> StoreResult<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM gates
+             WHERE run_id = ?1
+               AND (status = 'pending' OR (status = 'resolved' AND delivered_at_ms IS NULL))
+             ORDER BY created_at_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![run_id], |row| row.get(0))?;
+        collect_rows(rows)
+    }
+
+    /// List persisted telemetry events for a single stage attempt (ordered chronologically).
+    pub fn list_attempt_telemetry_events(
+        &self,
+        attempt_id: &str,
+    ) -> StoreResult<Vec<HarnessEvent>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT event_json FROM telemetry_events WHERE attempt_id = ?1 ORDER BY ts_ms ASC, id ASC",
+        )?;
+        let mut rows = stmt.query(params![attempt_id])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let raw: String = row.get(0)?;
+            out.push(serde_json::from_str(&raw)?);
+        }
+        Ok(out)
+    }
+
     /// Atomically persist a pre-spawn launch intent (`Project` if new, `Repository` if new,
     /// `Requirement`, `Run`, `StageAttempt`) in ONE `IMMEDIATE` transaction without overwriting
     /// existing project policy or conflicting repository paths (P1-6 & P1-8).

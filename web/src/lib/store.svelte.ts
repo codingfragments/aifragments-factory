@@ -100,16 +100,16 @@ export class FactoryMissionStore {
 		this.staticMode = false;
 		this.loading = true;
 		this.lastError = null;
+		// P1-7: Clear static fixture telemetry immediately so demo events never contaminate live backend history.
+		this.runEvents = {};
 		try {
 			const snap = await factoryApi.getState(DEFAULT_API_BASE, signal);
 			if (gen !== this.modeGeneration) {
-				// User switched mode while request was in flight — discard stale result!
 				return;
 			}
 			this.snapshot = snap;
 			this.connected = true;
 			this.subscribeSse(gen);
-			// Resync active run history after subscribing SSE so zero gap events are missed.
 			if (this.activeRunId) {
 				void this.loadRunEvents(this.activeRunId);
 			}
@@ -245,9 +245,13 @@ export class FactoryMissionStore {
 			);
 			return null;
 		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
 		try {
-			const res = await factoryApi.launchStage(payload);
+			const res = await factoryApi.launchStage(payload, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return null;
 			await this.refreshState();
+			if (gen !== this.modeGeneration) return null;
 			this.showNotice(
 				'success',
 				`Launched Pi stage in Rex (${res.attempt_id})`,
@@ -255,6 +259,7 @@ export class FactoryMissionStore {
 			);
 			return res.run_id;
 		} catch (err) {
+			if (gen !== this.modeGeneration) return null;
 			this.showNotice('error', 'Failed to launch stage', String(err));
 			return null;
 		}
@@ -265,10 +270,14 @@ export class FactoryMissionStore {
 			this.showNotice('info', `Demo ${mode} queued`, message ?? 'Simulated in Static Demo Mode.');
 			return;
 		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
 		try {
-			const res = await factoryApi.steerStage(attemptId, mode, message);
+			const res = await factoryApi.steerStage(attemptId, mode, message, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return;
 			this.showNotice('success', `Sent ${mode} (seq ${res.seq})`, message);
 		} catch (err) {
+			if (gen !== this.modeGeneration) return;
 			this.showNotice('error', `Failed to send ${mode}`, String(err));
 		}
 	}
@@ -287,11 +296,16 @@ export class FactoryMissionStore {
 			this.showNotice('success', 'Handed control back to factory (Demo)', note);
 			return;
 		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
 		try {
-			await factoryApi.handbackStage(attemptId, note);
+			await factoryApi.handbackStage(attemptId, note, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return;
 			await this.refreshState();
+			if (gen !== this.modeGeneration) return;
 			this.showNotice('success', 'Handed control back to factory', note);
 		} catch (err) {
+			if (gen !== this.modeGeneration) return;
 			this.showNotice('error', 'Handback failed', String(err));
 		}
 	}
@@ -310,8 +324,11 @@ export class FactoryMissionStore {
 			);
 			return { outcome: 'manual_hint', reason: 'Static demo mode', cli_command: cmd };
 		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
 		try {
-			const outcome = await factoryApi.focusRex(attemptId);
+			const outcome = await factoryApi.focusRex(attemptId, undefined, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return null;
 			if (outcome.outcome === 'focused') {
 				this.showNotice('success', 'Switched Rex to agent pane', `Client: ${outcome.client_id}`);
 			} else if (outcome.outcome === 'manual_hint') {
@@ -321,6 +338,7 @@ export class FactoryMissionStore {
 			}
 			return outcome;
 		} catch (err) {
+			if (gen !== this.modeGeneration) return null;
 			this.showNotice('error', 'Failed to switch Rex pane', String(err));
 			return null;
 		}
@@ -350,12 +368,17 @@ export class FactoryMissionStore {
 			this.showNotice('success', `Resolved gate ${gateId} (Demo)`);
 			return true;
 		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
 		try {
-			await factoryApi.resolveGate(gateId, response);
+			await factoryApi.resolveGate(gateId, response, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return false;
 			await this.refreshState();
+			if (gen !== this.modeGeneration) return false;
 			this.showNotice('success', `Resolved gate ${gateId}`);
 			return true;
 		} catch (err) {
+			if (gen !== this.modeGeneration) return false;
 			this.showNotice('error', 'Failed to resolve gate', String(err));
 			return false;
 		}
@@ -380,12 +403,17 @@ export class FactoryMissionStore {
 			this.showNotice('success', 'Feedback captured locally (Static Demo)', item.title);
 			return item;
 		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
 		try {
-			const created = await factoryApi.createFeedback(input);
+			const created = await factoryApi.createFeedback(input, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return null;
 			await this.refreshState();
+			if (gen !== this.modeGeneration) return null;
 			this.showNotice('success', 'Feedback saved to SQLite', created.title);
 			return created;
 		} catch (err) {
+			if (gen !== this.modeGeneration) return null;
 			this.showNotice('error', 'Failed to save feedback', String(err));
 			return null;
 		}
@@ -397,10 +425,14 @@ export class FactoryMissionStore {
 			if (item) item.status = status;
 			return;
 		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
 		try {
-			await factoryApi.updateFeedbackStatus(id, status);
+			await factoryApi.updateFeedbackStatus(id, status, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return;
 			await this.refreshState();
 		} catch (err) {
+			if (gen !== this.modeGeneration) return;
 			this.showNotice('error', 'Failed to update feedback', String(err));
 		}
 	}

@@ -67,11 +67,13 @@ export const factoryApi = {
 
 	async launchStage(
 		payload: LaunchStageRequest,
-		base = DEFAULT_API_BASE
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
 	): Promise<LaunchStageResponse> {
 		return fetchJson<LaunchStageResponse>(`${base}/api/stages/launch`, {
 			method: 'POST',
-			body: JSON.stringify(payload)
+			body: JSON.stringify(payload),
+			signal
 		});
 	},
 
@@ -79,26 +81,30 @@ export const factoryApi = {
 		attemptId: string,
 		mode: SteerMode,
 		message?: string,
-		base = DEFAULT_API_BASE
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
 	): Promise<CommandAck> {
 		const body: SteerStageRequest = { mode, message: message ?? null };
 		return fetchJson<CommandAck>(`${base}/api/stages/${encodeURIComponent(attemptId)}/steer`, {
 			method: 'POST',
-			body: JSON.stringify(body)
+			body: JSON.stringify(body),
+			signal
 		});
 	},
 
 	async handbackStage(
 		attemptId: string,
 		note?: string,
-		base = DEFAULT_API_BASE
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
 	): Promise<CommandAck> {
 		const body: HandbackRequest = { note: note ?? null };
 		return fetchJson<CommandAck>(
 			`${base}/api/stages/${encodeURIComponent(attemptId)}/handback`,
 			{
 				method: 'POST',
-				body: JSON.stringify(body)
+				body: JSON.stringify(body),
+				signal
 			}
 		);
 	},
@@ -106,14 +112,16 @@ export const factoryApi = {
 	async focusRex(
 		attemptId: string,
 		clientId?: string,
-		base = DEFAULT_API_BASE
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
 	): Promise<FocusOutcome> {
 		const body: FocusRexRequest = { client_id: clientId ?? null };
 		return fetchJson<FocusOutcome>(
 			`${base}/api/stages/${encodeURIComponent(attemptId)}/focus-rex`,
 			{
 				method: 'POST',
-				body: JSON.stringify(body)
+				body: JSON.stringify(body),
+				signal
 			}
 		);
 	},
@@ -121,39 +129,45 @@ export const factoryApi = {
 	async resolveGate(
 		gateId: string,
 		response: JsonValue,
-		base = DEFAULT_API_BASE
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
 	): Promise<ResolveGateResponse> {
 		const body: ResolveGateRequest = { response };
 		return fetchJson<ResolveGateResponse>(
 			`${base}/api/gates/${encodeURIComponent(gateId)}/resolve`,
 			{
 				method: 'POST',
-				body: JSON.stringify(body)
+				body: JSON.stringify(body),
+				signal
 			}
 		);
 	},
 
 	async createFeedback(
 		payload: CreateFeedbackRequest,
-		base = DEFAULT_API_BASE
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
 	): Promise<FeedbackItem> {
 		return fetchJson<FeedbackItem>(`${base}/api/feedback`, {
 			method: 'POST',
-			body: JSON.stringify(payload)
+			body: JSON.stringify(payload),
+			signal
 		});
 	},
 
 	async updateFeedbackStatus(
 		id: string,
 		status: UpdateFeedbackStatusRequest['status'],
-		base = DEFAULT_API_BASE
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
 	): Promise<UpdateFeedbackStatusResponse> {
 		const body: UpdateFeedbackStatusRequest = { status };
 		return fetchJson<UpdateFeedbackStatusResponse>(
 			`${base}/api/feedback/${encodeURIComponent(id)}`,
 			{
 				method: 'PATCH',
-				body: JSON.stringify(body)
+				body: JSON.stringify(body),
+				signal
 			}
 		);
 	}

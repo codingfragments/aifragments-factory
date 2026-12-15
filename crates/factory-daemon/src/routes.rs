@@ -15,7 +15,7 @@ use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult};
-use crate::state::{AppState, is_terminal_attempt_status, validate_safe_id};
+use crate::state::{AppState, is_attempt_completed_or_terminal, validate_safe_id};
 
 pub fn api_router(state: Arc<AppState>) -> Router {
     Router::new()
@@ -324,10 +324,8 @@ async fn post_launch_stage(
             .store
             .lock()
             .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-        attempt_record.mux_handle = Some(mux_handle.clone());
-        attempt_record.status = StageAttemptStatus::Running;
-        store.upsert_stage_attempt(&attempt_record)?;
-        store.update_run_status(&run_id, RunStatus::Running, None, started_ts)?;
+        // P0-2: Atomically attach mux_handle and transition ONLY still-Queued attempts/runs.
+        store.finalize_stage_launch(&run_id, &attempt_id, &mux_handle, started_ts)?;
     }
 
     state.broadcast(DaemonSseEvent::StateUpdated {
@@ -349,10 +347,10 @@ async fn post_steer_stage(
 ) -> ApiResult<Json<CommandAck>> {
     validate_safe_id(&attempt_id, "attempt_id")?;
     let attempt = find_attempt(&state, &attempt_id)?;
-    if is_terminal_attempt_status(attempt.status) {
+    if is_attempt_completed_or_terminal(&attempt) {
         return Err(ApiError::Conflict(format!(
-            "cannot steer terminal stage attempt `{attempt_id}` (status={:?})",
-            attempt.status
+            "cannot steer completed/terminal stage attempt `{attempt_id}` (status={:?}, verdict={:?})",
+            attempt.status, attempt.verdict
         )));
     }
 

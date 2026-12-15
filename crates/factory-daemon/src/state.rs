@@ -124,6 +124,16 @@ impl AppState {
             command,
         };
 
+        // P0-1: Invalidate cached sequence BEFORE delivery so any ambiguous failure
+        // (e.g. written to disk then flush error) forces disk recovery on the next dispatch.
+        {
+            let mut map = self
+                .inbox_seqs
+                .lock()
+                .map_err(|_| ApiError::Internal("inbox_seqs mutex poisoned".into()))?;
+            map.remove(attempt_id);
+        }
+
         self.harness
             .send_command(
                 self.transport.as_ref(),
@@ -271,6 +281,12 @@ pub fn is_terminal_attempt_status(status: StageAttemptStatus) -> bool {
         status,
         StageAttemptStatus::Succeeded | StageAttemptStatus::Failed | StageAttemptStatus::Aborted
     )
+}
+
+/// Returns true when the stage attempt can no longer accept automated steering —
+/// including `StageVerdict::NeedsHuman` where `stageCompleted` is already latched in `factory-bridge.ts` (P1-5).
+pub fn is_attempt_completed_or_terminal(attempt: &StageAttempt) -> bool {
+    is_terminal_attempt_status(attempt.status) || attempt.verdict.is_some()
 }
 
 fn default_builtin_plugins() -> Vec<PluginRecord> {

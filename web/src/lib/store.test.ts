@@ -137,4 +137,95 @@ describe('FactoryMissionStore mode isolation, SSE reconnect resync & static gate
 		expect(run.status).toBe('running');
 		expect(att.status).toBe('running');
 	});
+
+	it('P1-6 & P1-7: connectLive clears static telemetry and mode switch invalidates in-flight launchStage', async () => {
+		const liveSnap = createStaticDemoSnapshot();
+		liveSnap.demo_mode = false;
+		const backendTurn = [
+			{
+				kind: 'turn_ended',
+				turn_index: 4,
+				model: 'anthropic/claude-opus-4-6',
+				input_tokens: 42_800,
+				output_tokens: 6_150,
+				cache_read_tokens: 28_000,
+				cost_usd: 0.41,
+				ts_ms: 1_760_000_037_500
+			}
+		];
+
+		let resolveLaunch!: (resp: Response) => void;
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((input: string) => {
+				if (input.endsWith('/api/state')) {
+					return Promise.resolve(
+						new Response(JSON.stringify(liveSnap), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				if (input.includes('/api/runs/run-atlas-checkout/events')) {
+					return Promise.resolve(
+						new Response(JSON.stringify(backendTurn), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				if (input.endsWith('/api/stages/launch')) {
+					return new Promise<Response>((resolve) => {
+						resolveLaunch = resolve;
+					});
+				}
+				return Promise.resolve(new Response('not found', { status: 404 }));
+			})
+		);
+		vi.stubGlobal('EventSource', FakeEventSource);
+
+		const store = new FactoryMissionStore();
+		// Static Demo initially holds openai/gpt-6.3-astra fixture for run-atlas-checkout
+		expect(store.runEvents['run-atlas-checkout']).toHaveLength(2);
+
+		await store.connectLive();
+		await store.loadRunEvents('run-atlas-checkout');
+		// P1-7: Only backend's 1 event exists — zero static fixture contamination!
+		expect(store.runEvents['run-atlas-checkout']).toHaveLength(1);
+		expect(
+			store.runEvents['run-atlas-checkout'][0].kind === 'turn_ended' &&
+				store.runEvents['run-atlas-checkout'][0].model
+		).toBe('anthropic/claude-opus-4-6');
+
+		// P1-6: Start live launchStage, switch to Static Demo mid-flight -> MUST return null!
+		const launchPromise = store.launchStage({
+			project_name: 'p',
+			repo_path: '/tmp/r',
+			title: 't',
+			prompt: 'p',
+			stage_id: 'discover',
+			persona_id: null,
+			trust_project_pi: null
+		});
+		store.enableStaticDemoMode();
+		resolveLaunch(
+			new Response(
+				JSON.stringify({
+					run_id: 'run-stale-live',
+					attempt_id: 'att-stale',
+					mux_handle: {
+						node_id: 'local',
+						mux_kind: 'rex',
+						session_id: 's',
+						window_id: 'w',
+						block_id: 'b',
+						session_label: 'l'
+					}
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			)
+		);
+		const returnedRunId = await launchPromise;
+		expect(returnedRunId).toBeNull();
+	});
 });

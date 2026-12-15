@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use factory_domain::*;
@@ -9,7 +10,9 @@ use serde::Deserialize;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
-use crate::state::{AppState, is_terminal_attempt_status, validate_safe_id};
+use crate::state::{
+    AppState, is_attempt_completed_or_terminal, is_terminal_attempt_status, validate_safe_id,
+};
 
 #[derive(Debug, Deserialize)]
 struct BridgeGateRequestFile {
@@ -29,10 +32,11 @@ pub fn spawn_stage_watcher(state: Arc<AppState>) -> Option<JoinHandle<()>> {
     }
 
     let handle = tokio::spawn(async move {
-        // Initial startup health probe + reconciliation pass (P0-4, P1-7, P2-17)
+        // Initial startup health probe + reconciliation pass (P0-4, P1-4, P1-7, P2-17)
         if let Ok(health) = state.transport.health_check().await {
             let _ = state.update_local_node_health(health);
         }
+        let _ = reconcile_stranded_launch_intents(&state);
         let _ = reconcile_undelivered_gates(&state).await;
         for attempt_id in list_active_attempt_ids(&state) {
             if let Err(err) = reconcile_stage_dir(&state, &attempt_id, true).await {
@@ -91,6 +95,44 @@ fn list_active_attempt_ids(state: &AppState) -> Vec<String> {
         .filter(|a| !is_terminal_attempt_status(a.status))
         .map(|a| a.id)
         .collect()
+}
+
+/// Mark any interrupted launch intents (`Queued` with no `mux_handle`) on daemon startup
+/// as `NeedsIntervention` so they never remain stranded indefinitely (P1-4).
+pub fn reconcile_stranded_launch_intents(state: &AppState) -> Result<usize, String> {
+    if state.demo_mode {
+        return Ok(0);
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let count = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| "store mutex poisoned".to_string())?;
+        let attempts = store.list_stage_attempts(None).map_err(|e| e.to_string())?;
+        let mut stranded = 0usize;
+        for mut att in attempts {
+            if att.status == StageAttemptStatus::Queued && att.mux_handle.is_none() {
+                att.status = StageAttemptStatus::NeedsIntervention;
+                att.ended_at_ms = Some(now_ms);
+                store
+                    .upsert_stage_attempt(&att)
+                    .map_err(|e| e.to_string())?;
+                store
+                    .update_run_status(&att.run_id, RunStatus::NeedsIntervention, None, now_ms)
+                    .map_err(|e| e.to_string())?;
+                stranded += 1;
+            }
+        }
+        stranded
+    };
+    if count > 0 {
+        state.broadcast(DaemonSseEvent::StateUpdated {
+            reason: "stranded_launch_reconciled".into(),
+            ts_ms: now_ms,
+        });
+    }
+    Ok(count)
 }
 
 /// Repair any resolved gates whose `.res.json` file write failed or was interrupted before crash (P0-4).
@@ -159,23 +201,40 @@ pub async fn reconcile_stage_dir(
         return Ok(0);
     }
 
-    let (attempt, pending_gate_count) = {
+    let (attempt, outstanding_gate_ids, open_prompt_count) = {
         let store = state
             .store
             .lock()
             .map_err(|_| "store mutex poisoned".to_string())?;
         let attempts = store.list_stage_attempts(None).map_err(|e| e.to_string())?;
         let found = attempts.into_iter().find(|a| a.id == attempt_id);
-        let pending = match &found {
-            Some(a) => store
-                .list_gates(true)
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .filter(|g| g.run_id == a.run_id)
-                .count(),
-            None => 0,
+        let (gate_ids, prompts) = match &found {
+            Some(a) => {
+                let ids: BTreeSet<String> = store
+                    .list_outstanding_gate_ids(&a.run_id)
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .collect();
+                let prior_events = store
+                    .list_attempt_telemetry_events(&a.id)
+                    .map_err(|e| e.to_string())?;
+                let mut open_p = 0usize;
+                for pe in &prior_events {
+                    match pe {
+                        HarnessEvent::HumanPromptOpened { .. } => {
+                            open_p = open_p.saturating_add(1);
+                        }
+                        HarnessEvent::HumanPromptClosed { .. } => {
+                            open_p = open_p.saturating_sub(1);
+                        }
+                        _ => {}
+                    }
+                }
+                (ids, open_p)
+            }
+            None => (BTreeSet::new(), 0),
         };
-        (found, pending)
+        (found, gate_ids, prompts)
     };
 
     let Some(mut attempt) = attempt else {
@@ -214,7 +273,12 @@ pub async fn reconcile_stage_dir(
         // Compute lifecycle projection BEFORE entering SQLite transaction, then commit
         // telemetry + offset + attempt status + run status in ONE atomic IMMEDIATE tx (P0-3).
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let projected = project_lifecycle(&attempt, &batch.events, pending_gate_count);
+        let projected = project_lifecycle(
+            &attempt,
+            &batch.events,
+            &outstanding_gate_ids,
+            open_prompt_count,
+        );
         let transition_arg = projected.as_ref().map(|p| EventLifecycleTransition {
             attempt_status: p.attempt_status,
             verdict: p.verdict,
@@ -421,28 +485,30 @@ pub struct ProjectedLifecycle {
     pub run_status: RunStatus,
 }
 
-/// Pure, deterministic lifecycle reducer (P1-5 & P2-15):
-/// - Terminal attempts (`Succeeded`/`Failed`/`Aborted`) are never revived.
+/// Pure, deterministic lifecycle reducer (P1-3, P1-5 & P2-15):
+/// - Completed/terminal attempts (`Succeeded`/`Failed`/`Aborted` or `verdict.is_some()`) are never revived.
 /// - `PausedForTakeover` is authoritative until explicit `HumanTakeoverReleased`.
-/// - Returning to `Running` requires `pending_gate_count == 0` and no open prompt.
+/// - Tracks exact outstanding gate IDs (pending + undelivered) and durable open-prompt count
+///   so cross-batch `GateResolved(A)` never decrements away still-pending gate `B`.
 pub fn project_lifecycle(
     attempt: &StageAttempt,
     events: &[HarnessEvent],
-    initial_pending_gates: usize,
+    initial_outstanding_gate_ids: &BTreeSet<String>,
+    initial_open_prompts: usize,
 ) -> Option<ProjectedLifecycle> {
-    if is_terminal_attempt_status(attempt.status) {
+    if is_attempt_completed_or_terminal(attempt) {
         return None;
     }
 
     let mut status = attempt.status;
     let mut verdict = attempt.verdict;
     let mut ended_at_ms = attempt.ended_at_ms;
-    let mut pending_gates = initial_pending_gates;
-    let mut open_prompts = 0usize;
+    let mut outstanding_gates = initial_outstanding_gate_ids.clone();
+    let mut open_prompts = initial_open_prompts;
     let mut changed = false;
 
     for event in events {
-        if is_terminal_attempt_status(status) {
+        if is_terminal_attempt_status(status) || verdict.is_some() {
             break;
         }
         match event {
@@ -452,7 +518,7 @@ pub fn project_lifecycle(
             }
             HarnessEvent::HumanTakeoverReleased { .. } => {
                 if status == StageAttemptStatus::PausedForTakeover {
-                    status = if pending_gates > 0 || open_prompts > 0 {
+                    status = if !outstanding_gates.is_empty() || open_prompts > 0 {
                         StageAttemptStatus::WaitingForHuman
                     } else {
                         StageAttemptStatus::Running
@@ -460,17 +526,17 @@ pub fn project_lifecycle(
                     changed = true;
                 }
             }
-            HarnessEvent::GateRequested { .. } => {
-                pending_gates = pending_gates.saturating_add(1);
+            HarnessEvent::GateRequested { gate_id, .. } => {
+                outstanding_gates.insert(gate_id.clone());
                 if status != StageAttemptStatus::PausedForTakeover {
                     status = StageAttemptStatus::WaitingForHuman;
                     changed = true;
                 }
             }
-            HarnessEvent::GateResolved { .. } => {
-                pending_gates = pending_gates.saturating_sub(1);
+            HarnessEvent::GateResolved { gate_id, .. } => {
+                outstanding_gates.remove(gate_id);
                 if status == StageAttemptStatus::WaitingForHuman
-                    && pending_gates == 0
+                    && outstanding_gates.is_empty()
                     && open_prompts == 0
                 {
                     status = StageAttemptStatus::Running;
@@ -487,7 +553,7 @@ pub fn project_lifecycle(
             HarnessEvent::HumanPromptClosed { .. } => {
                 open_prompts = open_prompts.saturating_sub(1);
                 if status == StageAttemptStatus::WaitingForHuman
-                    && pending_gates == 0
+                    && outstanding_gates.is_empty()
                     && open_prompts == 0
                 {
                     status = StageAttemptStatus::Running;

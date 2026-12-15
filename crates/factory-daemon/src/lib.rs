@@ -75,6 +75,7 @@ mod tests {
         append_calls: AtomicUsize,
         fail_reads: AtomicBool,
         fail_atomic_writes: AtomicBool,
+        fail_after_append_once: AtomicBool,
     }
 
     impl DelayedOrFailingTransport {
@@ -85,6 +86,7 @@ mod tests {
                 append_calls: AtomicUsize::new(0),
                 fail_reads: AtomicBool::new(false),
                 fail_atomic_writes: AtomicBool::new(false),
+                fail_after_append_once: AtomicBool::new(false),
             }
         }
     }
@@ -147,7 +149,13 @@ mod tests {
             if n == 0 && self.delay_first_append_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(self.delay_first_append_ms)).await;
             }
-            self.inner.append_line(remote, line).await
+            self.inner.append_line(remote, line).await?;
+            if self.fail_after_append_once.swap(false, Ordering::SeqCst) {
+                return Err(TransportError::Io(std::io::Error::other(
+                    "simulated flush failure after write",
+                )));
+            }
+            Ok(())
         }
         async fn read_from_offset(
             &self,
@@ -358,7 +366,36 @@ mod tests {
         assert_eq!(lines[0]["seq"], 1);
         assert_eq!(lines[1]["seq"], 2);
 
-        // P0-2: Cold restart recovers seq=2 and dispatches seq=3
+        // P0-1: Ambiguous append failure (wrote seq=3 to disk, then returned error) MUST invalidate
+        // cached seq so the next dispatch recovers seq=3 from disk and writes seq=4 (never reusing 3!).
+        transport
+            .fail_after_append_once
+            .store(true, Ordering::SeqCst);
+        assert!(
+            state
+                .dispatch_inbox_command(
+                    "att-order-1",
+                    &handle,
+                    HarnessCommand::Steer {
+                        message: "ambiguous".into()
+                    }
+                )
+                .await
+                .is_err()
+        );
+        let seq4 = state
+            .dispatch_inbox_command(
+                "att-order-1",
+                &handle,
+                HarnessCommand::Steer {
+                    message: "after-ambiguous".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(seq4, 4);
+
+        // P0-2: Cold restart recovers seq=4 and dispatches seq=5
         let state_restart = AppState::new(
             FactoryStore::open_in_memory().unwrap(),
             transport.clone(),
@@ -367,11 +404,11 @@ mod tests {
             tmp.clone(),
             false,
         );
-        let seq3 = state_restart
+        let seq5 = state_restart
             .dispatch_inbox_command("att-order-1", &handle, HarnessCommand::Shutdown)
             .await
             .unwrap();
-        assert_eq!(seq3, 3);
+        assert_eq!(seq5, 5);
 
         // P0-2: Transport read error fails closed (does NOT seed seq=0!)
         let state_read_err = AppState::new(
@@ -565,7 +602,7 @@ mod tests {
     }
 
     #[test]
-    fn lifecycle_reducer_handles_simultaneous_gates_and_handback_with_pending_gate() {
+    fn lifecycle_reducer_handles_cross_batch_multi_gates_and_handback_with_pending_gate() {
         let base_attempt = StageAttempt {
             id: "a1".into(),
             run_id: "r1".into(),
@@ -583,7 +620,8 @@ mod tests {
             ended_at_ms: None,
         };
 
-        // Two simultaneous gates; resolving only one keeps status WaitingForHuman
+        // Same-batch two simultaneous gates; resolving only g1 keeps WaitingForHuman
+        let empty = std::collections::BTreeSet::new();
         let p1 = watcher::project_lifecycle(
             &base_attempt,
             &[
@@ -602,12 +640,30 @@ mod tests {
                     ts_ms: 12,
                 },
             ],
+            &empty,
             0,
         )
         .unwrap();
         assert_eq!(p1.attempt_status, StageAttemptStatus::WaitingForHuman);
 
-        // Takeover released while 1 gate is still pending -> WaitingForHuman (not Running!)
+        // P1-3 Cross-batch: SQLite already resolved & delivered g1, leaving only {g2} outstanding;
+        // ingesting late GateResolved(g1) MUST NOT decrement g2 or flip to Running!
+        let mut waiting_att = base_attempt.clone();
+        waiting_att.status = StageAttemptStatus::WaitingForHuman;
+        let mut only_g2 = std::collections::BTreeSet::new();
+        only_g2.insert("g2".to_string());
+        let p_cross = watcher::project_lifecycle(
+            &waiting_att,
+            &[HarnessEvent::GateResolved {
+                gate_id: "g1".into(),
+                ts_ms: 15,
+            }],
+            &only_g2,
+            0,
+        );
+        assert!(p_cross.is_none());
+
+        // Takeover released while g2 is still pending -> WaitingForHuman (not Running!)
         let mut takeover_att = base_attempt.clone();
         takeover_att.status = StageAttemptStatus::PausedForTakeover;
         let p2 = watcher::project_lifecycle(
@@ -616,7 +672,8 @@ mod tests {
                 note: None,
                 ts_ms: 20,
             }],
-            1,
+            &only_g2,
+            0,
         )
         .unwrap();
         assert_eq!(p2.attempt_status, StageAttemptStatus::WaitingForHuman);
@@ -742,6 +799,56 @@ mod tests {
         assert_eq!(resolved.workflow_id, "strict-wf-v2");
         assert_eq!(store.list_runs().unwrap()[0].current_stage, "pr_deploy");
 
+        // P0-2: finalize_stage_launch MUST NOT overwrite an already-ingested PausedForTakeover!
+        let mut att_takeover = att.clone();
+        att_takeover.id = "att-race-1".into();
+        att_takeover.stage_id = "implement".into();
+        att_takeover.status = StageAttemptStatus::PausedForTakeover;
+        att_takeover.mux_handle = None;
+        store.upsert_stage_attempt(&att_takeover).unwrap();
+        store
+            .update_run_status("run-1", RunStatus::PausedForTakeover, None, 3)
+            .unwrap();
+        let attached_handle = MuxHandle {
+            node_id: NodeId::local(),
+            mux_kind: MuxKind::Rex,
+            session_id: "s-race".into(),
+            window_id: "w-race".into(),
+            block_id: "b-race".into(),
+            session_label: "lbl".into(),
+        };
+        store
+            .finalize_stage_launch("run-1", "att-race-1", &attached_handle, 4)
+            .unwrap();
+        let after_finalize = store
+            .list_stage_attempts(Some("run-1"))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == "att-race-1")
+            .unwrap();
+        assert_eq!(after_finalize.status, StageAttemptStatus::PausedForTakeover);
+        assert_eq!(after_finalize.mux_handle, Some(attached_handle));
+
+        // P1-4: Stranded Queued launch intent with no mux_handle is reconciled on startup!
+        let mut att_stranded = att.clone();
+        att_stranded.id = "att-stranded-1".into();
+        att_stranded.stage_id = "test".into();
+        att_stranded.status = StageAttemptStatus::Queued;
+        att_stranded.mux_handle = None;
+        store.upsert_stage_attempt(&att_stranded).unwrap();
+
+        // P1-5: NeedsHuman verdict (status=WaitingForHuman, verdict=Some(NeedsHuman)) blocks steering!
+        let mut att_needs_human = att.clone();
+        att_needs_human.id = "att-needs-human-1".into();
+        att_needs_human.stage_id = "review".into();
+        att_needs_human.status = StageAttemptStatus::WaitingForHuman;
+        att_needs_human.verdict = Some(StageVerdict::NeedsHuman);
+        store.upsert_stage_attempt(&att_needs_human).unwrap();
+
+        store
+            .update_run_status("run-1", RunStatus::Running, None, 5)
+            .unwrap();
+
         // P1-7: Watcher detects exited Rex block via mock runner and marks NeedsIntervention!
         struct ExitedRexRunner;
         #[async_trait]
@@ -773,14 +880,40 @@ mod tests {
             std::env::temp_dir().join("factory-daemon-exited-mux"),
             false,
         );
+        assert_eq!(
+            watcher::reconcile_stranded_launch_intents(&state).unwrap(),
+            1
+        );
         watcher::reconcile_stage_dir(&state, "att-pr-deploy-1", true)
             .await
             .unwrap();
+
+        // Verify NeedsHuman attempt rejects steering with 409 Conflict
+        let app = build_app(state.clone());
+        let nh_steer = app
+            .oneshot(
+                Request::post("/api/stages/att-needs-human-1/steer")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"mode":"steer","message":"nope"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(nh_steer.status(), StatusCode::CONFLICT);
+
         let snap = state.store.lock().unwrap().load_snapshot(false).unwrap();
-        assert_eq!(
-            snap.stage_attempts[0].status,
-            StageAttemptStatus::NeedsIntervention
-        );
+        let pr_att = snap
+            .stage_attempts
+            .iter()
+            .find(|a| a.id == "att-pr-deploy-1")
+            .unwrap();
+        let stranded_att = snap
+            .stage_attempts
+            .iter()
+            .find(|a| a.id == "att-stranded-1")
+            .unwrap();
+        assert_eq!(pr_att.status, StageAttemptStatus::NeedsIntervention);
+        assert_eq!(stranded_att.status, StageAttemptStatus::NeedsIntervention);
         assert_eq!(snap.runs[0].status, RunStatus::NeedsIntervention);
     }
 }
