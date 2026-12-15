@@ -1,0 +1,535 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use async_trait::async_trait;
+use factory_domain::{
+    HarnessCommandEnvelope, HarnessTier, McpAllowlist, ModelSpec, MuxHandle, SpawnSpec,
+    StageLaunchConfig, ThinkingLevel,
+};
+use factory_mux::MultiplexerAdapter;
+use factory_transport::NodeTransport;
+use serde::Serialize;
+
+use crate::{HarnessAdapter, HarnessError, HarnessResult, PreparedLaunch, validate_safe_rel_path};
+
+/// Embedded canonical source of the bundled Pi Factory Bridge extension (`factory-bridge.ts`).
+pub const PI_BRIDGE_SOURCE: &str =
+    include_str!("../../../extensions/pi-factory-bridge/factory-bridge.ts");
+
+/// Tier-1 `HarnessAdapter` driving Always-Interactive `pi.dev` inside Rex via `factory-bridge.ts`.
+pub struct PiHarnessAdapter {
+    binary: String,
+    host_agent_dir: Option<PathBuf>,
+}
+
+impl Default for PiHarnessAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PiHarnessAdapter {
+    pub fn new() -> Self {
+        let host_agent_dir = std::env::var_os("PI_CODING_AGENT_DIR")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".pi").join("agent"))
+            });
+        Self {
+            binary: "pi".to_string(),
+            host_agent_dir,
+        }
+    }
+
+    pub fn with_binary(mut self, binary: impl Into<String>) -> Self {
+        self.binary = binary.into();
+        self
+    }
+
+    pub fn with_host_agent_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.host_agent_dir = dir;
+        self
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct StageEnvJson<'a> {
+    stage_run_id: &'a str,
+    models: &'a [ModelSpec],
+    max_transient_errors_before_failover: u32,
+    stage_budget_cap_usd: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
+struct PiMcpJson {
+    #[serde(rename = "mcpServers")]
+    mcp_servers: BTreeMap<String, PiMcpServerEntry>,
+}
+
+#[derive(Debug, Serialize)]
+struct PiMcpServerEntry {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    args: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    env: BTreeMap<String, String>,
+}
+
+fn build_pi_mcp_json(allowlist: &McpAllowlist) -> PiMcpJson {
+    let mut mcp_servers = BTreeMap::new();
+    for srv in &allowlist.servers {
+        let mut env = BTreeMap::new();
+        for var_name in &srv.env_passthrough {
+            // Reference worker env via Pi's `${VAR}` placeholder — never materialize secret values.
+            env.insert(var_name.clone(), format!("${{{var_name}}}"));
+        }
+        mcp_servers.insert(
+            srv.name.clone(),
+            PiMcpServerEntry {
+                command: srv.command.clone(),
+                args: srv.args.clone(),
+                url: srv.url.clone(),
+                env,
+            },
+        );
+    }
+    PiMcpJson { mcp_servers }
+}
+
+fn thinking_level_flag(level: ThinkingLevel) -> &'static str {
+    match level {
+        ThinkingLevel::Off => "off",
+        ThinkingLevel::Minimal => "minimal",
+        ThinkingLevel::Low => "low",
+        ThinkingLevel::Medium => "medium",
+        ThinkingLevel::High => "high",
+        ThinkingLevel::Xhigh => "xhigh",
+        ThinkingLevel::Max => "max",
+    }
+}
+
+#[async_trait]
+impl HarnessAdapter for PiHarnessAdapter {
+    fn id(&self) -> &'static str {
+        "pi"
+    }
+
+    fn tier(&self) -> HarnessTier {
+        HarnessTier::Structured
+    }
+
+    async fn prepare_env(
+        &self,
+        transport: &dyn NodeTransport,
+        cfg: &StageLaunchConfig,
+        memory_slice_markdown: &str,
+    ) -> HarnessResult<PreparedLaunch> {
+        cfg.workspace.validate()?;
+        if cfg.persona.models.is_empty() {
+            return Err(HarnessError::NoModelsConfigured(cfg.persona.id.clone()));
+        }
+
+        let stage_dir = Path::new(&cfg.stage_dir);
+        let agent_dir = stage_dir.join("pi-agent");
+        let session_dir = stage_dir.join("session");
+        let gates_dir = stage_dir.join("gates");
+        let artifacts_dir = stage_dir.join("artifacts");
+
+        transport.ensure_dir(&agent_dir).await?;
+        transport.ensure_dir(&session_dir).await?;
+        transport.ensure_dir(&gates_dir).await?;
+        transport.ensure_dir(&artifacts_dir).await?;
+
+        // Symlink host auth.json & models.json (never copy OAuth tokens!).
+        if let Some(host_dir) = &self.host_agent_dir {
+            for file in ["auth.json", "models.json"] {
+                let host_file = host_dir.join(file);
+                if transport.path_exists(&host_file).await? {
+                    transport
+                        .ensure_symlink(&host_file, &agent_dir.join(file))
+                        .await?;
+                }
+            }
+        }
+
+        // Write isolated opt-in mcp.json strictly from the 3-layer resolved allowlist.
+        let mcp_enabled = !cfg.persona.mcp_allowlist.is_empty();
+        if mcp_enabled {
+            let mcp_json =
+                serde_json::to_vec_pretty(&build_pi_mcp_json(&cfg.persona.mcp_allowlist))?;
+            transport
+                .write_file_atomic(&agent_dir.join("mcp.json"), &mcp_json)
+                .await?;
+        }
+
+        // Materialize bundled factory-bridge.ts if not already staged in the bundle.
+        let bridge_path = Path::new(&cfg.bundle_dir)
+            .join("extensions")
+            .join("factory-bridge.ts");
+        if !transport.path_exists(&bridge_path).await? {
+            transport
+                .write_file_atomic(&bridge_path, PI_BRIDGE_SOURCE.as_bytes())
+                .await?;
+        }
+
+        // Write non-secret stage.env.json for factory-bridge.ts.
+        let effective_budget = cfg.budget_cap_usd.or(cfg.persona.stage_budget_cap_usd);
+        let stage_env = StageEnvJson {
+            stage_run_id: &cfg.stage_run_id,
+            models: &cfg.persona.models,
+            max_transient_errors_before_failover: cfg.persona.max_transient_errors_before_failover,
+            stage_budget_cap_usd: effective_budget,
+        };
+        transport
+            .write_file_atomic(
+                &stage_dir.join("stage.env.json"),
+                &serde_json::to_vec_pretty(&stage_env)?,
+            )
+            .await?;
+
+        // Write initial stage prompt & combined Persona + Memory system prompt appendix.
+        transport
+            .write_file_atomic(
+                &stage_dir.join("stage-prompt.md"),
+                cfg.initial_prompt.as_bytes(),
+            )
+            .await?;
+
+        let system_prompt_path = stage_dir.join("persona-memory.md");
+        let mut combined = String::new();
+        combined.push_str("# Persona Instructions\n\n");
+        combined.push_str(&cfg.persona.system_instructions);
+        combined.push_str("\n\n");
+        if !memory_slice_markdown.trim().is_empty() {
+            combined.push_str("# Factory Memory Slice\n\n");
+            combined.push_str(memory_slice_markdown);
+            combined.push('\n');
+        }
+        transport
+            .write_file_atomic(&system_prompt_path, combined.as_bytes())
+            .await?;
+
+        Ok(PreparedLaunch {
+            agent_dir: agent_dir.to_string_lossy().into_owned(),
+            session_dir: session_dir.to_string_lossy().into_owned(),
+            system_prompt_file: system_prompt_path.to_string_lossy().into_owned(),
+            mcp_enabled,
+            bridge_extension_path: bridge_path.to_string_lossy().into_owned(),
+        })
+    }
+
+    fn build_spawn_spec(
+        &self,
+        cfg: &StageLaunchConfig,
+        prepared: &PreparedLaunch,
+        session_label: &str,
+        window_label: &str,
+    ) -> HarnessResult<SpawnSpec> {
+        cfg.workspace.validate()?;
+        let primary = cfg
+            .persona
+            .primary_model()
+            .ok_or_else(|| HarnessError::NoModelsConfigured(cfg.persona.id.clone()))?;
+
+        let mut command = vec![
+            self.binary.clone(),
+            "--agent-dir".into(),
+            prepared.agent_dir.clone(),
+            "--session-dir".into(),
+            prepared.session_dir.clone(),
+            "--session-id".into(),
+            cfg.session_id.clone(),
+            "--model".into(),
+            primary.qualified_id(),
+            "--thinking".into(),
+            thinking_level_flag(primary.thinking).into(),
+            "--name".into(),
+            format!("{session_label}/{window_label}"),
+            "--no-extensions".into(),
+            "-e".into(),
+            prepared.bridge_extension_path.clone(),
+        ];
+
+        for ext in &cfg.persona.extensions {
+            if ext == "factory-bridge.ts" {
+                continue;
+            }
+            validate_safe_rel_path(ext)?;
+            command.push("-e".into());
+            command.push(
+                Path::new(&cfg.bundle_dir)
+                    .join("extensions")
+                    .join(ext)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+
+        command.push("--no-skills".into());
+        for skill in &cfg.persona.skills {
+            validate_safe_rel_path(skill)?;
+            command.push("--skill".into());
+            command.push(
+                Path::new(&cfg.bundle_dir)
+                    .join("skills")
+                    .join(skill)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+
+        if !prepared.mcp_enabled {
+            command.push("--no-mcp".into());
+        }
+
+        command.push("--append-system-prompt".into());
+        command.push(prepared.system_prompt_file.clone());
+
+        if cfg.trust_project_pi {
+            command.push("--approve".into());
+        } else {
+            command.push("--no-approve".into());
+        }
+
+        let mut env = BTreeMap::new();
+        env.insert("FACTORY_STAGE_DIR".into(), cfg.stage_dir.clone());
+
+        Ok(SpawnSpec {
+            session_label: session_label.to_string(),
+            window_label: window_label.to_string(),
+            block_label: format!("pi-{}", cfg.persona.id),
+            cwd: cfg.workspace.active_cwd.clone(),
+            command,
+            env,
+            keep_open: true,
+        })
+    }
+
+    async fn send_command(
+        &self,
+        transport: &dyn NodeTransport,
+        _mux: &dyn MultiplexerAdapter,
+        _handle: &MuxHandle,
+        stage_dir: &Path,
+        envelope: &HarnessCommandEnvelope,
+    ) -> HarnessResult<()> {
+        if !envelope.has_valid_seq() {
+            return Err(HarnessError::InvalidCommandSeq { seq: envelope.seq });
+        }
+        let line = serde_json::to_string(envelope)?;
+        transport
+            .append_line(&stage_dir.join("inbox.jsonl"), &line)
+            .await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use factory_domain::*;
+    use factory_transport::LocalTransport;
+
+    fn sample_config(dir: &Path, mcp_allowlist: McpAllowlist, trust: bool) -> StageLaunchConfig {
+        let ws = RequirementWorkspace::new(
+            dir.join("work/p1/req-1").to_string_lossy(),
+            vec![RepoWorktree {
+                repo_id: "r1".into(),
+                slug: "factory".into(),
+                path: dir
+                    .join("work/p1/req-1/repos/factory")
+                    .to_string_lossy()
+                    .into(),
+                branch: "factory/req-1".into(),
+                base_ref: "main".into(),
+            }],
+        )
+        .unwrap();
+
+        StageLaunchConfig {
+            stage_run_id: "stage-run-1".into(),
+            workspace: ws,
+            bundle_dir: dir.join("bundle").to_string_lossy().into(),
+            stage_dir: dir.join("stage").to_string_lossy().into(),
+            session_id: "sess-01".into(),
+            persona: ResolvedPersona {
+                id: "staff-architect".into(),
+                name: "Staff Architect".into(),
+                role: "Plan".into(),
+                system_instructions: "Plan cleanly.".into(),
+                models: vec![
+                    ModelSpec {
+                        provider: "anthropic".into(),
+                        id: "claude-opus-4-6".into(),
+                        thinking: ThinkingLevel::High,
+                    },
+                    ModelSpec {
+                        provider: "openai".into(),
+                        id: "gpt-6.3-astra".into(),
+                        thinking: ThinkingLevel::High,
+                    },
+                ],
+                max_transient_errors_before_failover: 2,
+                stage_budget_cap_usd: Some(3.0),
+                skills: vec!["grill-me".into()],
+                extensions: vec!["factory-bridge.ts".into(), "extra-check.ts".into()],
+                mcp_allowlist,
+            },
+            initial_prompt: "Draft the plan.".into(),
+            budget_cap_usd: None,
+            trust_project_pi: trust,
+        }
+    }
+
+    #[tokio::test]
+    async fn pi_adapter_symlinks_auth_enforces_no_mcp_and_no_approve_by_default() {
+        let tmp =
+            std::env::temp_dir().join(format!("aifragments-harness-pi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let host_agent = tmp.join("host-pi-agent");
+        std::fs::create_dir_all(&host_agent).unwrap();
+        std::fs::write(
+            host_agent.join("auth.json"),
+            r#"{"openai":{"type":"oauth"}}"#,
+        )
+        .unwrap();
+
+        let transport = LocalTransport::local();
+        let adapter = PiHarnessAdapter::new().with_host_agent_dir(Some(host_agent.clone()));
+        let cfg = sample_config(&tmp, McpAllowlist::default(), false);
+
+        let prepared = adapter
+            .prepare_env(&transport, &cfg, "## Layer 0\nStay vendor-neutral.")
+            .await
+            .expect("prepare env");
+
+        // Verify auth.json is a real symlink, not a copy
+        let linked_auth = Path::new(&prepared.agent_dir).join("auth.json");
+        let meta = std::fs::symlink_metadata(&linked_auth).unwrap();
+        assert!(meta.file_type().is_symlink());
+        assert_eq!(
+            std::fs::read_link(&linked_auth).unwrap(),
+            host_agent.join("auth.json")
+        );
+
+        // Verify mcp.json was NOT created and --no-mcp + --no-approve are set
+        assert!(!prepared.mcp_enabled);
+        assert!(!Path::new(&prepared.agent_dir).join("mcp.json").exists());
+
+        let spec = adapter
+            .build_spawn_spec(&cfg, &prepared, "proj-req-1", "02-plan")
+            .expect("build spawn spec");
+        assert!(spec.command.contains(&"--no-mcp".to_string()));
+        assert!(spec.command.contains(&"--no-approve".to_string()));
+        assert!(spec.command.contains(&"--no-extensions".to_string()));
+        assert!(spec.command.contains(&"--no-skills".to_string()));
+        assert_eq!(
+            spec.env.get("FACTORY_STAGE_DIR").map(String::as_str),
+            Some(cfg.stage_dir.as_str())
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn pi_adapter_writes_opt_in_mcp_json_and_blocks_traversal_skill_paths() {
+        let tmp =
+            std::env::temp_dir().join(format!("aifragments-harness-pi-mcp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let allowlist = McpAllowlist {
+            servers: vec![McpServerSpec {
+                name: "docs".into(),
+                command: Some("docs-mcp".into()),
+                args: vec!["--stdio".into()],
+                url: None,
+                env_passthrough: vec!["DOCS_TOKEN".into()],
+            }],
+        };
+        let transport = LocalTransport::local();
+        let adapter = PiHarnessAdapter::new().with_host_agent_dir(None);
+        let mut cfg = sample_config(&tmp, allowlist, true);
+
+        let prepared = adapter.prepare_env(&transport, &cfg, "").await.unwrap();
+        assert!(prepared.mcp_enabled);
+        let mcp_raw =
+            std::fs::read_to_string(Path::new(&prepared.agent_dir).join("mcp.json")).unwrap();
+        assert!(mcp_raw.contains("${DOCS_TOKEN}"));
+
+        // Verify send_command appends JSONL to inbox.jsonl and rejects seq=0
+        let dummy_handle = MuxHandle {
+            node_id: NodeId::local(),
+            mux_kind: MuxKind::Rex,
+            session_id: "s".into(),
+            window_id: "w".into(),
+            block_id: "b".into(),
+            session_label: "l".into(),
+        };
+        let dummy_mux = factory_mux::RexAdapter::local();
+        let bad_env = HarnessCommandEnvelope {
+            seq: 0,
+            cmd_id: "c0".into(),
+            command: HarnessCommand::Shutdown,
+        };
+        assert!(matches!(
+            adapter
+                .send_command(
+                    &transport,
+                    &dummy_mux,
+                    &dummy_handle,
+                    Path::new(&cfg.stage_dir),
+                    &bad_env
+                )
+                .await,
+            Err(HarnessError::InvalidCommandSeq { seq: 0 })
+        ));
+        let good_env = HarnessCommandEnvelope {
+            seq: 1,
+            cmd_id: "c1".into(),
+            command: HarnessCommand::Steer {
+                message: "Focus on tests.".into(),
+            },
+        };
+        adapter
+            .send_command(
+                &transport,
+                &dummy_mux,
+                &dummy_handle,
+                Path::new(&cfg.stage_dir),
+                &good_env,
+            )
+            .await
+            .unwrap();
+        let inbox = std::fs::read_to_string(Path::new(&cfg.stage_dir).join("inbox.jsonl")).unwrap();
+        assert!(inbox.contains("Focus on tests."));
+
+        let spec = adapter
+            .build_spawn_spec(&cfg, &prepared, "p", "plan")
+            .unwrap();
+        assert!(!spec.command.contains(&"--no-mcp".to_string()));
+        assert!(spec.command.contains(&"--approve".to_string()));
+
+        // Path traversal in skill name rejected
+        cfg.persona.skills.push("../evil".into());
+        assert!(matches!(
+            adapter.build_spawn_spec(&cfg, &prepared, "p", "plan"),
+            Err(HarnessError::InvalidResourcePath(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn decode_lf_harness_events_skips_partial_and_records_malformed_lines() {
+        let good = serde_json::to_string(&HarnessEvent::AgentStarted { ts_ms: 42 }).unwrap();
+        let raw = format!("{good}\nnot-json\n{{\"kind\":\"partial\"");
+        let batch = crate::decode_lf_harness_events(raw.as_bytes());
+        assert_eq!(batch.events.len(), 1);
+        assert_eq!(batch.malformed_lines, vec!["not-json"]);
+        assert_eq!(batch.consumed_bytes, good.len() + 1 + "not-json".len() + 1);
+    }
+}
