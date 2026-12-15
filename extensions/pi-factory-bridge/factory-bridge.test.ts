@@ -531,11 +531,35 @@ describe("factory-bridge runtime invariants", () => {
     expect(
       readEvents(stageDir).some((e) => e.kind === "error" && e.code === "cursor_corrupt_fail_closed")
     ).toBe(true);
-    // Corrupt cursor preserved untouched for operator forensics
+    // Corrupt cursor preserved untouched for operator forensics, and /factory-resume MUST refuse
     expect(fs.readFileSync(path.join(stageDir, "bridge-cursor.json"), "utf8")).toBe(
       "{corrupt-json!!!"
     );
+    await h.commands.get("factory-resume")!.handler("force", h.ctx);
+    const completeBlocked = await h.tools
+      .get("factory_complete_stage")!
+      .execute("c", { verdict: "pass", summary: "blocked" }, undefined, undefined, h.ctx);
+    expect(completeBlocked.content[0].text).toContain("Human Takeover");
     await h.fire("session_shutdown", {});
+
+    // Empty `{}` cursor object must ALSO fail schema validation & fail closed
+    const stageEmptyObj = createStageDir({
+      stage_run_id: "st-empty-cursor",
+      models: [{ provider: "anthropic", id: "claude-sonnet-4-6", thinking: "high" }],
+      max_transient_errors_before_failover: 1,
+      stage_budget_cap_usd: null,
+    });
+    fs.writeFileSync(path.join(stageEmptyObj, "bridge-cursor.json"), "{}");
+    process.env.FACTORY_STAGE_DIR = stageEmptyObj;
+    const hEmpty = new MockPiHarness();
+    factoryBridgeExtension(hEmpty.api() as never);
+    await hEmpty.fire("session_start", {});
+    expect(
+      readEvents(stageEmptyObj).some(
+        (e) => e.kind === "error" && e.code === "cursor_corrupt_fail_closed"
+      )
+    ).toBe(true);
+    await hEmpty.fire("session_shutdown", {});
   });
 
   test("P0: interactive takeover during in-flight failover stops further candidates and abort", async () => {
@@ -608,6 +632,78 @@ describe("factory-bridge runtime invariants", () => {
       readEvents(stageDir).some((e) => e.kind === "stage_completed" && e.summary === "recovered")
     ).toBe(true);
     await h1.fire("session_shutdown", {});
+
+    // Second crash window: stage_completed already written to events.jsonl, pendingCompletion not yet cleared
+    const stageDup = createStageDir({
+      stage_run_id: "st-reconcile-dedupe",
+      models: [{ provider: "anthropic", id: "claude-sonnet-4-6", thinking: "high" }],
+      max_transient_errors_before_failover: 1,
+      stage_budget_cap_usd: null,
+    });
+    fs.writeFileSync(
+      path.join(stageDup, "events.jsonl"),
+      `${JSON.stringify({ kind: "stage_completed", verdict: "pass", summary: "already-sent", ts_ms: 999 })}\n`
+    );
+    fs.writeFileSync(
+      path.join(stageDup, "bridge-cursor.json"),
+      JSON.stringify({
+        inboxOffset: 0,
+        lastProcessedSeq: 0,
+        initialPromptSent: true,
+        takeoverActive: false,
+        stageCompleted: false,
+        completedVerdict: null,
+        pendingCompletion: { verdict: "pass", summary: "already-sent", ts_ms: 999 },
+        cumulativeCostUsd: 0,
+        budgetExhausted: false,
+        modelIndex: 0,
+        failoverExhausted: false,
+      })
+    );
+    process.env.FACTORY_STAGE_DIR = stageDup;
+    const hDup = new MockPiHarness();
+    factoryBridgeExtension(hDup.api() as never);
+    await hDup.fire("session_start", {});
+    expect(readEvents(stageDup).filter((e) => e.kind === "stage_completed")).toHaveLength(1);
+    await hDup.fire("session_shutdown", {});
+
+    // Threshold=1: single 429 + same-turn timeout error MUST switch only ONCE (to gpt-6.3-astra, NOT gemini!)
+    const stageThresh1 = createStageDir({
+      stage_run_id: "st-thresh1",
+      models: [
+        { provider: "anthropic", id: "claude-sonnet-4-6", thinking: "high" },
+        { provider: "openai", id: "gpt-6.3-astra", thinking: "high" },
+        { provider: "google", id: "gemini-2.5-pro", thinking: "medium" },
+      ],
+      max_transient_errors_before_failover: 1,
+      stage_budget_cap_usd: 1.0,
+      fallback_rates: {
+        "*": { input_per_million: 100.0, output_per_million: 100.0 },
+      },
+    });
+    process.env.FACTORY_STAGE_DIR = stageThresh1;
+    const hT1 = new MockPiHarness();
+    factoryBridgeExtension(hT1.api() as never);
+    await hT1.fire("session_start", {});
+    await hT1.fire("turn_start", {});
+    await hT1.fire("after_provider_response", { status: 429 });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(hT1.currentModel.id).toBe("gpt-6.3-astra");
+    // Same turn ends with error + billable usage (0.50 USD) -> must NOT failover again, AND must count fallback cost!
+    await hT1.fire("turn_end", {
+      turnIndex: 1,
+      outcome: "error",
+      message: {
+        stopReason: "error",
+        errorMessage: "request timed out",
+        usage: { input: 5_000, output: 0 }, // 0.50 USD at 100/M
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(hT1.currentModel.id).toBe("gpt-6.3-astra");
+    const turnEvt = readEvents(stageThresh1).find((e) => e.kind === "turn_ended");
+    expect(turnEvt?.cost_usd).toBeCloseTo(0.5, 4);
+    await hT1.fire("session_shutdown", {});
 
     // Fresh stage: verify 1 HTTP 429 + turn_end error does NOT double-count to threshold=2
     const stage2 = createStageDir({

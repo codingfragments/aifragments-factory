@@ -246,7 +246,7 @@ export function validateAskQuestion(q: AskQuestionInput, requireOptions: boolean
 
 function loadCursorFile(
   filePath: string
-): { cursor: Partial<PersistedCursor> | null; corruptError: string | null } {
+): { cursor: PersistedCursor | null; corruptError: string | null } {
   let raw: string;
   try {
     raw = fs.readFileSync(filePath, "utf8");
@@ -257,15 +257,72 @@ function loadCursorFile(
     }
     return { cursor: null, corruptError: `unreadable cursor file: ${String(err)}` };
   }
+  let parsed: unknown;
   try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-      return { cursor: null, corruptError: "cursor JSON root is not an object" };
-    }
-    return { cursor: parsed as Partial<PersistedCursor>, corruptError: null };
+    parsed = JSON.parse(raw) as unknown;
   } catch (err) {
     return { cursor: null, corruptError: `malformed cursor JSON: ${String(err)}` };
   }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return { cursor: null, corruptError: "cursor JSON root is not an object" };
+  }
+  const obj = parsed as Record<string, unknown>;
+  const isNonNegInt = (v: unknown): v is number =>
+    typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= MAX_SAFE_JS_INT;
+  const isNonNegNum = (v: unknown): v is number =>
+    typeof v === "number" && Number.isFinite(v) && v >= 0;
+  const isValidPending = (v: unknown): v is PendingCompletion | null => {
+    if (v === null) return true;
+    if (typeof v !== "object" || Array.isArray(v)) return false;
+    const p = v as Record<string, unknown>;
+    return (
+      typeof p.verdict === "string" &&
+      typeof p.summary === "string" &&
+      typeof p.ts_ms === "number" &&
+      Number.isFinite(p.ts_ms)
+    );
+  };
+
+  if (
+    !isNonNegInt(obj.inboxOffset) ||
+    !isNonNegInt(obj.lastProcessedSeq) ||
+    typeof obj.initialPromptSent !== "boolean" ||
+    typeof obj.takeoverActive !== "boolean" ||
+    typeof obj.stageCompleted !== "boolean" ||
+    (obj.completedVerdict !== null && typeof obj.completedVerdict !== "string") ||
+    !isValidPending(obj.pendingCompletion) ||
+    !isNonNegNum(obj.cumulativeCostUsd) ||
+    typeof obj.budgetExhausted !== "boolean" ||
+    !isNonNegInt(obj.modelIndex) ||
+    typeof obj.failoverExhausted !== "boolean"
+  ) {
+    return {
+      cursor: null,
+      corruptError: "cursor JSON failed strict schema validation (missing or invalid fields)",
+    };
+  }
+
+  return { cursor: obj as unknown as PersistedCursor, corruptError: null };
+}
+
+function eventsFileHasStageCompleted(eventsPath: string): boolean {
+  if (!fs.existsSync(eventsPath)) return false;
+  try {
+    const raw = fs.readFileSync(eventsPath, "utf8");
+    for (const line of raw.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const rec = JSON.parse(trimmed) as { kind?: string };
+        if (rec.kind === "stage_completed") return true;
+      } catch {
+        // ignore malformed lines
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
 }
 
 function looksLikeTransientNetworkError(message: string): boolean {
@@ -665,7 +722,6 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
         if (ok) {
           state.modelIndex = candidateIdx;
           state.transientErrors = 0;
-          state.turnHadHttpTransientError = false;
           pi.setThinkingLevel(nextSpec.thinking);
           persistCursor();
           return;
@@ -833,15 +889,17 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
       return;
     }
 
-    // Reconcile any persisted pending completion verdict that crashed before events.jsonl append.
+    // Reconcile any persisted pending completion verdict without duplicating already-published events.
     if (state.pendingCompletion && !state.stageCompleted) {
       const pending = state.pendingCompletion;
-      emit({
-        kind: "stage_completed",
-        verdict: pending.verdict,
-        summary: pending.summary,
-        ts_ms: pending.ts_ms,
-      });
+      if (!eventsFileHasStageCompleted(state.eventsPath)) {
+        emit({
+          kind: "stage_completed",
+          verdict: pending.verdict,
+          summary: pending.summary,
+          ts_ms: pending.ts_ms,
+        });
+      }
       state.stageCompleted = true;
       state.completedVerdict = pending.verdict;
       state.pendingCompletion = null;
@@ -1013,10 +1071,11 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
     let turnCost: number | null =
       typeof usage?.cost?.total === "number" ? usage.cost.total : null;
 
-    // P1-9: Use configured fallback rates when provider omits `usage.cost.total`,
-    // and fail closed on ANY non-error turn under a budget cap when cost cannot be computed
-    // (even when `usage` is absent).
-    if (turnCost === null && !isErrorTurn) {
+    // P1-9: Apply fallback pricing whenever billable usage is present (including error turns),
+    // and fail closed on any capped turn where cost cannot be computed.
+    const hasBillableUsage =
+      usage !== undefined && (inputTokens > 0 || outputTokens > 0 || cacheReadTokens > 0);
+    if (turnCost === null && (hasBillableUsage || !isErrorTurn)) {
       const rate =
         state.config.fallback_rates?.[state.lastModelQualified] ??
         state.config.fallback_rates?.["*"];
@@ -1146,6 +1205,13 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
     description:
       "Release Human Takeover Lease and hand stage control back to aifragments-factory",
     handler: async (args, ctx) => {
+      if (state.cursorCorrupt) {
+        ctx.ui.notify(
+          "Cannot release takeover while bridge-cursor.json is corrupt; repair and reload first.",
+          "error"
+        );
+        return;
+      }
       const note = typeof args === "string" && args.trim().length > 0 ? args.trim() : null;
       state.takeoverActive = false;
       persistCursor();
