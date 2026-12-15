@@ -79,6 +79,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cli.demo,
     );
     state.ensure_live_defaults()?;
+    // Reconcile stranded Queued launch intents synchronously BEFORE accepting HTTP requests
+    // so a fresh launch arriving during startup is never misclassified as stranded.
+    watcher::reconcile_stranded_launch_intents(&state)
+        .map_err(|e| std::io::Error::other(format!("startup reconciliation failed: {e}")))?;
 
     let _watcher = watcher::spawn_stage_watcher(state.clone());
     let app = build_app(state);

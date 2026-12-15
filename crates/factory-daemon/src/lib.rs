@@ -678,6 +678,45 @@ mod tests {
         .unwrap();
         assert_eq!(p2.attempt_status, StageAttemptStatus::WaitingForHuman);
         assert_eq!(p2.run_status, RunStatus::WaitingForHuman);
+
+        // NeedsHuman verdict still honors HumanTakeoverStarted & HumanTakeoverReleased without
+        // clearing verdict or reviving automation to Running!
+        let mut nh_att = base_attempt.clone();
+        nh_att.status = StageAttemptStatus::WaitingForHuman;
+        nh_att.verdict = Some(StageVerdict::NeedsHuman);
+        let p_nh_takeover = watcher::project_lifecycle(
+            &nh_att,
+            &[HarnessEvent::HumanTakeoverStarted {
+                trigger: "rex_pane_keyboard_input".into(),
+                ts_ms: 30,
+            }],
+            &empty,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            p_nh_takeover.attempt_status,
+            StageAttemptStatus::PausedForTakeover
+        );
+        assert_eq!(p_nh_takeover.verdict, Some(StageVerdict::NeedsHuman));
+
+        nh_att.status = StageAttemptStatus::PausedForTakeover;
+        let p_nh_release = watcher::project_lifecycle(
+            &nh_att,
+            &[HarnessEvent::HumanTakeoverReleased {
+                note: Some("checked".into()),
+                ts_ms: 40,
+            }],
+            &empty,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            p_nh_release.attempt_status,
+            StageAttemptStatus::WaitingForHuman
+        );
+        assert_eq!(p_nh_release.run_status, RunStatus::WaitingForHuman);
+        assert_eq!(p_nh_release.verdict, Some(StageVerdict::NeedsHuman));
     }
 
     #[tokio::test]
@@ -884,6 +923,33 @@ mod tests {
             watcher::reconcile_stranded_launch_intents(&state).unwrap(),
             1
         );
+        // Verify a fresh Queued launch arriving AFTER synchronous startup reconciliation is NOT
+        // misclassified as stranded by the background watcher task!
+        let mut att_fresh_queued = att.clone();
+        att_fresh_queued.id = "att-fresh-queued-1".into();
+        att_fresh_queued.stage_id = "discover".into();
+        att_fresh_queued.status = StageAttemptStatus::Queued;
+        att_fresh_queued.mux_handle = None;
+        state
+            .store
+            .lock()
+            .unwrap()
+            .upsert_stage_attempt(&att_fresh_queued)
+            .unwrap();
+        watcher::reconcile_stage_dir(&state, "att-fresh-queued-1", true)
+            .await
+            .unwrap();
+        let fresh_after = state
+            .store
+            .lock()
+            .unwrap()
+            .list_stage_attempts(Some("run-1"))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == "att-fresh-queued-1")
+            .unwrap();
+        assert_eq!(fresh_after.status, StageAttemptStatus::Queued);
+
         watcher::reconcile_stage_dir(&state, "att-pr-deploy-1", true)
             .await
             .unwrap();

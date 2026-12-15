@@ -10,9 +10,7 @@ use serde::Deserialize;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
-use crate::state::{
-    AppState, is_attempt_completed_or_terminal, is_terminal_attempt_status, validate_safe_id,
-};
+use crate::state::{AppState, is_terminal_attempt_status, validate_safe_id};
 
 #[derive(Debug, Deserialize)]
 struct BridgeGateRequestFile {
@@ -32,11 +30,11 @@ pub fn spawn_stage_watcher(state: Arc<AppState>) -> Option<JoinHandle<()>> {
     }
 
     let handle = tokio::spawn(async move {
-        // Initial startup health probe + reconciliation pass (P0-4, P1-4, P1-7, P2-17)
+        // Initial startup health probe + active reconciliation pass (stranded intents are reconciled
+        // synchronously in main.rs BEFORE accepting HTTP requests so fresh launches are never misclassified).
         if let Ok(health) = state.transport.health_check().await {
             let _ = state.update_local_node_health(health);
         }
-        let _ = reconcile_stranded_launch_intents(&state);
         let _ = reconcile_undelivered_gates(&state).await;
         for attempt_id in list_active_attempt_ids(&state) {
             if let Err(err) = reconcile_stage_dir(&state, &attempt_id, true).await {
@@ -486,17 +484,18 @@ pub struct ProjectedLifecycle {
 }
 
 /// Pure, deterministic lifecycle reducer (P1-3, P1-5 & P2-15):
-/// - Completed/terminal attempts (`Succeeded`/`Failed`/`Aborted` or `verdict.is_some()`) are never revived.
+/// - Terminal attempts (`Succeeded`/`Failed`/`Aborted`) are never revived.
+/// - `NeedsHuman` verdicts keep steering disabled while still honoring `HumanTakeoverStarted`
+///   (`-> PausedForTakeover`) and `HumanTakeoverReleased` (`-> WaitingForHuman`, preserving verdict).
 /// - `PausedForTakeover` is authoritative until explicit `HumanTakeoverReleased`.
-/// - Tracks exact outstanding gate IDs (pending + undelivered) and durable open-prompt count
-///   so cross-batch `GateResolved(A)` never decrements away still-pending gate `B`.
+/// - Tracks exact outstanding gate IDs (pending + undelivered) and durable open-prompt count.
 pub fn project_lifecycle(
     attempt: &StageAttempt,
     events: &[HarnessEvent],
     initial_outstanding_gate_ids: &BTreeSet<String>,
     initial_open_prompts: usize,
 ) -> Option<ProjectedLifecycle> {
-    if is_attempt_completed_or_terminal(attempt) {
+    if is_terminal_attempt_status(attempt.status) {
         return None;
     }
 
@@ -508,7 +507,28 @@ pub fn project_lifecycle(
     let mut changed = false;
 
     for event in events {
-        if is_terminal_attempt_status(status) || verdict.is_some() {
+        if is_terminal_attempt_status(status) {
+            break;
+        }
+        // After a `NeedsHuman` completion verdict, only human takeover/release transitions apply
+        // (preserving verdict and never reviving automated execution to `Running`).
+        if verdict == Some(StageVerdict::NeedsHuman) {
+            match event {
+                HarnessEvent::HumanTakeoverStarted { .. } => {
+                    status = StageAttemptStatus::PausedForTakeover;
+                    changed = true;
+                }
+                HarnessEvent::HumanTakeoverReleased { .. }
+                    if status == StageAttemptStatus::PausedForTakeover =>
+                {
+                    status = StageAttemptStatus::WaitingForHuman;
+                    changed = true;
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if verdict.is_some() {
             break;
         }
         match event {
