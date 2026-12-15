@@ -302,7 +302,11 @@ struct RexClientInfo {
 
 fn stderr_indicates_not_found(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
-    lower.contains("not found")
+    let rex_target_missing = (lower.contains("block target")
+        || lower.contains("session target")
+        || lower.contains("window target"))
+        && lower.contains("not found");
+    rex_target_missing
         || lower.contains("no such block")
         || lower.contains("no such session")
         || lower.contains("unknown block")
@@ -797,6 +801,12 @@ mod tests {
                 stdout: String::new(),
                 stderr: "ssh: connect to host devbox port 22: Connection timed out".into(),
             },
+            // Generic "not found" (e.g. missing remote binary) MUST NOT be misclassified as Missing block
+            RunnerOutput {
+                exit_code: 127,
+                stdout: String::new(),
+                stderr: "sh: rex: command not found".into(),
+            },
         ]);
         let adapter = RexAdapter::new(NodeId::local(), None, runner);
         let handle = MuxHandle {
@@ -823,6 +833,10 @@ mod tests {
         assert!(matches!(
             adapter.block_status(&handle).await,
             Err(MuxError::CommandFailed { exit_code: 255, .. })
+        ));
+        assert!(matches!(
+            adapter.block_status(&handle).await,
+            Err(MuxError::CommandFailed { exit_code: 127, .. })
         ));
     }
 

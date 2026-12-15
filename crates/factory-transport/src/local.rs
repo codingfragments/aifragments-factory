@@ -508,6 +508,13 @@ fn sync_dir_in_place_no_symlinks(src: &Path, dst: &Path) -> TransportResult<()> 
             }
             sync_dir_in_place_no_symlinks(&src_path, &dst_path)?;
         } else {
+            if let Ok(existing) = std::fs::symlink_metadata(&dst_path) {
+                if existing.file_type().is_symlink() {
+                    std::fs::remove_file(&dst_path)?;
+                } else if existing.is_dir() {
+                    std::fs::remove_dir_all(&dst_path)?;
+                }
+            }
             let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
             let tmp = temp_sibling_path(&dst_path, "sync", seq);
             std::fs::copy(&src_path, &tmp)?;
@@ -753,12 +760,37 @@ mod tests {
             "v1"
         );
 
-        // In-place update replaces content cleanly
+        // In-place update replaces content cleanly, including dir <-> file transitions
         std::fs::write(src_dir.join("plan.md"), "v2").unwrap();
+        std::fs::create_dir_all(src_dir.join("entry")).unwrap();
+        std::fs::write(src_dir.join("entry/nested.txt"), "inside-dir").unwrap();
         transport.push_path(&src_dir, &dst_dir).await.unwrap();
         assert_eq!(
             std::fs::read_to_string(dst_dir.join("plan.md")).unwrap(),
             "v2"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dst_dir.join("entry/nested.txt")).unwrap(),
+            "inside-dir"
+        );
+
+        // Flip directory -> regular file
+        std::fs::remove_dir_all(src_dir.join("entry")).unwrap();
+        std::fs::write(src_dir.join("entry"), "now-a-file").unwrap();
+        transport.push_path(&src_dir, &dst_dir).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dst_dir.join("entry")).unwrap(),
+            "now-a-file"
+        );
+
+        // Flip regular file -> directory
+        std::fs::remove_file(src_dir.join("entry")).unwrap();
+        std::fs::create_dir_all(src_dir.join("entry")).unwrap();
+        std::fs::write(src_dir.join("entry/again.txt"), "dir-again").unwrap();
+        transport.push_path(&src_dir, &dst_dir).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dst_dir.join("entry/again.txt")).unwrap(),
+            "dir-again"
         );
 
         // Adding a symlink inside source tree MUST be rejected without copying target

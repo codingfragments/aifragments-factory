@@ -16,10 +16,21 @@ use crate::{HarnessAdapter, HarnessError, HarnessResult, PreparedLaunch, validat
 pub const PI_BRIDGE_SOURCE: &str =
     include_str!("../../../extensions/pi-factory-bridge/factory-bridge.ts");
 
+/// Fallback token pricing (USD per 1M tokens) serialized into `stage.env.json`
+/// so budget-capped stages can compute spend when a provider omits `usage.cost.total`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FallbackRateSpec {
+    pub input_per_million: f64,
+    pub output_per_million: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_read_per_million: Option<f64>,
+}
+
 /// Tier-1 `HarnessAdapter` driving Always-Interactive `pi.dev` inside Rex via `factory-bridge.ts`.
 pub struct PiHarnessAdapter {
     binary: String,
     host_agent_dir: Option<PathBuf>,
+    fallback_rates: BTreeMap<String, FallbackRateSpec>,
 }
 
 impl Default for PiHarnessAdapter {
@@ -38,6 +49,7 @@ impl PiHarnessAdapter {
         Self {
             binary: "pi".to_string(),
             host_agent_dir,
+            fallback_rates: BTreeMap::new(),
         }
     }
 
@@ -50,6 +62,11 @@ impl PiHarnessAdapter {
         self.host_agent_dir = dir;
         self
     }
+
+    pub fn with_fallback_rates(mut self, rates: BTreeMap<String, FallbackRateSpec>) -> Self {
+        self.fallback_rates = rates;
+        self
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -58,6 +75,8 @@ struct StageEnvJson<'a> {
     models: &'a [ModelSpec],
     max_transient_errors_before_failover: u32,
     stage_budget_cap_usd: Option<f64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    fallback_rates: &'a BTreeMap<String, FallbackRateSpec>,
 }
 
 #[derive(Debug, Serialize)]
@@ -180,13 +199,14 @@ impl HarnessAdapter for PiHarnessAdapter {
             staged
         };
 
-        // Write non-secret stage.env.json for factory-bridge.ts.
+        // Write non-secret stage.env.json for factory-bridge.ts (including fallback_rates).
         let effective_budget = cfg.budget_cap_usd.or(cfg.persona.stage_budget_cap_usd);
         let stage_env = StageEnvJson {
             stage_run_id: &cfg.stage_run_id,
             models: &cfg.persona.models,
             max_transient_errors_before_failover: cfg.persona.max_transient_errors_before_failover,
             stage_budget_cap_usd: effective_budget,
+            fallback_rates: &self.fallback_rates,
         };
         transport
             .write_file_atomic(
@@ -403,13 +423,31 @@ mod tests {
         .unwrap();
 
         let transport = LocalTransport::local();
-        let adapter = PiHarnessAdapter::new().with_host_agent_dir(Some(host_agent.clone()));
+        let mut rates = BTreeMap::new();
+        rates.insert(
+            "anthropic/claude-opus-4-6".into(),
+            FallbackRateSpec {
+                input_per_million: 15.0,
+                output_per_million: 75.0,
+                cache_read_per_million: Some(1.5),
+            },
+        );
+        let adapter = PiHarnessAdapter::new()
+            .with_host_agent_dir(Some(host_agent.clone()))
+            .with_fallback_rates(rates);
         let cfg = sample_config(&tmp, McpAllowlist::default(), false);
 
         let prepared = adapter
             .prepare_env(&transport, &cfg, "## Layer 0\nStay vendor-neutral.")
             .await
             .expect("prepare env");
+
+        // Verify fallback_rates serialized into stage.env.json and immutable bundle_dir untouched
+        let stage_env_raw =
+            std::fs::read_to_string(Path::new(&cfg.stage_dir).join("stage.env.json")).unwrap();
+        assert!(stage_env_raw.contains("fallback_rates"));
+        assert!(stage_env_raw.contains("15.0"));
+        assert!(!Path::new(&cfg.bundle_dir).exists());
 
         // Verify auth.json is a real symlink, not a copy
         let linked_auth = Path::new(&prepared.agent_dir).join("auth.json");

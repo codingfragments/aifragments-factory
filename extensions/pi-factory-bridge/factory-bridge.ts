@@ -38,6 +38,12 @@ interface InboxEnvelope {
   note?: string | null;
 }
 
+interface PendingCompletion {
+  verdict: string;
+  summary: string;
+  ts_ms: number;
+}
+
 interface PersistedCursor {
   inboxOffset: number;
   lastProcessedSeq: number;
@@ -45,6 +51,7 @@ interface PersistedCursor {
   takeoverActive: boolean;
   stageCompleted: boolean;
   completedVerdict: string | null;
+  pendingCompletion: PendingCompletion | null;
   cumulativeCostUsd: number;
   budgetExhausted: boolean;
   modelIndex: number;
@@ -60,15 +67,19 @@ interface BridgeState {
   promptPath: string;
   cursorPath: string;
   config: StageEnvConfig;
+  cursorCorrupt: boolean;
+  cursorLoadError: string | null;
   inboxOffset: number;
   lastProcessedSeq: number;
   initialPromptSent: boolean;
   takeoverActive: boolean;
   stageCompleted: boolean;
   completedVerdict: string | null;
+  pendingCompletion: PendingCompletion | null;
   settlementNudgeCount: number;
   modelIndex: number;
   transientErrors: number;
+  turnHadHttpTransientError: boolean;
   failoverInProgress: boolean;
   failoverExhausted: boolean;
   cumulativeCostUsd: number;
@@ -233,6 +244,30 @@ export function validateAskQuestion(q: AskQuestionInput, requireOptions: boolean
   }
 }
 
+function loadCursorFile(
+  filePath: string
+): { cursor: Partial<PersistedCursor> | null; corruptError: string | null } {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(filePath, "utf8");
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") {
+      return { cursor: null, corruptError: null };
+    }
+    return { cursor: null, corruptError: `unreadable cursor file: ${String(err)}` };
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return { cursor: null, corruptError: "cursor JSON root is not an object" };
+    }
+    return { cursor: parsed as Partial<PersistedCursor>, corruptError: null };
+  } catch (err) {
+    return { cursor: null, corruptError: `malformed cursor JSON: ${String(err)}` };
+  }
+}
+
 function looksLikeTransientNetworkError(message: string): boolean {
   const lower = message.toLowerCase();
   return (
@@ -241,13 +276,9 @@ function looksLikeTransientNetworkError(message: string): boolean {
     lower.includes("etimedout") ||
     lower.includes("econnreset") ||
     lower.includes("econnrefused") ||
-    lower.includes("network") ||
-    lower.includes("429") ||
-    lower.includes("rate limit") ||
-    lower.includes("overloaded") ||
-    lower.includes("502") ||
-    lower.includes("503") ||
-    lower.includes("504")
+    lower.includes("socket hang up") ||
+    lower.includes("fetch failed") ||
+    lower.includes("network")
   );
 }
 
@@ -268,7 +299,7 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
   };
 
   const cursorPath = path.join(stageDir, "bridge-cursor.json");
-  const savedCursor = readJsonFile<Partial<PersistedCursor>>(cursorPath);
+  const { cursor: savedCursor, corruptError } = loadCursorFile(cursorPath);
 
   const initialModelIndex =
     typeof savedCursor?.modelIndex === "number" &&
@@ -286,15 +317,20 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
     promptPath: path.join(stageDir, "stage-prompt.md"),
     cursorPath,
     config,
+    cursorCorrupt: corruptError !== null,
+    cursorLoadError: corruptError,
     inboxOffset: savedCursor?.inboxOffset ?? 0,
     lastProcessedSeq: savedCursor?.lastProcessedSeq ?? 0,
     initialPromptSent: savedCursor?.initialPromptSent ?? false,
-    takeoverActive: savedCursor?.takeoverActive ?? false,
+    // Fail closed if persisted cursor is corrupt/unreadable so takeover/completion/budget state is never lost.
+    takeoverActive: corruptError !== null ? true : (savedCursor?.takeoverActive ?? false),
     stageCompleted: savedCursor?.stageCompleted ?? false,
     completedVerdict: savedCursor?.completedVerdict ?? null,
+    pendingCompletion: savedCursor?.pendingCompletion ?? null,
     settlementNudgeCount: 0,
     modelIndex: initialModelIndex,
     transientErrors: 0,
+    turnHadHttpTransientError: false,
     failoverInProgress: false,
     failoverExhausted: savedCursor?.failoverExhausted ?? false,
     cumulativeCostUsd: savedCursor?.cumulativeCostUsd ?? 0,
@@ -316,6 +352,10 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
   }
 
   function persistCursor(): void {
+    if (state.cursorCorrupt) {
+      // Never overwrite a corrupt cursor file automatically.
+      return;
+    }
     const payload: PersistedCursor = {
       inboxOffset: state.inboxOffset,
       lastProcessedSeq: state.lastProcessedSeq,
@@ -323,6 +363,7 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
       takeoverActive: state.takeoverActive,
       stageCompleted: state.stageCompleted,
       completedVerdict: state.completedVerdict,
+      pendingCompletion: state.pendingCompletion,
       cumulativeCostUsd: state.cumulativeCostUsd,
       budgetExhausted: state.budgetExhausted,
       modelIndex: state.modelIndex,
@@ -378,6 +419,9 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
   }
 
   async function drainInboxOnce(ctx: ExtensionContext): Promise<void> {
+    if (state.cursorCorrupt) {
+      return;
+    }
     if (!fs.existsSync(state.inboxPath)) {
       return;
     }
@@ -577,20 +621,28 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
     }
   }
 
-  // P1-10: Serialized model failover advancing index only after confirmed `pi.setModel` success.
+  // P1-10 & P0: Serialized model failover rechecking Human Takeover Lease after every await.
   async function attemptModelFailover(ctx: ExtensionContext, reasonTag: string): Promise<void> {
     if (
       state.failoverInProgress ||
       state.failoverExhausted ||
       state.takeoverActive ||
       state.stageCompleted ||
-      state.budgetExhausted
+      state.budgetExhausted ||
+      state.cursorCorrupt
     ) {
       return;
     }
     state.failoverInProgress = true;
     try {
-      for (let candidateIdx = state.modelIndex + 1; candidateIdx < state.config.models.length; candidateIdx += 1) {
+      for (
+        let candidateIdx = state.modelIndex + 1;
+        candidateIdx < state.config.models.length;
+        candidateIdx += 1
+      ) {
+        if (state.takeoverActive || state.stageCompleted || state.budgetExhausted) {
+          return;
+        }
         const nextSpec = state.config.models[candidateIdx];
         const found = ctx.modelRegistry.find(nextSpec.provider, nextSpec.id);
         if (!found) {
@@ -604,9 +656,16 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
         } catch {
           ok = false;
         }
+        // Recheck takeover lease immediately after awaiting setModel.
+        if (state.takeoverActive || state.stageCompleted || state.budgetExhausted) {
+          state.pendingModelSwitchKind = null;
+          state.pendingModelSwitchReason = null;
+          return;
+        }
         if (ok) {
           state.modelIndex = candidateIdx;
           state.transientErrors = 0;
+          state.turnHadHttpTransientError = false;
           pi.setThinkingLevel(nextSpec.thinking);
           persistCursor();
           return;
@@ -615,6 +674,9 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
         state.pendingModelSwitchReason = null;
       }
 
+      if (state.takeoverActive || state.stageCompleted || state.budgetExhausted) {
+        return;
+      }
       state.failoverExhausted = true;
       persistCursor();
       emit({
@@ -758,6 +820,34 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
       model: state.lastModelQualified,
       ts_ms: nowMs(),
     });
+
+    if (state.cursorCorrupt) {
+      emit({
+        kind: "error",
+        code: "cursor_corrupt_fail_closed",
+        message: `Persisted bridge cursor could not be loaded (${state.cursorLoadError}); failing closed under Human Takeover Lease.`,
+        retryable: false,
+        ts_ms: nowMs(),
+      });
+      updateStatusBanner(ctx, "FAIL-CLOSED: CORRUPT CURSOR");
+      return;
+    }
+
+    // Reconcile any persisted pending completion verdict that crashed before events.jsonl append.
+    if (state.pendingCompletion && !state.stageCompleted) {
+      const pending = state.pendingCompletion;
+      emit({
+        kind: "stage_completed",
+        verdict: pending.verdict,
+        summary: pending.summary,
+        ts_ms: pending.ts_ms,
+      });
+      state.stageCompleted = true;
+      state.completedVerdict = pending.verdict;
+      state.pendingCompletion = null;
+      persistCursor();
+    }
+
     updateStatusBanner(ctx);
 
     try {
@@ -793,7 +883,12 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
   });
 
   pi.on("agent_start", async () => {
+    state.turnHadHttpTransientError = false;
     emit({ kind: "agent_started", ts_ms: nowMs() });
+  });
+
+  pi.on("turn_start", async () => {
+    state.turnHadHttpTransientError = false;
   });
 
   pi.on("input", async (event, ctx) => {
@@ -887,6 +982,7 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
       return;
     }
     if (status === 429 || status >= 500) {
+      state.turnHadHttpTransientError = true;
       recordTransientFailure(ctx, `provider_http_${status}`);
     } else if (status >= 200 && status < 300) {
       state.transientErrors = 0;
@@ -908,6 +1004,7 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
         };
       };
     };
+    const isErrorTurn = e.outcome === "error" || e.message?.stopReason === "error";
     const usage = e.message?.usage;
     const inputTokens = usage?.input ?? 0;
     const outputTokens = usage?.output ?? 0;
@@ -917,12 +1014,13 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
       typeof usage?.cost?.total === "number" ? usage.cost.total : null;
 
     // P1-9: Use configured fallback rates when provider omits `usage.cost.total`,
-    // or fail closed on budget-capped stages when spend cannot be computed.
-    if (turnCost === null && (inputTokens > 0 || outputTokens > 0 || cacheReadTokens > 0)) {
+    // and fail closed on ANY non-error turn under a budget cap when cost cannot be computed
+    // (even when `usage` is absent).
+    if (turnCost === null && !isErrorTurn) {
       const rate =
         state.config.fallback_rates?.[state.lastModelQualified] ??
         state.config.fallback_rates?.["*"];
-      if (rate) {
+      if (rate && usage !== undefined) {
         turnCost =
           (inputTokens / 1_000_000) * rate.input_per_million +
           (outputTokens / 1_000_000) * rate.output_per_million +
@@ -943,11 +1041,12 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
         emit({
           kind: "error",
           code: "budget_accounting_unavailable",
-          message: `Budget cap is set (${state.config.stage_budget_cap_usd.toFixed(2)} USD) but provider omitted cost and no fallback_rates configured for ${state.lastModelQualified}`,
+          message: `Budget cap is set (${state.config.stage_budget_cap_usd.toFixed(2)} USD) but turn omitted usage/cost and no fallback rate could be computed for ${state.lastModelQualified}`,
           retryable: false,
           ts_ms: nowMs(),
         });
         updateStatusBanner(ctx);
+        state.turnHadHttpTransientError = false;
         ctx.abort();
         return;
       }
@@ -969,13 +1068,11 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
       ts_ms: nowMs(),
     });
 
-    // P1-10: Network/timeout errors without HTTP status in after_provider_response.
+    // P1-10: Network/timeout errors ONLY when after_provider_response did NOT already count this turn.
     const errMsg = e.message?.errorMessage ?? "";
-    if (
-      (e.outcome === "error" || e.message?.stopReason === "error") &&
-      errMsg &&
-      looksLikeTransientNetworkError(errMsg)
-    ) {
+    const alreadyCountedHttp = state.turnHadHttpTransientError;
+    state.turnHadHttpTransientError = false;
+    if (isErrorTurn && !alreadyCountedHttp && errMsg && looksLikeTransientNetworkError(errMsg)) {
       recordTransientFailure(ctx, "provider_network_error");
     }
 
@@ -1276,7 +1373,12 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
       const absTarget = safeRelativeArtifactPath(state.artifactsDir, params.name);
       writeFileAtomic(absTarget, params.content);
       const sha256 = createHash("sha256").update(params.content, "utf8").digest("hex");
-      const relPath = path.relative(state.stageDir, absTarget).replaceAll("\\", "/");
+      // Derive rel_path against canonicalized artifacts root (never mixing /tmp vs /private/tmp).
+      const realArtifactsRoot = fs.realpathSync(state.artifactsDir);
+      const relWithinArtifacts = path
+        .relative(realArtifactsRoot, absTarget)
+        .replaceAll("\\", "/");
+      const relPath = `artifacts/${relWithinArtifacts}`;
       emit({
         kind: "artifact_emitted",
         name: params.name,
@@ -1321,21 +1423,43 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
           details: { blocked_by_takeover: true },
         };
       }
-      // P1-8: Enforce single durable terminal verdict & stop automated stage loop.
+      // P1-9: Enforce budget latch consistently on terminal completion.
+      if (state.budgetExhausted) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "Stage budget cap was reached; cannot complete stage until human intervention.",
+            },
+          ],
+          details: { blocked_by_budget: true },
+        };
+      }
+      // P1-8: Enforce single durable terminal verdict with crash-recoverable pending publication.
       if (state.stageCompleted) {
         throw new Error(
           `Stage already completed with verdict=${state.completedVerdict}; duplicate completion rejected.`
         );
       }
-      state.stageCompleted = true;
-      state.completedVerdict = params.verdict;
+      const ts = nowMs();
+      state.pendingCompletion = {
+        verdict: params.verdict,
+        summary: params.summary,
+        ts_ms: ts,
+      };
       persistCursor();
+
       emit({
         kind: "stage_completed",
         verdict: params.verdict,
         summary: params.summary,
-        ts_ms: nowMs(),
+        ts_ms: ts,
       });
+
+      state.stageCompleted = true;
+      state.completedVerdict = params.verdict;
+      state.pendingCompletion = null;
+      persistCursor();
       updateStatusBanner(ctx);
       ctx.abort();
       return {

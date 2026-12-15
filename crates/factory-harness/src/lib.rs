@@ -13,7 +13,7 @@ use factory_mux::MultiplexerAdapter;
 use factory_transport::NodeTransport;
 
 pub use error::{HarnessError, HarnessResult};
-pub use pi::{PI_BRIDGE_SOURCE, PiHarnessAdapter};
+pub use pi::{FallbackRateSpec, PI_BRIDGE_SOURCE, PiHarnessAdapter};
 pub use pty::GenericPtyHarnessAdapter;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

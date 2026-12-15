@@ -50,6 +50,7 @@ class MockPiHarness {
     { provider: "google", id: "gemini-2.5-pro" },
   ];
   failSetModelFor = new Set<string>();
+  setModelHook: ((model: MockModel) => Promise<void>) | null = null;
   throwOnSendMessageFor = new Set<string>();
   thinkingLevels: string[] = [];
   currentModel: MockModel = { provider: "anthropic", id: "claude-sonnet-4-6" };
@@ -103,6 +104,9 @@ class MockPiHarness {
         this.sentUserMessages.push({ content, options });
       },
       setModel: async (model: MockModel) => {
+        if (this.setModelHook) {
+          await this.setModelHook(model);
+        }
         const q = `${model.provider}/${model.id}`;
         if (this.failSetModelFor.has(q)) {
           return false;
@@ -377,7 +381,8 @@ describe("factory-bridge runtime invariants", () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(h.currentModel.id).toBe("gpt-6.3-astra");
 
-    // Next: network timeout on turn_end advances to gemini-2.5-pro
+    // Next: network timeout on turn 2 advances to gemini-2.5-pro
+    await h.fire("turn_start", {});
     await h.fire("turn_end", {
       turnIndex: 2,
       outcome: "error",
@@ -502,5 +507,145 @@ describe("factory-bridge runtime invariants", () => {
     expect(resolvedCount).toBe(1);
 
     await h.fire("session_shutdown", {});
+  });
+
+  test("P0: corrupt bridge-cursor.json fails closed and refuses to overwrite or shut down", async () => {
+    const stageDir = createStageDir({
+      stage_run_id: "st-corrupt",
+      models: [{ provider: "anthropic", id: "claude-sonnet-4-6", thinking: "high" }],
+      max_transient_errors_before_failover: 1,
+      stage_budget_cap_usd: null,
+    });
+    fs.writeFileSync(path.join(stageDir, "bridge-cursor.json"), "{corrupt-json!!!");
+    fs.writeFileSync(
+      path.join(stageDir, "inbox.jsonl"),
+      `${JSON.stringify({ seq: 1, cmd_id: "s1", type: "shutdown" })}\n`
+    );
+
+    process.env.FACTORY_STAGE_DIR = stageDir;
+    const h = new MockPiHarness();
+    factoryBridgeExtension(h.api() as never);
+    await h.fire("session_start", {});
+
+    expect(h.shutdownCount).toBe(0);
+    expect(
+      readEvents(stageDir).some((e) => e.kind === "error" && e.code === "cursor_corrupt_fail_closed")
+    ).toBe(true);
+    // Corrupt cursor preserved untouched for operator forensics
+    expect(fs.readFileSync(path.join(stageDir, "bridge-cursor.json"), "utf8")).toBe(
+      "{corrupt-json!!!"
+    );
+    await h.fire("session_shutdown", {});
+  });
+
+  test("P0: interactive takeover during in-flight failover stops further candidates and abort", async () => {
+    const stageDir = createStageDir({
+      stage_run_id: "st-inflight",
+      models: [
+        { provider: "anthropic", id: "claude-sonnet-4-6", thinking: "high" },
+        { provider: "openai", id: "gpt-6.3-astra", thinking: "high" },
+        { provider: "google", id: "gemini-2.5-pro", thinking: "medium" },
+      ],
+      max_transient_errors_before_failover: 1,
+      stage_budget_cap_usd: null,
+    });
+    process.env.FACTORY_STAGE_DIR = stageDir;
+
+    const h = new MockPiHarness();
+    h.failSetModelFor.add("openai/gpt-6.3-astra");
+    let attemptedModels: string[] = [];
+    h.setModelHook = async (model) => {
+      attemptedModels.push(`${model.provider}/${model.id}`);
+      // Human takes over while first candidate switch is in flight
+      await h.fire("input", { source: "interactive", text: "Hold on" });
+    };
+    factoryBridgeExtension(h.api() as never);
+    await h.fire("session_start", {});
+
+    await h.fire("after_provider_response", { status: 429 });
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Must NOT try gemini-2.5-pro or call ctx.abort() after takeover arrived!
+    expect(attemptedModels).toEqual(["openai/gpt-6.3-astra"]);
+    expect(h.abortedCount).toBe(0);
+    await h.fire("session_shutdown", {});
+  });
+
+  test("P1: pending completion reconciles on reload, single 429 is not double-counted, and missing usage fails closed", async () => {
+    const stageDir = createStageDir({
+      stage_run_id: "st-reconcile",
+      models: [
+        { provider: "anthropic", id: "claude-sonnet-4-6", thinking: "high" },
+        { provider: "openai", id: "gpt-6.3-astra", thinking: "high" },
+      ],
+      max_transient_errors_before_failover: 2,
+      stage_budget_cap_usd: 2.0,
+    });
+
+    // Simulate crash after writing pendingCompletion before events.jsonl append
+    fs.writeFileSync(
+      path.join(stageDir, "bridge-cursor.json"),
+      JSON.stringify({
+        inboxOffset: 0,
+        lastProcessedSeq: 0,
+        initialPromptSent: true,
+        takeoverActive: false,
+        stageCompleted: false,
+        completedVerdict: null,
+        pendingCompletion: { verdict: "pass", summary: "recovered", ts_ms: 12345 },
+        cumulativeCostUsd: 0,
+        budgetExhausted: false,
+        modelIndex: 0,
+        failoverExhausted: false,
+      })
+    );
+
+    process.env.FACTORY_STAGE_DIR = stageDir;
+    const h1 = new MockPiHarness();
+    factoryBridgeExtension(h1.api() as never);
+    await h1.fire("session_start", {});
+    expect(
+      readEvents(stageDir).some((e) => e.kind === "stage_completed" && e.summary === "recovered")
+    ).toBe(true);
+    await h1.fire("session_shutdown", {});
+
+    // Fresh stage: verify 1 HTTP 429 + turn_end error does NOT double-count to threshold=2
+    const stage2 = createStageDir({
+      stage_run_id: "st-dedupe",
+      models: [
+        { provider: "anthropic", id: "claude-sonnet-4-6", thinking: "high" },
+        { provider: "openai", id: "gpt-6.3-astra", thinking: "high" },
+      ],
+      max_transient_errors_before_failover: 2,
+      stage_budget_cap_usd: 2.0,
+    });
+    process.env.FACTORY_STAGE_DIR = stage2;
+    const h2 = new MockPiHarness();
+    factoryBridgeExtension(h2.api() as never);
+    await h2.fire("session_start", {});
+    await h2.fire("turn_start", {});
+    await h2.fire("after_provider_response", { status: 429 });
+    await h2.fire("turn_end", {
+      turnIndex: 1,
+      outcome: "error",
+      message: { stopReason: "error", errorMessage: "HTTP 429 rate limit timeout" },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(h2.currentModel.id).toBe("claude-sonnet-4-6"); // threshold=2, only 1 error counted!
+
+    // Non-error turn with absent usage under budget cap MUST fail closed and block completion
+    await h2.fire("turn_start", {});
+    await h2.fire("turn_end", { turnIndex: 2, outcome: "completed", message: {} });
+    expect(h2.abortedCount).toBe(1);
+    expect(
+      readEvents(stage2).some(
+        (e) => e.kind === "error" && e.code === "budget_accounting_unavailable"
+      )
+    ).toBe(true);
+    const completeRes = await h2.tools
+      .get("factory_complete_stage")!
+      .execute("c", { verdict: "pass", summary: "try" }, undefined, undefined, h2.ctx);
+    expect(completeRes.content[0].text).toContain("budget cap");
+    await h2.fire("session_shutdown", {});
   });
 });
