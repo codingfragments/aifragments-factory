@@ -50,7 +50,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let cli = Cli::parse();
     let data_root = default_data_root();
-    let work_root = cli.work_root.unwrap_or_else(|| data_root.join("work"));
+    let raw_work_root = cli.work_root.unwrap_or_else(|| data_root.join("work"));
+    // P2-13: Always absolutize --work-root so worker paths stay valid inside repo cwd.
+    let work_root = if raw_work_root.is_absolute() {
+        raw_work_root
+    } else {
+        std::env::current_dir()?.join(raw_work_root)
+    };
 
     let store = if cli.demo {
         let s = FactoryStore::open_in_memory()?;

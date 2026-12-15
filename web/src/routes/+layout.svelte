@@ -34,17 +34,21 @@
 			? missionStore.snapshot.requirements.find((r) => r.id === activeRun.requirement_id)
 			: undefined;
 
-		await missionStore.submitFeedback({
+		const created = await missionStore.submitFeedback({
 			kind: fbKind,
 			title: fbTitle,
 			notes: fbNotes,
 			route: currentRoute,
 			project_id: req?.project_id ?? null,
 			run_id: activeRun?.id ?? null,
-			stage_id: activeRun?.current_stage ?? null
+			stage_id: activeRun?.current_stage ?? null,
+			screenshot_path: null
 		});
-		fbTitle = '';
-		fbNotes = '';
+		// P2-16: Only clear form inputs when feedback persistence succeeded.
+		if (created) {
+			fbTitle = '';
+			fbNotes = '';
+		}
 	}
 
 	async function copyText(text: string) {

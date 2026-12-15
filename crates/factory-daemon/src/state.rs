@@ -1,41 +1,16 @@
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use factory_domain::*;
-use factory_harness::PiHarnessAdapter;
+use factory_harness::{HarnessAdapter, PiHarnessAdapter};
 use factory_mux::MultiplexerAdapter;
 use factory_store::FactoryStore;
 use factory_transport::NodeTransport;
-use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast;
+use tokio::sync::{Mutex as AsyncMutex, broadcast};
+use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult};
-
-/// Normalized SSE event pushed over `GET /api/events`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "event_type", rename_all = "snake_case")]
-pub enum DaemonSseEvent {
-    HarnessEvent {
-        run_id: String,
-        attempt_id: String,
-        event: HarnessEvent,
-    },
-    GatePending {
-        run_id: String,
-        attempt_id: String,
-        gate_id: String,
-        gate_type: GateType,
-    },
-    GateResolved {
-        run_id: String,
-        gate_id: String,
-    },
-    StateUpdated {
-        reason: String,
-        ts_ms: i64,
-    },
-}
 
 pub struct AppState {
     pub store: Arc<Mutex<FactoryStore>>,
@@ -46,6 +21,7 @@ pub struct AppState {
     pub work_root: PathBuf,
     pub demo_mode: bool,
     inbox_seqs: Mutex<BTreeMap<String, u64>>,
+    attempt_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
 }
 
 impl AppState {
@@ -67,6 +43,7 @@ impl AppState {
             work_root,
             demo_mode,
             inbox_seqs: Mutex::new(BTreeMap::new()),
+            attempt_locks: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -93,57 +70,145 @@ impl AppState {
         let _ = self.events_tx.send(evt);
     }
 
-    /// Allocate the next monotonic `inbox.jsonl` sequence number for `attempt_id`,
-    /// recovering from existing `inbox.jsonl` on first command after daemon restart.
-    pub async fn next_inbox_seq(&self, attempt_id: &str, stage_dir: &Path) -> ApiResult<u64> {
+    fn attempt_lock(&self, attempt_id: &str) -> ApiResult<Arc<AsyncMutex<()>>> {
+        let mut locks = self
+            .attempt_locks
+            .lock()
+            .map_err(|_| ApiError::Internal("attempt_locks mutex poisoned".into()))?;
+        Ok(locks
+            .entry(attempt_id.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone())
+    }
+
+    /// Strictly serialized, crash-safe per-attempt mailbox dispatch (P0-1 & P0-2).
+    ///
+    /// Holds a per-attempt async mutex across:
+    /// 1. Fail-closed cold-cache `inbox.jsonl` recovery (propagates I/O errors; rejects torn trailing lines).
+    /// 2. Monotonic sequence allocation (`<= MAX_SAFE_JS_INT`).
+    /// 3. Physical `harness.send_command().await` delivery.
+    /// 4. Committing the allocated sequence only after delivery succeeds.
+    pub async fn dispatch_inbox_command(
+        &self,
+        attempt_id: &str,
+        handle: &MuxHandle,
+        command: HarnessCommand,
+    ) -> ApiResult<u64> {
         validate_safe_id(attempt_id, "attempt_id")?;
+        let stage_dir = self.stage_dir(attempt_id)?;
+        let lock = self.attempt_lock(attempt_id)?;
+        let _guard = lock.lock().await;
+
+        let current_seq = {
+            let cached = {
+                let map = self
+                    .inbox_seqs
+                    .lock()
+                    .map_err(|_| ApiError::Internal("inbox_seqs mutex poisoned".into()))?;
+                map.get(attempt_id).copied()
+            };
+            match cached {
+                Some(seq) => seq,
+                None => self.recover_inbox_seq_fail_closed(&stage_dir).await?,
+            }
+        };
+
+        let next_seq = current_seq
+            .checked_add(1)
+            .filter(|&s| s <= MAX_SAFE_JS_INT)
+            .ok_or_else(|| ApiError::BadRequest("inbox sequence limit reached".into()))?;
+
+        let envelope = HarnessCommandEnvelope {
+            seq: next_seq,
+            cmd_id: Uuid::new_v4().to_string(),
+            command,
+        };
+
+        self.harness
+            .send_command(
+                self.transport.as_ref(),
+                self.mux.as_ref(),
+                handle,
+                &stage_dir,
+                &envelope,
+            )
+            .await?;
+
         {
             let mut map = self
                 .inbox_seqs
                 .lock()
                 .map_err(|_| ApiError::Internal("inbox_seqs mutex poisoned".into()))?;
-            if let Some(current) = map.get_mut(attempt_id) {
-                let next = current.saturating_add(1);
-                if next > MAX_SAFE_JS_INT {
-                    return Err(ApiError::BadRequest("inbox sequence limit reached".into()));
-                }
-                *current = next;
-                return Ok(next);
-            }
+            map.insert(attempt_id.to_string(), next_seq);
         }
 
-        // Cold cache after daemon restart: scan existing inbox.jsonl for highest seq.
-        let inbox_path = stage_dir.join("inbox.jsonl");
-        let mut max_seq = 0u64;
-        if let Ok((_, raw)) = self.transport.read_from_offset(&inbox_path, 0).await {
-            let (lines, _) = extract_complete_lf_lines(&raw);
-            for line in lines {
-                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(line)
-                    && let Some(seq) = val.get("seq").and_then(|v| v.as_u64())
-                {
-                    max_seq = max_seq.max(seq);
-                }
-            }
-        }
-
-        let mut map = self
-            .inbox_seqs
-            .lock()
-            .map_err(|_| ApiError::Internal("inbox_seqs mutex poisoned".into()))?;
-        let entry = map.entry(attempt_id.to_string()).or_insert(max_seq);
-        if *entry < max_seq {
-            *entry = max_seq;
-        }
-        let next = entry.saturating_add(1);
-        if next > MAX_SAFE_JS_INT {
-            return Err(ApiError::BadRequest("inbox sequence limit reached".into()));
-        }
-        *entry = next;
-        Ok(next)
+        Ok(next_seq)
     }
 
-    /// Ensure minimum live-mode records exist (local node, built-in plugins, default persona)
-    /// when starting with a brand-new persistent DB.
+    async fn recover_inbox_seq_fail_closed(&self, stage_dir: &std::path::Path) -> ApiResult<u64> {
+        let inbox_path = stage_dir.join("inbox.jsonl");
+        // LocalTransport already returns Ok((0, vec![])) for NotFound; propagate real I/O errors.
+        let (_, raw) = self.transport.read_from_offset(&inbox_path, 0).await?;
+        if raw.is_empty() {
+            return Ok(0);
+        }
+        let (lines, consumed) = extract_complete_lf_lines(&raw);
+        if consumed != raw.len() {
+            return Err(ApiError::Conflict(
+                "inbox.jsonl ends with an incomplete trailing record; refusing to append over torn mailbox"
+                    .into(),
+            ));
+        }
+
+        let mut max_seq = 0u64;
+        for line in lines {
+            if line.iter().all(|b| b.is_ascii_whitespace()) {
+                continue;
+            }
+            let val: serde_json::Value = serde_json::from_slice(line).map_err(|e| {
+                ApiError::Conflict(format!("corrupt JSON record in inbox.jsonl: {e}"))
+            })?;
+            let seq = val.get("seq").and_then(|v| v.as_u64()).ok_or_else(|| {
+                ApiError::Conflict("inbox.jsonl record missing integer `seq`".into())
+            })?;
+            if seq == 0 || seq > MAX_SAFE_JS_INT {
+                return Err(ApiError::Conflict(format!(
+                    "inbox.jsonl contains out-of-range seq `{seq}`"
+                )));
+            }
+            max_seq = max_seq.max(seq);
+        }
+        Ok(max_seq)
+    }
+
+    /// Persist measured local node health into SQLite so Hub & Snapshot reflect real status (P2-17).
+    pub fn update_local_node_health(&self, health: NodeHealth) -> ApiResult<()> {
+        if self.demo_mode {
+            return Ok(());
+        }
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let existing = store
+            .list_nodes()?
+            .into_iter()
+            .find(|n| n.id == NodeId::local());
+        let mut node = existing.unwrap_or_else(|| Node {
+            id: NodeId::local(),
+            label: "Local Node (M0 Single-Node)".into(),
+            transport_kind: TransportKind::Local,
+            mux_kind: MuxKind::Rex,
+            ssh_host: None,
+            work_root: self.work_root.to_string_lossy().into_owned(),
+            health: health.clone(),
+        });
+        node.health = health;
+        store.upsert_node(&node)?;
+        Ok(())
+    }
+
+    /// Ensure minimum live-mode records exist on first boot with honest unmeasured initial health.
     pub fn ensure_live_defaults(&self) -> ApiResult<()> {
         if self.demo_mode {
             return Ok(());
@@ -162,12 +227,12 @@ impl AppState {
                 ssh_host: None,
                 work_root: self.work_root.to_string_lossy().into_owned(),
                 health: NodeHealth {
-                    status: NodeStatus::Online,
-                    message: Some("Local coordinator node".into()),
-                    git_available: true,
-                    mux_available: true,
-                    harness_available: true,
-                    checked_at_ms: chrono::Utc::now().timestamp_millis(),
+                    status: NodeStatus::Offline,
+                    message: Some("Unmeasured — awaiting initial health probe".into()),
+                    git_available: false,
+                    mux_available: false,
+                    harness_available: false,
+                    checked_at_ms: 0,
                 },
             })?;
         }
@@ -199,6 +264,13 @@ pub fn validate_safe_id(id: &str, field: &'static str) -> ApiResult<()> {
         )));
     }
     Ok(())
+}
+
+pub fn is_terminal_attempt_status(status: StageAttemptStatus) -> bool {
+    matches!(
+        status,
+        StageAttemptStatus::Succeeded | StageAttemptStatus::Failed | StageAttemptStatus::Aborted
+    )
 }
 
 fn default_builtin_plugins() -> Vec<PluginRecord> {

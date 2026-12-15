@@ -27,6 +27,8 @@
 				repo_path: repoPath,
 				title: reqTitle,
 				stage_id: stageId,
+				persona_id: null,
+				trust_project_pi: null,
 				prompt
 			});
 			if (runId) {

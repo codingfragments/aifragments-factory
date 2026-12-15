@@ -1,3 +1,4 @@
+pub mod api;
 pub mod gates;
 pub mod harness;
 pub mod ids;
@@ -9,6 +10,7 @@ pub mod workspace;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+pub use api::*;
 pub use gates::*;
 pub use harness::*;
 pub use ids::*;
@@ -521,6 +523,22 @@ mod tests {
         ArchCheckReport::export_all_to(&out_dir).expect("export ArchCheckReport bindings");
         HarnessTier::export_all_to(&out_dir).expect("export HarnessTier bindings");
         CaptureFormat::export_all_to(&out_dir).expect("export CaptureFormat bindings");
+        DaemonSseEvent::export_all_to(&out_dir).expect("export DaemonSseEvent bindings");
+        HealthResponse::export_all_to(&out_dir).expect("export HealthResponse bindings");
+        LaunchStageRequest::export_all_to(&out_dir).expect("export LaunchStageRequest bindings");
+        LaunchStageResponse::export_all_to(&out_dir).expect("export LaunchStageResponse bindings");
+        SteerStageRequest::export_all_to(&out_dir).expect("export SteerStageRequest bindings");
+        HandbackRequest::export_all_to(&out_dir).expect("export HandbackRequest bindings");
+        FocusRexRequest::export_all_to(&out_dir).expect("export FocusRexRequest bindings");
+        CommandAck::export_all_to(&out_dir).expect("export CommandAck bindings");
+        ResolveGateRequest::export_all_to(&out_dir).expect("export ResolveGateRequest bindings");
+        ResolveGateResponse::export_all_to(&out_dir).expect("export ResolveGateResponse bindings");
+        CreateFeedbackRequest::export_all_to(&out_dir)
+            .expect("export CreateFeedbackRequest bindings");
+        UpdateFeedbackStatusRequest::export_all_to(&out_dir)
+            .expect("export UpdateFeedbackStatusRequest bindings");
+        UpdateFeedbackStatusResponse::export_all_to(&out_dir)
+            .expect("export UpdateFeedbackStatusResponse bindings");
 
         let mut stems = vec![
             "ArchCheckReport",
@@ -534,11 +552,15 @@ mod tests {
             "BriefChunk",
             "BriefTray",
             "CaptureFormat",
+            "CommandAck",
+            "CreateFeedbackRequest",
+            "DaemonSseEvent",
             "FactorySnapshot",
             "FeedbackItem",
             "FeedbackKind",
             "FeedbackStatus",
             "FocusOutcome",
+            "FocusRexRequest",
             "GateAfterMode",
             "GateAfterSpec",
             "GatePayload",
@@ -546,10 +568,14 @@ mod tests {
             "GateStatus",
             "GateType",
             "GrillDecision",
+            "HandbackRequest",
             "HarnessCommand",
             "HarnessCommandEnvelope",
             "HarnessEvent",
             "HarnessTier",
+            "HealthResponse",
+            "LaunchStageRequest",
+            "LaunchStageResponse",
             "McpAllowlist",
             "McpServerSpec",
             "MemoryDoc",
@@ -575,6 +601,8 @@ mod tests {
             "Requirement",
             "RequirementStatus",
             "RequirementWorkspace",
+            "ResolveGateRequest",
+            "ResolveGateResponse",
             "ResolvedPersona",
             "Run",
             "RunStatus",
@@ -584,8 +612,12 @@ mod tests {
             "StageAttemptStatus",
             "StageLaunchConfig",
             "StageVerdict",
+            "SteerMode",
+            "SteerStageRequest",
             "ThinkingLevel",
             "TransportKind",
+            "UpdateFeedbackStatusRequest",
+            "UpdateFeedbackStatusResponse",
             "WorkflowSpec",
             "WorkflowStageSpec",
             "serde_json/JsonValue",

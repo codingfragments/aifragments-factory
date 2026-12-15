@@ -1,3 +1,4 @@
+use std::path::Path as StdPath;
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
@@ -8,13 +9,13 @@ use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use factory_domain::*;
 use factory_harness::HarnessAdapter;
-use serde::{Deserialize, Serialize};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult};
-use crate::state::{AppState, DaemonSseEvent, validate_safe_id};
+use crate::state::{AppState, is_terminal_attempt_status, validate_safe_id};
 
 pub fn api_router(state: Arc<AppState>) -> Router {
     Router::new()
@@ -36,14 +37,6 @@ pub fn api_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-#[derive(Debug, Serialize)]
-struct HealthResponse {
-    ok: bool,
-    version: &'static str,
-    demo_mode: bool,
-    local_node: NodeHealth,
-}
-
 async fn get_health(State(state): State<Arc<AppState>>) -> ApiResult<Json<HealthResponse>> {
     let local_node = if state.demo_mode {
         NodeHealth {
@@ -55,12 +48,14 @@ async fn get_health(State(state): State<Arc<AppState>>) -> ApiResult<Json<Health
             checked_at_ms: chrono::Utc::now().timestamp_millis(),
         }
     } else {
-        state.transport.health_check().await?
+        let measured = state.transport.health_check().await?;
+        let _ = state.update_local_node_health(measured.clone());
+        measured
     };
 
     Ok(Json(HealthResponse {
         ok: true,
-        version: env!("CARGO_PKG_VERSION"),
+        version: env!("CARGO_PKG_VERSION").to_string(),
         demo_mode: state.demo_mode,
         local_node,
     }))
@@ -83,7 +78,16 @@ async fn get_events_sse(
         Ok(evt) => serde_json::to_string(&evt)
             .ok()
             .map(|data| Ok(Event::default().data(data))),
-        Err(_) => None,
+        // P1-9: Emit explicit resync event when a slow client lags behind the broadcast buffer.
+        Err(BroadcastStreamRecvError::Lagged(_)) => {
+            let resync = DaemonSseEvent::StateUpdated {
+                reason: "stream_lag_resync".into(),
+                ts_ms: chrono::Utc::now().timestamp_millis(),
+            };
+            serde_json::to_string(&resync)
+                .ok()
+                .map(|data| Ok(Event::default().data(data)))
+        }
     });
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
@@ -98,25 +102,6 @@ async fn get_run_events(
         .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
     let events = store.list_telemetry_events(&run_id)?;
     Ok(Json(events))
-}
-
-#[derive(Debug, Deserialize)]
-struct LaunchStageRequest {
-    project_name: Option<String>,
-    repo_path: String,
-    title: String,
-    prompt: String,
-    stage_id: Option<String>,
-    persona_id: Option<String>,
-    #[serde(default)]
-    trust_project_pi: bool,
-}
-
-#[derive(Debug, Serialize)]
-struct LaunchStageResponse {
-    run_id: String,
-    attempt_id: String,
-    mux_handle: MuxHandle,
 }
 
 async fn post_launch_stage(
@@ -137,12 +122,26 @@ async fn post_launch_stage(
             "repo_path, title, and prompt must all be non-empty".into(),
         ));
     }
+    if !StdPath::new(&req.repo_path).is_absolute() {
+        return Err(ApiError::BadRequest(
+            "repo_path must be an absolute path".into(),
+        ));
+    }
+
+    // P2-14: Preserve canonical workflow stage IDs like `pr_deploy` without rewriting `_` to `-`.
+    let stage_id = match req.stage_id.as_deref() {
+        Some(raw) => {
+            validate_safe_id(raw, "stage_id")?;
+            raw.to_string()
+        }
+        None => "discover".to_string(),
+    };
 
     let now_ms = chrono::Utc::now().timestamp_millis();
     let short_id = &Uuid::new_v4().simple().to_string()[..8];
     let project_slug = slugify(req.project_name.as_deref().unwrap_or("local-workspace"));
     let project_id = format!("proj-{project_slug}");
-    let repo_slug = std::path::Path::new(&req.repo_path)
+    let repo_slug = StdPath::new(&req.repo_path)
         .file_name()
         .and_then(|s| s.to_str())
         .map(slugify)
@@ -151,11 +150,6 @@ async fn post_launch_stage(
     let req_slug = format!("{}-{short_id}", slugify(&req.title));
     let req_id = format!("req-{short_id}");
     let run_id = format!("run-{short_id}");
-    let stage_id = req
-        .stage_id
-        .as_deref()
-        .map(slugify)
-        .unwrap_or_else(|| "discover".into());
     let attempt_id = format!("att-{short_id}-1");
     let session_id = format!("pi-{short_id}");
 
@@ -195,6 +189,85 @@ async fn post_launch_stage(
         }
     };
 
+    // P1-6 & P1-8: Persist durable launch intent BEFORE spawning Rex/Pi, preserving
+    // existing project policy and rejecting conflicting repository paths.
+    let default_project = Project {
+        id: project_id.clone(),
+        slug: project_slug.clone(),
+        name: req.project_name.unwrap_or_else(|| project_slug.clone()),
+        workflow_id: "default-sdlc-v1".into(),
+        memory_root: state
+            .work_root
+            .join("memory")
+            .to_string_lossy()
+            .into_owned(),
+        trust_project_pi: req.trust_project_pi.unwrap_or(false),
+        strict_arch_blocking: false,
+        created_at_ms: now_ms,
+    };
+    let repo_record = Repository {
+        id: repo_id.clone(),
+        project_id: project_id.clone(),
+        slug: repo_slug,
+        local_path: req.repo_path.clone(),
+        default_branch: "main".into(),
+        arch_role: "workspace".into(),
+    };
+    let req_record = Requirement {
+        id: req_id.clone(),
+        project_id: project_id.clone(),
+        slug: req_slug,
+        title: req.title,
+        description: req.prompt.clone(),
+        target_repo_ids: vec![repo_id],
+        status: RequirementStatus::Active,
+        created_at_ms: now_ms,
+    };
+    let run_record = Run {
+        id: run_id.clone(),
+        requirement_id: req_id,
+        workflow_id: "default-sdlc-v1".into(),
+        workflow_yaml: DEFAULT_WORKFLOW_YAML.into(),
+        status: RunStatus::Queued,
+        current_stage: stage_id.clone(),
+        workspace: workspace.clone(),
+        pr_set: vec![],
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+    };
+    let mut attempt_record = StageAttempt {
+        id: attempt_id.clone(),
+        run_id: run_id.clone(),
+        stage_id: stage_id.clone(),
+        attempt_no: 1,
+        parent_attempt_id: None,
+        transition_reason: Some("manual_m0_launch".into()),
+        node_id: NodeId::local(),
+        persona_id: persona.id.clone(),
+        mux_handle: None,
+        last_event_offset: 0,
+        status: StageAttemptStatus::Queued,
+        verdict: None,
+        started_at_ms: now_ms,
+        ended_at_ms: None,
+    };
+
+    let resolved_project = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store.persist_launch_intent(
+            &default_project,
+            &repo_record,
+            &req_record,
+            &run_record,
+            &attempt_record,
+        )?
+    };
+
+    // Resolve Pi trust from persisted project policy unless explicitly requested for a new project.
+    let effective_trust = resolved_project.trust_project_pi;
     let stage_dir = state.stage_dir(&attempt_id)?;
     let bundle_dir = state.work_root.join("bundles").join("m0-default");
 
@@ -203,101 +276,63 @@ async fn post_launch_stage(
         workspace: workspace.clone(),
         bundle_dir: bundle_dir.to_string_lossy().into_owned(),
         stage_dir: stage_dir.to_string_lossy().into_owned(),
-        session_id: session_id.clone(),
-        persona: persona.clone(),
-        initial_prompt: req.prompt.clone(),
-        budget_cap_usd: persona.stage_budget_cap_usd,
-        trust_project_pi: req.trust_project_pi,
+        session_id,
+        persona,
+        initial_prompt: req.prompt,
+        budget_cap_usd: None,
+        trust_project_pi: effective_trust,
     };
 
-    let prepared = state
-        .harness
-        .prepare_env(state.transport.as_ref(), &launch_cfg, "")
-        .await?;
-
-    let session_label = format!("factory-{short_id}");
-    let window_label = format!("{stage_id}-1");
-    let spawn_spec =
-        state
+    let spawn_result: ApiResult<MuxHandle> = async {
+        let prepared = state
             .harness
-            .build_spawn_spec(&launch_cfg, &prepared, &session_label, &window_label)?;
+            .prepare_env(state.transport.as_ref(), &launch_cfg, "")
+            .await?;
+        let session_label = format!("factory-{short_id}");
+        let window_label = format!("{stage_id}-1");
+        let spawn_spec = state.harness.build_spawn_spec(
+            &launch_cfg,
+            &prepared,
+            &session_label,
+            &window_label,
+        )?;
+        let rex_session_id = state
+            .mux
+            .ensure_session(&session_label, &workspace.active_cwd)
+            .await?;
+        Ok(state.mux.spawn_block(&rex_session_id, spawn_spec).await?)
+    }
+    .await;
 
-    let rex_session_id = state
-        .mux
-        .ensure_session(&session_label, &workspace.active_cwd)
-        .await?;
-    let mux_handle = state.mux.spawn_block(&rex_session_id, spawn_spec).await?;
+    let mux_handle = match spawn_result {
+        Ok(handle) => handle,
+        Err(err) => {
+            let fail_ts = chrono::Utc::now().timestamp_millis();
+            if let Ok(store) = state.store.lock() {
+                attempt_record.status = StageAttemptStatus::Failed;
+                attempt_record.ended_at_ms = Some(fail_ts);
+                let _ = store.upsert_stage_attempt(&attempt_record);
+                let _ = store.update_run_status(&run_id, RunStatus::Failed, None, fail_ts);
+            }
+            return Err(err);
+        }
+    };
 
+    let started_ts = chrono::Utc::now().timestamp_millis();
     {
         let store = state
             .store
             .lock()
             .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-        store.upsert_project(&Project {
-            id: project_id.clone(),
-            slug: project_slug.clone(),
-            name: req.project_name.unwrap_or_else(|| project_slug.clone()),
-            workflow_id: "default-sdlc-v1".into(),
-            memory_root: state
-                .work_root
-                .join("memory")
-                .to_string_lossy()
-                .into_owned(),
-            trust_project_pi: req.trust_project_pi,
-            strict_arch_blocking: false,
-            created_at_ms: now_ms,
-        })?;
-        store.upsert_repository(&Repository {
-            id: repo_id.clone(),
-            project_id: project_id.clone(),
-            slug: repo_slug,
-            local_path: req.repo_path,
-            default_branch: "main".into(),
-            arch_role: "workspace".into(),
-        })?;
-        store.upsert_requirement(&Requirement {
-            id: req_id.clone(),
-            project_id,
-            slug: req_slug,
-            title: req.title,
-            description: req.prompt,
-            target_repo_ids: vec![repo_id],
-            status: RequirementStatus::Active,
-            created_at_ms: now_ms,
-        })?;
-        store.upsert_run(&Run {
-            id: run_id.clone(),
-            requirement_id: req_id,
-            workflow_id: "default-sdlc-v1".into(),
-            workflow_yaml: DEFAULT_WORKFLOW_YAML.into(),
-            status: RunStatus::Running,
-            current_stage: stage_id.clone(),
-            workspace,
-            pr_set: vec![],
-            created_at_ms: now_ms,
-            updated_at_ms: now_ms,
-        })?;
-        store.upsert_stage_attempt(&StageAttempt {
-            id: attempt_id.clone(),
-            run_id: run_id.clone(),
-            stage_id,
-            attempt_no: 1,
-            parent_attempt_id: None,
-            transition_reason: Some("manual_m0_launch".into()),
-            node_id: NodeId::local(),
-            persona_id: persona.id,
-            mux_handle: Some(mux_handle.clone()),
-            last_event_offset: 0,
-            status: StageAttemptStatus::Running,
-            verdict: None,
-            started_at_ms: now_ms,
-            ended_at_ms: None,
-        })?;
+        attempt_record.mux_handle = Some(mux_handle.clone());
+        attempt_record.status = StageAttemptStatus::Running;
+        store.upsert_stage_attempt(&attempt_record)?;
+        store.update_run_status(&run_id, RunStatus::Running, None, started_ts)?;
     }
 
     state.broadcast(DaemonSseEvent::StateUpdated {
         reason: "stage_launched".into(),
-        ts_ms: now_ms,
+        ts_ms: started_ts,
     });
 
     Ok(Json(LaunchStageResponse {
@@ -307,18 +342,6 @@ async fn post_launch_stage(
     }))
 }
 
-#[derive(Debug, Deserialize)]
-struct SteerStageRequest {
-    mode: Option<String>, // "steer" (default) | "follow_up" | "abort"
-    message: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct CommandAck {
-    ok: bool,
-    seq: u64,
-}
-
 async fn post_steer_stage(
     State(state): State<Arc<AppState>>,
     Path(attempt_id): Path<String>,
@@ -326,35 +349,36 @@ async fn post_steer_stage(
 ) -> ApiResult<Json<CommandAck>> {
     validate_safe_id(&attempt_id, "attempt_id")?;
     let attempt = find_attempt(&state, &attempt_id)?;
-    let mode = req.mode.as_deref().unwrap_or("steer");
-    let command = match mode {
-        "steer" => {
+    if is_terminal_attempt_status(attempt.status) {
+        return Err(ApiError::Conflict(format!(
+            "cannot steer terminal stage attempt `{attempt_id}` (status={:?})",
+            attempt.status
+        )));
+    }
+
+    let command = match req.mode {
+        SteerMode::Steer => {
             let msg = req
                 .message
                 .filter(|m| !m.trim().is_empty())
                 .ok_or_else(|| ApiError::BadRequest("message is required for steer".into()))?;
             HarnessCommand::Steer { message: msg }
         }
-        "follow_up" => {
+        SteerMode::FollowUp => {
             let msg = req
                 .message
                 .filter(|m| !m.trim().is_empty())
                 .ok_or_else(|| ApiError::BadRequest("message is required for follow_up".into()))?;
             HarnessCommand::FollowUp { message: msg }
         }
-        "abort" => HarnessCommand::Abort {
+        SteerMode::Abort => HarnessCommand::Abort {
             reason: req.message.unwrap_or_else(|| "operator_abort".into()),
         },
-        other => {
-            return Err(ApiError::BadRequest(format!(
-                "unsupported steer mode `{other}`; expected steer, follow_up, or abort"
-            )));
-        }
     };
 
     if state.demo_mode {
         state.broadcast(DaemonSseEvent::StateUpdated {
-            reason: format!("demo_{mode}"),
+            reason: "demo_steer".into(),
             ts_ms: chrono::Utc::now().timestamp_millis(),
         });
         return Ok(Json(CommandAck { ok: true, seq: 1 }));
@@ -364,31 +388,12 @@ async fn post_steer_stage(
         .mux_handle
         .clone()
         .ok_or_else(|| ApiError::BadRequest("stage attempt has no active mux handle".into()))?;
-    let stage_dir = state.stage_dir(&attempt_id)?;
-    let seq = state.next_inbox_seq(&attempt_id, &stage_dir).await?;
-    let envelope = HarnessCommandEnvelope {
-        seq,
-        cmd_id: Uuid::new_v4().to_string(),
-        command,
-    };
 
-    state
-        .harness
-        .send_command(
-            state.transport.as_ref(),
-            state.mux.as_ref(),
-            &handle,
-            &stage_dir,
-            &envelope,
-        )
+    let seq = state
+        .dispatch_inbox_command(&attempt_id, &handle, command)
         .await?;
 
     Ok(Json(CommandAck { ok: true, seq }))
-}
-
-#[derive(Debug, Deserialize)]
-struct HandbackRequest {
-    note: Option<String>,
 }
 
 async fn post_handback_stage(
@@ -398,6 +403,12 @@ async fn post_handback_stage(
 ) -> ApiResult<Json<CommandAck>> {
     validate_safe_id(&attempt_id, "attempt_id")?;
     let mut attempt = find_attempt(&state, &attempt_id)?;
+    if attempt.status != StageAttemptStatus::PausedForTakeover {
+        return Err(ApiError::Conflict(format!(
+            "stage attempt `{attempt_id}` is not in PausedForTakeover (status={:?})",
+            attempt.status
+        )));
+    }
 
     if state.demo_mode {
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -406,9 +417,23 @@ async fn post_handback_stage(
                 .store
                 .lock()
                 .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-            attempt.status = StageAttemptStatus::Running;
+            let has_pending = store
+                .list_gates(true)?
+                .into_iter()
+                .any(|g| g.run_id == attempt.run_id);
+            let next_att = if has_pending {
+                StageAttemptStatus::WaitingForHuman
+            } else {
+                StageAttemptStatus::Running
+            };
+            let next_run = if has_pending {
+                RunStatus::WaitingForHuman
+            } else {
+                RunStatus::Running
+            };
+            attempt.status = next_att;
             store.upsert_stage_attempt(&attempt)?;
-            store.update_run_status(&attempt.run_id, RunStatus::Running, None, now_ms)?;
+            store.update_run_status(&attempt.run_id, next_run, None, now_ms)?;
         }
         state.broadcast(DaemonSseEvent::StateUpdated {
             reason: "demo_handback".into(),
@@ -421,31 +446,16 @@ async fn post_handback_stage(
         .mux_handle
         .clone()
         .ok_or_else(|| ApiError::BadRequest("stage attempt has no active mux handle".into()))?;
-    let stage_dir = state.stage_dir(&attempt_id)?;
-    let seq = state.next_inbox_seq(&attempt_id, &stage_dir).await?;
-    let envelope = HarnessCommandEnvelope {
-        seq,
-        cmd_id: Uuid::new_v4().to_string(),
-        command: HarnessCommand::ResumeTakeover { note: req.note },
-    };
 
-    state
-        .harness
-        .send_command(
-            state.transport.as_ref(),
-            state.mux.as_ref(),
+    let seq = state
+        .dispatch_inbox_command(
+            &attempt_id,
             &handle,
-            &stage_dir,
-            &envelope,
+            HarnessCommand::ResumeTakeover { note: req.note },
         )
         .await?;
 
     Ok(Json(CommandAck { ok: true, seq }))
-}
-
-#[derive(Debug, Deserialize, Default)]
-struct FocusRexRequest {
-    client_id: Option<String>,
 }
 
 async fn post_focus_rex(
@@ -474,17 +484,6 @@ async fn post_focus_rex(
     Ok(Json(outcome))
 }
 
-#[derive(Debug, Deserialize)]
-struct ResolveGateRequest {
-    response: serde_json::Value,
-}
-
-#[derive(Debug, Serialize)]
-struct ResolveGateResponse {
-    ok: bool,
-    gate_id: String,
-}
-
 async fn post_resolve_gate(
     State(state): State<Arc<AppState>>,
     Path(gate_id): Path<String>,
@@ -493,7 +492,8 @@ async fn post_resolve_gate(
     validate_safe_id(&gate_id, "gate_id")?;
     let now_ms = chrono::Utc::now().timestamp_millis();
 
-    let (run_id, attempt_id, remaining_pending) = {
+    // Step 1: Durably persist the human decision (delivered_at_ms stays NULL until file write succeeds).
+    let (run_id, attempt_id) = {
         let store = state
             .store
             .lock()
@@ -504,30 +504,12 @@ async fn post_resolve_gate(
             .find(|g| g.id == gate_id)
             .ok_or_else(|| ApiError::NotFound(format!("gate `{gate_id}`")))?;
         store.resolve_gate(&gate_id, &req.response, now_ms)?;
-
-        let remaining = store
-            .list_gates(true)?
-            .into_iter()
-            .filter(|g| g.run_id == gate.run_id)
-            .count();
-        if remaining == 0 {
-            let maybe_attempt = store
-                .list_stage_attempts(Some(&gate.run_id))?
-                .into_iter()
-                .find(|a| a.id == gate.attempt_id);
-            if let Some(mut att) = maybe_attempt
-                && att.status == StageAttemptStatus::WaitingForHuman
-            {
-                att.status = StageAttemptStatus::Running;
-                store.upsert_stage_attempt(&att)?;
-                store.update_run_status(&gate.run_id, RunStatus::Running, None, now_ms)?;
-            }
-        }
-        (gate.run_id, gate.attempt_id, remaining)
+        (gate.run_id, gate.attempt_id)
     };
 
-    // In live mode, atomically write `<stage_dir>/gates/<gate_id>.res.json` to unblock factory-bridge.ts
-    // (also heals crash window if DB committed before file write on idempotent retry).
+    // Step 2: Deliver `.res.json` atomically in live mode, then mark delivered (P0-4).
+    // If file write fails, the resolution remains durable in SQLite with delivered_at_ms = NULL
+    // so startup / periodic `reconcile_undelivered_gates` repairs delivery automatically!
     if !state.demo_mode {
         let res_path = state.gate_response_path(&attempt_id, &gate_id)?;
         let payload = serde_json::to_vec_pretty(&req.response)
@@ -538,7 +520,14 @@ async fn post_resolve_gate(
             .await?;
     }
 
-    let _ = remaining_pending;
+    {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store.mark_gate_delivered(&gate_id, now_ms)?;
+    }
+
     state.broadcast(DaemonSseEvent::GateResolved {
         run_id,
         gate_id: gate_id.clone(),
@@ -548,7 +537,11 @@ async fn post_resolve_gate(
         ts_ms: now_ms,
     });
 
-    Ok(Json(ResolveGateResponse { ok: true, gate_id }))
+    Ok(Json(ResolveGateResponse {
+        ok: true,
+        gate_id,
+        delivered: true,
+    }))
 }
 
 // ---- Global Local Feedback Endpoints ----
@@ -559,19 +552,6 @@ async fn get_feedback(State(state): State<Arc<AppState>>) -> ApiResult<Json<Vec<
         .lock()
         .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
     Ok(Json(store.list_feedback()?))
-}
-
-#[derive(Debug, Deserialize)]
-struct CreateFeedbackRequest {
-    kind: FeedbackKind,
-    title: String,
-    #[serde(default)]
-    notes: String,
-    route: String,
-    project_id: Option<String>,
-    run_id: Option<String>,
-    stage_id: Option<String>,
-    screenshot_path: Option<String>,
 }
 
 async fn post_feedback(
@@ -610,16 +590,11 @@ async fn post_feedback(
     Ok(Json(item))
 }
 
-#[derive(Debug, Deserialize)]
-struct UpdateFeedbackStatusRequest {
-    status: FeedbackStatus,
-}
-
 async fn patch_feedback_status(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Json(req): Json<UpdateFeedbackStatusRequest>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<UpdateFeedbackStatusResponse>> {
     validate_safe_id(&id, "feedback_id")?;
     {
         let store = state
@@ -632,7 +607,7 @@ async fn patch_feedback_status(
         reason: "feedback_updated".into(),
         ts_ms: chrono::Utc::now().timestamp_millis(),
     });
-    Ok(Json(serde_json::json!({ "ok": true, "id": id })))
+    Ok(Json(UpdateFeedbackStatusResponse { ok: true, id }))
 }
 
 async fn get_feedback_markdown(State(state): State<Arc<AppState>>) -> ApiResult<Response> {

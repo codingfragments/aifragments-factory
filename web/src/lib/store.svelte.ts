@@ -1,14 +1,17 @@
-import { DEFAULT_API_BASE, factoryApi, type LaunchStagePayload } from './api';
+import { DEFAULT_API_BASE, factoryApi } from './api';
 import { formatFeedbackMarkdown } from './board';
 import { createStaticDemoSnapshot, STATIC_DEMO_EVENTS } from './demo-snapshot';
 import type {
+	CreateFeedbackRequest,
+	DaemonSseEvent,
 	FactorySnapshot,
 	FeedbackItem,
-	FeedbackKind,
 	FeedbackStatus,
 	FocusOutcome,
 	HarnessEvent,
-	JsonValue
+	JsonValue,
+	LaunchStageRequest,
+	SteerMode
 } from './generated';
 
 export interface ToastNotice {
@@ -19,7 +22,7 @@ export interface ToastNotice {
 	copyText?: string;
 }
 
-class FactoryMissionStore {
+export class FactoryMissionStore {
 	snapshot = $state<FactorySnapshot>(createStaticDemoSnapshot());
 	staticMode = $state<boolean>(false);
 	connected = $state<boolean>(false);
@@ -30,6 +33,12 @@ class FactoryMissionStore {
 
 	private sse: EventSource | null = null;
 	private noticeCounter = 1;
+	/** Monotonic token incremented on every mode switch to invalidate all in-flight live requests (P1-10). */
+	private modeGeneration = 0;
+	/** Monotonic token guarding out-of-order refreshState() completions (P1-9). */
+	private refreshGeneration = 0;
+	private modeAbortController: AbortController | null = null;
+	private activeRunId: string | null = null;
 
 	showNotice(
 		tone: ToastNotice['tone'],
@@ -50,6 +59,10 @@ class FactoryMissionStore {
 		this.notice = null;
 	}
 
+	setActiveRunId(runId: string | null): void {
+		this.activeRunId = runId;
+	}
+
 	async init(forceStatic = false): Promise<void> {
 		if (forceStatic) {
 			this.enableStaticDemoMode();
@@ -58,10 +71,20 @@ class FactoryMissionStore {
 		await this.connectLive();
 	}
 
-	enableStaticDemoMode(): void {
+	private resetGeneration(): { gen: number; signal: AbortSignal } {
+		this.modeGeneration += 1;
+		this.refreshGeneration += 1;
+		this.modeAbortController?.abort();
+		this.modeAbortController = new AbortController();
 		this.disconnectSse();
+		return { gen: this.modeGeneration, signal: this.modeAbortController.signal };
+	}
+
+	enableStaticDemoMode(): void {
+		this.resetGeneration();
 		this.staticMode = true;
 		this.connected = false;
+		this.loading = false;
 		this.lastError = null;
 		this.snapshot = createStaticDemoSnapshot();
 		this.runEvents = structuredClone(STATIC_DEMO_EVENTS);
@@ -73,14 +96,27 @@ class FactoryMissionStore {
 	}
 
 	async connectLive(): Promise<void> {
+		const { gen, signal } = this.resetGeneration();
 		this.staticMode = false;
 		this.loading = true;
 		this.lastError = null;
 		try {
-			this.snapshot = await factoryApi.getState();
+			const snap = await factoryApi.getState(DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) {
+				// User switched mode while request was in flight — discard stale result!
+				return;
+			}
+			this.snapshot = snap;
 			this.connected = true;
-			this.subscribeSse();
+			this.subscribeSse(gen);
+			// Resync active run history after subscribing SSE so zero gap events are missed.
+			if (this.activeRunId) {
+				void this.loadRunEvents(this.activeRunId);
+			}
 		} catch (err) {
+			if (gen !== this.modeGeneration) {
+				return;
+			}
 			this.connected = false;
 			this.staticMode = true;
 			this.snapshot = createStaticDemoSnapshot();
@@ -92,57 +128,102 @@ class FactoryMissionStore {
 				`Start \`cargo run -p factory-daemon -- --demo\` (or live) on ${DEFAULT_API_BASE} and click Live.`
 			);
 		} finally {
-			this.loading = false;
+			if (gen === this.modeGeneration) {
+				this.loading = false;
+			}
 		}
 	}
 
 	async refreshState(): Promise<void> {
 		if (this.staticMode) return;
+		const gen = this.modeGeneration;
+		const refGen = ++this.refreshGeneration;
+		const signal = this.modeAbortController?.signal;
 		try {
-			this.snapshot = await factoryApi.getState();
+			const snap = await factoryApi.getState(DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration || refGen !== this.refreshGeneration) {
+				return;
+			}
+			this.snapshot = snap;
 			this.connected = true;
 		} catch (err) {
+			if (gen !== this.modeGeneration) return;
 			this.lastError = String(err);
 		}
 	}
 
 	async loadRunEvents(runId: string): Promise<void> {
+		this.activeRunId = runId;
 		if (this.staticMode) {
 			return;
 		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
 		try {
-			const events = await factoryApi.getRunEvents(runId);
-			this.runEvents = { ...this.runEvents, [runId]: events };
+			const fetched = await factoryApi.getRunEvents(runId, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return;
+			// Merge any SSE events that arrived while HTTP history fetch was in flight (P1-9).
+			const existing = this.runEvents[runId] ?? [];
+			const seen = new Set(fetched.map((e) => JSON.stringify(e)));
+			const merged = [...fetched];
+			for (const evt of existing) {
+				const key = JSON.stringify(evt);
+				if (!seen.has(key)) {
+					seen.add(key);
+					merged.push(evt);
+				}
+			}
+			this.runEvents = { ...this.runEvents, [runId]: merged };
 		} catch (err) {
+			if (gen !== this.modeGeneration) return;
 			this.showNotice('error', 'Failed to load run events', String(err));
 		}
 	}
 
-	private subscribeSse(): void {
+	private subscribeSse(gen: number): void {
 		this.disconnectSse();
 		if (typeof EventSource === 'undefined') return;
 		const es = new EventSource(`${DEFAULT_API_BASE}/api/events`);
+		// P1-9: Always resynchronize snapshot + active run events on initial open AND reconnect!
+		es.onopen = () => {
+			if (gen !== this.modeGeneration) {
+				es.close();
+				return;
+			}
+			this.connected = true;
+			void this.refreshState();
+			if (this.activeRunId) {
+				void this.loadRunEvents(this.activeRunId);
+			}
+		};
 		es.onmessage = (msg) => {
+			if (gen !== this.modeGeneration) {
+				es.close();
+				return;
+			}
 			try {
-				const parsed = JSON.parse(msg.data) as
-					| { event_type: 'harness_event'; run_id: string; event: HarnessEvent }
-					| { event_type: 'state_updated'; reason: string }
-					| { event_type: 'gate_pending'; gate_id: string }
-					| { event_type: 'gate_resolved'; gate_id: string };
+				const parsed = JSON.parse(msg.data) as DaemonSseEvent;
 				if (parsed.event_type === 'harness_event') {
 					const existing = this.runEvents[parsed.run_id] ?? [];
-					this.runEvents = {
-						...this.runEvents,
-						[parsed.run_id]: [...existing, parsed.event]
-					};
+					const key = JSON.stringify(parsed.event);
+					if (!existing.some((e) => JSON.stringify(e) === key)) {
+						this.runEvents = {
+							...this.runEvents,
+							[parsed.run_id]: [...existing, parsed.event]
+						};
+					}
 				} else {
 					void this.refreshState();
+					if (parsed.event_type === 'state_updated' && parsed.reason === 'stream_lag_resync' && this.activeRunId) {
+						void this.loadRunEvents(this.activeRunId);
+					}
 				}
 			} catch {
 				// ignore malformed SSE frame
 			}
 		};
 		es.onerror = () => {
+			if (gen !== this.modeGeneration) return;
 			this.connected = false;
 		};
 		this.sse = es;
@@ -155,7 +236,7 @@ class FactoryMissionStore {
 		}
 	}
 
-	async launchStage(payload: LaunchStagePayload): Promise<string | null> {
+	async launchStage(payload: LaunchStageRequest): Promise<string | null> {
 		if (this.staticMode || this.snapshot.demo_mode) {
 			this.showNotice(
 				'warn',
@@ -179,11 +260,7 @@ class FactoryMissionStore {
 		}
 	}
 
-	async steerStage(
-		attemptId: string,
-		mode: 'steer' | 'follow_up' | 'abort',
-		message?: string
-	): Promise<void> {
+	async steerStage(attemptId: string, mode: SteerMode, message?: string): Promise<void> {
 		if (this.staticMode) {
 			this.showNotice('info', `Demo ${mode} queued`, message ?? 'Simulated in Static Demo Mode.');
 			return;
@@ -199,10 +276,13 @@ class FactoryMissionStore {
 	async handbackStage(attemptId: string, note?: string): Promise<void> {
 		if (this.staticMode) {
 			const att = this.snapshot.stage_attempts.find((a) => a.id === attemptId);
-			if (att) {
-				att.status = 'running';
+			if (att && att.status === 'paused_for_takeover') {
+				const hasPending = this.snapshot.gates.some(
+					(g) => g.run_id === att.run_id && g.status === 'pending'
+				);
+				att.status = hasPending ? 'waiting_for_human' : 'running';
 				const run = this.snapshot.runs.find((r) => r.id === att.run_id);
-				if (run) run.status = 'running';
+				if (run) run.status = hasPending ? 'waiting_for_human' : 'running';
 			}
 			this.showNotice('success', 'Handed control back to factory (Demo)', note);
 			return;
@@ -246,7 +326,7 @@ class FactoryMissionStore {
 		}
 	}
 
-	async resolveGate(gateId: string, response: JsonValue): Promise<void> {
+	async resolveGate(gateId: string, response: JsonValue): Promise<boolean> {
 		if (this.staticMode) {
 			const gate = this.snapshot.gates.find((g) => g.id === gateId);
 			if (gate && gate.status === 'pending') {
@@ -257,31 +337,31 @@ class FactoryMissionStore {
 					(g) => g.run_id === gate.run_id && g.status === 'pending'
 				);
 				if (remaining.length === 0) {
+					const att = this.snapshot.stage_attempts.find((a) => a.id === gate.attempt_id);
+					if (att && att.status === 'waiting_for_human') {
+						att.status = 'running';
+					}
 					const run = this.snapshot.runs.find((r) => r.id === gate.run_id);
-					if (run && run.status === 'waiting_for_human') run.status = 'running';
+					if (run && run.status === 'waiting_for_human') {
+						run.status = 'running';
+					}
 				}
 			}
 			this.showNotice('success', `Resolved gate ${gateId} (Demo)`);
-			return;
+			return true;
 		}
 		try {
 			await factoryApi.resolveGate(gateId, response);
 			await this.refreshState();
 			this.showNotice('success', `Resolved gate ${gateId}`);
+			return true;
 		} catch (err) {
 			this.showNotice('error', 'Failed to resolve gate', String(err));
+			return false;
 		}
 	}
 
-	async submitFeedback(input: {
-		kind: FeedbackKind;
-		title: string;
-		notes: string;
-		route: string;
-		project_id?: string | null;
-		run_id?: string | null;
-		stage_id?: string | null;
-	}): Promise<FeedbackItem | null> {
+	async submitFeedback(input: CreateFeedbackRequest): Promise<FeedbackItem | null> {
 		if (this.staticMode) {
 			const item: FeedbackItem = {
 				id: `fb-local-${Date.now().toString(36)}`,
@@ -292,7 +372,7 @@ class FactoryMissionStore {
 				project_id: input.project_id ?? null,
 				run_id: input.run_id ?? null,
 				stage_id: input.stage_id ?? null,
-				screenshot_path: null,
+				screenshot_path: input.screenshot_path ?? null,
 				status: 'new',
 				created_at_ms: Date.now()
 			};
