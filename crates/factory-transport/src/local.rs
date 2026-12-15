@@ -322,14 +322,31 @@ impl LocalTransport {
         }
 
         let mut child = command.spawn()?;
-        if let Some(bytes) = stdin_bytes
-            && let Some(mut stdin) = child.stdin.take()
-        {
-            stdin.write_all(bytes).await?;
-            stdin.shutdown().await?;
-        }
+        let stdin_owned = stdin_bytes.map(|b| b.to_vec());
 
-        let output = tokio::time::timeout(timeout, child.wait_with_output())
+        // Run stdin delivery and stdout/stderr draining concurrently inside ONE timeout
+        // so large/unread stdin can never hang or deadlock against full output pipes.
+        let interaction = async move {
+            let mut stdin_handle = child.stdin.take();
+            let write_fut = async move {
+                if let (Some(bytes), Some(mut stdin)) = (stdin_owned, stdin_handle.take()) {
+                    if let Err(err) = stdin.write_all(&bytes).await
+                        && err.kind() != std::io::ErrorKind::BrokenPipe
+                    {
+                        return Err(err);
+                    }
+                    let _ = stdin.shutdown().await;
+                }
+                Ok::<(), std::io::Error>(())
+            };
+            let wait_fut = child.wait_with_output();
+            let (write_res, wait_res) = tokio::join!(write_fut, wait_fut);
+            let output = wait_res?;
+            write_res?;
+            Ok::<std::process::Output, std::io::Error>(output)
+        };
+
+        let output = tokio::time::timeout(timeout, interaction)
             .await
             .map_err(|_| TransportError::Timeout {
                 command: program.clone(),
@@ -378,8 +395,21 @@ fn temp_sibling_path(target: &Path, tag: &str, seq: u64) -> PathBuf {
     }
 }
 
+/// Copy a file or directory safely without ever following symlinks or leaving `dst` absent.
+///
+/// - Rejects symlinks and non-regular entries using `symlink_metadata` (prevents escaping source tree).
+/// - Single file: atomic temp-file + rename.
+/// - New directory (e.g. content-addressed bundle): stages completely into sibling temp dir, then
+///   single atomic `rename` (never partially visible).
+/// - Existing directory: atomically replaces files in-place via per-file temp+rename and prunes
+///   stale entries without ever unlinking/removing `dst` itself.
 async fn copy_path_atomic(src: &Path, dst: &Path) -> TransportResult<()> {
-    let meta = fs::metadata(src).await?;
+    let meta = fs::symlink_metadata(src).await?;
+    if meta.file_type().is_symlink() || (!meta.is_file() && !meta.is_dir()) {
+        return Err(TransportError::SymlinkNotAllowed(
+            src.to_string_lossy().into_owned(),
+        ));
+    }
     if meta.is_file() {
         let bytes = fs::read(src).await?;
         let local = LocalTransport::local();
@@ -389,47 +419,115 @@ async fn copy_path_atomic(src: &Path, dst: &Path) -> TransportResult<()> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).await?;
     }
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_dir = temp_sibling_path(dst, "dir", seq);
-    let src_owned = src.to_path_buf();
-    let tmp_owned = tmp_dir.clone();
 
-    let copy_res = tokio::task::spawn_blocking(move || copy_dir_recursive(&src_owned, &tmp_owned))
+    if !fs::try_exists(dst).await? {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_dir = temp_sibling_path(dst, "dir", seq);
+        let src_owned = src.to_path_buf();
+        let tmp_owned = tmp_dir.clone();
+
+        let copy_res = tokio::task::spawn_blocking(move || {
+            copy_dir_recursive_no_symlinks(&src_owned, &tmp_owned)
+        })
         .await
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
-    if let Err(err) = copy_res {
-        let _ = fs::remove_dir_all(&tmp_dir).await;
-        return Err(TransportError::Io(err));
+        .map_err(|e| TransportError::Io(std::io::Error::other(e.to_string())))?;
+        if let Err(err) = copy_res {
+            let _ = fs::remove_dir_all(&tmp_dir).await;
+            return Err(err);
+        }
+
+        if let Err(err) = fs::rename(&tmp_dir, dst).await {
+            let _ = fs::remove_dir_all(&tmp_dir).await;
+            // Another writer may have published the immutable directory concurrently.
+            if fs::try_exists(dst).await.unwrap_or(false) {
+                return Ok(());
+            }
+            return Err(TransportError::Io(err));
+        }
+        return Ok(());
     }
 
-    let bak_dir = temp_sibling_path(dst, "bak", seq);
-    let had_existing = fs::try_exists(dst).await?;
-    if had_existing {
-        fs::rename(dst, &bak_dir).await?;
+    let dst_meta = fs::symlink_metadata(dst).await?;
+    if dst_meta.file_type().is_symlink() || !dst_meta.is_dir() {
+        return Err(TransportError::SymlinkNotAllowed(
+            dst.to_string_lossy().into_owned(),
+        ));
     }
-    if let Err(err) = fs::rename(&tmp_dir, dst).await {
-        if had_existing {
-            let _ = fs::rename(&bak_dir, dst).await;
+
+    let src_owned = src.to_path_buf();
+    let dst_owned = dst.to_path_buf();
+    tokio::task::spawn_blocking(move || sync_dir_in_place_no_symlinks(&src_owned, &dst_owned))
+        .await
+        .map_err(|e| TransportError::Io(std::io::Error::other(e.to_string())))??;
+    Ok(())
+}
+
+fn copy_dir_recursive_no_symlinks(src: &Path, dst: &Path) -> TransportResult<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let meta = std::fs::symlink_metadata(&src_path)?;
+        if meta.file_type().is_symlink() || (!meta.is_dir() && !meta.is_file()) {
+            return Err(TransportError::SymlinkNotAllowed(
+                src_path.to_string_lossy().into_owned(),
+            ));
         }
-        let _ = fs::remove_dir_all(&tmp_dir).await;
-        return Err(TransportError::Io(err));
-    }
-    if had_existing {
-        let _ = fs::remove_dir_all(&bak_dir).await;
+        let dst_path = dst.join(entry.file_name());
+        if meta.is_dir() {
+            copy_dir_recursive_no_symlinks(&src_path, &dst_path)?;
+        } else {
+            std::fs::copy(&src_path, &dst_path)?;
+        }
     }
     Ok(())
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+fn sync_dir_in_place_no_symlinks(src: &Path, dst: &Path) -> TransportResult<()> {
     std::fs::create_dir_all(dst)?;
+    let mut keep_names = std::collections::BTreeSet::new();
+
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
-        let ty = entry.file_type()?;
-        let dst_path = dst.join(entry.file_name());
-        if ty.is_dir() {
-            copy_dir_recursive(&entry.path(), &dst_path)?;
+        let src_path = entry.path();
+        let meta = std::fs::symlink_metadata(&src_path)?;
+        if meta.file_type().is_symlink() || (!meta.is_dir() && !meta.is_file()) {
+            return Err(TransportError::SymlinkNotAllowed(
+                src_path.to_string_lossy().into_owned(),
+            ));
+        }
+        let name = entry.file_name();
+        keep_names.insert(name.clone());
+        let dst_path = dst.join(&name);
+
+        if meta.is_dir() {
+            if let Ok(existing) = std::fs::symlink_metadata(&dst_path)
+                && (existing.file_type().is_symlink() || !existing.is_dir())
+            {
+                std::fs::remove_file(&dst_path)?;
+            }
+            sync_dir_in_place_no_symlinks(&src_path, &dst_path)?;
         } else {
-            std::fs::copy(entry.path(), dst_path)?;
+            let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let tmp = temp_sibling_path(&dst_path, "sync", seq);
+            std::fs::copy(&src_path, &tmp)?;
+            if let Err(err) = std::fs::rename(&tmp, &dst_path) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(TransportError::Io(err));
+            }
+        }
+    }
+
+    for entry in std::fs::read_dir(dst)? {
+        let entry = entry?;
+        if !keep_names.contains(&entry.file_name()) {
+            let p = entry.path();
+            let meta = std::fs::symlink_metadata(&p)?;
+            if meta.is_dir() {
+                std::fs::remove_dir_all(&p)?;
+            } else {
+                std::fs::remove_file(&p)?;
+            }
         }
     }
     Ok(())
@@ -620,5 +718,59 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, TransportError::Timeout { .. }));
+
+        // Large stdin to a child that never reads stdin MUST still honor timeout (P1-5)
+        let big_stdin = vec![b'x'; 256 * 1024];
+        let stdin_timeout = transport
+            .exec_with_stdin(
+                &["sleep".into(), "5".into()],
+                None,
+                &big_stdin,
+                Duration::from_millis(120),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(stdin_timeout, TransportError::Timeout { .. }));
+    }
+
+    #[tokio::test]
+    async fn push_path_rejects_symlinks_in_checkpoint_tree_and_updates_in_place() {
+        let dir = make_tmp_dir("symlink-copy");
+        let transport = LocalTransport::local();
+
+        let outside = dir.join("secret-outside.txt");
+        std::fs::write(&outside, "top-secret").unwrap();
+
+        let src_dir = dir.join("src-artifacts");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("plan.md"), "v1").unwrap();
+        let dst_dir = dir.join("dst-artifacts");
+
+        // Initial clean copy succeeds
+        transport.push_path(&src_dir, &dst_dir).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dst_dir.join("plan.md")).unwrap(),
+            "v1"
+        );
+
+        // In-place update replaces content cleanly
+        std::fs::write(src_dir.join("plan.md"), "v2").unwrap();
+        transport.push_path(&src_dir, &dst_dir).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dst_dir.join("plan.md")).unwrap(),
+            "v2"
+        );
+
+        // Adding a symlink inside source tree MUST be rejected without copying target
+        transport
+            .ensure_symlink(&outside, &src_dir.join("escape.txt"))
+            .await
+            .unwrap();
+        let dst2 = dir.join("dst-escape");
+        let err = transport.push_path(&src_dir, &dst2).await.unwrap_err();
+        assert!(matches!(err, TransportError::SymlinkNotAllowed(_)));
+        assert!(!dst2.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

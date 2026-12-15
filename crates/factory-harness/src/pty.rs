@@ -3,9 +3,10 @@ use std::path::Path;
 
 use async_trait::async_trait;
 use factory_domain::{
-    HarnessCommand, HarnessCommandEnvelope, HarnessTier, MuxHandle, SpawnSpec, StageLaunchConfig,
+    CaptureFormat, HarnessCommand, HarnessCommandEnvelope, HarnessEvent, HarnessTier, MuxHandle,
+    SpawnSpec, StageLaunchConfig, StageVerdict,
 };
-use factory_mux::MultiplexerAdapter;
+use factory_mux::{BlockStatus, MultiplexerAdapter};
 use factory_transport::NodeTransport;
 
 use crate::{HarnessAdapter, HarnessError, HarnessResult, PreparedLaunch};
@@ -31,11 +32,95 @@ impl GenericPtyHarnessAdapter {
         &self.completion_sentinel
     }
 
-    /// Detect whether captured PTY scrollback contains the stage completion sentinel.
+    /// Detect whether captured PTY scrollback contains the stage completion sentinel on its own line.
     pub fn screen_contains_sentinel(&self, screen_text: &str) -> bool {
         screen_text
             .lines()
             .any(|line| line.trim() == self.completion_sentinel)
+    }
+
+    /// Format the complete PTY task prompt (Persona + Memory + Initial Task + Completion Sentinel).
+    pub fn format_prompt(&self, cfg: &StageLaunchConfig, memory_slice_markdown: &str) -> String {
+        let mut out = String::new();
+        out.push_str("# Persona\n");
+        out.push_str(&cfg.persona.system_instructions);
+        out.push_str("\n\n");
+        if !memory_slice_markdown.trim().is_empty() {
+            out.push_str("# Memory\n");
+            out.push_str(memory_slice_markdown);
+            out.push_str("\n\n");
+        }
+        out.push_str("# Task\n");
+        out.push_str(&cfg.initial_prompt);
+        out.push_str("\n\nWhen finished, print `");
+        out.push_str(&self.completion_sentinel);
+        out.push_str("` on its own line.\n");
+        out
+    }
+
+    /// Deliver the prepared task prompt into the live PTY after `spawn_block`.
+    pub async fn dispatch_initial_prompt(
+        &self,
+        mux: &dyn MultiplexerAdapter,
+        handle: &MuxHandle,
+        cfg: &StageLaunchConfig,
+        memory_slice_markdown: &str,
+    ) -> HarnessResult<()> {
+        let prompt = self.format_prompt(cfg, memory_slice_markdown);
+        mux.send_input(handle, &prompt, true).await?;
+        Ok(())
+    }
+
+    /// Observe PTY scrollback and block lifecycle to emit normalized coarse `HarnessEvent`s.
+    pub async fn poll_status_events(
+        &self,
+        mux: &dyn MultiplexerAdapter,
+        handle: &MuxHandle,
+        ts_ms: i64,
+    ) -> HarnessResult<Vec<HarnessEvent>> {
+        let status = mux.block_status(handle).await?;
+        let mut events = Vec::new();
+        match status {
+            BlockStatus::Running => {
+                let text = mux.capture(handle, CaptureFormat::Text, true).await?;
+                if self.screen_contains_sentinel(&text) {
+                    events.push(HarnessEvent::StageCompleted {
+                        verdict: StageVerdict::Pass,
+                        summary: "PTY completion sentinel detected".into(),
+                        ts_ms,
+                    });
+                }
+            }
+            BlockStatus::Exited { exit_code } => {
+                let text = mux
+                    .capture(handle, CaptureFormat::Text, true)
+                    .await
+                    .unwrap_or_default();
+                if self.screen_contains_sentinel(&text) || exit_code == Some(0) {
+                    events.push(HarnessEvent::StageCompleted {
+                        verdict: StageVerdict::Pass,
+                        summary: format!("PTY process exited cleanly (code={exit_code:?})"),
+                        ts_ms,
+                    });
+                } else {
+                    events.push(HarnessEvent::Error {
+                        code: "pty_process_exited".into(),
+                        message: format!("PTY process exited unexpectedly (code={exit_code:?})"),
+                        retryable: false,
+                        ts_ms,
+                    });
+                }
+            }
+            BlockStatus::Missing => {
+                events.push(HarnessEvent::Error {
+                    code: "pty_block_missing".into(),
+                    message: "Multiplexer block disappeared before stage completion".into(),
+                    retryable: false,
+                    ts_ms,
+                });
+            }
+        }
+        Ok(events)
     }
 }
 
@@ -59,10 +144,7 @@ impl HarnessAdapter for GenericPtyHarnessAdapter {
         let stage_dir = Path::new(&cfg.stage_dir);
         transport.ensure_dir(stage_dir).await?;
         let prompt_path = stage_dir.join("pty-prompt.md");
-        let combined = format!(
-            "{}\n\n{}\n\nWhen finished, print `{}` on its own line.\n",
-            cfg.persona.system_instructions, memory_slice_markdown, self.completion_sentinel
-        );
+        let combined = self.format_prompt(cfg, memory_slice_markdown);
         transport
             .write_file_atomic(&prompt_path, combined.as_bytes())
             .await?;
@@ -130,38 +212,136 @@ impl HarnessAdapter for GenericPtyHarnessAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use factory_domain::{MuxKind, NodeId};
+    use factory_domain::*;
     use factory_mux::RexAdapter;
+    use factory_mux::rex::RunnerOutput;
     use factory_transport::LocalTransport;
-    use std::sync::Arc;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
 
-    struct NoopRunner;
+    struct SeqRunner {
+        outputs: Mutex<VecDeque<RunnerOutput>>,
+        sent_stdins: Mutex<Vec<String>>,
+    }
 
-    #[async_trait]
-    impl factory_mux::RexRunner for NoopRunner {
-        async fn run(
-            &self,
-            _binary: &str,
-            _args: &[String],
-            _stdin: Option<&[u8]>,
-            _timeout: std::time::Duration,
-        ) -> factory_mux::MuxResult<factory_mux::rex::RunnerOutput> {
-            Ok(factory_mux::rex::RunnerOutput {
-                exit_code: 0,
-                stdout: String::new(),
-                stderr: String::new(),
+    impl SeqRunner {
+        fn new(outputs: Vec<RunnerOutput>) -> Arc<Self> {
+            Arc::new(Self {
+                outputs: Mutex::new(VecDeque::from(outputs)),
+                sent_stdins: Mutex::new(Vec::new()),
             })
         }
     }
 
+    #[async_trait]
+    impl factory_mux::RexRunner for SeqRunner {
+        async fn run(
+            &self,
+            _binary: &str,
+            _args: &[String],
+            stdin: Option<&[u8]>,
+            _timeout: std::time::Duration,
+        ) -> factory_mux::MuxResult<RunnerOutput> {
+            if let Some(bytes) = stdin {
+                self.sent_stdins
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(bytes).into_owned());
+            }
+            Ok(self
+                .outputs
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(RunnerOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                }))
+        }
+    }
+
     #[tokio::test]
-    async fn pty_fallback_detects_sentinel_and_routes_commands() {
+    async fn pty_fallback_includes_initial_prompt_dispatches_and_polls_lifecycle_events() {
+        let tmp = std::env::temp_dir().join(format!("aifragments-pty-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
         let adapter = GenericPtyHarnessAdapter::new("codex", vec!["--quiet".into()]);
-        assert!(adapter.screen_contains_sentinel("done\n  __FACTORY_STAGE_DONE__  \n"));
-        assert!(!adapter.screen_contains_sentinel("still working __FACTORY_STAGE_DONE__"));
+        let ws = RequirementWorkspace::new(
+            tmp.join("w").to_string_lossy(),
+            vec![RepoWorktree {
+                repo_id: "r1".into(),
+                slug: "repo".into(),
+                path: tmp.join("w/repos/repo").to_string_lossy().into(),
+                branch: "factory/t".into(),
+                base_ref: "main".into(),
+            }],
+        )
+        .unwrap();
+        let cfg = StageLaunchConfig {
+            stage_run_id: "st-pty-1".into(),
+            workspace: ws,
+            bundle_dir: tmp.join("bundle").to_string_lossy().into(),
+            stage_dir: tmp.join("stage").to_string_lossy().into(),
+            session_id: "sess-pty".into(),
+            persona: ResolvedPersona {
+                id: "impl".into(),
+                name: "Impl".into(),
+                role: "Code".into(),
+                system_instructions: "Follow rules.".into(),
+                models: vec![],
+                max_transient_errors_before_failover: 1,
+                stage_budget_cap_usd: None,
+                skills: vec![],
+                extensions: vec![],
+                mcp_allowlist: McpAllowlist::default(),
+            },
+            initial_prompt: "Implement the retry backoff helper.".into(),
+            budget_cap_usd: None,
+            trust_project_pi: false,
+        };
 
         let transport = LocalTransport::local();
-        let mux = RexAdapter::new(NodeId::local(), None, Arc::new(NoopRunner));
+        let prepared = adapter
+            .prepare_env(&transport, &cfg, "Layer 0 memory")
+            .await
+            .unwrap();
+        let prompt_file = std::fs::read_to_string(&prepared.system_prompt_file).unwrap();
+        assert!(prompt_file.contains("Implement the retry backoff helper."));
+        assert!(prompt_file.contains("__FACTORY_STAGE_DONE__"));
+
+        let runner = SeqRunner::new(vec![
+            // dispatch_initial_prompt -> send_input
+            RunnerOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            // poll_status_events #1: running + sentinel on screen
+            RunnerOutput {
+                exit_code: 0,
+                stdout: r#"{"last_exit":null}"#.into(),
+                stderr: String::new(),
+            },
+            RunnerOutput {
+                exit_code: 0,
+                stdout: "All tests pass\n__FACTORY_STAGE_DONE__\n".into(),
+                stderr: String::new(),
+            },
+            // poll_status_events #2: crashed exit_code=2 without sentinel
+            RunnerOutput {
+                exit_code: 0,
+                stdout: r#"{"last_exit":{"exit_code":2}}"#.into(),
+                stderr: String::new(),
+            },
+            RunnerOutput {
+                exit_code: 0,
+                stdout: "panic: boom\n".into(),
+                stderr: String::new(),
+            },
+        ]);
+        let mux = RexAdapter::new(NodeId::local(), None, runner.clone());
         let handle = MuxHandle {
             node_id: NodeId::local(),
             mux_kind: MuxKind::Rex,
@@ -171,17 +351,38 @@ mod tests {
             session_label: "lbl".into(),
         };
 
-        let steer = HarnessCommandEnvelope {
-            seq: 1,
-            cmd_id: "c1".into(),
-            command: HarnessCommand::Steer {
-                message: "check clippy".into(),
-            },
-        };
         adapter
-            .send_command(&transport, &mux, &handle, Path::new("/tmp"), &steer)
+            .dispatch_initial_prompt(&mux, &handle, &cfg, "Layer 0 memory")
             .await
             .unwrap();
+        assert!(
+            runner.sent_stdins.lock().unwrap()[0].contains("Implement the retry backoff helper.")
+        );
+
+        let evts1 = adapter
+            .poll_status_events(&mux, &handle, 100)
+            .await
+            .unwrap();
+        assert!(matches!(
+            evts1.as_slice(),
+            [HarnessEvent::StageCompleted {
+                verdict: StageVerdict::Pass,
+                ..
+            }]
+        ));
+
+        let evts2 = adapter
+            .poll_status_events(&mux, &handle, 200)
+            .await
+            .unwrap();
+        assert!(matches!(
+            evts2.as_slice(),
+            [HarnessEvent::Error {
+                code,
+                retryable: false,
+                ..
+            }] if code == "pty_process_exited"
+        ));
 
         let unsupported = HarnessCommandEnvelope {
             seq: 2,
@@ -198,5 +399,7 @@ mod tests {
                 .await,
             Err(HarnessError::UnsupportedInPtyMode("set_model"))
         ));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

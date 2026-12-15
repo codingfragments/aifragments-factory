@@ -20,6 +20,9 @@ pub enum TransportError {
     #[error("symlink creation failed: {0}")]
     SymlinkFailed(String),
 
+    #[error("refusing to copy symlink or non-regular entry at `{0}`")]
+    SymlinkNotAllowed(String),
+
     #[error("filesystem watcher error: {0}")]
     Watcher(String),
 }

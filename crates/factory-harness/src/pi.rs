@@ -165,15 +165,20 @@ impl HarnessAdapter for PiHarnessAdapter {
                 .await?;
         }
 
-        // Materialize bundled factory-bridge.ts if not already staged in the bundle.
-        let bridge_path = Path::new(&cfg.bundle_dir)
+        // Prefer the immutable bundle's published bridge; if absent (e.g. direct M0 smoke launch),
+        // stage the embedded bridge inside `stage_dir/bridge/` — NEVER mutate `bundle_dir` (P2-15).
+        let bundle_bridge_path = Path::new(&cfg.bundle_dir)
             .join("extensions")
             .join("factory-bridge.ts");
-        if !transport.path_exists(&bridge_path).await? {
+        let bridge_path = if transport.path_exists(&bundle_bridge_path).await? {
+            bundle_bridge_path
+        } else {
+            let staged = stage_dir.join("bridge").join("factory-bridge.ts");
             transport
-                .write_file_atomic(&bridge_path, PI_BRIDGE_SOURCE.as_bytes())
+                .write_file_atomic(&staged, PI_BRIDGE_SOURCE.as_bytes())
                 .await?;
-        }
+            staged
+        };
 
         // Write non-secret stage.env.json for factory-bridge.ts.
         let effective_budget = cfg.budget_cap_usd.or(cfg.persona.stage_budget_cap_usd);

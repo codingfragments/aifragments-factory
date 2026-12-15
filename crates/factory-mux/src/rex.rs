@@ -13,6 +13,10 @@ use tokio::process::Command;
 
 use crate::{BlockStatus, MultiplexerAdapter, MuxError, MuxHealth, MuxResult};
 
+/// Strict allowlist of non-secret environment variable keys permitted via Rex `--env`
+/// (Rex persists `--env` metadata with terminal state; zero vendor-specific rules in core).
+pub const ALLOWED_MUX_ENV_KEYS: &[&str] = &["FACTORY_STAGE_DIR"];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunnerOutput {
     pub exit_code: i32,
@@ -54,17 +58,33 @@ impl RexRunner for TokioRexRunner {
         }
 
         let mut child = cmd.spawn()?;
-        if let Some(bytes) = stdin
-            && let Some(mut child_stdin) = child.stdin.take()
-        {
-            child_stdin.write_all(bytes).await?;
-            child_stdin.shutdown().await?;
-        }
+        let stdin_owned = stdin.map(|b| b.to_vec());
 
-        let out = tokio::time::timeout(timeout, child.wait_with_output())
+        // Cover stdin delivery AND stdout/stderr draining inside ONE timeout.
+        let interaction = async move {
+            let mut stdin_handle = child.stdin.take();
+            let write_fut = async move {
+                if let (Some(bytes), Some(mut child_stdin)) = (stdin_owned, stdin_handle.take()) {
+                    if let Err(err) = child_stdin.write_all(&bytes).await
+                        && err.kind() != std::io::ErrorKind::BrokenPipe
+                    {
+                        return Err(err);
+                    }
+                    let _ = child_stdin.shutdown().await;
+                }
+                Ok::<(), std::io::Error>(())
+            };
+            let wait_fut = child.wait_with_output();
+            let (write_res, wait_res) = tokio::join!(write_fut, wait_fut);
+            let output = wait_res?;
+            write_res?;
+            Ok::<std::process::Output, std::io::Error>(output)
+        };
+
+        let out = tokio::time::timeout(timeout, interaction)
             .await
             .map_err(|_| MuxError::Timeout {
-                command: format!("{binary} {}", args.join(" ")),
+                command: format!("{binary} {}", redact_args_for_diagnostics(args)),
                 timeout_ms: timeout.as_millis() as u64,
             })??;
 
@@ -74,6 +94,48 @@ impl RexRunner for TokioRexRunner {
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         })
     }
+}
+
+/// Redact `--env` values and everything after `--` in error diagnostics so values never leak.
+pub fn redact_args_for_diagnostics(args: &[String]) -> String {
+    let mut out = Vec::with_capacity(args.len());
+    let mut after_env = false;
+    let mut after_dashdash = false;
+    for arg in args {
+        if after_dashdash {
+            out.push("<arg>".to_string());
+            continue;
+        }
+        if arg == "--" {
+            after_dashdash = true;
+            out.push("--".to_string());
+            continue;
+        }
+        if after_env {
+            after_env = false;
+            if let Some((k, _)) = arg.split_once('=') {
+                out.push(format!("{k}=<redacted>"));
+            } else {
+                out.push("<redacted>".to_string());
+            }
+            continue;
+        }
+        if arg == "--env" {
+            after_env = true;
+            out.push(arg.clone());
+            continue;
+        }
+        if let Some(rest) = arg.strip_prefix("--env=") {
+            if let Some((k, _)) = rest.split_once('=') {
+                out.push(format!("--env={k}=<redacted>"));
+            } else {
+                out.push("--env=<redacted>".to_string());
+            }
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    out.join(" ")
 }
 
 /// Primary `MultiplexerAdapter` backed by the `rex` CLI (local or `-S ssh://HOST`).
@@ -134,7 +196,7 @@ impl RexAdapter {
     }
 
     async fn exec_rex_ok(&self, sub_args: Vec<String>, stdin: Option<&[u8]>) -> MuxResult<String> {
-        let cmd_desc = format!("{} {}", self.binary, sub_args.join(" "));
+        let cmd_desc = format!("{} {}", self.binary, redact_args_for_diagnostics(&sub_args));
         let out = self.exec_rex(sub_args, stdin).await?;
         if out.exit_code != 0 {
             return Err(MuxError::CommandFailed {
@@ -158,32 +220,8 @@ impl RexAdapter {
     }
 }
 
-/// Reject environment variable keys that could leak credentials into Rex's persisted `--env` metadata.
+/// Strictly allow only explicitly permitted non-secret env keys via Rex `--env`.
 pub fn validate_non_secret_env(env: &BTreeMap<String, String>) -> MuxResult<()> {
-    const FORBIDDEN_SUBSTRINGS: &[&str] = &[
-        "KEY",
-        "SECRET",
-        "TOKEN",
-        "PASSWORD",
-        "PASSWD",
-        "CREDENTIAL",
-        "AUTH",
-        "COOKIE",
-        "PRIVATE",
-    ];
-    const FORBIDDEN_PREFIXES: &[&str] = &[
-        "OPENAI_",
-        "ANTHROPIC_",
-        "GOOGLE_API",
-        "GEMINI_",
-        "ELEVENLABS_",
-        "DD_",
-        "DATADOG_",
-        "AWS_",
-        "GH_",
-        "GITHUB_",
-    ];
-
     for key in env.keys() {
         if key.is_empty()
             || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -191,10 +229,7 @@ pub fn validate_non_secret_env(env: &BTreeMap<String, String>) -> MuxResult<()> 
         {
             return Err(MuxError::InvalidEnvKey { key: key.clone() });
         }
-        let upper = key.to_ascii_uppercase();
-        if FORBIDDEN_SUBSTRINGS.iter().any(|pat| upper.contains(pat))
-            || FORBIDDEN_PREFIXES.iter().any(|pfx| upper.starts_with(pfx))
-        {
+        if !ALLOWED_MUX_ENV_KEYS.contains(&key.as_str()) {
             return Err(MuxError::ForbiddenSecretEnv { key: key.clone() });
         }
     }
@@ -235,13 +270,13 @@ struct RexWindowNew {
 }
 
 #[derive(Debug, Deserialize)]
-struct RexBlockInspect {
-    block: Option<RexBlockInfo>,
+struct RexBlockProcess {
+    last_exit: Option<RexExitInfo>,
 }
 
 #[derive(Debug, Deserialize)]
-struct RexBlockInfo {
-    block_id: String,
+struct RexExitInfo {
+    exit_code: i32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -263,6 +298,15 @@ struct RexClientInfo {
     kind: Option<String>,
     platform: Option<String>,
     label: Option<String>,
+}
+
+fn stderr_indicates_not_found(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("not found")
+        || lower.contains("no such block")
+        || lower.contains("no such session")
+        || lower.contains("unknown block")
+        || lower.contains("unknown session")
 }
 
 #[async_trait]
@@ -392,32 +436,46 @@ impl MultiplexerAdapter for RexAdapter {
         })
     }
 
+    /// Inspect live vs. retained-exited vs. missing block status using Rex 1.0.2's
+    /// `rex block call process -b <BLOCK> -s <SESSION>` method.
+    ///
+    /// - `last_exit: null` -> `BlockStatus::Running`
+    /// - `last_exit: { exit_code }` -> `BlockStatus::Exited { exit_code: Some(exit_code) }`
+    /// - Confirmed `not found` stderr -> `BlockStatus::Missing`
+    /// - Server/connectivity failures -> propagated as `Err(MuxError::CommandFailed)`
     async fn block_status(&self, handle: &MuxHandle) -> MuxResult<BlockStatus> {
-        let out = self
-            .exec_rex(
-                vec![
-                    "block".into(),
-                    "inspect".into(),
-                    handle.block_id.clone(),
-                    "-s".into(),
-                    handle.session_id.clone(),
-                    "--json".into(),
-                ],
-                None,
-            )
-            .await?;
+        let sub_args = vec![
+            "block".into(),
+            "call".into(),
+            "process".into(),
+            "-s".into(),
+            handle.session_id.clone(),
+            "-b".into(),
+            handle.block_id.clone(),
+        ];
+        let out = self.exec_rex(sub_args, None).await?;
 
         if out.exit_code != 0 {
-            return Ok(BlockStatus::Missing);
+            if stderr_indicates_not_found(&out.stderr) {
+                return Ok(BlockStatus::Missing);
+            }
+            return Err(MuxError::CommandFailed {
+                command: "rex block call process".into(),
+                exit_code: out.exit_code,
+                stderr: out.stderr.trim().to_string(),
+            });
         }
-        let inspected: RexBlockInspect =
+
+        let proc_info: RexBlockProcess =
             serde_json::from_str(&out.stdout).map_err(|e| MuxError::InvalidJson {
-                command: "rex block inspect --json".into(),
+                command: "rex block call process".into(),
                 message: e.to_string(),
             })?;
-        match inspected.block {
-            Some(b) if b.block_id == handle.block_id => Ok(BlockStatus::Running),
-            _ => Ok(BlockStatus::Missing),
+        match proc_info.last_exit {
+            Some(exit) => Ok(BlockStatus::Exited {
+                exit_code: Some(exit.exit_code),
+            }),
+            None => Ok(BlockStatus::Running),
         }
     }
 
@@ -457,7 +515,6 @@ impl MultiplexerAdapter for RexAdapter {
         if submit {
             args.push("--submit".into());
         }
-        // Pipe text via stdin so leading dashes or shell metacharacters never break parsing.
         self.exec_rex_ok(args, Some(text.as_bytes())).await?;
         Ok(())
     }
@@ -561,7 +618,6 @@ impl MultiplexerAdapter for RexAdapter {
             }
         };
 
-        // Switch client app to the session & window, then focus the exact block.
         let select_out = self
             .exec_rex(
                 vec![
@@ -589,7 +645,8 @@ impl MultiplexerAdapter for RexAdapter {
             });
         }
 
-        let _ = self
+        // Verify the final block focus succeeded; never falsely report Focused on failure (P1-7).
+        match self
             .exec_rex(
                 vec![
                     "focus".into(),
@@ -599,11 +656,30 @@ impl MultiplexerAdapter for RexAdapter {
                 ],
                 None,
             )
-            .await;
-
-        Ok(FocusOutcome::Focused {
-            client_id: target_client,
-        })
+            .await
+        {
+            Ok(focus_out) if focus_out.exit_code == 0 => Ok(FocusOutcome::Focused {
+                client_id: target_client,
+            }),
+            Ok(focus_out) => {
+                let msg = focus_out.stderr.trim();
+                Ok(FocusOutcome::ManualHint {
+                    reason: if msg.is_empty() {
+                        format!(
+                            "Rex selected session but failed to focus block (exit {}).",
+                            focus_out.exit_code
+                        )
+                    } else {
+                        msg.to_string()
+                    },
+                    cli_command: self.manual_focus_command(handle),
+                })
+            }
+            Err(err) => Ok(FocusOutcome::ManualHint {
+                reason: format!("Rex selected session but block focus failed: {err}"),
+                cli_command: self.manual_focus_command(handle),
+            }),
+        }
     }
 }
 
@@ -665,29 +741,123 @@ mod tests {
     }
 
     #[test]
-    fn secret_env_guard_blocks_credentials_and_allows_non_secret_paths() {
+    fn allowlist_env_guard_blocks_all_unapproved_vars_and_redacts_diagnostics() {
         let mut safe = BTreeMap::new();
         safe.insert("FACTORY_STAGE_DIR".into(), "/work/stages/s1".into());
         assert!(validate_non_secret_env(&safe).is_ok());
 
-        for bad_key in [
-            "OPENAI_API_KEY",
-            "ANTHROPIC_API_KEY",
-            "DD_API_KEY",
-            "MY_SECRET",
-            "GITHUB_TOKEN",
-            "DB_PASSWORD",
+        for disallowed in [
+            "CUSTOM_CREDENTIAL_FILE",
+            "DATABASE_URL",
+            "API_KEY",
+            "SOME_RANDOM_VAR",
         ] {
             let mut m = BTreeMap::new();
-            m.insert(bad_key.into(), "val".into());
+            m.insert(disallowed.into(), "val".into());
             assert!(
                 matches!(
                     validate_non_secret_env(&m),
                     Err(MuxError::ForbiddenSecretEnv { .. })
                 ),
-                "expected {bad_key} to be rejected"
+                "expected {disallowed} to be rejected by strict allowlist"
             );
         }
+
+        let redacted = redact_args_for_diagnostics(&[
+            "window".into(),
+            "new".into(),
+            "--env".into(),
+            "FACTORY_STAGE_DIR=/secret/path".into(),
+            "--".into(),
+            "pi".into(),
+            "--api-key".into(),
+            "supersecret".into(),
+        ]);
+        assert!(!redacted.contains("/secret/path"));
+        assert!(!redacted.contains("supersecret"));
+        assert!(redacted.contains("FACTORY_STAGE_DIR=<redacted>"));
+    }
+
+    #[tokio::test]
+    async fn block_status_distinguishes_running_exited_missing_and_connectivity_errors() {
+        let runner = MockRunner::with_responses(vec![
+            // Verified Rex 1.0.2 running fixture
+            ok_out(r#"{"last_exit":null,"child":{"pid":66908,"name":"pi"},"home":"/tmp"}"#),
+            // Verified Rex 1.0.2 --keep-open exited fixture
+            ok_out(r#"{"last_exit":{"exit_code":7,"error":"exit status 7"},"home":"/tmp"}"#),
+            // Verified Rex 1.0.2 missing block fixture
+            RunnerOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: r#"Error: block target "block:3" not found"#.into(),
+            },
+            // Connectivity / SSH failure MUST NOT be misclassified as Missing
+            RunnerOutput {
+                exit_code: 255,
+                stdout: String::new(),
+                stderr: "ssh: connect to host devbox port 22: Connection timed out".into(),
+            },
+        ]);
+        let adapter = RexAdapter::new(NodeId::local(), None, runner);
+        let handle = MuxHandle {
+            node_id: NodeId::local(),
+            mux_kind: MuxKind::Rex,
+            session_id: "session:1".into(),
+            window_id: "window:2".into(),
+            block_id: "block:3".into(),
+            session_label: "s".into(),
+        };
+
+        assert_eq!(
+            adapter.block_status(&handle).await.unwrap(),
+            BlockStatus::Running
+        );
+        assert_eq!(
+            adapter.block_status(&handle).await.unwrap(),
+            BlockStatus::Exited { exit_code: Some(7) }
+        );
+        assert_eq!(
+            adapter.block_status(&handle).await.unwrap(),
+            BlockStatus::Missing
+        );
+        assert!(matches!(
+            adapter.block_status(&handle).await,
+            Err(MuxError::CommandFailed { exit_code: 255, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn focus_client_returns_manual_hint_when_block_focus_fails_after_session_select() {
+        let client_ls_json = r#"{
+            "clients": [
+                {
+                    "client_id": "client:mac-1",
+                    "connection_state": "connected",
+                    "info": { "kind": "app", "platform": "macos", "label": "macbook" }
+                }
+            ]
+        }"#;
+        let runner = MockRunner::with_responses(vec![
+            ok_out(client_ls_json),
+            ok_out(""), // session.select succeeds
+            RunnerOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "Error: block target \"block:3\" not found".into(),
+            },
+        ]);
+        let adapter = RexAdapter::new(NodeId::local(), None, runner);
+        let handle = MuxHandle {
+            node_id: NodeId::local(),
+            mux_kind: MuxKind::Rex,
+            session_id: "session:1".into(),
+            window_id: "window:2".into(),
+            block_id: "block:3".into(),
+            session_label: "s".into(),
+        };
+
+        let outcome = adapter.focus_client(None, &handle).await.unwrap();
+        assert!(matches!(outcome, FocusOutcome::ManualHint { .. }));
     }
 
     #[tokio::test]
@@ -735,56 +905,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn focus_client_filters_app_clients_and_degrades_gracefully_on_refusal() {
-        let client_ls_json = r#"{
-            "clients": [
-                {
-                    "client_id": "client:bg-peer",
-                    "connection_state": "connected"
-                },
-                {
-                    "client_id": "client:mac-1",
-                    "connection_state": "connected",
-                    "info": { "kind": "app", "platform": "macos", "label": "macbook" }
-                }
-            ]
-        }"#;
-        let runner = MockRunner::with_responses(vec![
-            ok_out(client_ls_json),
-            RunnerOutput {
-                exit_code: 1,
-                stdout: String::new(),
-                stderr: "Remote Control is disabled in Rex.app".into(),
-            },
-        ]);
-        let adapter = RexAdapter::new(
-            NodeId::from("devbox"),
-            Some("ssh://devbox".into()),
-            runner.clone(),
-        );
-        let handle = MuxHandle {
-            node_id: NodeId::from("devbox"),
-            mux_kind: MuxKind::Rex,
-            session_id: "session:1".into(),
-            window_id: "window:2".into(),
-            block_id: "block:3".into(),
-            session_label: "s".into(),
-        };
-
-        let outcome = adapter.focus_client(None, &handle).await.unwrap();
-        match outcome {
-            FocusOutcome::ManualHint {
-                reason,
-                cli_command,
-            } => {
-                assert!(reason.contains("Remote Control"));
-                assert_eq!(
-                    cli_command,
-                    "rex -S ssh://devbox focus -s session:1 block:3"
-                );
-            }
-            other => panic!("expected ManualHint, got {other:?}"),
-        }
+    async fn tokio_runner_honors_timeout_with_unread_large_stdin() {
+        let runner = TokioRexRunner;
+        let big = vec![b'z'; 256 * 1024];
+        let err = runner
+            .run(
+                "sleep",
+                &["5".into()],
+                Some(&big),
+                Duration::from_millis(120),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MuxError::Timeout { .. }));
     }
 
     #[tokio::test]
@@ -810,53 +943,5 @@ mod tests {
         assert_eq!(calls[0].stdin.as_deref(), Some(b"--weird-flag".as_slice()));
         assert!(calls[0].args.contains(&"--submit".to_string()));
         assert!(calls[1].args.contains(&"close".to_string()));
-    }
-
-    #[tokio::test]
-    async fn ensure_session_reuses_existing_and_focus_client_succeeds() {
-        let runner = MockRunner::with_responses(vec![
-            ok_out(r#"{"sessions":[{"session_id":"session:existing","label":"proj-req-1"}]}"#),
-            ok_out(
-                r#"{"clients":[{"client_id":"client:mac","connection_state":"connected","info":{"kind":"app","platform":"macos","label":"macbook"}}]}"#,
-            ),
-            ok_out(""),
-            ok_out(""),
-            ok_out(r#"{"block":{"block_id":"block:3"}}"#),
-            RunnerOutput {
-                exit_code: 1,
-                stdout: String::new(),
-                stderr: "not found".into(),
-            },
-        ]);
-        let adapter = RexAdapter::new(NodeId::local(), None, runner.clone());
-
-        let sid = adapter.ensure_session("proj-req-1", "/work").await.unwrap();
-        assert_eq!(sid, "session:existing");
-
-        let handle = MuxHandle {
-            node_id: NodeId::local(),
-            mux_kind: MuxKind::Rex,
-            session_id: sid,
-            window_id: "window:2".into(),
-            block_id: "block:3".into(),
-            session_label: "proj-req-1".into(),
-        };
-
-        let outcome = adapter.focus_client(None, &handle).await.unwrap();
-        assert_eq!(
-            outcome,
-            FocusOutcome::Focused {
-                client_id: "client:mac".into()
-            }
-        );
-
-        assert_eq!(
-            adapter.block_status(&handle).await.unwrap(),
-            BlockStatus::Running
-        );
-        assert_eq!(
-            adapter.block_status(&handle).await.unwrap(),
-            BlockStatus::Missing
-        );
     }
 }
