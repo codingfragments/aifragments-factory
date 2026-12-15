@@ -70,7 +70,12 @@ factoryd status [--pid-file <path>]
 | `GET /api/state` | Consistent single-revision WAL `FactorySnapshot` |
 | `GET /api/events` | Server-Sent Events stream (`harness_event`, `gate_pending`, `gate_resolved`, `state_updated` incl. `stream_lag_resync`) |
 | `GET /api/runs/{run_id}/events` | Persisted `HarnessEvent[]` history for one run |
-| `POST /api/stages/launch` | Persist launch intent and launch interactive `pi` + `factory-bridge.ts` inside Rex (disabled in `--demo`) |
+| `POST /api/projects` | Register a Project with 1..N local Repositories & sync Layers 0–2 Memory into FTS5 |
+| `POST /api/requirements/start` | Prepare isolated 1..N repo git worktrees, push immutable bundle, and start the full 6-stage DAG |
+| `GET /api/artifacts/{id}/content` | Fetch bounded artifact content (`plan.md`, `arch-check.json`, `docs-diff.md`) for Gate review |
+| `GET /api/memory/search?q=...` | Search Git-backed Layers 0–2 Memory via SQLite FTS5 |
+| `POST /api/memory/proposals/{id}/accept\|reject` | Atomically promote accepted proposal into Git Layers 0–2 & re-index FTS5 (or reject) |
+| `POST /api/stages/launch` | Quick single-stage interactive `pi` + `factory-bridge.ts` launch inside Rex (disabled in `--demo`) |
 | `POST /api/stages/{attempt_id}/steer` | Serialized, crash-safe `steer` / `follow_up` / `abort` delivery via `inbox.jsonl` |
 | `POST /api/stages/{attempt_id}/handback` | Release `PausedForTakeover` lease via `resume_takeover` |
 | `POST /api/stages/{attempt_id}/focus-rex` | Focus connected Rex.app client on the stage's pane (or return copyable `ManualHint`) |

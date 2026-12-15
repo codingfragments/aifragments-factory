@@ -1,6 +1,9 @@
 import type {
+	ArtifactContentResponse,
 	CommandAck,
 	CreateFeedbackRequest,
+	CreateProjectRequest,
+	CreateProjectResponse,
 	FactorySnapshot,
 	FeedbackItem,
 	FocusOutcome,
@@ -11,8 +14,12 @@ import type {
 	JsonValue,
 	LaunchStageRequest,
 	LaunchStageResponse,
+	MemoryProposalDecisionResponse,
+	MemorySearchResponse,
 	ResolveGateRequest,
 	ResolveGateResponse,
+	StartRequirementRequest,
+	StartRequirementResponse,
 	SteerMode,
 	SteerStageRequest,
 	UpdateFeedbackStatusRequest,
@@ -169,6 +176,75 @@ export const factoryApi = {
 				body: JSON.stringify(body),
 				signal
 			}
+		);
+	},
+
+	async createProject(
+		payload: CreateProjectRequest,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<CreateProjectResponse> {
+		return fetchJson<CreateProjectResponse>(`${base}/api/projects`, {
+			method: 'POST',
+			body: JSON.stringify(payload),
+			signal
+		});
+	},
+
+	async startRequirement(
+		payload: StartRequirementRequest,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<StartRequirementResponse> {
+		return fetchJson<StartRequirementResponse>(`${base}/api/requirements/start`, {
+			method: 'POST',
+			body: JSON.stringify(payload),
+			signal
+		});
+	},
+
+	async getArtifactContent(
+		artifactId: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<ArtifactContentResponse> {
+		return fetchJson<ArtifactContentResponse>(
+			`${base}/api/artifacts/${encodeURIComponent(artifactId)}/content`,
+			{ signal }
+		);
+	},
+
+	async searchMemory(
+		query: string,
+		limit = 20,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<MemorySearchResponse> {
+		const params = new URLSearchParams({ q: query, limit: String(limit) });
+		return fetchJson<MemorySearchResponse>(`${base}/api/memory/search?${params.toString()}`, {
+			signal
+		});
+	},
+
+	async acceptMemoryProposal(
+		proposalId: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<MemoryProposalDecisionResponse> {
+		return fetchJson<MemoryProposalDecisionResponse>(
+			`${base}/api/memory/proposals/${encodeURIComponent(proposalId)}/accept`,
+			{ method: 'POST', signal }
+		);
+	},
+
+	async rejectMemoryProposal(
+		proposalId: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<MemoryProposalDecisionResponse> {
+		return fetchJson<MemoryProposalDecisionResponse>(
+			`${base}/api/memory/proposals/${encodeURIComponent(proposalId)}/reject`,
+			{ method: 'POST', signal }
 		);
 	}
 };

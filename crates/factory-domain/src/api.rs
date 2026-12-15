@@ -3,8 +3,9 @@ use ts_rs::TS;
 
 use crate::gates::GateType;
 use crate::harness::{HarnessEvent, MuxHandle};
-use crate::memory::{FeedbackKind, FeedbackStatus};
-use crate::workspace::NodeHealth;
+use crate::memory::{FeedbackKind, FeedbackStatus, MemoryDoc, MemoryProposalStatus};
+use crate::workflow::ArtifactRecord;
+use crate::workspace::{NodeHealth, Project, Repository, RequirementWorkspace};
 
 /// Normalized SSE event pushed over `GET /api/events`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -150,4 +151,91 @@ pub struct UpdateFeedbackStatusRequest {
 pub struct UpdateFeedbackStatusResponse {
     pub ok: bool,
     pub id: String,
+}
+
+// ---- M1a Factory Loop Contracts ----
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CreateRepositoryInput {
+    pub slug: String,
+    pub local_path: String,
+    pub default_branch: String,
+    #[serde(default)]
+    pub arch_role: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CreateProjectRequest {
+    pub slug: String,
+    pub name: String,
+    #[serde(default)]
+    pub memory_root: Option<String>,
+    #[serde(default)]
+    pub trust_project_pi: bool,
+    #[serde(default)]
+    pub strict_arch_blocking: bool,
+    pub repositories: Vec<CreateRepositoryInput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CreateProjectResponse {
+    pub project: Project,
+    pub repositories: Vec<Repository>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct StartRequirementRequest {
+    pub project_id: String,
+    pub title: String,
+    pub description: String,
+    pub target_repo_ids: Vec<String>,
+    #[serde(default)]
+    pub workflow_yaml: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct StartRequirementResponse {
+    pub requirement_id: String,
+    pub run_id: String,
+    pub attempt_id: String,
+    pub bundle_hash: String,
+    pub workspace: RequirementWorkspace,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ArtifactContentResponse {
+    pub artifact: ArtifactRecord,
+    pub content: String,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MemoryProposalDecisionResponse {
+    pub ok: bool,
+    pub proposal_id: String,
+    pub status: MemoryProposalStatus,
+    pub updated_doc: Option<MemoryDoc>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MemorySearchQuery {
+    #[serde(default)]
+    pub q: String,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MemorySearchResponse {
+    pub query: String,
+    pub results: Vec<MemoryDoc>,
 }

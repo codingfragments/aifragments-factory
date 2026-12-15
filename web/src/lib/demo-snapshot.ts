@@ -537,9 +537,9 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 			{
 				id: 'art-atlas-arch',
 				attempt_id: 'att-atlas-rev-1',
-				name: 'arch-check.json',
+				name: 'engine-arch-check.json',
 				sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
-				rel_path: 'runs/run-atlas-checkout/att-atlas-rev-1/arch-check.json',
+				rel_path: 'artifacts/engine-arch-check.json',
 				mime_type: 'application/json',
 				created_at_ms: BASE + 47_000
 			},
@@ -882,4 +882,28 @@ export const STATIC_DEMO_EVENTS: Record<string, HarnessEvent[]> = {
 			ts_ms: BASE + 44_000
 		}
 	]
+};
+
+export const STATIC_DEMO_ARTIFACTS: Record<string, string> = {
+	'art-atlas-arch': JSON.stringify(
+		{
+			verdict: 'warn',
+			violations: [
+				{
+					severity: 'advisory',
+					origin: 'llm_inferred',
+					rule_ref: 'projects/atlas-commerce/contracts.md#idempotency',
+					repo: 'sdk',
+					file: 'src/checkout-client.ts',
+					summary:
+						'Retry helper reuses Idempotency-Key across 503 responses; consider documenting 24h TTL window in SDK README.',
+					suggested_fix: 'Add a short TTL note under SDK retry examples or accept as-is.'
+				}
+			]
+		},
+		null,
+		2
+	),
+	'art-atlas-docs':
+		'# Living Documentation Diff\n\n- Updated `api/docs/checkout.md` with `Idempotency-Key` header specification.\n- Updated `sdk/readme.md` with automatic retry behavior.\n'
 };

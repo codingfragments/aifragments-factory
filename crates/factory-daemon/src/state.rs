@@ -1,28 +1,114 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use factory_domain::*;
+use factory_engine::FactoryEngine;
 use factory_harness::{HarnessAdapter, PiHarnessAdapter};
+use factory_memory::MemoryRepository;
 use factory_mux::MultiplexerAdapter;
 use factory_store::FactoryStore;
 use factory_transport::NodeTransport;
-use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
+use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock, broadcast, watch};
 use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult};
+
+/// Canonical root-scoped MemoryDoc ID shared by full scans AND promotions (P1 #4).
+pub fn canonical_memory_doc_id(
+    canonical_root: &Path,
+    layer: MemoryLayer,
+    rel_path: &str,
+) -> String {
+    let norm_rel = rel_path.replace('\\', "/");
+    let scoped_seed = format!(
+        "{}:{:?}:{norm_rel}",
+        canonical_root.to_string_lossy(),
+        layer
+    );
+    format!(
+        "mem-{}",
+        &factory_memory::sha256_hex(scoped_seed.as_bytes())[..16]
+    )
+}
+
+/// Normalize a canonical promotion target lock key across equivalent path aliases (P1 #5).
+pub fn canonical_memory_target_key(
+    canonical_root: &Path,
+    layer: MemoryLayer,
+    target_slug: &str,
+    target_path: &str,
+) -> String {
+    let norm_path = target_path
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string();
+    format!(
+        "{}:{:?}:{}:{}",
+        canonical_root.to_string_lossy(),
+        layer,
+        target_slug,
+        norm_path
+    )
+}
+
+#[derive(Debug)]
+pub enum VerifiedArtifactError {
+    UnsafePath(String),
+    NotFound(String),
+    Truncated {
+        artifact_id: String,
+        max_bytes: usize,
+    },
+    DigestMismatch {
+        artifact_id: String,
+        expected: String,
+        actual: String,
+    },
+    Transport(String),
+}
+
+impl std::fmt::Display for VerifiedArtifactError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsafePath(msg) => write!(f, "{msg}"),
+            Self::NotFound(msg) => write!(f, "artifact file not found: {msg}"),
+            Self::Truncated {
+                artifact_id,
+                max_bytes,
+            } => write!(
+                f,
+                "artifact `{artifact_id}` exceeded complete-read bound ({max_bytes} bytes)"
+            ),
+            Self::DigestMismatch {
+                artifact_id,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "artifact `{artifact_id}` content digest `{actual}` does not match recorded `{expected}`"
+            ),
+            Self::Transport(msg) => write!(f, "artifact transport error: {msg}"),
+        }
+    }
+}
 
 pub struct AppState {
     pub store: Arc<Mutex<FactoryStore>>,
     pub transport: Arc<dyn NodeTransport>,
     pub mux: Arc<dyn MultiplexerAdapter>,
     pub harness: Arc<PiHarnessAdapter>,
+    pub engine: Arc<FactoryEngine>,
     pub events_tx: broadcast::Sender<DaemonSseEvent>,
     pub shutdown_tx: watch::Sender<bool>,
     pub work_root: PathBuf,
     pub demo_mode: bool,
     inbox_seqs: Mutex<BTreeMap<String, u64>>,
     attempt_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
+    run_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
+    proposal_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
+    memory_target_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
+    pub memory_sync_lock: Arc<AsyncRwLock<()>>,
 }
 
 impl AppState {
@@ -36,18 +122,189 @@ impl AppState {
     ) -> Arc<Self> {
         let (events_tx, _) = broadcast::channel(512);
         let (shutdown_tx, _) = watch::channel(false);
+        let engine = Arc::new(FactoryEngine::new(
+            transport.clone(),
+            mux.clone(),
+            harness.clone(),
+            work_root.clone(),
+            None,
+        ));
         Arc::new(Self {
             store: Arc::new(Mutex::new(store)),
             transport,
             mux,
             harness,
+            engine,
             events_tx,
             shutdown_tx,
             work_root,
             demo_mode,
             inbox_seqs: Mutex::new(BTreeMap::new()),
             attempt_locks: Mutex::new(BTreeMap::new()),
+            run_locks: Mutex::new(BTreeMap::new()),
+            proposal_locks: Mutex::new(BTreeMap::new()),
+            memory_target_locks: Mutex::new(BTreeMap::new()),
+            memory_sync_lock: Arc::new(AsyncRwLock::new(())),
         })
+    }
+
+    /// Shared verified bounded artifact read used by BOTH HTTP `/api/artifacts/{id}/content`
+    /// and watcher DAG completion reads (P0 #3 & #5).
+    pub async fn read_verified_artifact(
+        &self,
+        artifact: &ArtifactRecord,
+        max_bytes: usize,
+        reject_truncated: bool,
+    ) -> Result<(Vec<u8>, bool), VerifiedArtifactError> {
+        let rel_within = artifact
+            .rel_path
+            .strip_prefix("artifacts/")
+            .ok_or_else(|| {
+                VerifiedArtifactError::UnsafePath(format!(
+                    "artifact `{}` has unsafe relative path `{}`",
+                    artifact.id, artifact.rel_path
+                ))
+            })?;
+        let artifacts_root = self
+            .stage_dir(&artifact.attempt_id)
+            .map_err(|e| VerifiedArtifactError::UnsafePath(e.to_string()))?
+            .join("artifacts");
+
+        let Some((bytes, truncated)) = self
+            .transport
+            .read_bounded_contained_file(&artifacts_root, rel_within, max_bytes)
+            .await
+            .map_err(|e| VerifiedArtifactError::Transport(e.to_string()))?
+        else {
+            return Err(VerifiedArtifactError::NotFound(artifact.rel_path.clone()));
+        };
+
+        if truncated && reject_truncated {
+            return Err(VerifiedArtifactError::Truncated {
+                artifact_id: artifact.id.clone(),
+                max_bytes,
+            });
+        }
+
+        if !truncated {
+            let actual = factory_memory::sha256_hex(&bytes);
+            if actual != artifact.sha256 {
+                return Err(VerifiedArtifactError::DigestMismatch {
+                    artifact_id: artifact.id.clone(),
+                    expected: artifact.sha256.clone(),
+                    actual,
+                });
+            }
+        }
+
+        Ok((bytes, truncated))
+    }
+
+    /// Per-proposal async lock serializing concurrent Accept vs. Reject decisions (P0 #4).
+    pub fn proposal_lock(&self, proposal_id: &str) -> ApiResult<Arc<AsyncMutex<()>>> {
+        let mut locks = self
+            .proposal_locks
+            .lock()
+            .map_err(|_| ApiError::Internal("proposal_locks mutex poisoned".into()))?;
+        Ok(locks
+            .entry(proposal_id.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone())
+    }
+
+    /// Per-target-file async lock preventing out-of-order SQLite FTS5 doc publication across
+    /// concurrent accepted promotions targeting the same file (P0 #4).
+    pub fn memory_target_lock(&self, target_key: &str) -> ApiResult<Arc<AsyncMutex<()>>> {
+        let mut locks = self
+            .memory_target_locks
+            .lock()
+            .map_err(|_| ApiError::Internal("memory_target_locks mutex poisoned".into()))?;
+        Ok(locks
+            .entry(target_key.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone())
+    }
+
+    /// Per-run async lock serializing DAG advancement & gate progression for `run_id`.
+    pub fn run_lock(&self, run_id: &str) -> ApiResult<Arc<AsyncMutex<()>>> {
+        let mut locks = self
+            .run_locks
+            .lock()
+            .map_err(|_| ApiError::Internal("run_locks mutex poisoned".into()))?;
+        Ok(locks
+            .entry(run_id.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone())
+    }
+
+    /// Strictly open, validate (rejecting symlinks, regular files, and invalid parents like
+    /// `<regular-file>/memory`), and scan a memory root before committing project creation (P1).
+    pub fn validate_and_scan_memory_root_strict(root: &Path) -> ApiResult<Vec<MemoryDoc>> {
+        let repo = MemoryRepository::open(root)?;
+        let canonical_root = repo.root().to_path_buf();
+        let mut docs = repo.scan_all()?;
+        for doc in &mut docs {
+            doc.id = canonical_memory_doc_id(&canonical_root, doc.layer, &doc.rel_path);
+        }
+        Ok(docs)
+    }
+
+    /// Scan one memory root if present and produce canonical root-scoped `MemoryDoc`s (P1 #4 & #8).
+    pub fn scan_memory_root_scoped(root: &Path) -> ApiResult<Vec<MemoryDoc>> {
+        if !root.exists() {
+            return Ok(Vec::new());
+        }
+        Self::validate_and_scan_memory_root_strict(root)
+    }
+
+    /// Scan the canonical memory root AND all distinct configured project memory roots under the
+    /// exclusive memory sync write lock, reconciling additions/updates AND pruning deleted files
+    /// without racing concurrent accepted promotions (P1 #4, #5, #9).
+    pub async fn sync_all_memory_roots_locked(&self) -> ApiResult<usize> {
+        let _write_guard = self.memory_sync_lock.write().await;
+        self.sync_all_memory_roots_inner()
+    }
+
+    /// Synchronous startup/test helper (acquires blocking write lock when no promotions are active).
+    pub fn sync_all_memory_roots(&self) -> ApiResult<usize> {
+        let _write_guard = self
+            .memory_sync_lock
+            .try_write()
+            .map_err(|_| ApiError::Conflict("memory synchronization already in progress".into()))?;
+        self.sync_all_memory_roots_inner()
+    }
+
+    fn sync_all_memory_roots_inner(&self) -> ApiResult<usize> {
+        let mut roots = std::collections::BTreeSet::new();
+        roots.insert(self.work_root.join("memory"));
+        {
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+            for proj in store.list_projects()? {
+                let p = PathBuf::from(&proj.memory_root);
+                if p.is_absolute() {
+                    roots.insert(p);
+                }
+            }
+        }
+
+        let mut all_docs: BTreeMap<String, MemoryDoc> = BTreeMap::new();
+        for root in roots {
+            for doc in Self::scan_memory_root_scoped(&root)? {
+                all_docs.insert(doc.id.clone(), doc);
+            }
+        }
+
+        let docs_vec: Vec<MemoryDoc> = all_docs.into_values().collect();
+        let count = docs_vec.len();
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store.replace_synced_memory_docs(&docs_vec)?;
+        Ok(count)
     }
 
     pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
@@ -264,9 +521,18 @@ impl AppState {
             }
         }
 
-        if store.list_personas()?.is_empty() {
-            store.upsert_persona(&default_live_persona())?;
+        // P1 #7: Insert each missing built-in workflow persona individually so existing M0 databases
+        // receive all 6 required workflow personas without overwriting user-customized records!
+        let existing_persona_ids: std::collections::BTreeSet<String> =
+            store.list_personas()?.into_iter().map(|p| p.id).collect();
+        for persona in default_live_personas() {
+            if !existing_persona_ids.contains(&persona.id) {
+                store.upsert_persona(&persona)?;
+            }
         }
+
+        drop(store);
+        let _ = self.sync_all_memory_roots();
 
         Ok(())
     }
@@ -349,28 +615,78 @@ fn default_builtin_plugins() -> Vec<PluginRecord> {
     ]
 }
 
-fn default_live_persona() -> ResolvedPersona {
-    ResolvedPersona {
-        id: "staff-engineer".into(),
-        name: "Staff Engineer".into(),
-        role: "General-purpose single-stage walking skeleton persona".into(),
-        system_instructions: "Inspect the repository carefully, propose or execute the requested change cleanly, and call `factory_complete_stage` when done.".into(),
-        models: vec![
-            ModelSpec {
-                provider: "anthropic".into(),
-                id: "claude-sonnet-4-6".into(),
-                thinking: ThinkingLevel::Medium,
-            },
-            ModelSpec {
-                provider: "openai".into(),
-                id: "gpt-6.3-astra".into(),
-                thinking: ThinkingLevel::Medium,
-            },
-        ],
-        max_transient_errors_before_failover: 2,
-        stage_budget_cap_usd: None,
-        skills: vec![],
-        extensions: vec!["factory-bridge.ts".into()],
-        mcp_allowlist: McpAllowlist::default(),
-    }
+fn default_live_personas() -> Vec<ResolvedPersona> {
+    let make = |id: &str,
+                name: &str,
+                role: &str,
+                instructions: &str,
+                primary: (&str, &str, ThinkingLevel)| {
+        ResolvedPersona {
+            id: id.into(),
+            name: name.into(),
+            role: role.into(),
+            system_instructions: instructions.into(),
+            models: vec![
+                ModelSpec {
+                    provider: primary.0.into(),
+                    id: primary.1.into(),
+                    thinking: primary.2,
+                },
+                ModelSpec {
+                    provider: "openai".into(),
+                    id: "gpt-6.3-astra".into(),
+                    thinking: ThinkingLevel::Medium,
+                },
+            ],
+            max_transient_errors_before_failover: 2,
+            stage_budget_cap_usd: None,
+            skills: vec![],
+            extensions: vec!["factory-bridge.ts".into()],
+            mcp_allowlist: McpAllowlist::default(),
+        }
+    };
+    vec![
+        make(
+            "staff-explorer",
+            "Staff Explorer",
+            "Discover affected code paths, ADRs, and constraints",
+            "Inspect affected repositories, ask clarifying questions via factory_ask, emit discovery.md, and call factory_complete_stage.",
+            ("anthropic", "claude-sonnet-4-6", ThinkingLevel::Medium),
+        ),
+        make(
+            "staff-architect",
+            "Staff Architect",
+            "Draft minimal, boundary-safe implementation plans and interactive briefings",
+            "Produce plan.md, stress-test ambiguities via factory_brief/factory_grill, and call factory_complete_stage.",
+            ("anthropic", "claude-opus-4-6", ThinkingLevel::High),
+        ),
+        make(
+            "careful-implementer",
+            "Careful Implementer",
+            "Execute approved plans cleanly with targeted tests",
+            "Implement the approved plan in the isolated worktree, verify builds/tests, and call factory_complete_stage.",
+            ("anthropic", "claude-sonnet-4-6", ThinkingLevel::High),
+        ),
+        make(
+            "test-verifier",
+            "Test Verifier",
+            "Run unit and integration tests and emit test-report.json",
+            "Run repository test suites, emit test-report.json, and call factory_complete_stage with pass or backtrack_implement.",
+            ("anthropic", "claude-sonnet-4-6", ThinkingLevel::Medium),
+        ),
+        make(
+            "adversarial-reviewer",
+            "Adversarial Reviewer",
+            "Code review, Cross-Architecture check, and Living-Docs sync",
+            "Review diffs, emit review.md / arch-check.json / docs-diff.md / memory-proposals.json, and call factory_complete_stage.",
+            ("openai", "gpt-6.3-astra", ThinkingLevel::High),
+        ),
+        make(
+            "release-operator",
+            "Release Operator",
+            "Prepare clean PRs in topological merge order",
+            "Verify git status/commits, prepare PR metadata in pr-result.json, and call factory_complete_stage.",
+            ("anthropic", "claude-sonnet-4-6", ThinkingLevel::Medium),
+        ),
+    ]
 }

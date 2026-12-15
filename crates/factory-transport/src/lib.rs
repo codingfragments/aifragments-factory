@@ -100,6 +100,15 @@ pub trait NodeTransport: Send + Sync {
     async fn read_from_offset(&self, remote: &Path, offset: u64)
     -> TransportResult<(u64, Vec<u8>)>;
 
+    /// Safely read at most `max_bytes` from a regular non-symlink file strictly contained under
+    /// `root_dir`, returning `Ok(None)` if missing or `Ok(Some((bytes, truncated)))` (P0 #5).
+    async fn read_bounded_contained_file(
+        &self,
+        root_dir: &Path,
+        rel_path: &str,
+        max_bytes: usize,
+    ) -> TransportResult<Option<(Vec<u8>, bool)>>;
+
     /// List sorted entry names inside a directory (empty Vec if directory does not exist yet).
     async fn list_dir(&self, remote: &Path) -> TransportResult<Vec<String>>;
 

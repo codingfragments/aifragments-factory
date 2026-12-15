@@ -539,6 +539,15 @@ mod tests {
             .expect("export UpdateFeedbackStatusRequest bindings");
         UpdateFeedbackStatusResponse::export_all_to(&out_dir)
             .expect("export UpdateFeedbackStatusResponse bindings");
+        CreateProjectRequest::export_all_to(&out_dir).expect("export CreateProjectRequest");
+        CreateProjectResponse::export_all_to(&out_dir).expect("export CreateProjectResponse");
+        StartRequirementRequest::export_all_to(&out_dir).expect("export StartRequirementRequest");
+        StartRequirementResponse::export_all_to(&out_dir).expect("export StartRequirementResponse");
+        ArtifactContentResponse::export_all_to(&out_dir).expect("export ArtifactContentResponse");
+        MemoryProposalDecisionResponse::export_all_to(&out_dir)
+            .expect("export MemoryProposalDecisionResponse");
+        MemorySearchQuery::export_all_to(&out_dir).expect("export MemorySearchQuery");
+        MemorySearchResponse::export_all_to(&out_dir).expect("export MemorySearchResponse");
 
         let mut stems = vec![
             "ArchCheckReport",
@@ -546,6 +555,7 @@ mod tests {
             "ArchViolation",
             "ArchViolationOrigin",
             "ArchViolationSeverity",
+            "ArtifactContentResponse",
             "ArtifactRecord",
             "AskOption",
             "AskQuestion",
@@ -554,6 +564,9 @@ mod tests {
             "CaptureFormat",
             "CommandAck",
             "CreateFeedbackRequest",
+            "CreateProjectRequest",
+            "CreateProjectResponse",
+            "CreateRepositoryInput",
             "DaemonSseEvent",
             "FactorySnapshot",
             "FeedbackItem",
@@ -581,7 +594,10 @@ mod tests {
             "MemoryDoc",
             "MemoryLayer",
             "MemoryProposal",
+            "MemoryProposalDecisionResponse",
             "MemoryProposalStatus",
+            "MemorySearchQuery",
+            "MemorySearchResponse",
             "ModelSpec",
             "ModelSwitchKind",
             "MuxClientInfo",
@@ -612,6 +628,8 @@ mod tests {
             "StageAttemptStatus",
             "StageLaunchConfig",
             "StageVerdict",
+            "StartRequirementRequest",
+            "StartRequirementResponse",
             "SteerMode",
             "SteerStageRequest",
             "ThinkingLevel",

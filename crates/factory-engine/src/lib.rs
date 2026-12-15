@@ -538,9 +538,9 @@ stages:
         )
         .unwrap();
 
-        let store = FactoryStore::open_in_memory().unwrap();
-        demo::seed_demo(&store).unwrap();
-        store
+        let store_inner = FactoryStore::open_in_memory().unwrap();
+        demo::seed_demo(&store_inner).unwrap();
+        store_inner
             .upsert_project(&Project {
                 id: "proj-factory".into(),
                 slug: "aifragments-factory".into(),
@@ -552,7 +552,7 @@ stages:
                 created_at_ms: 1,
             })
             .unwrap();
-        store
+        store_inner
             .upsert_repository(&Repository {
                 id: "repo-factory".into(),
                 project_id: "proj-factory".into(),
@@ -562,6 +562,7 @@ stages:
                 arch_role: "monorepo-core".into(),
             })
             .unwrap();
+        let store = std::sync::Mutex::new(store_inner);
 
         let mux = FakeMux::new();
         let engine = FactoryEngine::new(
@@ -595,7 +596,7 @@ stages:
             done.status = StageAttemptStatus::Succeeded;
             done.verdict = Some(StageVerdict::Pass);
             done.ended_at_ms = Some(1000);
-            store.upsert_stage_attempt(&done).unwrap();
+            store.lock().unwrap().upsert_stage_attempt(&done).unwrap();
         };
 
         // Stage 1: discover -> Stage 2: plan
@@ -646,15 +647,25 @@ stages:
             created_at_ms: 1500,
             resolved_at_ms: None,
         };
-        store.register_gate_request(&forged_gate).unwrap();
         store
+            .lock()
+            .unwrap()
+            .register_gate_request(&forged_gate)
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
             .resolve_gate(
                 &forged_gate.id,
                 &serde_json::json!({"approved": true}),
                 1501,
             )
             .unwrap();
-        store.mark_gate_delivered(&forged_gate.id, 1502).unwrap();
+        store
+            .lock()
+            .unwrap()
+            .mark_gate_delivered(&forged_gate.id, 1502)
+            .unwrap();
         assert!(matches!(
             engine
                 .advance_after_stage_gate(&store, &run_id, &forged_gate.id)
@@ -680,6 +691,8 @@ stages:
 
         // Durably resolve gate1 as approved -> launches Stage 3: implement
         store
+            .lock()
+            .unwrap()
             .resolve_gate(&gate1.id, &serde_json::json!({ "approved": true }), 2000)
             .unwrap();
         let adv_impl = engine
@@ -755,6 +768,8 @@ stages:
             panic!("expected StageApproval gate");
         }
         let run_at_gate2 = store
+            .lock()
+            .unwrap()
             .list_runs()
             .unwrap()
             .into_iter()
@@ -765,6 +780,8 @@ stages:
 
         // Approve Gate 2 -> Stage 6: pr_deploy
         store
+            .lock()
+            .unwrap()
             .resolve_gate(&gate2.id, &serde_json::json!({ "approved": true }), 3000)
             .unwrap();
         let adv_pr = engine
@@ -783,12 +800,16 @@ stages:
             .unwrap();
         assert_eq!(adv_done.decision, DagDecision::CompleteRun);
         let final_run = store
+            .lock()
+            .unwrap()
             .list_runs()
             .unwrap()
             .into_iter()
             .find(|r| r.id == run_id)
             .unwrap();
         let final_req = store
+            .lock()
+            .unwrap()
             .list_requirements()
             .unwrap()
             .into_iter()
@@ -814,6 +835,8 @@ stages:
         assert!(failed_start.is_err());
         assert!(
             store
+                .lock()
+                .unwrap()
                 .list_runs()
                 .unwrap()
                 .iter()

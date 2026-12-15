@@ -520,9 +520,11 @@ impl FactoryStore {
         )
     }
 
-    /// Atomically persist telemetry events, advance `last_event_offset`, AND apply any
-    /// derived attempt + run lifecycle transition in a single `IMMEDIATE` transaction (P0-3).
-    pub fn ingest_stage_events_with_transition(
+    /// Atomically persist telemetry events, advance `last_event_offset`, apply any
+    /// derived attempt + run lifecycle transition, AND upsert emitted artifacts (keeping one
+    /// canonical latest record per `(attempt_id, rel_path)` so stale digests never coexist — P0 #2 & P1 #11).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_stage_events_with_transition_and_artifacts(
         &self,
         run_id: &str,
         attempt_id: &str,
@@ -530,6 +532,7 @@ impl FactoryStore {
         consumed_bytes: u64,
         events: &[HarnessEvent],
         transition: Option<EventLifecycleTransition>,
+        artifacts: &[ArtifactRecord],
     ) -> StoreResult<u64> {
         if !events.is_empty() && consumed_bytes == 0 {
             return Err(StoreError::ZeroByteEventBatch {
@@ -610,24 +613,113 @@ impl FactoryStore {
                 });
             }
 
+            // Replace any prior artifact pointing at the same mutable `(attempt_id, rel_path)`
+            // so gate artifact listings never show stale digests for overwritten files (P1 #11).
+            for art in artifacts {
+                if !art.has_valid_sha256() {
+                    return Err(StoreError::InvalidArtifactDigest {
+                        artifact_id: art.id.clone(),
+                        sha256: art.sha256.clone(),
+                    });
+                }
+                tx.execute(
+                    "DELETE FROM artifacts WHERE attempt_id = ?1 AND rel_path = ?2 AND id != ?3",
+                    params![art.attempt_id, art.rel_path, art.id],
+                )?;
+                tx.execute(
+                    "INSERT INTO artifacts (id, attempt_id, name, sha256, rel_path, mime_type, created_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(id) DO UPDATE SET
+                       sha256 = excluded.sha256,
+                       rel_path = excluded.rel_path,
+                       mime_type = excluded.mime_type",
+                    params![
+                        art.id,
+                        art.attempt_id,
+                        art.name,
+                        art.sha256,
+                        art.rel_path,
+                        art.mime_type,
+                        art.created_at_ms,
+                    ],
+                )?;
+            }
+
             if let Some(tr) = transition {
-                let att_status_s = encode_enum(&tr.attempt_status)?;
-                let verdict_s = tr.verdict.as_ref().map(encode_enum).transpose()?;
-                let run_status_s = encode_enum(&tr.run_status)?;
-                tx.execute(
-                    "UPDATE stage_attempts
-                     SET status = ?1, verdict = COALESCE(?2, verdict), ended_at_ms = COALESCE(?3, ended_at_ms)
-                     WHERE id = ?4 AND run_id = ?5",
-                    params![att_status_s, verdict_s, tr.ended_at_ms, attempt_id, run_id],
-                )?;
-                tx.execute(
-                    "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
-                    params![run_status_s, tr.updated_at_ms, run_id],
-                )?;
+                // P0 #2: Guard lifecycle projection transactionally against stale or already-consumed
+                // attempts so late takeover/handback events from a prior stage can NEVER overwrite
+                // an already-advanced, gated, or completed run!
+                let (latest_attempt_id, consumed_at_ms): (Option<String>, Option<i64>) = (
+                    tx.query_row(
+                        "SELECT id FROM stage_attempts WHERE run_id = ?1
+                         ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
+                        params![run_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?,
+                    tx.query_row(
+                        "SELECT consumed_at_ms FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
+                        params![attempt_id, run_id],
+                        |r| r.get(0),
+                    )?,
+                );
+                let is_current_unconsumed =
+                    latest_attempt_id.as_deref() == Some(attempt_id) && consumed_at_ms.is_none();
+
+                if is_current_unconsumed {
+                    let att_status_s = encode_enum(&tr.attempt_status)?;
+                    let verdict_s = tr.verdict.as_ref().map(encode_enum).transpose()?;
+                    let effective_run_status = if tr.run_status == RunStatus::Running {
+                        // Preserve WaitingForHuman if any pending gate exists for this run!
+                        let has_pending_gate: i64 = tx.query_row(
+                            "SELECT COUNT(*) FROM gates WHERE run_id = ?1 AND status = 'pending'",
+                            params![run_id],
+                            |r| r.get(0),
+                        )?;
+                        if has_pending_gate > 0 {
+                            RunStatus::WaitingForHuman
+                        } else {
+                            tr.run_status
+                        }
+                    } else {
+                        tr.run_status
+                    };
+                    let run_status_s = encode_enum(&effective_run_status)?;
+                    tx.execute(
+                        "UPDATE stage_attempts
+                         SET status = ?1, verdict = COALESCE(?2, verdict), ended_at_ms = COALESCE(?3, ended_at_ms)
+                         WHERE id = ?4 AND run_id = ?5",
+                        params![att_status_s, verdict_s, tr.ended_at_ms, attempt_id, run_id],
+                    )?;
+                    tx.execute(
+                        "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                        params![run_status_s, tr.updated_at_ms, run_id],
+                    )?;
+                }
             }
 
             Ok(next_offset)
         })
+    }
+
+    pub fn ingest_stage_events_with_transition(
+        &self,
+        run_id: &str,
+        attempt_id: &str,
+        expected_offset: u64,
+        consumed_bytes: u64,
+        events: &[HarnessEvent],
+        transition: Option<EventLifecycleTransition>,
+    ) -> StoreResult<u64> {
+        self.ingest_stage_events_with_transition_and_artifacts(
+            run_id,
+            attempt_id,
+            expected_offset,
+            consumed_bytes,
+            events,
+            transition,
+            &[],
+        )
     }
 
     /// Atomically register an incoming gate request AND transition attempt/run to
@@ -723,7 +815,9 @@ impl FactoryStore {
 
             let remaining: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM gates
-                 WHERE run_id = ?1 AND (status = 'pending' OR (status = 'resolved' AND delivered_at_ms IS NULL))",
+                 WHERE run_id = ?1
+                   AND gate_type != 'stage_approval'
+                   AND (status = 'pending' OR (status = 'resolved' AND delivered_at_ms IS NULL))",
                 params![run_id],
                 |r| r.get(0),
             )?;
@@ -753,12 +847,13 @@ impl FactoryStore {
         })
     }
 
-    /// List resolved gates whose `.res.json` file has not yet been confirmed delivered (P0-4).
+    /// List resolved worker-blocking gates (`Ask`/`Brief`/`Grill`) whose `.res.json` file has not
+    /// yet been confirmed delivered (explicitly excludes coordinator-owned `StageApproval` — P0 #3).
     pub fn list_undelivered_resolved_gates(&self) -> StoreResult<Vec<GateRecord>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, run_id, attempt_id, gate_type, status, request_json, response_json, created_at_ms, resolved_at_ms
              FROM gates
-             WHERE status = 'resolved' AND delivered_at_ms IS NULL
+             WHERE status = 'resolved' AND delivered_at_ms IS NULL AND gate_type != 'stage_approval'
              ORDER BY resolved_at_ms ASC, id ASC",
         )?;
         let mut rows = stmt.query([])?;
@@ -781,6 +876,284 @@ impl FactoryStore {
             });
         }
         Ok(out)
+    }
+
+    /// List coordinator-owned `StageApproval` gates that are `Resolved` but not yet consumed by
+    /// `FactoryEngine::advance_after_stage_gate` (enables crash recovery — P0 #3).
+    pub fn list_unconsumed_resolved_stage_approvals(&self) -> StoreResult<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT run_id, id FROM gates
+             WHERE gate_type = 'stage_approval' AND status = 'resolved' AND consumed_at_ms IS NULL
+             ORDER BY resolved_at_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        collect_rows(rows)
+    }
+
+    /// Check if `gate_id` is an already-consumed `StageApproval` gate with an identical response
+    /// (so idempotent HTTP retries return 200 OK instead of 409 Conflict — P0 #3).
+    pub fn is_stage_approval_consumed_with_response(
+        &self,
+        gate_id: &str,
+        response: &serde_json::Value,
+    ) -> StoreResult<bool> {
+        let row: Option<(String, Option<String>, Option<i64>)> = self
+            .conn
+            .query_row(
+                "SELECT gate_type, response_json, consumed_at_ms FROM gates WHERE id = ?1",
+                params![gate_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((gt_s, res_s, consumed)) = row else {
+            return Ok(false);
+        };
+        if consumed.is_none() || gt_s != "stage_approval" {
+            return Ok(false);
+        }
+        let stored: Option<serde_json::Value> =
+            res_s.as_deref().map(serde_json::from_str).transpose()?;
+        Ok(stored.as_ref() == Some(response))
+    }
+
+    /// List latest DAG stage attempts with a terminal verdict whose completion has not yet been
+    /// consumed by `FactoryEngine` (excludes `manual_m0_launch` and `PausedForTakeover` — P0 #1, #2, #6).
+    pub fn list_unconsumed_completed_dag_attempts(&self) -> StoreResult<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT a.run_id, a.id
+             FROM stage_attempts a
+             JOIN runs r ON r.id = a.run_id
+             WHERE a.verdict IS NOT NULL
+               AND a.consumed_at_ms IS NULL
+               AND COALESCE(a.transition_reason, '') != 'manual_m0_launch'
+               AND a.status NOT IN ('paused_for_takeover', 'needs_intervention')
+               AND r.status NOT IN ('paused_for_takeover', 'needs_intervention', 'cancelled')
+               AND a.id = (
+                   SELECT a2.id FROM stage_attempts a2
+                   WHERE a2.run_id = a.run_id
+                   ORDER BY a2.started_at_ms DESC, a2.rowid DESC LIMIT 1
+               )
+             ORDER BY a.started_at_ms ASC, a.rowid ASC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        collect_rows(rows)
+    }
+
+    /// Check whether `attempt_id` is still the latest attempt for `run_id` AND has not been
+    /// consumed by `FactoryEngine` (P1: guards stale completion artifact reads & escalations).
+    pub fn is_attempt_current_and_unconsumed(
+        &self,
+        run_id: &str,
+        attempt_id: &str,
+    ) -> StoreResult<bool> {
+        let latest: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM stage_attempts WHERE run_id = ?1
+                 ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
+                params![run_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if latest.as_deref() != Some(attempt_id) {
+            return Ok(false);
+        }
+        let consumed: Option<Option<i64>> = self
+            .conn
+            .query_row(
+                "SELECT consumed_at_ms FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
+                params![attempt_id, run_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(matches!(consumed, Some(None)))
+    }
+
+    /// Atomically escalate `runs.status = 'needs_intervention'` ONLY if `attempt_id` is STILL
+    /// the latest attempt on `run_id` AND unconsumed (P1: prevents stale artifact errors from
+    /// overwriting an already-advanced, gated, or completed run).
+    pub fn escalate_run_if_attempt_current_unconsumed(
+        &self,
+        run_id: &str,
+        attempt_id: &str,
+        updated_at_ms: i64,
+    ) -> StoreResult<bool> {
+        self.with_write_tx(|tx| {
+            let latest: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM stage_attempts WHERE run_id = ?1
+                     ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
+                    params![run_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if latest.as_deref() != Some(attempt_id) {
+                return Ok(false);
+            }
+            let consumed: Option<Option<i64>> = tx
+                .query_row(
+                    "SELECT consumed_at_ms FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
+                    params![attempt_id, run_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if !matches!(consumed, Some(None)) {
+                return Ok(false);
+            }
+            tx.execute(
+                "UPDATE stage_attempts SET status = 'needs_intervention'
+                 WHERE id = ?1 AND run_id = ?2 AND status != 'paused_for_takeover'",
+                params![attempt_id, run_id],
+            )?;
+            tx.execute(
+                "UPDATE runs SET status = 'needs_intervention', updated_at_ms = ?1
+                 WHERE id = ?2 AND status != 'paused_for_takeover'",
+                params![updated_at_ms, run_id],
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// Atomically create a brand-new Project + its Repositories using insert-only SQL (P1 #8).
+    /// Rejects conflicting existing project slug or duplicate repository slugs cleanly.
+    pub fn create_project_with_repositories(
+        &self,
+        project: &Project,
+        repositories: &[Repository],
+    ) -> StoreResult<()> {
+        self.with_write_tx(|tx| {
+            let exists: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM projects WHERE id = ?1 OR slug = ?2",
+                    params![project.id, project.slug],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists.is_some() {
+                return Err(StoreError::TransitionConflict(format!(
+                    "project `{}` already exists",
+                    project.slug
+                )));
+            }
+            tx.execute(
+                "INSERT INTO projects (id, slug, name, workflow_id, memory_root, trust_project_pi, strict_arch_blocking, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    project.id,
+                    project.slug,
+                    project.name,
+                    project.workflow_id,
+                    project.memory_root,
+                    bool_to_i64(project.trust_project_pi),
+                    bool_to_i64(project.strict_arch_blocking),
+                    project.created_at_ms,
+                ],
+            )?;
+            for repo in repositories {
+                tx.execute(
+                    "INSERT INTO repositories (id, project_id, slug, local_path, default_branch, arch_role)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        repo.id,
+                        repo.project_id,
+                        repo.slug,
+                        repo.local_path,
+                        repo.default_branch,
+                        repo.arch_role,
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Atomically mark a Pending/Accepted memory proposal `Accepted` AND upsert the promoted
+    /// `MemoryDoc` into SQLite FTS5 in ONE transaction (rejecting if already `Rejected` — P0 #4).
+    pub fn accept_memory_proposal_and_upsert_doc(
+        &self,
+        proposal_id: &str,
+        doc: &MemoryDoc,
+    ) -> StoreResult<()> {
+        let accepted_s = encode_enum(&MemoryProposalStatus::Accepted)?;
+        self.with_write_tx(|tx| {
+            let cur_s: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM memory_proposals WHERE id = ?1",
+                    params![proposal_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(status_s) = cur_s else {
+                return Err(StoreError::NotFound {
+                    entity: "memory_proposal",
+                    id: proposal_id.to_string(),
+                });
+            };
+            let status: MemoryProposalStatus = decode_enum("memory_proposals.status", &status_s)?;
+            if status == MemoryProposalStatus::Rejected {
+                return Err(StoreError::TransitionConflict(format!(
+                    "memory proposal `{proposal_id}` was already rejected"
+                )));
+            }
+            tx.execute(
+                "UPDATE memory_proposals SET status = ?1 WHERE id = ?2",
+                params![accepted_s, proposal_id],
+            )?;
+            self.upsert_memory_doc(doc)?;
+            Ok(())
+        })
+    }
+
+    /// Atomically reject a memory proposal ONLY if currently `Pending` (or already `Rejected` — P0 #4).
+    pub fn reject_memory_proposal_if_pending(&self, proposal_id: &str) -> StoreResult<()> {
+        let rejected_s = encode_enum(&MemoryProposalStatus::Rejected)?;
+        self.with_write_tx(|tx| {
+            let cur_s: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM memory_proposals WHERE id = ?1",
+                    params![proposal_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(status_s) = cur_s else {
+                return Err(StoreError::NotFound {
+                    entity: "memory_proposal",
+                    id: proposal_id.to_string(),
+                });
+            };
+            let status: MemoryProposalStatus = decode_enum("memory_proposals.status", &status_s)?;
+            if status == MemoryProposalStatus::Accepted {
+                return Err(StoreError::TransitionConflict(format!(
+                    "memory proposal `{proposal_id}` was already accepted"
+                )));
+            }
+            tx.execute(
+                "UPDATE memory_proposals SET status = ?1 WHERE id = ?2",
+                params![rejected_s, proposal_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Synchronize a full scanned set of Git-backed Memory Layers 0–2 docs into SQLite FTS5,
+    /// pruning any previously indexed docs whose files were deleted from disk (P1 #9).
+    pub fn replace_synced_memory_docs(&self, docs: &[MemoryDoc]) -> StoreResult<()> {
+        let keep_ids: std::collections::BTreeSet<&str> =
+            docs.iter().map(|d| d.id.as_str()).collect();
+        self.with_write_tx(|tx| {
+            for doc in docs {
+                self.upsert_memory_doc(doc)?;
+            }
+            let mut stmt = tx.prepare("SELECT id FROM memory_docs")?;
+            let existing_ids: Vec<String> = collect_rows(stmt.query_map([], |r| r.get(0))?)?;
+            drop(stmt);
+            for id in existing_ids {
+                if !keep_ids.contains(id.as_str()) {
+                    tx.execute("DELETE FROM memory_docs WHERE id = ?1", params![id])?;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Atomically insert a brand-new `Requirement`, `Run` (`Queued`), and initial `StageAttempt` (`Queued`)
@@ -1472,33 +1845,64 @@ impl FactoryStore {
                 }
             };
 
-            let existing_repo_path: Option<String> = tx
+            // P1 #9: Look up existing repository by canonical (project_id, slug),
+            // (project_id, local_path), or repo.id, and reuse its persisted UUID ID
+            // throughout requirement & workspace!
+            let existing_repo: Option<(String, String)> = tx
                 .query_row(
-                    "SELECT local_path FROM repositories WHERE id = ?1",
-                    params![repo.id],
-                    |r| r.get(0),
+                    "SELECT id, local_path FROM repositories WHERE project_id = ?1 AND slug = ?2",
+                    params![project.id, repo.slug],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
-                .optional()?;
-            if let Some(prev_path) = existing_repo_path {
+                .optional()?
+                .or(tx
+                    .query_row(
+                        "SELECT id, local_path FROM repositories WHERE project_id = ?1 AND local_path = ?2",
+                        params![project.id, repo.local_path],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?)
+                .or(tx
+                    .query_row(
+                        "SELECT id, local_path FROM repositories WHERE id = ?1",
+                        params![repo.id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?);
+
+            let resolved_repo_id = if let Some((existing_id, prev_path)) = existing_repo {
                 if prev_path != repo.local_path {
                     return Err(StoreError::GateConflict {
-                        gate_id: repo.id.clone(),
+                        gate_id: existing_id,
                         reason: format!(
                             "repository `{}` already registered at `{prev_path}`",
-                            repo.id
+                            repo.slug
                         ),
                     });
                 }
+                existing_id
             } else {
                 let mut repo_owned = repo.clone();
                 repo_owned.project_id = project.id.clone();
                 self.upsert_repository(&repo_owned)?;
-            }
+                repo_owned.id
+            };
 
             let mut req_owned = requirement.clone();
             req_owned.project_id = project.id.clone();
+            for rid in &mut req_owned.target_repo_ids {
+                if *rid == repo.id {
+                    *rid = resolved_repo_id.clone();
+                }
+            }
+            let mut run_owned = run.clone();
+            for wt in &mut run_owned.workspace.repos {
+                if wt.repo_id == repo.id {
+                    wt.repo_id = resolved_repo_id.clone();
+                }
+            }
             self.upsert_requirement(&req_owned)?;
-            self.upsert_run(run)?;
+            self.upsert_run(&run_owned)?;
             self.upsert_stage_attempt(attempt)?;
             Ok(project)
         })

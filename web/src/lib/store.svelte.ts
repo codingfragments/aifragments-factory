@@ -1,7 +1,12 @@
 import { DEFAULT_API_BASE, factoryApi } from './api';
 import { formatFeedbackMarkdown } from './board';
-import { createStaticDemoSnapshot, STATIC_DEMO_EVENTS } from './demo-snapshot';
+import {
+	createStaticDemoSnapshot,
+	STATIC_DEMO_ARTIFACTS,
+	STATIC_DEMO_EVENTS
+} from './demo-snapshot';
 import type {
+	ArtifactContentResponse,
 	CreateFeedbackRequest,
 	DaemonSseEvent,
 	FactorySnapshot,
@@ -11,6 +16,8 @@ import type {
 	HarnessEvent,
 	JsonValue,
 	LaunchStageRequest,
+	MemoryDoc,
+	StartRequirementRequest,
 	SteerMode
 } from './generated';
 
@@ -29,6 +36,7 @@ export class FactoryMissionStore {
 	loading = $state<boolean>(false);
 	lastError = $state<string | null>(null);
 	runEvents = $state<Record<string, HarnessEvent[]>>({ ...STATIC_DEMO_EVENTS });
+	artifactContents = $state<Record<string, ArtifactContentResponse>>({});
 	notice = $state<ToastNotice | null>(null);
 
 	private sse: EventSource | null = null;
@@ -88,6 +96,7 @@ export class FactoryMissionStore {
 		this.lastError = null;
 		this.snapshot = createStaticDemoSnapshot();
 		this.runEvents = structuredClone(STATIC_DEMO_EVENTS);
+		this.artifactContents = {};
 		this.showNotice(
 			'info',
 			'Static Demo Mode active',
@@ -102,6 +111,7 @@ export class FactoryMissionStore {
 		this.lastError = null;
 		// P1-7: Clear static fixture telemetry immediately so demo events never contaminate live backend history.
 		this.runEvents = {};
+		this.artifactContents = {};
 		try {
 			const snap = await factoryApi.getState(DEFAULT_API_BASE, signal);
 			if (gen !== this.modeGeneration) {
@@ -439,6 +449,156 @@ export class FactoryMissionStore {
 
 	getFeedbackMarkdown(): string {
 		return formatFeedbackMarkdown(this.snapshot.feedback_items);
+	}
+
+	async startRequirement(payload: StartRequirementRequest): Promise<string | null> {
+		if (this.staticMode || this.snapshot.demo_mode) {
+			this.showNotice(
+				'warn',
+				'Full 6-stage requirement start requires live factoryd',
+				'Run `mise run start` (without `--demo`) and switch to Live.'
+			);
+			return null;
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			const res = await factoryApi.startRequirement(payload, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return null;
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return null;
+			this.showNotice(
+				'success',
+				`Started 6-stage DAG run (${res.run_id.slice(0, 12)})`,
+				`Isolated worktrees ready at ${res.workspace.active_cwd}`
+			);
+			return res.run_id;
+		} catch (err) {
+			if (gen !== this.modeGeneration) return null;
+			this.showNotice('error', 'Failed to start requirement', String(err));
+			return null;
+		}
+	}
+
+	async loadArtifactContent(artifactId: string): Promise<ArtifactContentResponse | null> {
+		if (this.artifactContents[artifactId]) {
+			return this.artifactContents[artifactId];
+		}
+		if (this.staticMode) {
+			const artifact = this.snapshot.artifacts.find((a) => a.id === artifactId);
+			if (!artifact) return null;
+			const resp: ArtifactContentResponse = {
+				artifact,
+				content:
+					STATIC_DEMO_ARTIFACTS[artifactId] ??
+					`# Demo Artifact: ${artifact.name}\n\nStatic preview for ${artifact.rel_path}.\n`,
+				truncated: false
+			};
+			this.artifactContents = { ...this.artifactContents, [artifactId]: resp };
+			return resp;
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			const resp = await factoryApi.getArtifactContent(artifactId, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return null;
+			this.artifactContents = { ...this.artifactContents, [artifactId]: resp };
+			return resp;
+		} catch (err) {
+			if (gen !== this.modeGeneration) return null;
+			this.showNotice('error', `Failed to load artifact ${artifactId}`, String(err));
+			return null;
+		}
+	}
+
+	async searchMemory(query: string): Promise<MemoryDoc[]> {
+		const trimmed = query.trim();
+		if (this.staticMode) {
+			if (!trimmed) return this.snapshot.memory_docs;
+			const lower = trimmed.toLowerCase();
+			return this.snapshot.memory_docs.filter(
+				(d) =>
+					d.title.toLowerCase().includes(lower) ||
+					d.body.toLowerCase().includes(lower) ||
+					d.rel_path.toLowerCase().includes(lower)
+			);
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			const resp = await factoryApi.searchMemory(trimmed, 20, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return [];
+			return resp.results;
+		} catch (err) {
+			if (gen !== this.modeGeneration) return [];
+			this.showNotice('error', 'Memory search failed', String(err));
+			return this.snapshot.memory_docs;
+		}
+	}
+
+	async acceptMemoryProposal(proposalId: string): Promise<boolean> {
+		if (this.staticMode) {
+			const prop = this.snapshot.memory_proposals.find((p) => p.id === proposalId);
+			if (prop && prop.status === 'pending') {
+				prop.status = 'accepted';
+				this.snapshot.memory_docs = [
+					...this.snapshot.memory_docs,
+					{
+						id: `mem-demo-${prop.id}`,
+						layer: prop.target_layer,
+						scope_id: prop.scope_id,
+						rel_path: prop.target_path,
+						title: prop.target_path,
+						body: prop.diff_markdown,
+						content_sha256: '0'.repeat(64),
+						updated_at_ms: Date.now()
+					}
+				];
+				this.showNotice('success', `Promoted ${prop.target_path} (Demo)`);
+				return true;
+			}
+			return false;
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			await factoryApi.acceptMemoryProposal(proposalId, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return false;
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return false;
+			this.showNotice('success', `Promoted memory proposal ${proposalId}`);
+			return true;
+		} catch (err) {
+			if (gen !== this.modeGeneration) return false;
+			this.showNotice('error', 'Failed to accept memory proposal', String(err));
+			return false;
+		}
+	}
+
+	async rejectMemoryProposal(proposalId: string): Promise<boolean> {
+		if (this.staticMode) {
+			const prop = this.snapshot.memory_proposals.find((p) => p.id === proposalId);
+			if (prop && prop.status === 'pending') {
+				prop.status = 'rejected';
+				this.showNotice('info', `Rejected memory proposal ${proposalId} (Demo)`);
+				return true;
+			}
+			return false;
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			await factoryApi.rejectMemoryProposal(proposalId, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return false;
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return false;
+			this.showNotice('info', `Rejected memory proposal ${proposalId}`);
+			return true;
+		} catch (err) {
+			if (gen !== this.modeGeneration) return false;
+			this.showNotice('error', 'Failed to reject memory proposal', String(err));
+			return false;
+		}
 	}
 }
 
