@@ -134,6 +134,9 @@ mod tests {
         async fn push_path(&self, local: &Path, remote: &Path) -> TransportResult<()> {
             self.inner.push_path(local, remote).await
         }
+        async fn push_dir_create_only(&self, local: &Path, remote: &Path) -> TransportResult<bool> {
+            self.inner.push_dir_create_only(local, remote).await
+        }
         async fn pull_path(&self, remote: &Path, local: &Path) -> TransportResult<()> {
             self.inner.pull_path(remote, local).await
         }

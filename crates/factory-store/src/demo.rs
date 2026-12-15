@@ -166,6 +166,54 @@ fn seed_personas(store: &FactoryStore) -> StoreResult<()> {
             extensions: vec!["factory-bridge.ts".into()],
             mcp_allowlist: McpAllowlist::default(),
         },
+        ResolvedPersona {
+            id: "test-verifier".into(),
+            name: "Test Verifier".into(),
+            role: "Run unit, integration, and regression test suites and emit test-report.json"
+                .into(),
+            system_instructions: "Verify all tests pass and backtrack cleanly on failures.".into(),
+            models: vec![
+                ModelSpec {
+                    provider: "anthropic".into(),
+                    id: "claude-sonnet-4-6".into(),
+                    thinking: ThinkingLevel::Medium,
+                },
+                ModelSpec {
+                    provider: "openai".into(),
+                    id: "gpt-6.3-astra".into(),
+                    thinking: ThinkingLevel::Medium,
+                },
+            ],
+            max_transient_errors_before_failover: 2,
+            stage_budget_cap_usd: Some(2.00),
+            skills: vec![],
+            extensions: vec!["factory-bridge.ts".into()],
+            mcp_allowlist: McpAllowlist::default(),
+        },
+        ResolvedPersona {
+            id: "release-operator".into(),
+            name: "Release Operator".into(),
+            role: "Prepare PR descriptions, verify clean branches, and emit pr-result.json".into(),
+            system_instructions: "Open clean PRs in topological merge order after human sign-off."
+                .into(),
+            models: vec![
+                ModelSpec {
+                    provider: "anthropic".into(),
+                    id: "claude-sonnet-4-6".into(),
+                    thinking: ThinkingLevel::Medium,
+                },
+                ModelSpec {
+                    provider: "openai".into(),
+                    id: "gpt-6.3-astra".into(),
+                    thinking: ThinkingLevel::Medium,
+                },
+            ],
+            max_transient_errors_before_failover: 2,
+            stage_budget_cap_usd: Some(1.50),
+            skills: vec![],
+            extensions: vec!["factory-bridge.ts".into()],
+            mcp_allowlist: McpAllowlist::default(),
+        },
     ];
 
     for persona in &personas {

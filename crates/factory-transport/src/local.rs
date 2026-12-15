@@ -148,6 +148,10 @@ impl NodeTransport for LocalTransport {
         copy_path_atomic(local, remote).await
     }
 
+    async fn push_dir_create_only(&self, local: &Path, remote: &Path) -> TransportResult<bool> {
+        publish_dir_create_only(local, remote).await
+    }
+
     async fn pull_path(&self, remote: &Path, local: &Path) -> TransportResult<()> {
         copy_path_atomic(remote, local).await
     }
@@ -392,6 +396,47 @@ fn temp_sibling_path(target: &Path, tag: &str, seq: u64) -> PathBuf {
     match target.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
         _ => PathBuf::from(tmp_name),
+    }
+}
+
+/// Publish a directory strictly create-only for immutable content-addressed bundles (P1 #5).
+/// Never invokes mutable in-place directory sync on an existing destination.
+async fn publish_dir_create_only(src: &Path, dst: &Path) -> TransportResult<bool> {
+    let meta = fs::symlink_metadata(src).await?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(TransportError::SymlinkNotAllowed(
+            src.to_string_lossy().into_owned(),
+        ));
+    }
+    if fs::try_exists(dst).await? {
+        return Ok(false);
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).await?;
+    }
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = temp_sibling_path(dst, "imm", seq);
+    let src_owned = src.to_path_buf();
+    let tmp_owned = tmp_dir.clone();
+    let copy_res =
+        tokio::task::spawn_blocking(move || copy_dir_recursive_no_symlinks(&src_owned, &tmp_owned))
+            .await
+            .map_err(|e| TransportError::Io(std::io::Error::other(e.to_string())))?;
+    if let Err(err) = copy_res {
+        let _ = fs::remove_dir_all(&tmp_dir).await;
+        return Err(err);
+    }
+
+    match fs::rename(&tmp_dir, dst).await {
+        Ok(()) => Ok(true),
+        Err(err) => {
+            let _ = fs::remove_dir_all(&tmp_dir).await;
+            if fs::try_exists(dst).await.unwrap_or(false) {
+                Ok(false)
+            } else {
+                Err(TransportError::Io(err))
+            }
+        }
     }
 }
 

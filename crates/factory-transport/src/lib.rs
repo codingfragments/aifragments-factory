@@ -81,6 +81,11 @@ pub trait NodeTransport: Send + Sync {
     /// Push a local file or directory atomically to the node.
     async fn push_path(&self, local: &Path, remote: &Path) -> TransportResult<()>;
 
+    /// Publish a local directory to `remote` strictly create-only (immutable bundle publication).
+    /// Returns `Ok(true)` if newly published via atomic rename, or `Ok(false)` if `remote`
+    /// already existed (never mutating or overwriting an existing destination).
+    async fn push_dir_create_only(&self, local: &Path, remote: &Path) -> TransportResult<bool>;
+
     /// Pull a remote file or directory to a local destination.
     async fn pull_path(&self, remote: &Path, local: &Path) -> TransportResult<()>;
 

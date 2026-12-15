@@ -47,6 +47,9 @@ pub enum StoreError {
 
     #[error("memory search limit `{requested}` exceeds maximum `{max}`")]
     SearchLimitOutOfRange { requested: usize, max: usize },
+
+    #[error("transition conflict: {0}")]
+    TransitionConflict(String),
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;
