@@ -926,7 +926,7 @@ impl FactoryStore {
              WHERE a.verdict IS NOT NULL
                AND a.consumed_at_ms IS NULL
                AND COALESCE(a.transition_reason, '') != 'manual_m0_launch'
-               AND a.status != 'paused_for_takeover'
+               AND a.status NOT IN ('paused_for_takeover', 'needs_intervention')
                AND r.status NOT IN ('paused_for_takeover', 'needs_intervention', 'cancelled')
                AND a.id = (
                    SELECT a2.id FROM stage_attempts a2
@@ -937,6 +937,81 @@ impl FactoryStore {
         )?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         collect_rows(rows)
+    }
+
+    /// Check whether `attempt_id` is still the latest attempt for `run_id` AND has not been
+    /// consumed by `FactoryEngine` (P1: guards stale completion artifact reads & escalations).
+    pub fn is_attempt_current_and_unconsumed(
+        &self,
+        run_id: &str,
+        attempt_id: &str,
+    ) -> StoreResult<bool> {
+        let latest: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM stage_attempts WHERE run_id = ?1
+                 ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
+                params![run_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if latest.as_deref() != Some(attempt_id) {
+            return Ok(false);
+        }
+        let consumed: Option<Option<i64>> = self
+            .conn
+            .query_row(
+                "SELECT consumed_at_ms FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
+                params![attempt_id, run_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(matches!(consumed, Some(None)))
+    }
+
+    /// Atomically escalate `runs.status = 'needs_intervention'` ONLY if `attempt_id` is STILL
+    /// the latest attempt on `run_id` AND unconsumed (P1: prevents stale artifact errors from
+    /// overwriting an already-advanced, gated, or completed run).
+    pub fn escalate_run_if_attempt_current_unconsumed(
+        &self,
+        run_id: &str,
+        attempt_id: &str,
+        updated_at_ms: i64,
+    ) -> StoreResult<bool> {
+        self.with_write_tx(|tx| {
+            let latest: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM stage_attempts WHERE run_id = ?1
+                     ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
+                    params![run_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if latest.as_deref() != Some(attempt_id) {
+                return Ok(false);
+            }
+            let consumed: Option<Option<i64>> = tx
+                .query_row(
+                    "SELECT consumed_at_ms FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
+                    params![attempt_id, run_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if !matches!(consumed, Some(None)) {
+                return Ok(false);
+            }
+            tx.execute(
+                "UPDATE stage_attempts SET status = 'needs_intervention'
+                 WHERE id = ?1 AND run_id = ?2 AND status != 'paused_for_takeover'",
+                params![attempt_id, run_id],
+            )?;
+            tx.execute(
+                "UPDATE runs SET status = 'needs_intervention', updated_at_ms = ?1
+                 WHERE id = ?2 AND status != 'paused_for_takeover'",
+                params![updated_at_ms, run_id],
+            )?;
+            Ok(true)
+        })
     }
 
     /// Atomically create a brand-new Project + its Repositories using insert-only SQL (P1 #8).

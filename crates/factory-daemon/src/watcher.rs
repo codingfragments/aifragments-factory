@@ -22,6 +22,24 @@ struct BridgeGateRequestFile {
 
 /// Spawn the background per-node stage watcher task (`LocalTransport::watch_stages`).
 ///
+/// Execute the full startup reconciliation pass (testable across real SQLite restarts — P0).
+pub async fn run_startup_reconciliation(state: &AppState) {
+    if state.demo_mode {
+        return;
+    }
+    if let Ok(health) = state.transport.health_check().await {
+        let _ = state.update_local_node_health(health);
+    }
+    let _ = reconcile_undelivered_gates(state).await;
+    for attempt_id in list_active_attempt_ids(state) {
+        if let Err(err) = reconcile_stage_dir(state, &attempt_id, true).await {
+            debug!("startup reconcile error for {attempt_id}: {err}");
+        }
+    }
+    let _ = reconcile_unconsumed_completions(state).await;
+    let _ = reconcile_unconsumed_stage_approvals(state).await;
+}
+
 /// On startup, immediately reconciles active attempts, undelivered resolved gates,
 /// and live mux liveness (`block_status`), and refreshes local node health.
 pub fn spawn_stage_watcher(state: Arc<AppState>) -> Option<JoinHandle<()>> {
@@ -32,17 +50,7 @@ pub fn spawn_stage_watcher(state: Arc<AppState>) -> Option<JoinHandle<()>> {
     let handle = tokio::spawn(async move {
         // Initial startup health probe + active reconciliation pass (stranded intents are reconciled
         // synchronously in main.rs BEFORE accepting HTTP requests so fresh launches are never misclassified).
-        if let Ok(health) = state.transport.health_check().await {
-            let _ = state.update_local_node_health(health);
-        }
-        let _ = reconcile_undelivered_gates(&state).await;
-        for attempt_id in list_active_attempt_ids(&state) {
-            if let Err(err) = reconcile_stage_dir(&state, &attempt_id, true).await {
-                debug!("startup reconcile error for {attempt_id}: {err}");
-            }
-        }
-        let _ = reconcile_unconsumed_completions(&state).await;
-        let _ = reconcile_unconsumed_stage_approvals(&state).await;
+        run_startup_reconciliation(&state).await;
 
         let stages_root = state.stages_root();
         let mut watch_handle = match state.transport.watch_stages(&stages_root).await {
@@ -163,6 +171,13 @@ pub async fn reconcile_unconsumed_completions(state: &AppState) -> Result<usize,
 
     let mut advanced = 0usize;
     for (run_id, attempt_id) in pending {
+        // P0: Drain any outstanding `events.jsonl` bytes FIRST before recovering a persisted
+        // completion! If the operator took over the still-live Pi pane while the daemon was
+        // offline, draining ingests `HumanTakeoverStarted` so Human Agency Always Wins!
+        if let Err(err) = reconcile_stage_dir(state, &attempt_id, false).await {
+            debug!("pre-recovery event drain error for {attempt_id}: {err}");
+            continue;
+        }
         if advance_dag_attempt_serialized(state, &run_id, &attempt_id)
             .await
             .unwrap_or(false)
@@ -224,11 +239,19 @@ async fn advance_dag_attempt_serialized(
     let run_lock = state.run_lock(run_id).map_err(|e| e.to_string())?;
     let _guard = run_lock.lock().await;
 
-    let (is_manual_m0, is_takeover, attempt_artifacts) = {
+    let (eligible, attempt_artifacts) = {
         let store = state
             .store
             .lock()
             .map_err(|_| "store mutex poisoned".to_string())?;
+        // P1: Check durable current/latest/unconsumed eligibility BEFORE reading ANY completion
+        // artifacts so a stale/consumed attempt can NEVER overwrite the current run!
+        if !store
+            .is_attempt_current_and_unconsumed(run_id, attempt_id)
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(false);
+        }
         let att = store
             .list_stage_attempts(Some(run_id))
             .map_err(|e| e.to_string())?
@@ -246,16 +269,19 @@ async fn advance_dag_attempt_serialized(
             .filter(|a| a.attempt_id == attempt_id)
             .collect();
         match (att, run) {
-            (Some(a), Some(r)) => (
-                a.transition_reason.as_deref() == Some("manual_m0_launch"),
-                a.status == StageAttemptStatus::PausedForTakeover
-                    || r.status == RunStatus::PausedForTakeover,
-                arts,
-            ),
+            (Some(a), Some(r)) => {
+                let is_manual_m0 = a.transition_reason.as_deref() == Some("manual_m0_launch");
+                let is_blocked = a.status == StageAttemptStatus::PausedForTakeover
+                    || a.status == StageAttemptStatus::NeedsIntervention
+                    || r.status == RunStatus::PausedForTakeover
+                    || r.status == RunStatus::NeedsIntervention
+                    || r.status == RunStatus::Cancelled;
+                (!is_manual_m0 && !is_blocked && a.verdict.is_some(), arts)
+            }
             _ => return Ok(false),
         }
     };
-    if is_manual_m0 || is_takeover {
+    if !eligible {
         return Ok(false);
     }
 
@@ -360,18 +386,23 @@ async fn advance_dag_attempt_serialized(
         Ok(vals) => vals,
         Err(reason) => {
             warn!("DAG completion artifact read/parse error for {run_id}/{attempt_id}: {reason}");
-            if let Ok(store) = state.store.lock() {
-                let _ = store.update_run_status(
-                    run_id,
-                    RunStatus::NeedsIntervention,
-                    None,
-                    chrono::Utc::now().timestamp_millis(),
-                );
+            let escalated = if let Ok(store) = state.store.lock() {
+                store
+                    .escalate_run_if_attempt_current_unconsumed(
+                        run_id,
+                        attempt_id,
+                        chrono::Utc::now().timestamp_millis(),
+                    )
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            if escalated {
+                state.broadcast(DaemonSseEvent::StateUpdated {
+                    reason: "dag_advance_artifact_error".into(),
+                    ts_ms: chrono::Utc::now().timestamp_millis(),
+                });
             }
-            state.broadcast(DaemonSseEvent::StateUpdated {
-                reason: "dag_advance_artifact_error".into(),
-                ts_ms: chrono::Utc::now().timestamp_millis(),
-            });
             return Err(reason);
         }
     };
@@ -406,18 +437,23 @@ async fn advance_dag_attempt_serialized(
         Err(factory_engine::EngineError::Store(StoreError::TransitionConflict(_))) => Ok(false),
         Err(err) => {
             warn!("DAG auto-advance failed for {run_id}/{attempt_id}: {err}");
-            if let Ok(store) = state.store.lock() {
-                let _ = store.update_run_status(
-                    run_id,
-                    RunStatus::NeedsIntervention,
-                    None,
-                    chrono::Utc::now().timestamp_millis(),
-                );
+            let escalated = if let Ok(store) = state.store.lock() {
+                store
+                    .escalate_run_if_attempt_current_unconsumed(
+                        run_id,
+                        attempt_id,
+                        chrono::Utc::now().timestamp_millis(),
+                    )
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            if escalated {
+                state.broadcast(DaemonSseEvent::StateUpdated {
+                    reason: "dag_advance_failed".into(),
+                    ts_ms: chrono::Utc::now().timestamp_millis(),
+                });
             }
-            state.broadcast(DaemonSseEvent::StateUpdated {
-                reason: "dag_advance_failed".into(),
-                ts_ms: chrono::Utc::now().timestamp_millis(),
-            });
             Err(err.to_string())
         }
     }
@@ -618,12 +654,15 @@ pub async fn reconcile_stage_dir(
         );
         if invalid_artifact_meta && attempt.status != StageAttemptStatus::PausedForTakeover {
             let p = projected.get_or_insert(ProjectedLifecycle {
-                attempt_status: attempt.status,
+                attempt_status: StageAttemptStatus::NeedsIntervention,
                 verdict: attempt.verdict,
                 ended_at_ms: attempt.ended_at_ms,
                 run_status: RunStatus::NeedsIntervention,
             });
             if p.attempt_status != StageAttemptStatus::PausedForTakeover {
+                // P1: Persist `NeedsIntervention` durably on BOTH attempt and run so a subsequent
+                // `StageCompleted` batch can never clear the intervention or auto-advance!
+                p.attempt_status = StageAttemptStatus::NeedsIntervention;
                 p.run_status = RunStatus::NeedsIntervention;
             }
         }
@@ -692,6 +731,7 @@ pub async fn reconcile_stage_dir(
             if !invalid_artifact_meta
                 && (saw_stage_completed || (saw_takeover_released && attempt.verdict.is_some()))
                 && attempt.status != StageAttemptStatus::PausedForTakeover
+                && attempt.status != StageAttemptStatus::NeedsIntervention
             {
                 let _ = advance_dag_attempt_serialized(state, &attempt.run_id, &attempt.id).await;
             }
@@ -871,6 +911,7 @@ pub fn project_lifecycle(
 ) -> Option<ProjectedLifecycle> {
     let is_manual_m0 = attempt.transition_reason.as_deref() == Some("manual_m0_launch");
     let mut status = attempt.status;
+    let intervention_latched = attempt.status == StageAttemptStatus::NeedsIntervention;
     let mut verdict = attempt.verdict;
     let mut ended_at_ms = attempt.ended_at_ms;
     let mut outstanding_gates = initial_outstanding_gate_ids.clone();
@@ -878,6 +919,24 @@ pub fn project_lifecycle(
     let mut changed = false;
 
     for event in events {
+        // P1: Durable `NeedsIntervention` on an attempt is never cleared by normal events
+        // (including a later `StageCompleted` batch); only human takeover may pause it!
+        if intervention_latched || status == StageAttemptStatus::NeedsIntervention {
+            match event {
+                HarnessEvent::HumanTakeoverStarted { .. } => {
+                    status = StageAttemptStatus::PausedForTakeover;
+                    changed = true;
+                }
+                HarnessEvent::HumanTakeoverReleased { .. }
+                    if status == StageAttemptStatus::PausedForTakeover =>
+                {
+                    status = StageAttemptStatus::NeedsIntervention;
+                    changed = true;
+                }
+                _ => {}
+            }
+            continue;
+        }
         // P0 #6: Honor HumanTakeoverStarted / HumanTakeoverReleased EVEN AFTER a stage verdict
         // so completion followed immediately by human takeover defers DAG advancement!
         if verdict.is_some() || is_terminal_attempt_status(status) {

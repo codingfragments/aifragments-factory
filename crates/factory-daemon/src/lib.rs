@@ -2175,10 +2175,18 @@ mod tests {
             assert_eq!(att.last_event_offset, corrupt_batch.len() as u64);
         }
 
-        // P0 #3: Watcher-level SHA-256 mismatch AND truncated docs-diff.md escalate to NeedsIntervention!
-        // Reset run status to Running on a fresh completion test for watcher digest verification.
+        // P0 #3: Watcher-level SHA-256 mismatch escalates to NeedsIntervention!
+        // Explicitly recover both attempt and run status back to Running before testing completion digest verification.
         {
             let store = state.store.lock().unwrap();
+            let mut recovered = store
+                .list_stage_attempts(Some(&started.run_id))
+                .unwrap()
+                .into_iter()
+                .find(|a| a.id == plan_att2.id)
+                .unwrap();
+            recovered.status = StageAttemptStatus::Running;
+            store.upsert_stage_attempt(&recovered).unwrap();
             store
                 .update_run_status(&started.run_id, RunStatus::Running, None, 135)
                 .unwrap();
@@ -2343,6 +2351,449 @@ mod tests {
                 || (s1 == StatusCode::CONFLICT && s2 == StatusCode::OK),
             "concurrent accept/reject must yield strictly one 200 and one 409, got ({s1}, {s2})"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn m1a_real_restart_takeover_stale_artifact_and_shared_root_regressions() {
+        let tmp = std::env::temp_dir().join(format!(
+            "factory-m1a-restart-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let repo_dir = tmp.join("repo-main");
+        init_temp_git_repo(&repo_dir);
+
+        let shared_mem = tmp.join("shared-memory");
+        std::fs::create_dir_all(shared_mem.join("global")).unwrap();
+        std::fs::create_dir_all(shared_mem.join("projects/p1")).unwrap();
+        std::fs::write(
+            shared_mem.join("projects/p1/rules.md"),
+            "# Rules\nBase rule.\n",
+        )
+        .unwrap();
+
+        let db_path = tmp.join("factory.db");
+        let work_root = tmp.join("work");
+
+        // --- Phase 1: Boot daemon #1 on real file-backed SQLite ---
+        let (project_id, repo_id, run_id, discover_att_id) = {
+            let store = FactoryStore::open(&db_path).unwrap();
+            let state = AppState::new(
+                store,
+                Arc::new(LocalTransport::local()),
+                Arc::new(FakeMux::new()),
+                Arc::new(PiHarnessAdapter::new()),
+                work_root.clone(),
+                false,
+            );
+            state.ensure_live_defaults().unwrap();
+            let app = build_app(state.clone());
+
+            // P1: Reject unusable non-existent memory_root beneath a regular file (`<file>/memory`)!
+            let regular_file = tmp.join("blocking-file");
+            std::fs::write(&regular_file, "i am a regular file").unwrap();
+            let invalid_nested = regular_file.join("memory");
+            assert!(!invalid_nested.exists());
+            let bad_parent_resp = app
+                .clone()
+                .oneshot(
+                    Request::post("/api/projects")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "slug": "p1",
+                                "name": "Project One",
+                                "memory_root": invalid_nested.to_string_lossy(),
+                                "trust_project_pi": false,
+                                "strict_arch_blocking": false,
+                                "repositories": [{
+                                    "slug": "main",
+                                    "local_path": repo_dir.to_string_lossy(),
+                                    "default_branch": "main",
+                                    "arch_role": "api"
+                                }]
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad_parent_resp.status(), StatusCode::BAD_REQUEST);
+            assert!(
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .list_projects()
+                    .unwrap()
+                    .is_empty(),
+                "invalid parent memory_root MUST NOT commit a project row"
+            );
+
+            // Now create valid project `p1` with `shared_mem`!
+            let p1_resp = app
+                .clone()
+                .oneshot(
+                    Request::post("/api/projects")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "slug": "p1",
+                                "name": "Project One",
+                                "memory_root": shared_mem.to_string_lossy(),
+                                "trust_project_pi": false,
+                                "strict_arch_blocking": false,
+                                "repositories": [{
+                                    "slug": "main",
+                                    "local_path": repo_dir.to_string_lossy(),
+                                    "default_branch": "main",
+                                    "arch_role": "api"
+                                }]
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(p1_resp.status(), StatusCode::OK);
+            let p1: CreateProjectResponse = serde_json::from_slice(
+                &axum::body::to_bytes(p1_resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+
+            // Start requirement -> `discover` attempt!
+            let start_resp = app
+                .clone()
+                .oneshot(
+                    Request::post("/api/requirements/start")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "project_id": p1.project.id,
+                                "title": "Restart Takeover Guard",
+                                "description": "Test offline takeover before restart recovery",
+                                "target_repo_ids": [p1.repositories[0].id],
+                                "workflow_yaml": null
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(start_resp.status(), StatusCode::OK);
+            let started: StartRequirementResponse = serde_json::from_slice(
+                &axum::body::to_bytes(start_resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+
+            // Persist `StageCompleted(Pass)` on `discover`, simulating crash BEFORE DAG advance!
+            let disc_events = work_root
+                .join("stages")
+                .join(&started.attempt_id)
+                .join("events.jsonl");
+            let comp_evt = HarnessEvent::StageCompleted {
+                verdict: StageVerdict::Pass,
+                summary: "discover done".into(),
+                ts_ms: 200,
+            };
+            let comp_line = format!("{}\n", serde_json::to_string(&comp_evt).unwrap());
+            std::fs::write(&disc_events, &comp_line).unwrap();
+            {
+                let store = state.store.lock().unwrap();
+                store
+                    .ingest_stage_events_with_transition(
+                        &started.run_id,
+                        &started.attempt_id,
+                        0,
+                        comp_line.len() as u64,
+                        &[comp_evt],
+                        Some(factory_store::EventLifecycleTransition {
+                            attempt_status: StageAttemptStatus::Succeeded,
+                            verdict: Some(StageVerdict::Pass),
+                            ended_at_ms: Some(200),
+                            run_status: RunStatus::Running,
+                            updated_at_ms: 200,
+                        }),
+                    )
+                    .unwrap();
+            }
+
+            (
+                p1.project.id,
+                p1.repositories[0].id.clone(),
+                started.run_id,
+                started.attempt_id,
+            )
+            // Daemon #1 drops here (real crash boundary)!
+        };
+
+        // --- Offline window: human takes over the still-live Pi pane while daemon is down! ---
+        let disc_events = work_root
+            .join("stages")
+            .join(&discover_att_id)
+            .join("events.jsonl");
+        let takeover_line = format!(
+            "{}\n",
+            serde_json::to_string(&HarnessEvent::HumanTakeoverStarted {
+                trigger: "offline_human_input".into(),
+                ts_ms: 210,
+            })
+            .unwrap()
+        );
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&disc_events)
+                .unwrap();
+            f.write_all(takeover_line.as_bytes()).unwrap();
+        }
+
+        // --- Phase 2: Reopen file-backed SQLite in brand-new daemon #2 & run startup reconciliation! ---
+        let store2 = FactoryStore::open(&db_path).unwrap();
+        let state2 = AppState::new(
+            store2,
+            Arc::new(LocalTransport::local()),
+            Arc::new(FakeMux::new()),
+            Arc::new(PiHarnessAdapter::new()),
+            work_root.clone(),
+            false,
+        );
+        watcher::run_startup_reconciliation(&state2).await;
+
+        // P0 assertion: Offline HumanTakeoverStarted MUST have been drained BEFORE completion recovery,
+        // so NO `plan` attempt was spawned and run is durably PausedForTakeover!
+        {
+            let store = state2.store.lock().unwrap();
+            let attempts = store.list_stage_attempts(Some(&run_id)).unwrap();
+            assert_eq!(
+                attempts.len(),
+                1,
+                "restart recovery MUST NOT advance DAG when HumanTakeoverStarted arrived offline"
+            );
+            assert_eq!(attempts[0].status, StageAttemptStatus::PausedForTakeover);
+            let run = store
+                .list_runs()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == run_id)
+                .unwrap();
+            assert_eq!(run.status, RunStatus::PausedForTakeover);
+        }
+
+        // Now human releases takeover -> watcher advances cleanly to `plan`!
+        let release_line = serde_json::to_string(&HarnessEvent::HumanTakeoverReleased {
+            note: Some("handing back".into()),
+            ts_ms: 220,
+        })
+        .unwrap();
+        state2
+            .transport
+            .append_line(&disc_events, &release_line)
+            .await
+            .unwrap();
+        watcher::reconcile_stage_dir(&state2, &discover_att_id, false)
+            .await
+            .unwrap();
+        let plan_att = state2
+            .store
+            .lock()
+            .unwrap()
+            .list_stage_attempts(Some(&run_id))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.stage_id == "plan")
+            .expect("plan must launch once offline takeover is released");
+
+        // P1: Stale completion artifact error on ALREADY-CONSUMED `discover` MUST NOT overwrite active `plan` run!
+        {
+            let old_art_dir = work_root
+                .join("stages")
+                .join(&discover_att_id)
+                .join("artifacts");
+            std::fs::create_dir_all(&old_art_dir).unwrap();
+            std::fs::write(old_art_dir.join("arch-check.json"), "{corrupt-json").unwrap();
+            state2
+                .store
+                .lock()
+                .unwrap()
+                .upsert_artifact(&ArtifactRecord {
+                    id: "art-old-corrupt".into(),
+                    attempt_id: discover_att_id.clone(),
+                    name: "arch-check.json".into(),
+                    sha256: factory_memory::sha256_hex(b"mismatched-original"),
+                    rel_path: "artifacts/arch-check.json".into(),
+                    mime_type: "application/json".into(),
+                    created_at_ms: 225,
+                })
+                .unwrap();
+        }
+        let late_rel = serde_json::to_string(&HarnessEvent::HumanTakeoverReleased {
+            note: Some("late duplicate release".into()),
+            ts_ms: 226,
+        })
+        .unwrap();
+        state2
+            .transport
+            .append_line(&disc_events, &late_rel)
+            .await
+            .unwrap();
+        watcher::reconcile_stage_dir(&state2, &discover_att_id, false)
+            .await
+            .unwrap();
+        {
+            let run = state2
+                .store
+                .lock()
+                .unwrap()
+                .list_runs()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == run_id)
+                .unwrap();
+            assert_eq!(
+                run.status,
+                RunStatus::Running,
+                "stale consumed attempt with corrupt old artifact MUST NOT overwrite current run status"
+            );
+        }
+
+        // P1: Two-batch invalid artifact metadata durably prevents later automatic completion!
+        let plan_events = work_root
+            .join("stages")
+            .join(&plan_att.id)
+            .join("events.jsonl");
+        // Batch 1: invalid ArtifactEmitted digest
+        let bad_meta_line = serde_json::to_string(&HarnessEvent::ArtifactEmitted {
+            name: "plan.md".into(),
+            rel_path: "artifacts/plan.md".into(),
+            sha256: "bad-digest".into(),
+            ts_ms: 230,
+        })
+        .unwrap();
+        state2
+            .transport
+            .append_line(&plan_events, &bad_meta_line)
+            .await
+            .unwrap();
+        watcher::reconcile_stage_dir(&state2, &plan_att.id, false)
+            .await
+            .unwrap();
+        // Batch 2 (NO manual status reset!): clean StageCompleted(Pass) arrives!
+        let clean_comp_line = serde_json::to_string(&HarnessEvent::StageCompleted {
+            verdict: StageVerdict::Pass,
+            summary: "trying to advance past invalid artifact".into(),
+            ts_ms: 235,
+        })
+        .unwrap();
+        state2
+            .transport
+            .append_line(&plan_events, &clean_comp_line)
+            .await
+            .unwrap();
+        watcher::reconcile_stage_dir(&state2, &plan_att.id, false)
+            .await
+            .unwrap();
+        {
+            let store = state2.store.lock().unwrap();
+            let run = store
+                .list_runs()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == run_id)
+                .unwrap();
+            assert_eq!(
+                run.status,
+                RunStatus::NeedsIntervention,
+                "two-batch invalid artifact metadata MUST stay NeedsIntervention across subsequent StageCompleted"
+            );
+            assert!(
+                store.list_gates(true).unwrap().is_empty(),
+                "no Gate 1 or successor stage may open while invalid-artifact intervention is latched"
+            );
+        }
+
+        // P1: Shared-root project creation vs. concurrent accepted promotion MUST NOT publish stale scan!
+        let app2 = build_app(state2.clone());
+        let prop = MemoryProposal {
+            id: "mp-shared-root-race".into(),
+            run_id: run_id.clone(),
+            target_layer: MemoryLayer::Project,
+            scope_id: project_id.clone(),
+            target_path: "projects/p1/rules.md".into(),
+            rationale: "Shared root race check".into(),
+            diff_markdown: "PROMOTED_ATOMIC_TOKEN_991".into(),
+            status: MemoryProposalStatus::Pending,
+            created_at_ms: 240,
+        };
+        state2
+            .store
+            .lock()
+            .unwrap()
+            .upsert_memory_proposal(&prop)
+            .unwrap();
+
+        let create_p2 = app2.clone().oneshot(
+            Request::post("/api/projects")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "slug": "p2-shared",
+                        "name": "Project Two Shared Root",
+                        "memory_root": shared_mem.to_string_lossy(),
+                        "trust_project_pi": false,
+                        "strict_arch_blocking": false,
+                        "repositories": [{
+                            "slug": "main",
+                            "local_path": repo_dir.to_string_lossy(),
+                            "default_branch": "main",
+                            "arch_role": "api"
+                        }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        );
+        let accept_p1 = app2.clone().oneshot(
+            Request::post("/api/memory/proposals/mp-shared-root-race/accept")
+                .body(Body::empty())
+                .unwrap(),
+        );
+        let (r_create, r_accept) = tokio::join!(create_p2, accept_p1);
+        assert_eq!(r_create.unwrap().status(), StatusCode::OK);
+        assert_eq!(r_accept.unwrap().status(), StatusCode::OK);
+
+        // Verify FTS5 index has the promoted content (zero stale overwrite)!
+        let search_resp = app2
+            .oneshot(
+                Request::get("/api/memory/search?q=PROMOTED_ATOMIC_TOKEN_991")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(search_resp.status(), StatusCode::OK);
+        let search_body: MemorySearchResponse = serde_json::from_slice(
+            &axum::body::to_bytes(search_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            search_body.results.len(),
+            1,
+            "shared-root project creation MUST NOT overwrite concurrent promotion with stale scan"
+        );
+        let _ = repo_id;
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

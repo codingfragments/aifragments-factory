@@ -237,11 +237,9 @@ impl AppState {
             .clone())
     }
 
-    /// Scan one memory root and produce canonical root-scoped `MemoryDoc`s (P1 #4 & #8).
-    pub fn scan_memory_root_scoped(root: &Path) -> ApiResult<Vec<MemoryDoc>> {
-        if !root.exists() {
-            return Ok(Vec::new());
-        }
+    /// Strictly open, validate (rejecting symlinks, regular files, and invalid parents like
+    /// `<regular-file>/memory`), and scan a memory root before committing project creation (P1).
+    pub fn validate_and_scan_memory_root_strict(root: &Path) -> ApiResult<Vec<MemoryDoc>> {
         let repo = MemoryRepository::open(root)?;
         let canonical_root = repo.root().to_path_buf();
         let mut docs = repo.scan_all()?;
@@ -249,6 +247,14 @@ impl AppState {
             doc.id = canonical_memory_doc_id(&canonical_root, doc.layer, &doc.rel_path);
         }
         Ok(docs)
+    }
+
+    /// Scan one memory root if present and produce canonical root-scoped `MemoryDoc`s (P1 #4 & #8).
+    pub fn scan_memory_root_scoped(root: &Path) -> ApiResult<Vec<MemoryDoc>> {
+        if !root.exists() {
+            return Ok(Vec::new());
+        }
+        Self::validate_and_scan_memory_root_strict(root)
     }
 
     /// Scan the canonical memory root AND all distinct configured project memory roots under the

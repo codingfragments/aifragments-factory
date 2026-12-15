@@ -693,10 +693,17 @@ async fn post_create_project(
         ));
     }
 
-    // P1 #8: Validate and scan the proposed memory_root BEFORE committing the project to SQLite
-    // so an invalid memory_root (e.g. a regular file) never leaves a conflicting project behind!
-    let scanned_docs = AppState::scan_memory_root_scoped(StdPath::new(&memory_root))
-        .map_err(|e| ApiError::BadRequest(format!("invalid memory_root `{memory_root}`: {e}")))?;
+    // P1: Acquire exclusive memory_sync_lock BEFORE validating/scanning the proposed memory_root
+    // and retain it through project commit & FTS5 doc publication so a concurrent promotion
+    // sharing the same memory root can never be overwritten by a stale scan!
+    let _sync_write = state.memory_sync_lock.write().await;
+
+    // P1: Strictly open & validate `memory_root` (rejecting symlinks, regular files, and
+    // unusable paths like `<regular-file>/memory`) BEFORE committing the project to SQLite!
+    let scanned_docs = AppState::validate_and_scan_memory_root_strict(StdPath::new(&memory_root))
+        .map_err(|e| {
+        ApiError::BadRequest(format!("invalid memory_root `{memory_root}`: {e}"))
+    })?;
 
     let project = Project {
         id: project_id.clone(),
@@ -725,8 +732,6 @@ async fn post_create_project(
         });
     }
 
-    // Hold shared memory sync lock so indexing newly scanned docs cannot race a full sync!
-    let _sync_read = state.memory_sync_lock.read().await;
     {
         let store = state
             .store
