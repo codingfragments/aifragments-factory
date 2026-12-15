@@ -89,12 +89,16 @@ describe('Catppuccin theme registry, storage fallback & WCAG AA contrast', () =>
 				).toBeGreaterThanOrEqual(4.5);
 			}
 
-			// Solid action buttons (launch, submit ask, approve brief/stage, grill/handback)
+			// Solid action buttons (default AND opaque hover states — never opacity-washed!)
 			const buttonPairs: Array<[string, string]> = [
 				['--ctp-action-primary-text', '--ctp-action-primary'],
+				['--ctp-action-primary-text', '--ctp-action-primary-hover'],
 				['--ctp-action-success-text', '--ctp-action-success'],
+				['--ctp-action-success-text', '--ctp-action-success-hover'],
 				['--ctp-action-warn-text', '--ctp-action-warn'],
-				['--ctp-action-mauve-text', '--ctp-action-mauve']
+				['--ctp-action-warn-text', '--ctp-action-warn-hover'],
+				['--ctp-action-mauve-text', '--ctp-action-mauve'],
+				['--ctp-action-mauve-text', '--ctp-action-mauve-hover']
 			];
 			for (const [fg, bg] of buttonPairs) {
 				const ratio = contrastRatio(parseHex(t[fg]), parseHex(t[bg]));

@@ -30,14 +30,18 @@
 	--ctp-peach: #f5a97f;
 	--ctp-red: #ed8796;
 	--ctp-teal: #8bd5ca;
-	/* WCAG AA (>= 4.5:1) semantic action & status tokens */
+	/* WCAG AA (>= 4.5:1) semantic action, hover & status tokens */
 	--ctp-action-primary: #b7bdf8;
+	--ctp-action-primary-hover: #cad0ff;
 	--ctp-action-primary-text: #181926;
 	--ctp-action-success: #a6da95;
+	--ctp-action-success-hover: #b8e6a8;
 	--ctp-action-success-text: #181926;
 	--ctp-action-warn: #eed49f;
+	--ctp-action-warn-hover: #f5e0b5;
 	--ctp-action-warn-text: #181926;
 	--ctp-action-mauve: #c6a0f6;
+	--ctp-action-mauve-hover: #d4b5fa;
 	--ctp-action-mauve-text: #181926;
 	--ctp-status-yellow: #eed49f;
 	--ctp-status-green: #a6da95;
@@ -68,14 +72,18 @@
 	--ctp-peach: #b54505;
 	--ctp-red: #b50d31;
 	--ctp-teal: #116f75;
-	/* WCAG AA (>= 4.5:1) semantic action & status tokens for Latte light */
+	/* WCAG AA (>= 4.5:1) semantic action, hover & status tokens for Latte light */
 	--ctp-action-primary: #4c5fd5;
+	--ctp-action-primary-hover: #3d4ec2;
 	--ctp-action-primary-text: #eff1f5;
 	--ctp-action-success: #266f19;
+	--ctp-action-success-hover: #1e5c13;
 	--ctp-action-success-text: #eff1f5;
 	--ctp-action-warn: #8c5204;
+	--ctp-action-warn-hover: #734303;
 	--ctp-action-warn-text: #eff1f5;
 	--ctp-action-mauve: #7428d6;
+	--ctp-action-mauve-hover: #621eb8;
 	--ctp-action-mauve-text: #eff1f5;
 	--ctp-status-yellow: #7a4603;
 	--ctp-status-green: #1f5e14;
@@ -106,12 +114,16 @@
 	--color-ctp-red: var(--ctp-red);
 	--color-ctp-teal: var(--ctp-teal);
 	--color-ctp-action-primary: var(--ctp-action-primary);
+	--color-ctp-action-primary-hover: var(--ctp-action-primary-hover);
 	--color-ctp-action-primary-text: var(--ctp-action-primary-text);
 	--color-ctp-action-success: var(--ctp-action-success);
+	--color-ctp-action-success-hover: var(--ctp-action-success-hover);
 	--color-ctp-action-success-text: var(--ctp-action-success-text);
 	--color-ctp-action-warn: var(--ctp-action-warn);
+	--color-ctp-action-warn-hover: var(--ctp-action-warn-hover);
 	--color-ctp-action-warn-text: var(--ctp-action-warn-text);
 	--color-ctp-action-mauve: var(--ctp-action-mauve);
+	--color-ctp-action-mauve-hover: var(--ctp-action-mauve-hover);
 	--color-ctp-action-mauve-text: var(--ctp-action-mauve-text);
 	--color-ctp-status-yellow: var(--ctp-status-yellow);
 	--color-ctp-status-green: var(--ctp-status-green);

@@ -238,8 +238,10 @@ async fn run_foreground(args: RunArgs) -> Result<(), Box<dyn std::error::Error>>
     watcher::reconcile_stranded_launch_intents(&state)
         .map_err(|e| std::io::Error::other(format!("startup reconciliation failed: {e}")))?;
 
-    // Publish PID metadata only after lock, bind, DB init, and reconciliation all succeeded.
+    // Publish PID metadata only after lock, bind, DB init, reconciliation, and OS identity probe succeed.
     if let Some(ref mut lock) = daemon_lock {
+        let (exe_name, lstart) =
+            lifecycle::current_process_identity().map_err(std::io::Error::other)?;
         let info = DaemonPidInfo {
             pid: std::process::id(),
             bind: bound_addr.to_string(),
@@ -247,8 +249,8 @@ async fn run_foreground(args: RunArgs) -> Result<(), Box<dyn std::error::Error>>
             log_path: args.log_file.map(|p| p.to_string_lossy().into_owned()),
             started_at_ms: chrono::Utc::now().timestamp_millis(),
             command_marker: "factoryd".into(),
-            exe_name: lifecycle::current_exe_basename(),
-            os_start_time: lifecycle::current_process_lstart(),
+            exe_name,
+            os_start_time: Some(lstart),
         };
         lock.publish(&info).map_err(std::io::Error::other)?;
     }
@@ -263,20 +265,32 @@ async fn run_foreground(args: RunArgs) -> Result<(), Box<dyn std::error::Error>>
         args.demo
     );
 
-    // P1 #3: Trigger shutdown watch channel so open `/api/events` SSE streams & watcher terminate cleanly.
+    // P1 #3: Trigger shutdown watch channel so open `/api/events` SSE streams & watcher terminate,
+    // AND enforce a bounded 3s server drain deadline so a stalled client can never hang shutdown.
+    let mut drain_deadline_rx = state.subscribe_shutdown();
     let shutdown_state = state.clone();
     let server = axum::serve(listener, app).with_graceful_shutdown(async move {
         wait_for_shutdown_signal().await;
         shutdown_state.trigger_shutdown();
     });
 
-    // Bound final drain period so a misbehaving client cannot keep the daemon alive indefinitely.
-    match server.await {
-        Ok(()) => {}
-        Err(err) => return Err(err.into()),
+    let drain_guard = async move {
+        let _ = drain_deadline_rx.changed().await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    };
+
+    tokio::select! {
+        res = server => {
+            if let Err(err) = res {
+                return Err(err.into());
+            }
+        }
+        _ = drain_guard => {
+            info!("graceful HTTP drain deadline reached; exiting factoryd cleanly");
+        }
     }
     if let Some(handle) = watcher_handle {
-        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), handle).await;
     }
     drop(daemon_lock);
     Ok(())

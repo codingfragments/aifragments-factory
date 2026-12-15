@@ -96,10 +96,17 @@ async fn get_events_sse(
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     };
-                    if let Some(data) = payload
-                        && tx.send(Ok(Event::default().data(data))).await.is_err()
-                    {
-                        break;
+                    if let Some(data) = payload {
+                        // Make backpressured sends shutdown-aware so a stalled non-reading client
+                        // can never block daemon shutdown (P1 #3).
+                        tokio::select! {
+                            _ = shutdown_rx.changed() => break,
+                            res = tx.send(Ok(Event::default().data(data))) => {
+                                if res.is_err() {
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
             }

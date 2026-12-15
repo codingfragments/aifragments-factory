@@ -236,7 +236,11 @@ pub fn inspect_process(pid: u32) -> ProcessProbe {
         Err(err) => return ProcessProbe::Unknown(format!("failed to run ps lstart: {err}")),
     };
     if !lstart_out.status.success() {
-        return ProcessProbe::NotRunning;
+        let stderr = String::from_utf8_lossy(&lstart_out.stderr);
+        if stderr.trim().is_empty() {
+            return ProcessProbe::NotRunning;
+        }
+        return ProcessProbe::Unknown(format!("ps lstart failed: {}", stderr.trim()));
     }
     let lstart = String::from_utf8_lossy(&lstart_out.stdout)
         .trim()
@@ -251,10 +255,21 @@ pub fn inspect_process(pid: u32) -> ProcessProbe {
     }
 }
 
-pub fn current_process_lstart() -> Option<String> {
+/// Observe the exact OS-reported `(comm_basename, lstart)` for the current process.
+/// Required before publishing PID metadata so `status`/`stop` can always verify identity
+/// cleanly (including Linux's 15-char `comm` truncation).
+pub fn current_process_identity() -> Result<(String, String), String> {
     match inspect_process(std::process::id()) {
-        ProcessProbe::Alive { lstart, .. } => Some(lstart),
-        _ => None,
+        ProcessProbe::Alive {
+            comm_basename,
+            lstart,
+        } => Ok((comm_basename, lstart)),
+        ProcessProbe::NotRunning => {
+            Err("current process not visible to ps during startup".to_string())
+        }
+        ProcessProbe::Unknown(reason) => Err(format!(
+            "failed to observe current process identity via ps: {reason}"
+        )),
     }
 }
 
@@ -643,8 +658,8 @@ mod tests {
         // Verify the unrelated process is still alive (was NEVER signaled!)
         assert!(unrelated.try_wait().unwrap().is_none());
 
-        // Also verify mismatched lstart on current process refuses to signal
-        let cur_exe = current_exe_basename();
+        // Also verify mismatched lstart on current process refuses to signal (portable across macOS & Linux)
+        let (observed_comm, _) = current_process_identity().unwrap();
         write_pid_file_atomic(
             &pid_file,
             &DaemonPidInfo {
@@ -654,7 +669,7 @@ mod tests {
                 log_path: None,
                 started_at_ms: 1,
                 command_marker: "factoryd".into(),
-                exe_name: cur_exe,
+                exe_name: observed_comm,
                 os_start_time: Some("Thu Jan  1 00:00:00 1970".into()),
             },
         )

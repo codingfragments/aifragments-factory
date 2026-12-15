@@ -57,7 +57,7 @@
 		<button
 			type="button"
 			onclick={() => (launchOpen = true)}
-			class="rounded-md bg-ctp-action-primary hover:opacity-90 px-3.5 py-2 text-xs font-semibold text-ctp-action-primary-text shadow transition cursor-pointer"
+			class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3.5 py-2 text-xs font-semibold text-ctp-action-primary-text shadow transition cursor-pointer"
 		>
 			+ Launch Live Pi Stage
 		</button>
@@ -258,7 +258,7 @@
 					<button
 						type="submit"
 						disabled={launching}
-						class="rounded-md bg-ctp-action-primary hover:opacity-90 disabled:opacity-50 px-4 py-1.5 font-semibold text-ctp-action-primary-text cursor-pointer"
+						class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover disabled:opacity-50 px-4 py-1.5 font-semibold text-ctp-action-primary-text cursor-pointer"
 					>
 						{launching ? 'Launching...' : 'Launch in Rex'}
 					</button>

@@ -81,7 +81,8 @@ fn factoryd_ephemeral_port_concurrent_start_and_active_sse_shutdown() {
         .unwrap();
     assert!(!info.bind.ends_with(":0"));
 
-    // 4. P1 #3: Hold an actual `/api/events` SSE connection open while running `factoryd stop`!
+    // 4. P1 #3: Hold an active `/api/events` SSE connection AND a stalled non-reading SSE client
+    //    while broadcasting events + running `factoryd stop`!
     let mut sse_stream = TcpStream::connect(&info.bind).unwrap();
     sse_stream
         .set_read_timeout(Some(Duration::from_secs(4)))
@@ -103,7 +104,32 @@ fn factoryd_ephemeral_port_concurrent_start_and_active_sse_shutdown() {
         "expected open SSE stream, got: {headers}"
     );
 
-    // Stop MUST complete promptly without hanging on the open SSE client!
+    // Second SSE client opens stream and never reads (exercises backpressure shutdown path)
+    let mut stalled_sse = TcpStream::connect(&info.bind).unwrap();
+    stalled_sse
+        .write_all(
+            format!(
+                "GET /api/events HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\n\r\n",
+                info.bind
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    // Trigger several broadcast events via POST /api/feedback while stalled_sse never reads
+    for i in 0..8 {
+        if let Ok(mut c) = TcpStream::connect(&info.bind) {
+            let body = format!(r#"{{"kind":"idea","title":"burst-{i}","notes":"","route":"/"}}"#);
+            let req = format!(
+                "POST /api/feedback HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                info.bind,
+                body.len(),
+                body
+            );
+            let _ = c.write_all(req.as_bytes());
+        }
+    }
+
+    // Stop MUST complete promptly without hanging on either open or stalled SSE clients!
     let stop = Command::new(bin)
         .args(["stop", "--pid-file"])
         .arg(&pid_file)
@@ -111,10 +137,11 @@ fn factoryd_ephemeral_port_concurrent_start_and_active_sse_shutdown() {
         .unwrap();
     assert!(
         stop.status.success(),
-        "stop hung or failed with active SSE client: {}",
+        "stop hung or failed with active/stalled SSE clients: {}",
         String::from_utf8_lossy(&stop.stderr)
     );
     assert!(!pid_file.exists());
+    drop(stalled_sse);
 
     // Confirm the SSE connection cleanly hit EOF when daemon shut down
     let mut rest = Vec::new();

@@ -260,7 +260,7 @@
 						</button>
 						<button
 							type="submit"
-							class="rounded-md bg-ctp-action-primary hover:opacity-90 px-3.5 py-1.5 text-xs font-semibold text-ctp-action-primary-text transition cursor-pointer"
+							class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3.5 py-1.5 text-xs font-semibold text-ctp-action-primary-text transition cursor-pointer"
 						>
 							Save Feedback
 						</button>
