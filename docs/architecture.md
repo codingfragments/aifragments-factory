@@ -100,8 +100,8 @@ To avoid lock-in to any single coding agent while still getting reliable automat
 5. `collect_artifacts()` — extracts final structured outputs, diffs, and transcripts.
 
 **Two-Tier Execution Strategy:**
-- **Tier 1 — Structured Harness Protocol (Preferred):** Drives `pi.dev` via its structured RPC/JSON protocol and session hooks inside a Rex-managed process, yielding deterministic completion signals, exact token/cost accounting, and clean artifact extraction while preserving live Rex attach.
-- **Tier 2 — Multiplexer PTY Fallback:** For future harnesses without a structured protocol, falls back to Rex PTY scraping (`rex capture` / `rex send` + sentinel markers) so any CLI coding agent can still participate in the factory.
+- **Tier 1 — Structured Harness Control (Preferred):** For `pi.dev`, launches **always-interactive `pi` directly inside the Rex pane** alongside a bundled **`factory-bridge` Pi extension** (`-e`) that streams normalized JSONL events, handles mid-run steering/failover/abort, and exposes blocking `factory_ask`/`factory_brief`/`factory_grill` tools over a strictly coordinator-polled file mailbox — giving both deterministic orchestration and zero-switch live Rex takeover.
+- **Tier 2 — Multiplexer PTY Fallback:** For future harnesses without a structured extension or RPC protocol, falls back to Rex PTY scraping (`rex capture` / `rex send` + sentinel markers) so any CLI coding agent can still participate in the factory.
 
 ---
 

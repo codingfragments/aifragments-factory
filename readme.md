@@ -15,3 +15,7 @@ A **sovereign, harness-agnostic agentic coding factory** for running parallel `D
 - [Product Brief](docs/planning/product-brief.md) — Vision, beachhead ICP, Day-1 adoption triggers, Open-Core model, and core invariants.
 - [Market Positioning](docs/planning/positioning.md) — Competitive matrix, positioning statement, and messaging pillars.
 - [Roadmap](docs/planning/roadmap.md) — M0–M3 phased delivery plan, M1 meaningful-hints checklist, and dogfooding exit criterion.
+- **M0 Technical RFCs:**
+  - [RFC-001: NodeTransport, MultiplexerAdapter (Rex / Herder) & One-Way SSH Sync](docs/planning/rfcs/RFC-001-transport-multiplexer-sync.md)
+  - [RFC-002: HarnessAdapter & Always-Interactive Pi Extension Bridge](docs/planning/rfcs/RFC-002-pi-harness-adapter.md)
+  - [RFC-003: Rust Workspace, DAG State Machine, Interactive Web Gates & Hybrid Layered Memory](docs/planning/rfcs/RFC-003-dag-gates-layered-memory.md)
