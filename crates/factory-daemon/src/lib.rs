@@ -2904,8 +2904,8 @@ mod tests {
             !create_handle.is_finished(),
             "POST /api/projects MUST block on exclusive memory_sync_lock while a promotion holds read lock"
         );
-        // Perform the promotion BEFORE releasing the read lock (promotion uses read lock too,
-        // so write-preferring Tokio RwLock queues project creation strictly AFTER promotion!)
+        // Release the read guard so the queued exclusive writer (`POST /api/projects`) unblocks,
+        // then run the promotion and verify both succeed with the promoted token indexed in FTS5!
         drop(read_guard);
         let r_accept = app2
             .clone()
