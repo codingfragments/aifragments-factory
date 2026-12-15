@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use factory_domain::*;
@@ -9,10 +9,89 @@ use factory_memory::MemoryRepository;
 use factory_mux::MultiplexerAdapter;
 use factory_store::FactoryStore;
 use factory_transport::NodeTransport;
-use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
+use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock, broadcast, watch};
 use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult};
+
+/// Canonical root-scoped MemoryDoc ID shared by full scans AND promotions (P1 #4).
+pub fn canonical_memory_doc_id(
+    canonical_root: &Path,
+    layer: MemoryLayer,
+    rel_path: &str,
+) -> String {
+    let norm_rel = rel_path.replace('\\', "/");
+    let scoped_seed = format!(
+        "{}:{:?}:{norm_rel}",
+        canonical_root.to_string_lossy(),
+        layer
+    );
+    format!(
+        "mem-{}",
+        &factory_memory::sha256_hex(scoped_seed.as_bytes())[..16]
+    )
+}
+
+/// Normalize a canonical promotion target lock key across equivalent path aliases (P1 #5).
+pub fn canonical_memory_target_key(
+    canonical_root: &Path,
+    layer: MemoryLayer,
+    target_slug: &str,
+    target_path: &str,
+) -> String {
+    let norm_path = target_path
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string();
+    format!(
+        "{}:{:?}:{}:{}",
+        canonical_root.to_string_lossy(),
+        layer,
+        target_slug,
+        norm_path
+    )
+}
+
+#[derive(Debug)]
+pub enum VerifiedArtifactError {
+    UnsafePath(String),
+    NotFound(String),
+    Truncated {
+        artifact_id: String,
+        max_bytes: usize,
+    },
+    DigestMismatch {
+        artifact_id: String,
+        expected: String,
+        actual: String,
+    },
+    Transport(String),
+}
+
+impl std::fmt::Display for VerifiedArtifactError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsafePath(msg) => write!(f, "{msg}"),
+            Self::NotFound(msg) => write!(f, "artifact file not found: {msg}"),
+            Self::Truncated {
+                artifact_id,
+                max_bytes,
+            } => write!(
+                f,
+                "artifact `{artifact_id}` exceeded complete-read bound ({max_bytes} bytes)"
+            ),
+            Self::DigestMismatch {
+                artifact_id,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "artifact `{artifact_id}` content digest `{actual}` does not match recorded `{expected}`"
+            ),
+            Self::Transport(msg) => write!(f, "artifact transport error: {msg}"),
+        }
+    }
+}
 
 pub struct AppState {
     pub store: Arc<Mutex<FactoryStore>>,
@@ -29,6 +108,7 @@ pub struct AppState {
     run_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     proposal_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     memory_target_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
+    pub memory_sync_lock: Arc<AsyncRwLock<()>>,
 }
 
 impl AppState {
@@ -64,7 +144,60 @@ impl AppState {
             run_locks: Mutex::new(BTreeMap::new()),
             proposal_locks: Mutex::new(BTreeMap::new()),
             memory_target_locks: Mutex::new(BTreeMap::new()),
+            memory_sync_lock: Arc::new(AsyncRwLock::new(())),
         })
+    }
+
+    /// Shared verified bounded artifact read used by BOTH HTTP `/api/artifacts/{id}/content`
+    /// and watcher DAG completion reads (P0 #3 & #5).
+    pub async fn read_verified_artifact(
+        &self,
+        artifact: &ArtifactRecord,
+        max_bytes: usize,
+        reject_truncated: bool,
+    ) -> Result<(Vec<u8>, bool), VerifiedArtifactError> {
+        let rel_within = artifact
+            .rel_path
+            .strip_prefix("artifacts/")
+            .ok_or_else(|| {
+                VerifiedArtifactError::UnsafePath(format!(
+                    "artifact `{}` has unsafe relative path `{}`",
+                    artifact.id, artifact.rel_path
+                ))
+            })?;
+        let artifacts_root = self
+            .stage_dir(&artifact.attempt_id)
+            .map_err(|e| VerifiedArtifactError::UnsafePath(e.to_string()))?
+            .join("artifacts");
+
+        let Some((bytes, truncated)) = self
+            .transport
+            .read_bounded_contained_file(&artifacts_root, rel_within, max_bytes)
+            .await
+            .map_err(|e| VerifiedArtifactError::Transport(e.to_string()))?
+        else {
+            return Err(VerifiedArtifactError::NotFound(artifact.rel_path.clone()));
+        };
+
+        if truncated && reject_truncated {
+            return Err(VerifiedArtifactError::Truncated {
+                artifact_id: artifact.id.clone(),
+                max_bytes,
+            });
+        }
+
+        if !truncated {
+            let actual = factory_memory::sha256_hex(&bytes);
+            if actual != artifact.sha256 {
+                return Err(VerifiedArtifactError::DigestMismatch {
+                    artifact_id: artifact.id.clone(),
+                    expected: artifact.sha256.clone(),
+                    actual,
+                });
+            }
+        }
+
+        Ok((bytes, truncated))
     }
 
     /// Per-proposal async lock serializing concurrent Accept vs. Reject decisions (P0 #4).
@@ -104,9 +237,38 @@ impl AppState {
             .clone())
     }
 
-    /// Scan the canonical memory root AND all distinct configured project memory roots,
-    /// reconciling additions/updates AND pruning deleted files from SQLite FTS5 (P1 #9).
+    /// Scan one memory root and produce canonical root-scoped `MemoryDoc`s (P1 #4 & #8).
+    pub fn scan_memory_root_scoped(root: &Path) -> ApiResult<Vec<MemoryDoc>> {
+        if !root.exists() {
+            return Ok(Vec::new());
+        }
+        let repo = MemoryRepository::open(root)?;
+        let canonical_root = repo.root().to_path_buf();
+        let mut docs = repo.scan_all()?;
+        for doc in &mut docs {
+            doc.id = canonical_memory_doc_id(&canonical_root, doc.layer, &doc.rel_path);
+        }
+        Ok(docs)
+    }
+
+    /// Scan the canonical memory root AND all distinct configured project memory roots under the
+    /// exclusive memory sync write lock, reconciling additions/updates AND pruning deleted files
+    /// without racing concurrent accepted promotions (P1 #4, #5, #9).
+    pub async fn sync_all_memory_roots_locked(&self) -> ApiResult<usize> {
+        let _write_guard = self.memory_sync_lock.write().await;
+        self.sync_all_memory_roots_inner()
+    }
+
+    /// Synchronous startup/test helper (acquires blocking write lock when no promotions are active).
     pub fn sync_all_memory_roots(&self) -> ApiResult<usize> {
+        let _write_guard = self
+            .memory_sync_lock
+            .try_write()
+            .map_err(|_| ApiError::Conflict("memory synchronization already in progress".into()))?;
+        self.sync_all_memory_roots_inner()
+    }
+
+    fn sync_all_memory_roots_inner(&self) -> ApiResult<usize> {
         let mut roots = std::collections::BTreeSet::new();
         roots.insert(self.work_root.join("memory"));
         {
@@ -124,19 +286,7 @@ impl AppState {
 
         let mut all_docs: BTreeMap<String, MemoryDoc> = BTreeMap::new();
         for root in roots {
-            if !root.exists() {
-                continue;
-            }
-            let repo = MemoryRepository::open(&root)?;
-            let canonical_root_s = repo.root().to_string_lossy().into_owned();
-            for mut doc in repo.scan_all()? {
-                // Namespace doc ID by canonical root when multiple custom roots exist so
-                // distinct roots with identical rel_path never overwrite each other (P1 #9).
-                let scoped_seed = format!("{canonical_root_s}:{:?}:{}", doc.layer, doc.rel_path);
-                doc.id = format!(
-                    "mem-{}",
-                    &factory_memory::sha256_hex(scoped_seed.as_bytes())[..16]
-                );
+            for doc in Self::scan_memory_root_scoped(&root)? {
                 all_docs.insert(doc.id.clone(), doc);
             }
         }

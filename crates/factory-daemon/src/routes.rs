@@ -14,7 +14,10 @@ use factory_memory::{MemoryRepository, apply_memory_promotion};
 use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult};
-use crate::state::{AppState, is_attempt_completed_or_terminal, validate_safe_id};
+use crate::state::{
+    AppState, VerifiedArtifactError, canonical_memory_doc_id, canonical_memory_target_key,
+    is_attempt_completed_or_terminal, validate_safe_id,
+};
 
 const MAX_ARTIFACT_READ_BYTES: usize = 256 * 1024;
 
@@ -223,10 +226,12 @@ async fn post_launch_stage(
                 .find(|p| p.id == *pid)
                 .ok_or_else(|| ApiError::NotFound(format!("persona `{pid}`")))?
         } else {
-            // P1 #7: Deliberate quick-launch default (never alphabetical `adversarial-reviewer`).
+            // P1 #7: Deliberate quick-launch default — select `staff-explorer` strictly first,
+            // falling back to legacy `staff-engineer` on upgraded M0 databases.
             personas
                 .iter()
-                .find(|p| p.id == "staff-explorer" || p.id == "staff-engineer")
+                .find(|p| p.id == "staff-explorer")
+                .or_else(|| personas.iter().find(|p| p.id == "staff-engineer"))
                 .cloned()
                 .or_else(|| personas.into_iter().next())
                 .ok_or_else(|| ApiError::Internal("no default persona configured".into()))?
@@ -688,6 +693,11 @@ async fn post_create_project(
         ));
     }
 
+    // P1 #8: Validate and scan the proposed memory_root BEFORE committing the project to SQLite
+    // so an invalid memory_root (e.g. a regular file) never leaves a conflicting project behind!
+    let scanned_docs = AppState::scan_memory_root_scoped(StdPath::new(&memory_root))
+        .map_err(|e| ApiError::BadRequest(format!("invalid memory_root `{memory_root}`: {e}")))?;
+
     let project = Project {
         id: project_id.clone(),
         slug: req.slug.clone(),
@@ -715,15 +725,18 @@ async fn post_create_project(
         });
     }
 
+    // Hold shared memory sync lock so indexing newly scanned docs cannot race a full sync!
+    let _sync_read = state.memory_sync_lock.read().await;
     {
         let store = state
             .store
             .lock()
             .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
         store.create_project_with_repositories(&project, &repositories)?;
+        for doc in &scanned_docs {
+            store.upsert_memory_doc(doc)?;
+        }
     }
-
-    state.sync_all_memory_roots()?;
     state.broadcast(DaemonSseEvent::StateUpdated {
         reason: "project_created".into(),
         ts_ms: now_ms,
@@ -799,39 +812,17 @@ async fn get_artifact_content(
         }));
     }
 
-    let rel_within = artifact
-        .rel_path
-        .strip_prefix("artifacts/")
-        .ok_or_else(|| {
-            ApiError::BadRequest(format!(
-                "artifact `{}` has unsafe relative path `{}`",
-                artifact.id, artifact.rel_path
-            ))
+    // P0 #3 & #5: Shared bounded, symlink-safe, SHA-256 verified artifact read helper!
+    let (bytes, truncated) = state
+        .read_verified_artifact(&artifact, MAX_ARTIFACT_READ_BYTES, false)
+        .await
+        .map_err(|err| match err {
+            VerifiedArtifactError::UnsafePath(msg) => ApiError::BadRequest(msg),
+            VerifiedArtifactError::NotFound(msg) => ApiError::NotFound(msg),
+            VerifiedArtifactError::DigestMismatch { .. } => ApiError::Conflict(err.to_string()),
+            VerifiedArtifactError::Truncated { .. } => ApiError::BadRequest(err.to_string()),
+            VerifiedArtifactError::Transport(msg) => ApiError::BadRequest(msg),
         })?;
-    let artifacts_root = state.stage_dir(&artifact.attempt_id)?.join("artifacts");
-
-    // P0 #5: True bounded, symlink-safe contained read at the transport boundary!
-    let Some((bytes, truncated)) = state
-        .transport
-        .read_bounded_contained_file(&artifacts_root, rel_within, MAX_ARTIFACT_READ_BYTES)
-        .await?
-    else {
-        return Err(ApiError::NotFound(format!(
-            "artifact file `{}`",
-            artifact.rel_path
-        )));
-    };
-
-    // P1 #11: Verify stored digest matches bytes on disk for complete reads!
-    if !truncated {
-        let actual_sha = factory_memory::sha256_hex(&bytes);
-        if actual_sha != artifact.sha256 {
-            return Err(ApiError::Conflict(format!(
-                "artifact `{}` content digest `{actual_sha}` does not match recorded `{}`",
-                artifact.id, artifact.sha256
-            )));
-        }
-    }
 
     let content = String::from_utf8_lossy(&bytes).into_owned();
     Ok(Json(ArtifactContentResponse {
@@ -941,13 +932,11 @@ async fn post_accept_memory_proposal(
         (proposal, mem_root, slug)
     };
 
-    // Serialize same-target file promotions & FTS5 doc upserts in strict order (P0 #4).
-    let target_key = format!("{project_memory_root}:{}", proposal.target_path);
-    let target_lock = state.memory_target_lock(&target_key)?;
-    let _target_guard = target_lock.lock().await;
-
     let mut accepted = proposal.clone();
     accepted.status = MemoryProposalStatus::Accepted;
+
+    // P1 #5: Coordinate against full memory synchronization via shared RwLock read guard!
+    let _sync_read = state.memory_sync_lock.read().await;
 
     let updated_doc = if state.demo_mode {
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -968,8 +957,22 @@ async fn post_accept_memory_proposal(
         store.accept_memory_proposal_and_upsert_doc(&proposal_id, &doc)?;
         Some(doc)
     } else {
+        // P1 #4 & #5: Open & canonicalize MemoryRepository FIRST so target lock key AND
+        // canonical root-scoped MemoryDoc ID are normalized across symlinks/aliases and
+        // match `scan_memory_root_scoped` 1-for-1!
         let mem_repo = MemoryRepository::open(&project_memory_root)?;
-        let doc = apply_memory_promotion(&mem_repo, &accepted, &target_slug)?;
+        let canonical_root = mem_repo.root().to_path_buf();
+        let target_key = canonical_memory_target_key(
+            &canonical_root,
+            proposal.target_layer,
+            &target_slug,
+            &proposal.target_path,
+        );
+        let target_lock = state.memory_target_lock(&target_key)?;
+        let _target_guard = target_lock.lock().await;
+
+        let mut doc = apply_memory_promotion(&mem_repo, &accepted, &target_slug)?;
+        doc.id = canonical_memory_doc_id(&canonical_root, doc.layer, &doc.rel_path);
         let store = state
             .store
             .lock()

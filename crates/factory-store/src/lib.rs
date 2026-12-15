@@ -646,19 +646,56 @@ impl FactoryStore {
             }
 
             if let Some(tr) = transition {
-                let att_status_s = encode_enum(&tr.attempt_status)?;
-                let verdict_s = tr.verdict.as_ref().map(encode_enum).transpose()?;
-                let run_status_s = encode_enum(&tr.run_status)?;
-                tx.execute(
-                    "UPDATE stage_attempts
-                     SET status = ?1, verdict = COALESCE(?2, verdict), ended_at_ms = COALESCE(?3, ended_at_ms)
-                     WHERE id = ?4 AND run_id = ?5",
-                    params![att_status_s, verdict_s, tr.ended_at_ms, attempt_id, run_id],
-                )?;
-                tx.execute(
-                    "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
-                    params![run_status_s, tr.updated_at_ms, run_id],
-                )?;
+                // P0 #2: Guard lifecycle projection transactionally against stale or already-consumed
+                // attempts so late takeover/handback events from a prior stage can NEVER overwrite
+                // an already-advanced, gated, or completed run!
+                let (latest_attempt_id, consumed_at_ms): (Option<String>, Option<i64>) = (
+                    tx.query_row(
+                        "SELECT id FROM stage_attempts WHERE run_id = ?1
+                         ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
+                        params![run_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?,
+                    tx.query_row(
+                        "SELECT consumed_at_ms FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
+                        params![attempt_id, run_id],
+                        |r| r.get(0),
+                    )?,
+                );
+                let is_current_unconsumed =
+                    latest_attempt_id.as_deref() == Some(attempt_id) && consumed_at_ms.is_none();
+
+                if is_current_unconsumed {
+                    let att_status_s = encode_enum(&tr.attempt_status)?;
+                    let verdict_s = tr.verdict.as_ref().map(encode_enum).transpose()?;
+                    let effective_run_status = if tr.run_status == RunStatus::Running {
+                        // Preserve WaitingForHuman if any pending gate exists for this run!
+                        let has_pending_gate: i64 = tx.query_row(
+                            "SELECT COUNT(*) FROM gates WHERE run_id = ?1 AND status = 'pending'",
+                            params![run_id],
+                            |r| r.get(0),
+                        )?;
+                        if has_pending_gate > 0 {
+                            RunStatus::WaitingForHuman
+                        } else {
+                            tr.run_status
+                        }
+                    } else {
+                        tr.run_status
+                    };
+                    let run_status_s = encode_enum(&effective_run_status)?;
+                    tx.execute(
+                        "UPDATE stage_attempts
+                         SET status = ?1, verdict = COALESCE(?2, verdict), ended_at_ms = COALESCE(?3, ended_at_ms)
+                         WHERE id = ?4 AND run_id = ?5",
+                        params![att_status_s, verdict_s, tr.ended_at_ms, attempt_id, run_id],
+                    )?;
+                    tx.execute(
+                        "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                        params![run_status_s, tr.updated_at_ms, run_id],
+                    )?;
+                }
             }
 
             Ok(next_offset)
@@ -779,8 +816,8 @@ impl FactoryStore {
             let remaining: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM gates
                  WHERE run_id = ?1
-                   AND (status = 'pending'
-                        OR (status = 'resolved' AND gate_type != 'stage_approval' AND delivered_at_ms IS NULL))",
+                   AND gate_type != 'stage_approval'
+                   AND (status = 'pending' OR (status = 'resolved' AND delivered_at_ms IS NULL))",
                 params![run_id],
                 |r| r.get(0),
             )?;
@@ -1733,33 +1770,64 @@ impl FactoryStore {
                 }
             };
 
-            let existing_repo_path: Option<String> = tx
+            // P1 #9: Look up existing repository by canonical (project_id, slug),
+            // (project_id, local_path), or repo.id, and reuse its persisted UUID ID
+            // throughout requirement & workspace!
+            let existing_repo: Option<(String, String)> = tx
                 .query_row(
-                    "SELECT local_path FROM repositories WHERE id = ?1",
-                    params![repo.id],
-                    |r| r.get(0),
+                    "SELECT id, local_path FROM repositories WHERE project_id = ?1 AND slug = ?2",
+                    params![project.id, repo.slug],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
-                .optional()?;
-            if let Some(prev_path) = existing_repo_path {
+                .optional()?
+                .or(tx
+                    .query_row(
+                        "SELECT id, local_path FROM repositories WHERE project_id = ?1 AND local_path = ?2",
+                        params![project.id, repo.local_path],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?)
+                .or(tx
+                    .query_row(
+                        "SELECT id, local_path FROM repositories WHERE id = ?1",
+                        params![repo.id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?);
+
+            let resolved_repo_id = if let Some((existing_id, prev_path)) = existing_repo {
                 if prev_path != repo.local_path {
                     return Err(StoreError::GateConflict {
-                        gate_id: repo.id.clone(),
+                        gate_id: existing_id,
                         reason: format!(
                             "repository `{}` already registered at `{prev_path}`",
-                            repo.id
+                            repo.slug
                         ),
                     });
                 }
+                existing_id
             } else {
                 let mut repo_owned = repo.clone();
                 repo_owned.project_id = project.id.clone();
                 self.upsert_repository(&repo_owned)?;
-            }
+                repo_owned.id
+            };
 
             let mut req_owned = requirement.clone();
             req_owned.project_id = project.id.clone();
+            for rid in &mut req_owned.target_repo_ids {
+                if *rid == repo.id {
+                    *rid = resolved_repo_id.clone();
+                }
+            }
+            let mut run_owned = run.clone();
+            for wt in &mut run_owned.workspace.repos {
+                if wt.repo_id == repo.id {
+                    wt.repo_id = resolved_repo_id.clone();
+                }
+            }
             self.upsert_requirement(&req_owned)?;
-            self.upsert_run(run)?;
+            self.upsert_run(&run_owned)?;
             self.upsert_stage_attempt(attempt)?;
             Ok(project)
         })

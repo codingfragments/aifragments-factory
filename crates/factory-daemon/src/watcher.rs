@@ -224,7 +224,7 @@ async fn advance_dag_attempt_serialized(
     let run_lock = state.run_lock(run_id).map_err(|e| e.to_string())?;
     let _guard = run_lock.lock().await;
 
-    let (is_manual_m0, is_takeover) = {
+    let (is_manual_m0, is_takeover, attempt_artifacts) = {
         let store = state
             .store
             .lock()
@@ -239,11 +239,18 @@ async fn advance_dag_attempt_serialized(
             .map_err(|e| e.to_string())?
             .into_iter()
             .find(|r| r.id == run_id);
+        let arts: Vec<ArtifactRecord> = store
+            .list_artifacts()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|a| a.attempt_id == attempt_id)
+            .collect();
         match (att, run) {
             (Some(a), Some(r)) => (
                 a.transition_reason.as_deref() == Some("manual_m0_launch"),
                 a.status == StageAttemptStatus::PausedForTakeover
                     || r.status == RunStatus::PausedForTakeover,
+                arts,
             ),
             _ => return Ok(false),
         }
@@ -260,57 +267,81 @@ async fn advance_dag_attempt_serialized(
         mem_props: Option<String>,
     }
 
-    let read_res: Result<StageCompletionArtifacts, String> = async {
-        let llm_arch = match state
-            .transport
-            .read_bounded_contained_file(
-                &artifacts_dir,
-                "arch-check.json",
-                MAX_CHECK_ARTIFACT_BYTES,
-            )
-            .await
-            .map_err(|e| format!("failed reading arch-check.json: {e}"))?
+    // P0 #3: Use shared SHA-256 verified artifact read whenever an ArtifactRecord exists for
+    // `artifacts/<filename>`, and reject truncated completion inputs for ALL three artifacts!
+    async fn read_completion_file(
+        state: &AppState,
+        attempt_artifacts: &[ArtifactRecord],
+        artifacts_dir: &std::path::Path,
+        filename: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let expected_rel = format!("artifacts/{filename}");
+        if let Some(rec) = attempt_artifacts
+            .iter()
+            .find(|a| a.rel_path == expected_rel)
         {
-            Some((bytes, false)) if !bytes.is_empty() => {
+            let (bytes, _) = state
+                .read_verified_artifact(rec, max_bytes, true)
+                .await
+                .map_err(|e| e.to_string())?;
+            return Ok(if bytes.is_empty() { None } else { Some(bytes) });
+        }
+        match state
+            .transport
+            .read_bounded_contained_file(artifacts_dir, filename, max_bytes)
+            .await
+            .map_err(|e| format!("failed reading {filename}: {e}"))?
+        {
+            Some((bytes, false)) if !bytes.is_empty() => Ok(Some(bytes)),
+            Some((_, true)) => Err(format!("{filename} exceeded {max_bytes}-byte bound")),
+            _ => Ok(None),
+        }
+    }
+
+    let read_res: Result<StageCompletionArtifacts, String> = async {
+        let llm_arch = match read_completion_file(
+            state,
+            &attempt_artifacts,
+            &artifacts_dir,
+            "arch-check.json",
+            MAX_CHECK_ARTIFACT_BYTES,
+        )
+        .await?
+        {
+            Some(bytes) => {
                 let parsed: ArchCheckReport = serde_json::from_slice(&bytes)
                     .map_err(|e| format!("malformed arch-check.json: {e}"))?;
                 Some(parsed)
             }
-            Some((_, true)) => return Err("arch-check.json exceeded 256 KiB bound".into()),
-            _ => None,
+            None => None,
         };
 
-        let docs_diff = match state
-            .transport
-            .read_bounded_contained_file(&artifacts_dir, "docs-diff.md", MAX_CHECK_ARTIFACT_BYTES)
-            .await
-            .map_err(|e| format!("failed reading docs-diff.md: {e}"))?
-        {
-            Some((bytes, _)) if !bytes.is_empty() => {
-                Some(String::from_utf8_lossy(&bytes).into_owned())
-            }
-            _ => None,
-        };
+        let docs_diff = read_completion_file(
+            state,
+            &attempt_artifacts,
+            &artifacts_dir,
+            "docs-diff.md",
+            MAX_CHECK_ARTIFACT_BYTES,
+        )
+        .await?
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
 
-        let mem_props = match state
-            .transport
-            .read_bounded_contained_file(
-                &artifacts_dir,
-                "memory-proposals.json",
-                MAX_CHECK_ARTIFACT_BYTES,
-            )
-            .await
-            .map_err(|e| format!("failed reading memory-proposals.json: {e}"))?
+        let mem_props = match read_completion_file(
+            state,
+            &attempt_artifacts,
+            &artifacts_dir,
+            "memory-proposals.json",
+            MAX_CHECK_ARTIFACT_BYTES,
+        )
+        .await?
         {
-            Some((bytes, false)) if !bytes.is_empty() => {
+            Some(bytes) => {
                 let text = String::from_utf8(bytes)
                     .map_err(|e| format!("non-UTF-8 memory-proposals.json: {e}"))?;
                 Some(text)
             }
-            Some((_, true)) => {
-                return Err("memory-proposals.json exceeded 256 KiB bound".into());
-            }
-            _ => None,
+            None => None,
         };
 
         Ok(StageCompletionArtifacts {
@@ -527,9 +558,12 @@ pub async fn reconcile_stage_dir(
             );
         }
 
-        // Build ArtifactRecord list from ArtifactEmitted events so they commit atomically WITH events (P0 #2 & P1 #11).
+        // Build ArtifactRecord list from valid ArtifactEmitted events so they commit atomically
+        // WITH events, while classifying malformed digests/paths BEFORE the tx so a corrupt
+        // artifact event can NEVER stall event tailing or offset advancement (P0 #2 & P1 #6).
         let now_ms = chrono::Utc::now().timestamp_millis();
         let mut emitted_artifacts = Vec::new();
+        let mut invalid_artifact_meta = false;
         for evt in &batch.events {
             if let HarnessEvent::ArtifactEmitted {
                 name,
@@ -549,7 +583,7 @@ pub async fn reconcile_stage_dir(
                 } else {
                     "text/markdown"
                 };
-                emitted_artifacts.push(ArtifactRecord {
+                let candidate = ArtifactRecord {
                     id: art_id,
                     attempt_id: attempt.id.clone(),
                     name: name.clone(),
@@ -557,18 +591,42 @@ pub async fn reconcile_stage_dir(
                     rel_path: rel_path.clone(),
                     mime_type: mime_type.into(),
                     created_at_ms: *ts_ms,
-                });
+                };
+                let safe_rel = rel_path.starts_with("artifacts/")
+                    && !rel_path
+                        .split(['/', '\\'])
+                        .any(|seg| seg.is_empty() || seg == "." || seg == "..");
+                if candidate.has_valid_sha256() && safe_rel {
+                    emitted_artifacts.push(candidate);
+                } else {
+                    warn!(
+                        "attempt {} emitted invalid artifact metadata (rel_path=`{rel_path}`, sha256=`{sha256}`); preserving event ingestion and flagging intervention",
+                        attempt.id
+                    );
+                    invalid_artifact_meta = true;
+                }
             }
         }
 
         // Compute lifecycle projection BEFORE entering SQLite transaction, then commit
         // telemetry + offset + emitted artifacts + attempt status + run status in ONE atomic IMMEDIATE tx.
-        let projected = project_lifecycle(
+        let mut projected = project_lifecycle(
             &attempt,
             &batch.events,
             &outstanding_gate_ids,
             open_prompt_count,
         );
+        if invalid_artifact_meta && attempt.status != StageAttemptStatus::PausedForTakeover {
+            let p = projected.get_or_insert(ProjectedLifecycle {
+                attempt_status: attempt.status,
+                verdict: attempt.verdict,
+                ended_at_ms: attempt.ended_at_ms,
+                run_status: RunStatus::NeedsIntervention,
+            });
+            if p.attempt_status != StageAttemptStatus::PausedForTakeover {
+                p.run_status = RunStatus::NeedsIntervention;
+            }
+        }
         let transition_arg = projected.as_ref().map(|p| EventLifecycleTransition {
             attempt_status: p.attempt_status,
             verdict: p.verdict,
@@ -631,7 +689,8 @@ pub async fn reconcile_stage_dir(
                 ts_ms: now_ms,
             });
 
-            if (saw_stage_completed || (saw_takeover_released && attempt.verdict.is_some()))
+            if !invalid_artifact_meta
+                && (saw_stage_completed || (saw_takeover_released && attempt.verdict.is_some()))
                 && attempt.status != StageAttemptStatus::PausedForTakeover
             {
                 let _ = advance_dag_attempt_serialized(state, &attempt.run_id, &attempt.id).await;
@@ -947,7 +1006,20 @@ pub fn project_lifecycle(
                 RunStatus::Running
             }
         }
-        StageAttemptStatus::Failed => RunStatus::NeedsIntervention,
+        // P0 #1: Keep unconsumed DAG BacktrackImplement/BacktrackPlan completions in RunStatus::Running
+        // so restart recovery (`reconcile_unconsumed_completions`) always recovers them!
+        StageAttemptStatus::Failed => {
+            if !is_manual_m0
+                && matches!(
+                    verdict,
+                    Some(StageVerdict::BacktrackImplement | StageVerdict::BacktrackPlan)
+                )
+            {
+                RunStatus::Running
+            } else {
+                RunStatus::NeedsIntervention
+            }
+        }
         StageAttemptStatus::Aborted => RunStatus::Cancelled,
     };
 

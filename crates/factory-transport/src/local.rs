@@ -296,13 +296,11 @@ impl NodeTransport for LocalTransport {
         }
 
         let file = fs::File::open(&canonical_file).await?;
-        let limit = (max_bytes as u64).saturating_add(1);
-        let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
-        file.take(limit).read_to_end(&mut buf).await?;
-        let truncated = buf.len() > max_bytes;
-        if truncated {
-            buf.truncate(max_bytes);
-        }
+        let file_len = file.metadata().await?.len();
+        let truncated = file_len > max_bytes as u64;
+        let to_read = (max_bytes as u64).min(file_len);
+        let mut buf = Vec::with_capacity((to_read as usize).min(64 * 1024));
+        file.take(to_read).read_to_end(&mut buf).await?;
         Ok(Some((buf, truncated)))
     }
 
