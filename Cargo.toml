@@ -6,6 +6,7 @@ members = [
     "crates/factory-transport",
     "crates/factory-mux",
     "crates/factory-harness",
+    "crates/factory-daemon",
 ]
 
 [workspace.package]
@@ -16,11 +17,18 @@ repository = "https://github.com/codingfragments/aifragments-factory"
 
 [workspace.dependencies]
 async-trait = "0.1"
+axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
 notify = "8"
 rusqlite = { version = "0.35", features = ["bundled", "modern_sqlite"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ts-rs = { version = "11", features = ["serde-compat", "serde-json-impl"] }
+uuid = { version = "1", features = ["v4", "serde"] }
