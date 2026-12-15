@@ -57,7 +57,7 @@
 		<button
 			type="button"
 			onclick={() => (launchOpen = true)}
-			class="rounded-md bg-ctp-lavender hover:opacity-90 px-3.5 py-2 text-xs font-semibold text-ctp-on-accent shadow transition cursor-pointer"
+			class="rounded-md bg-ctp-action-primary hover:opacity-90 px-3.5 py-2 text-xs font-semibold text-ctp-action-primary-text shadow transition cursor-pointer"
 		>
 			+ Launch Live Pi Stage
 		</button>
@@ -76,7 +76,7 @@
 					<span class="text-ctp-subtext0">{lane.totalRuns} runs</span>
 					{#if lane.attentionCount > 0}
 						<span
-							class="rounded-full border border-ctp-yellow/40 bg-ctp-yellow/15 px-2 py-0.5 text-[11px] font-medium text-ctp-yellow"
+							class="rounded-full border border-ctp-yellow/50 bg-ctp-yellow/18 px-2 py-0.5 text-[11px] font-medium text-ctp-status-yellow"
 						>
 							{lane.attentionCount} attention
 						</span>
@@ -134,7 +134,7 @@
 									{#each card.pendingGates as gate (gate.id)}
 										<a
 											href="/runs/{card.run.id}"
-											class="rounded bg-ctp-yellow/20 border border-ctp-yellow/50 px-1.5 py-0.5 text-[10px] uppercase font-semibold text-ctp-yellow hover:bg-ctp-yellow/30"
+											class="rounded bg-ctp-yellow/18 border border-ctp-yellow/50 px-1.5 py-0.5 text-[10px] uppercase font-semibold text-ctp-status-yellow hover:bg-ctp-yellow/28"
 										>
 											{gate.gate_type}
 										</a>
@@ -258,7 +258,7 @@
 					<button
 						type="submit"
 						disabled={launching}
-						class="rounded-md bg-ctp-lavender hover:opacity-90 disabled:opacity-50 px-4 py-1.5 font-semibold text-ctp-on-accent cursor-pointer"
+						class="rounded-md bg-ctp-action-primary hover:opacity-90 disabled:opacity-50 px-4 py-1.5 font-semibold text-ctp-action-primary-text cursor-pointer"
 					>
 						{launching ? 'Launching...' : 'Launch in Rex'}
 					</button>

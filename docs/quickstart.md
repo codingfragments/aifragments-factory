@@ -21,6 +21,11 @@ It runs in three modes:
 
 ## 2. Running Locally With `mise` (Fish Shell)
 
+### First-Time Setup
+```fish
+mise run web-install
+```
+
 ### Option A — Background Daemon + Web UI
 ```fish
 # Start factoryd in the background (use `mise run start` for live Rex + Pi mode)
@@ -28,7 +33,6 @@ mise run start-demo
 mise run status
 
 # Start SvelteKit Mission Control UI
-mise run web-install
 mise run web-dev
 
 # Later, stop the background daemon cleanly

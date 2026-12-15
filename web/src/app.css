@@ -1,8 +1,11 @@
 @import "tailwindcss";
 
 /*
- * Semantic theme tokens backed by Catppuccin palettes.
- * Adding a new theme only requires defining another [data-theme="..."] block.
+ * Semantic theme tokens backed by Catppuccin palettes (Macchiato dark + Latte light).
+ * To register an additional theme:
+ *   1. Add a `[data-theme="<id>"]` token block here,
+ *   2. Register `<id>` in `AVAILABLE_THEMES` inside `src/lib/theme.svelte.ts`, and
+ *   3. Include `<id>` in the pre-render allowlist inside `src/app.html`.
  */
 
 :root,
@@ -27,7 +30,21 @@
 	--ctp-peach: #f5a97f;
 	--ctp-red: #ed8796;
 	--ctp-teal: #8bd5ca;
-	--ctp-on-accent: #181926;
+	/* WCAG AA (>= 4.5:1) semantic action & status tokens */
+	--ctp-action-primary: #b7bdf8;
+	--ctp-action-primary-text: #181926;
+	--ctp-action-success: #a6da95;
+	--ctp-action-success-text: #181926;
+	--ctp-action-warn: #eed49f;
+	--ctp-action-warn-text: #181926;
+	--ctp-action-mauve: #c6a0f6;
+	--ctp-action-mauve-text: #181926;
+	--ctp-status-yellow: #eed49f;
+	--ctp-status-green: #a6da95;
+	--ctp-status-blue: #8aadf4;
+	--ctp-status-mauve: #c6a0f6;
+	--ctp-status-red: #f4a3af;
+	--ctp-status-lavender: #b7bdf8;
 }
 
 [data-theme="latte"] {
@@ -38,20 +55,34 @@
 	--ctp-surface0: #ccd0da;
 	--ctp-surface1: #bcc0cc;
 	--ctp-surface2: #acb0be;
-	--ctp-overlay0: #9ca0b0;
-	--ctp-overlay1: #8c8fa1;
-	--ctp-subtext0: #6c6f85;
-	--ctp-subtext1: #5c5f77;
-	--ctp-text: #4c4f69;
-	--ctp-lavender: #7287fd;
-	--ctp-blue: #1e66f5;
-	--ctp-mauve: #8839ef;
-	--ctp-green: #40a02b;
-	--ctp-yellow: #df8e1d;
-	--ctp-peach: #fe640b;
-	--ctp-red: #d20f39;
-	--ctp-teal: #179299;
-	--ctp-on-accent: #eff1f5;
+	--ctp-overlay0: #7c7f93;
+	--ctp-overlay1: #6c6f85;
+	--ctp-subtext0: #5c5f77;
+	--ctp-subtext1: #4c4f69;
+	--ctp-text: #383b52;
+	--ctp-lavender: #4c5fd5;
+	--ctp-blue: #1652cc;
+	--ctp-mauve: #7428d6;
+	--ctp-green: #266f19;
+	--ctp-yellow: #8c5204;
+	--ctp-peach: #b54505;
+	--ctp-red: #b50d31;
+	--ctp-teal: #116f75;
+	/* WCAG AA (>= 4.5:1) semantic action & status tokens for Latte light */
+	--ctp-action-primary: #4c5fd5;
+	--ctp-action-primary-text: #eff1f5;
+	--ctp-action-success: #266f19;
+	--ctp-action-success-text: #eff1f5;
+	--ctp-action-warn: #8c5204;
+	--ctp-action-warn-text: #eff1f5;
+	--ctp-action-mauve: #7428d6;
+	--ctp-action-mauve-text: #eff1f5;
+	--ctp-status-yellow: #7a4603;
+	--ctp-status-green: #1f5e14;
+	--ctp-status-blue: #1448b5;
+	--ctp-status-mauve: #6520bd;
+	--ctp-status-red: #a30b2c;
+	--ctp-status-lavender: #3f51c4;
 }
 
 @theme inline {
@@ -74,5 +105,18 @@
 	--color-ctp-peach: var(--ctp-peach);
 	--color-ctp-red: var(--ctp-red);
 	--color-ctp-teal: var(--ctp-teal);
-	--color-ctp-on-accent: var(--ctp-on-accent);
+	--color-ctp-action-primary: var(--ctp-action-primary);
+	--color-ctp-action-primary-text: var(--ctp-action-primary-text);
+	--color-ctp-action-success: var(--ctp-action-success);
+	--color-ctp-action-success-text: var(--ctp-action-success-text);
+	--color-ctp-action-warn: var(--ctp-action-warn);
+	--color-ctp-action-warn-text: var(--ctp-action-warn-text);
+	--color-ctp-action-mauve: var(--ctp-action-mauve);
+	--color-ctp-action-mauve-text: var(--ctp-action-mauve-text);
+	--color-ctp-status-yellow: var(--ctp-status-yellow);
+	--color-ctp-status-green: var(--ctp-status-green);
+	--color-ctp-status-blue: var(--ctp-status-blue);
+	--color-ctp-status-mauve: var(--ctp-status-mauve);
+	--color-ctp-status-red: var(--ctp-status-red);
+	--color-ctp-status-lavender: var(--ctp-status-lavender);
 }

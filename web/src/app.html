@@ -6,18 +6,22 @@
 		<title>aifragments-factory — Mission Control</title>
 		<script>
 			(() => {
+				let stored = null;
 				try {
-					const stored = localStorage.getItem('factory.theme');
-					const theme =
-						stored === 'macchiato' || stored === 'latte'
-							? stored
-							: window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches
-								? 'latte'
-								: 'macchiato';
-					document.documentElement.dataset.theme = theme;
+					stored = localStorage.getItem('factory.theme');
 				} catch {
-					document.documentElement.dataset.theme = 'macchiato';
+					stored = null;
 				}
+				const prefersLight = Boolean(
+					window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches
+				);
+				const theme =
+					stored === 'macchiato' || stored === 'latte'
+						? stored
+						: prefersLight
+							? 'latte'
+							: 'macchiato';
+				document.documentElement.dataset.theme = theme;
 			})();
 		</script>
 		%sveltekit.head%

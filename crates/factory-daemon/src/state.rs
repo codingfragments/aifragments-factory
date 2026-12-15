@@ -7,7 +7,7 @@ use factory_harness::{HarnessAdapter, PiHarnessAdapter};
 use factory_mux::MultiplexerAdapter;
 use factory_store::FactoryStore;
 use factory_transport::NodeTransport;
-use tokio::sync::{Mutex as AsyncMutex, broadcast};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult};
@@ -18,6 +18,7 @@ pub struct AppState {
     pub mux: Arc<dyn MultiplexerAdapter>,
     pub harness: Arc<PiHarnessAdapter>,
     pub events_tx: broadcast::Sender<DaemonSseEvent>,
+    pub shutdown_tx: watch::Sender<bool>,
     pub work_root: PathBuf,
     pub demo_mode: bool,
     inbox_seqs: Mutex<BTreeMap<String, u64>>,
@@ -34,17 +35,27 @@ impl AppState {
         demo_mode: bool,
     ) -> Arc<Self> {
         let (events_tx, _) = broadcast::channel(512);
+        let (shutdown_tx, _) = watch::channel(false);
         Arc::new(Self {
             store: Arc::new(Mutex::new(store)),
             transport,
             mux,
             harness,
             events_tx,
+            shutdown_tx,
             work_root,
             demo_mode,
             inbox_seqs: Mutex::new(BTreeMap::new()),
             attempt_locks: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    pub fn trigger_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
     }
 
     pub fn stages_root(&self) -> PathBuf {

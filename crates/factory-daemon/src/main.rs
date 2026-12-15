@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use factory_daemon::lifecycle::{
-    self, DaemonPidInfo, DaemonStatus, PidFileGuard, StartBackgroundOptions,
+    self, DaemonLock, DaemonPidInfo, DaemonStatus, StartBackgroundOptions,
 };
 use factory_daemon::{AppState, build_app, watcher};
 use factory_harness::PiHarnessAdapter;
@@ -17,7 +17,8 @@ use tracing::info;
 #[derive(Debug, Parser)]
 #[command(
     name = "factoryd",
-    about = "aifragments-factory Coordinator Daemon (run | start | stop | status)"
+    about = "aifragments-factory Coordinator Daemon (run | start | stop | status)",
+    args_conflicts_with_subcommands = true
 )]
 struct Cli {
     #[command(subcommand)]
@@ -194,9 +195,19 @@ async fn run_foreground(args: RunArgs) -> Result<(), Box<dyn std::error::Error>>
         )
         .init();
 
+    // P0 #2 & P1 #4: Acquire exclusive daemon lock AND bind the listener BEFORE opening
+    // live SQLite or running state-mutating startup reconciliation!
+    let mut daemon_lock = if let Some(pid_file) = args.pid_file {
+        Some(DaemonLock::acquire(pid_file).map_err(std::io::Error::other)?)
+    } else {
+        None
+    };
+
+    let listener = tokio::net::TcpListener::bind(args.bind).await?;
+    let bound_addr = listener.local_addr()?;
+
     let data_root = lifecycle::default_data_root();
     let raw_work_root = args.work_root.unwrap_or_else(|| data_root.join("work"));
-    // Always absolutize --work-root so worker paths stay valid inside repo cwd.
     let work_root = if raw_work_root.is_absolute() {
         raw_work_root
     } else {
@@ -224,14 +235,11 @@ async fn run_foreground(args: RunArgs) -> Result<(), Box<dyn std::error::Error>>
         args.demo,
     );
     state.ensure_live_defaults()?;
-    // Reconcile stranded Queued launch intents synchronously BEFORE accepting HTTP requests.
     watcher::reconcile_stranded_launch_intents(&state)
         .map_err(|e| std::io::Error::other(format!("startup reconciliation failed: {e}")))?;
 
-    let listener = tokio::net::TcpListener::bind(args.bind).await?;
-    let bound_addr = listener.local_addr()?;
-
-    let _pid_guard = if let Some(pid_file) = args.pid_file {
+    // Publish PID metadata only after lock, bind, DB init, and reconciliation all succeeded.
+    if let Some(ref mut lock) = daemon_lock {
         let info = DaemonPidInfo {
             pid: std::process::id(),
             bind: bound_addr.to_string(),
@@ -239,14 +247,14 @@ async fn run_foreground(args: RunArgs) -> Result<(), Box<dyn std::error::Error>>
             log_path: args.log_file.map(|p| p.to_string_lossy().into_owned()),
             started_at_ms: chrono::Utc::now().timestamp_millis(),
             command_marker: "factoryd".into(),
+            exe_name: lifecycle::current_exe_basename(),
+            os_start_time: lifecycle::current_process_lstart(),
         };
-        Some(PidFileGuard::acquire(pid_file, &info).map_err(std::io::Error::other)?)
-    } else {
-        None
-    };
+        lock.publish(&info).map_err(std::io::Error::other)?;
+    }
 
-    let _watcher = watcher::spawn_stage_watcher(state.clone());
-    let app = build_app(state);
+    let watcher_handle = watcher::spawn_stage_watcher(state.clone());
+    let app = build_app(state.clone());
 
     info!(
         "factoryd listening on http://{} (pid={}, demo_mode={})",
@@ -255,13 +263,26 @@ async fn run_foreground(args: RunArgs) -> Result<(), Box<dyn std::error::Error>>
         args.demo
     );
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    // P1 #3: Trigger shutdown watch channel so open `/api/events` SSE streams & watcher terminate cleanly.
+    let shutdown_state = state.clone();
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        wait_for_shutdown_signal().await;
+        shutdown_state.trigger_shutdown();
+    });
+
+    // Bound final drain period so a misbehaving client cannot keep the daemon alive indefinitely.
+    match server.await {
+        Ok(()) => {}
+        Err(err) => return Err(err.into()),
+    }
+    if let Some(handle) = watcher_handle {
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+    drop(daemon_lock);
     Ok(())
 }
 
-async fn shutdown_signal() {
+async fn wait_for_shutdown_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};

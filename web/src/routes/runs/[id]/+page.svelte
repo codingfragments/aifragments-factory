@@ -147,7 +147,7 @@
 						type="button"
 						onclick={() =>
 							void missionStore.handbackStage(latestAttempt!.id, handbackNote || undefined)}
-						class="rounded-md bg-ctp-mauve hover:opacity-90 px-3 py-1.5 text-xs font-semibold text-ctp-on-accent cursor-pointer"
+						class="rounded-md bg-ctp-action-mauve hover:opacity-90 px-3 py-1.5 text-xs font-semibold text-ctp-action-mauve-text cursor-pointer"
 					>
 						Hand Back to Factory
 					</button>
@@ -268,7 +268,7 @@
 								type="button"
 								disabled={!allAnswered}
 								onclick={() => void submitAskGate(gate, askQuestions)}
-								class="rounded-md bg-ctp-yellow hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed px-3.5 py-1.5 text-xs font-semibold text-ctp-on-accent cursor-pointer"
+								class="rounded-md bg-ctp-action-warn hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed px-3.5 py-1.5 text-xs font-semibold text-ctp-action-warn-text cursor-pointer"
 							>
 								{allAnswered ? 'Submit Explicit Answer' : 'Select or type an answer for every question'}
 							</button>
@@ -363,7 +363,7 @@
 								<button
 									type="button"
 									onclick={() => void submitBriefGate(gate, chunkQs, briefReq.summary_questions)}
-									class="rounded-md bg-ctp-green hover:opacity-90 px-3.5 py-1.5 text-xs font-semibold text-ctp-on-accent cursor-pointer"
+									class="rounded-md bg-ctp-action-success hover:opacity-90 px-3.5 py-1.5 text-xs font-semibold text-ctp-action-success-text cursor-pointer"
 								>
 									Submit Briefing Feedback
 								</button>
@@ -422,7 +422,7 @@
 									type="button"
 									disabled={!grillReady}
 									onclick={() => void submitGrillGate(gate, grillReq.question)}
-									class="rounded-md bg-ctp-mauve hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed px-3.5 py-1.5 text-xs font-semibold text-ctp-on-accent cursor-pointer"
+									class="rounded-md bg-ctp-action-mauve hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed px-3.5 py-1.5 text-xs font-semibold text-ctp-action-mauve-text cursor-pointer"
 								>
 									Record Grill Decision
 								</button>
@@ -468,7 +468,7 @@
 									<button
 										type="button"
 										onclick={() => void missionStore.resolveGate(gate.id, { approved: true })}
-										class="rounded-md bg-ctp-green hover:opacity-90 px-3.5 py-1.5 text-xs font-semibold text-ctp-on-accent cursor-pointer"
+										class="rounded-md bg-ctp-action-success hover:opacity-90 px-3.5 py-1.5 text-xs font-semibold text-ctp-action-success-text cursor-pointer"
 									>
 										Record Stage Approval
 									</button>
@@ -544,7 +544,7 @@
 						/>
 						<button
 							type="submit"
-							class="rounded-md bg-ctp-lavender hover:opacity-90 px-3.5 py-2 text-xs font-semibold text-ctp-on-accent cursor-pointer"
+							class="rounded-md bg-ctp-action-primary hover:opacity-90 px-3.5 py-2 text-xs font-semibold text-ctp-action-primary-text cursor-pointer"
 						>
 							Send
 						</button>

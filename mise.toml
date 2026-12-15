@@ -57,9 +57,17 @@ depends = ["build-daemon", "web-build"]
 description = "Run Rust, Pi bridge, and frontend test suites"
 depends = ["test-rust", "test-bridge", "web-test"]
 
+[tasks.check-backend]
+description = "Run Rust formatting, Clippy, Rust tests (incl. ts-rs typegen), and Pi bridge tests"
+depends = ["fmt-check", "clippy", "test-rust", "test-bridge"]
+
+[tasks.check-web]
+description = "Run SvelteKit type-check, Vitest tests, and static build (after Rust ts-rs export)"
+depends = ["web-check", "web-test", "web-build"]
+
 [tasks.check]
-description = "Run the full pre-PR verification gate (fmt, clippy, Rust/Bun/Web tests, web check & build)"
-depends = ["fmt-check", "clippy", "test-rust", "test-bridge", "web-check", "web-test", "web-build"]
+description = "Run the full pre-PR verification gate (backend + typegen first, then frontend)"
+run = ["mise run check-backend", "mise run check-web"]
 
 [tasks.run]
 description = "Run factoryd in the foreground on the console (live mode)"

@@ -1,20 +1,19 @@
-export type ThemeId = 'macchiato' | 'latte';
+export const AVAILABLE_THEMES = [
+	{ id: 'macchiato', shortLabel: '☾ Macchiato', label: 'Catppuccin Macchiato', scheme: 'dark' },
+	{ id: 'latte', shortLabel: '☀ Latte', label: 'Catppuccin Latte', scheme: 'light' }
+] as const;
 
-export interface ThemeDefinition {
-	id: ThemeId;
-	label: string;
-	scheme: 'dark' | 'light';
-}
+export type ThemeDefinition = (typeof AVAILABLE_THEMES)[number];
+export type ThemeId = ThemeDefinition['id'];
 
 export const THEME_STORAGE_KEY = 'factory.theme';
 
-export const AVAILABLE_THEMES: readonly ThemeDefinition[] = [
-	{ id: 'macchiato', label: 'Catppuccin Macchiato', scheme: 'dark' },
-	{ id: 'latte', label: 'Catppuccin Latte', scheme: 'light' }
-] as const;
-
 export function isValidThemeId(value: string | null | undefined): value is ThemeId {
 	return AVAILABLE_THEMES.some((t) => t.id === value);
+}
+
+export function getThemeDefinition(id: ThemeId): ThemeDefinition {
+	return AVAILABLE_THEMES.find((t) => t.id === id) ?? AVAILABLE_THEMES[0];
 }
 
 export function resolveInitialTheme(
@@ -24,15 +23,22 @@ export function resolveInitialTheme(
 	if (isValidThemeId(stored)) {
 		return stored;
 	}
-	return prefersLight ? 'latte' : 'macchiato';
+	const targetScheme = prefersLight ? 'light' : 'dark';
+	return AVAILABLE_THEMES.find((t) => t.scheme === targetScheme)?.id ?? AVAILABLE_THEMES[0].id;
 }
 
+/** Registry-driven theme cycling across all registered palettes in `AVAILABLE_THEMES`. */
 export function nextThemeId(current: ThemeId): ThemeId {
-	return current === 'macchiato' ? 'latte' : 'macchiato';
+	const idx = AVAILABLE_THEMES.findIndex((t) => t.id === current);
+	return AVAILABLE_THEMES[(idx + 1) % AVAILABLE_THEMES.length].id;
 }
 
 class ThemeStore {
 	current = $state<ThemeId>('macchiato');
+
+	get definition(): ThemeDefinition {
+		return getThemeDefinition(this.current);
+	}
 
 	init(): void {
 		if (typeof window === 'undefined') return;

@@ -106,7 +106,7 @@
 		<div class="flex flex-wrap items-center gap-2.5">
 			{#if attentionCount > 0}
 				<span
-					class="inline-flex items-center gap-1.5 rounded-full border border-ctp-yellow/50 bg-ctp-yellow/15 px-2.5 py-1 text-xs font-medium text-ctp-yellow"
+					class="inline-flex items-center gap-1.5 rounded-full border border-ctp-yellow/50 bg-ctp-yellow/18 px-2.5 py-1 text-xs font-medium text-ctp-status-yellow"
 				>
 					<span class="h-1.5 w-1.5 rounded-full bg-ctp-yellow animate-pulse"></span>
 					{attentionCount} need attention
@@ -118,7 +118,7 @@
 					type="button"
 					onclick={() => void missionStore.connectLive()}
 					class="px-2.5 py-1 rounded transition cursor-pointer {!missionStore.staticMode
-						? 'bg-ctp-green/20 text-ctp-green font-medium'
+						? 'bg-ctp-green/18 text-ctp-status-green font-medium'
 						: 'text-ctp-subtext0 hover:text-ctp-text'}"
 				>
 					{missionStore.connected ? '● Live' : 'Live'}
@@ -127,7 +127,7 @@
 					type="button"
 					onclick={() => missionStore.enableStaticDemoMode()}
 					class="px-2.5 py-1 rounded transition cursor-pointer {missionStore.staticMode
-						? 'bg-ctp-lavender/20 text-ctp-lavender font-medium'
+						? 'bg-ctp-lavender/18 text-ctp-status-lavender font-medium'
 						: 'text-ctp-subtext0 hover:text-ctp-text'}"
 				>
 					Static Demo
@@ -138,10 +138,10 @@
 				type="button"
 				onclick={() => themeStore.toggle()}
 				class="inline-flex items-center gap-1.5 rounded-md border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2.5 py-1.5 text-xs font-medium text-ctp-subtext1 hover:text-ctp-text transition cursor-pointer"
-				title="Switch between Catppuccin Macchiato (dark) and Catppuccin Latte (light)"
+				title="Cycle color theme ({themeStore.definition.label})"
 				aria-label="Toggle color theme"
 			>
-				<span>{themeStore.current === 'macchiato' ? '☾ Macchiato' : '☀ Latte'}</span>
+				<span>{themeStore.definition.shortLabel}</span>
 			</button>
 
 			<button
@@ -260,7 +260,7 @@
 						</button>
 						<button
 							type="submit"
-							class="rounded-md bg-ctp-lavender hover:opacity-90 px-3.5 py-1.5 text-xs font-semibold text-ctp-on-accent transition cursor-pointer"
+							class="rounded-md bg-ctp-action-primary hover:opacity-90 px-3.5 py-1.5 text-xs font-semibold text-ctp-action-primary-text transition cursor-pointer"
 						>
 							Save Feedback
 						</button>

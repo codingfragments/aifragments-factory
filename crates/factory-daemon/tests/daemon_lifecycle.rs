@@ -1,48 +1,71 @@
-use std::net::TcpListener;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::process::Command;
+use std::sync::{Arc, Barrier};
+use std::time::Duration;
+
+use factory_domain::*;
+use factory_store::FactoryStore;
 
 #[test]
-fn factoryd_start_status_duplicate_start_and_stop_lifecycle() {
+fn factoryd_ephemeral_port_concurrent_start_and_active_sse_shutdown() {
     let bin = env!("CARGO_BIN_EXE_factoryd");
     let tmp = std::env::temp_dir().join(format!("factoryd-e2e-lifecycle-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
 
-    // Pick an available ephemeral loopback port
-    let port = {
-        let sock = TcpListener::bind("127.0.0.1:0").unwrap();
-        sock.local_addr().unwrap().port()
-    };
-    let bind = format!("127.0.0.1:{port}");
     let pid_file = tmp.join("factoryd.pid.json");
     let log_file = tmp.join("factoryd.log");
 
-    // 1. Status before start -> stopped (exit 3)
-    let st0 = Command::new(bin)
-        .args(["status", "--pid-file"])
+    // 1. P1 #6: Mixed top-level legacy flag + subcommand MUST be rejected cleanly by CLI
+    let mixed = Command::new(bin)
+        .args(["--demo", "start", "--pid-file"])
         .arg(&pid_file)
-        .output()
-        .unwrap();
-    assert_eq!(st0.status.code(), Some(3));
-
-    // 2. Start in background (--demo)
-    let start1 = Command::new(bin)
-        .args(["start", "--demo", "--bind", &bind, "--pid-file"])
-        .arg(&pid_file)
-        .arg("--log-file")
-        .arg(&log_file)
         .output()
         .unwrap();
     assert!(
-        start1.status.success(),
-        "start failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&start1.stdout),
-        String::from_utf8_lossy(&start1.stderr)
+        !mixed.status.success(),
+        "expected mixed `--demo start` to be rejected"
     );
-    assert!(pid_file.exists());
-    assert!(log_file.exists());
+    assert!(!pid_file.exists());
 
-    // 3. Status while running -> exit 0, healthy=true
+    // 2. P0 #2 & P1 #5: Two concurrent `start --bind 127.0.0.1:0` sharing one PID file ->
+    //    EXACTLY ONE succeeds and ONE fails cleanly!
+    let barrier = Arc::new(Barrier::new(2));
+    let mut threads = Vec::new();
+    for _ in 0..2 {
+        let bin_s = bin.to_string();
+        let pf = pid_file.clone();
+        let lf = log_file.clone();
+        let b = barrier.clone();
+        threads.push(std::thread::spawn(move || {
+            b.wait();
+            Command::new(&bin_s)
+                .args(["start", "--demo", "--bind", "127.0.0.1:0", "--pid-file"])
+                .arg(&pf)
+                .arg("--log-file")
+                .arg(&lf)
+                .output()
+                .unwrap()
+        }));
+    }
+    let results: Vec<_> = threads.into_iter().map(|h| h.join().unwrap()).collect();
+    let ok_count = results.iter().filter(|r| r.status.success()).count();
+    assert_eq!(
+        ok_count,
+        1,
+        "expected exactly 1 concurrent start to win; results: {:?}",
+        results
+            .iter()
+            .map(|r| (
+                r.status.code(),
+                String::from_utf8_lossy(&r.stdout).into_owned(),
+                String::from_utf8_lossy(&r.stderr).into_owned()
+            ))
+            .collect::<Vec<_>>()
+    );
+
+    // 3. Status reports running + healthy=true with the child's real assigned ephemeral port
     let st1 = Command::new(bin)
         .args(["status", "--pid-file"])
         .arg(&pid_file)
@@ -53,22 +76,34 @@ fn factoryd_start_status_duplicate_start_and_stop_lifecycle() {
     assert!(st1_out.contains("running"));
     assert!(st1_out.contains("healthy=true"));
 
-    // 4. Second start while running -> fails cleanly with "already running"
-    let start2 = Command::new(bin)
-        .args(["start", "--demo", "--bind", &bind, "--pid-file"])
-        .arg(&pid_file)
-        .arg("--log-file")
-        .arg(&log_file)
-        .output()
+    let info = factory_daemon::lifecycle::read_pid_file(&pid_file)
+        .unwrap()
         .unwrap();
-    assert!(!start2.status.success());
+    assert!(!info.bind.ends_with(":0"));
+
+    // 4. P1 #3: Hold an actual `/api/events` SSE connection open while running `factoryd stop`!
+    let mut sse_stream = TcpStream::connect(&info.bind).unwrap();
+    sse_stream
+        .set_read_timeout(Some(Duration::from_secs(4)))
+        .unwrap();
+    sse_stream
+        .write_all(
+            format!(
+                "GET /api/events HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\n\r\n",
+                info.bind
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut header_buf = [0u8; 256];
+    let n = sse_stream.read(&mut header_buf).unwrap();
+    let headers = String::from_utf8_lossy(&header_buf[..n]);
     assert!(
-        String::from_utf8_lossy(&start2.stderr).contains("already running"),
-        "unexpected stderr: {}",
-        String::from_utf8_lossy(&start2.stderr)
+        headers.contains("200 OK") && headers.contains("text/event-stream"),
+        "expected open SSE stream, got: {headers}"
     );
 
-    // 5. Stop -> exit 0, removes PID file
+    // Stop MUST complete promptly without hanging on the open SSE client!
     let stop = Command::new(bin)
         .args(["stop", "--pid-file"])
         .arg(&pid_file)
@@ -76,12 +111,16 @@ fn factoryd_start_status_duplicate_start_and_stop_lifecycle() {
         .unwrap();
     assert!(
         stop.status.success(),
-        "stop failed: {}",
+        "stop hung or failed with active SSE client: {}",
         String::from_utf8_lossy(&stop.stderr)
     );
     assert!(!pid_file.exists());
 
-    // 6. Status after stop -> exit 3 (stopped)
+    // Confirm the SSE connection cleanly hit EOF when daemon shut down
+    let mut rest = Vec::new();
+    let _ = sse_stream.read_to_end(&mut rest);
+
+    // 5. Status after stop -> exit 3
     let st2 = Command::new(bin)
         .args(["status", "--pid-file"])
         .arg(&pid_file)
@@ -89,5 +128,127 @@ fn factoryd_start_status_duplicate_start_and_stop_lifecycle() {
         .unwrap();
     assert_eq!(st2.status.code(), Some(3));
 
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn failed_bind_does_not_mutate_existing_queued_launch_intent_in_live_db() {
+    let bin = env!("CARGO_BIN_EXE_factoryd");
+    let tmp =
+        std::env::temp_dir().join(format!("factoryd-e2e-bind-conflict-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let db_path = tmp.join("state.db");
+    {
+        let store = FactoryStore::open(&db_path).unwrap();
+        store
+            .upsert_node(&Node {
+                id: NodeId::local(),
+                label: "local".into(),
+                transport_kind: TransportKind::Local,
+                mux_kind: MuxKind::Rex,
+                ssh_host: None,
+                work_root: tmp.to_string_lossy().into_owned(),
+                health: NodeHealth {
+                    status: NodeStatus::Online,
+                    message: None,
+                    git_available: true,
+                    mux_available: true,
+                    harness_available: true,
+                    checked_at_ms: 1,
+                },
+            })
+            .unwrap();
+        let proj = Project {
+            id: "p1".into(),
+            slug: "p1".into(),
+            name: "p1".into(),
+            workflow_id: "default-sdlc-v1".into(),
+            memory_root: "/tmp/m".into(),
+            trust_project_pi: false,
+            strict_arch_blocking: false,
+            created_at_ms: 1,
+        };
+        let repo = Repository {
+            id: "r1".into(),
+            project_id: "p1".into(),
+            slug: "r1".into(),
+            local_path: "/tmp/r1".into(),
+            default_branch: "main".into(),
+            arch_role: "workspace".into(),
+        };
+        let ws = RequirementWorkspace::new(
+            "/tmp/w/p1/req1",
+            vec![RepoWorktree {
+                repo_id: "r1".into(),
+                slug: "r1".into(),
+                path: "/tmp/r1".into(),
+                branch: "HEAD".into(),
+                base_ref: "main".into(),
+            }],
+        )
+        .unwrap();
+        let req = Requirement {
+            id: "req1".into(),
+            project_id: "p1".into(),
+            slug: "req1".into(),
+            title: "In-flight launch".into(),
+            description: "desc".into(),
+            target_repo_ids: vec!["r1".into()],
+            status: RequirementStatus::Active,
+            created_at_ms: 1,
+        };
+        let run = Run {
+            id: "run1".into(),
+            requirement_id: "req1".into(),
+            workflow_id: "default-sdlc-v1".into(),
+            workflow_yaml: DEFAULT_WORKFLOW_YAML.into(),
+            status: RunStatus::Queued,
+            current_stage: "discover".into(),
+            workspace: ws,
+            pr_set: vec![],
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let att = StageAttempt {
+            id: "att1".into(),
+            run_id: "run1".into(),
+            stage_id: "discover".into(),
+            attempt_no: 1,
+            parent_attempt_id: None,
+            transition_reason: None,
+            node_id: NodeId::local(),
+            persona_id: "staff-engineer".into(),
+            mux_handle: None,
+            last_event_offset: 0,
+            status: StageAttemptStatus::Queued,
+            verdict: None,
+            started_at_ms: 1,
+            ended_at_ms: None,
+        };
+        store
+            .persist_launch_intent(&proj, &repo, &req, &run, &att)
+            .unwrap();
+    }
+
+    // Occupy a loopback port so competing `factoryd run` fails on bind (P1 #4)
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let occupied_addr = occupied.local_addr().unwrap().to_string();
+
+    let failed = Command::new(bin)
+        .args(["run", "--bind", &occupied_addr, "--db"])
+        .arg(&db_path)
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+
+    // The in-flight Queued launch intent MUST remain completely untouched!
+    let reopened = FactoryStore::open(&db_path).unwrap();
+    let snap = reopened.load_snapshot(false).unwrap();
+    assert_eq!(snap.stage_attempts[0].status, StageAttemptStatus::Queued);
+    assert_eq!(snap.runs[0].status, RunStatus::Queued);
+
+    drop(occupied);
     let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -9,9 +9,6 @@ use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use factory_domain::*;
 use factory_harness::HarnessAdapter;
-use tokio_stream::StreamExt;
-use tokio_stream::wrappers::BroadcastStream;
-use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult};
@@ -73,22 +70,43 @@ async fn get_state(State(state): State<Arc<AppState>>) -> ApiResult<Json<Factory
 async fn get_events_sse(
     State(state): State<Arc<AppState>>,
 ) -> Sse<impl tokio_stream::Stream<Item = Result<Event, std::convert::Infallible>>> {
-    let rx = state.events_tx.subscribe();
-    let stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
-        Ok(evt) => serde_json::to_string(&evt)
-            .ok()
-            .map(|data| Ok(Event::default().data(data))),
-        // P1-9: Emit explicit resync event when a slow client lags behind the broadcast buffer.
-        Err(BroadcastStreamRecvError::Lagged(_)) => {
-            let resync = DaemonSseEvent::StateUpdated {
-                reason: "stream_lag_resync".into(),
-                ts_ms: chrono::Utc::now().timestamp_millis(),
-            };
-            serde_json::to_string(&resync)
-                .ok()
-                .map(|data| Ok(Event::default().data(data)))
+    let mut rx = state.events_tx.subscribe();
+    let mut shutdown_rx = state.subscribe_shutdown();
+    let (tx, out_rx) = tokio::sync::mpsc::channel::<Result<Event, std::convert::Infallible>>(64);
+
+    // P1 #3: Terminate SSE streams immediately on daemon shutdown so Axum graceful shutdown never hangs!
+    tokio::spawn(async move {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    break;
+                }
+                msg = rx.recv() => {
+                    let payload = match msg {
+                        Ok(evt) => serde_json::to_string(&evt).ok(),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let resync = DaemonSseEvent::StateUpdated {
+                                reason: "stream_lag_resync".into(),
+                                ts_ms: chrono::Utc::now().timestamp_millis(),
+                            };
+                            serde_json::to_string(&resync).ok()
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    };
+                    if let Some(data) = payload
+                        && tx.send(Ok(Event::default().data(data))).await.is_err()
+                    {
+                        break;
+                    }
+                }
+            }
         }
     });
+
+    let stream = tokio_stream::wrappers::ReceiverStream::new(out_rx);
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 

@@ -1,4 +1,4 @@
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -19,6 +19,16 @@ pub struct DaemonPidInfo {
     pub log_path: Option<String>,
     pub started_at_ms: i64,
     pub command_marker: String,
+    /// Exact executable basename recorded at startup (e.g. "factoryd").
+    #[serde(default = "default_exe_name")]
+    pub exe_name: String,
+    /// OS-observed process start timestamp (`ps -o lstart=`) recorded at startup to detect PID reuse.
+    #[serde(default)]
+    pub os_start_time: Option<String>,
+}
+
+fn default_exe_name() -> String {
+    "factoryd".to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,39 +37,99 @@ pub enum DaemonStatus {
     Stopped { stale_pid_cleaned: Option<u32> },
 }
 
-/// RAII guard that removes `pid_file` on drop ONLY if it still records `self.pid`.
-pub struct PidFileGuard {
-    path: PathBuf,
-    pid: u32,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessProbe {
+    Alive {
+        comm_basename: String,
+        lstart: String,
+    },
+    NotRunning,
+    Unknown(String),
 }
 
-impl PidFileGuard {
-    pub fn acquire(path: PathBuf, info: &DaemonPidInfo) -> Result<Self, String> {
-        if let Some(existing) = read_pid_file(&path)? {
-            if is_factoryd_process(existing.pid) {
-                return Err(format!(
-                    "factoryd is already running (pid={}, bind={})",
-                    existing.pid, existing.bind
-                ));
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessIdentity {
+    Matches,
+    NotRunning,
+    Mismatch(String),
+    Unknown(String),
+}
+
+/// Exclusive OS-backed daemon ownership guard (`<pid_file>.lock` held via stdlib `File::try_lock`).
+///
+/// The sibling lock file provides true mutual exclusion across concurrent `start`/`run` calls
+/// and protects stale cleanup, while `pid_file` itself is published atomically via temp+rename.
+pub struct DaemonLock {
+    lock_file: File,
+    pid_file: PathBuf,
+    published_pid: Option<u32>,
+}
+
+impl DaemonLock {
+    /// Acquire exclusive ownership BEFORE opening live state or binding ports (P0 #2 & P1 #4).
+    pub fn acquire(pid_file: PathBuf) -> Result<Self, String> {
+        let lock_path = sibling_lock_path(&pid_file);
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        }
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| format!("failed to open lock file {}: {e}", lock_path.display()))?;
+
+        match lock_file.try_lock() {
+            Ok(()) => Ok(Self {
+                lock_file,
+                pid_file,
+                published_pid: None,
+            }),
+            Err(fs::TryLockError::WouldBlock) => {
+                if let Ok(Some(existing)) = read_pid_file(&pid_file) {
+                    Err(format!(
+                        "factoryd is already running (pid={}, bind={})",
+                        existing.pid, existing.bind
+                    ))
+                } else {
+                    Err(format!(
+                        "another factoryd instance is currently starting or holding {}",
+                        lock_path.display()
+                    ))
+                }
             }
-            let _ = fs::remove_file(&path);
+            Err(fs::TryLockError::Error(err)) => {
+                Err(format!("failed to lock {}: {err}", lock_path.display()))
+            }
         }
-        write_pid_file_atomic(&path, info)?;
-        Ok(Self {
-            path,
-            pid: info.pid,
-        })
+    }
+
+    /// Atomically publish ready PID metadata after listener bind and startup initialization succeed.
+    pub fn publish(&mut self, info: &DaemonPidInfo) -> Result<(), String> {
+        write_pid_file_atomic(&self.pid_file, info)?;
+        self.published_pid = Some(info.pid);
+        Ok(())
     }
 }
 
-impl Drop for PidFileGuard {
+impl Drop for DaemonLock {
     fn drop(&mut self) {
-        if let Ok(Some(current)) = read_pid_file(&self.path)
-            && current.pid == self.pid
+        if let Some(my_pid) = self.published_pid
+            && let Ok(Some(current)) = read_pid_file(&self.pid_file)
+            && current.pid == my_pid
         {
-            let _ = fs::remove_file(&self.path);
+            let _ = fs::remove_file(&self.pid_file);
         }
+        let _ = self.lock_file.unlock();
     }
+}
+
+pub fn sibling_lock_path(pid_file: &Path) -> PathBuf {
+    let mut os = pid_file.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
 }
 
 pub fn default_data_root() -> PathBuf {
@@ -74,6 +144,13 @@ pub fn default_pid_file() -> PathBuf {
 
 pub fn default_log_file() -> PathBuf {
     default_data_root().join("factoryd.log")
+}
+
+pub fn current_exe_basename() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+        .unwrap_or_else(default_exe_name)
 }
 
 pub fn read_pid_file(path: &Path) -> Result<Option<DaemonPidInfo>, String> {
@@ -116,29 +193,118 @@ pub fn write_pid_file_atomic(path: &Path, info: &DaemonPidInfo) -> Result<(), St
     Ok(())
 }
 
-/// Verify that `pid` is currently alive AND belongs to a `factoryd` binary (protects against
-/// sending SIGTERM to an unrelated OS-recycled PID).
-pub fn is_factoryd_process(pid: u32) -> bool {
-    let output = Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "comm=,args="])
+/// Inspect exact executable basename (`comm=`, never command-line args) and OS start timestamp
+/// (`lstart=`) for `pid` (P0 #1).
+pub fn inspect_process(pid: u32) -> ProcessProbe {
+    // Query lstart and comm separately so spaces inside lstart never split ambiguously.
+    let comm_out = match Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "comm="])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output();
+        .stderr(Stdio::piped())
+        .output()
+    {
+        Ok(o) => o,
+        Err(err) => return ProcessProbe::Unknown(format!("failed to run ps: {err}")),
+    };
 
-    let Ok(out) = output else {
+    if !comm_out.status.success() {
+        let stderr = String::from_utf8_lossy(&comm_out.stderr);
+        if stderr.trim().is_empty() {
+            return ProcessProbe::NotRunning;
+        }
+        return ProcessProbe::Unknown(format!("ps failed: {}", stderr.trim()));
+    }
+
+    let comm_raw = String::from_utf8_lossy(&comm_out.stdout).trim().to_string();
+    if comm_raw.is_empty() {
+        return ProcessProbe::NotRunning;
+    }
+    let comm_basename = Path::new(&comm_raw)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or(comm_raw);
+
+    let lstart_out = match Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "lstart="])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+    {
+        Ok(o) => o,
+        Err(err) => return ProcessProbe::Unknown(format!("failed to run ps lstart: {err}")),
+    };
+    if !lstart_out.status.success() {
+        return ProcessProbe::NotRunning;
+    }
+    let lstart = String::from_utf8_lossy(&lstart_out.stdout)
+        .trim()
+        .to_string();
+    if lstart.is_empty() {
+        return ProcessProbe::NotRunning;
+    }
+
+    ProcessProbe::Alive {
+        comm_basename,
+        lstart,
+    }
+}
+
+pub fn current_process_lstart() -> Option<String> {
+    match inspect_process(std::process::id()) {
+        ProcessProbe::Alive { lstart, .. } => Some(lstart),
+        _ => None,
+    }
+}
+
+/// Strictly verify that the live OS process at `info.pid` is the exact `factoryd` instance
+/// that wrote `info` (exact executable basename AND matching OS `lstart` timestamp).
+pub fn verify_daemon_identity(info: &DaemonPidInfo) -> ProcessIdentity {
+    match inspect_process(info.pid) {
+        ProcessProbe::NotRunning => ProcessIdentity::NotRunning,
+        ProcessProbe::Unknown(reason) => ProcessIdentity::Unknown(reason),
+        ProcessProbe::Alive {
+            comm_basename,
+            lstart,
+        } => {
+            if comm_basename != info.exe_name {
+                return ProcessIdentity::Mismatch(format!(
+                    "pid {} is `{comm_basename}`, expected `{}`",
+                    info.pid, info.exe_name
+                ));
+            }
+            match &info.os_start_time {
+                Some(expected_lstart) if expected_lstart == &lstart => ProcessIdentity::Matches,
+                Some(expected_lstart) => ProcessIdentity::Mismatch(format!(
+                    "pid {} start time `{lstart}` does not match recorded `{expected_lstart}` (PID reused)",
+                    info.pid
+                )),
+                None => ProcessIdentity::Mismatch(format!(
+                    "pid {} record lacks os_start_time; refusing to signal unverified PID",
+                    info.pid
+                )),
+            }
+        }
+    }
+}
+
+/// Remove a stale PID file ONLY while holding the exclusive sibling lock so concurrent `start`
+/// cannot lose a newly published record (P0 #2).
+fn cleanup_stale_pid_under_lock(pid_file: &Path, expected_stale_pid: u32) -> bool {
+    let Ok(guard) = DaemonLock::acquire(pid_file.to_path_buf()) else {
+        // Another daemon holds the lock right now — do not touch the PID file!
         return false;
     };
-    if !out.status.success() {
-        return false;
-    }
-    let line = String::from_utf8_lossy(&out.stdout);
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    // Check either executable name or argv contains `factoryd` (or test binary name in cargo test).
-    trimmed.contains("factoryd")
+    let removed = if let Ok(Some(cur)) = read_pid_file(pid_file)
+        && cur.pid == expected_stale_pid
+    {
+        fs::remove_file(pid_file).is_ok()
+    } else {
+        false
+    };
+    drop(guard);
+    removed
 }
 
 /// Probe `GET /api/health` over loopback TCP without needing an external HTTP client dependency.
@@ -146,6 +312,9 @@ pub async fn probe_health(bind: &str, timeout: Duration) -> bool {
     let Ok(addr) = bind.parse::<SocketAddr>() else {
         return false;
     };
+    if addr.port() == 0 {
+        return false;
+    }
     let probe = async move {
         let mut stream = TcpStream::connect(addr).await.ok()?;
         let req = format!("GET /api/health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
@@ -166,14 +335,25 @@ pub async fn check_status(pid_file: &Path) -> Result<DaemonStatus, String> {
             stale_pid_cleaned: None,
         });
     };
-    if !is_factoryd_process(info.pid) {
-        let _ = fs::remove_file(pid_file);
-        return Ok(DaemonStatus::Stopped {
-            stale_pid_cleaned: Some(info.pid),
-        });
+    match verify_daemon_identity(&info) {
+        ProcessIdentity::Matches => {
+            let healthy = probe_health(&info.bind, Duration::from_secs(2)).await;
+            Ok(DaemonStatus::Running { info, healthy })
+        }
+        ProcessIdentity::NotRunning | ProcessIdentity::Mismatch(_) => {
+            let cleaned = if cleanup_stale_pid_under_lock(pid_file, info.pid) {
+                Some(info.pid)
+            } else {
+                None
+            };
+            Ok(DaemonStatus::Stopped {
+                stale_pid_cleaned: cleaned,
+            })
+        }
+        ProcessIdentity::Unknown(reason) => {
+            Err(format!("cannot verify factoryd pid {}: {reason}", info.pid))
+        }
     }
-    let healthy = probe_health(&info.bind, Duration::from_secs(2)).await;
-    Ok(DaemonStatus::Running { info, healthy })
 }
 
 #[derive(Debug, Clone)]
@@ -187,7 +367,8 @@ pub struct StartBackgroundOptions {
     pub startup_timeout: Duration,
 }
 
-/// Spawn `factoryd run ...` detached in the background and wait until `/api/health` responds.
+/// Spawn `factoryd run ...` detached in the background and wait until its published bound address
+/// responds healthy on `/api/health` (supports ephemeral `--bind 127.0.0.1:0` natively, P1 #5).
 pub async fn start_background(opts: StartBackgroundOptions) -> Result<DaemonPidInfo, String> {
     match check_status(&opts.pid_file).await? {
         DaemonStatus::Running { info, .. } => {
@@ -242,7 +423,6 @@ pub async fn start_background(opts: StartBackgroundOptions) -> Result<DaemonPidI
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        // Detach child into its own process group so terminal Ctrl-C never kills the background daemon.
         cmd.process_group(0);
     }
 
@@ -252,7 +432,6 @@ pub async fn start_background(opts: StartBackgroundOptions) -> Result<DaemonPidI
     let child_pid = child.id();
 
     let deadline = Instant::now() + opts.startup_timeout;
-    let bind_str = opts.bind.to_string();
     while Instant::now() < deadline {
         if let Ok(Some(exit_status)) = child.try_wait() {
             return Err(format!(
@@ -260,49 +439,79 @@ pub async fn start_background(opts: StartBackgroundOptions) -> Result<DaemonPidI
                 opts.log_file.display()
             ));
         }
-        if probe_health(&bind_str, Duration::from_millis(300)).await
-            && let Ok(Some(info)) = read_pid_file(&opts.pid_file)
+        // Read child's published PID metadata first so ephemeral port 0 resolves to its real bound port!
+        if let Ok(Some(info)) = read_pid_file(&opts.pid_file)
             && info.pid == child_pid
+            && probe_health(&info.bind, Duration::from_millis(300)).await
         {
             return Ok(info);
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
     }
 
-    // Startup timed out: stop the child cleanly so we don't leave a broken process behind.
+    // Timeout cleanup: terminate, escalate to SIGKILL if needed, reap the owned child, and clean metadata.
     let _ = send_sigterm(child_pid);
+    let kill_deadline = Instant::now() + Duration::from_secs(1);
+    let mut reaped = false;
+    while Instant::now() < kill_deadline {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            reaped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if !reaped {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let _ = cleanup_stale_pid_under_lock(&opts.pid_file, child_pid);
+
     Err(format!(
-        "factoryd (pid={child_pid}) did not become healthy on http://{bind_str} within {}ms — inspect log at {}",
+        "factoryd (pid={child_pid}) did not become healthy within {}ms — inspect log at {}",
         opts.startup_timeout.as_millis(),
         opts.log_file.display()
     ))
 }
 
-/// Gracefully stop a running `factoryd` recorded in `pid_file` via `SIGTERM`.
-/// Idempotent when already stopped; refuses to signal non-`factoryd` PIDs.
+/// Gracefully stop a verified `factoryd` recorded in `pid_file` via `SIGTERM`.
+/// Refuses to signal unrelated or PID-reused processes; idempotent when already stopped.
 pub async fn stop_background(pid_file: &Path, timeout: Duration) -> Result<Option<u32>, String> {
     let Some(info) = read_pid_file(pid_file)? else {
         return Ok(None);
     };
 
-    if !is_factoryd_process(info.pid) {
-        let _ = fs::remove_file(pid_file);
-        return Ok(None);
+    match verify_daemon_identity(&info) {
+        ProcessIdentity::NotRunning => {
+            let _ = cleanup_stale_pid_under_lock(pid_file, info.pid);
+            return Ok(None);
+        }
+        ProcessIdentity::Mismatch(reason) => {
+            // Never signal an unrelated or recycled PID; clean stale metadata safely under lock.
+            let _ = cleanup_stale_pid_under_lock(pid_file, info.pid);
+            return Err(format!("refusing to signal stale pid file ({reason})"));
+        }
+        ProcessIdentity::Unknown(reason) => {
+            return Err(format!(
+                "cannot verify process identity for pid {}; refusing to signal ({reason})",
+                info.pid
+            ));
+        }
+        ProcessIdentity::Matches => {}
     }
 
     send_sigterm(info.pid)?;
 
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if !is_factoryd_process(info.pid) {
-            if let Ok(Some(cur)) = read_pid_file(pid_file)
-                && cur.pid == info.pid
-            {
-                let _ = fs::remove_file(pid_file);
+        match verify_daemon_identity(&info) {
+            ProcessIdentity::NotRunning | ProcessIdentity::Mismatch(_) => {
+                let _ = cleanup_stale_pid_under_lock(pid_file, info.pid);
+                return Ok(Some(info.pid));
             }
-            return Ok(Some(info.pid));
+            ProcessIdentity::Matches | ProcessIdentity::Unknown(_) => {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
         }
-        tokio::time::sleep(Duration::from_millis(80)).await;
     }
 
     Err(format!(
@@ -344,7 +553,6 @@ mod tests {
         fs::create_dir_all(&tmp).unwrap();
         let pid_file = tmp.join("factoryd.pid.json");
 
-        // Missing PID file -> Stopped
         assert_eq!(
             check_status(&pid_file).await.unwrap(),
             DaemonStatus::Stopped {
@@ -352,28 +560,39 @@ mod tests {
             }
         );
 
-        // Stale PID (PID 999999999 is not a running factoryd) -> cleaned automatically
+        // Spawn a short-lived process and wait for it to exit to obtain a genuine dead OS PID
+        let mut short = Command::new("sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let dead_pid = short.id();
+        let _ = short.wait();
+
         write_pid_file_atomic(
             &pid_file,
             &DaemonPidInfo {
-                pid: 999_999_999,
+                pid: dead_pid,
                 bind: "127.0.0.1:4170".into(),
                 demo_mode: true,
                 log_path: None,
                 started_at_ms: 1,
                 command_marker: "factoryd".into(),
+                exe_name: "factoryd".into(),
+                os_start_time: Some("Mon Jan  1 00:00:00 2025".into()),
             },
         )
         .unwrap();
         assert_eq!(
             check_status(&pid_file).await.unwrap(),
             DaemonStatus::Stopped {
-                stale_pid_cleaned: Some(999_999_999)
+                stale_pid_cleaned: Some(dead_pid)
             }
         );
         assert!(!pid_file.exists());
 
-        // Stop on already-stopped daemon is idempotent Ok(None)
         assert_eq!(
             stop_background(&pid_file, Duration::from_secs(1))
                 .await
@@ -384,30 +603,117 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
-    #[test]
-    fn pid_guard_removes_own_file_on_drop_and_preserves_other_pid() {
+    #[tokio::test]
+    async fn stop_refuses_to_signal_unrelated_process_with_factoryd_in_args_or_wrong_lstart() {
         let tmp =
-            std::env::temp_dir().join(format!("factoryd-pid-guard-test-{}", std::process::id()));
+            std::env::temp_dir().join(format!("factoryd-pid-reuse-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         let pid_file = tmp.join("factoryd.pid.json");
 
-        {
-            let _guard = PidFileGuard::acquire(
-                pid_file.clone(),
-                &DaemonPidInfo {
-                    pid: 424_242,
-                    bind: "127.0.0.1:4170".into(),
-                    demo_mode: true,
-                    log_path: None,
-                    started_at_ms: 1,
-                    command_marker: "factoryd".into(),
-                },
-            )
+        // Spawn an unrelated `sh -c` process whose argv mentions "factoryd"
+        let mut unrelated = Command::new("sh")
+            .args(["-c", "sleep 10 # factoryd"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
             .unwrap();
-            assert!(pid_file.exists());
-        }
-        assert!(!pid_file.exists());
+        let unrelated_pid = unrelated.id();
+
+        write_pid_file_atomic(
+            &pid_file,
+            &DaemonPidInfo {
+                pid: unrelated_pid,
+                bind: "127.0.0.1:4170".into(),
+                demo_mode: true,
+                log_path: None,
+                started_at_ms: 1,
+                command_marker: "factoryd".into(),
+                exe_name: "factoryd".into(),
+                os_start_time: Some("Mon Jan  1 00:00:00 2025".into()),
+            },
+        )
+        .unwrap();
+
+        let err = stop_background(&pid_file, Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(err.contains("refusing to signal"));
+        // Verify the unrelated process is still alive (was NEVER signaled!)
+        assert!(unrelated.try_wait().unwrap().is_none());
+
+        // Also verify mismatched lstart on current process refuses to signal
+        let cur_exe = current_exe_basename();
+        write_pid_file_atomic(
+            &pid_file,
+            &DaemonPidInfo {
+                pid: std::process::id(),
+                bind: "127.0.0.1:4170".into(),
+                demo_mode: true,
+                log_path: None,
+                started_at_ms: 1,
+                command_marker: "factoryd".into(),
+                exe_name: cur_exe,
+                os_start_time: Some("Thu Jan  1 00:00:00 1970".into()),
+            },
+        )
+        .unwrap();
+        let err2 = stop_background(&pid_file, Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(err2.contains("PID reused") || err2.contains("does not match"));
+
+        let _ = unrelated.kill();
+        let _ = unrelated.wait();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn daemon_lock_enforces_exclusive_ownership_and_preserves_other_pid_on_drop() {
+        let tmp = std::env::temp_dir().join(format!("factoryd-lock-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let pid_file = tmp.join("factoryd.pid.json");
+
+        let mut lock1 = DaemonLock::acquire(pid_file.clone()).unwrap();
+        lock1
+            .publish(&DaemonPidInfo {
+                pid: 424_242,
+                bind: "127.0.0.1:4170".into(),
+                demo_mode: true,
+                log_path: None,
+                started_at_ms: 1,
+                command_marker: "factoryd".into(),
+                exe_name: "factoryd".into(),
+                os_start_time: Some("now".into()),
+            })
+            .unwrap();
+
+        // Second concurrent acquire MUST fail with WouldBlock / already running!
+        assert!(DaemonLock::acquire(pid_file.clone()).is_err());
+
+        // Stale cleanup MUST NOT delete PID file while lock1 is held!
+        assert!(!cleanup_stale_pid_under_lock(&pid_file, 424_242));
+        assert!(pid_file.exists());
+
+        // If another record replaced pid_file, dropping lock1 preserves the other PID
+        write_pid_file_atomic(
+            &pid_file,
+            &DaemonPidInfo {
+                pid: 999_111,
+                bind: "127.0.0.1:4171".into(),
+                demo_mode: false,
+                log_path: None,
+                started_at_ms: 2,
+                command_marker: "factoryd".into(),
+                exe_name: "factoryd".into(),
+                os_start_time: Some("later".into()),
+            },
+        )
+        .unwrap();
+        drop(lock1);
+        assert_eq!(read_pid_file(&pid_file).unwrap().unwrap().pid, 999_111);
 
         let _ = fs::remove_dir_all(&tmp);
     }

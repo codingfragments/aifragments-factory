@@ -110,7 +110,7 @@
 						<div class="text-sm font-semibold text-ctp-text">{node.label}</div>
 						<span
 							class="rounded-full px-2 py-0.5 text-[11px] font-medium {node.health.status === 'online'
-								? 'bg-ctp-green/20 text-ctp-green'
+								? 'bg-ctp-green/18 text-ctp-status-green'
 								: 'bg-ctp-surface0 text-ctp-subtext0'}"
 						>
 							{node.health.status}
