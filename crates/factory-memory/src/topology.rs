@@ -1,5 +1,4 @@
-use std::fs;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
 
 use factory_domain::{
     ArchCheckReport, ArchCheckVerdict, ArchViolation, ArchViolationOrigin, ArchViolationSeverity,
@@ -7,11 +6,12 @@ use factory_domain::{
 use serde::{Deserialize, Serialize};
 
 use crate::error::{MemoryError, MemoryResult};
+use crate::repo::{MemoryRepository, validate_clean_segment};
 
 /// Layer 1 `projects/<project-slug>/topology.yaml` configuration (RFC-003).
 ///
-/// Declares multi-repo roles, PR merge ordering, and deterministic Cross-Architecture rules
-/// evaluated as `HardBlocker` (`DeclaredRule`) findings before human review.
+/// Declares multi-repo roles, PR merge dependencies/ordering, and deterministic
+/// Cross-Architecture rules evaluated as `HardBlocker` (`DeclaredRule`) findings.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TopologyConfig {
     pub project: String,
@@ -26,8 +26,9 @@ pub struct TopologyRepoEntry {
     pub slug: String,
     #[serde(default)]
     pub role: String,
+    /// Optional explicit tie-breaker rank (lower merges earlier; `depends_on` always takes precedence).
     #[serde(default)]
-    pub merge_order: u32,
+    pub merge_order: Option<u32>,
     #[serde(default)]
     pub depends_on: Vec<String>,
 }
@@ -43,7 +44,7 @@ pub struct ForbiddenImportRule {
     /// Relative path prefix (e.g. `crates/factory-engine/`). Empty matches all files.
     #[serde(default)]
     pub path_prefix: String,
-    /// Literal forbidden substrings/imports (e.g. `datadog`, `factory_daemon`).
+    /// Literal forbidden substrings/imports.
     pub forbidden_patterns: Vec<String>,
     #[serde(default)]
     pub suggested_fix: String,
@@ -58,57 +59,131 @@ pub struct ChangedFileContent {
 
 impl TopologyConfig {
     pub fn parse_yaml(yaml: &str, source_label: &str) -> MemoryResult<Self> {
-        serde_yaml::from_str(yaml).map_err(|e| MemoryError::Yaml {
+        let cfg: Self = serde_yaml::from_str(yaml).map_err(|e| MemoryError::Yaml {
             path: source_label.to_string(),
             message: e.to_string(),
-        })
+        })?;
+        // Validate dependency graph eagerly so cycles or unknown repos fail fast!
+        let _ = cfg.resolved_merge_order()?;
+        Ok(cfg)
     }
 
-    pub fn load_from_project(memory_root: &Path, project_slug: &str) -> MemoryResult<Option<Self>> {
-        if project_slug.is_empty()
-            || project_slug.contains('/')
-            || project_slug.contains('\\')
-            || project_slug == "."
-            || project_slug == ".."
-        {
-            return Err(MemoryError::UnsafePath {
-                path: project_slug.to_string(),
-                reason: "invalid project slug".into(),
+    /// Load `projects/<project_slug>/topology.yaml` using the exact same ancestor-symlink,
+    /// regular-file, and `MAX_MEMORY_FILE_BYTES` checks as `MemoryRepository::scan_all()` (P1).
+    pub fn load_from_repo(
+        repo: &MemoryRepository,
+        project_slug: &str,
+    ) -> MemoryResult<Option<Self>> {
+        validate_clean_segment(project_slug)?;
+        let Some(raw) =
+            repo.read_validated_rel_file(&["projects", project_slug, "topology.yaml"])?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Self::parse_yaml(
+            &raw,
+            &format!("projects/{project_slug}/topology.yaml"),
+        )?))
+    }
+
+    /// Compute deterministic topological merge ranks (`1..=N`) honoring `depends_on` strictly
+    /// (with explicit `merge_order` and then `slug` as deterministic tie-breakers).
+    ///
+    /// Rejects duplicate repo slugs, unknown `depends_on` targets, and dependency cycles.
+    pub fn resolved_merge_order(&self) -> MemoryResult<BTreeMap<String, u32>> {
+        let mut by_slug: BTreeMap<&str, &TopologyRepoEntry> = BTreeMap::new();
+        for entry in &self.repos {
+            if by_slug.insert(entry.slug.as_str(), entry).is_some() {
+                return Err(MemoryError::InvalidTopology {
+                    project: self.project.clone(),
+                    reason: format!("duplicate repository slug `{}`", entry.slug),
+                });
+            }
+        }
+
+        let mut indegree: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut dependents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for entry in &self.repos {
+            indegree.insert(entry.slug.as_str(), 0);
+            dependents.entry(entry.slug.as_str()).or_default();
+        }
+
+        for entry in &self.repos {
+            let mut seen_deps = BTreeSet::new();
+            for dep in &entry.depends_on {
+                if dep == &entry.slug {
+                    return Err(MemoryError::InvalidTopology {
+                        project: self.project.clone(),
+                        reason: format!("repository `{}` depends on itself", entry.slug),
+                    });
+                }
+                if !by_slug.contains_key(dep.as_str()) {
+                    return Err(MemoryError::InvalidTopology {
+                        project: self.project.clone(),
+                        reason: format!(
+                            "repository `{}` depends on unknown repository `{dep}`",
+                            entry.slug
+                        ),
+                    });
+                }
+                if seen_deps.insert(dep.as_str()) {
+                    *indegree.get_mut(entry.slug.as_str()).unwrap() += 1;
+                    dependents
+                        .get_mut(dep.as_str())
+                        .unwrap()
+                        .push(entry.slug.as_str());
+                }
+            }
+        }
+
+        // Priority key: (explicit merge_order or u32::MAX, slug)
+        let mut ready: BTreeSet<(u32, &str)> = BTreeSet::new();
+        for (&slug, &deg) in &indegree {
+            if deg == 0 {
+                let rank_hint = by_slug[slug].merge_order.unwrap_or(u32::MAX);
+                ready.insert((rank_hint, slug));
+            }
+        }
+
+        let mut result = BTreeMap::new();
+        let mut next_rank = 1u32;
+        while let Some((_hint, slug)) = ready.pop_first() {
+            result.insert(slug.to_string(), next_rank);
+            next_rank += 1;
+            if let Some(children) = dependents.get(slug) {
+                for &child in children {
+                    let deg = indegree.get_mut(child).unwrap();
+                    *deg -= 1;
+                    if *deg == 0 {
+                        let rank_hint = by_slug[child].merge_order.unwrap_or(u32::MAX);
+                        ready.insert((rank_hint, child));
+                    }
+                }
+            }
+        }
+
+        if result.len() != self.repos.len() {
+            return Err(MemoryError::InvalidTopology {
+                project: self.project.clone(),
+                reason: "cyclic `depends_on` relationship detected among repositories".into(),
             });
         }
-        let path = memory_root
-            .join("projects")
-            .join(project_slug)
-            .join("topology.yaml");
-        match fs::symlink_metadata(&path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(MemoryError::SymlinkNotAllowed(
-                        path.to_string_lossy().into_owned(),
-                    ));
-                }
-                let raw = fs::read_to_string(&path)?;
-                Ok(Some(Self::parse_yaml(&raw, &path.to_string_lossy())?))
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(MemoryError::Io(err)),
-        }
+
+        Ok(result)
     }
 
-    /// Look up deterministic merge order for multi-repo PR Sets (defaults to `u32::MAX`).
+    /// Look up the dependency-aware merge rank for `repo_slug` (defaults to `u32::MAX` if unlisted).
     pub fn merge_order_for(&self, repo_slug: &str) -> u32 {
-        self.repos
-            .iter()
-            .find(|r| r.slug == repo_slug)
-            .map(|r| r.merge_order)
+        self.resolved_merge_order()
+            .ok()
+            .and_then(|map| map.get(repo_slug).copied())
             .unwrap_or(u32::MAX)
     }
 }
 
 /// Evaluate deterministic declared rules from `topology.yaml` over a set of changed files.
 ///
-/// Every violation produced here carries `origin = DeclaredRule` and `severity = HardBlocker`,
-/// keeping the two-tier Cross-Architecture policy (RFC-003 Stress-Test 5) razor-sharp.
+/// Every violation produced here carries `origin = DeclaredRule` and `severity = HardBlocker`.
 pub fn evaluate_declared_rules(
     topology: &TopologyConfig,
     changed_files: &[ChangedFileContent],

@@ -9,6 +9,9 @@ pub enum MemoryError {
     #[error("YAML parse error in `{path}`: {message}")]
     Yaml { path: String, message: String },
 
+    #[error("invalid topology `{project}`: {reason}")]
+    InvalidTopology { project: String, reason: String },
+
     #[error("memory root `{0}` must be a real directory (not a symlink or file)")]
     InvalidMemoryRoot(String),
 

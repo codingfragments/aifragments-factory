@@ -5,6 +5,40 @@ use factory_domain::{MemoryDoc, MemoryLayer};
 /// Default character budget for a compiled stage `memory-slice.md` (~6k tokens).
 pub const DEFAULT_MEMORY_SLICE_MAX_CHARS: usize = 24_000;
 
+/// Explicit mapping between a database entity ID (e.g. `proj-atlas`) and its
+/// Git memory directory slug (e.g. `atlas-commerce`) so slicing matches both
+/// DB-seeded records and filesystem-scanned documents consistently (P1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeRef {
+    pub id: String,
+    pub slug: String,
+}
+
+impl ScopeRef {
+    pub fn new(id: impl Into<String>, slug: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            slug: slug.into(),
+        }
+    }
+
+    pub fn from_slug(slug: impl Into<String>) -> Self {
+        let s = slug.into();
+        Self {
+            id: s.clone(),
+            slug: s,
+        }
+    }
+
+    fn matches_doc(&self, doc: &MemoryDoc, dir_root: &str) -> bool {
+        doc.scope_id == self.id
+            || doc.scope_id == self.slug
+            || doc
+                .rel_path
+                .starts_with(&format!("{dir_root}/{}/", self.slug))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledMemorySlice {
     pub markdown: String,
@@ -17,13 +51,13 @@ pub struct CompiledMemorySlice {
 ///
 /// Priority order (deduplicated by `doc.id`):
 /// 1. Layer 0 (`Global`) — engineering standards & security policies
-/// 2. Layer 1 (`Project` matching `project_slug`) — `topology.yaml` & `contracts.md` before `adrs/`
-/// 3. Layer 2 (`Repository` matching any of `repo_slugs`) — repo conventions & quirks
-/// 4. Additional FTS5 relevance hits (`fts_hits`)
+/// 2. Layer 1 (`Project` matching `project`) — `topology.yaml` & `contracts.md` before `adrs/`
+/// 3. Layer 2 (`Repository` matching any of `repos`) — repo conventions & quirks
+/// 4. Additional FTS5 relevance hits (`fts_hits`, preserving BM25 order)
 pub fn compile_memory_slice(
     all_docs: &[MemoryDoc],
-    project_slug: &str,
-    repo_slugs: &[String],
+    project: &ScopeRef,
+    repos: &[ScopeRef],
     fts_hits: &[MemoryDoc],
     max_chars: usize,
 ) -> CompiledMemorySlice {
@@ -45,7 +79,7 @@ pub fn compile_memory_slice(
     // 2. Layer 1: Project (topology.yaml -> contracts.md -> other files -> adrs/)
     let mut project_docs: Vec<&MemoryDoc> = all_docs
         .iter()
-        .filter(|d| d.layer == MemoryLayer::Project && d.scope_id == project_slug)
+        .filter(|d| d.layer == MemoryLayer::Project && project.matches_doc(d, "projects"))
         .collect();
     project_docs.sort_by(|a, b| {
         project_doc_priority(&a.rel_path)
@@ -62,7 +96,7 @@ pub fn compile_memory_slice(
     let mut repo_docs: Vec<&MemoryDoc> = all_docs
         .iter()
         .filter(|d| {
-            d.layer == MemoryLayer::Repository && repo_slugs.iter().any(|s| s == &d.scope_id)
+            d.layer == MemoryLayer::Repository && repos.iter().any(|r| r.matches_doc(d, "repos"))
         })
         .collect();
     repo_docs.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
@@ -116,7 +150,6 @@ pub fn compile_memory_slice(
             let suffix = "\n…[truncated]\n\n";
             let suffix_chars = suffix.chars().count();
             if remaining_for_body <= suffix_chars {
-                // Roll back header if we can't fit even a minimal excerpt
                 let new_len = markdown.len() - header.len();
                 markdown.truncate(new_len);
                 break;
