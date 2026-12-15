@@ -5,7 +5,7 @@ use factory_domain::*;
 use factory_harness::HarnessAdapter;
 use factory_memory::{
     DEFAULT_MEMORY_SLICE_MAX_CHARS, MemoryRepository, ScopeRef, TopologyConfig,
-    compile_memory_slice,
+    compile_memory_slice, sha256_hex,
 };
 use factory_mux::MultiplexerAdapter;
 use factory_store::FactoryStore;
@@ -77,11 +77,12 @@ impl FactoryEngine {
     }
 
     /// Start a new concurrent Requirement across 1..N repositories:
-    /// 1. Resolve Project, Repositories, WorkflowSpec, and Layer 1 `topology.yaml`.
+    /// 1. Validate Project, Repositories, WorkflowSpec, ALL referenced stage Personas (P1 #11),
+    ///    and Layer 1 `topology.yaml` (propagating malformed/cyclic config errors — P1 #8).
     /// 2. Prepare isolated git worktrees + `.factory-workspace.json`.
-    /// 3. Persist Requirement, Run (`Queued`), and initial StageAttempt (`Queued`).
-    /// 4. Compile Layer 0–2 + FTS5 `memory-slice.md` and publish immutable Execution Bundle.
-    /// 5. Spawn initial stage inside Multiplexer via HarnessAdapter and finalize atomically.
+    /// 3. Atomically insert Requirement, Run (`Queued`), and initial StageAttempt (`Queued`) using full UUIDs (P0 #3 & P1 #12).
+    /// 4. Compile Layer 0–2 + FTS5 `memory-slice.md`, publish immutable Execution Bundle, spawn via Mux/Harness,
+    ///    and call atomic `finalize_stage_launch` (recording `record_attempt_launch_failure` on error).
     pub async fn start_requirement(
         &self,
         store: &FactoryStore,
@@ -123,16 +124,24 @@ impl FactoryEngine {
             .workflow_yaml
             .unwrap_or_else(|| DEFAULT_WORKFLOW_YAML.to_string());
         let workflow = parse_and_validate_workflow(&workflow_yaml)?;
+
+        // P1 #11: Validate EVERY persona referenced by the workflow BEFORE creating any worktree!
+        for stage in &workflow.stages {
+            let _ = resolve_persona_strict(store, &stage.persona)?;
+        }
         let first_stage = &workflow.stages[0];
+        let first_persona = resolve_persona_strict(store, &first_stage.persona)?;
 
-        let persona = resolve_persona(store, &first_stage.persona)?;
-
-        let topology = load_optional_topology(&project);
+        // P1 #8: Propagate malformed/cyclic topology errors (Ok(None) only when absent).
+        let topology = load_optional_topology(&project)?;
 
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let short_id = &Uuid::new_v4().simple().to_string()[..8];
-        let req_id = format!("req-{short_id}");
-        let req_slug = format!("{}-{short_id}", slugify_short(&input.title));
+        let req_uuid = Uuid::new_v4().simple().to_string();
+        let run_uuid = Uuid::new_v4().simple().to_string();
+        let att_uuid = Uuid::new_v4().simple().to_string();
+
+        let req_id = format!("req-{req_uuid}");
+        let req_slug = format!("{}-{}", slugify_short(&input.title), &req_uuid[..8]);
         validate_safe_slug("req_slug", &req_slug)?;
 
         let wt_mgr = WorktreeManager::new(self.work_root.clone());
@@ -147,24 +156,6 @@ impl FactoryEngine {
             )
             .await?;
 
-        let mut pr_set: Vec<PrSetEntry> = workspace
-            .repos
-            .iter()
-            .map(|wt| PrSetEntry {
-                repo_id: wt.repo_id.clone(),
-                repo_slug: wt.slug.clone(),
-                branch: wt.branch.clone(),
-                pr_number: None,
-                url: None,
-                state: PrState::Draft,
-                merge_order: topology
-                    .as_ref()
-                    .map(|t| t.merge_order_for(&wt.slug))
-                    .unwrap_or(u32::MAX),
-            })
-            .collect();
-        pr_set.sort_by_key(|e| (e.merge_order, e.repo_slug.clone()));
-
         let requirement = Requirement {
             id: req_id.clone(),
             project_id: project.id.clone(),
@@ -175,7 +166,7 @@ impl FactoryEngine {
             status: RequirementStatus::Active,
             created_at_ms: now_ms,
         };
-        let run_id = format!("run-{short_id}");
+        let run_id = format!("run-{run_uuid}");
         let run = Run {
             id: run_id.clone(),
             requirement_id: req_id.clone(),
@@ -184,11 +175,11 @@ impl FactoryEngine {
             status: RunStatus::Queued,
             current_stage: first_stage.id.clone(),
             workspace: workspace.clone(),
-            pr_set,
+            pr_set: Vec::new(), // Reconciled against dirty repos at Review / PR Sign-Off (P1 #13)
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         };
-        let attempt_id = format!("att-{short_id}-1");
+        let attempt_id = format!("att-{att_uuid}");
         let attempt = StageAttempt {
             id: attempt_id.clone(),
             run_id: run_id.clone(),
@@ -197,7 +188,7 @@ impl FactoryEngine {
             parent_attempt_id: None,
             transition_reason: Some("initial".into()),
             node_id: self.transport.node_id().clone(),
-            persona_id: persona.id.clone(),
+            persona_id: first_persona.id.clone(),
             mux_handle: None,
             last_event_offset: 0,
             status: StageAttemptStatus::Queued,
@@ -206,24 +197,35 @@ impl FactoryEngine {
             ended_at_ms: None,
         };
 
-        store.upsert_requirement(&requirement)?;
-        store.upsert_run(&run)?;
-        store.upsert_stage_attempt(&attempt)?;
+        // P0 #3 & P1 #12: Single atomic insert-only transaction before any external spawn.
+        store.create_requirement_run_intent(&requirement, &run, &attempt)?;
 
-        let (finalized_attempt, bundle_hash) = self
+        let launch_res = self
             .launch_stage_attempt(
                 store,
                 &project,
                 &requirement,
                 &run,
                 &attempt,
-                &persona,
+                &first_persona,
                 &format!(
                     "# Stage: {}\n\n## Requirement: {}\n\n{}\n",
                     first_stage.id, requirement.title, requirement.description
                 ),
             )
-            .await?;
+            .await;
+
+        let (finalized_attempt, bundle_hash) = match launch_res {
+            Ok(ok) => ok,
+            Err(err) => {
+                let _ = store.record_attempt_launch_failure(
+                    &run_id,
+                    &attempt_id,
+                    chrono::Utc::now().timestamp_millis(),
+                );
+                return Err(err);
+            }
+        };
 
         let updated_run = store
             .list_runs()?
@@ -239,7 +241,10 @@ impl FactoryEngine {
         })
     }
 
-    /// Evaluate checks and advance (or gate/backtrack/complete) a Run after a stage attempt completes.
+    /// Evaluate checks and atomically advance (or gate/backtrack/complete) a Run after a stage attempt completes.
+    ///
+    /// Enforces replay-safety, latest-attempt identity, takeover preservation (before any writes),
+    /// durable check artifacts, and dirty-repo PR Set reconciliation (P0 #2, #3 & P1 #7, #8, #10, #13).
     pub async fn advance_after_stage_completion(
         &self,
         store: &FactoryStore,
@@ -251,15 +256,38 @@ impl FactoryEngine {
     ) -> EngineResult<StageAdvanceOutcome> {
         let (project, requirement, run, prior_attempts, completed_attempt) =
             load_run_context(store, run_id, attempt_id)?;
+
+        // P0 #2: Check run & attempt takeover BEFORE evaluating or writing any proposals/artifacts!
+        if run.status == RunStatus::PausedForTakeover
+            || completed_attempt.status == StageAttemptStatus::PausedForTakeover
+        {
+            return Ok(StageAdvanceOutcome {
+                decision: DagDecision::HoldForTakeover,
+                launched_attempt: None,
+                opened_gate: None,
+                arch_report: None,
+                docs_summary: None,
+            });
+        }
+
+        // Verify attempt_id is the current latest attempt before doing any external work
+        if prior_attempts.last().map(|a| a.id.as_str()) != Some(attempt_id) {
+            return Err(EngineError::Store(
+                factory_store::StoreError::TransitionConflict(format!(
+                    "attempt `{attempt_id}` is not the current latest attempt for run `{run_id}`"
+                )),
+            ));
+        }
+
         let workflow = parse_and_validate_workflow(&run.workflow_yaml)?;
         let stage = find_stage(&workflow, &completed_attempt.stage_id)?;
 
         let mut arch_report = None;
         let mut docs_summary = None;
-        let mut created_proposal_ids = Vec::new();
+        let mut evaluated_artifacts: Vec<ArtifactRecord> = Vec::new();
+        let mut reconciled_pr_set: Option<Vec<PrSetEntry>> = None;
         let now_ms = chrono::Utc::now().timestamp_millis();
 
-        // Run Cross-Architecture & Living-Docs checks when configured on this stage (e.g. `review`)
         let wants_arch = stage.checks.iter().any(|c| c == "cross-arch");
         let wants_docs = stage.checks.iter().any(|c| c == "living-docs");
         if wants_arch || wants_docs {
@@ -268,27 +296,81 @@ impl FactoryEngine {
                 .collect_workspace_diffs(self.transport.as_ref(), &run.workspace)
                 .await?;
             let changed_files = diffs.all_changed_files();
+            let changed_entries = diffs.all_changed_entries();
+            let incomplete_reasons = diffs.incomplete_coverage_reasons();
+            let topology = load_optional_topology(&project)?;
+
+            // P1 #13: Reconcile PR Set strictly to dirty repositories, ordered by topology merge order!
+            let dirty_slugs = diffs.dirty_repo_slugs();
+            let mut pr_set: Vec<PrSetEntry> = run
+                .workspace
+                .repos
+                .iter()
+                .filter(|wt| dirty_slugs.contains(&wt.slug))
+                .map(|wt| PrSetEntry {
+                    repo_id: wt.repo_id.clone(),
+                    repo_slug: wt.slug.clone(),
+                    branch: wt.branch.clone(),
+                    pr_number: None,
+                    url: None,
+                    state: PrState::Draft,
+                    merge_order: topology
+                        .as_ref()
+                        .map(|t| t.merge_order_for(&wt.slug))
+                        .unwrap_or(u32::MAX),
+                })
+                .collect();
+            pr_set.sort_by_key(|e| (e.merge_order, e.repo_slug.clone()));
+            reconciled_pr_set = Some(pr_set);
+
+            let stage_artifacts_dir = self
+                .work_root
+                .join("stages")
+                .join(&completed_attempt.id)
+                .join("artifacts");
 
             if wants_arch {
-                let topology = load_optional_topology(&project);
-                arch_report = Some(run_cross_arch_check(
+                let report = run_cross_arch_check(
                     topology.as_ref(),
                     &changed_files,
+                    &incomplete_reasons,
                     llm_arch_report,
-                ));
+                );
+                let bytes = serde_json::to_vec_pretty(&report)?;
+                let sha = sha256_hex(&bytes);
+                let rel_path = "artifacts/engine-arch-check.json".to_string();
+                self.transport
+                    .write_file_atomic(&stage_artifacts_dir.join("engine-arch-check.json"), &bytes)
+                    .await?;
+                evaluated_artifacts.push(ArtifactRecord {
+                    id: format!("art-arch-{}", &sha[..16]),
+                    attempt_id: completed_attempt.id.clone(),
+                    name: "arch-check.json".into(),
+                    sha256: sha,
+                    rel_path,
+                    mime_type: "application/json".into(),
+                    created_at_ms: now_ms,
+                });
+                arch_report = Some(report);
             }
             if wants_docs {
-                docs_summary = Some(evaluate_living_docs(&changed_files, docs_diff_artifact));
-            }
-        }
-
-        if let Some(raw_proposals) = memory_proposals_json
-            && !raw_proposals.trim().is_empty()
-        {
-            let proposals = parse_memory_proposals(raw_proposals, run_id, now_ms)?;
-            for prop in proposals {
-                created_proposal_ids.push(prop.id.clone());
-                store.upsert_memory_proposal(&prop)?;
+                let summary = evaluate_living_docs(&changed_entries, docs_diff_artifact);
+                let bytes = serde_json::to_vec_pretty(&summary)?;
+                let sha = sha256_hex(&bytes);
+                let rel_path = "artifacts/engine-docs-check.json".to_string();
+                self.transport
+                    .write_file_atomic(&stage_artifacts_dir.join("engine-docs-check.json"), &bytes)
+                    .await?;
+                evaluated_artifacts.push(ArtifactRecord {
+                    id: format!("art-docs-{}", &sha[..16]),
+                    attempt_id: completed_attempt.id.clone(),
+                    name: "docs-check.json".into(),
+                    sha256: sha,
+                    rel_path,
+                    mime_type: "application/json".into(),
+                    created_at_ms: now_ms,
+                });
+                docs_summary = Some(summary);
             }
         }
 
@@ -300,7 +382,25 @@ impl FactoryEngine {
             project.strict_arch_blocking,
         )?;
 
-        self.apply_decision(
+        if decision == DagDecision::HoldForTakeover {
+            return Ok(StageAdvanceOutcome {
+                decision,
+                launched_attempt: None,
+                opened_gate: None,
+                arch_report,
+                docs_summary,
+            });
+        }
+
+        let parsed_proposals = if let Some(raw_proposals) = memory_proposals_json
+            && !raw_proposals.trim().is_empty()
+        {
+            parse_memory_proposals(raw_proposals, run_id, &completed_attempt.id, now_ms)?
+        } else {
+            Vec::new()
+        };
+
+        self.apply_completion_decision(
             store,
             &project,
             &requirement,
@@ -308,49 +408,141 @@ impl FactoryEngine {
             &workflow,
             &completed_attempt,
             decision,
-            created_proposal_ids,
+            reconciled_pr_set.as_deref(),
+            &evaluated_artifacts,
+            &parsed_proposals,
             arch_report,
             docs_summary,
         )
         .await
     }
 
-    /// Advance or revise a Run after a human resolves a `StageApproval` gate (Plan or PR Sign-Off).
+    /// Advance or revise a Run strictly from a **persisted, resolved, unconsumed `StageApproval` gate** (P0 #1).
     pub async fn advance_after_stage_gate(
         &self,
         store: &FactoryStore,
         run_id: &str,
-        attempt_id: &str,
-        approved: bool,
+        gate_id: &str,
     ) -> EngineResult<StageAdvanceOutcome> {
+        let (gate, approved) = store.load_consumable_stage_approval_gate(run_id, gate_id)?;
         let (project, requirement, run, prior_attempts, gated_attempt) =
-            load_run_context(store, run_id, attempt_id)?;
-        let workflow = parse_and_validate_workflow(&run.workflow_yaml)?;
+            load_run_context(store, run_id, &gate.attempt_id)?;
 
+        if run.status == RunStatus::PausedForTakeover
+            || gated_attempt.status == StageAttemptStatus::PausedForTakeover
+        {
+            return Ok(StageAdvanceOutcome {
+                decision: DagDecision::HoldForTakeover,
+                launched_attempt: None,
+                opened_gate: None,
+                arch_report: None,
+                docs_summary: None,
+            });
+        }
+
+        let workflow = parse_and_validate_workflow(&run.workflow_yaml)?;
         let decision = decide_stage_gate_resolution(
             &workflow,
             &gated_attempt.stage_id,
             &prior_attempts,
             approved,
         )?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
 
-        self.apply_decision(
-            store,
-            &project,
-            &requirement,
-            &run,
-            &workflow,
-            &gated_attempt,
-            decision,
-            Vec::new(),
-            None,
-            None,
-        )
-        .await
+        match &decision {
+            DagDecision::AdvanceStage {
+                next_stage_id: target_stage_id,
+                next_attempt_no,
+                reason,
+            }
+            | DagDecision::BacktrackStage {
+                target_stage_id,
+                next_attempt_no,
+                reason,
+            } => {
+                let target_stage = find_stage(&workflow, target_stage_id)?;
+                let persona = resolve_persona_strict(store, &target_stage.persona)?;
+                let next_attempt = StageAttempt {
+                    id: format!("att-{}", Uuid::new_v4().simple()),
+                    run_id: run.id.clone(),
+                    stage_id: target_stage_id.clone(),
+                    attempt_no: *next_attempt_no,
+                    parent_attempt_id: Some(gated_attempt.id.clone()),
+                    transition_reason: Some(reason.clone()),
+                    node_id: self.transport.node_id().clone(),
+                    persona_id: persona.id.clone(),
+                    mux_handle: None,
+                    last_event_offset: 0,
+                    status: StageAttemptStatus::Queued,
+                    verdict: None,
+                    started_at_ms: now_ms,
+                    ended_at_ms: None,
+                };
+
+                store.consume_stage_gate_and_transition(
+                    run_id,
+                    gate_id,
+                    Some(&next_attempt),
+                    now_ms,
+                )?;
+
+                let prompt = format!(
+                    "# Stage: {} (Attempt #{})\nTransition: {}\n\n## Requirement: {}\n\n{}\n",
+                    target_stage_id,
+                    next_attempt_no,
+                    reason,
+                    requirement.title,
+                    requirement.description
+                );
+                let launched = match self
+                    .launch_stage_attempt(
+                        store,
+                        &project,
+                        &requirement,
+                        &run,
+                        &next_attempt,
+                        &persona,
+                        &prompt,
+                    )
+                    .await
+                {
+                    Ok((att, _)) => att,
+                    Err(err) => {
+                        let _ = store.record_attempt_launch_failure(
+                            &run.id,
+                            &next_attempt.id,
+                            chrono::Utc::now().timestamp_millis(),
+                        );
+                        return Err(err);
+                    }
+                };
+
+                Ok(StageAdvanceOutcome {
+                    decision,
+                    launched_attempt: Some(launched),
+                    opened_gate: None,
+                    arch_report: None,
+                    docs_summary: None,
+                })
+            }
+            DagDecision::CompleteRun => {
+                store.consume_stage_gate_and_transition(run_id, gate_id, None, now_ms)?;
+                Ok(StageAdvanceOutcome {
+                    decision,
+                    launched_attempt: None,
+                    opened_gate: None,
+                    arch_report: None,
+                    docs_summary: None,
+                })
+            }
+            other => Err(EngineError::InvalidState(format!(
+                "unexpected gate resolution decision `{other:?}`"
+            ))),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn apply_decision(
+    async fn apply_completion_decision(
         &self,
         store: &FactoryStore,
         project: &Project,
@@ -359,7 +551,9 @@ impl FactoryEngine {
         workflow: &WorkflowSpec,
         parent_attempt: &StageAttempt,
         decision: DagDecision,
-        memory_proposal_ids: Vec<String>,
+        pr_set: Option<&[PrSetEntry]>,
+        artifacts: &[ArtifactRecord],
+        proposals: &[MemoryProposal],
         arch_report: Option<ArchCheckReport>,
         docs_summary: Option<DocsCheckSummary>,
     ) -> EngineResult<StageAdvanceOutcome> {
@@ -374,18 +568,20 @@ impl FactoryEngine {
                 docs_summary,
             }),
             DagDecision::OpenStageGate { stage_id, .. } => {
-                let artifact_ids: Vec<String> = store
+                let mut artifact_ids: Vec<String> = store
                     .list_artifacts()?
                     .into_iter()
                     .filter(|a| a.attempt_id == parent_attempt.id)
                     .map(|a| a.id)
                     .collect();
+                for art in artifacts {
+                    if !artifact_ids.contains(&art.id) {
+                        artifact_ids.push(art.id.clone());
+                    }
+                }
+                let proposal_ids: Vec<String> = proposals.iter().map(|p| p.id.clone()).collect();
                 let gate = GateRecord {
-                    id: format!(
-                        "gate-{}-{}",
-                        stage_id,
-                        &Uuid::new_v4().simple().to_string()[..8]
-                    ),
+                    id: format!("gate-{}", Uuid::new_v4().simple()),
                     run_id: run.id.clone(),
                     attempt_id: parent_attempt.id.clone(),
                     gate_type: GateType::StageApproval,
@@ -393,13 +589,21 @@ impl FactoryEngine {
                     request: GatePayload::StageApproval {
                         stage_id: stage_id.clone(),
                         artifact_ids,
-                        memory_proposal_ids,
+                        memory_proposal_ids: proposal_ids,
                     },
                     response: None,
                     created_at_ms: now_ms,
                     resolved_at_ms: None,
                 };
-                let (record, _) = store.register_gate_and_transition(&gate, now_ms)?;
+                let record = store.transition_completed_attempt_to_gate(
+                    &run.id,
+                    &parent_attempt.id,
+                    &gate,
+                    pr_set,
+                    artifacts,
+                    proposals,
+                    now_ms,
+                )?;
                 Ok(StageAdvanceOutcome {
                     decision,
                     launched_attempt: None,
@@ -419,15 +623,9 @@ impl FactoryEngine {
                 reason,
             } => {
                 let target_stage = find_stage(workflow, target_stage_id)?;
-                let persona = resolve_persona(store, &target_stage.persona)?;
-                let new_attempt_id = format!(
-                    "att-{}-{}-{}",
-                    &Uuid::new_v4().simple().to_string()[..6],
-                    target_stage_id,
-                    next_attempt_no
-                );
+                let persona = resolve_persona_strict(store, &target_stage.persona)?;
                 let next_attempt = StageAttempt {
-                    id: new_attempt_id,
+                    id: format!("att-{}", Uuid::new_v4().simple()),
                     run_id: run.id.clone(),
                     stage_id: target_stage_id.clone(),
                     attempt_no: *next_attempt_no,
@@ -442,11 +640,14 @@ impl FactoryEngine {
                     started_at_ms: now_ms,
                     ended_at_ms: None,
                 };
-                store.upsert_stage_attempt(&next_attempt)?;
-                store.update_run_status(
+
+                store.transition_completed_attempt_to_next(
                     &run.id,
-                    RunStatus::Queued,
-                    Some(target_stage_id),
+                    &parent_attempt.id,
+                    &next_attempt,
+                    pr_set,
+                    artifacts,
+                    proposals,
                     now_ms,
                 )?;
 
@@ -458,7 +659,7 @@ impl FactoryEngine {
                     requirement.title,
                     requirement.description
                 );
-                let (launched, _) = self
+                let launched = match self
                     .launch_stage_attempt(
                         store,
                         project,
@@ -468,7 +669,18 @@ impl FactoryEngine {
                         &persona,
                         &prompt,
                     )
-                    .await?;
+                    .await
+                {
+                    Ok((att, _)) => att,
+                    Err(err) => {
+                        let _ = store.record_attempt_launch_failure(
+                            &run.id,
+                            &next_attempt.id,
+                            chrono::Utc::now().timestamp_millis(),
+                        );
+                        return Err(err);
+                    }
+                };
 
                 Ok(StageAdvanceOutcome {
                     decision,
@@ -478,8 +690,18 @@ impl FactoryEngine {
                     docs_summary,
                 })
             }
-            DagDecision::EscalateRetryExhausted { .. } => {
-                store.update_run_status(&run.id, RunStatus::NeedsIntervention, None, now_ms)?;
+            DagDecision::EscalateRetryExhausted { .. }
+            | DagDecision::EscalateUnroutableBlocker { .. } => {
+                store.transition_completed_attempt_terminal(
+                    &run.id,
+                    &parent_attempt.id,
+                    RunStatus::NeedsIntervention,
+                    RequirementStatus::WaitingForHuman,
+                    pr_set,
+                    artifacts,
+                    proposals,
+                    now_ms,
+                )?;
                 Ok(StageAdvanceOutcome {
                     decision,
                     launched_attempt: None,
@@ -489,7 +711,16 @@ impl FactoryEngine {
                 })
             }
             DagDecision::EscalateNeedsHuman { .. } => {
-                store.update_run_status(&run.id, RunStatus::WaitingForHuman, None, now_ms)?;
+                store.transition_completed_attempt_terminal(
+                    &run.id,
+                    &parent_attempt.id,
+                    RunStatus::WaitingForHuman,
+                    RequirementStatus::WaitingForHuman,
+                    pr_set,
+                    artifacts,
+                    proposals,
+                    now_ms,
+                )?;
                 Ok(StageAdvanceOutcome {
                     decision,
                     launched_attempt: None,
@@ -499,7 +730,16 @@ impl FactoryEngine {
                 })
             }
             DagDecision::CompleteRun => {
-                store.update_run_status(&run.id, RunStatus::Completed, None, now_ms)?;
+                store.transition_completed_attempt_terminal(
+                    &run.id,
+                    &parent_attempt.id,
+                    RunStatus::Completed,
+                    RequirementStatus::Completed,
+                    pr_set,
+                    artifacts,
+                    proposals,
+                    now_ms,
+                )?;
                 Ok(StageAdvanceOutcome {
                     decision,
                     launched_attempt: None,
@@ -522,13 +762,14 @@ impl FactoryEngine {
         persona: &ResolvedPersona,
         stage_prompt: &str,
     ) -> EngineResult<(StageAttempt, String)> {
-        // Compile Layer 0–2 + FTS5 memory slice
+        // P2: Query FTS5 using both requirement title AND description, propagating real store errors.
         let all_docs = store.list_memory_docs()?;
-        let fts_query = sanitize_fts_query(&requirement.title);
+        let combined_query_text = format!("{} {}", requirement.title, requirement.description);
+        let fts_query = sanitize_fts_query(&combined_query_text);
         let fts_hits = if fts_query.is_empty() {
             Vec::new()
         } else {
-            store.search_memory(&fts_query, 5).unwrap_or_default()
+            store.search_memory(&fts_query, 5)?
         };
         let repo_scopes: Vec<ScopeRef> = run
             .workspace
@@ -544,7 +785,6 @@ impl FactoryEngine {
             DEFAULT_MEMORY_SLICE_MAX_CHARS,
         );
 
-        // Build & push content-addressed Execution Bundle (with O(1) hash cache hit)
         let bundle_builder =
             BundleBuilder::new(self.work_root.clone(), self.local_registry_root.clone());
         let published = bundle_builder
@@ -645,33 +885,45 @@ fn load_run_context(
     Ok((project, requirement, run, prior_attempts, attempt))
 }
 
-fn resolve_persona(store: &FactoryStore, persona_id: &str) -> EngineResult<ResolvedPersona> {
-    let personas = store.list_personas()?;
-    personas
-        .iter()
+/// Strictly resolve a Persona by exact ID (no silent fallback to an unrelated persona — P1 #11).
+fn resolve_persona_strict(store: &FactoryStore, persona_id: &str) -> EngineResult<ResolvedPersona> {
+    store
+        .list_personas()?
+        .into_iter()
         .find(|p| p.id == persona_id)
-        .cloned()
-        .or_else(|| personas.into_iter().next())
         .ok_or_else(|| EngineError::NotFound {
             entity: "persona",
             id: persona_id.to_string(),
         })
 }
 
-fn load_optional_topology(project: &Project) -> Option<TopologyConfig> {
-    let repo = MemoryRepository::open(&project.memory_root).ok()?;
-    TopologyConfig::load_from_repo(&repo, &project.slug)
-        .ok()
-        .flatten()
+/// Load Layer 1 `topology.yaml`, preserving legitimate absence (`Ok(None)`) while propagating
+/// malformed YAML, cyclic dependencies, symlink rejections, and I/O errors (P1 #8).
+fn load_optional_topology(project: &Project) -> EngineResult<Option<TopologyConfig>> {
+    if project.memory_root.trim().is_empty() {
+        return Ok(None);
+    }
+    let root_path = std::path::Path::new(&project.memory_root);
+    if !root_path.exists() {
+        return Ok(None);
+    }
+    let repo = MemoryRepository::open(root_path)?;
+    Ok(TopologyConfig::load_from_repo(&repo, &project.slug)?)
 }
 
-fn sanitize_fts_query(title: &str) -> String {
-    title
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|tok| tok.len() >= 3)
-        .take(6)
-        .collect::<Vec<_>>()
-        .join(" OR ")
+fn sanitize_fts_query(text: &str) -> String {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut terms = Vec::new();
+    for tok in text.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let lower = tok.to_ascii_lowercase();
+        if lower.len() >= 3 && seen.insert(lower.clone()) {
+            terms.push(lower);
+            if terms.len() >= 8 {
+                break;
+            }
+        }
+    }
+    terms.join(" OR ")
 }
 
 fn slugify_short(input: &str) -> String {

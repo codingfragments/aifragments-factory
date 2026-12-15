@@ -48,6 +48,9 @@ pub enum EngineError {
     #[error("invalid bundle resource `{path}`: {reason}")]
     InvalidBundleResource { path: String, reason: String },
 
+    #[error("immutable bundle integrity conflict at `{path}`: {reason}")]
+    BundleIntegrityConflict { path: String, reason: String },
+
     #[error("not found: {entity} `{id}`")]
     NotFound { entity: &'static str, id: String },
 

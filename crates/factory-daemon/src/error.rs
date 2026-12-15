@@ -51,7 +51,8 @@ impl IntoResponse for ApiError {
             Self::Store(
                 StoreError::GateConflict { .. }
                 | StoreError::GateAlreadyClosed { .. }
-                | StoreError::StaleOffset { .. },
+                | StoreError::StaleOffset { .. }
+                | StoreError::TransitionConflict(_),
             ) => (StatusCode::CONFLICT, "conflict"),
             Self::Store(
                 StoreError::WorkspaceInvalid(_)

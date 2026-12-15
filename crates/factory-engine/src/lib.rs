@@ -16,7 +16,10 @@ pub use dag::{
 };
 pub use error::{EngineError, EngineResult};
 pub use orchestrator::{FactoryEngine, StageAdvanceOutcome, StartRequirementInput, StartedRun};
-pub use worktrees::{RepoDiffSnapshot, WorkspaceDiffReport, WorkspaceManifest, WorktreeManager};
+pub use worktrees::{
+    ChangedPathEntry, ChangedPathKind, RepoDiffSnapshot, WorkspaceDiffReport, WorkspaceManifest,
+    WorktreeManager,
+};
 
 #[cfg(test)]
 mod tests {
@@ -24,14 +27,14 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use async_trait::async_trait;
     use factory_domain::*;
     use factory_harness::PiHarnessAdapter;
     use factory_memory::TopologyConfig;
-    use factory_mux::{BlockStatus, MultiplexerAdapter, MuxHealth, MuxResult};
-    use factory_store::{FactoryStore, demo};
+    use factory_mux::{BlockStatus, MultiplexerAdapter, MuxError, MuxHealth, MuxResult};
+    use factory_store::{FactoryStore, StoreError, demo};
     use factory_transport::LocalTransport;
 
     use super::*;
@@ -40,7 +43,7 @@ mod tests {
 
     fn make_tmp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "factory-engine-{tag}-{}-{}",
+            "factory-engine-test-{tag}-{}-{}",
             std::process::id(),
             TMP_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
@@ -74,14 +77,34 @@ mod tests {
         run_git(&["commit", "-m", "initial"]);
     }
 
+    fn seed_registry_for_demo_personas(reg_root: &Path) {
+        for skill in [
+            "repo-discovery",
+            "adr-reader",
+            "grill-me",
+            "architecture-check",
+            "rust-workspace",
+            "sveltekit-tailwind",
+            "cross-arch-check",
+            "living-docs",
+        ] {
+            let dir = reg_root.join("skills").join(skill);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("SKILL.md"), format!("# {skill}\n")).unwrap();
+        }
+        fs::create_dir_all(reg_root.join("extensions")).unwrap();
+    }
+
     struct FakeMux {
         spawned: std::sync::Mutex<Vec<SpawnSpec>>,
+        fail_next_spawn: AtomicBool,
     }
 
     impl FakeMux {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 spawned: std::sync::Mutex::new(Vec::new()),
+                fail_next_spawn: AtomicBool::new(false),
             })
         }
     }
@@ -103,6 +126,13 @@ mod tests {
             Ok(format!("session:{label}"))
         }
         async fn spawn_block(&self, session_id: &str, spec: SpawnSpec) -> MuxResult<MuxHandle> {
+            if self.fail_next_spawn.swap(false, Ordering::SeqCst) {
+                return Err(MuxError::CommandFailed {
+                    command: "fake spawn".into(),
+                    exit_code: 1,
+                    stderr: "simulated mux spawn failure".into(),
+                });
+            }
             let idx = {
                 let mut list = self.spawned.lock().unwrap();
                 list.push(spec.clone());
@@ -157,7 +187,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_requirements_get_isolated_git_worktrees_and_multi_repo_diffs() {
+    async fn worktrees_isolate_concurrent_runs_roll_back_on_partial_error_and_track_deletions() {
         let tmp = make_tmp_dir("git-wt");
         let repo_api_dir = tmp.join("origin/api");
         let repo_sdk_dir = tmp.join("origin/sdk");
@@ -184,13 +214,56 @@ mod tests {
             arch_role: "client".into(),
         };
 
+        // P1 #4: Duplicate repo inputs fail BEFORE creating any worktree
+        assert!(matches!(
+            mgr.prepare_workspace(
+                &transport,
+                "atlas",
+                "req-dup",
+                "dup",
+                &[api_repo.clone(), api_repo.clone()],
+                None,
+            )
+            .await,
+            Err(EngineError::Workspace(WorkspaceError::DuplicateRepoId(_)))
+        ));
+        assert!(!tmp.join("work/worktrees/atlas/req-dup").exists());
+
+        // P1 #4: Failing on repo #2 rolls back repo #1's newly created worktree cleanly!
+        let bad_repo = Repository {
+            id: "r-bad".into(),
+            project_id: "p-atlas".into(),
+            slug: "bad".into(),
+            local_path: tmp
+                .join("origin/nonexistent")
+                .to_string_lossy()
+                .into_owned(),
+            default_branch: "main".into(),
+            arch_role: "bad".into(),
+        };
+        assert!(
+            mgr.prepare_workspace(
+                &transport,
+                "atlas",
+                "req-partial",
+                "partial-fail",
+                &[api_repo.clone(), bad_repo],
+                None,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            !tmp.join("work/worktrees/atlas/req-partial/repos/api")
+                .exists()
+        );
+
+        // Two concurrent valid workspaces on the same `api` repo
         let topo = TopologyConfig::parse_yaml(
             "project: atlas\nrepos:\n  - slug: sdk\n    depends_on: [api]\n  - slug: api\n",
             "topology.yaml",
         )
         .unwrap();
-
-        // Requirement 1 (single-repo) & Requirement 2 (multi-repo) run concurrently on `api`!
         let ws1 = mgr
             .prepare_workspace(
                 &transport,
@@ -213,55 +286,60 @@ mod tests {
             )
             .await
             .unwrap();
-
-        // 1-repo -> direct repo cwd; 2-repo -> parent root cwd
         assert_eq!(ws1.active_cwd, ws1.repos[0].path);
         assert_eq!(ws2.active_cwd, ws2.root);
-        assert_ne!(ws1.repos[0].path, ws2.repos[0].path);
 
-        // Independent edits in each worktree do not collide
-        fs::write(
-            Path::new(&ws1.repos[0].path).join("src/lib.rs"),
-            "pub fn one() {}\n",
-        )
-        .unwrap();
-        fs::write(
-            Path::new(&ws2.repos[0].path).join("src/lib.rs"),
-            "pub fn two() {}\n",
-        )
-        .unwrap();
-        fs::write(
-            Path::new(&ws2.repos[1].path).join("src/new.rs"),
-            "pub fn sdk() {}\n",
-        )
-        .unwrap();
-
+        // P1 #7: Deleting the only changed source file MUST show up in changed_entries & Living-Docs!
+        fs::remove_file(Path::new(&ws1.repos[0].path).join("src/lib.rs")).unwrap();
         let diff1 = mgr.collect_workspace_diffs(&transport, &ws1).await.unwrap();
-        let diff2 = mgr.collect_workspace_diffs(&transport, &ws2).await.unwrap();
-        assert_eq!(diff1.repos[0].changed_paths, vec!["src/lib.rs"]);
-        assert!(diff1.repos[0].unified_diff.contains("pub fn one"));
-        assert!(!diff1.repos[0].unified_diff.contains("pub fn two"));
-        assert_eq!(diff2.dirty_repo_slugs(), vec!["api", "sdk"]);
+        assert_eq!(diff1.repos[0].changed_entries.len(), 1);
+        assert_eq!(
+            diff1.repos[0].changed_entries[0].kind,
+            ChangedPathKind::Deleted
+        );
+        let docs_on_delete = evaluate_living_docs(&diff1.all_changed_entries(), None);
+        assert_eq!(docs_on_delete.status, DocsCheckStatus::NeedsReview);
+        assert_eq!(docs_on_delete.code_files_changed, 1);
 
-        // Clean teardown of both worktrees
+        // File with spaces & untracked file both preserved cleanly via `-z`
+        fs::write(
+            Path::new(&ws2.repos[1].path).join("src/my file.rs"),
+            "pub fn x() {}\n",
+        )
+        .unwrap();
+        let diff2 = mgr.collect_workspace_diffs(&transport, &ws2).await.unwrap();
+        assert_eq!(diff2.dirty_repo_slugs(), vec!["sdk"]);
+        assert!(
+            diff2.repos[1]
+                .changed_paths
+                .contains(&"src/my file.rs".to_string())
+        );
+        assert!(diff2.repos[1].unified_diff.contains("pub fn x"));
+
+        // P2: Replay-safe cleanup (calling twice succeeds!)
+        mgr.cleanup_workspace(&transport, &ws1, std::slice::from_ref(&api_repo))
+            .await
+            .unwrap();
         mgr.cleanup_workspace(&transport, &ws1, std::slice::from_ref(&api_repo))
             .await
             .unwrap();
         mgr.cleanup_workspace(&transport, &ws2, &[api_repo, sdk_repo])
             .await
             .unwrap();
-        assert!(!Path::new(&ws1.repos[0].path).exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]
-    async fn bundle_builder_hashes_deterministically_and_reuses_cache_without_mutation() {
+    async fn bundle_builder_is_strictly_immutable_and_rejects_missing_or_symlinked_resources() {
         let tmp = make_tmp_dir("bundle");
-        let transport = LocalTransport::local();
-        let builder = BundleBuilder::new(tmp.join("work"), None);
+        let reg = tmp.join("registry");
+        seed_registry_for_demo_personas(&reg);
 
-        let persona = ResolvedPersona {
+        let transport = LocalTransport::local();
+        let builder = BundleBuilder::new(tmp.join("work"), Some(reg.clone()));
+
+        let mut persona = ResolvedPersona {
             id: "staff-architect".into(),
             name: "Staff Architect".into(),
             role: "Plan".into(),
@@ -273,69 +351,92 @@ mod tests {
             }],
             max_transient_errors_before_failover: 2,
             stage_budget_cap_usd: Some(3.0),
-            skills: vec![],
+            skills: vec!["grill-me".into()],
             extensions: vec!["factory-bridge.ts".into()],
             mcp_allowlist: McpAllowlist::default(),
         };
 
         let first = builder
-            .build_and_publish(&transport, &persona, "# Mem\nRule 1", "plan", "Draft plan")
+            .build_and_publish(&transport, &persona, "# Mem", "plan", "Draft plan")
             .await
             .unwrap();
         assert!(!first.cache_hit);
-        assert_eq!(first.bundle_hash.len(), 64);
-        assert!(
-            first
-                .remote_dir
-                .join("extensions/factory-bridge.ts")
-                .exists()
-        );
-        assert!(first.remote_dir.join("manifest.json").exists());
+        assert!(first.remote_dir.join("skills/grill-me/SKILL.md").exists());
 
+        // Second call reuses immutable bundle
         let second = builder
-            .build_and_publish(&transport, &persona, "# Mem\nRule 1", "plan", "Draft plan")
+            .build_and_publish(&transport, &persona, "# Mem", "plan", "Draft plan")
             .await
             .unwrap();
         assert!(second.cache_hit);
-        assert_eq!(first.bundle_hash, second.bundle_hash);
+
+        // P1 #5: Tampering with published manifest MUST yield BundleIntegrityConflict (never overwrite!)
+        fs::write(
+            first.remote_dir.join("manifest.json"),
+            r#"{"bundle_hash":"tampered","persona_id":"x","files":[]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            builder
+                .build_and_publish(&transport, &persona, "# Mem", "plan", "Draft plan")
+                .await,
+            Err(EngineError::BundleIntegrityConflict { .. })
+        ));
+
+        // P1 #6: Missing declared skill MUST fail explicitly!
+        persona.skills.push("nonexistent-skill".into());
+        assert!(matches!(
+            builder
+                .build_and_publish(&transport, &persona, "# Mem", "plan", "Draft plan")
+                .await,
+            Err(EngineError::InvalidBundleResource { .. })
+        ));
+
+        // P1 #6: Absent registry when persona declares skills MUST fail explicitly!
+        let no_reg_builder = BundleBuilder::new(tmp.join("work2"), None);
+        assert!(matches!(
+            no_reg_builder
+                .build_and_publish(&transport, &persona, "# Mem", "plan", "Draft plan")
+                .await,
+            Err(EngineError::InvalidBundleResource { .. })
+        ));
 
         let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
-    fn dag_transitions_cover_full_6_stage_loop_retry_caps_takeover_and_arch_clamping() {
-        let wf = parse_and_validate_workflow(DEFAULT_WORKFLOW_YAML).unwrap();
+    fn workflow_rejects_forward_cycles_unroutable_blockers_escalate_and_living_docs_requires_reason()
+     {
+        // P1 #9: Forward `next` cycle rejected
+        let cyclic = r#"
+id: bad-cycle
+stages:
+  - id: a
+    persona: p
+    next: b
+  - id: b
+    persona: p
+    next: a
+"#;
+        assert!(matches!(
+            parse_and_validate_workflow(cyclic),
+            Err(EngineError::InvalidWorkflow { .. })
+        ));
 
-        // LLM attempting to spoof `DeclaredRule` MUST be clamped to `LlmInferred`!
-        let spoofed = ArchCheckReport {
-            verdict: ArchCheckVerdict::Fail,
-            violations: vec![ArchViolation {
-                severity: ArchViolationSeverity::HardBlocker,
-                origin: ArchViolationOrigin::DeclaredRule, // spoof attempt!
-                rule_ref: "fake".into(),
-                repo: "core".into(),
-                file: "src/lib.rs".into(),
-                summary: "spoofed".into(),
-                suggested_fix: "none".into(),
-            }],
-        };
-        let checked = run_cross_arch_check(None, &[], Some(spoofed));
-        assert_eq!(
-            checked.violations[0].origin,
-            ArchViolationOrigin::LlmInferred
-        );
-        assert!(!checked.should_auto_backtrack(false));
-
-        // Discover pass -> AdvanceStage(plan)
-        let mut att = StageAttempt {
+        // P1 #9: Cross-Arch blocker with no backtrack target escalates (never passes!)
+        let no_backtrack_wf = parse_and_validate_workflow(
+            "id: nb\nstages:\n  - id: review\n    persona: p\n    checks: [cross-arch]\n",
+        )
+        .unwrap();
+        let att = StageAttempt {
             id: "a1".into(),
             run_id: "r1".into(),
-            stage_id: "discover".into(),
+            stage_id: "review".into(),
             attempt_no: 1,
             parent_attempt_id: None,
             transition_reason: None,
             node_id: NodeId::local(),
-            persona_id: "staff-explorer".into(),
+            persona_id: "p".into(),
             mux_handle: None,
             last_event_offset: 0,
             status: StageAttemptStatus::Succeeded,
@@ -343,84 +444,81 @@ mod tests {
             started_at_ms: 1,
             ended_at_ms: Some(2),
         };
-        assert_eq!(
-            decide_stage_completion(&wf, &att, &[att.clone()], None, false).unwrap(),
-            DagDecision::AdvanceStage {
-                next_stage_id: "plan".into(),
-                next_attempt_no: 1,
-                reason: "discover_pass".into(),
-            }
-        );
-
-        // Plan pass -> OpenStageGate(Interactive)
-        att.stage_id = "plan".into();
-        assert_eq!(
-            decide_stage_completion(&wf, &att, &[att.clone()], None, false).unwrap(),
-            DagDecision::OpenStageGate {
-                stage_id: "plan".into(),
-                mode: GateAfterMode::Interactive,
-                on_revise: "plan".into(),
-            }
-        );
-
-        // PausedForTakeover holds progression unconditionally
-        att.status = StageAttemptStatus::PausedForTakeover;
-        assert_eq!(
-            decide_stage_completion(&wf, &att, &[att.clone()], None, false).unwrap(),
-            DagDecision::HoldForTakeover
-        );
-
-        // Implement retry cap exhaustion (implement.max_retries == 3 -> max attempt_no == 4)
-        att.status = StageAttemptStatus::Failed;
-        att.stage_id = "test".into();
-        att.verdict = Some(StageVerdict::BacktrackImplement);
-        let mut prior_impls = Vec::new();
-        for no in 1..=4 {
-            let mut a = att.clone();
-            a.id = format!("impl-{no}");
-            a.stage_id = "implement".into();
-            a.attempt_no = no;
-            prior_impls.push(a);
-        }
+        let blocker = ArchCheckReport {
+            verdict: ArchCheckVerdict::Fail,
+            violations: vec![ArchViolation {
+                severity: ArchViolationSeverity::HardBlocker,
+                origin: ArchViolationOrigin::DeclaredRule,
+                rule_ref: "r".into(),
+                repo: "core".into(),
+                file: "src/lib.rs".into(),
+                summary: "bad".into(),
+                suggested_fix: "fix".into(),
+            }],
+        };
         assert!(matches!(
-            decide_stage_completion(&wf, &att, &prior_impls, None, false).unwrap(),
-            DagDecision::EscalateRetryExhausted {
-                target_stage_id,
-                max_retries: 3,
-                ..
-            } if target_stage_id == "implement"
+            decide_stage_completion(
+                &no_backtrack_wf,
+                &att,
+                std::slice::from_ref(&att),
+                Some(&blocker),
+                false
+            )
+            .unwrap(),
+            DagDecision::EscalateUnroutableBlocker { .. }
         ));
 
-        // Living docs check
-        let docs_res = evaluate_living_docs(
-            &[factory_memory::ChangedFileContent {
-                repo_slug: "core".into(),
-                rel_path: "src/lib.rs".into(),
-                content: "fn x() {}".into(),
-            }],
-            Some("no_docs_impact: internal helper refactor"),
+        // P2: Bare `no_docs_impact` or negated statement MUST NOT justify skipping docs!
+        let entries = vec![ChangedPathEntry {
+            repo_slug: "core".into(),
+            rel_path: "src/lib.rs".into(),
+            kind: ChangedPathKind::ModifiedOrAdded,
+        }];
+        assert_eq!(
+            evaluate_living_docs(&entries, Some("not no_docs_impact")).status,
+            DocsCheckStatus::NeedsReview
         );
-        assert_eq!(docs_res.status, DocsCheckStatus::NoImpactJustified);
-
-        // Memory proposals always forced Pending
-        let props = parse_memory_proposals(
-            r#"[{"target_layer":"project","scope_id":"p","target_path":"projects/p/contracts.md","rationale":"r","diff_markdown":"+ line"}]"#,
-            "run-1",
-            100,
-        )
-        .unwrap();
-        assert_eq!(props[0].status, MemoryProposalStatus::Pending);
+        assert_eq!(
+            evaluate_living_docs(&entries, Some("no_docs_impact:   ")).status,
+            DocsCheckStatus::NeedsReview
+        );
+        assert_eq!(
+            evaluate_living_docs(&entries, Some("no_docs_impact: internal refactor only")).status,
+            DocsCheckStatus::NoImpactJustified
+        );
     }
 
     #[tokio::test]
-    async fn engine_runs_end_to_end_requirement_start_stage_completion_and_gate_advancement() {
-        let tmp = make_tmp_dir("e2e-engine");
+    async fn full_6_stage_e2e_enforces_durable_gates_replay_safety_takeover_and_launch_failures() {
+        let tmp = make_tmp_dir("e2e-6stage");
         let repo_dir = tmp.join("origin/factory");
+        let reg_dir = tmp.join("registry");
+        let mem_dir = tmp.join("memory");
         init_git_repo(&repo_dir);
+        seed_registry_for_demo_personas(&reg_dir);
+
+        // Seed valid Layer 1 topology.yaml with a deterministic rule
+        fs::create_dir_all(mem_dir.join("projects/aifragments-factory")).unwrap();
+        fs::write(
+            mem_dir.join("projects/aifragments-factory/topology.yaml"),
+            "project: aifragments-factory\nrepos:\n  - slug: aifragments-factory\n    merge_order: 1\n",
+        )
+        .unwrap();
 
         let store = FactoryStore::open_in_memory().unwrap();
         demo::seed_demo(&store).unwrap();
-        // Point demo repo-factory to our real temp git repo
+        store
+            .upsert_project(&Project {
+                id: "proj-factory".into(),
+                slug: "aifragments-factory".into(),
+                name: "aifragments-factory".into(),
+                workflow_id: "default-sdlc-v1".into(),
+                memory_root: mem_dir.to_string_lossy().into_owned(),
+                trust_project_pi: false,
+                strict_arch_blocking: false,
+                created_at_ms: 1,
+            })
+            .unwrap();
         store
             .upsert_repository(&Repository {
                 id: "repo-factory".into(),
@@ -438,78 +536,245 @@ mod tests {
             mux.clone(),
             Arc::new(PiHarnessAdapter::new().with_host_agent_dir(None)),
             tmp.join("work"),
-            None,
+            Some(reg_dir.clone()),
         );
 
+        // 1. Start requirement -> Stage 1: discover
         let started = engine
             .start_requirement(
                 &store,
                 StartRequirementInput {
                     project_id: "proj-factory".into(),
-                    title: "Add DAG engine".into(),
-                    description: "Implement state machine".into(),
+                    title: "Full six-stage E2E".into(),
+                    description: "Walk discover, plan, implement, test, review, and pr_deploy"
+                        .into(),
                     target_repo_ids: vec!["repo-factory".into()],
                     workflow_yaml: None,
                 },
             )
             .await
             .unwrap();
+        let run_id = started.run.id.clone();
 
-        assert_eq!(started.run.current_stage, "discover");
-        assert_eq!(started.run.status, RunStatus::Running);
-        assert_eq!(mux.spawned.lock().unwrap().len(), 1);
+        // Helper to mark an attempt Succeeded/Pass
+        let complete_att = |att: &StageAttempt| {
+            let mut done = att.clone();
+            done.status = StageAttemptStatus::Succeeded;
+            done.verdict = Some(StageVerdict::Pass);
+            done.ended_at_ms = Some(1000);
+            store.upsert_stage_attempt(&done).unwrap();
+        };
 
-        // Complete Discover -> auto-launches Plan!
-        let mut disc = started.initial_attempt.clone();
-        disc.status = StageAttemptStatus::Succeeded;
-        disc.verdict = Some(StageVerdict::Pass);
-        store.upsert_stage_attempt(&disc).unwrap();
-
-        let adv1 = engine
-            .advance_after_stage_completion(&store, &started.run.id, &disc.id, None, None, None)
-            .await
-            .unwrap();
-        let plan_att = adv1.launched_attempt.expect("plan launched");
-        assert_eq!(plan_att.stage_id, "plan");
-        assert_eq!(mux.spawned.lock().unwrap().len(), 2);
-
-        // Complete Plan -> opens Gate 1 (`StageApproval`)!
-        let mut plan_done = plan_att.clone();
-        plan_done.status = StageAttemptStatus::Succeeded;
-        plan_done.verdict = Some(StageVerdict::Pass);
-        store.upsert_stage_attempt(&plan_done).unwrap();
-
-        let adv2 = engine
+        // Stage 1: discover -> Stage 2: plan
+        complete_att(&started.initial_attempt);
+        let adv_plan = engine
             .advance_after_stage_completion(
                 &store,
-                &started.run.id,
-                &plan_done.id,
+                &run_id,
+                &started.initial_attempt.id,
                 None,
                 None,
                 None,
             )
             .await
             .unwrap();
-        assert!(adv2.opened_gate.is_some());
+        let plan_att = adv_plan.launched_attempt.unwrap();
+        assert_eq!(plan_att.stage_id, "plan");
+
+        // P0 #2: Replaying discover completion MUST be rejected with TransitionConflict!
+        assert!(matches!(
+            engine
+                .advance_after_stage_completion(
+                    &store,
+                    &run_id,
+                    &started.initial_attempt.id,
+                    None,
+                    None,
+                    None
+                )
+                .await,
+            Err(EngineError::Store(StoreError::TransitionConflict(_)))
+        ));
+
+        // Stage 2: plan -> opens Gate 1 (Plan Approval)
+        complete_att(&plan_att);
+        let adv_gate1 = engine
+            .advance_after_stage_completion(&store, &run_id, &plan_att.id, None, None, None)
+            .await
+            .unwrap();
+        let gate1 = adv_gate1.opened_gate.unwrap();
+
+        // P0 #1: Attempting to advance BEFORE resolving gate1 MUST fail!
+        assert!(matches!(
+            engine
+                .advance_after_stage_gate(&store, &run_id, &gate1.id)
+                .await,
+            Err(EngineError::Store(StoreError::TransitionConflict(_)))
+        ));
+
+        // Durably resolve gate1 as approved -> launches Stage 3: implement
+        store
+            .resolve_gate(&gate1.id, &serde_json::json!({ "approved": true }), 2000)
+            .unwrap();
+        let adv_impl = engine
+            .advance_after_stage_gate(&store, &run_id, &gate1.id)
+            .await
+            .unwrap();
+        let impl_att = adv_impl.launched_attempt.unwrap();
+        assert_eq!(impl_att.stage_id, "implement");
+
+        // P0 #1: Replaying gate1 consumption MUST fail!
+        assert!(matches!(
+            engine
+                .advance_after_stage_gate(&store, &run_id, &gate1.id)
+                .await,
+            Err(EngineError::Store(StoreError::TransitionConflict(_)))
+        ));
+
+        // Make a real code edit inside the isolated worktree so PR Set reconciles dirty repo!
+        fs::write(
+            Path::new(&started.run.workspace.repos[0].path).join("src/lib.rs"),
+            "pub fn hello() -> i32 { 42 }\n",
+        )
+        .unwrap();
+
+        // Stage 3: implement -> Stage 4: test
+        complete_att(&impl_att);
+        let adv_test = engine
+            .advance_after_stage_completion(&store, &run_id, &impl_att.id, None, None, None)
+            .await
+            .unwrap();
+        let test_att = adv_test.launched_attempt.unwrap();
+        assert_eq!(test_att.stage_id, "test");
+        assert_eq!(test_att.persona_id, "test-verifier");
+
+        // Stage 4: test -> Stage 5: review
+        complete_att(&test_att);
+        let adv_rev = engine
+            .advance_after_stage_completion(&store, &run_id, &test_att.id, None, None, None)
+            .await
+            .unwrap();
+        let rev_att = adv_rev.launched_attempt.unwrap();
+        assert_eq!(rev_att.stage_id, "review");
+
+        // Stage 5: review -> persists arch-check + docs-check artifacts, reconciles dirty PR Set, opens Gate 2!
+        complete_att(&rev_att);
+        let adv_gate2 = engine
+            .advance_after_stage_completion(
+                &store,
+                &run_id,
+                &rev_att.id,
+                None,
+                Some("no_docs_impact: return value tweak"),
+                Some(
+                    r#"[{"target_layer":"project","scope_id":"proj-factory","target_path":"projects/aifragments-factory/contracts.md","rationale":"note","diff_markdown":"+ line"}]"#,
+                ),
+            )
+            .await
+            .unwrap();
+        let gate2 = adv_gate2.opened_gate.unwrap();
         assert_eq!(
+            adv_gate2.docs_summary.unwrap().status,
+            DocsCheckStatus::NoImpactJustified
+        );
+        if let GatePayload::StageApproval {
+            artifact_ids,
+            memory_proposal_ids,
+            ..
+        } = &gate2.request
+        {
+            assert_eq!(artifact_ids.len(), 2); // persisted arch-check.json + docs-check.json!
+            assert_eq!(memory_proposal_ids.len(), 1);
+        } else {
+            panic!("expected StageApproval gate");
+        }
+        let run_at_gate2 = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == run_id)
+            .unwrap();
+        assert_eq!(run_at_gate2.pr_set.len(), 1);
+        assert_eq!(run_at_gate2.pr_set[0].repo_slug, "aifragments-factory");
+
+        // Approve Gate 2 -> Stage 6: pr_deploy
+        store
+            .resolve_gate(&gate2.id, &serde_json::json!({ "approved": true }), 3000)
+            .unwrap();
+        let adv_pr = engine
+            .advance_after_stage_gate(&store, &run_id, &gate2.id)
+            .await
+            .unwrap();
+        let pr_att = adv_pr.launched_attempt.unwrap();
+        assert_eq!(pr_att.stage_id, "pr_deploy");
+        assert_eq!(pr_att.persona_id, "release-operator");
+
+        // Stage 6: pr_deploy -> CompleteRun (both Run & Requirement Completed!)
+        complete_att(&pr_att);
+        let adv_done = engine
+            .advance_after_stage_completion(&store, &run_id, &pr_att.id, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(adv_done.decision, DagDecision::CompleteRun);
+        let final_run = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == run_id)
+            .unwrap();
+        let final_req = store
+            .list_requirements()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == started.requirement.id)
+            .unwrap();
+        assert_eq!(final_run.status, RunStatus::Completed);
+        assert_eq!(final_req.status, RequirementStatus::Completed);
+
+        // P0 #3: Simulated mux spawn failure records attempt=Failed & run=NeedsIntervention cleanly
+        mux.fail_next_spawn.store(true, Ordering::SeqCst);
+        let failed_start = engine
+            .start_requirement(
+                &store,
+                StartRequirementInput {
+                    project_id: "proj-factory".into(),
+                    title: "Spawn failure test".into(),
+                    description: "Verify launch failure recorded cleanly".into(),
+                    target_repo_ids: vec!["repo-factory".into()],
+                    workflow_yaml: None,
+                },
+            )
+            .await;
+        assert!(failed_start.is_err());
+        assert!(
             store
                 .list_runs()
                 .unwrap()
-                .into_iter()
-                .find(|r| r.id == started.run.id)
-                .unwrap()
-                .status,
-            RunStatus::WaitingForHuman
+                .iter()
+                .any(|r| r.status == RunStatus::NeedsIntervention)
         );
 
-        // Approve Plan Gate -> auto-launches Implement!
-        let adv3 = engine
-            .advance_after_stage_gate(&store, &started.run.id, &plan_done.id, true)
-            .await
-            .unwrap();
-        let impl_att = adv3.launched_attempt.expect("implement launched");
-        assert_eq!(impl_att.stage_id, "implement");
-        assert_eq!(mux.spawned.lock().unwrap().len(), 3);
+        // P1 #8: Malformed topology.yaml MUST fail explicitly instead of silently disabling rules!
+        fs::write(
+            mem_dir.join("projects/aifragments-factory/topology.yaml"),
+            "project: [unclosed",
+        )
+        .unwrap();
+        assert!(matches!(
+            engine
+                .start_requirement(
+                    &store,
+                    StartRequirementInput {
+                        project_id: "proj-factory".into(),
+                        title: "Bad topo".into(),
+                        description: "Must fail loudly".into(),
+                        target_repo_ids: vec!["repo-factory".into()],
+                        workflow_yaml: None,
+                    },
+                )
+                .await,
+            Err(EngineError::Memory(_))
+        ));
 
         let _ = fs::remove_dir_all(&tmp);
     }

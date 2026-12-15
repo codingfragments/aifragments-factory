@@ -23,6 +23,7 @@ pub struct EventLifecycleTransition {
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../migrations/0001_initial.sql")),
     (2, include_str!("../migrations/0002_gate_delivery.sql")),
+    (3, include_str!("../migrations/0003_engine_transitions.sql")),
 ];
 
 /// Maximum result count accepted by `search_memory` (prevents signed `i64` overflow to `-1`).
@@ -780,6 +781,571 @@ impl FactoryStore {
             });
         }
         Ok(out)
+    }
+
+    /// Atomically insert a brand-new `Requirement`, `Run` (`Queued`), and initial `StageAttempt` (`Queued`)
+    /// using insert-only SQL so colliding IDs never overwrite another run (P0 #3 & P1 #12).
+    pub fn create_requirement_run_intent(
+        &self,
+        requirement: &Requirement,
+        run: &Run,
+        initial_attempt: &StageAttempt,
+    ) -> StoreResult<()> {
+        run.workspace.validate()?;
+        let offset = validate_safe_offset(initial_attempt.last_event_offset)?;
+        let req_repos = serde_json::to_string(&requirement.target_repo_ids)?;
+        let req_status = encode_enum(&requirement.status)?;
+        let run_status = encode_enum(&run.status)?;
+        let ws_json = serde_json::to_string(&run.workspace)?;
+        let pr_set_json = serde_json::to_string(&run.pr_set)?;
+        let mux_json = initial_attempt
+            .mux_handle
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let att_status = encode_enum(&initial_attempt.status)?;
+        let verdict = initial_attempt
+            .verdict
+            .as_ref()
+            .map(encode_enum)
+            .transpose()?;
+
+        self.with_write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO requirements (id, project_id, slug, title, description, target_repos_json, status, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    requirement.id,
+                    requirement.project_id,
+                    requirement.slug,
+                    requirement.title,
+                    requirement.description,
+                    req_repos,
+                    req_status,
+                    requirement.created_at_ms,
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO runs (id, requirement_id, workflow_id, workflow_yaml, status, current_stage, workspace_json, pr_set_json, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    run.id,
+                    run.requirement_id,
+                    run.workflow_id,
+                    run.workflow_yaml,
+                    run_status,
+                    run.current_stage,
+                    ws_json,
+                    pr_set_json,
+                    run.created_at_ms,
+                    run.updated_at_ms,
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO stage_attempts (
+                    id, run_id, stage_id, attempt_no, parent_attempt_id, transition_reason,
+                    node_id, persona_id, mux_handle_json, last_event_offset, status, verdict,
+                    started_at_ms, ended_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![
+                    initial_attempt.id,
+                    initial_attempt.run_id,
+                    initial_attempt.stage_id,
+                    initial_attempt.attempt_no,
+                    initial_attempt.parent_attempt_id,
+                    initial_attempt.transition_reason,
+                    initial_attempt.node_id.as_str(),
+                    initial_attempt.persona_id,
+                    mux_json,
+                    offset,
+                    att_status,
+                    verdict,
+                    initial_attempt.started_at_ms,
+                    initial_attempt.ended_at_ms,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Record a launch failure atomically if bundle/harness/mux fails before finalization (P0 #3).
+    pub fn record_attempt_launch_failure(
+        &self,
+        run_id: &str,
+        attempt_id: &str,
+        failed_at_ms: i64,
+    ) -> StoreResult<()> {
+        let failed_att = encode_enum(&StageAttemptStatus::Failed)?;
+        let failed_run = encode_enum(&RunStatus::NeedsIntervention)?;
+        self.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE stage_attempts
+                 SET status = CASE WHEN status = 'queued' THEN ?1 ELSE status END,
+                     ended_at_ms = COALESCE(ended_at_ms, ?2)
+                 WHERE id = ?3 AND run_id = ?4",
+                params![failed_att, failed_at_ms, attempt_id, run_id],
+            )?;
+            tx.execute(
+                "UPDATE runs
+                 SET status = CASE WHEN status = 'queued' THEN ?1 ELSE status END,
+                     updated_at_ms = ?2
+                 WHERE id = ?3",
+                params![failed_run, failed_at_ms, run_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Insert-only / decision-preserving memory proposal registration (P1 #10).
+    /// Never overwrites an existing proposal's human decision (`Accepted`/`Rejected`) or another run's proposal.
+    pub fn register_memory_proposal_idempotent(
+        &self,
+        proposal: &MemoryProposal,
+    ) -> StoreResult<MemoryProposal> {
+        let layer = encode_enum(&proposal.target_layer)?;
+        let status = encode_enum(&proposal.status)?;
+        struct ExistingProposalRow {
+            run_id: String,
+            layer: String,
+            scope_id: String,
+            target_path: String,
+            rationale: String,
+            diff_markdown: String,
+            status: String,
+            created_at_ms: i64,
+        }
+        self.with_write_tx(|tx| {
+            let existing: Option<ExistingProposalRow> = tx
+                .query_row(
+                    "SELECT run_id, target_layer, scope_id, target_path, rationale, diff_markdown, status, created_at_ms
+                     FROM memory_proposals WHERE id = ?1",
+                    params![proposal.id],
+                    |r| {
+                        Ok(ExistingProposalRow {
+                            run_id: r.get(0)?,
+                            layer: r.get(1)?,
+                            scope_id: r.get(2)?,
+                            target_path: r.get(3)?,
+                            rationale: r.get(4)?,
+                            diff_markdown: r.get(5)?,
+                            status: r.get(6)?,
+                            created_at_ms: r.get(7)?,
+                        })
+                    },
+                )
+                .optional()?;
+
+            if let Some(ex) = existing {
+                if ex.run_id != proposal.run_id {
+                    return Err(StoreError::TransitionConflict(format!(
+                        "memory proposal `{}` already belongs to run `{}`",
+                        proposal.id, ex.run_id
+                    )));
+                }
+                return Ok(MemoryProposal {
+                    id: proposal.id.clone(),
+                    run_id: ex.run_id,
+                    target_layer: decode_enum("memory_proposals.target_layer", &ex.layer)?,
+                    scope_id: ex.scope_id,
+                    target_path: ex.target_path,
+                    rationale: ex.rationale,
+                    diff_markdown: ex.diff_markdown,
+                    status: decode_enum("memory_proposals.status", &ex.status)?,
+                    created_at_ms: ex.created_at_ms,
+                });
+            }
+
+            tx.execute(
+                "INSERT INTO memory_proposals (id, run_id, target_layer, scope_id, target_path, rationale, diff_markdown, status, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    proposal.id,
+                    proposal.run_id,
+                    layer,
+                    proposal.scope_id,
+                    proposal.target_path,
+                    proposal.rationale,
+                    proposal.diff_markdown,
+                    status,
+                    proposal.created_at_ms,
+                ],
+            )?;
+            Ok(proposal.clone())
+        })
+    }
+
+    /// Atomically consume a completed latest stage attempt and transition to a child `StageAttempt`
+    /// (verifying single-consumption, latest attempt, non-takeover, and zero outstanding gates — P0 #2 & #3).
+    #[allow(clippy::too_many_arguments)]
+    pub fn transition_completed_attempt_to_next(
+        &self,
+        run_id: &str,
+        parent_attempt_id: &str,
+        next_attempt: &StageAttempt,
+        pr_set: Option<&[PrSetEntry]>,
+        artifacts: &[ArtifactRecord],
+        proposals: &[MemoryProposal],
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        let offset = validate_safe_offset(next_attempt.last_event_offset)?;
+        let att_status = encode_enum(&next_attempt.status)?;
+        let queued_run = encode_enum(&RunStatus::Queued)?;
+        let pr_json = pr_set.map(serde_json::to_string).transpose()?;
+
+        self.with_write_tx(|tx| {
+            verify_consumable_parent_attempt(tx, run_id, parent_attempt_id)?;
+            for art in artifacts {
+                self.upsert_artifact(art)?;
+            }
+            for prop in proposals {
+                self.register_memory_proposal_idempotent(prop)?;
+            }
+
+            tx.execute(
+                "UPDATE stage_attempts SET consumed_at_ms = ?1 WHERE id = ?2 AND run_id = ?3",
+                params![now_ms, parent_attempt_id, run_id],
+            )?;
+            tx.execute(
+                "INSERT INTO stage_attempts (
+                    id, run_id, stage_id, attempt_no, parent_attempt_id, transition_reason,
+                    node_id, persona_id, mux_handle_json, last_event_offset, status, verdict,
+                    started_at_ms, ended_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, NULL, ?11, NULL)",
+                params![
+                    next_attempt.id,
+                    next_attempt.run_id,
+                    next_attempt.stage_id,
+                    next_attempt.attempt_no,
+                    next_attempt.parent_attempt_id,
+                    next_attempt.transition_reason,
+                    next_attempt.node_id.as_str(),
+                    next_attempt.persona_id,
+                    offset,
+                    att_status,
+                    next_attempt.started_at_ms,
+                ],
+            )?;
+            if let Some(ref pj) = pr_json {
+                tx.execute(
+                    "UPDATE runs SET status = ?1, current_stage = ?2, pr_set_json = ?3, updated_at_ms = ?4 WHERE id = ?5",
+                    params![queued_run, next_attempt.stage_id, pj, now_ms, run_id],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE runs SET status = ?1, current_stage = ?2, updated_at_ms = ?3 WHERE id = ?4",
+                    params![queued_run, next_attempt.stage_id, now_ms, run_id],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Atomically consume a completed latest stage attempt and open its `StageApproval` gate (P0 #2 & #3).
+    #[allow(clippy::too_many_arguments)]
+    pub fn transition_completed_attempt_to_gate(
+        &self,
+        run_id: &str,
+        parent_attempt_id: &str,
+        gate: &GateRecord,
+        pr_set: Option<&[PrSetEntry]>,
+        artifacts: &[ArtifactRecord],
+        proposals: &[MemoryProposal],
+        now_ms: i64,
+    ) -> StoreResult<GateRecord> {
+        let pr_json = pr_set.map(serde_json::to_string).transpose()?;
+        let wait_req = encode_enum(&RequirementStatus::WaitingForHuman)?;
+
+        self.with_write_tx(|tx| {
+            verify_consumable_parent_attempt(tx, run_id, parent_attempt_id)?;
+            for art in artifacts {
+                self.upsert_artifact(art)?;
+            }
+            for prop in proposals {
+                self.register_memory_proposal_idempotent(prop)?;
+            }
+            if let Some(ref pj) = pr_json {
+                tx.execute(
+                    "UPDATE runs SET pr_set_json = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                    params![pj, now_ms, run_id],
+                )?;
+            }
+            tx.execute(
+                "UPDATE stage_attempts SET consumed_at_ms = ?1 WHERE id = ?2 AND run_id = ?3",
+                params![now_ms, parent_attempt_id, run_id],
+            )?;
+            let (record, _) = self.register_gate_and_transition(gate, now_ms)?;
+            tx.execute(
+                "UPDATE requirements SET status = ?1 WHERE id = (SELECT requirement_id FROM runs WHERE id = ?2)",
+                params![wait_req, run_id],
+            )?;
+            Ok(record)
+        })
+    }
+
+    /// Atomically consume a completed latest stage attempt into a terminal or escalated run status.
+    #[allow(clippy::too_many_arguments)]
+    pub fn transition_completed_attempt_terminal(
+        &self,
+        run_id: &str,
+        parent_attempt_id: &str,
+        run_status: RunStatus,
+        req_status: RequirementStatus,
+        pr_set: Option<&[PrSetEntry]>,
+        artifacts: &[ArtifactRecord],
+        proposals: &[MemoryProposal],
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        let run_status_s = encode_enum(&run_status)?;
+        let req_status_s = encode_enum(&req_status)?;
+        let pr_json = pr_set.map(serde_json::to_string).transpose()?;
+
+        self.with_write_tx(|tx| {
+            verify_consumable_parent_attempt(tx, run_id, parent_attempt_id)?;
+            for art in artifacts {
+                self.upsert_artifact(art)?;
+            }
+            for prop in proposals {
+                self.register_memory_proposal_idempotent(prop)?;
+            }
+            tx.execute(
+                "UPDATE stage_attempts SET consumed_at_ms = ?1 WHERE id = ?2 AND run_id = ?3",
+                params![now_ms, parent_attempt_id, run_id],
+            )?;
+            if let Some(ref pj) = pr_json {
+                tx.execute(
+                    "UPDATE runs SET status = ?1, pr_set_json = ?2, updated_at_ms = ?3 WHERE id = ?4",
+                    params![run_status_s, pj, now_ms, run_id],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                    params![run_status_s, now_ms, run_id],
+                )?;
+            }
+            tx.execute(
+                "UPDATE requirements SET status = ?1 WHERE id = (SELECT requirement_id FROM runs WHERE id = ?2)",
+                params![req_status_s, run_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Load & validate a persisted `Resolved` `StageApproval` gate (must not be pending, cancelled,
+    /// or already consumed) and return `(gate_record, approved_bool)` (P0 #1).
+    pub fn load_consumable_stage_approval_gate(
+        &self,
+        run_id: &str,
+        gate_id: &str,
+    ) -> StoreResult<(GateRecord, bool)> {
+        struct ConsumableGateRow {
+            run_id: String,
+            attempt_id: String,
+            gate_type_s: String,
+            status_s: String,
+            req_s: String,
+            res_s: Option<String>,
+            created_at_ms: i64,
+            resolved_at_ms: Option<i64>,
+            consumed_at_ms: Option<i64>,
+        }
+        let row: Option<ConsumableGateRow> = self
+            .conn
+            .query_row(
+                "SELECT run_id, attempt_id, gate_type, status, request_json, response_json, created_at_ms, resolved_at_ms, consumed_at_ms
+                 FROM gates WHERE id = ?1",
+                params![gate_id],
+                |r| {
+                    Ok(ConsumableGateRow {
+                        run_id: r.get(0)?,
+                        attempt_id: r.get(1)?,
+                        gate_type_s: r.get(2)?,
+                        status_s: r.get(3)?,
+                        req_s: r.get(4)?,
+                        res_s: r.get(5)?,
+                        created_at_ms: r.get(6)?,
+                        resolved_at_ms: r.get(7)?,
+                        consumed_at_ms: r.get(8)?,
+                    })
+                },
+            )
+            .optional()?;
+
+        let Some(g) = row else {
+            return Err(StoreError::NotFound {
+                entity: "gate",
+                id: gate_id.to_string(),
+            });
+        };
+        if g.run_id != run_id {
+            return Err(StoreError::TransitionConflict(format!(
+                "gate `{gate_id}` belongs to run `{}`, not `{run_id}`",
+                g.run_id
+            )));
+        }
+        let gate_type: GateType = decode_enum("gates.gate_type", &g.gate_type_s)?;
+        if gate_type != GateType::StageApproval {
+            return Err(StoreError::TransitionConflict(format!(
+                "gate `{gate_id}` has type `{gate_type:?}`, expected `StageApproval`"
+            )));
+        }
+        let status: GateStatus = decode_enum("gates.status", &g.status_s)?;
+        if status != GateStatus::Resolved {
+            return Err(StoreError::TransitionConflict(format!(
+                "gate `{gate_id}` is `{status:?}`, must be `Resolved` before advancing"
+            )));
+        }
+        if g.consumed_at_ms.is_some() {
+            return Err(StoreError::TransitionConflict(format!(
+                "gate `{gate_id}` has already been consumed"
+            )));
+        }
+        let response: serde_json::Value = g
+            .res_s
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?
+            .ok_or_else(|| {
+                StoreError::TransitionConflict(format!("gate `{gate_id}` lacks response payload"))
+            })?;
+        let approved = response
+            .get("approved")
+            .and_then(|v| v.as_bool())
+            .ok_or_else(|| {
+                StoreError::TransitionConflict(format!(
+                    "gate `{gate_id}` response missing boolean `approved` decision"
+                ))
+            })?;
+
+        let record = GateRecord {
+            id: gate_id.to_string(),
+            run_id: g.run_id,
+            attempt_id: g.attempt_id,
+            gate_type,
+            status,
+            request: serde_json::from_str(&g.req_s)?,
+            response: Some(response),
+            created_at_ms: g.created_at_ms,
+            resolved_at_ms: g.resolved_at_ms,
+        };
+        Ok((record, approved))
+    }
+
+    /// Atomically consume a verified `Resolved` `StageApproval` gate and either launch the
+    /// next/revised `StageAttempt` OR mark the run `Completed` (P0 #1 & #2).
+    pub fn consume_stage_gate_and_transition(
+        &self,
+        run_id: &str,
+        gate_id: &str,
+        next_attempt: Option<&StageAttempt>,
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        self.with_write_tx(|tx| {
+            let run_status_s: String = tx.query_row(
+                "SELECT status FROM runs WHERE id = ?1",
+                params![run_id],
+                |r| r.get(0),
+            )?;
+            let run_status: RunStatus = decode_enum("runs.status", &run_status_s)?;
+            if run_status == RunStatus::PausedForTakeover {
+                return Err(StoreError::TransitionConflict(
+                    "cannot advance gate while run is PausedForTakeover".into(),
+                ));
+            }
+
+            let row: Option<(String, String, String, String, Option<i64>)> = tx
+                .query_row(
+                    "SELECT run_id, attempt_id, gate_type, status, consumed_at_ms FROM gates WHERE id = ?1",
+                    params![gate_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?;
+            let Some((g_run, g_att, g_type_s, g_status_s, g_consumed)) = row else {
+                return Err(StoreError::NotFound {
+                    entity: "gate",
+                    id: gate_id.to_string(),
+                });
+            };
+            if g_run != run_id
+                || decode_enum::<GateType>("gates.gate_type", &g_type_s)? != GateType::StageApproval
+                || decode_enum::<GateStatus>("gates.status", &g_status_s)? != GateStatus::Resolved
+                || g_consumed.is_some()
+            {
+                return Err(StoreError::TransitionConflict(format!(
+                    "gate `{gate_id}` is not consumable"
+                )));
+            }
+
+            // Ensure the gated attempt is still the latest attempt on this run
+            let latest_att_id: String = tx.query_row(
+                "SELECT id FROM stage_attempts WHERE run_id = ?1 ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
+                params![run_id],
+                |r| r.get(0),
+            )?;
+            if latest_att_id != g_att {
+                return Err(StoreError::TransitionConflict(format!(
+                    "gate `{gate_id}` belongs to stale attempt `{g_att}` (latest is `{latest_att_id}`)"
+                )));
+            }
+
+            let affected = tx.execute(
+                "UPDATE gates
+                 SET consumed_at_ms = ?1, delivered_at_ms = COALESCE(delivered_at_ms, ?1)
+                 WHERE id = ?2 AND consumed_at_ms IS NULL AND status = 'resolved'",
+                params![now_ms, gate_id],
+            )?;
+            if affected != 1 {
+                return Err(StoreError::TransitionConflict(format!(
+                    "gate `{gate_id}` was concurrently consumed"
+                )));
+            }
+
+            if let Some(att) = next_attempt {
+                let offset = validate_safe_offset(att.last_event_offset)?;
+                let att_status = encode_enum(&att.status)?;
+                let queued_run = encode_enum(&RunStatus::Queued)?;
+                let active_req = encode_enum(&RequirementStatus::Active)?;
+                tx.execute(
+                    "INSERT INTO stage_attempts (
+                        id, run_id, stage_id, attempt_no, parent_attempt_id, transition_reason,
+                        node_id, persona_id, mux_handle_json, last_event_offset, status, verdict,
+                        started_at_ms, ended_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, NULL, ?11, NULL)",
+                    params![
+                        att.id,
+                        att.run_id,
+                        att.stage_id,
+                        att.attempt_no,
+                        att.parent_attempt_id,
+                        att.transition_reason,
+                        att.node_id.as_str(),
+                        att.persona_id,
+                        offset,
+                        att_status,
+                        att.started_at_ms,
+                    ],
+                )?;
+                tx.execute(
+                    "UPDATE runs SET status = ?1, current_stage = ?2, updated_at_ms = ?3 WHERE id = ?4",
+                    params![queued_run, att.stage_id, now_ms, run_id],
+                )?;
+                tx.execute(
+                    "UPDATE requirements SET status = ?1 WHERE id = (SELECT requirement_id FROM runs WHERE id = ?2)",
+                    params![active_req, run_id],
+                )?;
+            } else {
+                let done_run = encode_enum(&RunStatus::Completed)?;
+                let done_req = encode_enum(&RequirementStatus::Completed)?;
+                tx.execute(
+                    "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                    params![done_run, now_ms, run_id],
+                )?;
+                tx.execute(
+                    "UPDATE requirements SET status = ?1 WHERE id = (SELECT requirement_id FROM runs WHERE id = ?2)",
+                    params![done_req, run_id],
+                )?;
+            }
+            Ok(())
+        })
     }
 
     /// Atomically attach `mux_handle` after spawn completes and transition `Queued` -> `Running`
@@ -1679,6 +2245,81 @@ impl FactoryStore {
         tx.commit()?;
         Ok(snapshot)
     }
+}
+
+fn verify_consumable_parent_attempt(
+    tx: &Connection,
+    run_id: &str,
+    parent_attempt_id: &str,
+) -> StoreResult<()> {
+    let run_status_s: String = tx
+        .query_row(
+            "SELECT status FROM runs WHERE id = ?1",
+            params![run_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound {
+            entity: "run",
+            id: run_id.to_string(),
+        })?;
+    let run_status: RunStatus = decode_enum("runs.status", &run_status_s)?;
+    if run_status == RunStatus::PausedForTakeover {
+        return Err(StoreError::TransitionConflict(
+            "run is PausedForTakeover; automated progression blocked".into(),
+        ));
+    }
+
+    let latest_att_id: Option<String> = tx
+        .query_row(
+            "SELECT id FROM stage_attempts WHERE run_id = ?1 ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
+            params![run_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if latest_att_id.as_deref() != Some(parent_attempt_id) {
+        return Err(StoreError::TransitionConflict(format!(
+            "attempt `{parent_attempt_id}` is not the current latest attempt for run `{run_id}`"
+        )));
+    }
+
+    let (att_status_s, consumed): (String, Option<i64>) = tx
+        .query_row(
+            "SELECT status, consumed_at_ms FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
+            params![parent_attempt_id, run_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound {
+            entity: "stage_attempt",
+            id: parent_attempt_id.to_string(),
+        })?;
+    let att_status: StageAttemptStatus = decode_enum("stage_attempts.status", &att_status_s)?;
+    if att_status == StageAttemptStatus::PausedForTakeover {
+        return Err(StoreError::TransitionConflict(
+            "attempt is PausedForTakeover; automated progression blocked".into(),
+        ));
+    }
+    if consumed.is_some() {
+        return Err(StoreError::TransitionConflict(format!(
+            "attempt `{parent_attempt_id}` completion has already been consumed"
+        )));
+    }
+
+    let outstanding_gates: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM gates
+         WHERE run_id = ?1
+           AND (status = 'pending' OR (status = 'resolved' AND delivered_at_ms IS NULL))",
+        params![run_id],
+        |r| r.get(0),
+    )?;
+    if outstanding_gates > 0 {
+        return Err(StoreError::TransitionConflict(format!(
+            "run `{run_id}` still has {outstanding_gates} outstanding gate(s)"
+        )));
+    }
+
+    Ok(())
 }
 
 fn validate_safe_offset(offset: u64) -> StoreResult<i64> {

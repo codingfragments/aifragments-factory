@@ -1,7 +1,8 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use factory_domain::{RepoWorktree, Repository, RequirementWorkspace};
+use factory_domain::{RepoWorktree, Repository, RequirementWorkspace, WorkspaceError};
 use factory_memory::{ChangedFileContent, TopologyConfig};
 use factory_transport::NodeTransport;
 use serde::{Deserialize, Serialize};
@@ -32,14 +33,32 @@ pub struct WorkspaceManifestRepo {
     pub merge_order: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangedPathKind {
+    ModifiedOrAdded,
+    Deleted,
+    Untracked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangedPathEntry {
+    pub repo_slug: String,
+    pub rel_path: String,
+    pub kind: ChangedPathKind,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoDiffSnapshot {
     pub repo_id: String,
     pub repo_slug: String,
     pub changed_paths: Vec<String>,
+    pub changed_entries: Vec<ChangedPathEntry>,
     pub unified_diff: String,
     pub diff_truncated: bool,
     pub changed_files: Vec<ChangedFileContent>,
+    /// Files whose contents could not be inspected for Cross-Arch rules (oversized, non-UTF-8, or read failure).
+    pub incomplete_coverage_reasons: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,17 +74,30 @@ impl WorkspaceDiffReport {
             .collect()
     }
 
+    pub fn all_changed_entries(&self) -> Vec<ChangedPathEntry> {
+        self.repos
+            .iter()
+            .flat_map(|r| r.changed_entries.iter().cloned())
+            .collect()
+    }
+
+    pub fn incomplete_coverage_reasons(&self) -> Vec<String> {
+        self.repos
+            .iter()
+            .flat_map(|r| r.incomplete_coverage_reasons.iter().cloned())
+            .collect()
+    }
+
     pub fn dirty_repo_slugs(&self) -> Vec<String> {
         self.repos
             .iter()
-            .filter(|r| !r.changed_paths.is_empty())
+            .filter(|r| !r.changed_entries.is_empty())
             .map(|r| r.repo_slug.clone())
             .collect()
     }
 }
 
-/// Manages isolated per-requirement Git worktrees strictly over `NodeTransport`
-/// (works identically on local M1 and one-way SSH M2 nodes).
+/// Manages isolated per-requirement Git worktrees strictly over `NodeTransport`.
 pub struct WorktreeManager {
     work_root: PathBuf,
 }
@@ -79,7 +111,9 @@ impl WorktreeManager {
     /// `<work_root>/worktrees/<project_slug>/<req_id>/repos/<repo_slug>/`
     /// on branch `factory/<req_slug>` off each repo's `default_branch`.
     ///
-    /// Rolls back newly created worktrees if a subsequent repo in a multi-repo requirement fails.
+    /// - Validates ALL repositories (slugs, refs, uniqueness) BEFORE mutating any repo (P1 #4).
+    /// - Routes every subsequent error (git, transport, workspace validation, manifest write)
+    ///   through rollback, removing newly created worktrees and surfacing cleanup errors.
     pub async fn prepare_workspace(
         &self,
         transport: &dyn NodeTransport,
@@ -93,9 +127,25 @@ impl WorktreeManager {
         validate_safe_slug("req_id", req_id)?;
         validate_safe_slug("req_slug", req_slug)?;
         if repos.is_empty() {
-            return Err(EngineError::Workspace(
-                factory_domain::WorkspaceError::EmptyRepos,
-            ));
+            return Err(EngineError::Workspace(WorkspaceError::EmptyRepos));
+        }
+
+        // Pre-validate every repository before creating a single worktree!
+        let mut seen_ids = BTreeSet::new();
+        let mut seen_slugs = BTreeSet::new();
+        for repo in repos {
+            validate_safe_slug("repo.slug", &repo.slug)?;
+            validate_git_ref("repo.default_branch", &repo.default_branch)?;
+            if !seen_ids.insert(repo.id.as_str()) {
+                return Err(EngineError::Workspace(WorkspaceError::DuplicateRepoId(
+                    repo.id.clone(),
+                )));
+            }
+            if !seen_slugs.insert(repo.slug.as_str()) {
+                return Err(EngineError::Workspace(WorkspaceError::DuplicateRepoSlug(
+                    repo.slug.clone(),
+                )));
+            }
         }
 
         let ws_root = self
@@ -108,138 +158,155 @@ impl WorktreeManager {
 
         let branch = format!("factory/{req_slug}");
         let mut created_for_rollback: Vec<(String, PathBuf)> = Vec::new();
-        let mut worktrees = Vec::with_capacity(repos.len());
-        let mut manifest_repos = Vec::with_capacity(repos.len());
 
-        for repo in repos {
-            validate_safe_slug("repo.slug", &repo.slug)?;
-            validate_git_ref("repo.default_branch", &repo.default_branch)?;
+        let build_result: EngineResult<RequirementWorkspace> = async {
+            let mut worktrees = Vec::with_capacity(repos.len());
+            let mut manifest_repos = Vec::with_capacity(repos.len());
 
-            let wt_path = repos_parent.join(&repo.slug);
-            let wt_str = wt_path.to_string_lossy().into_owned();
-            let already_exists = transport.path_exists(&wt_path.join(".git")).await?;
+            for repo in repos {
+                let wt_path = repos_parent.join(&repo.slug);
+                let wt_str = wt_path.to_string_lossy().into_owned();
+                let already_exists = transport.path_exists(&wt_path.join(".git")).await?;
 
-            if already_exists {
-                // Verify existing worktree is on the expected branch
-                let cur = transport
-                    .exec(
-                        &[
-                            "git".into(),
-                            "-C".into(),
-                            wt_str.clone(),
-                            "rev-parse".into(),
-                            "--abbrev-ref".into(),
-                            "HEAD".into(),
-                        ],
-                        None,
-                        GIT_TIMEOUT,
-                    )
-                    .await?;
-                if cur.exit_code != 0 || cur.stdout.trim() != branch {
-                    self.rollback_created(transport, &created_for_rollback)
-                        .await;
-                    return Err(EngineError::GitFailed {
-                        repo: repo.slug.clone(),
-                        message: format!(
-                            "existing worktree at `{wt_str}` is on branch `{}`, expected `{branch}`",
-                            cur.stdout.trim()
-                        ),
-                    });
-                }
-            } else {
-                // Check if branch already exists in the source repo
-                let branch_check = transport
-                    .exec(
-                        &[
+                if already_exists {
+                    let cur = transport
+                        .exec(
+                            &[
+                                "git".into(),
+                                "-C".into(),
+                                wt_str.clone(),
+                                "rev-parse".into(),
+                                "--abbrev-ref".into(),
+                                "HEAD".into(),
+                            ],
+                            None,
+                            GIT_TIMEOUT,
+                        )
+                        .await?;
+                    if cur.exit_code != 0 || cur.stdout.trim() != branch {
+                        return Err(EngineError::GitFailed {
+                            repo: repo.slug.clone(),
+                            message: format!(
+                                "existing worktree at `{wt_str}` is on branch `{}`, expected `{branch}`",
+                                cur.stdout.trim()
+                            ),
+                        });
+                    }
+                } else {
+                    let branch_check = transport
+                        .exec(
+                            &[
+                                "git".into(),
+                                "-C".into(),
+                                repo.local_path.clone(),
+                                "show-ref".into(),
+                                "--verify".into(),
+                                "--quiet".into(),
+                                format!("refs/heads/{branch}"),
+                            ],
+                            None,
+                            GIT_TIMEOUT,
+                        )
+                        .await?;
+
+                    let add_cmd = if branch_check.exit_code == 0 {
+                        vec![
                             "git".into(),
                             "-C".into(),
                             repo.local_path.clone(),
-                            "show-ref".into(),
-                            "--verify".into(),
-                            "--quiet".into(),
-                            format!("refs/heads/{branch}"),
-                        ],
-                        None,
-                        GIT_TIMEOUT,
-                    )
-                    .await?;
+                            "worktree".into(),
+                            "add".into(),
+                            wt_str.clone(),
+                            branch.clone(),
+                        ]
+                    } else {
+                        vec![
+                            "git".into(),
+                            "-C".into(),
+                            repo.local_path.clone(),
+                            "worktree".into(),
+                            "add".into(),
+                            "-b".into(),
+                            branch.clone(),
+                            wt_str.clone(),
+                            repo.default_branch.clone(),
+                        ]
+                    };
 
-                let add_cmd = if branch_check.exit_code == 0 {
-                    vec![
-                        "git".into(),
-                        "-C".into(),
-                        repo.local_path.clone(),
-                        "worktree".into(),
-                        "add".into(),
-                        wt_str.clone(),
-                        branch.clone(),
-                    ]
-                } else {
-                    vec![
-                        "git".into(),
-                        "-C".into(),
-                        repo.local_path.clone(),
-                        "worktree".into(),
-                        "add".into(),
-                        "-b".into(),
-                        branch.clone(),
-                        wt_str.clone(),
-                        repo.default_branch.clone(),
-                    ]
-                };
-
-                let add_out = transport.exec(&add_cmd, None, GIT_TIMEOUT).await?;
-                if add_out.exit_code != 0 {
-                    self.rollback_created(transport, &created_for_rollback)
-                        .await;
-                    return Err(EngineError::GitFailed {
-                        repo: repo.slug.clone(),
-                        message: add_out.stderr.trim().to_string(),
-                    });
+                    let add_out = transport.exec(&add_cmd, None, GIT_TIMEOUT).await?;
+                    if add_out.exit_code != 0 {
+                        return Err(EngineError::GitFailed {
+                            repo: repo.slug.clone(),
+                            message: add_out.stderr.trim().to_string(),
+                        });
+                    }
+                    created_for_rollback.push((repo.local_path.clone(), wt_path.clone()));
                 }
-                created_for_rollback.push((repo.local_path.clone(), wt_path.clone()));
+
+                let merge_order = topology
+                    .map(|t| t.merge_order_for(&repo.slug))
+                    .unwrap_or(u32::MAX);
+                manifest_repos.push(WorkspaceManifestRepo {
+                    repo_id: repo.id.clone(),
+                    slug: repo.slug.clone(),
+                    path: wt_str.clone(),
+                    branch: branch.clone(),
+                    base_ref: repo.default_branch.clone(),
+                    merge_order,
+                });
+                worktrees.push(RepoWorktree {
+                    repo_id: repo.id.clone(),
+                    slug: repo.slug.clone(),
+                    path: wt_str,
+                    branch: branch.clone(),
+                    base_ref: repo.default_branch.clone(),
+                });
             }
 
-            let merge_order = topology
-                .map(|t| t.merge_order_for(&repo.slug))
-                .unwrap_or(u32::MAX);
-            manifest_repos.push(WorkspaceManifestRepo {
-                repo_id: repo.id.clone(),
-                slug: repo.slug.clone(),
-                path: wt_str.clone(),
-                branch: branch.clone(),
-                base_ref: repo.default_branch.clone(),
-                merge_order,
-            });
-            worktrees.push(RepoWorktree {
-                repo_id: repo.id.clone(),
-                slug: repo.slug.clone(),
-                path: wt_str,
-                branch: branch.clone(),
-                base_ref: repo.default_branch.clone(),
-            });
+            let workspace = RequirementWorkspace::new(ws_root.to_string_lossy(), worktrees)?;
+
+            manifest_repos.sort_by_key(|r| (r.merge_order, r.slug.clone()));
+            let manifest = WorkspaceManifest {
+                project_slug: project_slug.to_string(),
+                requirement_id: req_id.to_string(),
+                requirement_slug: req_slug.to_string(),
+                repos: manifest_repos,
+            };
+            let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+            transport
+                .write_file_atomic(&ws_root.join(".factory-workspace.json"), &manifest_bytes)
+                .await?;
+
+            Ok(workspace)
         }
+        .await;
 
-        let workspace = RequirementWorkspace::new(ws_root.to_string_lossy(), worktrees)?;
-
-        manifest_repos.sort_by_key(|r| (r.merge_order, r.slug.clone()));
-        let manifest = WorkspaceManifest {
-            project_slug: project_slug.to_string(),
-            requirement_id: req_id.to_string(),
-            requirement_slug: req_slug.to_string(),
-            repos: manifest_repos,
-        };
-        let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
-        transport
-            .write_file_atomic(&ws_root.join(".factory-workspace.json"), &manifest_bytes)
-            .await?;
-
-        Ok(workspace)
+        match build_result {
+            Ok(ws) => Ok(ws),
+            Err(err) => {
+                let rollback_errs = self
+                    .rollback_created(transport, &created_for_rollback)
+                    .await;
+                if rollback_errs.is_empty() {
+                    Err(err)
+                } else {
+                    Err(EngineError::InvalidState(format!(
+                        "{err}; additionally rollback failed: {}",
+                        rollback_errs.join("; ")
+                    )))
+                }
+            }
+        }
     }
 
-    async fn rollback_created(&self, transport: &dyn NodeTransport, created: &[(String, PathBuf)]) {
+    async fn rollback_created(
+        &self,
+        transport: &dyn NodeTransport,
+        created: &[(String, PathBuf)],
+    ) -> Vec<String> {
+        let mut errors = Vec::new();
         for (repo_path, wt_path) in created.iter().rev() {
-            let _ = transport
+            match transport
                 .exec(
                     &[
                         "git".into(),
@@ -253,12 +320,25 @@ impl WorktreeManager {
                     None,
                     GIT_TIMEOUT,
                 )
-                .await;
+                .await
+            {
+                Ok(out) if out.exit_code == 0 => {}
+                Ok(out) => errors.push(format!(
+                    "remove `{}` failed: {}",
+                    wt_path.display(),
+                    out.stderr.trim()
+                )),
+                Err(e) => errors.push(format!(
+                    "remove `{}` transport error: {e}",
+                    wt_path.display()
+                )),
+            }
         }
+        errors
     }
 
-    /// Collect per-repository changed files & bounded unified diffs across the entire workspace
-    /// (both committed changes since `base_ref` and uncommitted/untracked edits in the worktree).
+    /// Collect per-repository NUL-delimited changed path inventory (preserving spaces & deleted files),
+    /// bounded unified diffs, and readable file contents with explicit incomplete-coverage reporting (P1 #7).
     pub async fn collect_workspace_diffs(
         &self,
         transport: &dyn NodeTransport,
@@ -270,29 +350,29 @@ impl WorktreeManager {
         for wt in &workspace.repos {
             validate_git_ref("wt.base_ref", &wt.base_ref)?;
 
-            // Tracked changes relative to base_ref (covers both committed branch work & unstaged edits)
-            let diff_names = transport
+            // NUL-delimited name-status handles spaces, quotes, and distinguishes deletions cleanly!
+            let name_status = transport
                 .exec(
                     &[
                         "git".into(),
                         "-C".into(),
                         wt.path.clone(),
                         "diff".into(),
-                        "--name-only".into(),
+                        "--name-status".into(),
+                        "-z".into(),
                         wt.base_ref.clone(),
                     ],
                     None,
                     GIT_TIMEOUT,
                 )
                 .await?;
-            if diff_names.exit_code != 0 {
+            if name_status.exit_code != 0 {
                 return Err(EngineError::GitFailed {
                     repo: wt.slug.clone(),
-                    message: diff_names.stderr.trim().to_string(),
+                    message: name_status.stderr.trim().to_string(),
                 });
             }
 
-            // Untracked non-ignored files
             let untracked = transport
                 .exec(
                     &[
@@ -302,20 +382,70 @@ impl WorktreeManager {
                         "ls-files".into(),
                         "--others".into(),
                         "--exclude-standard".into(),
+                        "-z".into(),
                     ],
                     None,
                     GIT_TIMEOUT,
                 )
                 .await?;
+            if untracked.exit_code != 0 {
+                return Err(EngineError::GitFailed {
+                    repo: wt.slug.clone(),
+                    message: untracked.stderr.trim().to_string(),
+                });
+            }
 
-            let mut path_set = std::collections::BTreeSet::new();
-            for line in diff_names.stdout.lines().chain(untracked.stdout.lines()) {
-                let trimmed = line.trim();
-                if !trimmed.is_empty() && is_safe_rel_path(trimmed) {
-                    path_set.insert(trimmed.to_string());
+            let mut entries_map: std::collections::BTreeMap<String, ChangedPathKind> =
+                std::collections::BTreeMap::new();
+
+            // Parse `git diff --name-status -z`: pairs of `<STATUS>\0<PATH>\0` (or `<Rxx>\0<OLD>\0<NEW>\0`)
+            let tokens: Vec<&str> = name_status
+                .stdout
+                .split('\0')
+                .filter(|t| !t.is_empty())
+                .collect();
+            let mut idx = 0usize;
+            while idx + 1 < tokens.len() {
+                let status_tok = tokens[idx];
+                if (status_tok.starts_with('R') || status_tok.starts_with('C'))
+                    && idx + 2 < tokens.len()
+                {
+                    let new_path = tokens[idx + 2];
+                    if is_safe_rel_path(new_path) {
+                        entries_map.insert(new_path.to_string(), ChangedPathKind::ModifiedOrAdded);
+                    }
+                    idx += 3;
+                } else {
+                    let path_tok = tokens[idx + 1];
+                    if is_safe_rel_path(path_tok) {
+                        let kind = if status_tok.starts_with('D') {
+                            ChangedPathKind::Deleted
+                        } else {
+                            ChangedPathKind::ModifiedOrAdded
+                        };
+                        entries_map.insert(path_tok.to_string(), kind);
+                    }
+                    idx += 2;
                 }
             }
-            let changed_paths: Vec<String> = path_set.into_iter().collect();
+
+            for path_tok in untracked.stdout.split('\0').filter(|t| !t.is_empty()) {
+                if is_safe_rel_path(path_tok) {
+                    entries_map
+                        .entry(path_tok.to_string())
+                        .or_insert(ChangedPathKind::Untracked);
+                }
+            }
+
+            let changed_paths: Vec<String> = entries_map.keys().cloned().collect();
+            let changed_entries: Vec<ChangedPathEntry> = entries_map
+                .iter()
+                .map(|(p, &kind)| ChangedPathEntry {
+                    repo_slug: wt.slug.clone(),
+                    rel_path: p.clone(),
+                    kind,
+                })
+                .collect();
 
             let diff_out = transport
                 .exec(
@@ -330,60 +460,126 @@ impl WorktreeManager {
                     GIT_TIMEOUT,
                 )
                 .await?;
-            let (unified_diff, diff_truncated) = if diff_out.stdout.len() > MAX_DIFF_BYTES {
-                let mut cut = MAX_DIFF_BYTES;
-                while !diff_out.stdout.is_char_boundary(cut) {
-                    cut -= 1;
-                }
-                (
-                    format!("{}\n…[diff truncated]", &diff_out.stdout[..cut]),
-                    true,
-                )
-            } else {
-                (diff_out.stdout, false)
-            };
+            if diff_out.exit_code != 0 {
+                return Err(EngineError::GitFailed {
+                    repo: wt.slug.clone(),
+                    message: diff_out.stderr.trim().to_string(),
+                });
+            }
 
+            let mut full_diff = diff_out.stdout;
             let mut changed_files = Vec::new();
-            for rel in &changed_paths {
-                let abs = Path::new(&wt.path).join(rel);
-                if let Ok((_, bytes)) = transport.read_from_offset(&abs, 0).await
-                    && !bytes.is_empty()
-                    && bytes.len() <= MAX_CHECKED_FILE_BYTES
-                    && let Ok(text) = String::from_utf8(bytes)
-                {
-                    changed_files.push(ChangedFileContent {
-                        repo_slug: wt.slug.clone(),
-                        rel_path: rel.clone(),
-                        content: text,
-                    });
+            let mut incomplete_coverage_reasons = Vec::new();
+
+            for entry in &changed_entries {
+                if entry.kind == ChangedPathKind::Deleted {
+                    continue;
+                }
+                let abs = Path::new(&wt.path).join(&entry.rel_path);
+                match transport.read_from_offset(&abs, 0).await {
+                    Ok((_, bytes)) => {
+                        if bytes.len() > MAX_CHECKED_FILE_BYTES {
+                            incomplete_coverage_reasons.push(format!(
+                                "{}:{} exceeded {} byte inspection limit ({} bytes)",
+                                wt.slug,
+                                entry.rel_path,
+                                MAX_CHECKED_FILE_BYTES,
+                                bytes.len()
+                            ));
+                            continue;
+                        }
+                        match String::from_utf8(bytes) {
+                            Ok(text) => {
+                                if entry.kind == ChangedPathKind::Untracked {
+                                    full_diff.push_str(&format!(
+                                        "\n--- /dev/null\n+++ b/{}\n{}",
+                                        entry.rel_path, text
+                                    ));
+                                }
+                                changed_files.push(ChangedFileContent {
+                                    repo_slug: wt.slug.clone(),
+                                    rel_path: entry.rel_path.clone(),
+                                    content: text,
+                                });
+                            }
+                            Err(_) => {
+                                incomplete_coverage_reasons.push(format!(
+                                    "{}:{} is non-UTF-8/binary and could not be text-scanned",
+                                    wt.slug, entry.rel_path
+                                ));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        incomplete_coverage_reasons.push(format!(
+                            "{}:{} failed to read for inspection: {err}",
+                            wt.slug, entry.rel_path
+                        ));
+                    }
                 }
             }
+
+            let (unified_diff, diff_truncated) = if full_diff.len() > MAX_DIFF_BYTES {
+                let mut cut = MAX_DIFF_BYTES;
+                while !full_diff.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                (format!("{}\n…[diff truncated]", &full_diff[..cut]), true)
+            } else {
+                (full_diff, false)
+            };
 
             snapshots.push(RepoDiffSnapshot {
                 repo_id: wt.repo_id.clone(),
                 repo_slug: wt.slug.clone(),
                 changed_paths,
+                changed_entries,
                 unified_diff,
                 diff_truncated,
                 changed_files,
+                incomplete_coverage_reasons,
             });
         }
 
         Ok(WorkspaceDiffReport { repos: snapshots })
     }
 
-    /// Cleanly remove all git worktrees belonging to a requirement workspace.
+    /// Replay-safe teardown: handles already-removed worktrees cleanly, attempts every removal,
+    /// and reports aggregated errors if any fail (P2).
     pub async fn cleanup_workspace(
         &self,
         transport: &dyn NodeTransport,
         workspace: &RequirementWorkspace,
         repos: &[Repository],
     ) -> EngineResult<()> {
+        let mut errors = Vec::new();
         for wt in &workspace.repos {
             let Some(source_repo) = repos.iter().find(|r| r.id == wt.repo_id) else {
+                errors.push(format!("unknown source repository id `{}`", wt.repo_id));
                 continue;
             };
-            let out = transport
+            // Replay-safe: if worktree path no longer exists, prune metadata and succeed
+            if !transport
+                .path_exists(Path::new(&wt.path))
+                .await
+                .unwrap_or(false)
+            {
+                let _ = transport
+                    .exec(
+                        &[
+                            "git".into(),
+                            "-C".into(),
+                            source_repo.local_path.clone(),
+                            "worktree".into(),
+                            "prune".into(),
+                        ],
+                        None,
+                        GIT_TIMEOUT,
+                    )
+                    .await;
+                continue;
+            }
+            match transport
                 .exec(
                     &[
                         "git".into(),
@@ -397,13 +593,22 @@ impl WorktreeManager {
                     None,
                     GIT_TIMEOUT,
                 )
-                .await?;
-            if out.exit_code != 0 {
-                return Err(EngineError::GitFailed {
-                    repo: wt.slug.clone(),
-                    message: out.stderr.trim().to_string(),
-                });
+                .await
+            {
+                Ok(out) if out.exit_code == 0 => {}
+                Ok(out) => errors.push(format!(
+                    "repo `{}` remove failed: {}",
+                    wt.slug,
+                    out.stderr.trim()
+                )),
+                Err(e) => errors.push(format!("repo `{}` transport error: {e}", wt.slug)),
             }
+        }
+        if !errors.is_empty() {
+            return Err(EngineError::GitFailed {
+                repo: "workspace-cleanup".into(),
+                message: errors.join("; "),
+            });
         }
         Ok(())
     }
