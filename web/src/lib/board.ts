@@ -124,17 +124,17 @@ export function countTotalAttention(snapshot: FactorySnapshot): number {
 export function statusBadgeClasses(status: RunStatus): string {
 	switch (status) {
 		case 'waiting_for_human':
-			return 'bg-amber-500/20 text-amber-300 border-amber-500/40';
+			return 'bg-ctp-yellow/20 text-ctp-yellow border-ctp-yellow/50';
 		case 'paused_for_takeover':
-			return 'bg-fuchsia-500/20 text-fuchsia-300 border-fuchsia-500/40';
+			return 'bg-ctp-mauve/20 text-ctp-mauve border-ctp-mauve/50';
 		case 'needs_intervention':
-			return 'bg-rose-500/20 text-rose-300 border-rose-500/40';
+			return 'bg-ctp-red/20 text-ctp-red border-ctp-red/50';
 		case 'running':
-			return 'bg-sky-500/20 text-sky-300 border-sky-500/40';
+			return 'bg-ctp-blue/20 text-ctp-blue border-ctp-blue/50';
 		case 'completed':
-			return 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40';
+			return 'bg-ctp-green/20 text-ctp-green border-ctp-green/50';
 		default:
-			return 'bg-zinc-700/40 text-zinc-300 border-zinc-600/50';
+			return 'bg-ctp-surface0 text-ctp-subtext1 border-ctp-surface1';
 	}
 }
 

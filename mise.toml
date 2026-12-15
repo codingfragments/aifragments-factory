@@ -1,0 +1,96 @@
+# aifragments-factory — mise task & build configuration
+# Run `mise tasks` to list all available tasks, or `mise run check` for the full quality gate.
+
+[tasks.fmt]
+description = "Format all Rust crates"
+run = "cargo fmt --all"
+
+[tasks.fmt-check]
+description = "Verify Rust formatting"
+run = "cargo fmt --all -- --check"
+
+[tasks.clippy]
+description = "Run Clippy across all workspace crates with warnings denied"
+run = "cargo clippy --workspace --all-targets -- -D warnings"
+
+[tasks.test-rust]
+description = "Run all Rust workspace unit & integration tests"
+run = "cargo test --workspace"
+
+[tasks.test-bridge]
+description = "Run Pi factory-bridge runtime test suite (Bun)"
+run = "bun test extensions/pi-factory-bridge/factory-bridge.test.ts"
+
+[tasks.typegen]
+description = "Regenerate TypeScript API & domain contracts from factory-domain (ts-rs)"
+run = "cargo test -p factory-domain export_ts_bindings_to_web"
+
+[tasks.build-daemon]
+description = "Compile the factoryd coordinator binary"
+run = "cargo build -p factory-daemon"
+
+[tasks.web-install]
+description = "Install SvelteKit frontend dependencies via pnpm"
+run = "pnpm --dir web install"
+
+[tasks.web-check]
+description = "Type-check SvelteKit frontend against generated Rust contracts"
+run = "pnpm --dir web check"
+
+[tasks.web-test]
+description = "Run Vitest frontend unit tests"
+run = "pnpm --dir web test"
+
+[tasks.web-build]
+description = "Build production SvelteKit static bundle"
+run = "pnpm --dir web build"
+
+[tasks.web-dev]
+description = "Run SvelteKit dev server on http://localhost:5173"
+run = "pnpm --dir web dev"
+
+[tasks.build]
+description = "Build both factoryd and the SvelteKit web UI"
+depends = ["build-daemon", "web-build"]
+
+[tasks.test]
+description = "Run Rust, Pi bridge, and frontend test suites"
+depends = ["test-rust", "test-bridge", "web-test"]
+
+[tasks.check]
+description = "Run the full pre-PR verification gate (fmt, clippy, Rust/Bun/Web tests, web check & build)"
+depends = ["fmt-check", "clippy", "test-rust", "test-bridge", "web-check", "web-test", "web-build"]
+
+[tasks.run]
+description = "Run factoryd in the foreground on the console (live mode)"
+depends = ["build-daemon"]
+run = "./target/debug/factoryd run"
+
+[tasks.run-demo]
+description = "Run factoryd in the foreground on the console (isolated --demo mode)"
+depends = ["build-daemon"]
+run = "./target/debug/factoryd run --demo"
+
+[tasks.start]
+description = "Start factoryd detached in the background (live mode)"
+depends = ["build-daemon"]
+run = "./target/debug/factoryd start"
+
+[tasks.start-demo]
+description = "Start factoryd detached in the background (isolated --demo mode)"
+depends = ["build-daemon"]
+run = "./target/debug/factoryd start --demo"
+
+[tasks.stop]
+description = "Gracefully stop the background factoryd daemon"
+depends = ["build-daemon"]
+run = "./target/debug/factoryd stop"
+
+[tasks.status]
+description = "Show background factoryd daemon status, PID, URL, and health"
+depends = ["build-daemon"]
+run = "./target/debug/factoryd status"
+
+[tasks.logs]
+description = "Tail the background factoryd log file"
+run = "tail -f ~/.aifragments-factory/factoryd.log"

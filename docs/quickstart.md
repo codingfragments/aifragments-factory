@@ -1,10 +1,11 @@
 # Quickstart & M0 Walking Skeleton Guide
 
-`aifragments-factory` ships a standalone **Rust Coordinator Daemon (`factoryd`)** and a **SvelteKit + Tailwind CSS v4 Mission Control UI (`web/`)** that can run in three modes:
+`aifragments-factory` ships a standalone **Rust Coordinator Daemon (`factoryd`)** and a **themeable SvelteKit + Tailwind CSS v4 Mission Control UI (`web/`)** supporting **Catppuccin Macchiato** (dark) and **Catppuccin Latte** (light).
 
+It runs in three modes:
 1. **Standalone Static Demo Mode (Zero Backend):** Explore the Swimlane Kanban, interactive `Ask`/`Brief`/`Grill`/`StageApproval` gates, Factory Hub meaningful hints, and Local Feedback drawer directly in the browser with deterministic fixtures.
-2. **Backend Demo Mode (`factoryd --demo`):** Runs the real Axum + SQLite (in-memory) daemon seeded with realistic multi-project / multi-repo data without spawning live Rex/Pi processes.
-3. **Live Single-Node Mode (`factoryd`):** Launches real interactive `pi.dev` sessions inside local **Rex** panes with `factory-bridge.ts`, live SSE streaming, steering via `inbox.jsonl`, Human Takeover Lease, and one-click Rex focus switching.
+2. **Backend Demo Mode (`factoryd run --demo` / `start --demo`):** Runs the real Axum + SQLite (in-memory) daemon seeded with realistic multi-project / multi-repo data without spawning live Rex/Pi processes.
+3. **Live Single-Node Mode (`factoryd run` / `start`):** Launches real interactive `pi.dev` sessions inside local **Rex** panes with `factory-bridge.ts`, live SSE streaming, steering via `inbox.jsonl`, Human Takeover Lease, and one-click Rex focus switching.
 
 ---
 
@@ -13,40 +14,51 @@
 - Rust (`cargo` / `rustc`, edition 2024)
 - Node 22+ and `pnpm` (for `web/`)
 - `bun` (for `extensions/pi-factory-bridge/factory-bridge.test.ts`)
+- `mise` (optional task runner via root `mise.toml`)
 - For Live Mode: `git`, `rex` (with Remote Control enabled in Rex.app for automatic client focus switching), and `pi` 1.8+
 
 ---
 
-## 2. Running Locally (Fish Shell)
+## 2. Running Locally With `mise` (Fish Shell)
 
-### Option A — Backend Demo Mode + Web UI
+### Option A — Background Daemon + Web UI
 ```fish
-# Terminal 1: start coordinator daemon in isolated in-memory demo mode
-cargo run -p factory-daemon -- --demo
+# Start factoryd in the background (use `mise run start` for live Rex + Pi mode)
+mise run start-demo
+mise run status
 
-# Terminal 2: start SvelteKit Mission Control UI
-pnpm --dir web install
-pnpm --dir web dev
+# Start SvelteKit Mission Control UI
+mise run web-install
+mise run web-dev
+
+# Later, stop the background daemon cleanly
+mise run stop
 ```
-Open `http://localhost:5173`. Append `?demo=1` (or click **Static Demo** in the top bar) to run purely against frontend fixtures without `factoryd`.
 
-### Option B — Live Single-Node Mode (Real Rex + Pi)
+### Option B — Foreground Console Mode
 ```fish
-# Terminal 1: start persistent coordinator daemon (binds strictly to 127.0.0.1:4170)
-cargo run -p factory-daemon
+# Terminal 1 — foreground daemon with live console logs (Ctrl-C to stop)
+mise run run-demo   # or: mise run run
 
-# Terminal 2: start SvelteKit UI
-pnpm --dir web dev
+# Terminal 2 — SvelteKit UI
+mise run web-dev
 ```
-Click **+ Launch Live Pi Stage** on the Swimlane Board, supply an absolute local repository path, title, and prompt, then watch live `HarnessEvent`s stream over SSE, steer via `inbox.jsonl`, or click **Switch Rex to Agent** for immediate interactive takeover.
+Open `http://localhost:5173`. Append `?demo=1` (or click **Static Demo** in the top bar) to run purely against frontend fixtures without `factoryd`. Use the **☾ Macchiato / ☀ Latte** button in the top bar to switch themes (persisted in `localStorage`, defaulting to your OS light/dark preference).
 
 ---
 
-## 3. Daemon CLI & HTTP/SSE API Surface
+## 3. Daemon CLI (`run | start | stop | status`) & HTTP/SSE API
 
 ```text
-factoryd [--bind 127.0.0.1:4170] [--db <path>] [--work-root <path>] [--demo]
+factoryd run    [--bind 127.0.0.1:4170] [--db <path>] [--work-root <path>] [--demo]
+factoryd start  [--bind 127.0.0.1:4170] [--db <path>] [--work-root <path>] [--demo] [--pid-file <path>] [--log-file <path>]
+factoryd stop   [--pid-file <path>]
+factoryd status [--pid-file <path>]
 ```
+
+- PID metadata defaults to `~/.aifragments-factory/factoryd.pid.json` and background logs to `~/.aifragments-factory/factoryd.log`.
+- `stop` verifies the recorded PID belongs to `factoryd`, sends `SIGTERM` for graceful shutdown, and removes the PID file cleanly (idempotent if already stopped).
+- `status` exits `0` when running and `3` when stopped (auto-cleaning stale PID files).
 
 | Method & Path | Purpose |
 |---|---|
@@ -63,14 +75,9 @@ factoryd [--bind 127.0.0.1:4170] [--db <path>] [--work-root <path>] [--demo]
 
 ---
 
-## 4. Running Full Verification Checks
+## 4. Running the Full Verification Gate
 
 ```fish
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-bun test extensions/pi-factory-bridge/factory-bridge.test.ts
-pnpm --dir web check
-pnpm --dir web test
-pnpm --dir web build
+mise run check
 ```
+(Runs `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace`, `bun test`, `pnpm --dir web check`, `pnpm --dir web test`, and `pnpm --dir web build`.)

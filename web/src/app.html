@@ -1,12 +1,28 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en" data-theme="macchiato">
 	<head>
 		<meta charset="utf-8" />
 		<meta name="viewport" content="width=device-width, initial-scale=1" />
 		<title>aifragments-factory — Mission Control</title>
+		<script>
+			(() => {
+				try {
+					const stored = localStorage.getItem('factory.theme');
+					const theme =
+						stored === 'macchiato' || stored === 'latte'
+							? stored
+							: window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches
+								? 'latte'
+								: 'macchiato';
+					document.documentElement.dataset.theme = theme;
+				} catch {
+					document.documentElement.dataset.theme = 'macchiato';
+				}
+			})();
+		</script>
 		%sveltekit.head%
 	</head>
-	<body class="bg-zinc-950 text-zinc-100 antialiased selection:bg-indigo-500/30">
+	<body class="bg-ctp-crust text-ctp-text antialiased selection:bg-ctp-lavender/30">
 		<div style="display: contents">%sveltekit.body%</div>
 	</body>
 </html>

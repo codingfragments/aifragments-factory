@@ -44,12 +44,12 @@
 <div class="space-y-6">
 	<div class="flex flex-wrap items-center justify-between gap-4">
 		<div>
-			<h1 class="text-lg font-semibold text-white">Parallel Swimlane Board</h1>
-			<p class="text-xs text-zinc-400">
+			<h1 class="text-lg font-semibold text-ctp-text">Parallel Swimlane Board</h1>
+			<p class="text-xs text-ctp-subtext0">
 				{missionStore.snapshot.projects.length} projects · {missionStore.snapshot.runs.length} runs ·
 				{missionStore.snapshot.nodes.length} nodes
 				{#if missionStore.staticMode || missionStore.snapshot.demo_mode}
-					<span class="ml-1 text-indigo-300 font-medium">(Demo Fixture Data)</span>
+					<span class="ml-1 text-ctp-lavender font-medium">(Demo Fixture Data)</span>
 				{/if}
 			</p>
 		</div>
@@ -57,54 +57,58 @@
 		<button
 			type="button"
 			onclick={() => (launchOpen = true)}
-			class="rounded-md bg-indigo-500 hover:bg-indigo-400 px-3.5 py-2 text-xs font-semibold text-white shadow transition cursor-pointer"
+			class="rounded-md bg-ctp-lavender hover:opacity-90 px-3.5 py-2 text-xs font-semibold text-ctp-on-accent shadow transition cursor-pointer"
 		>
 			+ Launch Live Pi Stage
 		</button>
 	</div>
 
 	{#each swimlanes as lane (lane.project.id)}
-		<section class="rounded-xl border border-zinc-800/90 bg-zinc-900/40 overflow-hidden">
+		<section class="rounded-xl border border-ctp-surface0 bg-ctp-mantle overflow-hidden">
 			<div
-				class="px-4 py-2.5 border-b border-zinc-800/80 bg-zinc-900/80 flex items-center justify-between"
+				class="px-4 py-2.5 border-b border-ctp-surface0 bg-ctp-base/70 flex items-center justify-between"
 			>
 				<div class="flex items-center gap-3">
-					<h2 class="text-sm font-semibold text-zinc-100">{lane.project.name}</h2>
-					<span class="text-[11px] font-mono text-zinc-500">{lane.project.workflow_id}</span>
+					<h2 class="text-sm font-semibold text-ctp-text">{lane.project.name}</h2>
+					<span class="text-[11px] font-mono text-ctp-overlay1">{lane.project.workflow_id}</span>
 				</div>
 				<div class="flex items-center gap-2 text-xs">
-					<span class="text-zinc-400">{lane.totalRuns} runs</span>
+					<span class="text-ctp-subtext0">{lane.totalRuns} runs</span>
 					{#if lane.attentionCount > 0}
-						<span class="rounded-full bg-amber-500/20 px-2 py-0.5 text-[11px] text-amber-300">
+						<span
+							class="rounded-full border border-ctp-yellow/40 bg-ctp-yellow/15 px-2 py-0.5 text-[11px] font-medium text-ctp-yellow"
+						>
 							{lane.attentionCount} attention
 						</span>
 					{/if}
 				</div>
 			</div>
 
-			<div class="grid grid-cols-1 md:grid-cols-4 xl:grid-cols-7 divide-y md:divide-y-0 md:divide-x divide-zinc-800/70">
+			<div
+				class="grid grid-cols-1 md:grid-cols-4 xl:grid-cols-7 divide-y md:divide-y-0 md:divide-x divide-ctp-surface0"
+			>
 				{#each KANBAN_COLUMNS as col (col.id)}
 					{@const cards = lane.byColumn[col.id] ?? []}
 					<div class="p-2.5 min-h-[140px] flex flex-col gap-2">
 						<div class="flex items-center justify-between px-1">
-							<span class="text-[11px] font-medium uppercase tracking-wider text-zinc-400">
+							<span class="text-[11px] font-medium uppercase tracking-wider text-ctp-subtext0">
 								{col.label}
 							</span>
 							{#if cards.length > 0}
-								<span class="text-[10px] font-mono text-zinc-500">{cards.length}</span>
+								<span class="text-[10px] font-mono text-ctp-overlay1">{cards.length}</span>
 							{/if}
 						</div>
 
 						{#each cards as card (card.run.id)}
 							<div
 								class="rounded-lg border p-2.5 space-y-2 transition {card.needsAttention
-									? 'border-amber-500/40 bg-zinc-900 shadow-sm'
-									: 'border-zinc-800 bg-zinc-950/70 hover:border-zinc-700'}"
+									? 'border-ctp-yellow/60 bg-ctp-base shadow-sm'
+									: 'border-ctp-surface0 bg-ctp-base/70 hover:border-ctp-surface1'}"
 							>
 								<div class="flex items-start justify-between gap-1.5">
 									<a
 										href="/runs/{card.run.id}"
-										class="text-xs font-medium text-zinc-100 hover:text-indigo-300 leading-snug line-clamp-2"
+										class="text-xs font-medium text-ctp-text hover:text-ctp-lavender leading-snug line-clamp-2"
 									>
 										{card.requirement?.title ?? card.run.id}
 									</a>
@@ -121,7 +125,7 @@
 
 									{#if card.run.workspace.repos.length > 1}
 										<span
-											class="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-mono text-zinc-300"
+											class="rounded bg-ctp-surface0 px-1.5 py-0.5 text-[10px] font-mono text-ctp-subtext1"
 										>
 											{card.run.workspace.repos.length} repos
 										</span>
@@ -130,17 +134,17 @@
 									{#each card.pendingGates as gate (gate.id)}
 										<a
 											href="/runs/{card.run.id}"
-											class="rounded bg-amber-500/20 border border-amber-500/40 px-1.5 py-0.5 text-[10px] uppercase font-semibold text-amber-200 hover:bg-amber-500/30"
+											class="rounded bg-ctp-yellow/20 border border-ctp-yellow/50 px-1.5 py-0.5 text-[10px] uppercase font-semibold text-ctp-yellow hover:bg-ctp-yellow/30"
 										>
 											{gate.gate_type}
 										</a>
 									{/each}
 								</div>
 
-								<div class="flex items-center justify-between gap-1 pt-1 border-t border-zinc-800/80">
+								<div class="flex items-center justify-between gap-1 pt-1 border-t border-ctp-surface0">
 									<a
 										href="/runs/{card.run.id}"
-										class="text-[11px] text-indigo-300 hover:text-indigo-200 font-medium"
+										class="text-[11px] text-ctp-blue hover:underline font-medium"
 									>
 										Inspect →
 									</a>
@@ -148,7 +152,7 @@
 										<button
 											type="button"
 											onclick={() => void missionStore.focusRex(card.latestAttempt!.id)}
-											class="rounded border border-zinc-700 bg-zinc-900 hover:bg-zinc-800 px-1.5 py-0.5 text-[10px] font-mono text-zinc-300 cursor-pointer"
+											class="rounded border border-ctp-surface1 bg-ctp-mantle hover:bg-ctp-surface0 px-1.5 py-0.5 text-[10px] font-mono text-ctp-subtext1 hover:text-ctp-text cursor-pointer"
 											title="Switch connected Rex client directly to this agent pane"
 										>
 											Switch Rex ↗
@@ -165,12 +169,12 @@
 </div>
 
 {#if launchOpen}
-	<div class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-4">
-		<div class="w-full max-w-lg rounded-xl border border-zinc-800 bg-zinc-900 shadow-2xl">
-			<div class="px-5 py-4 border-b border-zinc-800 flex items-center justify-between">
+	<div class="fixed inset-0 z-50 flex items-center justify-center bg-ctp-crust/80 backdrop-blur-xs p-4">
+		<div class="w-full max-w-lg rounded-xl border border-ctp-surface1 bg-ctp-mantle shadow-2xl">
+			<div class="px-5 py-4 border-b border-ctp-surface0 flex items-center justify-between">
 				<div>
-					<h2 class="text-sm font-semibold text-white">Launch Live Pi Stage in Rex (M0)</h2>
-					<p class="text-xs text-zinc-400">
+					<h2 class="text-sm font-semibold text-ctp-text">Launch Live Pi Stage in Rex (M0)</h2>
+					<p class="text-xs text-ctp-subtext0">
 						Spawns always-interactive <code class="font-mono">pi</code> +
 						<code class="font-mono">factory-bridge.ts</code> inside a background Rex window.
 					</p>
@@ -178,7 +182,7 @@
 				<button
 					type="button"
 					onclick={() => (launchOpen = false)}
-					class="text-zinc-400 hover:text-white cursor-pointer"
+					class="text-ctp-subtext0 hover:text-ctp-text cursor-pointer"
 				>
 					✕
 				</button>
@@ -187,57 +191,59 @@
 			<form onsubmit={handleLaunch} class="p-5 space-y-3 text-xs">
 				<div class="grid grid-cols-2 gap-3">
 					<label class="space-y-1 block">
-						<span class="text-zinc-400">Project Name</span>
+						<span class="text-ctp-subtext0">Project Name</span>
 						<input
 							type="text"
 							bind:value={projectName}
-							class="w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
+							class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-ctp-text"
 						/>
 					</label>
 					<label class="space-y-1 block">
-						<span class="text-zinc-400">Stage</span>
+						<span class="text-ctp-subtext0">Stage</span>
 						<select
 							bind:value={stageId}
-							class="w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
+							class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-ctp-text"
 						>
 							<option value="discover">discover</option>
 							<option value="plan">plan</option>
 							<option value="implement">implement</option>
+							<option value="test">test</option>
 							<option value="review">review</option>
+							<option value="pr_deploy">pr_deploy</option>
 						</select>
 					</label>
 				</div>
 
 				<label class="space-y-1 block">
-					<span class="text-zinc-400">Local Repository Path</span>
+					<span class="text-ctp-subtext0">Local Repository Path (absolute)</span>
 					<input
 						type="text"
 						bind:value={repoPath}
 						placeholder="/Users/.../my-repo"
 						required
-						class="w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-zinc-100"
+						class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 font-mono text-ctp-text"
 					/>
 				</label>
 
 				<label class="space-y-1 block">
-					<span class="text-zinc-400">Requirement Title</span>
+					<span class="text-ctp-subtext0">Requirement Title</span>
 					<input
 						type="text"
 						bind:value={reqTitle}
 						placeholder="Inspect workspace crates and propose M1a engine plan"
 						required
-						class="w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
+						class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-ctp-text"
 					/>
 				</label>
 
 				<label class="space-y-1 block">
-					<span class="text-zinc-400">Initial Stage Prompt</span>
+					<span class="text-ctp-subtext0">Initial Stage Prompt</span>
 					<textarea
 						bind:value={prompt}
 						rows="4"
 						placeholder="Explore the repo, ask any clarifying questions with factory_ask, and emit discovery.md..."
 						required
-						class="w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-zinc-100"
+						class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-ctp-text"
 					></textarea>
 				</label>
 
@@ -245,14 +251,14 @@
 					<button
 						type="button"
 						onclick={() => (launchOpen = false)}
-						class="rounded-md border border-zinc-700 px-3 py-1.5 text-zinc-300 hover:bg-zinc-800 cursor-pointer"
+						class="rounded-md border border-ctp-surface1 px-3 py-1.5 text-ctp-subtext1 hover:bg-ctp-surface0 cursor-pointer"
 					>
 						Cancel
 					</button>
 					<button
 						type="submit"
 						disabled={launching}
-						class="rounded-md bg-indigo-500 hover:bg-indigo-400 disabled:opacity-50 px-4 py-1.5 font-semibold text-white cursor-pointer"
+						class="rounded-md bg-ctp-lavender hover:opacity-90 disabled:opacity-50 px-4 py-1.5 font-semibold text-ctp-on-accent cursor-pointer"
 					>
 						{launching ? 'Launching...' : 'Launch in Rex'}
 					</button>
