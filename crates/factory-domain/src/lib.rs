@@ -1,0 +1,611 @@
+pub mod gates;
+pub mod harness;
+pub mod ids;
+pub mod memory;
+pub mod persona;
+pub mod workflow;
+pub mod workspace;
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+pub use gates::*;
+pub use harness::*;
+pub use ids::*;
+pub use memory::*;
+pub use persona::*;
+pub use workflow::*;
+pub use workspace::*;
+
+/// Complete read snapshot served by `GET /api/state` and Static Demo Mode.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FactorySnapshot {
+    pub demo_mode: bool,
+    pub projects: Vec<Project>,
+    pub repositories: Vec<Repository>,
+    pub nodes: Vec<Node>,
+    pub requirements: Vec<Requirement>,
+    pub runs: Vec<Run>,
+    pub stage_attempts: Vec<StageAttempt>,
+    pub artifacts: Vec<ArtifactRecord>,
+    pub gates: Vec<GateRecord>,
+    pub telemetry_summaries: Vec<RunTelemetrySummary>,
+    pub personas: Vec<ResolvedPersona>,
+    pub memory_docs: Vec<MemoryDoc>,
+    pub memory_proposals: Vec<MemoryProposal>,
+    pub plugins: Vec<PluginRecord>,
+    pub feedback_items: Vec<FeedbackItem>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requirement_workspace_cwd_and_deserialization_invariants() {
+        let single = RequirementWorkspace::new(
+            "/work/p1/req-1",
+            vec![RepoWorktree {
+                repo_id: "r1".into(),
+                slug: "factory".into(),
+                path: "/work/p1/req-1/repos/factory".into(),
+                branch: "factory/req-1".into(),
+                base_ref: "main".into(),
+            }],
+        )
+        .expect("single repo workspace should succeed");
+        assert_eq!(single.active_cwd, "/work/p1/req-1/repos/factory");
+        assert!(!single.is_multi_repo());
+
+        let multi = RequirementWorkspace::new(
+            "/work/p2/req-2",
+            vec![
+                RepoWorktree {
+                    repo_id: "r1".into(),
+                    slug: "api".into(),
+                    path: "/work/p2/req-2/repos/api".into(),
+                    branch: "factory/req-2".into(),
+                    base_ref: "main".into(),
+                },
+                RepoWorktree {
+                    repo_id: "r2".into(),
+                    slug: "web".into(),
+                    path: "/work/p2/req-2/repos/web".into(),
+                    branch: "factory/req-2".into(),
+                    base_ref: "main".into(),
+                },
+            ],
+        )
+        .expect("multi repo workspace should succeed");
+        assert_eq!(multi.active_cwd, "/work/p2/req-2");
+        assert!(multi.is_multi_repo());
+
+        assert_eq!(
+            RequirementWorkspace::new("/work/empty", vec![]).unwrap_err(),
+            WorkspaceError::EmptyRepos
+        );
+        assert_eq!(
+            RequirementWorkspace::new(
+                "/work/dup",
+                vec![
+                    RepoWorktree {
+                        repo_id: "r1".into(),
+                        slug: "api".into(),
+                        path: "/work/dup/repos/api".into(),
+                        branch: "factory/dup".into(),
+                        base_ref: "main".into(),
+                    },
+                    RepoWorktree {
+                        repo_id: "r2".into(),
+                        slug: "api".into(),
+                        path: "/work/dup/repos/api-2".into(),
+                        branch: "factory/dup".into(),
+                        base_ref: "main".into(),
+                    },
+                ],
+            )
+            .unwrap_err(),
+            WorkspaceError::DuplicateRepoSlug("api".into())
+        );
+        assert_eq!(
+            RequirementWorkspace::new(
+                "/work/dup-id",
+                vec![
+                    RepoWorktree {
+                        repo_id: "r1".into(),
+                        slug: "api".into(),
+                        path: "/work/dup-id/repos/api".into(),
+                        branch: "factory/dup".into(),
+                        base_ref: "main".into(),
+                    },
+                    RepoWorktree {
+                        repo_id: "r1".into(),
+                        slug: "web".into(),
+                        path: "/work/dup-id/repos/web".into(),
+                        branch: "factory/dup".into(),
+                        base_ref: "main".into(),
+                    },
+                ],
+            )
+            .unwrap_err(),
+            WorkspaceError::DuplicateRepoId("r1".into())
+        );
+        assert!(matches!(
+            RequirementWorkspace::new(
+                "/work/p2/req-2",
+                vec![
+                    RepoWorktree {
+                        repo_id: "r1".into(),
+                        slug: "api".into(),
+                        path: "/work/p2/req-2/repos/api".into(),
+                        branch: "factory/req-2".into(),
+                        base_ref: "main".into(),
+                    },
+                    RepoWorktree {
+                        repo_id: "r2".into(),
+                        slug: "web".into(),
+                        path: "/elsewhere/web".into(),
+                        branch: "factory/req-2".into(),
+                        base_ref: "main".into(),
+                    },
+                ],
+            ),
+            Err(WorkspaceError::WorktreeOutsideRoot { .. })
+        ));
+
+        // Deserialization must reject mismatched active_cwd, empty repos, and `..` traversal
+        let bad_cwd_json = r#"{
+            "root": "/work/p1/req-1",
+            "repos": [{"repo_id":"r1","slug":"factory","path":"/work/p1/req-1/repos/factory","branch":"b","base_ref":"main"}],
+            "active_cwd": "/unrelated/path"
+        }"#;
+        assert!(serde_json::from_str::<RequirementWorkspace>(bad_cwd_json).is_err());
+
+        let empty_json = r#"{"root":"/work/p1","repos":[],"active_cwd":"/work/p1"}"#;
+        assert!(serde_json::from_str::<RequirementWorkspace>(empty_json).is_err());
+
+        let traversal_json = r#"{
+            "root": "/work/run",
+            "repos": [
+                {"repo_id":"r1","slug":"api","path":"/work/run/repos/api","branch":"b","base_ref":"main"},
+                {"repo_id":"r2","slug":"web","path":"/work/run/../outside","branch":"b","base_ref":"main"}
+            ],
+            "active_cwd": "/work/run"
+        }"#;
+        assert!(serde_json::from_str::<RequirementWorkspace>(traversal_json).is_err());
+
+        let same_as_root = RequirementWorkspace::new(
+            "/work/run",
+            vec![
+                RepoWorktree {
+                    repo_id: "r1".into(),
+                    slug: "api".into(),
+                    path: "/work/run/repos/api".into(),
+                    branch: "b".into(),
+                    base_ref: "main".into(),
+                },
+                RepoWorktree {
+                    repo_id: "r2".into(),
+                    slug: "web".into(),
+                    path: "/work/run".into(),
+                    branch: "b".into(),
+                    base_ref: "main".into(),
+                },
+            ],
+        );
+        assert!(matches!(
+            same_as_root,
+            Err(WorkspaceError::WorktreeOutsideRoot { .. })
+        ));
+
+        // Leading whitespace must NOT turn a relative path into an accepted absolute descendant
+        let leading_space_json = r#"{
+            "root": "/work/run",
+            "repos": [
+                {"repo_id":"r1","slug":"api","path":" /work/run/api","branch":"b","base_ref":"main"},
+                {"repo_id":"r2","slug":"web","path":"/work/run/web","branch":"b","base_ref":"main"}
+            ],
+            "active_cwd": "/work/run"
+        }"#;
+        assert!(serde_json::from_str::<RequirementWorkspace>(leading_space_json).is_err());
+    }
+
+    #[test]
+    fn mcp_allowlist_three_layer_merge_and_empty_case() {
+        let empty = resolve_mcp_allowlist(
+            &McpAllowlist::default(),
+            &McpAllowlist::default(),
+            &McpAllowlist::default(),
+        );
+        assert!(empty.is_empty());
+
+        let global = McpAllowlist {
+            servers: vec![
+                McpServerSpec {
+                    name: "shared".into(),
+                    command: Some("shared-global".into()),
+                    args: vec!["--g".into()],
+                    url: None,
+                    env_passthrough: vec![],
+                },
+                McpServerSpec {
+                    name: "git".into(),
+                    command: Some("git-mcp".into()),
+                    args: vec![],
+                    url: None,
+                    env_passthrough: vec![],
+                },
+            ],
+        };
+        let project = McpAllowlist {
+            servers: vec![McpServerSpec {
+                name: "shared".into(),
+                command: Some("shared-project".into()),
+                args: vec!["--p".into()],
+                url: None,
+                env_passthrough: vec!["PROJ_TOKEN".into()],
+            }],
+        };
+        let persona = McpAllowlist {
+            servers: vec![
+                McpServerSpec {
+                    name: "shared".into(),
+                    command: Some("shared-persona".into()),
+                    args: vec!["--persona".into()],
+                    url: None,
+                    env_passthrough: vec!["PERSONA_TOKEN".into()],
+                },
+                McpServerSpec {
+                    name: "arch".into(),
+                    command: Some("arch-mcp".into()),
+                    args: vec![],
+                    url: None,
+                    env_passthrough: vec![],
+                },
+            ],
+        };
+
+        let merged = resolve_mcp_allowlist(&global, &project, &persona);
+        let names: Vec<&str> = merged.servers.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["arch", "git", "shared"]);
+        let shared = merged.servers.iter().find(|s| s.name == "shared").unwrap();
+        assert_eq!(shared.command.as_deref(), Some("shared-persona"));
+        assert_eq!(shared.args, vec!["--persona"]);
+        assert_eq!(shared.env_passthrough, vec!["PERSONA_TOKEN"]);
+    }
+
+    #[test]
+    fn lf_framer_handles_empty_partials_split_crlf_and_split_utf8() {
+        // Empty buffer
+        let (lines, consumed) = extract_complete_lf_lines(b"");
+        assert!(lines.is_empty());
+        assert_eq!(consumed, 0);
+
+        // No LF at all
+        let (lines, consumed) = extract_complete_lf_lines(b"{\"partial\":1}");
+        assert!(lines.is_empty());
+        assert_eq!(consumed, 0);
+
+        // CRLF + Unicode U+2028 inside JSON + trailing partial
+        let raw = b"{\"a\":1}\r\n{\"b\":\"line\xe2\x80\xa8sep\"}\n{\"partial\":true";
+        let (lines, consumed) = extract_complete_lf_lines(raw);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], br#"{"a":1}"#);
+        assert_eq!(lines[1], "{\"b\":\"line\u{2028}sep\"}".as_bytes());
+        assert_eq!(&raw[consumed..], br#"{"partial":true"#);
+
+        // Split CRLF and split multi-byte UTF-8 across two chunks
+        let full = "{\"emoji\":\"🚀\"}\r\n{\"done\":true}\n".as_bytes();
+        let split_at = 11; // right inside the 4-byte UTF-8 emoji before \r\n
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&full[..split_at]);
+        let (l1, c1) = extract_complete_lf_lines(&buf);
+        assert!(l1.is_empty());
+        assert_eq!(c1, 0);
+
+        // Split right between \r and \n
+        let cr_end = full.iter().position(|&b| b == b'\r').unwrap() + 1;
+        buf.extend_from_slice(&full[split_at..cr_end]);
+        let (l2, c2) = extract_complete_lf_lines(&buf);
+        assert!(l2.is_empty());
+        assert_eq!(c2, 0);
+
+        // Rest arrives
+        buf.extend_from_slice(&full[cr_end..]);
+        let (l3, c3) = extract_complete_lf_lines(&buf);
+        assert_eq!(l3.len(), 2);
+        assert_eq!(std::str::from_utf8(l3[0]).unwrap(), "{\"emoji\":\"🚀\"}");
+        assert_eq!(std::str::from_utf8(l3[1]).unwrap(), "{\"done\":true}");
+        assert_eq!(c3, buf.len());
+    }
+
+    #[test]
+    fn arch_check_auto_backtrack_cross_product() {
+        let make = |origin, severity| ArchCheckReport {
+            verdict: ArchCheckVerdict::Fail,
+            violations: vec![ArchViolation {
+                severity,
+                origin,
+                rule_ref: "rule-1".into(),
+                repo: "factory".into(),
+                file: "src/lib.rs".into(),
+                summary: "msg".into(),
+                suggested_fix: "fix".into(),
+            }],
+        };
+
+        // Default mode: ONLY DeclaredRule + HardBlocker triggers auto-backtrack
+        assert!(
+            make(
+                ArchViolationOrigin::DeclaredRule,
+                ArchViolationSeverity::HardBlocker
+            )
+            .should_auto_backtrack(false)
+        );
+        assert!(
+            !make(
+                ArchViolationOrigin::DeclaredRule,
+                ArchViolationSeverity::Advisory
+            )
+            .should_auto_backtrack(false)
+        );
+        assert!(
+            !make(
+                ArchViolationOrigin::LlmInferred,
+                ArchViolationSeverity::HardBlocker
+            )
+            .should_auto_backtrack(false)
+        );
+        assert!(
+            !make(
+                ArchViolationOrigin::LlmInferred,
+                ArchViolationSeverity::Advisory
+            )
+            .should_auto_backtrack(false)
+        );
+
+        // Strict mode: any violation triggers auto-backtrack
+        assert!(
+            make(
+                ArchViolationOrigin::LlmInferred,
+                ArchViolationSeverity::Advisory
+            )
+            .should_auto_backtrack(true)
+        );
+        assert!(
+            !ArchCheckReport {
+                verdict: ArchCheckVerdict::Pass,
+                violations: vec![],
+            }
+            .should_auto_backtrack(true)
+        );
+    }
+
+    #[test]
+    fn default_workflow_yaml_parses_into_canonical_workflow_spec() {
+        let spec: WorkflowSpec =
+            serde_yaml::from_str(DEFAULT_WORKFLOW_YAML).expect("parse DEFAULT_WORKFLOW_YAML");
+        assert_eq!(spec.id, "default-sdlc-v1");
+        assert_eq!(spec.stages.len(), 6);
+        assert_eq!(spec.stages[0].id, "discover");
+        assert!(spec.stages[0].checks.is_empty());
+        assert_eq!(spec.stages[0].max_retries, 0);
+        assert_eq!(
+            spec.stages[1].gate_after.as_ref().unwrap().mode,
+            GateAfterMode::Interactive
+        );
+        assert_eq!(spec.stages[2].max_retries, 3);
+        assert_eq!(
+            spec.stages[4].gate_after.as_ref().unwrap().mode,
+            GateAfterMode::PrSignoff
+        );
+    }
+
+    #[test]
+    fn gate_validation_and_defaults_and_safe_int_bounds() {
+        // Omitted trust_project_pi / strict_arch_blocking default to false (fail-closed)
+        let proj: Project = serde_json::from_str(
+            r#"{"id":"p1","slug":"s","name":"n","workflow_id":"w","memory_root":"/m","created_at_ms":1}"#,
+        )
+        .expect("project with omitted opt-in booleans");
+        assert!(!proj.trust_project_pi);
+        assert!(!proj.strict_arch_blocking);
+
+        // Ask with 0 questions rejected
+        assert_eq!(
+            GatePayload::Ask { questions: vec![] }
+                .validate()
+                .unwrap_err(),
+            GateValidationError::InvalidAskQuestionCount(0)
+        );
+        // Ask with 1 option rejected
+        let bad_ask = GatePayload::Ask {
+            questions: vec![AskQuestion {
+                id: "q1".into(),
+                question: "Pick?".into(),
+                context: None,
+                multi_select: false,
+                options: vec![AskOption {
+                    label: "Only one".into(),
+                    description: None,
+                    recommended: false,
+                    tradeoffs: vec![],
+                }],
+            }],
+        };
+        assert!(matches!(
+            bad_ask.validate(),
+            Err(GateValidationError::InvalidOptionCount { count: 1, .. })
+        ));
+
+        // Discriminator mismatch rejected
+        let mismatched = GateRecord {
+            id: "g1".into(),
+            run_id: "r1".into(),
+            attempt_id: "a1".into(),
+            gate_type: GateType::Brief,
+            status: GateStatus::Pending,
+            request: GatePayload::StageApproval {
+                stage_id: "review".into(),
+                artifact_ids: vec![],
+                memory_proposal_ids: vec![],
+            },
+            response: None,
+            created_at_ms: 1,
+            resolved_at_ms: None,
+        };
+        assert!(matches!(
+            mismatched.validate(),
+            Err(GateValidationError::DiscriminatorMismatch { .. })
+        ));
+
+        // Incomplete Resolved gate (missing response / resolved_at_ms) rejected
+        let incomplete_resolved = GateRecord {
+            id: "g2".into(),
+            run_id: "r1".into(),
+            attempt_id: "a1".into(),
+            gate_type: GateType::StageApproval,
+            status: GateStatus::Resolved,
+            request: GatePayload::StageApproval {
+                stage_id: "review".into(),
+                artifact_ids: vec![],
+                memory_proposal_ids: vec![],
+            },
+            response: None,
+            created_at_ms: 1,
+            resolved_at_ms: None,
+        };
+        assert!(matches!(
+            incomplete_resolved.validate(),
+            Err(GateValidationError::InvalidLifecycleState {
+                status: GateStatus::Resolved,
+                ..
+            })
+        ));
+
+        // Command envelope JS-safe integer bounds
+        let ok_cmd = HarnessCommandEnvelope {
+            seq: MAX_SAFE_JS_INT,
+            cmd_id: "c1".into(),
+            command: HarnessCommand::Shutdown,
+        };
+        assert!(ok_cmd.has_valid_seq());
+        let bad_cmd = HarnessCommandEnvelope {
+            seq: MAX_SAFE_JS_INT + 1,
+            cmd_id: "c2".into(),
+            command: HarnessCommand::Shutdown,
+        };
+        assert!(!bad_cmd.has_valid_seq());
+        let json = serde_json::to_value(&ok_cmd).expect("serialize flattened command");
+        assert_eq!(json["type"], "shutdown");
+        assert_eq!(json["seq"], MAX_SAFE_JS_INT);
+    }
+
+    /// Exports all `ts-rs` TypeScript bindings into `web/src/lib/generated/` and writes a clean `index.ts` barrel.
+    #[test]
+    fn export_ts_bindings_to_web() {
+        let out_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../web/src/lib/generated");
+        std::fs::create_dir_all(&out_dir).expect("create generated TS dir");
+
+        FactorySnapshot::export_all_to(&out_dir).expect("export FactorySnapshot bindings");
+        HarnessEvent::export_all_to(&out_dir).expect("export HarnessEvent bindings");
+        HarnessCommandEnvelope::export_all_to(&out_dir)
+            .expect("export HarnessCommandEnvelope bindings");
+        StageLaunchConfig::export_all_to(&out_dir).expect("export StageLaunchConfig bindings");
+        SpawnSpec::export_all_to(&out_dir).expect("export SpawnSpec bindings");
+        MuxClientInfo::export_all_to(&out_dir).expect("export MuxClientInfo bindings");
+        FocusOutcome::export_all_to(&out_dir).expect("export FocusOutcome bindings");
+        WorkflowSpec::export_all_to(&out_dir).expect("export WorkflowSpec bindings");
+        ArchCheckReport::export_all_to(&out_dir).expect("export ArchCheckReport bindings");
+        HarnessTier::export_all_to(&out_dir).expect("export HarnessTier bindings");
+        CaptureFormat::export_all_to(&out_dir).expect("export CaptureFormat bindings");
+
+        let mut stems = vec![
+            "ArchCheckReport",
+            "ArchCheckVerdict",
+            "ArchViolation",
+            "ArchViolationOrigin",
+            "ArchViolationSeverity",
+            "ArtifactRecord",
+            "AskOption",
+            "AskQuestion",
+            "BriefChunk",
+            "BriefTray",
+            "CaptureFormat",
+            "FactorySnapshot",
+            "FeedbackItem",
+            "FeedbackKind",
+            "FeedbackStatus",
+            "FocusOutcome",
+            "GateAfterMode",
+            "GateAfterSpec",
+            "GatePayload",
+            "GateRecord",
+            "GateStatus",
+            "GateType",
+            "GrillDecision",
+            "HarnessCommand",
+            "HarnessCommandEnvelope",
+            "HarnessEvent",
+            "HarnessTier",
+            "McpAllowlist",
+            "McpServerSpec",
+            "MemoryDoc",
+            "MemoryLayer",
+            "MemoryProposal",
+            "MemoryProposalStatus",
+            "ModelSpec",
+            "ModelSwitchKind",
+            "MuxClientInfo",
+            "MuxHandle",
+            "MuxKind",
+            "Node",
+            "NodeHealth",
+            "NodeId",
+            "NodeStatus",
+            "PluginRecord",
+            "PluginStatus",
+            "PrSetEntry",
+            "PrState",
+            "Project",
+            "RepoWorktree",
+            "Repository",
+            "Requirement",
+            "RequirementStatus",
+            "RequirementWorkspace",
+            "ResolvedPersona",
+            "Run",
+            "RunStatus",
+            "RunTelemetrySummary",
+            "SpawnSpec",
+            "StageAttempt",
+            "StageAttemptStatus",
+            "StageLaunchConfig",
+            "StageVerdict",
+            "ThinkingLevel",
+            "TransportKind",
+            "WorkflowSpec",
+            "WorkflowStageSpec",
+            "serde_json/JsonValue",
+        ];
+        stems.sort();
+
+        for stem in &stems {
+            let expected = out_dir.join(format!("{stem}.ts"));
+            assert!(
+                expected.exists(),
+                "expected generated TypeScript binding at {}",
+                expected.display()
+            );
+        }
+
+        let mut barrel =
+            String::from("// Auto-generated by `factory-domain` (`ts-rs`). Do not hand-edit.\n\n");
+        for stem in &stems {
+            barrel.push_str(&format!("export type * from './{stem}';\n"));
+        }
+        std::fs::write(out_dir.join("index.ts"), barrel).expect("write generated index.ts");
+    }
+}
