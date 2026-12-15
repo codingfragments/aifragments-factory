@@ -4,10 +4,18 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::gates::GateType;
-use crate::ids::{MuxKind, NodeId};
+use crate::ids::{MAX_SAFE_JS_INT, MuxKind, NodeId};
 use crate::persona::ResolvedPersona;
 use crate::workflow::StageVerdict;
 use crate::workspace::RequirementWorkspace;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ModelSwitchKind {
+    AutomaticFailover,
+    ManualOverride,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -62,6 +70,7 @@ pub struct StageLaunchConfig {
     pub initial_prompt: String,
     pub budget_cap_usd: Option<f64>,
     /// Defaults to `false` (`--no-approve`) for repo trust safety.
+    #[serde(default)]
     pub trust_project_pi: bool,
 }
 
@@ -112,6 +121,7 @@ pub enum HarnessEvent {
     ModelSwitched {
         from_model: String,
         to_model: String,
+        switch_kind: ModelSwitchKind,
         reason: String,
         #[ts(type = "number")]
         ts_ms: i64,
@@ -212,6 +222,13 @@ pub struct HarnessCommandEnvelope {
     pub cmd_id: String,
     #[serde(flatten)]
     pub command: HarnessCommand,
+}
+
+impl HarnessCommandEnvelope {
+    /// Returns true if `seq` is positive and fits losslessly in a JS/TS `number` (`<= 2^53 - 1`).
+    pub fn has_valid_seq(&self) -> bool {
+        self.seq >= 1 && self.seq <= MAX_SAFE_JS_INT
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

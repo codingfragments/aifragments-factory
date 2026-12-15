@@ -4,8 +4,12 @@ import type { RepoWorktree } from "./RepoWorktree";
 /**
  * First-class workspace abstraction supporting both 1-repo and N-repo requirements.
  *
- * Invariant (RFC-002 / RFC-003):
- * - Single-repo requirement: `active_cwd` points directly to the repo worktree.
- * - Multi-repo requirement: `active_cwd` points to `root` containing sibling `repos/<slug>/`.
+ * Invariants (RFC-002 / RFC-003):
+ * - Non-empty `root` and at least one repo worktree.
+ * - Unique `repo_id` and unique `slug` across `repos`.
+ * - Single-repo requirement: `active_cwd == repos[0].path`.
+ * - Multi-repo requirement: `active_cwd == root` and each worktree path resides under `root`.
+ *
+ * Deserialization enforces all invariants via `TryFrom`.
  */
 export type RequirementWorkspace = { root: string, repos: Array<RepoWorktree>, active_cwd: string, };

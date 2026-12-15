@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use ts_rs::TS;
@@ -6,10 +8,24 @@ use crate::ids::{MuxKind, NodeId, TransportKind};
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum WorkspaceError {
+    #[error("requirement workspace root must not be empty")]
+    EmptyRoot,
     #[error("requirement workspace must contain at least one repository worktree")]
     EmptyRepos,
+    #[error("duplicate repository id `{0}` in requirement workspace")]
+    DuplicateRepoId(String),
     #[error("duplicate repository slug `{0}` in requirement workspace")]
     DuplicateRepoSlug(String),
+    #[error("repository `{0}` has an empty worktree path")]
+    EmptyRepoPath(String),
+    #[error("invalid active_cwd `{actual}`; expected `{expected}`")]
+    InvalidActiveCwd { expected: String, actual: String },
+    #[error("multi-repo worktree `{slug}` path `{path}` must reside under workspace root `{root}`")]
+    WorktreeOutsideRoot {
+        slug: String,
+        path: String,
+        root: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -20,7 +36,9 @@ pub struct Project {
     pub name: String,
     pub workflow_id: String,
     pub memory_root: String,
+    #[serde(default)]
     pub trust_project_pi: bool,
+    #[serde(default)]
     pub strict_arch_blocking: bool,
     #[ts(type = "number")]
     pub created_at_ms: i64,
@@ -70,6 +88,18 @@ pub struct Node {
     pub health: NodeHealth,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum RequirementStatus {
+    #[default]
+    Queued,
+    Active,
+    WaitingForHuman,
+    Completed,
+    Archived,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct Requirement {
@@ -79,6 +109,8 @@ pub struct Requirement {
     pub title: String,
     pub description: String,
     pub target_repo_ids: Vec<String>,
+    #[serde(default)]
+    pub status: RequirementStatus,
     #[ts(type = "number")]
     pub created_at_ms: i64,
 }
@@ -93,12 +125,23 @@ pub struct RepoWorktree {
     pub base_ref: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct RequirementWorkspaceRaw {
+    root: String,
+    repos: Vec<RepoWorktree>,
+    active_cwd: String,
+}
+
 /// First-class workspace abstraction supporting both 1-repo and N-repo requirements.
 ///
-/// Invariant (RFC-002 / RFC-003):
-/// - Single-repo requirement: `active_cwd` points directly to the repo worktree.
-/// - Multi-repo requirement: `active_cwd` points to `root` containing sibling `repos/<slug>/`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+/// Invariants (RFC-002 / RFC-003):
+/// - Non-empty `root` and at least one repo worktree.
+/// - Unique `repo_id` and unique `slug` across `repos`.
+/// - Single-repo requirement: `active_cwd == repos[0].path`.
+/// - Multi-repo requirement: `active_cwd == root` and each worktree path resides under `root`.
+///
+/// Deserialization enforces all invariants via `TryFrom`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
 #[ts(export)]
 pub struct RequirementWorkspace {
     pub root: String,
@@ -106,32 +149,98 @@ pub struct RequirementWorkspace {
     pub active_cwd: String,
 }
 
+impl<'de> Deserialize<'de> for RequirementWorkspace {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RequirementWorkspaceRaw::deserialize(deserializer)?;
+        Self::try_from(raw).map_err(serde::de::Error::custom)
+    }
+}
+
 impl RequirementWorkspace {
     pub fn new(root: impl Into<String>, repos: Vec<RepoWorktree>) -> Result<Self, WorkspaceError> {
-        if repos.is_empty() {
-            return Err(WorkspaceError::EmptyRepos);
-        }
-        let mut seen = std::collections::BTreeSet::new();
-        for repo in &repos {
-            if !seen.insert(repo.slug.as_str()) {
-                return Err(WorkspaceError::DuplicateRepoSlug(repo.slug.clone()));
-            }
-        }
         let root = root.into();
         let active_cwd = if repos.len() == 1 {
             repos[0].path.clone()
         } else {
             root.clone()
         };
-        Ok(Self {
+        let ws = Self {
             root,
             repos,
             active_cwd,
-        })
+        };
+        ws.validate()?;
+        Ok(ws)
+    }
+
+    pub fn validate(&self) -> Result<(), WorkspaceError> {
+        let root_trimmed = self.root.trim_end_matches('/');
+        if root_trimmed.is_empty() {
+            return Err(WorkspaceError::EmptyRoot);
+        }
+        if self.repos.is_empty() {
+            return Err(WorkspaceError::EmptyRepos);
+        }
+
+        let mut seen_ids = BTreeSet::new();
+        let mut seen_slugs = BTreeSet::new();
+        for repo in &self.repos {
+            if !seen_ids.insert(repo.repo_id.as_str()) {
+                return Err(WorkspaceError::DuplicateRepoId(repo.repo_id.clone()));
+            }
+            if !seen_slugs.insert(repo.slug.as_str()) {
+                return Err(WorkspaceError::DuplicateRepoSlug(repo.slug.clone()));
+            }
+            if repo.path.trim().is_empty() {
+                return Err(WorkspaceError::EmptyRepoPath(repo.slug.clone()));
+            }
+        }
+
+        let expected_cwd = if self.repos.len() == 1 {
+            &self.repos[0].path
+        } else {
+            let root_prefix = format!("{root_trimmed}/");
+            for repo in &self.repos {
+                if !repo.path.starts_with(&root_prefix) {
+                    return Err(WorkspaceError::WorktreeOutsideRoot {
+                        slug: repo.slug.clone(),
+                        path: repo.path.clone(),
+                        root: self.root.clone(),
+                    });
+                }
+            }
+            &self.root
+        };
+
+        if &self.active_cwd != expected_cwd {
+            return Err(WorkspaceError::InvalidActiveCwd {
+                expected: expected_cwd.clone(),
+                actual: self.active_cwd.clone(),
+            });
+        }
+
+        Ok(())
     }
 
     pub fn is_multi_repo(&self) -> bool {
         self.repos.len() > 1
+    }
+}
+
+impl TryFrom<RequirementWorkspaceRaw> for RequirementWorkspace {
+    type Error = WorkspaceError;
+
+    fn try_from(raw: RequirementWorkspaceRaw) -> Result<Self, Self::Error> {
+        let ws = Self {
+            root: raw.root,
+            repos: raw.repos,
+            active_cwd: raw.active_cwd,
+        };
+        ws.validate()?;
+        Ok(ws)
     }
 }
 

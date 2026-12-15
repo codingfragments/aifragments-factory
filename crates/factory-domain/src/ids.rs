@@ -61,3 +61,6 @@ pub enum CaptureFormat {
     Vt,
     Html,
 }
+
+/// Maximum integer representable losslessly as a JavaScript/TypeScript `number` (`2^53 - 1`).
+pub const MAX_SAFE_JS_INT: u64 = (1u64 << 53) - 1;

@@ -1,12 +1,17 @@
 use factory_domain::*;
+use rusqlite::TransactionBehavior;
 
-use crate::{FactoryStore, StoreResult};
+use crate::{FactoryStore, StoreError, StoreResult};
 
 const BASE_TS: i64 = 1_760_000_000_000;
 
-/// Populate a deterministic, realistic fixture dataset for `--demo` mode,
+/// Populate a deterministic, atomic, repeatable fixture dataset for `--demo` mode,
 /// onboarding/learning, and deterministic UI/TUI/unit tests.
+///
+/// Calling `seed_demo` multiple times on the same store is idempotent and leaves
+/// snapshots and telemetry summaries identical.
 pub fn seed_demo(store: &FactoryStore) -> StoreResult<()> {
+    let tx = store.begin_tx(TransactionBehavior::Immediate)?;
     seed_nodes(store)?;
     seed_personas(store)?;
     seed_plugins(store)?;
@@ -14,6 +19,7 @@ pub fn seed_demo(store: &FactoryStore) -> StoreResult<()> {
     seed_requirements_and_runs(store)?;
     seed_memory(store)?;
     seed_feedback(store)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -286,11 +292,28 @@ fn seed_projects_and_repos(store: &FactoryStore) -> StoreResult<()> {
     Ok(())
 }
 
-fn seed_requirements_and_runs(store: &FactoryStore) -> StoreResult<()> {
-    let wf_yaml =
-        "id: default-sdlc-v1\nstages: [discover, plan, implement, test, review, pr_deploy]\n";
+/// Idempotently ingest a deterministic demo telemetry batch (skips cleanly if already applied).
+fn ingest_demo_events(
+    store: &FactoryStore,
+    run_id: &str,
+    attempt_id: &str,
+    expected_offset: u64,
+    consumed_bytes: u64,
+    events: &[HarnessEvent],
+) -> StoreResult<()> {
+    match store.ingest_stage_events(run_id, attempt_id, expected_offset, consumed_bytes, events) {
+        Ok(_) => Ok(()),
+        Err(StoreError::StaleOffset { actual, .. })
+            if actual >= expected_offset + consumed_bytes =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
 
-    // 1) Multi-repo rich Task-History Graph run in Review/PR Gate (retry + model failover + Cross-Arch advisory)
+fn seed_requirements_and_runs(store: &FactoryStore) -> StoreResult<()> {
+    // 1) Multi-repo rich Task-History Graph run in Review/PR Gate (retry + auto failover + manual override + Cross-Arch advisory)
     store.upsert_requirement(&Requirement {
         id: "req-atlas-checkout".into(),
         project_id: "proj-atlas".into(),
@@ -302,6 +325,7 @@ fn seed_requirements_and_runs(store: &FactoryStore) -> StoreResult<()> {
             "repo-atlas-sdk".into(),
             "repo-atlas-web".into(),
         ],
+        status: RequirementStatus::WaitingForHuman,
         created_at_ms: BASE_TS + 2_000,
     })?;
 
@@ -337,7 +361,7 @@ fn seed_requirements_and_runs(store: &FactoryStore) -> StoreResult<()> {
         id: "run-atlas-checkout".into(),
         requirement_id: "req-atlas-checkout".into(),
         workflow_id: "default-sdlc-v1".into(),
-        workflow_yaml: wf_yaml.into(),
+        workflow_yaml: DEFAULT_WORKFLOW_YAML.into(),
         status: RunStatus::WaitingForHuman,
         current_stage: "review".into(),
         workspace: atlas_ws,
@@ -449,7 +473,7 @@ fn seed_requirements_and_runs(store: &FactoryStore) -> StoreResult<()> {
             node_id: NodeId::local(),
             persona_id: "careful-implementer".into(),
             mux_handle: None,
-            last_event_offset: 3600,
+            last_event_offset: 3200,
             status: StageAttemptStatus::Succeeded,
             verdict: Some(StageVerdict::Pass),
             started_at_ms: BASE_TS + 30_200,
@@ -503,7 +527,7 @@ fn seed_requirements_and_runs(store: &FactoryStore) -> StoreResult<()> {
         id: "art-atlas-arch".into(),
         attempt_id: "att-atlas-rev-1".into(),
         name: "arch-check.json".into(),
-        sha256: "e3b0c44298fc1c149afbf4c8996fb924".into(),
+        sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
         rel_path: "runs/run-atlas-checkout/att-atlas-rev-1/arch-check.json".into(),
         mime_type: "application/json".into(),
         created_at_ms: BASE_TS + 47_000,
@@ -512,37 +536,47 @@ fn seed_requirements_and_runs(store: &FactoryStore) -> StoreResult<()> {
         id: "art-atlas-docs".into(),
         attempt_id: "att-atlas-rev-1".into(),
         name: "docs-diff.md".into(),
-        sha256: "9f86d081884c7d659a2feaa0c55ad015".into(),
+        sha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08".into(),
         rel_path: "runs/run-atlas-checkout/att-atlas-rev-1/docs-diff.md".into(),
         mime_type: "text/markdown".into(),
         created_at_ms: BASE_TS + 47_200,
     })?;
 
-    store.append_telemetry_event(
+    // Includes 1 AutomaticFailover + 1 ManualOverride so failover metrics stay exact
+    ingest_demo_events(
+        store,
         "run-atlas-checkout",
         "att-atlas-impl-2",
-        &HarnessEvent::ModelSwitched {
-            from_model: "anthropic/claude-sonnet-4-6".into(),
-            to_model: "openai/gpt-6.3-astra".into(),
-            reason: "provider_429_rate_limit".into(),
-            ts_ms: BASE_TS + 32_000,
-        },
-    )?;
-    store.append_telemetry_event(
-        "run-atlas-checkout",
-        "att-atlas-impl-2",
-        &HarnessEvent::TurnEnded {
-            turn_index: 4,
-            model: "openai/gpt-6.3-astra".into(),
-            input_tokens: 42_800,
-            output_tokens: 6_150,
-            cache_read_tokens: 28_000,
-            cost_usd: Some(0.41),
-            ts_ms: BASE_TS + 37_500,
-        },
+        3200,
+        400,
+        &[
+            HarnessEvent::ModelSwitched {
+                from_model: "anthropic/claude-sonnet-4-6".into(),
+                to_model: "openai/gpt-6.3-astra".into(),
+                switch_kind: ModelSwitchKind::AutomaticFailover,
+                reason: "provider_429_rate_limit".into(),
+                ts_ms: BASE_TS + 32_000,
+            },
+            HarnessEvent::ModelSwitched {
+                from_model: "openai/gpt-6.3-astra".into(),
+                to_model: "anthropic/claude-opus-4-6".into(),
+                switch_kind: ModelSwitchKind::ManualOverride,
+                reason: "operator_preferred_model".into(),
+                ts_ms: BASE_TS + 33_000,
+            },
+            HarnessEvent::TurnEnded {
+                turn_index: 4,
+                model: "anthropic/claude-opus-4-6".into(),
+                input_tokens: 42_800,
+                output_tokens: 6_150,
+                cache_read_tokens: 28_000,
+                cost_usd: Some(0.41),
+                ts_ms: BASE_TS + 37_500,
+            },
+        ],
     )?;
 
-    store.upsert_gate(&GateRecord {
+    store.register_gate_request(&GateRecord {
         id: "gate-atlas-pr".into(),
         run_id: "run-atlas-checkout".into(),
         attempt_id: "att-atlas-rev-1".into(),
@@ -567,6 +601,7 @@ fn seed_requirements_and_runs(store: &FactoryStore) -> StoreResult<()> {
         "req-m2-ssh",
         "ssh-transport",
         "Implement one-way SshTransport with multiplexed host watcher",
+        RequirementStatus::WaitingForHuman,
         "run-m2-ssh",
         "plan",
         RunStatus::WaitingForHuman,
@@ -575,7 +610,7 @@ fn seed_requirements_and_runs(store: &FactoryStore) -> StoreResult<()> {
         "att-m2-ssh-plan-1",
         BASE_TS + 12_000,
     )?;
-    store.upsert_gate(&GateRecord {
+    store.register_gate_request(&GateRecord {
         id: "gate-m2-ssh-brief".into(),
         run_id: "run-m2-ssh".into(),
         attempt_id: "att-m2-ssh-plan-1".into(),
@@ -636,6 +671,7 @@ fn seed_requirements_and_runs(store: &FactoryStore) -> StoreResult<()> {
         "req-m2-herder",
         "herder-adapter",
         "Add HerderAdapter fallback behind MultiplexerAdapter",
+        RequirementStatus::WaitingForHuman,
         "run-m2-herder",
         "discover",
         RunStatus::WaitingForHuman,
@@ -644,7 +680,7 @@ fn seed_requirements_and_runs(store: &FactoryStore) -> StoreResult<()> {
         "att-m2-herder-disc-1",
         BASE_TS + 20_000,
     )?;
-    store.upsert_gate(&GateRecord {
+    store.register_gate_request(&GateRecord {
         id: "gate-m2-herder-ask".into(),
         run_id: "run-m2-herder".into(),
         attempt_id: "att-m2-herder-disc-1".into(),
@@ -680,7 +716,70 @@ fn seed_requirements_and_runs(store: &FactoryStore) -> StoreResult<()> {
         resolved_at_ms: None,
     })?;
 
-    // 4) Factory repo run in PausedForTakeover (human typed directly in Rex pane!)
+    // 4) Factory repo run in Plan waiting on a PENDING `factory_grill` gate
+    seed_simple_run(
+        store,
+        "proj-factory",
+        "repo-factory",
+        "aifragments-factory",
+        "req-m2-plugins",
+        "plugin-sdk-rpc",
+        "Design JSON-RPC 2.0 stdio Plugin Host & capability sandbox",
+        RequirementStatus::WaitingForHuman,
+        "run-m2-plugins",
+        "plan",
+        RunStatus::WaitingForHuman,
+        StageAttemptStatus::WaitingForHuman,
+        "staff-architect",
+        "att-m2-plugins-plan-1",
+        BASE_TS + 22_000,
+    )?;
+    store.register_gate_request(&GateRecord {
+        id: "gate-m2-plugins-grill".into(),
+        run_id: "run-m2-plugins".into(),
+        attempt_id: "att-m2-plugins-plan-1".into(),
+        gate_type: GateType::Grill,
+        status: GateStatus::Pending,
+        request: GatePayload::Grill {
+            topic: "Plugin Crash Isolation & Restart Backoff".into(),
+            round: 1,
+            question: AskQuestion {
+                id: "q-plugin-restart".into(),
+                question: "If a TelemetryPlugin crashes mid-run, how should the Coordinator respond?"
+                    .into(),
+                context: Some(
+                    "Tests our crash-isolation invariant in docs/plugins.md before implementing."
+                        .into(),
+                ),
+                multi_select: false,
+                options: vec![
+                    AskOption {
+                        label: "Mark Degraded + Continue Runs (Recommended)".into(),
+                        description: Some(
+                            "Never interrupt active coding stages; buffer telemetry locally and retry plugin with backoff."
+                                .into(),
+                        ),
+                        recommended: true,
+                        tradeoffs: vec!["Zero disruption to active agents".into()],
+                    },
+                    AskOption {
+                        label: "Pause Active Runs Until Plugin Recovers".into(),
+                        description: Some(
+                            "Guarantees zero telemetry gaps at the expense of stalling runs.".into(),
+                        ),
+                        recommended: false,
+                        tradeoffs: vec!["A flaky external plugin stalls the whole factory".into()],
+                    },
+                ],
+            },
+            prior_decisions: vec![],
+        },
+        response: None,
+        created_at_ms: BASE_TS + 45_500,
+        resolved_at_ms: None,
+    })?;
+
+    // 5) Factory repo run in PausedForTakeover (human typed directly in Rex pane!)
     seed_simple_run(
         store,
         "proj-factory",
@@ -689,6 +788,7 @@ fn seed_requirements_and_runs(store: &FactoryStore) -> StoreResult<()> {
         "req-m1b-tui",
         "ratatui-cockpit",
         "Build Ratatui status cockpit with one-key Rex focus jump",
+        RequirementStatus::Active,
         "run-m1b-tui",
         "implement",
         RunStatus::PausedForTakeover,
@@ -697,16 +797,19 @@ fn seed_requirements_and_runs(store: &FactoryStore) -> StoreResult<()> {
         "att-m1b-tui-impl-1",
         BASE_TS + 25_000,
     )?;
-    store.append_telemetry_event(
+    ingest_demo_events(
+        store,
         "run-m1b-tui",
         "att-m1b-tui-impl-1",
-        &HarnessEvent::HumanTakeoverStarted {
+        256,
+        128,
+        &[HarnessEvent::HumanTakeoverStarted {
             trigger: "rex_pane_keyboard_input".into(),
             ts_ms: BASE_TS + 44_000,
-        },
+        }],
     )?;
 
-    // 5) Completed run with historical Grill gate for reference
+    // 6) Completed run with historical resolved Grill gate
     seed_simple_run(
         store,
         "proj-factory",
@@ -715,6 +818,7 @@ fn seed_requirements_and_runs(store: &FactoryStore) -> StoreResult<()> {
         "req-m0-domain",
         "domain-store-spine",
         "Scaffold Rust workspace, factory-domain ts-rs contracts & SQLite store",
+        RequirementStatus::Completed,
         "run-m0-domain",
         "pr_deploy",
         RunStatus::Completed,
@@ -723,37 +827,35 @@ fn seed_requirements_and_runs(store: &FactoryStore) -> StoreResult<()> {
         "att-m0-domain-pr-1",
         BASE_TS + 5_000,
     )?;
-    store.upsert_gate(&GateRecord {
+    store.register_gate_request(&GateRecord {
         id: "gate-m0-grill".into(),
         run_id: "run-m0-domain".into(),
         attempt_id: "att-m0-domain-pr-1".into(),
         gate_type: GateType::Grill,
         status: GateStatus::Resolved,
         request: GatePayload::Grill {
-            topic: "SQLite FTS5 & Offset Monotonicity".into(),
+            topic: "Transactional Event Ingestion".into(),
             round: 1,
             question: AskQuestion {
                 id: "q-grill-offset".into(),
-                question: "Should advance_event_offset reject or clamp out-of-order offsets?"
+                question: "How should event persistence and offset advancement be coordinated?"
                     .into(),
                 context: Some(
-                    "Guards against stale polling sweeps overwriting newer watcher offsets.".into(),
+                    "Prevents duplicate token/cost accounting after daemon restarts.".into(),
                 ),
                 multi_select: false,
                 options: vec![
                     AskOption {
-                        label: "Clamp via SQL MAX() (Recommended)".into(),
-                        description: Some(
-                            "Idempotent and crash-safe under concurrent reconciliation.".into(),
-                        ),
+                        label:
+                            "Single IMMEDIATE Transaction + Optimistic Offset Check (Recommended)"
+                                .into(),
+                        description: Some("Atomic, replay-safe, and rejects stale batches.".into()),
                         recommended: true,
                         tradeoffs: vec![],
                     },
                     AskOption {
-                        label: "Return error on regression".into(),
-                        description: Some(
-                            "Surfaces bugs loudly but complicates reconnect sweeps.".into(),
-                        ),
+                        label: "Two Separate Writes".into(),
+                        description: Some("Simpler code but duplicates tokens on crash.".into()),
                         recommended: false,
                         tradeoffs: vec![],
                     },
@@ -761,7 +863,9 @@ fn seed_requirements_and_runs(store: &FactoryStore) -> StoreResult<()> {
             },
             prior_decisions: vec![],
         },
-        response: Some(serde_json::json!({ "selected": "Clamp via SQL MAX() (Recommended)" })),
+        response: Some(serde_json::json!({
+            "selected": "Single IMMEDIATE Transaction + Optimistic Offset Check (Recommended)"
+        })),
         created_at_ms: BASE_TS + 6_000,
         resolved_at_ms: Some(BASE_TS + 7_000),
     })?;
@@ -778,6 +882,7 @@ fn seed_simple_run(
     req_id: &str,
     slug: &str,
     title: &str,
+    req_status: RequirementStatus,
     run_id: &str,
     stage: &str,
     run_status: RunStatus,
@@ -793,6 +898,7 @@ fn seed_simple_run(
         title: title.into(),
         description: format!("Demo requirement for {title}."),
         target_repo_ids: vec![repo_id.into()],
+        status: req_status,
         created_at_ms,
     })?;
 
@@ -812,9 +918,7 @@ fn seed_simple_run(
         id: run_id.into(),
         requirement_id: req_id.into(),
         workflow_id: "default-sdlc-v1".into(),
-        workflow_yaml:
-            "id: default-sdlc-v1\nstages: [discover, plan, implement, test, review, pr_deploy]\n"
-                .into(),
+        workflow_yaml: DEFAULT_WORKFLOW_YAML.into(),
         status: run_status,
         current_stage: stage.into(),
         workspace: ws,
@@ -867,7 +971,7 @@ fn seed_memory(store: &FactoryStore) -> StoreResult<()> {
             rel_path: "global/standards.md".into(),
             title: "Global Engineering Standards".into(),
             body: "All services use explicit timeouts, structured logs, and zero-inbound worker security.".into(),
-            content_sha256: "sha256-global-1".into(),
+            content_sha256: "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b".into(),
             updated_at_ms: BASE_TS + 1_000,
         },
         MemoryDoc {
@@ -877,7 +981,7 @@ fn seed_memory(store: &FactoryStore) -> StoreResult<()> {
             rel_path: "projects/aifragments-factory/topology.yaml".into(),
             title: "Factory Vendor-Neutral Core Topology".into(),
             body: "Core crates must stay 100% vendor neutral; external enterprise plugins attach only via JSON-RPC stdio.".into(),
-            content_sha256: "sha256-proj-1".into(),
+            content_sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824".into(),
             updated_at_ms: BASE_TS + 2_000,
         },
         MemoryDoc {
@@ -887,7 +991,7 @@ fn seed_memory(store: &FactoryStore) -> StoreResult<()> {
             rel_path: "repos/api/conventions.md".into(),
             title: "Atlas API Build & Idempotency Quirks".into(),
             body: "Checkout mutations require Idempotency-Key TTL of 24h backed by Postgres advisory locks.".into(),
-            content_sha256: "sha256-repo-1".into(),
+            content_sha256: "486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7".into(),
             updated_at_ms: BASE_TS + 3_000,
         },
     ];
@@ -901,8 +1005,11 @@ fn seed_memory(store: &FactoryStore) -> StoreResult<()> {
         target_layer: MemoryLayer::Project,
         scope_id: "proj-atlas".into(),
         target_path: "projects/atlas-commerce/contracts.md".into(),
-        rationale: "Document shared Idempotency-Key header contract across API, SDK, and Web.".into(),
-        diff_markdown: "+ ## Checkout Idempotency Contract\n+ All POST /v1/checkout calls must send UUIDv7 `Idempotency-Key`.".into(),
+        rationale: "Document shared Idempotency-Key header contract across API, SDK, and Web."
+            .into(),
+        diff_markdown:
+            "+ ## Checkout Idempotency Contract\n+ All POST /v1/checkout calls must send UUIDv7 `Idempotency-Key`."
+                .into(),
         status: MemoryProposalStatus::Pending,
         created_at_ms: BASE_TS + 47_400,
     })?;

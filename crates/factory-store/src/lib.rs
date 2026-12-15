@@ -4,11 +4,14 @@ pub mod error;
 use std::path::Path;
 
 use factory_domain::*;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 pub use error::{StoreError, StoreResult};
 
 const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("../migrations/0001_initial.sql"))];
+
+/// Maximum result count accepted by `search_memory` (prevents signed `i64` overflow to `-1`).
+pub const MAX_MEMORY_SEARCH_LIMIT: usize = 200;
 
 pub struct FactoryStore {
     conn: Connection,
@@ -34,17 +37,49 @@ impl FactoryStore {
     }
 
     fn configure_pragmas(&self, in_memory: bool) -> StoreResult<()> {
+        // Set busy_timeout BEFORE journal_mode so concurrent first-opens wait cleanly.
+        self.conn.pragma_update(None, "busy_timeout", 5000i64)?;
         if !in_memory {
             self.conn.pragma_update(None, "journal_mode", "WAL")?;
             self.conn.pragma_update(None, "synchronous", "NORMAL")?;
         }
         self.conn.pragma_update(None, "foreign_keys", "ON")?;
-        self.conn.pragma_update(None, "busy_timeout", 5000i64)?;
         Ok(())
     }
 
+    fn begin_tx(&self, behavior: TransactionBehavior) -> StoreResult<Transaction<'_>> {
+        Ok(Transaction::new_unchecked(&self.conn, behavior)?)
+    }
+
+    /// Execute `f` inside an `IMMEDIATE` write transaction if at top-level,
+    /// or inside a nested `SAVEPOINT` if already inside an outer transaction.
+    fn with_write_tx<T>(&self, f: impl FnOnce(&Connection) -> StoreResult<T>) -> StoreResult<T> {
+        if self.conn.is_autocommit() {
+            let tx = self.begin_tx(TransactionBehavior::Immediate)?;
+            let res = f(&tx)?;
+            tx.commit()?;
+            Ok(res)
+        } else {
+            self.conn.execute_batch("SAVEPOINT factory_write_sp")?;
+            match f(&self.conn) {
+                Ok(val) => {
+                    self.conn
+                        .execute_batch("RELEASE SAVEPOINT factory_write_sp")?;
+                    Ok(val)
+                }
+                Err(err) => {
+                    let _ = self.conn.execute_batch(
+                        "ROLLBACK TO SAVEPOINT factory_write_sp; RELEASE SAVEPOINT factory_write_sp",
+                    );
+                    Err(err)
+                }
+            }
+        }
+    }
+
     fn run_migrations(&self) -> StoreResult<()> {
-        self.conn.execute_batch(
+        let tx = self.begin_tx(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS schema_migrations (
                 version INTEGER PRIMARY KEY,
                 applied_at_ms INTEGER NOT NULL
@@ -52,8 +87,7 @@ impl FactoryStore {
         )?;
 
         for &(version, sql) in MIGRATIONS {
-            let applied: Option<i64> = self
-                .conn
+            let applied: Option<i64> = tx
                 .query_row(
                     "SELECT version FROM schema_migrations WHERE version = ?1",
                     params![version],
@@ -62,16 +96,15 @@ impl FactoryStore {
                 .optional()?;
 
             if applied.is_none() {
-                let tx = self.conn.unchecked_transaction()?;
                 tx.execute_batch(sql)?;
                 let now_ms = chrono::Utc::now().timestamp_millis();
                 tx.execute(
                     "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
                     params![version, now_ms],
                 )?;
-                tx.commit()?;
             }
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -246,15 +279,17 @@ impl FactoryStore {
 
     pub fn upsert_requirement(&self, req: &Requirement) -> StoreResult<()> {
         let repos_json = serde_json::to_string(&req.target_repo_ids)?;
+        let status = encode_enum(&req.status)?;
         self.conn.execute(
-            "INSERT INTO requirements (id, project_id, slug, title, description, target_repos_json, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO requirements (id, project_id, slug, title, description, target_repos_json, status, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(id) DO UPDATE SET
                project_id = excluded.project_id,
                slug = excluded.slug,
                title = excluded.title,
                description = excluded.description,
-               target_repos_json = excluded.target_repos_json",
+               target_repos_json = excluded.target_repos_json,
+               status = excluded.status",
             params![
                 req.id,
                 req.project_id,
@@ -262,6 +297,7 @@ impl FactoryStore {
                 req.title,
                 req.description,
                 repos_json,
+                status,
                 req.created_at_ms,
             ],
         )?;
@@ -270,13 +306,14 @@ impl FactoryStore {
 
     pub fn list_requirements(&self) -> StoreResult<Vec<Requirement>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, project_id, slug, title, description, target_repos_json, created_at_ms
+            "SELECT id, project_id, slug, title, description, target_repos_json, status, created_at_ms
              FROM requirements ORDER BY created_at_ms DESC, id ASC",
         )?;
         let mut rows = stmt.query([])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
             let repos_s: String = row.get(5)?;
+            let status_s: String = row.get(6)?;
             out.push(Requirement {
                 id: row.get(0)?,
                 project_id: row.get(1)?,
@@ -284,13 +321,15 @@ impl FactoryStore {
                 title: row.get(3)?,
                 description: row.get(4)?,
                 target_repo_ids: serde_json::from_str(&repos_s)?,
-                created_at_ms: row.get(6)?,
+                status: decode_enum("requirements.status", &status_s)?,
+                created_at_ms: row.get(7)?,
             });
         }
         Ok(out)
     }
 
     pub fn upsert_run(&self, run: &Run) -> StoreResult<()> {
+        run.workspace.validate()?;
         let status = encode_enum(&run.status)?;
         let workspace_json = serde_json::to_string(&run.workspace)?;
         let pr_set_json = serde_json::to_string(&run.pr_set)?;
@@ -376,7 +415,12 @@ impl FactoryStore {
         Ok(out)
     }
 
+    /// Insert or update stage attempt metadata.
+    ///
+    /// Note: on conflict, `last_event_offset` is intentionally preserved — event checkpoints
+    /// MUST only advance atomically alongside event persistence via `ingest_stage_events`.
     pub fn upsert_stage_attempt(&self, attempt: &StageAttempt) -> StoreResult<()> {
+        let offset = validate_safe_offset(attempt.last_event_offset)?;
         let mux_handle_json = attempt
             .mux_handle
             .as_ref()
@@ -384,7 +428,6 @@ impl FactoryStore {
             .transpose()?;
         let status = encode_enum(&attempt.status)?;
         let verdict = attempt.verdict.as_ref().map(encode_enum).transpose()?;
-        let offset = i64::try_from(attempt.last_event_offset).unwrap_or(i64::MAX);
 
         self.conn.execute(
             "INSERT INTO stage_attempts (
@@ -394,7 +437,6 @@ impl FactoryStore {
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(id) DO UPDATE SET
                mux_handle_json = excluded.mux_handle_json,
-               last_event_offset = MAX(stage_attempts.last_event_offset, excluded.last_event_offset),
                status = excluded.status,
                verdict = excluded.verdict,
                ended_at_ms = excluded.ended_at_ms",
@@ -418,27 +460,96 @@ impl FactoryStore {
         Ok(())
     }
 
-    /// Monotonically advance `last_event_offset` for crash-safe LF-framed event tailing.
-    pub fn advance_event_offset(&self, attempt_id: &str, new_offset: u64) -> StoreResult<u64> {
-        let offset_i64 = i64::try_from(new_offset).unwrap_or(i64::MAX);
-        let affected = self.conn.execute(
-            "UPDATE stage_attempts
-             SET last_event_offset = MAX(last_event_offset, ?1)
-             WHERE id = ?2",
-            params![offset_i64, attempt_id],
-        )?;
-        if affected == 0 {
-            return Err(StoreError::NotFound {
-                entity: "stage_attempt",
-                id: attempt_id.to_string(),
-            });
-        }
-        let stored: i64 = self.conn.query_row(
-            "SELECT last_event_offset FROM stage_attempts WHERE id = ?1",
-            params![attempt_id],
-            |row| row.get(0),
-        )?;
-        Ok(stored.max(0) as u64)
+    /// Atomically persist a batch of decoded `events.jsonl` events and advance `last_event_offset`
+    /// inside a single `IMMEDIATE` transaction (P0-1 crash-safe & replay-safe ingestion).
+    ///
+    /// - Rejects offsets exceeding `MAX_SAFE_JS_INT`.
+    /// - Rejects stale/competing batches where stored `last_event_offset != expected_offset`
+    ///   with `StoreError::StaleOffset`, rolling back all inserts cleanly.
+    pub fn ingest_stage_events(
+        &self,
+        run_id: &str,
+        attempt_id: &str,
+        expected_offset: u64,
+        consumed_bytes: u64,
+        events: &[HarnessEvent],
+    ) -> StoreResult<u64> {
+        let expected_i64 = validate_safe_offset(expected_offset)?;
+        let next_offset =
+            expected_offset
+                .checked_add(consumed_bytes)
+                .ok_or(StoreError::OffsetOutOfRange {
+                    offset: u64::MAX,
+                    max: MAX_SAFE_JS_INT,
+                })?;
+        let next_i64 = validate_safe_offset(next_offset)?;
+
+        self.with_write_tx(|tx| {
+            let stored: Option<i64> = tx
+                .query_row(
+                    "SELECT last_event_offset FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
+                    params![attempt_id, run_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+
+            let actual = match stored {
+                Some(v) => v as u64,
+                None => {
+                    return Err(StoreError::NotFound {
+                        entity: "stage_attempt",
+                        id: format!("{run_id}/{attempt_id}"),
+                    });
+                }
+            };
+
+            if actual != expected_offset {
+                return Err(StoreError::StaleOffset {
+                    attempt_id: attempt_id.to_string(),
+                    expected: expected_offset,
+                    actual,
+                });
+            }
+
+            for (idx, event) in events.iter().enumerate() {
+                let event_json = serde_json::to_string(event)?;
+                let value = serde_json::to_value(event)?;
+                let event_kind = value
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                tx.execute(
+                    "INSERT INTO telemetry_events (run_id, attempt_id, source_offset, event_index, event_kind, event_json, ts_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        run_id,
+                        attempt_id,
+                        expected_i64,
+                        idx as i64,
+                        event_kind,
+                        event_json,
+                        event.ts_ms(),
+                    ],
+                )?;
+            }
+
+            let updated = tx.execute(
+                "UPDATE stage_attempts
+                 SET last_event_offset = ?1
+                 WHERE id = ?2 AND run_id = ?3 AND last_event_offset = ?4",
+                params![next_i64, attempt_id, run_id, expected_i64],
+            )?;
+            if updated != 1 {
+                return Err(StoreError::StaleOffset {
+                    attempt_id: attempt_id.to_string(),
+                    expected: expected_offset,
+                    actual,
+                });
+            }
+
+            Ok(next_offset)
+        })
     }
 
     pub fn list_stage_attempts(&self, run_id: Option<&str>) -> StoreResult<Vec<StageAttempt>> {
@@ -488,6 +599,12 @@ impl FactoryStore {
     }
 
     pub fn upsert_artifact(&self, artifact: &ArtifactRecord) -> StoreResult<()> {
+        if !artifact.has_valid_sha256() {
+            return Err(StoreError::InvalidArtifactDigest {
+                artifact_id: artifact.id.clone(),
+                sha256: artifact.sha256.clone(),
+            });
+        }
         self.conn.execute(
             "INSERT INTO artifacts (id, attempt_id, name, sha256, rel_path, mime_type, created_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -527,58 +644,200 @@ impl FactoryStore {
         collect_rows(rows)
     }
 
-    // ---- Gates ----
+    // ---- Replay-Safe Gates (P0-2 & P1-7) ----
 
-    pub fn upsert_gate(&self, gate: &GateRecord) -> StoreResult<()> {
-        let gate_type = encode_enum(&gate.gate_type)?;
-        let status = encode_enum(&gate.status)?;
+    /// Register an incoming gate request idempotently.
+    ///
+    /// - Validates payload cardinality & `gate_type` discriminator consistency.
+    /// - If `gate.id` already exists with identical `(run_id, attempt_id, gate_type, request)`,
+    ///   preserves its existing `status`/`response`/`resolved_at_ms` (never erasing human decisions).
+    /// - If `gate.id` already exists with a *different* request or attempt, returns `GateConflict`.
+    pub fn register_gate_request(&self, gate: &GateRecord) -> StoreResult<GateRecord> {
+        gate.validate()?;
+        let gate_type_s = encode_enum(&gate.gate_type)?;
+        let status_s = encode_enum(&gate.status)?;
         let request_json = serde_json::to_string(&gate.request)?;
         let response_json = gate
             .response
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
-        self.conn.execute(
-            "INSERT INTO gates (id, run_id, attempt_id, gate_type, status, request_json, response_json, created_at_ms, resolved_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(id) DO UPDATE SET
-               status = excluded.status,
-               response_json = excluded.response_json,
-               resolved_at_ms = excluded.resolved_at_ms",
-            params![
-                gate.id,
-                gate.run_id,
-                gate.attempt_id,
-                gate_type,
-                status,
-                request_json,
-                response_json,
-                gate.created_at_ms,
-                gate.resolved_at_ms,
-            ],
-        )?;
-        Ok(())
+
+        struct ExistingGateRow {
+            run_id: String,
+            attempt_id: String,
+            gate_type_s: String,
+            status_s: String,
+            req_json: String,
+            res_json: Option<String>,
+            created_ms: i64,
+            resolved_ms: Option<i64>,
+        }
+
+        self.with_write_tx(|tx| {
+            let existing: Option<ExistingGateRow> = tx
+                .query_row(
+                    "SELECT run_id, attempt_id, gate_type, status, request_json, response_json, created_at_ms, resolved_at_ms
+                     FROM gates WHERE id = ?1",
+                    params![gate.id],
+                    |row| {
+                        Ok(ExistingGateRow {
+                            run_id: row.get(0)?,
+                            attempt_id: row.get(1)?,
+                            gate_type_s: row.get(2)?,
+                            status_s: row.get(3)?,
+                            req_json: row.get(4)?,
+                            res_json: row.get(5)?,
+                            created_ms: row.get(6)?,
+                            resolved_ms: row.get(7)?,
+                        })
+                    },
+                )
+                .optional()?;
+
+            if let Some(ex) = existing {
+                let ex_request: GatePayload = serde_json::from_str(&ex.req_json)?;
+                if ex.run_id != gate.run_id
+                    || ex.attempt_id != gate.attempt_id
+                    || ex.gate_type_s != gate_type_s
+                    || ex_request != gate.request
+                {
+                    return Err(StoreError::GateConflict {
+                        gate_id: gate.id.clone(),
+                        reason: "duplicate gate id carries different attempt or payload".into(),
+                    });
+                }
+                return Ok(GateRecord {
+                    id: gate.id.clone(),
+                    run_id: ex.run_id,
+                    attempt_id: ex.attempt_id,
+                    gate_type: decode_enum("gates.gate_type", &ex.gate_type_s)?,
+                    status: decode_enum("gates.status", &ex.status_s)?,
+                    request: ex_request,
+                    response: ex.res_json.map(|s| serde_json::from_str(&s)).transpose()?,
+                    created_at_ms: ex.created_ms,
+                    resolved_at_ms: ex.resolved_ms,
+                });
+            }
+
+            tx.execute(
+                "INSERT INTO gates (id, run_id, attempt_id, gate_type, status, request_json, response_json, created_at_ms, resolved_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    gate.id,
+                    gate.run_id,
+                    gate.attempt_id,
+                    gate_type_s,
+                    status_s,
+                    request_json,
+                    response_json,
+                    gate.created_at_ms,
+                    gate.resolved_at_ms,
+                ],
+            )?;
+            Ok(gate.clone())
+        })
     }
 
+    /// Resolve a pending gate atomically.
+    ///
+    /// - `Pending` -> transitions to `Resolved`.
+    /// - Already `Resolved` with identical `response` -> idempotent `Ok(())`.
+    /// - Already `Resolved` with different `response` -> `Err(StoreError::GateConflict)`.
+    /// - `Cancelled` -> `Err(StoreError::GateAlreadyClosed)`.
     pub fn resolve_gate(
         &self,
         gate_id: &str,
         response: &serde_json::Value,
         resolved_at_ms: i64,
     ) -> StoreResult<()> {
-        let status = encode_enum(&GateStatus::Resolved)?;
-        let response_json = serde_json::to_string(response)?;
-        let affected = self.conn.execute(
-            "UPDATE gates SET status = ?1, response_json = ?2, resolved_at_ms = ?3 WHERE id = ?4",
-            params![status, response_json, resolved_at_ms, gate_id],
-        )?;
-        if affected == 0 {
-            return Err(StoreError::NotFound {
-                entity: "gate",
-                id: gate_id.to_string(),
-            });
-        }
-        Ok(())
+        self.with_write_tx(|tx| {
+            let existing: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT status, response_json FROM gates WHERE id = ?1",
+                    params![gate_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+
+            let Some((status_s, existing_res_s)) = existing else {
+                return Err(StoreError::NotFound {
+                    entity: "gate",
+                    id: gate_id.to_string(),
+                });
+            };
+
+            let status: GateStatus = decode_enum("gates.status", &status_s)?;
+            match status {
+                GateStatus::Pending => {
+                    let resolved_s = encode_enum(&GateStatus::Resolved)?;
+                    let response_json = serde_json::to_string(response)?;
+                    let affected = tx.execute(
+                        "UPDATE gates SET status = ?1, response_json = ?2, resolved_at_ms = ?3
+                         WHERE id = ?4 AND status = 'pending'",
+                        params![resolved_s, response_json, resolved_at_ms, gate_id],
+                    )?;
+                    if affected != 1 {
+                        return Err(StoreError::GateConflict {
+                            gate_id: gate_id.to_string(),
+                            reason: "concurrent status transition".into(),
+                        });
+                    }
+                    Ok(())
+                }
+                GateStatus::Resolved => {
+                    let existing_val: Option<serde_json::Value> = existing_res_s
+                        .map(|s| serde_json::from_str(&s))
+                        .transpose()?;
+                    if existing_val.as_ref() == Some(response) {
+                        Ok(())
+                    } else {
+                        Err(StoreError::GateConflict {
+                            gate_id: gate_id.to_string(),
+                            reason: "gate already resolved with a different response".into(),
+                        })
+                    }
+                }
+                GateStatus::Cancelled => Err(StoreError::GateAlreadyClosed {
+                    gate_id: gate_id.to_string(),
+                    status: GateStatus::Cancelled,
+                }),
+            }
+        })
+    }
+
+    pub fn cancel_gate(&self, gate_id: &str, cancelled_at_ms: i64) -> StoreResult<()> {
+        self.with_write_tx(|tx| {
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM gates WHERE id = ?1",
+                    params![gate_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(status_s) = existing else {
+                return Err(StoreError::NotFound {
+                    entity: "gate",
+                    id: gate_id.to_string(),
+                });
+            };
+            let status: GateStatus = decode_enum("gates.status", &status_s)?;
+            match status {
+                GateStatus::Pending => {
+                    let cancelled_s = encode_enum(&GateStatus::Cancelled)?;
+                    tx.execute(
+                        "UPDATE gates SET status = ?1, resolved_at_ms = ?2 WHERE id = ?3 AND status = 'pending'",
+                        params![cancelled_s, cancelled_at_ms, gate_id],
+                    )?;
+                    Ok(())
+                }
+                GateStatus::Cancelled => Ok(()),
+                GateStatus::Resolved => Err(StoreError::GateAlreadyClosed {
+                    gate_id: gate_id.to_string(),
+                    status: GateStatus::Resolved,
+                }),
+            }
+        })
     }
 
     pub fn list_gates(&self, pending_only: bool) -> StoreResult<Vec<GateRecord>> {
@@ -613,28 +872,6 @@ impl FactoryStore {
     }
 
     // ---- Telemetry Events & Summaries ----
-
-    pub fn append_telemetry_event(
-        &self,
-        run_id: &str,
-        attempt_id: &str,
-        event: &HarnessEvent,
-    ) -> StoreResult<i64> {
-        let event_json = serde_json::to_string(event)?;
-        let value = serde_json::to_value(event)?;
-        let event_kind = value
-            .get("kind")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown")
-            .to_string();
-
-        self.conn.execute(
-            "INSERT INTO telemetry_events (run_id, attempt_id, event_kind, event_json, ts_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![run_id, attempt_id, event_kind, event_json, event.ts_ms()],
-        )?;
-        Ok(self.conn.last_insert_rowid())
-    }
 
     pub fn list_telemetry_events(&self, run_id: &str) -> StoreResult<Vec<HarnessEvent>> {
         let mut stmt = self.conn.prepare(
@@ -676,7 +913,10 @@ impl FactoryStore {
                         total_cost_usd += *cost;
                     }
                 }
-                HarnessEvent::ModelSwitched { .. } => {
+                HarnessEvent::ModelSwitched {
+                    switch_kind: ModelSwitchKind::AutomaticFailover,
+                    ..
+                } => {
                     model_failover_count = model_failover_count.saturating_add(1);
                 }
                 _ => {}
@@ -737,6 +977,19 @@ impl FactoryStore {
         Ok(())
     }
 
+    pub fn delete_memory_doc(&self, id: &str) -> StoreResult<()> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM memory_docs WHERE id = ?1", params![id])?;
+        if affected == 0 {
+            return Err(StoreError::NotFound {
+                entity: "memory_doc",
+                id: id.to_string(),
+            });
+        }
+        Ok(())
+    }
+
     pub fn list_memory_docs(&self) -> StoreResult<Vec<MemoryDoc>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, layer, scope_id, rel_path, title, body, content_sha256, updated_at_ms
@@ -761,6 +1014,20 @@ impl FactoryStore {
     }
 
     pub fn search_memory(&self, fts_query: &str, limit: usize) -> StoreResult<Vec<MemoryDoc>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        if limit > MAX_MEMORY_SEARCH_LIMIT {
+            return Err(StoreError::SearchLimitOutOfRange {
+                requested: limit,
+                max: MAX_MEMORY_SEARCH_LIMIT,
+            });
+        }
+        let limit_i64 = i64::try_from(limit).map_err(|_| StoreError::SearchLimitOutOfRange {
+            requested: limit,
+            max: MAX_MEMORY_SEARCH_LIMIT,
+        })?;
+
         let mut stmt = self.conn.prepare(
             "SELECT d.id, d.layer, d.scope_id, d.rel_path, d.title, d.body, d.content_sha256, d.updated_at_ms
              FROM memory_fts f
@@ -769,7 +1036,7 @@ impl FactoryStore {
              ORDER BY bm25(memory_fts) ASC
              LIMIT ?2",
         )?;
-        let mut rows = stmt.query(params![fts_query, limit as i64])?;
+        let mut rows = stmt.query(params![fts_query, limit_i64])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
             let layer_s: String = row.get(1)?;
@@ -1002,15 +1269,17 @@ impl FactoryStore {
         Ok(md)
     }
 
-    // ---- Full Snapshot ----
+    // ---- Atomic Single-Revision Snapshot (P1-6) ----
 
+    /// Load a consistent point-in-time snapshot across all tables inside a single WAL read transaction.
     pub fn load_snapshot(&self, demo_mode: bool) -> StoreResult<FactorySnapshot> {
+        let tx = self.begin_tx(TransactionBehavior::Deferred)?;
         let runs = self.list_runs()?;
         let mut telemetry_summaries = Vec::with_capacity(runs.len());
         for run in &runs {
             telemetry_summaries.push(self.summarize_run_telemetry(&run.id)?);
         }
-        Ok(FactorySnapshot {
+        let snapshot = FactorySnapshot {
             demo_mode,
             projects: self.list_projects()?,
             repositories: self.list_repositories()?,
@@ -1026,8 +1295,20 @@ impl FactoryStore {
             memory_proposals: self.list_memory_proposals()?,
             plugins: self.list_plugins()?,
             feedback_items: self.list_feedback()?,
-        })
+        };
+        tx.commit()?;
+        Ok(snapshot)
     }
+}
+
+fn validate_safe_offset(offset: u64) -> StoreResult<i64> {
+    if offset > MAX_SAFE_JS_INT {
+        return Err(StoreError::OffsetOutOfRange {
+            offset,
+            max: MAX_SAFE_JS_INT,
+        });
+    }
+    Ok(offset as i64)
 }
 
 fn bool_to_i64(b: bool) -> i64 {
@@ -1065,65 +1346,300 @@ mod tests {
     use super::*;
 
     #[test]
-    fn demo_seed_populates_consistent_snapshot_and_fts_index() {
+    fn demo_seed_is_repeatable_and_populates_canonical_workflows_and_all_pending_gates() {
         let store = FactoryStore::open_in_memory().expect("open in-memory store");
-        demo::seed_demo(&store).expect("seed demo data");
+        demo::seed_demo(&store).expect("seed demo data first time");
+        let snap1 = store.load_snapshot(true).expect("load snapshot 1");
 
-        let snap = store.load_snapshot(true).expect("load snapshot");
-        assert!(snap.demo_mode);
-        assert_eq!(snap.projects.len(), 2);
-        assert_eq!(snap.repositories.len(), 4);
-        assert_eq!(snap.nodes.len(), 2);
-        assert_eq!(snap.requirements.len(), 5);
-        assert_eq!(snap.runs.len(), 5);
-        assert!(snap.stage_attempts.len() >= 9);
-        assert!(snap.gates.iter().any(|g| g.gate_type == GateType::Ask));
-        assert!(snap.gates.iter().any(|g| g.gate_type == GateType::Brief));
-        assert!(snap.gates.iter().any(|g| g.gate_type == GateType::Grill));
+        // Seeding a second time must be idempotent (zero duplicated telemetry or rows)
+        demo::seed_demo(&store).expect("seed demo data second time");
+        let snap2 = store.load_snapshot(true).expect("load snapshot 2");
+        assert_eq!(snap1, snap2);
+
+        assert!(snap1.demo_mode);
+        assert_eq!(snap1.projects.len(), 2);
+        assert_eq!(snap1.repositories.len(), 4);
+        assert_eq!(snap1.nodes.len(), 2);
+        assert_eq!(snap1.requirements.len(), 6);
+        assert_eq!(snap1.runs.len(), 6);
+
+        // Every seeded run's workflow_yaml must deserialize into WorkflowSpec
+        for run in &snap1.runs {
+            let wf: WorkflowSpec =
+                serde_yaml::from_str(&run.workflow_yaml).expect("parse seeded workflow_yaml");
+            assert_eq!(wf.id, run.workflow_id);
+            assert_eq!(wf.stages.len(), 6);
+        }
+
+        // All 4 gate types must be present as PENDING gates in Demo Mode
+        let pending = store.list_gates(true).expect("pending gates");
+        assert!(pending.iter().any(|g| g.gate_type == GateType::Ask));
+        assert!(pending.iter().any(|g| g.gate_type == GateType::Brief));
+        assert!(pending.iter().any(|g| g.gate_type == GateType::Grill));
         assert!(
-            snap.gates
+            pending
                 .iter()
                 .any(|g| g.gate_type == GateType::StageApproval)
         );
-        assert!(snap.personas.len() >= 4);
-        assert!(snap.plugins.len() >= 4);
-        assert!(!snap.feedback_items.is_empty());
 
-        // Verify FTS5 search works over Git-backed Memory Layers 0-2
-        let hits = store
-            .search_memory("vendor neutral", 5)
-            .expect("fts5 search");
-        assert!(!hits.is_empty());
-        assert_eq!(hits[0].layer, MemoryLayer::Project);
+        // All seeded artifacts must have valid 64-hex SHA-256 digests
+        for art in &snap1.artifacts {
+            assert!(art.has_valid_sha256(), "invalid digest on {}", art.id);
+        }
 
-        // Verify Task-History Graph run has telemetry summary with retry + failover
-        let rich_summary = snap
+        // Verify telemetry distinguishes AutomaticFailover from ManualOverride (P1-8)
+        let rich_summary = snap1
             .telemetry_summaries
             .iter()
             .find(|s| s.run_id == "run-atlas-checkout")
             .expect("rich run summary");
-        assert!(rich_summary.retry_count >= 1);
-        assert!(rich_summary.model_failover_count >= 1);
+        assert_eq!(rich_summary.retry_count, 2);
+        // Seeded 1 AutomaticFailover + 1 ManualOverride -> failover count MUST be 1
+        assert_eq!(rich_summary.model_failover_count, 1);
         assert!(rich_summary.total_input_tokens > 0);
         assert!(rich_summary.total_cost_usd > 0.0);
     }
 
     #[test]
-    fn event_offset_advances_monotonically_and_fts_updates_on_conflict() {
+    fn transactional_event_ingestion_prevents_duplicates_stale_writes_and_overflow() {
         let store = FactoryStore::open_in_memory().expect("open store");
         demo::seed_demo(&store).expect("seed demo");
 
-        let a1 = store
-            .advance_event_offset("att-atlas-rev-1", 1024)
-            .expect("advance offset");
-        assert_eq!(a1, 1024);
-        // Smaller offset must never move backward
-        let a2 = store
-            .advance_event_offset("att-atlas-rev-1", 512)
-            .expect("monotonic guard");
-        assert_eq!(a2, 1024);
+        // Feed real LF-framed raw bytes with a trailing partial line
+        let line1 = serde_json::to_string(&HarnessEvent::TurnEnded {
+            turn_index: 1,
+            model: "anthropic/claude-sonnet-4-6".into(),
+            input_tokens: 1_000,
+            output_tokens: 200,
+            cache_read_tokens: 500,
+            cost_usd: Some(0.05),
+            ts_ms: 1_760_000_050_000,
+        })
+        .unwrap();
+        let raw = format!("{line1}\n{{\"kind\":\"agent_started\",\"ts_ms\":1760");
+        let (complete_lines, consumed) = extract_complete_lf_lines(raw.as_bytes());
+        assert_eq!(complete_lines.len(), 1);
+        assert!(consumed < raw.len());
+        let decoded: Vec<HarnessEvent> = complete_lines
+            .iter()
+            .map(|b| serde_json::from_slice(b).unwrap())
+            .collect();
 
-        // Update existing memory doc and ensure FTS5 re-indexes cleanly
+        // First ingestion at expected offset 512 succeeds
+        let next = store
+            .ingest_stage_events(
+                "run-atlas-checkout",
+                "att-atlas-rev-1",
+                512,
+                consumed as u64,
+                &decoded,
+            )
+            .expect("ingest batch");
+        assert_eq!(next, 512 + consumed as u64);
+
+        // Replaying the exact same batch at offset 512 MUST fail as StaleOffset without duplicating events
+        let count_before = store
+            .list_telemetry_events("run-atlas-checkout")
+            .unwrap()
+            .len();
+        let replay = store.ingest_stage_events(
+            "run-atlas-checkout",
+            "att-atlas-rev-1",
+            512,
+            consumed as u64,
+            &decoded,
+        );
+        assert!(matches!(replay, Err(StoreError::StaleOffset { .. })));
+        let count_after = store
+            .list_telemetry_events("run-atlas-checkout")
+            .unwrap()
+            .len();
+        assert_eq!(count_before, count_after);
+
+        // Out-of-range offset rejected without mutation
+        let overflow = store.ingest_stage_events(
+            "run-atlas-checkout",
+            "att-atlas-rev-1",
+            next,
+            MAX_SAFE_JS_INT,
+            &[],
+        );
+        assert!(matches!(overflow, Err(StoreError::OffsetOutOfRange { .. })));
+
+        // Cross-run attempt mismatch rejected as NotFound
+        let wrong_run =
+            store.ingest_stage_events("run-m2-ssh", "att-atlas-rev-1", next, 10, &decoded);
+        assert!(matches!(wrong_run, Err(StoreError::NotFound { .. })));
+    }
+
+    #[test]
+    fn gate_registration_and_resolution_are_replay_safe_and_conflict_checked() {
+        let store = FactoryStore::open_in_memory().expect("open store");
+        demo::seed_demo(&store).expect("seed demo");
+
+        let pending = store.list_gates(true).expect("pending gates");
+        let original = pending
+            .iter()
+            .find(|g| g.id == "gate-m2-herder-ask")
+            .expect("ask gate")
+            .clone();
+
+        let answer = serde_json::json!({ "selected": ["2,000 lines (Recommended)"] });
+        store
+            .resolve_gate(&original.id, &answer, 1_760_000_888_000)
+            .expect("first resolve");
+
+        // Replaying identical resolution is idempotent
+        store
+            .resolve_gate(&original.id, &answer, 1_760_000_889_000)
+            .expect("idempotent duplicate resolve");
+
+        // Conflicting second resolution MUST fail
+        let other = serde_json::json!({ "selected": ["10,000 lines"] });
+        assert!(matches!(
+            store.resolve_gate(&original.id, &other, 1_760_000_890_000),
+            Err(StoreError::GateConflict { .. })
+        ));
+
+        // Replaying the original Pending gate request MUST NOT erase the human decision!
+        let replayed = store
+            .register_gate_request(&original)
+            .expect("replay gate request");
+        assert_eq!(replayed.status, GateStatus::Resolved);
+        assert_eq!(replayed.response, Some(answer));
+
+        // Reusing gate ID with a different payload/attempt MUST fail with GateConflict
+        let mut tampered = original.clone();
+        tampered.attempt_id = "att-atlas-rev-1".into();
+        tampered.run_id = "run-atlas-checkout".into();
+        assert!(matches!(
+            store.register_gate_request(&tampered),
+            Err(StoreError::GateConflict { .. })
+        ));
+
+        // Cancelling a pending gate then trying to resolve it MUST fail with GateAlreadyClosed
+        store
+            .cancel_gate("gate-m2-ssh-brief", 1_760_000_891_000)
+            .expect("cancel pending gate");
+        assert!(matches!(
+            store.resolve_gate(
+                "gate-m2-ssh-brief",
+                &serde_json::json!({"ok": true}),
+                1_760_000_892_000
+            ),
+            Err(StoreError::GateAlreadyClosed {
+                status: GateStatus::Cancelled,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn composite_foreign_keys_block_cross_run_gates_parents_and_duplicate_attempts() {
+        let store = FactoryStore::open_in_memory().expect("open store");
+        demo::seed_demo(&store).expect("seed demo");
+
+        // Cross-run gate (run-atlas-checkout paired with attempt belonging to run-m2-ssh)
+        let cross_gate = GateRecord {
+            id: "gate-cross-run".into(),
+            run_id: "run-atlas-checkout".into(),
+            attempt_id: "att-m2-ssh-plan-1".into(),
+            gate_type: GateType::StageApproval,
+            status: GateStatus::Pending,
+            request: GatePayload::StageApproval {
+                stage_id: "plan".into(),
+                artifact_ids: vec![],
+                memory_proposal_ids: vec![],
+            },
+            response: None,
+            created_at_ms: 1,
+            resolved_at_ms: None,
+        };
+        assert!(matches!(
+            store.register_gate_request(&cross_gate),
+            Err(StoreError::Sqlite(_))
+        ));
+
+        // Cross-run parent_attempt_id
+        let cross_parent = StageAttempt {
+            id: "att-cross-parent".into(),
+            run_id: "run-m2-ssh".into(),
+            stage_id: "implement".into(),
+            attempt_no: 1,
+            parent_attempt_id: Some("att-atlas-disc-1".into()),
+            transition_reason: None,
+            node_id: NodeId::local(),
+            persona_id: "careful-implementer".into(),
+            mux_handle: None,
+            last_event_offset: 0,
+            status: StageAttemptStatus::Queued,
+            verdict: None,
+            started_at_ms: 100,
+            ended_at_ms: None,
+        };
+        assert!(matches!(
+            store.upsert_stage_attempt(&cross_parent),
+            Err(StoreError::Sqlite(_))
+        ));
+
+        // Duplicate (run_id, stage_id, attempt_no) with distinct id
+        let dup_attempt = StageAttempt {
+            id: "att-dup-no".into(),
+            run_id: "run-m2-ssh".into(),
+            stage_id: "plan".into(),
+            attempt_no: 1,
+            parent_attempt_id: None,
+            transition_reason: None,
+            node_id: NodeId::local(),
+            persona_id: "staff-architect".into(),
+            mux_handle: None,
+            last_event_offset: 0,
+            status: StageAttemptStatus::Queued,
+            verdict: None,
+            started_at_ms: 100,
+            ended_at_ms: None,
+        };
+        assert!(matches!(
+            store.upsert_stage_attempt(&dup_attempt),
+            Err(StoreError::Sqlite(_))
+        ));
+
+        // Invalid workspace passed directly to upsert_run rejected at store boundary (P1-1)
+        let bad_run = Run {
+            id: "run-bad-ws".into(),
+            requirement_id: "req-m2-ssh".into(),
+            workflow_id: "default-sdlc-v1".into(),
+            workflow_yaml: DEFAULT_WORKFLOW_YAML.into(),
+            status: RunStatus::Queued,
+            current_stage: "discover".into(),
+            workspace: RequirementWorkspace {
+                root: "/work/a".into(),
+                repos: vec![],
+                active_cwd: "/work/a".into(),
+            },
+            pr_set: vec![],
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        assert!(matches!(
+            store.upsert_run(&bad_run),
+            Err(StoreError::WorkspaceInvalid(WorkspaceError::EmptyRepos))
+        ));
+    }
+
+    #[test]
+    fn fts5_syncs_updates_deletes_and_checks_search_limits() {
+        let store = FactoryStore::open_in_memory().expect("open store");
+        demo::seed_demo(&store).expect("seed demo");
+
+        assert!(
+            !store
+                .search_memory("timeouts", 5)
+                .expect("find initial text")
+                .is_empty()
+        );
+
+        // Update doc: new term appears AND old term disappears
         store
             .upsert_memory_doc(&MemoryDoc {
                 id: "mem-global-standards".into(),
@@ -1131,37 +1647,110 @@ mod tests {
                 scope_id: "global".into(),
                 rel_path: "global/standards.md".into(),
                 title: "Global Engineering Standards".into(),
-                body: "Always enforce deterministic_quantum_guard across all crates.".into(),
+                body: "Enforce deterministic_quantum_guard everywhere.".into(),
                 content_sha256: "sha256-updated".into(),
                 updated_at_ms: 1_760_000_999_000,
             })
-            .expect("update memory doc");
-        let hits = store
-            .search_memory("deterministic_quantum_guard", 5)
-            .expect("search updated doc");
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].id, "mem-global-standards");
+            .expect("update doc");
+        assert_eq!(
+            store
+                .search_memory("deterministic_quantum_guard", 5)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(store.search_memory("timeouts", 5).unwrap().is_empty());
+
+        // Delete doc: term disappears from FTS5
+        store
+            .delete_memory_doc("mem-global-standards")
+            .expect("delete doc");
+        assert!(
+            store
+                .search_memory("deterministic_quantum_guard", 5)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Checked limits: 0 returns empty, MAX succeeds, MAX+1 and usize::MAX fail cleanly
+        assert!(store.search_memory("vendor", 0).unwrap().is_empty());
+        assert!(
+            !store
+                .search_memory("vendor", MAX_MEMORY_SEARCH_LIMIT)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            store.search_memory("vendor", MAX_MEMORY_SEARCH_LIMIT + 1),
+            Err(StoreError::SearchLimitOutOfRange { .. })
+        ));
+        assert!(matches!(
+            store.search_memory("vendor", usize::MAX),
+            Err(StoreError::SearchLimitOutOfRange { .. })
+        ));
     }
 
     #[test]
-    fn gate_resolution_and_feedback_crud_work_end_to_end() {
+    fn concurrent_first_open_and_persistent_wal_reopen_succeed() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "aifragments-factory-store-concurrent-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+        let db_path = tmp_dir.join("state.db");
+
+        // Spawn 4 concurrent threads opening the brand-new DB simultaneously (P1-5)
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let p = db_path.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                FactoryStore::open(&p).expect("concurrent first open must succeed")
+            }));
+        }
+        let stores: Vec<FactoryStore> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+
+        let mode: String = stores[0]
+            .conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .expect("query journal_mode");
+        assert_eq!(mode.to_lowercase(), "wal");
+        let fk: i64 = stores[0]
+            .conn
+            .pragma_query_value(None, "foreign_keys", |r| r.get(0))
+            .expect("query foreign_keys");
+        assert_eq!(fk, 1);
+
+        demo::seed_demo(&stores[0]).expect("seed demo on disk");
+        drop(stores);
+
+        let reopened = FactoryStore::open(&db_path).expect("reopen file store");
+        let snap = reopened
+            .load_snapshot(false)
+            .expect("load reopened snapshot");
+        assert_eq!(snap.projects.len(), 2);
+        assert_eq!(snap.runs.len(), 6);
+        assert!(
+            !reopened
+                .search_memory("vendor neutral", 5)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            reopened.update_run_status("nonexistent", RunStatus::Paused, None, 1),
+            Err(StoreError::NotFound { entity: "run", .. })
+        ));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn feedback_crud_and_markdown_export() {
         let store = FactoryStore::open_in_memory().expect("open store");
         demo::seed_demo(&store).expect("seed demo");
-
-        let pending_before = store.list_gates(true).expect("pending gates");
-        assert!(!pending_before.is_empty());
-
-        let target_gate_id = pending_before[0].id.clone();
-        store
-            .resolve_gate(
-                &target_gate_id,
-                &serde_json::json!({ "selected": ["Approve"] }),
-                1_760_000_888_000,
-            )
-            .expect("resolve gate");
-
-        let pending_after = store.list_gates(true).expect("pending after");
-        assert_eq!(pending_after.len(), pending_before.len() - 1);
 
         store
             .insert_feedback(&FeedbackItem {
@@ -1185,48 +1774,5 @@ mod tests {
         let md = store.export_feedback_markdown().expect("export markdown");
         assert!(md.contains("Tighten Kanban card spacing"));
         assert!(md.contains("triaged"));
-    }
-
-    #[test]
-    fn persistent_file_store_enables_wal_and_reopens_idempotently() {
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "aifragments-factory-store-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
-        let db_path = tmp_dir.join("state.db");
-
-        {
-            let store = FactoryStore::open(&db_path).expect("open file store");
-            let mode: String = store
-                .conn
-                .pragma_query_value(None, "journal_mode", |r| r.get(0))
-                .expect("query journal_mode");
-            assert_eq!(mode.to_lowercase(), "wal");
-            let fk: i64 = store
-                .conn
-                .pragma_query_value(None, "foreign_keys", |r| r.get(0))
-                .expect("query foreign_keys");
-            assert_eq!(fk, 1);
-
-            demo::seed_demo(&store).expect("seed demo on disk");
-        }
-
-        // Reopen to verify migrations are idempotent and data persists
-        {
-            let reopened = FactoryStore::open(&db_path).expect("reopen file store");
-            let snap = reopened
-                .load_snapshot(false)
-                .expect("load reopened snapshot");
-            assert_eq!(snap.projects.len(), 2);
-            assert_eq!(snap.runs.len(), 5);
-            assert!(matches!(
-                reopened.update_run_status("nonexistent", RunStatus::Paused, None, 1),
-                Err(StoreError::NotFound { entity: "run", .. })
-            ));
-        }
-
-        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

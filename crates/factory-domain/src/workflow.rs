@@ -64,13 +64,21 @@ pub struct GateAfterSpec {
 pub struct WorkflowStageSpec {
     pub id: String,
     pub persona: String,
+    #[serde(default)]
     pub outputs: Vec<String>,
+    #[serde(default)]
     pub checks: Vec<String>,
+    #[serde(default)]
     pub max_retries: u32,
+    #[serde(default)]
     pub next: Option<String>,
+    #[serde(default)]
     pub on_fail: Option<String>,
+    #[serde(default)]
     pub on_fail_implement: Option<String>,
+    #[serde(default)]
     pub on_fail_plan: Option<String>,
+    #[serde(default)]
     pub gate_after: Option<GateAfterSpec>,
 }
 
@@ -91,6 +99,7 @@ pub struct Run {
     pub status: RunStatus,
     pub current_stage: String,
     pub workspace: RequirementWorkspace,
+    #[serde(default)]
     pub pr_set: Vec<PrSetEntry>,
     #[ts(type = "number")]
     pub created_at_ms: i64,
@@ -132,6 +141,50 @@ pub struct ArtifactRecord {
     #[ts(type = "number")]
     pub created_at_ms: i64,
 }
+
+impl ArtifactRecord {
+    pub fn has_valid_sha256(&self) -> bool {
+        self.sha256.len() == 64 && self.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+}
+
+/// Canonical built-in 6-stage SDLC workflow YAML (RFC-003).
+pub const DEFAULT_WORKFLOW_YAML: &str = r#"id: default-sdlc-v1
+stages:
+  - id: discover
+    persona: staff-explorer
+    outputs: [discovery.md]
+    next: plan
+  - id: plan
+    persona: staff-architect
+    outputs: [plan.md]
+    gate_after:
+      mode: interactive
+      on_revise: plan
+    next: implement
+  - id: implement
+    persona: careful-implementer
+    max_retries: 3
+    next: test
+  - id: test
+    persona: test-verifier
+    outputs: [test-report.json]
+    on_fail: implement
+    next: review
+  - id: review
+    persona: adversarial-reviewer
+    checks: [code-review, cross-arch, living-docs]
+    outputs: [review.md, arch-check.json, docs-diff.md, memory-proposals.json]
+    on_fail_implement: implement
+    on_fail_plan: plan
+    gate_after:
+      mode: pr_signoff
+      on_revise: implement
+    next: pr_deploy
+  - id: pr_deploy
+    persona: release-operator
+    outputs: [pr-result.json]
+"#;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]

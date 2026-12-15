@@ -1,5 +1,31 @@
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 use ts_rs::TS;
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum GateValidationError {
+    #[error("gate_type `{declared:?}` does not match payload type `{actual:?}`")]
+    DiscriminatorMismatch {
+        declared: GateType,
+        actual: GateType,
+    },
+    #[error("ask gate must contain 1..=4 questions, got {0}")]
+    InvalidAskQuestionCount(usize),
+    #[error(
+        "question `{question_id}` must have 2..=4 options when choices are provided, got {count}"
+    )]
+    InvalidOptionCount { question_id: String, count: usize },
+    #[error("question `{0}` text must not be empty")]
+    EmptyQuestionText(String),
+    #[error("brief gate must have a non-empty title and goal")]
+    EmptyBriefHeader,
+    #[error("brief gate must contain 1..=10 chunks, got {0}")]
+    InvalidBriefChunkCount(usize),
+    #[error("grill gate must have a non-empty topic and round >= 1")]
+    InvalidGrillHeader,
+    #[error("stage approval gate must specify a non-empty stage_id")]
+    EmptyStageId,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -24,8 +50,11 @@ pub enum GateStatus {
 #[ts(export)]
 pub struct AskOption {
     pub label: String,
+    #[serde(default)]
     pub description: Option<String>,
+    #[serde(default)]
     pub recommended: bool,
+    #[serde(default)]
     pub tradeoffs: Vec<String>,
 }
 
@@ -34,16 +63,44 @@ pub struct AskOption {
 pub struct AskQuestion {
     pub id: String,
     pub question: String,
+    #[serde(default)]
     pub context: Option<String>,
+    #[serde(default)]
     pub multi_select: bool,
+    #[serde(default)]
     pub options: Vec<AskOption>,
+}
+
+impl AskQuestion {
+    fn validate(&self, require_options: bool) -> Result<(), GateValidationError> {
+        if self.question.trim().is_empty() {
+            return Err(GateValidationError::EmptyQuestionText(self.id.clone()));
+        }
+        if require_options {
+            if !(2..=4).contains(&self.options.len()) {
+                return Err(GateValidationError::InvalidOptionCount {
+                    question_id: self.id.clone(),
+                    count: self.options.len(),
+                });
+            }
+        } else if !self.options.is_empty() && !(2..=4).contains(&self.options.len()) {
+            return Err(GateValidationError::InvalidOptionCount {
+                question_id: self.id.clone(),
+                count: self.options.len(),
+            });
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct BriefTray {
+    #[serde(default)]
     pub running_summary: Option<String>,
+    #[serde(default)]
     pub key_context: Vec<String>,
+    #[serde(default)]
     pub open_questions: Vec<String>,
 }
 
@@ -52,10 +109,15 @@ pub struct BriefTray {
 pub struct BriefChunk {
     pub title: String,
     pub main_point: String,
+    #[serde(default)]
     pub purpose: Option<String>,
+    #[serde(default)]
     pub key_points: Vec<String>,
+    #[serde(default)]
     pub details: Option<String>,
+    #[serde(default)]
     pub remember: Vec<String>,
+    #[serde(default)]
     pub questions: Vec<AskQuestion>,
 }
 
@@ -77,19 +139,24 @@ pub enum GatePayload {
     Brief {
         title: String,
         goal: String,
+        #[serde(default)]
         tray: Option<BriefTray>,
         chunks: Vec<BriefChunk>,
+        #[serde(default)]
         summary_questions: Vec<AskQuestion>,
     },
     Grill {
         topic: String,
         round: u32,
         question: AskQuestion,
+        #[serde(default)]
         prior_decisions: Vec<GrillDecision>,
     },
     StageApproval {
         stage_id: String,
+        #[serde(default)]
         artifact_ids: Vec<String>,
+        #[serde(default)]
         memory_proposal_ids: Vec<String>,
     },
 }
@@ -103,6 +170,60 @@ impl GatePayload {
             Self::StageApproval { .. } => GateType::StageApproval,
         }
     }
+
+    pub fn validate(&self) -> Result<(), GateValidationError> {
+        match self {
+            Self::Ask { questions } => {
+                if !(1..=4).contains(&questions.len()) {
+                    return Err(GateValidationError::InvalidAskQuestionCount(
+                        questions.len(),
+                    ));
+                }
+                for q in questions {
+                    q.validate(true)?;
+                }
+            }
+            Self::Brief {
+                title,
+                goal,
+                chunks,
+                summary_questions,
+                ..
+            } => {
+                if title.trim().is_empty() || goal.trim().is_empty() {
+                    return Err(GateValidationError::EmptyBriefHeader);
+                }
+                if !(1..=10).contains(&chunks.len()) {
+                    return Err(GateValidationError::InvalidBriefChunkCount(chunks.len()));
+                }
+                for chunk in chunks {
+                    for q in &chunk.questions {
+                        q.validate(false)?;
+                    }
+                }
+                for q in summary_questions {
+                    q.validate(false)?;
+                }
+            }
+            Self::Grill {
+                topic,
+                round,
+                question,
+                ..
+            } => {
+                if topic.trim().is_empty() || *round == 0 {
+                    return Err(GateValidationError::InvalidGrillHeader);
+                }
+                question.validate(true)?;
+            }
+            Self::StageApproval { stage_id, .. } => {
+                if stage_id.trim().is_empty() {
+                    return Err(GateValidationError::EmptyStageId);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -114,9 +235,24 @@ pub struct GateRecord {
     pub gate_type: GateType,
     pub status: GateStatus,
     pub request: GatePayload,
+    #[serde(default)]
     pub response: Option<serde_json::Value>,
     #[ts(type = "number")]
     pub created_at_ms: i64,
+    #[serde(default)]
     #[ts(type = "number | null")]
     pub resolved_at_ms: Option<i64>,
+}
+
+impl GateRecord {
+    pub fn validate(&self) -> Result<(), GateValidationError> {
+        let actual = self.request.gate_type();
+        if self.gate_type != actual {
+            return Err(GateValidationError::DiscriminatorMismatch {
+                declared: self.gate_type,
+                actual,
+            });
+        }
+        self.request.validate()
+    }
 }

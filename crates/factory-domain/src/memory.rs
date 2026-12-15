@@ -102,10 +102,19 @@ pub struct ArchCheckReport {
 
 impl ArchCheckReport {
     /// Returns true if this report should trigger an automatic backtrack under the project's policy.
+    ///
+    /// Default policy (`strict_arch_blocking == false`, RFC-003):
+    /// - Only deterministic declared-rule `HardBlocker` violations auto-backtrack.
+    /// - Any `LlmInferred` finding (even if tagged `HardBlocker`) stays advisory at the PR Gate
+    ///   unless the project explicitly opts into `strict_arch_blocking = true`.
     pub fn should_auto_backtrack(&self, strict_arch_blocking: bool) -> bool {
         self.violations.iter().any(|v| {
-            v.severity == ArchViolationSeverity::HardBlocker
-                || (strict_arch_blocking && v.severity == ArchViolationSeverity::Advisory)
+            if strict_arch_blocking {
+                true
+            } else {
+                v.origin == ArchViolationOrigin::DeclaredRule
+                    && v.severity == ArchViolationSeverity::HardBlocker
+            }
         })
     }
 }

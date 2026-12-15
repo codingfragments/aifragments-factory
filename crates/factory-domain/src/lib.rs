@@ -43,7 +43,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn requirement_workspace_cwd_rules() {
+    fn requirement_workspace_cwd_and_deserialization_invariants() {
         let single = RequirementWorkspace::new(
             "/work/p1/req-1",
             vec![RepoWorktree {
@@ -108,16 +108,79 @@ mod tests {
             .unwrap_err(),
             WorkspaceError::DuplicateRepoSlug("api".into())
         );
+        assert_eq!(
+            RequirementWorkspace::new(
+                "/work/dup-id",
+                vec![
+                    RepoWorktree {
+                        repo_id: "r1".into(),
+                        slug: "api".into(),
+                        path: "/work/dup-id/repos/api".into(),
+                        branch: "factory/dup".into(),
+                        base_ref: "main".into(),
+                    },
+                    RepoWorktree {
+                        repo_id: "r1".into(),
+                        slug: "web".into(),
+                        path: "/work/dup-id/repos/web".into(),
+                        branch: "factory/dup".into(),
+                        base_ref: "main".into(),
+                    },
+                ],
+            )
+            .unwrap_err(),
+            WorkspaceError::DuplicateRepoId("r1".into())
+        );
+        assert!(matches!(
+            RequirementWorkspace::new(
+                "/work/p2/req-2",
+                vec![
+                    RepoWorktree {
+                        repo_id: "r1".into(),
+                        slug: "api".into(),
+                        path: "/work/p2/req-2/repos/api".into(),
+                        branch: "factory/req-2".into(),
+                        base_ref: "main".into(),
+                    },
+                    RepoWorktree {
+                        repo_id: "r2".into(),
+                        slug: "web".into(),
+                        path: "/elsewhere/web".into(),
+                        branch: "factory/req-2".into(),
+                        base_ref: "main".into(),
+                    },
+                ],
+            ),
+            Err(WorkspaceError::WorktreeOutsideRoot { .. })
+        ));
+
+        // Deserialization must reject mismatched active_cwd or empty repos
+        let bad_cwd_json = r#"{
+            "root": "/work/p1/req-1",
+            "repos": [{"repo_id":"r1","slug":"factory","path":"/work/p1/req-1/repos/factory","branch":"b","base_ref":"main"}],
+            "active_cwd": "/unrelated/path"
+        }"#;
+        assert!(serde_json::from_str::<RequirementWorkspace>(bad_cwd_json).is_err());
+
+        let empty_json = r#"{"root":"/work/p1","repos":[],"active_cwd":"/work/p1"}"#;
+        assert!(serde_json::from_str::<RequirementWorkspace>(empty_json).is_err());
     }
 
     #[test]
-    fn mcp_allowlist_three_layer_merge_overrides_in_order() {
+    fn mcp_allowlist_three_layer_merge_and_empty_case() {
+        let empty = resolve_mcp_allowlist(
+            &McpAllowlist::default(),
+            &McpAllowlist::default(),
+            &McpAllowlist::default(),
+        );
+        assert!(empty.is_empty());
+
         let global = McpAllowlist {
             servers: vec![
                 McpServerSpec {
-                    name: "docs".into(),
-                    command: Some("docs-mcp".into()),
-                    args: vec!["--v1".into()],
+                    name: "shared".into(),
+                    command: Some("shared-global".into()),
+                    args: vec!["--g".into()],
                     url: None,
                     env_passthrough: vec![],
                 },
@@ -132,71 +195,242 @@ mod tests {
         };
         let project = McpAllowlist {
             servers: vec![McpServerSpec {
-                name: "docs".into(),
-                command: Some("docs-mcp".into()),
-                args: vec!["--project".into()],
+                name: "shared".into(),
+                command: Some("shared-project".into()),
+                args: vec!["--p".into()],
                 url: None,
-                env_passthrough: vec!["DOCS_TOKEN".into()],
+                env_passthrough: vec!["PROJ_TOKEN".into()],
             }],
         };
         let persona = McpAllowlist {
-            servers: vec![McpServerSpec {
-                name: "arch".into(),
-                command: Some("arch-mcp".into()),
-                args: vec![],
-                url: None,
-                env_passthrough: vec![],
-            }],
+            servers: vec![
+                McpServerSpec {
+                    name: "shared".into(),
+                    command: Some("shared-persona".into()),
+                    args: vec!["--persona".into()],
+                    url: None,
+                    env_passthrough: vec!["PERSONA_TOKEN".into()],
+                },
+                McpServerSpec {
+                    name: "arch".into(),
+                    command: Some("arch-mcp".into()),
+                    args: vec![],
+                    url: None,
+                    env_passthrough: vec![],
+                },
+            ],
         };
 
         let merged = resolve_mcp_allowlist(&global, &project, &persona);
         let names: Vec<&str> = merged.servers.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, vec!["arch", "docs", "git"]);
-        let docs = merged.servers.iter().find(|s| s.name == "docs").unwrap();
-        assert_eq!(docs.args, vec!["--project"]);
-        assert_eq!(docs.env_passthrough, vec!["DOCS_TOKEN"]);
+        assert_eq!(names, vec!["arch", "git", "shared"]);
+        let shared = merged.servers.iter().find(|s| s.name == "shared").unwrap();
+        assert_eq!(shared.command.as_deref(), Some("shared-persona"));
+        assert_eq!(shared.args, vec!["--persona"]);
+        assert_eq!(shared.env_passthrough, vec!["PERSONA_TOKEN"]);
     }
 
     #[test]
-    fn lf_framer_holds_partial_trailing_line_and_strips_crlf() {
+    fn lf_framer_handles_empty_partials_split_crlf_and_split_utf8() {
+        // Empty buffer
+        let (lines, consumed) = extract_complete_lf_lines(b"");
+        assert!(lines.is_empty());
+        assert_eq!(consumed, 0);
+
+        // No LF at all
+        let (lines, consumed) = extract_complete_lf_lines(b"{\"partial\":1}");
+        assert!(lines.is_empty());
+        assert_eq!(consumed, 0);
+
+        // CRLF + Unicode U+2028 inside JSON + trailing partial
         let raw = b"{\"a\":1}\r\n{\"b\":\"line\xe2\x80\xa8sep\"}\n{\"partial\":true";
         let (lines, consumed) = extract_complete_lf_lines(raw);
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0], br#"{"a":1}"#);
         assert_eq!(lines[1], "{\"b\":\"line\u{2028}sep\"}".as_bytes());
         assert_eq!(&raw[consumed..], br#"{"partial":true"#);
+
+        // Split CRLF and split multi-byte UTF-8 across two chunks
+        let full = "{\"emoji\":\"🚀\"}\r\n{\"done\":true}\n".as_bytes();
+        let split_at = 11; // right inside the 4-byte UTF-8 emoji before \r\n
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&full[..split_at]);
+        let (l1, c1) = extract_complete_lf_lines(&buf);
+        assert!(l1.is_empty());
+        assert_eq!(c1, 0);
+
+        // Split right between \r and \n
+        let cr_end = full.iter().position(|&b| b == b'\r').unwrap() + 1;
+        buf.extend_from_slice(&full[split_at..cr_end]);
+        let (l2, c2) = extract_complete_lf_lines(&buf);
+        assert!(l2.is_empty());
+        assert_eq!(c2, 0);
+
+        // Rest arrives
+        buf.extend_from_slice(&full[cr_end..]);
+        let (l3, c3) = extract_complete_lf_lines(&buf);
+        assert_eq!(l3.len(), 2);
+        assert_eq!(std::str::from_utf8(l3[0]).unwrap(), "{\"emoji\":\"🚀\"}");
+        assert_eq!(std::str::from_utf8(l3[1]).unwrap(), "{\"done\":true}");
+        assert_eq!(c3, buf.len());
     }
 
     #[test]
-    fn arch_check_auto_backtrack_respects_two_tier_severity() {
-        let advisory_only = ArchCheckReport {
-            verdict: ArchCheckVerdict::Warn,
-            violations: vec![ArchViolation {
-                severity: ArchViolationSeverity::Advisory,
-                origin: ArchViolationOrigin::LlmInferred,
-                rule_ref: "ADR-0001".into(),
-                repo: "factory".into(),
-                file: "src/lib.rs".into(),
-                summary: "Consider extracting trait".into(),
-                suggested_fix: "Extract trait".into(),
-            }],
-        };
-        assert!(!advisory_only.should_auto_backtrack(false));
-        assert!(advisory_only.should_auto_backtrack(true));
-
-        let hard = ArchCheckReport {
+    fn arch_check_auto_backtrack_cross_product() {
+        let make = |origin, severity| ArchCheckReport {
             verdict: ArchCheckVerdict::Fail,
             violations: vec![ArchViolation {
-                severity: ArchViolationSeverity::HardBlocker,
-                origin: ArchViolationOrigin::DeclaredRule,
-                rule_ref: "topology.yaml#vendor-neutral".into(),
+                severity,
+                origin,
+                rule_ref: "rule-1".into(),
                 repo: "factory".into(),
-                file: "crates/factory-engine/Cargo.toml".into(),
-                summary: "Vendor dependency in core".into(),
-                suggested_fix: "Move to plugin".into(),
+                file: "src/lib.rs".into(),
+                summary: "msg".into(),
+                suggested_fix: "fix".into(),
             }],
         };
-        assert!(hard.should_auto_backtrack(false));
+
+        // Default mode: ONLY DeclaredRule + HardBlocker triggers auto-backtrack
+        assert!(
+            make(
+                ArchViolationOrigin::DeclaredRule,
+                ArchViolationSeverity::HardBlocker
+            )
+            .should_auto_backtrack(false)
+        );
+        assert!(
+            !make(
+                ArchViolationOrigin::DeclaredRule,
+                ArchViolationSeverity::Advisory
+            )
+            .should_auto_backtrack(false)
+        );
+        assert!(
+            !make(
+                ArchViolationOrigin::LlmInferred,
+                ArchViolationSeverity::HardBlocker
+            )
+            .should_auto_backtrack(false)
+        );
+        assert!(
+            !make(
+                ArchViolationOrigin::LlmInferred,
+                ArchViolationSeverity::Advisory
+            )
+            .should_auto_backtrack(false)
+        );
+
+        // Strict mode: any violation triggers auto-backtrack
+        assert!(
+            make(
+                ArchViolationOrigin::LlmInferred,
+                ArchViolationSeverity::Advisory
+            )
+            .should_auto_backtrack(true)
+        );
+        assert!(
+            !ArchCheckReport {
+                verdict: ArchCheckVerdict::Pass,
+                violations: vec![],
+            }
+            .should_auto_backtrack(true)
+        );
+    }
+
+    #[test]
+    fn default_workflow_yaml_parses_into_canonical_workflow_spec() {
+        let spec: WorkflowSpec =
+            serde_yaml::from_str(DEFAULT_WORKFLOW_YAML).expect("parse DEFAULT_WORKFLOW_YAML");
+        assert_eq!(spec.id, "default-sdlc-v1");
+        assert_eq!(spec.stages.len(), 6);
+        assert_eq!(spec.stages[0].id, "discover");
+        assert!(spec.stages[0].checks.is_empty());
+        assert_eq!(spec.stages[0].max_retries, 0);
+        assert_eq!(
+            spec.stages[1].gate_after.as_ref().unwrap().mode,
+            GateAfterMode::Interactive
+        );
+        assert_eq!(spec.stages[2].max_retries, 3);
+        assert_eq!(
+            spec.stages[4].gate_after.as_ref().unwrap().mode,
+            GateAfterMode::PrSignoff
+        );
+    }
+
+    #[test]
+    fn gate_validation_and_defaults_and_safe_int_bounds() {
+        // Omitted trust_project_pi / strict_arch_blocking default to false (fail-closed)
+        let proj: Project = serde_json::from_str(
+            r#"{"id":"p1","slug":"s","name":"n","workflow_id":"w","memory_root":"/m","created_at_ms":1}"#,
+        )
+        .expect("project with omitted opt-in booleans");
+        assert!(!proj.trust_project_pi);
+        assert!(!proj.strict_arch_blocking);
+
+        // Ask with 0 questions rejected
+        assert_eq!(
+            GatePayload::Ask { questions: vec![] }
+                .validate()
+                .unwrap_err(),
+            GateValidationError::InvalidAskQuestionCount(0)
+        );
+        // Ask with 1 option rejected
+        let bad_ask = GatePayload::Ask {
+            questions: vec![AskQuestion {
+                id: "q1".into(),
+                question: "Pick?".into(),
+                context: None,
+                multi_select: false,
+                options: vec![AskOption {
+                    label: "Only one".into(),
+                    description: None,
+                    recommended: false,
+                    tradeoffs: vec![],
+                }],
+            }],
+        };
+        assert!(matches!(
+            bad_ask.validate(),
+            Err(GateValidationError::InvalidOptionCount { count: 1, .. })
+        ));
+
+        // Discriminator mismatch rejected
+        let mismatched = GateRecord {
+            id: "g1".into(),
+            run_id: "r1".into(),
+            attempt_id: "a1".into(),
+            gate_type: GateType::Brief,
+            status: GateStatus::Pending,
+            request: GatePayload::StageApproval {
+                stage_id: "review".into(),
+                artifact_ids: vec![],
+                memory_proposal_ids: vec![],
+            },
+            response: None,
+            created_at_ms: 1,
+            resolved_at_ms: None,
+        };
+        assert!(matches!(
+            mismatched.validate(),
+            Err(GateValidationError::DiscriminatorMismatch { .. })
+        ));
+
+        // Command envelope JS-safe integer bounds
+        let ok_cmd = HarnessCommandEnvelope {
+            seq: MAX_SAFE_JS_INT,
+            cmd_id: "c1".into(),
+            command: HarnessCommand::Shutdown,
+        };
+        assert!(ok_cmd.has_valid_seq());
+        let bad_cmd = HarnessCommandEnvelope {
+            seq: MAX_SAFE_JS_INT + 1,
+            cmd_id: "c2".into(),
+            command: HarnessCommand::Shutdown,
+        };
+        assert!(!bad_cmd.has_valid_seq());
+        let json = serde_json::to_value(&ok_cmd).expect("serialize flattened command");
+        assert_eq!(json["type"], "shutdown");
+        assert_eq!(json["seq"], MAX_SAFE_JS_INT);
     }
 
     /// Exports all `ts-rs` TypeScript bindings into `web/src/lib/generated/` and writes a clean `index.ts` barrel.
@@ -254,6 +488,7 @@ mod tests {
             "MemoryProposal",
             "MemoryProposalStatus",
             "ModelSpec",
+            "ModelSwitchKind",
             "MuxClientInfo",
             "MuxHandle",
             "MuxKind",
@@ -269,6 +504,7 @@ mod tests {
             "RepoWorktree",
             "Repository",
             "Requirement",
+            "RequirementStatus",
             "RequirementWorkspace",
             "ResolvedPersona",
             "Run",
