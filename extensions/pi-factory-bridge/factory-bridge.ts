@@ -1,0 +1,1537 @@
+import { createHash, randomUUID } from "node:crypto";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+
+export interface ModelSpec {
+  provider: string;
+  id: string;
+  thinking: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+}
+
+export interface FallbackRateSpec {
+  input_per_million: number;
+  output_per_million: number;
+  cache_read_per_million?: number;
+}
+
+export interface StageEnvConfig {
+  stage_run_id: string;
+  run_id?: string;
+  stage_id?: string;
+  project_slug?: string;
+  requirement_slug?: string;
+  models: ModelSpec[];
+  max_transient_errors_before_failover: number;
+  stage_budget_cap_usd: number | null;
+  fallback_rates?: Record<string, FallbackRateSpec>;
+}
+
+interface InboxEnvelope {
+  seq: number;
+  cmd_id: string;
+  type: "steer" | "follow_up" | "set_model" | "abort" | "resume_takeover" | "shutdown";
+  message?: string;
+  provider?: string;
+  model_id?: string;
+  reason?: string;
+  note?: string | null;
+}
+
+interface PendingCompletion {
+  verdict: string;
+  summary: string;
+  ts_ms: number;
+}
+
+interface PersistedCursor {
+  inboxOffset: number;
+  lastProcessedSeq: number;
+  initialPromptSent: boolean;
+  takeoverActive: boolean;
+  stageCompleted: boolean;
+  completedVerdict: string | null;
+  pendingCompletion: PendingCompletion | null;
+  cumulativeCostUsd: number;
+  budgetExhausted: boolean;
+  modelIndex: number;
+  failoverExhausted: boolean;
+}
+
+interface BridgeState {
+  stageDir: string;
+  eventsPath: string;
+  inboxPath: string;
+  gatesDir: string;
+  artifactsDir: string;
+  promptPath: string;
+  cursorPath: string;
+  config: StageEnvConfig;
+  cursorCorrupt: boolean;
+  cursorLoadError: string | null;
+  inboxOffset: number;
+  lastProcessedSeq: number;
+  initialPromptSent: boolean;
+  takeoverActive: boolean;
+  stageCompleted: boolean;
+  completedVerdict: string | null;
+  pendingCompletion: PendingCompletion | null;
+  settlementNudgeCount: number;
+  modelIndex: number;
+  transientErrors: number;
+  turnHadHttpTransientError: boolean;
+  failoverInProgress: boolean;
+  failoverExhausted: boolean;
+  cumulativeCostUsd: number;
+  budgetExhausted: boolean;
+  pendingModelSwitchKind: "automatic_failover" | "manual_override" | null;
+  pendingModelSwitchReason: string | null;
+  lastModelQualified: string;
+  toolStartTimes: Map<string, number>;
+  inboxWatcher: fs.FSWatcher | null;
+  inboxPollTimer: ReturnType<typeof setInterval> | null;
+  inboxProcessing: boolean;
+  inboxDirty: boolean;
+}
+
+interface AskOptionInput {
+  label: string;
+  description?: string;
+  recommended?: boolean;
+  tradeoffs?: string[];
+}
+
+interface AskQuestionInput {
+  id: string;
+  question: string;
+  context?: string;
+  multi_select?: boolean;
+  options: AskOptionInput[];
+}
+
+const MAX_SAFE_JS_INT = Number.MAX_SAFE_INTEGER;
+
+function nowMs(): number {
+  return Date.now();
+}
+
+function writeFileAtomic(targetPath: string, content: string): void {
+  const dir = path.dirname(targetPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(targetPath)}.tmp.${process.pid}.${randomUUID()}`
+  );
+  try {
+    fs.writeFileSync(tmpPath, content, { encoding: "utf8", flag: "wx" });
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup errors
+    }
+    throw err;
+  }
+}
+
+function appendJsonLine(filePath: string, record: unknown): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const line = `${JSON.stringify(record)}\n`;
+  fs.appendFileSync(filePath, line, "utf8");
+}
+
+function readJsonFile<T>(filePath: string): T | null {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, "utf8")) as T;
+  } catch {
+    return null;
+  }
+}
+
+export function extractCompleteLfLinesWithOffsets(
+  buf: Buffer
+): Array<{ line: Buffer; endOffset: number }> {
+  const records: Array<{ line: Buffer; endOffset: number }> = [];
+  let start = 0;
+  for (let i = 0; i < buf.length; i += 1) {
+    if (buf[i] === 0x0a) {
+      let end = i;
+      if (end > start && buf[end - 1] === 0x0d) {
+        end -= 1;
+      }
+      records.push({ line: buf.subarray(start, end), endOffset: i + 1 });
+      start = i + 1;
+    }
+  }
+  return records;
+}
+
+/**
+ * Filesystem-safe artifact path resolution (P0-3):
+ * - Rejects blank, whitespace-padded, absolute, and `.`/`..` traversal paths.
+ * - Walks every existing path component using `lstatSync` to reject symlinks anywhere
+ *   along the root, intermediate directories, or target file.
+ * - Verifies `realpathSync` of the deepest existing parent stays strictly inside `artifactsDir`.
+ */
+export function safeRelativeArtifactPath(artifactsDir: string, relPath: string): string {
+  if (!relPath || relPath !== relPath.trim() || path.isAbsolute(relPath)) {
+    throw new Error(`Artifact path must be a clean non-empty relative path: ${relPath}`);
+  }
+  const rawSegments = relPath.split(/[\\/]/);
+  if (
+    rawSegments.length === 0 ||
+    rawSegments.some((seg) => seg === "" || seg === "." || seg === "..")
+  ) {
+    throw new Error(`Artifact path contains invalid segment: ${relPath}`);
+  }
+
+  fs.mkdirSync(artifactsDir, { recursive: true });
+  const rootStat = fs.lstatSync(artifactsDir);
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new Error(`Artifacts root is not a real directory: ${artifactsDir}`);
+  }
+  const realRoot = fs.realpathSync(artifactsDir);
+
+  let current = realRoot;
+  let deepestExisting = realRoot;
+  for (let i = 0; i < rawSegments.length; i += 1) {
+    current = path.join(current, rawSegments[i]);
+    if (fs.existsSync(current)) {
+      const st = fs.lstatSync(current);
+      if (st.isSymbolicLink()) {
+        throw new Error(`Artifact path traverses symlink component: ${relPath}`);
+      }
+      const isLast = i === rawSegments.length - 1;
+      if (!isLast && !st.isDirectory()) {
+        throw new Error(`Artifact parent component is not a directory: ${relPath}`);
+      }
+      if (isLast && st.isDirectory()) {
+        throw new Error(`Artifact target is an existing directory: ${relPath}`);
+      }
+      deepestExisting = current;
+    } else {
+      break;
+    }
+  }
+
+  const realExisting = fs.realpathSync(deepestExisting);
+  if (realExisting !== realRoot && !realExisting.startsWith(`${realRoot}${path.sep}`)) {
+    throw new Error(`Artifact path escapes artifacts directory: ${relPath}`);
+  }
+
+  const finalTarget = path.join(realRoot, ...rawSegments);
+  if (!finalTarget.startsWith(`${realRoot}${path.sep}`)) {
+    throw new Error(`Artifact path escapes artifacts directory: ${relPath}`);
+  }
+  return finalTarget;
+}
+
+/**
+ * Validate AskQuestion cardinality matching canonical Rust `GatePayload::validate()` (P1-11).
+ */
+export function validateAskQuestion(q: AskQuestionInput, requireOptions: boolean): void {
+  if (!q.question || !q.question.trim()) {
+    throw new Error(`Gate question "${q.id}" text must not be empty`);
+  }
+  const count = Array.isArray(q.options) ? q.options.length : 0;
+  if (requireOptions) {
+    if (count < 2 || count > 4) {
+      throw new Error(`Gate question "${q.id}" must have 2-4 options (got ${count})`);
+    }
+  } else if (count !== 0 && (count < 2 || count > 4)) {
+    throw new Error(`Gate question "${q.id}" must have 0 or 2-4 options (got ${count})`);
+  }
+}
+
+function loadCursorFile(
+  filePath: string
+): { cursor: PersistedCursor | null; corruptError: string | null } {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(filePath, "utf8");
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") {
+      return { cursor: null, corruptError: null };
+    }
+    return { cursor: null, corruptError: `unreadable cursor file: ${String(err)}` };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch (err) {
+    return { cursor: null, corruptError: `malformed cursor JSON: ${String(err)}` };
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return { cursor: null, corruptError: "cursor JSON root is not an object" };
+  }
+  const obj = parsed as Record<string, unknown>;
+  const isNonNegInt = (v: unknown): v is number =>
+    typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= MAX_SAFE_JS_INT;
+  const isNonNegNum = (v: unknown): v is number =>
+    typeof v === "number" && Number.isFinite(v) && v >= 0;
+  const isValidPending = (v: unknown): v is PendingCompletion | null => {
+    if (v === null) return true;
+    if (typeof v !== "object" || Array.isArray(v)) return false;
+    const p = v as Record<string, unknown>;
+    return (
+      typeof p.verdict === "string" &&
+      typeof p.summary === "string" &&
+      typeof p.ts_ms === "number" &&
+      Number.isFinite(p.ts_ms)
+    );
+  };
+
+  if (
+    !isNonNegInt(obj.inboxOffset) ||
+    !isNonNegInt(obj.lastProcessedSeq) ||
+    typeof obj.initialPromptSent !== "boolean" ||
+    typeof obj.takeoverActive !== "boolean" ||
+    typeof obj.stageCompleted !== "boolean" ||
+    (obj.completedVerdict !== null && typeof obj.completedVerdict !== "string") ||
+    !isValidPending(obj.pendingCompletion) ||
+    !isNonNegNum(obj.cumulativeCostUsd) ||
+    typeof obj.budgetExhausted !== "boolean" ||
+    !isNonNegInt(obj.modelIndex) ||
+    typeof obj.failoverExhausted !== "boolean"
+  ) {
+    return {
+      cursor: null,
+      corruptError: "cursor JSON failed strict schema validation (missing or invalid fields)",
+    };
+  }
+
+  return { cursor: obj as unknown as PersistedCursor, corruptError: null };
+}
+
+function eventsFileHasStageCompleted(eventsPath: string): boolean {
+  if (!fs.existsSync(eventsPath)) return false;
+  try {
+    const raw = fs.readFileSync(eventsPath, "utf8");
+    for (const line of raw.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const rec = JSON.parse(trimmed) as { kind?: string };
+        if (rec.kind === "stage_completed") return true;
+      } catch {
+        // ignore malformed lines
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+function looksLikeTransientNetworkError(message: string): boolean {
+  const lower = message.toLowerCase();
+  return (
+    lower.includes("timeout") ||
+    lower.includes("timed out") ||
+    lower.includes("etimedout") ||
+    lower.includes("econnreset") ||
+    lower.includes("econnrefused") ||
+    lower.includes("socket hang up") ||
+    lower.includes("fetch failed") ||
+    lower.includes("network")
+  );
+}
+
+export default function factoryBridgeExtension(pi: ExtensionAPI): void {
+  const stageDirEnv = process.env.FACTORY_STAGE_DIR;
+  if (!stageDirEnv || !stageDirEnv.trim()) {
+    return;
+  }
+
+  const stageDir = path.resolve(stageDirEnv);
+  const configPath = path.join(stageDir, "stage.env.json");
+  const parsedConfig = readJsonFile<StageEnvConfig>(configPath);
+  const config: StageEnvConfig = parsedConfig ?? {
+    stage_run_id: path.basename(stageDir),
+    models: [],
+    max_transient_errors_before_failover: 2,
+    stage_budget_cap_usd: null,
+  };
+
+  const cursorPath = path.join(stageDir, "bridge-cursor.json");
+  const { cursor: savedCursor, corruptError } = loadCursorFile(cursorPath);
+
+  const initialModelIndex =
+    typeof savedCursor?.modelIndex === "number" &&
+    savedCursor.modelIndex >= 0 &&
+    savedCursor.modelIndex < config.models.length
+      ? savedCursor.modelIndex
+      : 0;
+
+  const state: BridgeState = {
+    stageDir,
+    eventsPath: path.join(stageDir, "events.jsonl"),
+    inboxPath: path.join(stageDir, "inbox.jsonl"),
+    gatesDir: path.join(stageDir, "gates"),
+    artifactsDir: path.join(stageDir, "artifacts"),
+    promptPath: path.join(stageDir, "stage-prompt.md"),
+    cursorPath,
+    config,
+    cursorCorrupt: corruptError !== null,
+    cursorLoadError: corruptError,
+    inboxOffset: savedCursor?.inboxOffset ?? 0,
+    lastProcessedSeq: savedCursor?.lastProcessedSeq ?? 0,
+    initialPromptSent: savedCursor?.initialPromptSent ?? false,
+    // Fail closed if persisted cursor is corrupt/unreadable so takeover/completion/budget state is never lost.
+    takeoverActive: corruptError !== null ? true : (savedCursor?.takeoverActive ?? false),
+    stageCompleted: savedCursor?.stageCompleted ?? false,
+    completedVerdict: savedCursor?.completedVerdict ?? null,
+    pendingCompletion: savedCursor?.pendingCompletion ?? null,
+    settlementNudgeCount: 0,
+    modelIndex: initialModelIndex,
+    transientErrors: 0,
+    turnHadHttpTransientError: false,
+    failoverInProgress: false,
+    failoverExhausted: savedCursor?.failoverExhausted ?? false,
+    cumulativeCostUsd: savedCursor?.cumulativeCostUsd ?? 0,
+    budgetExhausted: savedCursor?.budgetExhausted ?? false,
+    pendingModelSwitchKind: null,
+    pendingModelSwitchReason: null,
+    lastModelQualified: config.models[initialModelIndex]
+      ? `${config.models[initialModelIndex].provider}/${config.models[initialModelIndex].id}`
+      : "unknown",
+    toolStartTimes: new Map(),
+    inboxWatcher: null,
+    inboxPollTimer: null,
+    inboxProcessing: false,
+    inboxDirty: false,
+  };
+
+  function emit(event: Record<string, unknown>): void {
+    appendJsonLine(state.eventsPath, event);
+  }
+
+  function persistCursor(): void {
+    if (state.cursorCorrupt) {
+      // Never overwrite a corrupt cursor file automatically.
+      return;
+    }
+    const payload: PersistedCursor = {
+      inboxOffset: state.inboxOffset,
+      lastProcessedSeq: state.lastProcessedSeq,
+      initialPromptSent: state.initialPromptSent,
+      takeoverActive: state.takeoverActive,
+      stageCompleted: state.stageCompleted,
+      completedVerdict: state.completedVerdict,
+      pendingCompletion: state.pendingCompletion,
+      cumulativeCostUsd: state.cumulativeCostUsd,
+      budgetExhausted: state.budgetExhausted,
+      modelIndex: state.modelIndex,
+      failoverExhausted: state.failoverExhausted,
+    };
+    try {
+      writeFileAtomic(state.cursorPath, JSON.stringify(payload, null, 2));
+    } catch (err) {
+      emit({
+        kind: "error",
+        code: "cursor_persist_failed",
+        message: `Failed to persist bridge cursor: ${String(err)}`,
+        retryable: true,
+        ts_ms: nowMs(),
+      });
+      throw err;
+    }
+  }
+
+  function updateStatusBanner(ctx: ExtensionContext, extra?: string): void {
+    const label = [
+      state.config.project_slug,
+      state.config.requirement_slug,
+      state.config.stage_id ?? state.config.stage_run_id,
+    ]
+      .filter(Boolean)
+      .join("/");
+    let mode = extra ?? "AUTO";
+    if (state.takeoverActive) {
+      mode = "PAUSED FOR HUMAN TAKEOVER (run /factory-resume to hand back)";
+    } else if (state.budgetExhausted) {
+      mode = "PAUSED: BUDGET CAP REACHED";
+    } else if (state.stageCompleted) {
+      mode = `COMPLETED (${state.completedVerdict ?? "done"})`;
+    }
+    ctx.ui.setStatus("factory-bridge", `Factory [${label}] ${mode}`);
+  }
+
+  async function processInbox(ctx: ExtensionContext): Promise<void> {
+    if (state.inboxProcessing) {
+      state.inboxDirty = true;
+      return;
+    }
+    state.inboxProcessing = true;
+    try {
+      do {
+        state.inboxDirty = false;
+        await drainInboxOnce(ctx);
+      } while (state.inboxDirty);
+    } finally {
+      state.inboxProcessing = false;
+    }
+  }
+
+  async function drainInboxOnce(ctx: ExtensionContext): Promise<void> {
+    if (state.cursorCorrupt) {
+      return;
+    }
+    if (!fs.existsSync(state.inboxPath)) {
+      return;
+    }
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(state.inboxPath);
+    } catch {
+      return;
+    }
+    if (state.inboxOffset >= stat.size) {
+      return;
+    }
+
+    const baseOffset = state.inboxOffset;
+    const fd = fs.openSync(state.inboxPath, "r");
+    let raw: Buffer;
+    try {
+      const len = stat.size - baseOffset;
+      raw = Buffer.alloc(len);
+      fs.readSync(fd, raw, 0, len, baseOffset);
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    const records = extractCompleteLfLinesWithOffsets(raw);
+    if (records.length === 0) {
+      return;
+    }
+
+    // P0-1: Execute each command BEFORE advancing & persisting its exact byte offset and seq.
+    for (const rec of records) {
+      const nextOffset = baseOffset + rec.endOffset;
+      const text = rec.line.toString("utf8").trim();
+      if (!text) {
+        state.inboxOffset = nextOffset;
+        persistCursor();
+        continue;
+      }
+
+      let envelope: InboxEnvelope;
+      try {
+        envelope = JSON.parse(text) as InboxEnvelope;
+      } catch {
+        emit({
+          kind: "error",
+          code: "inbox_malformed_line",
+          message: `Skipped malformed inbox JSONL record at offset ${baseOffset}`,
+          retryable: false,
+          ts_ms: nowMs(),
+        });
+        state.inboxOffset = nextOffset;
+        persistCursor();
+        continue;
+      }
+
+      if (
+        typeof envelope.seq !== "number" ||
+        !Number.isInteger(envelope.seq) ||
+        envelope.seq <= state.lastProcessedSeq ||
+        envelope.seq > MAX_SAFE_JS_INT
+      ) {
+        state.inboxOffset = nextOffset;
+        persistCursor();
+        continue;
+      }
+
+      try {
+        await handleInboxCommand(envelope, ctx);
+      } catch (err) {
+        emit({
+          kind: "error",
+          code: "inbox_command_failed",
+          message: `Inbox seq=${envelope.seq} (${envelope.type}) failed: ${String(err)}`,
+          retryable: true,
+          ts_ms: nowMs(),
+        });
+        // Do NOT advance offset or seq past a failed command; stop batch cleanly.
+        return;
+      }
+
+      state.lastProcessedSeq = envelope.seq;
+      state.inboxOffset = nextOffset;
+      persistCursor();
+    }
+  }
+
+  async function handleInboxCommand(cmd: InboxEnvelope, ctx: ExtensionContext): Promise<void> {
+    switch (cmd.type) {
+      case "steer": {
+        if (!cmd.message) return;
+        if (state.stageCompleted || state.budgetExhausted) {
+          emit({
+            kind: "error",
+            code: state.budgetExhausted ? "budget_cap_reached" : "stage_already_completed",
+            message: `Ignored automated steer seq=${cmd.seq}: stage is halted`,
+            retryable: false,
+            ts_ms: nowMs(),
+          });
+          return;
+        }
+        if (ctx.isIdle()) {
+          pi.sendUserMessage(cmd.message);
+        } else {
+          pi.sendUserMessage(cmd.message, { deliverAs: "steer" });
+        }
+        break;
+      }
+      case "follow_up": {
+        if (!cmd.message) return;
+        if (state.stageCompleted || state.budgetExhausted) {
+          emit({
+            kind: "error",
+            code: state.budgetExhausted ? "budget_cap_reached" : "stage_already_completed",
+            message: `Ignored automated follow_up seq=${cmd.seq}: stage is halted`,
+            retryable: false,
+            ts_ms: nowMs(),
+          });
+          return;
+        }
+        if (ctx.isIdle()) {
+          pi.sendUserMessage(cmd.message);
+        } else {
+          pi.sendUserMessage(cmd.message, { deliverAs: "followUp" });
+        }
+        break;
+      }
+      case "set_model": {
+        if (!cmd.provider || !cmd.model_id) return;
+        const found = ctx.modelRegistry.find(cmd.provider, cmd.model_id);
+        if (!found) {
+          emit({
+            kind: "error",
+            code: "model_not_found",
+            message: `Requested model ${cmd.provider}/${cmd.model_id} not found`,
+            retryable: false,
+            ts_ms: nowMs(),
+          });
+          return;
+        }
+        state.pendingModelSwitchKind = "manual_override";
+        state.pendingModelSwitchReason = cmd.reason ?? "coordinator_override";
+        const ok = await pi.setModel(found);
+        if (!ok) {
+          state.pendingModelSwitchKind = null;
+          state.pendingModelSwitchReason = null;
+          emit({
+            kind: "error",
+            code: "model_switch_rejected",
+            message: `Provider rejected manual model switch to ${cmd.provider}/${cmd.model_id}`,
+            retryable: false,
+            ts_ms: nowMs(),
+          });
+        }
+        break;
+      }
+      case "abort": {
+        ctx.abort();
+        break;
+      }
+      case "resume_takeover": {
+        if (state.takeoverActive) {
+          state.takeoverActive = false;
+          persistCursor();
+          emit({
+            kind: "human_takeover_released",
+            note: cmd.note ?? null,
+            ts_ms: nowMs(),
+          });
+          updateStatusBanner(ctx, "AUTO");
+          if (cmd.note && cmd.note.trim() && !state.stageCompleted && !state.budgetExhausted) {
+            const noteMsg = `Human handed control back with note: ${cmd.note.trim()}`;
+            if (ctx.isIdle()) {
+              pi.sendUserMessage(noteMsg);
+            } else {
+              pi.sendUserMessage(noteMsg, { deliverAs: "followUp" });
+            }
+          }
+        }
+        break;
+      }
+      case "shutdown": {
+        // P0-2: Never tear down a live session while Human Takeover Lease is active!
+        if (state.takeoverActive) {
+          emit({
+            kind: "error",
+            code: "takeover_active_shutdown_blocked",
+            message: "Deferred shutdown command while Human Takeover Lease is active",
+            retryable: true,
+            ts_ms: nowMs(),
+          });
+          updateStatusBanner(ctx);
+          return;
+        }
+        ctx.shutdown();
+        break;
+      }
+    }
+  }
+
+  // P1-10 & P0: Serialized model failover rechecking Human Takeover Lease after every await.
+  async function attemptModelFailover(ctx: ExtensionContext, reasonTag: string): Promise<void> {
+    if (
+      state.failoverInProgress ||
+      state.failoverExhausted ||
+      state.takeoverActive ||
+      state.stageCompleted ||
+      state.budgetExhausted ||
+      state.cursorCorrupt
+    ) {
+      return;
+    }
+    state.failoverInProgress = true;
+    try {
+      for (
+        let candidateIdx = state.modelIndex + 1;
+        candidateIdx < state.config.models.length;
+        candidateIdx += 1
+      ) {
+        if (state.takeoverActive || state.stageCompleted || state.budgetExhausted) {
+          return;
+        }
+        const nextSpec = state.config.models[candidateIdx];
+        const found = ctx.modelRegistry.find(nextSpec.provider, nextSpec.id);
+        if (!found) {
+          continue;
+        }
+        state.pendingModelSwitchKind = "automatic_failover";
+        state.pendingModelSwitchReason = reasonTag;
+        let ok = false;
+        try {
+          ok = await pi.setModel(found);
+        } catch {
+          ok = false;
+        }
+        // Recheck takeover lease immediately after awaiting setModel.
+        if (state.takeoverActive || state.stageCompleted || state.budgetExhausted) {
+          state.pendingModelSwitchKind = null;
+          state.pendingModelSwitchReason = null;
+          return;
+        }
+        if (ok) {
+          state.modelIndex = candidateIdx;
+          state.transientErrors = 0;
+          pi.setThinkingLevel(nextSpec.thinking);
+          persistCursor();
+          return;
+        }
+        state.pendingModelSwitchKind = null;
+        state.pendingModelSwitchReason = null;
+      }
+
+      if (state.takeoverActive || state.stageCompleted || state.budgetExhausted) {
+        return;
+      }
+      state.failoverExhausted = true;
+      persistCursor();
+      emit({
+        kind: "error",
+        code: "model_fallback_exhausted",
+        message: `All ${state.config.models.length} Persona models failed (${reasonTag})`,
+        retryable: false,
+        ts_ms: nowMs(),
+      });
+      ctx.abort();
+    } finally {
+      state.failoverInProgress = false;
+    }
+  }
+
+  function recordTransientFailure(ctx: ExtensionContext, reasonTag: string): void {
+    if (state.takeoverActive || state.stageCompleted || state.budgetExhausted || state.failoverExhausted) {
+      return;
+    }
+    state.transientErrors += 1;
+    const threshold = Math.max(1, state.config.max_transient_errors_before_failover);
+    if (state.transientErrors >= threshold) {
+      void attemptModelFailover(ctx, reasonTag);
+    }
+  }
+
+  async function runBlockingGate(
+    gateType: "ask" | "brief" | "grill",
+    payload: Record<string, unknown>,
+    ctx: ExtensionContext,
+    signal?: AbortSignal
+  ): Promise<unknown> {
+    fs.mkdirSync(state.gatesDir, { recursive: true });
+    const gateId = `gate-${gateType}-${randomUUID()}`;
+    const reqPath = path.join(state.gatesDir, `${gateId}.req.json`);
+    const resPath = path.join(state.gatesDir, `${gateId}.res.json`);
+
+    writeFileAtomic(
+      reqPath,
+      JSON.stringify(
+        {
+          id: gateId,
+          stage_run_id: state.config.stage_run_id,
+          gate_type: gateType,
+          request: payload,
+          created_at_ms: nowMs(),
+        },
+        null,
+        2
+      )
+    );
+
+    emit({
+      kind: "gate_requested",
+      gate_id: gateId,
+      gate_type: gateType,
+      ts_ms: nowMs(),
+    });
+    updateStatusBanner(ctx, `WAITING ON ${gateType.toUpperCase()} GATE (${gateId})`);
+
+    let resolved = false;
+    try {
+      const answer = await new Promise<unknown>((resolve, reject) => {
+        const check = (): boolean => {
+          if (!fs.existsSync(resPath)) return false;
+          try {
+            const parsed = JSON.parse(fs.readFileSync(resPath, "utf8")) as unknown;
+            cleanup();
+            resolve(parsed);
+            return true;
+          } catch {
+            return false;
+          }
+        };
+
+        const onAbort = (): void => {
+          cleanup();
+          reject(new Error(`Gate ${gateId} aborted`));
+        };
+
+        let watcher: fs.FSWatcher | null = null;
+        const timer = setInterval(() => {
+          check();
+        }, 250);
+
+        const cleanup = (): void => {
+          clearInterval(timer);
+          if (watcher) {
+            try {
+              watcher.close();
+            } catch {
+              // ignore
+            }
+            watcher = null;
+          }
+          signal?.removeEventListener("abort", onAbort);
+        };
+
+        if (signal?.aborted) {
+          onAbort();
+          return;
+        }
+        signal?.addEventListener("abort", onAbort, { once: true });
+
+        try {
+          watcher = fs.watch(state.gatesDir, () => {
+            check();
+          });
+        } catch {
+          // 250ms poll remains active
+        }
+        check();
+      });
+      resolved = true;
+      return answer;
+    } finally {
+      if (resolved) {
+        emit({
+          kind: "gate_resolved",
+          gate_id: gateId,
+          ts_ms: nowMs(),
+        });
+      }
+      updateStatusBanner(ctx);
+    }
+  }
+
+  // ---- Lifecycle Hooks ----
+
+  pi.on("session_start", async (_event, ctx) => {
+    fs.mkdirSync(state.gatesDir, { recursive: true });
+    fs.mkdirSync(state.artifactsDir, { recursive: true });
+    if (ctx.model) {
+      state.lastModelQualified = `${ctx.model.provider}/${ctx.model.id}`;
+    }
+
+    emit({
+      kind: "session_started",
+      harness: "pi",
+      session_id: ctx.sessionManager.getSessionId?.() ?? state.config.stage_run_id,
+      model: state.lastModelQualified,
+      ts_ms: nowMs(),
+    });
+
+    if (state.cursorCorrupt) {
+      emit({
+        kind: "error",
+        code: "cursor_corrupt_fail_closed",
+        message: `Persisted bridge cursor could not be loaded (${state.cursorLoadError}); failing closed under Human Takeover Lease.`,
+        retryable: false,
+        ts_ms: nowMs(),
+      });
+      updateStatusBanner(ctx, "FAIL-CLOSED: CORRUPT CURSOR");
+      return;
+    }
+
+    // Reconcile any persisted pending completion verdict without duplicating already-published events.
+    if (state.pendingCompletion && !state.stageCompleted) {
+      const pending = state.pendingCompletion;
+      if (!eventsFileHasStageCompleted(state.eventsPath)) {
+        emit({
+          kind: "stage_completed",
+          verdict: pending.verdict,
+          summary: pending.summary,
+          ts_ms: pending.ts_ms,
+        });
+      }
+      state.stageCompleted = true;
+      state.completedVerdict = pending.verdict;
+      state.pendingCompletion = null;
+      persistCursor();
+    }
+
+    updateStatusBanner(ctx);
+
+    try {
+      state.inboxWatcher = fs.watch(state.stageDir, (_evt, filename) => {
+        if (!filename || filename === "inbox.jsonl") {
+          void processInbox(ctx);
+        }
+      });
+    } catch {
+      // poll timer handles delivery
+    }
+    state.inboxPollTimer = setInterval(() => {
+      void processInbox(ctx);
+    }, 250);
+
+    await processInbox(ctx);
+
+    // P0-1: Send initial prompt BEFORE persisting initialPromptSent = true.
+    if (
+      !state.initialPromptSent &&
+      !state.takeoverActive &&
+      !state.stageCompleted &&
+      !state.budgetExhausted &&
+      fs.existsSync(state.promptPath)
+    ) {
+      const initialPrompt = fs.readFileSync(state.promptPath, "utf8").trim();
+      if (initialPrompt) {
+        pi.sendUserMessage(initialPrompt);
+        state.initialPromptSent = true;
+        persistCursor();
+      }
+    }
+  });
+
+  pi.on("agent_start", async () => {
+    state.turnHadHttpTransientError = false;
+    emit({ kind: "agent_started", ts_ms: nowMs() });
+  });
+
+  pi.on("turn_start", async () => {
+    state.turnHadHttpTransientError = false;
+  });
+
+  pi.on("input", async (event, ctx) => {
+    if (event.source === "interactive" && !state.takeoverActive) {
+      state.takeoverActive = true;
+      persistCursor();
+      emit({
+        kind: "human_takeover_started",
+        trigger: "rex_pane_keyboard_input",
+        ts_ms: nowMs(),
+      });
+      updateStatusBanner(ctx);
+    }
+    return { action: "continue" };
+  });
+
+  pi.on("ui_prompt_start", async (event, ctx) => {
+    emit({
+      kind: "human_prompt_opened",
+      source: "pi_tui_dialog",
+      title: (event as { title?: string }).title ?? null,
+      ts_ms: nowMs(),
+    });
+    updateStatusBanner(ctx, "WAITING FOR TUI DIALOG");
+  });
+
+  pi.on("ui_prompt_end", async (_event, ctx) => {
+    emit({
+      kind: "human_prompt_closed",
+      source: "pi_tui_dialog",
+      ts_ms: nowMs(),
+    });
+    updateStatusBanner(ctx);
+  });
+
+  pi.on("tool_execution_start", async (event) => {
+    const e = event as { toolCallId?: string; toolName?: string; args?: unknown };
+    const callId = e.toolCallId ?? randomUUID();
+    state.toolStartTimes.set(callId, nowMs());
+    emit({
+      kind: "tool_started",
+      tool_name: e.toolName ?? "unknown",
+      call_id: callId,
+      summary:
+        typeof e.args === "object" && e.args !== null
+          ? JSON.stringify(e.args).slice(0, 180)
+          : "",
+      ts_ms: nowMs(),
+    });
+  });
+
+  pi.on("tool_execution_end", async (event) => {
+    const e = event as { toolCallId?: string; toolName?: string; isError?: boolean };
+    const callId = e.toolCallId ?? "";
+    const started = state.toolStartTimes.get(callId) ?? nowMs();
+    state.toolStartTimes.delete(callId);
+    emit({
+      kind: "tool_ended",
+      tool_name: e.toolName ?? "unknown",
+      call_id: callId,
+      is_error: Boolean(e.isError),
+      duration_ms: Math.max(0, nowMs() - started),
+      ts_ms: nowMs(),
+    });
+  });
+
+  pi.on("model_select", async (event) => {
+    const e = event as { model?: { provider: string; id: string } };
+    const nextQualified = e.model ? `${e.model.provider}/${e.model.id}` : "unknown";
+    const switchKind = state.pendingModelSwitchKind ?? "manual_override";
+    const reason = state.pendingModelSwitchReason ?? "tui_model_select";
+    state.pendingModelSwitchKind = null;
+    state.pendingModelSwitchReason = null;
+
+    if (nextQualified !== state.lastModelQualified) {
+      emit({
+        kind: "model_switched",
+        from_model: state.lastModelQualified,
+        to_model: nextQualified,
+        switch_kind: switchKind,
+        reason,
+        ts_ms: nowMs(),
+      });
+      state.lastModelQualified = nextQualified;
+    }
+  });
+
+  pi.on("after_provider_response", (event, ctx) => {
+    const status = (event as { status?: number }).status;
+    if (typeof status !== "number") {
+      return;
+    }
+    if (status === 429 || status >= 500) {
+      state.turnHadHttpTransientError = true;
+      recordTransientFailure(ctx, `provider_http_${status}`);
+    } else if (status >= 200 && status < 300) {
+      state.transientErrors = 0;
+    }
+  });
+
+  pi.on("turn_end", async (event, ctx) => {
+    const e = event as {
+      turnIndex?: number;
+      outcome?: string;
+      message?: {
+        stopReason?: string;
+        errorMessage?: string;
+        usage?: {
+          input?: number;
+          output?: number;
+          cacheRead?: number;
+          cost?: { total?: number };
+        };
+      };
+    };
+    const isErrorTurn = e.outcome === "error" || e.message?.stopReason === "error";
+    const usage = e.message?.usage;
+    const inputTokens = usage?.input ?? 0;
+    const outputTokens = usage?.output ?? 0;
+    const cacheReadTokens = usage?.cacheRead ?? 0;
+
+    let turnCost: number | null =
+      typeof usage?.cost?.total === "number" ? usage.cost.total : null;
+
+    // P1-9: Apply fallback pricing whenever billable usage is present (including error turns),
+    // and fail closed on any capped turn where cost cannot be computed.
+    const hasBillableUsage =
+      usage !== undefined && (inputTokens > 0 || outputTokens > 0 || cacheReadTokens > 0);
+    if (turnCost === null && (hasBillableUsage || !isErrorTurn)) {
+      const rate =
+        state.config.fallback_rates?.[state.lastModelQualified] ??
+        state.config.fallback_rates?.["*"];
+      if (rate && usage !== undefined) {
+        turnCost =
+          (inputTokens / 1_000_000) * rate.input_per_million +
+          (outputTokens / 1_000_000) * rate.output_per_million +
+          (cacheReadTokens / 1_000_000) * (rate.cache_read_per_million ?? 0);
+      } else if (state.config.stage_budget_cap_usd !== null) {
+        state.budgetExhausted = true;
+        persistCursor();
+        emit({
+          kind: "turn_ended",
+          turn_index: e.turnIndex ?? 0,
+          model: state.lastModelQualified,
+          input_tokens: inputTokens,
+          output_tokens: outputTokens,
+          cache_read_tokens: cacheReadTokens,
+          cost_usd: null,
+          ts_ms: nowMs(),
+        });
+        emit({
+          kind: "error",
+          code: "budget_accounting_unavailable",
+          message: `Budget cap is set (${state.config.stage_budget_cap_usd.toFixed(2)} USD) but turn omitted usage/cost and no fallback rate could be computed for ${state.lastModelQualified}`,
+          retryable: false,
+          ts_ms: nowMs(),
+        });
+        updateStatusBanner(ctx);
+        state.turnHadHttpTransientError = false;
+        ctx.abort();
+        return;
+      }
+    }
+
+    if (turnCost !== null) {
+      state.cumulativeCostUsd += turnCost;
+      persistCursor();
+    }
+
+    emit({
+      kind: "turn_ended",
+      turn_index: e.turnIndex ?? 0,
+      model: state.lastModelQualified,
+      input_tokens: inputTokens,
+      output_tokens: outputTokens,
+      cache_read_tokens: cacheReadTokens,
+      cost_usd: turnCost,
+      ts_ms: nowMs(),
+    });
+
+    // P1-10: Network/timeout errors ONLY when after_provider_response did NOT already count this turn.
+    const errMsg = e.message?.errorMessage ?? "";
+    const alreadyCountedHttp = state.turnHadHttpTransientError;
+    state.turnHadHttpTransientError = false;
+    if (isErrorTurn && !alreadyCountedHttp && errMsg && looksLikeTransientNetworkError(errMsg)) {
+      recordTransientFailure(ctx, "provider_network_error");
+    }
+
+    if (
+      state.config.stage_budget_cap_usd !== null &&
+      state.cumulativeCostUsd >= state.config.stage_budget_cap_usd &&
+      !state.budgetExhausted
+    ) {
+      state.budgetExhausted = true;
+      persistCursor();
+      emit({
+        kind: "error",
+        code: "budget_cap_reached",
+        message: `Stage spend ${state.cumulativeCostUsd.toFixed(4)} USD reached budget cap ${state.config.stage_budget_cap_usd.toFixed(2)} USD`,
+        retryable: false,
+        ts_ms: nowMs(),
+      });
+      updateStatusBanner(ctx);
+      ctx.abort();
+    }
+  });
+
+  pi.on("agent_settled", async (event, ctx) => {
+    const aborted = Boolean((event as { aborted?: boolean }).aborted);
+    emit({ kind: "agent_settled", aborted, ts_ms: nowMs() });
+
+    // 1-Strike Silent-Settlement Guard (suppressed under takeover, completion, budget cap, or exhausted failover)
+    if (
+      !aborted &&
+      !state.takeoverActive &&
+      !state.stageCompleted &&
+      !state.budgetExhausted &&
+      !state.failoverExhausted
+    ) {
+      if (state.settlementNudgeCount === 0) {
+        state.settlementNudgeCount = 1;
+        pi.sendUserMessage(
+          "Factory reminder: emit any required stage artifacts using `factory_emit_artifact` and finish by calling `factory_complete_stage` with your verdict."
+        );
+      } else {
+        emit({
+          kind: "human_prompt_opened",
+          source: "silent_settlement",
+          title: "Agent settled without calling factory_complete_stage",
+          ts_ms: nowMs(),
+        });
+        updateStatusBanner(ctx, "NEEDS HUMAN: SILENT SETTLEMENT");
+      }
+    }
+  });
+
+  pi.on("session_shutdown", async () => {
+    if (state.inboxWatcher) {
+      try {
+        state.inboxWatcher.close();
+      } catch {
+        // ignore
+      }
+      state.inboxWatcher = null;
+    }
+    if (state.inboxPollTimer) {
+      clearInterval(state.inboxPollTimer);
+      state.inboxPollTimer = null;
+    }
+    emit({ kind: "session_ended", ts_ms: nowMs() });
+  });
+
+  // ---- Human Handback Slash Command ----
+
+  pi.registerCommand("factory-resume", {
+    description:
+      "Release Human Takeover Lease and hand stage control back to aifragments-factory",
+    handler: async (args, ctx) => {
+      if (state.cursorCorrupt) {
+        ctx.ui.notify(
+          "Cannot release takeover while bridge-cursor.json is corrupt; repair and reload first.",
+          "error"
+        );
+        return;
+      }
+      const note = typeof args === "string" && args.trim().length > 0 ? args.trim() : null;
+      state.takeoverActive = false;
+      persistCursor();
+      emit({
+        kind: "human_takeover_released",
+        note,
+        ts_ms: nowMs(),
+      });
+      updateStatusBanner(ctx);
+      ctx.ui.notify("Handed control back to aifragments-factory.", "info");
+    },
+  });
+
+  // ---- Factory-Native LLM Tools (plain JSON Schema; zero external runtime deps) ----
+
+  const AskOptionSchema = {
+    type: "object",
+    properties: {
+      label: { type: "string" },
+      description: { type: "string" },
+      recommended: { type: "boolean" },
+      tradeoffs: { type: "array", items: { type: "string" } },
+    },
+    required: ["label"],
+  };
+
+  const AskQuestionSchema = {
+    type: "object",
+    properties: {
+      id: { type: "string" },
+      question: { type: "string" },
+      context: { type: "string" },
+      multi_select: { type: "boolean" },
+      options: { type: "array", items: AskOptionSchema },
+    },
+    required: ["id", "question", "options"],
+  };
+
+  pi.registerTool({
+    name: "factory_ask",
+    label: "Factory Ask",
+    description:
+      "Ask the human operator 1-4 structured decision questions (2-4 options each) via the Factory Web/TUI gate.",
+    parameters: {
+      type: "object",
+      properties: {
+        questions: { type: "array", items: AskQuestionSchema, minItems: 1, maxItems: 4 },
+      },
+      required: ["questions"],
+    } as never,
+    async execute(_callId, rawParams, signal, _onUpdate, ctx) {
+      const params = rawParams as { questions: AskQuestionInput[] };
+      if (params.questions.length < 1 || params.questions.length > 4) {
+        throw new Error(`factory_ask requires 1-4 questions (got ${params.questions.length})`);
+      }
+      for (const q of params.questions) {
+        validateAskQuestion(q, true);
+      }
+      const response = await runBlockingGate(
+        "ask",
+        { type: "ask", questions: params.questions },
+        ctx,
+        signal
+      );
+      return {
+        content: [{ type: "text", text: JSON.stringify(response) }],
+        details: { gate_type: "ask" },
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "factory_brief",
+    label: "Factory Brief",
+    description:
+      "Present a paced multi-chunk briefing (with optional inline questions) in the Factory Browser UI and wait for human feedback.",
+    parameters: {
+      type: "object",
+      properties: {
+        title: { type: "string" },
+        goal: { type: "string" },
+        tray: {
+          type: "object",
+          properties: {
+            running_summary: { type: "string" },
+            key_context: { type: "array", items: { type: "string" } },
+            open_questions: { type: "array", items: { type: "string" } },
+          },
+        },
+        chunks: {
+          type: "array",
+          minItems: 1,
+          maxItems: 10,
+          items: {
+            type: "object",
+            properties: {
+              title: { type: "string" },
+              main_point: { type: "string" },
+              purpose: { type: "string" },
+              key_points: { type: "array", items: { type: "string" } },
+              details: { type: "string" },
+              remember: { type: "array", items: { type: "string" } },
+              questions: { type: "array", items: AskQuestionSchema },
+            },
+            required: ["title", "main_point"],
+          },
+        },
+        summary_questions: { type: "array", items: AskQuestionSchema },
+      },
+      required: ["title", "goal", "chunks"],
+    } as never,
+    async execute(_callId, rawParams, signal, _onUpdate, ctx) {
+      const params = rawParams as {
+        title: string;
+        goal: string;
+        tray?: Record<string, unknown>;
+        chunks: Array<{ title: string; main_point: string; questions?: AskQuestionInput[] }>;
+        summary_questions?: AskQuestionInput[];
+      };
+      if (!params.title.trim() || !params.goal.trim()) {
+        throw new Error("factory_brief requires non-empty title and goal");
+      }
+      if (params.chunks.length < 1 || params.chunks.length > 10) {
+        throw new Error(`factory_brief requires 1-10 chunks (got ${params.chunks.length})`);
+      }
+      for (const chunk of params.chunks) {
+        for (const q of chunk.questions ?? []) {
+          validateAskQuestion(q, false);
+        }
+      }
+      for (const q of params.summary_questions ?? []) {
+        validateAskQuestion(q, false);
+      }
+      const response = await runBlockingGate(
+        "brief",
+        {
+          type: "brief",
+          title: params.title,
+          goal: params.goal,
+          tray: params.tray ?? null,
+          chunks: params.chunks,
+          summary_questions: params.summary_questions ?? [],
+        },
+        ctx,
+        signal
+      );
+      return {
+        content: [{ type: "text", text: JSON.stringify(response) }],
+        details: { gate_type: "brief" },
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "factory_grill",
+    label: "Factory Grill",
+    description:
+      "Run an adversarial stress-test decision round in the Factory Web UI during Discovery or Planning.",
+    parameters: {
+      type: "object",
+      properties: {
+        topic: { type: "string" },
+        round: { type: "integer", minimum: 1 },
+        question: AskQuestionSchema,
+        prior_decisions: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              round: { type: "integer", minimum: 1 },
+              question: { type: "string" },
+              selected: { type: "string" },
+            },
+            required: ["round", "question", "selected"],
+          },
+        },
+      },
+      required: ["topic", "round", "question"],
+    } as never,
+    async execute(_callId, rawParams, signal, _onUpdate, ctx) {
+      const params = rawParams as {
+        topic: string;
+        round: number;
+        question: AskQuestionInput;
+        prior_decisions?: Array<{ round: number; question: string; selected: string }>;
+      };
+      if (!params.topic.trim() || params.round < 1) {
+        throw new Error("factory_grill requires a non-empty topic and round >= 1");
+      }
+      validateAskQuestion(params.question, true);
+      const response = await runBlockingGate(
+        "grill",
+        {
+          type: "grill",
+          topic: params.topic,
+          round: params.round,
+          question: params.question,
+          prior_decisions: params.prior_decisions ?? [],
+        },
+        ctx,
+        signal
+      );
+      return {
+        content: [{ type: "text", text: JSON.stringify(response) }],
+        details: { gate_type: "grill" },
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "factory_emit_artifact",
+    label: "Factory Emit Artifact",
+    description:
+      "Write and register a structured stage artifact (e.g. discovery.md, plan.md, arch-check.json, docs-diff.md).",
+    parameters: {
+      type: "object",
+      properties: {
+        name: { type: "string" },
+        content: { type: "string" },
+      },
+      required: ["name", "content"],
+    } as never,
+    async execute(_callId, rawParams) {
+      const params = rawParams as { name: string; content: string };
+      const absTarget = safeRelativeArtifactPath(state.artifactsDir, params.name);
+      writeFileAtomic(absTarget, params.content);
+      const sha256 = createHash("sha256").update(params.content, "utf8").digest("hex");
+      // Derive rel_path against canonicalized artifacts root (never mixing /tmp vs /private/tmp).
+      const realArtifactsRoot = fs.realpathSync(state.artifactsDir);
+      const relWithinArtifacts = path
+        .relative(realArtifactsRoot, absTarget)
+        .replaceAll("\\", "/");
+      const relPath = `artifacts/${relWithinArtifacts}`;
+      emit({
+        kind: "artifact_emitted",
+        name: params.name,
+        rel_path: relPath,
+        sha256,
+        ts_ms: nowMs(),
+      });
+      return {
+        content: [{ type: "text", text: `Artifact registered: ${relPath} (sha256=${sha256})` }],
+        details: { rel_path: relPath, sha256 },
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "factory_complete_stage",
+    label: "Factory Complete Stage",
+    description:
+      "Finish the current workflow stage with an explicit verdict (pass, backtrack_implement, backtrack_plan, or needs_human).",
+    parameters: {
+      type: "object",
+      properties: {
+        verdict: {
+          type: "string",
+          enum: ["pass", "backtrack_implement", "backtrack_plan", "needs_human"],
+        },
+        summary: { type: "string" },
+      },
+      required: ["verdict", "summary"],
+    } as never,
+    async execute(_callId, rawParams, _signal, _onUpdate, ctx) {
+      const params = rawParams as { verdict: string; summary: string };
+      // P0-2: Block terminal completion while Human Takeover Lease is held.
+      if (state.takeoverActive) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "Stage is paused for Human Takeover; release takeover via `/factory-resume` before calling `factory_complete_stage`.",
+            },
+          ],
+          details: { blocked_by_takeover: true },
+        };
+      }
+      // P1-9: Enforce budget latch consistently on terminal completion.
+      if (state.budgetExhausted) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "Stage budget cap was reached; cannot complete stage until human intervention.",
+            },
+          ],
+          details: { blocked_by_budget: true },
+        };
+      }
+      // P1-8: Enforce single durable terminal verdict with crash-recoverable pending publication.
+      if (state.stageCompleted) {
+        throw new Error(
+          `Stage already completed with verdict=${state.completedVerdict}; duplicate completion rejected.`
+        );
+      }
+      const ts = nowMs();
+      state.pendingCompletion = {
+        verdict: params.verdict,
+        summary: params.summary,
+        ts_ms: ts,
+      };
+      persistCursor();
+
+      emit({
+        kind: "stage_completed",
+        verdict: params.verdict,
+        summary: params.summary,
+        ts_ms: ts,
+      });
+
+      state.stageCompleted = true;
+      state.completedVerdict = params.verdict;
+      state.pendingCompletion = null;
+      persistCursor();
+      updateStatusBanner(ctx);
+      ctx.abort();
+      return {
+        content: [{ type: "text", text: `Stage marked completed with verdict=${params.verdict}.` }],
+        details: { verdict: params.verdict },
+      };
+    },
+  });
+}

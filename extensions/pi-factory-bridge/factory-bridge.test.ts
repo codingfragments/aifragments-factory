@@ -1,0 +1,747 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import factoryBridgeExtension, { type StageEnvConfig } from "./factory-bridge";
+
+type EventHandler = (event: unknown, ctx: MockContext) => unknown;
+
+interface RegisteredTool {
+  name: string;
+  execute: (
+    callId: string,
+    params: Record<string, unknown>,
+    signal: AbortSignal | undefined,
+    onUpdate: unknown,
+    ctx: MockContext
+  ) => Promise<{ content: Array<{ type: string; text: string }>; details?: unknown }>;
+}
+
+interface MockModel {
+  provider: string;
+  id: string;
+}
+
+interface MockContext {
+  model: MockModel;
+  ui: {
+    setStatus: (key: string, text: string) => void;
+    notify: (msg: string, level?: string) => void;
+  };
+  sessionManager: { getSessionId: () => string };
+  modelRegistry: { find: (provider: string, id: string) => MockModel | undefined };
+  isIdle: () => boolean;
+  abort: () => void;
+  shutdown: () => void;
+}
+
+class MockPiHarness {
+  handlers = new Map<string, EventHandler[]>();
+  tools = new Map<string, RegisteredTool>();
+  commands = new Map<string, { handler: (args: string, ctx: MockContext) => Promise<void> }>();
+  sentUserMessages: Array<{ content: string; options?: unknown }> = [];
+  statuses: string[] = [];
+  abortedCount = 0;
+  shutdownCount = 0;
+  idle = true;
+  availableModels: MockModel[] = [
+    { provider: "anthropic", id: "claude-sonnet-4-6" },
+    { provider: "openai", id: "gpt-6.3-astra" },
+    { provider: "google", id: "gemini-2.5-pro" },
+  ];
+  failSetModelFor = new Set<string>();
+  setModelHook: ((model: MockModel) => Promise<void>) | null = null;
+  throwOnSendMessageFor = new Set<string>();
+  thinkingLevels: string[] = [];
+  currentModel: MockModel = { provider: "anthropic", id: "claude-sonnet-4-6" };
+
+  ctx: MockContext;
+
+  constructor() {
+    this.ctx = {
+      model: this.currentModel,
+      ui: {
+        setStatus: (_k, text) => {
+          this.statuses.push(text);
+        },
+        notify: () => {},
+      },
+      sessionManager: { getSessionId: () => "sess-test-1" },
+      modelRegistry: {
+        find: (provider, id) =>
+          this.availableModels.find((m) => m.provider === provider && m.id === id),
+      },
+      isIdle: () => this.idle,
+      abort: () => {
+        this.abortedCount += 1;
+      },
+      shutdown: () => {
+        this.shutdownCount += 1;
+      },
+    };
+  }
+
+  api(): Record<string, unknown> {
+    return {
+      on: (name: string, fn: EventHandler) => {
+        const list = this.handlers.get(name) ?? [];
+        list.push(fn);
+        this.handlers.set(name, list);
+      },
+      registerTool: (tool: RegisteredTool) => {
+        this.tools.set(tool.name, tool);
+      },
+      registerCommand: (
+        name: string,
+        cmd: { handler: (args: string, ctx: MockContext) => Promise<void> }
+      ) => {
+        this.commands.set(name, cmd);
+      },
+      sendUserMessage: (content: string, options?: unknown) => {
+        if (this.throwOnSendMessageFor.has(content)) {
+          throw new Error(`simulated send failure for ${content}`);
+        }
+        this.sentUserMessages.push({ content, options });
+      },
+      setModel: async (model: MockModel) => {
+        if (this.setModelHook) {
+          await this.setModelHook(model);
+        }
+        const q = `${model.provider}/${model.id}`;
+        if (this.failSetModelFor.has(q)) {
+          return false;
+        }
+        this.currentModel = model;
+        this.ctx.model = model;
+        await this.fire("model_select", { model });
+        return true;
+      },
+      setThinkingLevel: (level: string) => {
+        this.thinkingLevels.push(level);
+      },
+    };
+  }
+
+  async fire(name: string, event: unknown): Promise<void> {
+    for (const fn of this.handlers.get(name) ?? []) {
+      await fn(event, this.ctx);
+    }
+  }
+}
+
+const tempDirs: string[] = [];
+
+function createStageDir(config: StageEnvConfig, initialPrompt?: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "factory-bridge-test-"));
+  tempDirs.push(dir);
+  fs.writeFileSync(path.join(dir, "stage.env.json"), JSON.stringify(config, null, 2));
+  if (initialPrompt !== undefined) {
+    fs.writeFileSync(path.join(dir, "stage-prompt.md"), initialPrompt);
+  }
+  return dir;
+}
+
+function readEvents(stageDir: string): Array<Record<string, unknown>> {
+  const p = path.join(stageDir, "events.jsonl");
+  if (!fs.existsSync(p)) return [];
+  return fs
+    .readFileSync(p, "utf8")
+    .trim()
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
+afterEach(() => {
+  delete process.env.FACTORY_STAGE_DIR;
+  for (const dir of tempDirs.splice(0)) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("factory-bridge runtime invariants", () => {
+  test("P0-1: failed inbox command does not advance cursor past subsequent commands", async () => {
+    const stageDir = createStageDir({
+      stage_run_id: "st-inbox",
+      models: [{ provider: "anthropic", id: "claude-sonnet-4-6", thinking: "high" }],
+      max_transient_errors_before_failover: 2,
+      stage_budget_cap_usd: null,
+    });
+    fs.writeFileSync(
+      path.join(stageDir, "inbox.jsonl"),
+      [
+        JSON.stringify({ seq: 10, cmd_id: "c10", type: "steer", message: "first-fails" }),
+        JSON.stringify({ seq: 11, cmd_id: "c11", type: "steer", message: "second-ok" }),
+        JSON.stringify({ seq: 12, cmd_id: "c12", type: "steer", message: "third-ok" }),
+      ].join("\n") + "\n"
+    );
+
+    process.env.FACTORY_STAGE_DIR = stageDir;
+    const h1 = new MockPiHarness();
+    h1.throwOnSendMessageFor.add("first-fails");
+    factoryBridgeExtension(h1.api() as never);
+    await h1.fire("session_start", {});
+    await h1.fire("session_shutdown", {});
+
+    // None of the 3 commands should have been lost!
+    expect(h1.sentUserMessages).toHaveLength(0);
+
+    // Restart bridge without failure -> all 3 commands delivered in exact order!
+    const h2 = new MockPiHarness();
+    factoryBridgeExtension(h2.api() as never);
+    await h2.fire("session_start", {});
+    await h2.fire("session_shutdown", {});
+
+    expect(h2.sentUserMessages.map((m) => m.content)).toEqual([
+      "first-fails",
+      "second-ok",
+      "third-ok",
+    ]);
+  });
+
+  test("P0-2: Human Takeover Lease blocks shutdown, completion & failover, and survives reload", async () => {
+    const stageDir = createStageDir({
+      stage_run_id: "st-takeover",
+      models: [
+        { provider: "anthropic", id: "claude-sonnet-4-6", thinking: "high" },
+        { provider: "openai", id: "gpt-6.3-astra", thinking: "high" },
+      ],
+      max_transient_errors_before_failover: 1,
+      stage_budget_cap_usd: null,
+    });
+    process.env.FACTORY_STAGE_DIR = stageDir;
+
+    const h1 = new MockPiHarness();
+    factoryBridgeExtension(h1.api() as never);
+    await h1.fire("session_start", {});
+
+    // Human types directly in Rex pane
+    await h1.fire("input", { source: "interactive", text: "Wait, let me inspect this" });
+    await h1.fire("session_shutdown", {});
+
+    // Reload extension: lease MUST still be active!
+    fs.writeFileSync(
+      path.join(stageDir, "inbox.jsonl"),
+      `${JSON.stringify({ seq: 1, cmd_id: "s1", type: "shutdown" })}\n`
+    );
+    const h2 = new MockPiHarness();
+    factoryBridgeExtension(h2.api() as never);
+    await h2.fire("session_start", {});
+
+    // Shutdown blocked
+    expect(h2.shutdownCount).toBe(0);
+
+    // Auto failover blocked
+    await h2.fire("after_provider_response", { status: 429 });
+    expect(h2.currentModel.id).toBe("claude-sonnet-4-6");
+
+    // factory_complete_stage blocked
+    const completeTool = h2.tools.get("factory_complete_stage")!;
+    const res = await completeTool.execute(
+      "call-1",
+      { verdict: "pass", summary: "done" },
+      undefined,
+      undefined,
+      h2.ctx
+    );
+    expect(res.content[0].text).toContain("Human Takeover");
+    expect(readEvents(stageDir).some((e) => e.kind === "stage_completed")).toBe(false);
+
+    // Explicit /factory-resume releases lease, allowing completion
+    await h2.commands.get("factory-resume")!.handler("looks good", h2.ctx);
+    await completeTool.execute(
+      "call-2",
+      { verdict: "pass", summary: "done" },
+      undefined,
+      undefined,
+      h2.ctx
+    );
+    expect(readEvents(stageDir).some((e) => e.kind === "stage_completed")).toBe(true);
+    expect(h2.abortedCount).toBe(1);
+
+    // P1-8: Duplicate completion MUST be rejected
+    await expect(
+      completeTool.execute(
+        "call-3",
+        { verdict: "backtrack_plan", summary: "contradictory" },
+        undefined,
+        undefined,
+        h2.ctx
+      )
+    ).rejects.toThrow("already completed");
+
+    await h2.fire("session_shutdown", {});
+  });
+
+  test("P0-3: factory_emit_artifact rejects symlinked parent directory escapes", async () => {
+    const stageDir = createStageDir({
+      stage_run_id: "st-art",
+      models: [{ provider: "anthropic", id: "claude-sonnet-4-6", thinking: "high" }],
+      max_transient_errors_before_failover: 2,
+      stage_budget_cap_usd: null,
+    });
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "factory-outside-"));
+    tempDirs.push(outsideDir);
+
+    fs.mkdirSync(path.join(stageDir, "artifacts"), { recursive: true });
+    fs.symlinkSync(outsideDir, path.join(stageDir, "artifacts", "escape-link"));
+
+    process.env.FACTORY_STAGE_DIR = stageDir;
+    const h = new MockPiHarness();
+    factoryBridgeExtension(h.api() as never);
+    await h.fire("session_start", {});
+
+    const emitTool = h.tools.get("factory_emit_artifact")!;
+    await expect(
+      emitTool.execute(
+        "c1",
+        { name: "escape-link/pwn.md", content: "bad" },
+        undefined,
+        undefined,
+        h.ctx
+      )
+    ).rejects.toThrow("symlink");
+    expect(fs.existsSync(path.join(outsideDir, "pwn.md"))).toBe(false);
+
+    // Clean nested artifact succeeds
+    const ok = await emitTool.execute(
+      "c2",
+      { name: "reports/plan.md", content: "# Plan" },
+      undefined,
+      undefined,
+      h.ctx
+    );
+    expect(ok.content[0].text).toContain("artifacts/reports/plan.md");
+    await h.fire("session_shutdown", {});
+  });
+
+  test("P1-9: budget persists across reloads, applies fallback rates, and latches exhaustion", async () => {
+    const stageDir = createStageDir({
+      stage_run_id: "st-budget",
+      models: [{ provider: "anthropic", id: "claude-sonnet-4-6", thinking: "high" }],
+      max_transient_errors_before_failover: 2,
+      stage_budget_cap_usd: 1.0,
+      fallback_rates: {
+        "anthropic/claude-sonnet-4-6": {
+          input_per_million: 10.0,
+          output_per_million: 20.0,
+        },
+      },
+    });
+    process.env.FACTORY_STAGE_DIR = stageDir;
+
+    // Run 1: spend 0.60 USD via fallback rate (no usage.cost.total)
+    const h1 = new MockPiHarness();
+    factoryBridgeExtension(h1.api() as never);
+    await h1.fire("session_start", {});
+    await h1.fire("turn_end", {
+      turnIndex: 1,
+      message: { usage: { input: 20_000, output: 20_000 } }, // 0.20 + 0.40 = 0.60 USD
+    });
+    expect(h1.abortedCount).toBe(0);
+    await h1.fire("session_shutdown", {});
+
+    // Reload: spend another 0.50 USD -> cumulative 1.10 >= 1.00 -> aborts & latches!
+    const h2 = new MockPiHarness();
+    factoryBridgeExtension(h2.api() as never);
+    await h2.fire("session_start", {});
+    await h2.fire("turn_end", {
+      turnIndex: 2,
+      message: { usage: { input: 10_000, output: 20_000 } }, // +0.50 = 1.10 USD
+    });
+    expect(h2.abortedCount).toBe(1);
+    expect(
+      readEvents(stageDir).some((e) => e.kind === "error" && e.code === "budget_cap_reached")
+    ).toBe(true);
+    await h2.fire("session_shutdown", {});
+  });
+
+  test("P1-10: serialized model failover handles overlapping 429s and network timeout errors", async () => {
+    const stageDir = createStageDir({
+      stage_run_id: "st-failover",
+      models: [
+        { provider: "anthropic", id: "claude-sonnet-4-6", thinking: "high" },
+        { provider: "openai", id: "gpt-6.3-astra", thinking: "high" },
+        { provider: "google", id: "gemini-2.5-pro", thinking: "medium" },
+      ],
+      max_transient_errors_before_failover: 1,
+      stage_budget_cap_usd: null,
+    });
+    process.env.FACTORY_STAGE_DIR = stageDir;
+
+    const h = new MockPiHarness();
+    factoryBridgeExtension(h.api() as never);
+    await h.fire("session_start", {});
+
+    // Fire two overlapping 429s simultaneously -> must step only once to gpt-6.3-astra (not skip!)
+    await Promise.all([
+      h.fire("after_provider_response", { status: 429 }),
+      h.fire("after_provider_response", { status: 429 }),
+    ]);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(h.currentModel.id).toBe("gpt-6.3-astra");
+
+    // Next: network timeout on turn 2 advances to gemini-2.5-pro
+    await h.fire("turn_start", {});
+    await h.fire("turn_end", {
+      turnIndex: 2,
+      outcome: "error",
+      message: { stopReason: "error", errorMessage: "request timed out (ETIMEDOUT)" },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(h.currentModel.id).toBe("gemini-2.5-pro");
+
+    await h.fire("session_shutdown", {});
+  });
+
+  test("P1-11: gate tools enforce Rust GatePayload cardinality rules and handle resolution & abort", async () => {
+    const stageDir = createStageDir({
+      stage_run_id: "st-gates",
+      models: [{ provider: "anthropic", id: "claude-sonnet-4-6", thinking: "high" }],
+      max_transient_errors_before_failover: 2,
+      stage_budget_cap_usd: null,
+    });
+    process.env.FACTORY_STAGE_DIR = stageDir;
+
+    const h = new MockPiHarness();
+    factoryBridgeExtension(h.api() as never);
+    await h.fire("session_start", {});
+
+    // Invalid empty question text in factory_ask rejected before writing req file
+    const askTool = h.tools.get("factory_ask")!;
+    await expect(
+      askTool.execute(
+        "g1",
+        {
+          questions: [
+            {
+              id: "q1",
+              question: "   ",
+              options: [{ label: "A" }, { label: "B" }],
+            },
+          ],
+        },
+        undefined,
+        undefined,
+        h.ctx
+      )
+    ).rejects.toThrow("must not be empty");
+
+    // Invalid 1-option factory_grill rejected
+    const grillTool = h.tools.get("factory_grill")!;
+    await expect(
+      grillTool.execute(
+        "g2",
+        {
+          topic: "DB",
+          round: 1,
+          question: { id: "q1", question: "WAL?", options: [{ label: "Only 1" }] },
+        },
+        undefined,
+        undefined,
+        h.ctx
+      )
+    ).rejects.toThrow("2-4 options");
+
+    // Invalid empty brief title rejected
+    const briefTool = h.tools.get("factory_brief")!;
+    await expect(
+      briefTool.execute(
+        "g3",
+        {
+          title: " ",
+          goal: "Goal",
+          chunks: [{ title: "C1", main_point: "M1" }],
+        },
+        undefined,
+        undefined,
+        h.ctx
+      )
+    ).rejects.toThrow("non-empty title and goal");
+
+    // Valid blocking ask resolves when coordinator writes .res.json
+    const askPromise = askTool.execute(
+      "g4",
+      {
+        questions: [
+          {
+            id: "q1",
+            question: "Pick transport?",
+            options: [{ label: "Local" }, { label: "SSH" }],
+          },
+        ],
+      },
+      undefined,
+      undefined,
+      h.ctx
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    const gatesDir = path.join(stageDir, "gates");
+    const reqFile = fs.readdirSync(gatesDir).find((f) => f.endsWith(".req.json"))!;
+    const resFile = reqFile.replace(".req.json", ".res.json");
+    fs.writeFileSync(path.join(gatesDir, resFile), JSON.stringify({ selected: ["Local"] }));
+
+    const result = await askPromise;
+    expect(result.content[0].text).toContain("Local");
+
+    // Aborted gate does NOT emit gate_resolved
+    const ac = new AbortController();
+    const abortedPromise = askTool.execute(
+      "g5",
+      {
+        questions: [
+          {
+            id: "q2",
+            question: "Cancel me?",
+            options: [{ label: "Yes" }, { label: "No" }],
+          },
+        ],
+      },
+      ac.signal,
+      undefined,
+      h.ctx
+    );
+    ac.abort();
+    await expect(abortedPromise).rejects.toThrow("aborted");
+    const resolvedCount = readEvents(stageDir).filter((e) => e.kind === "gate_resolved").length;
+    expect(resolvedCount).toBe(1);
+
+    await h.fire("session_shutdown", {});
+  });
+
+  test("P0: corrupt bridge-cursor.json fails closed and refuses to overwrite or shut down", async () => {
+    const stageDir = createStageDir({
+      stage_run_id: "st-corrupt",
+      models: [{ provider: "anthropic", id: "claude-sonnet-4-6", thinking: "high" }],
+      max_transient_errors_before_failover: 1,
+      stage_budget_cap_usd: null,
+    });
+    fs.writeFileSync(path.join(stageDir, "bridge-cursor.json"), "{corrupt-json!!!");
+    fs.writeFileSync(
+      path.join(stageDir, "inbox.jsonl"),
+      `${JSON.stringify({ seq: 1, cmd_id: "s1", type: "shutdown" })}\n`
+    );
+
+    process.env.FACTORY_STAGE_DIR = stageDir;
+    const h = new MockPiHarness();
+    factoryBridgeExtension(h.api() as never);
+    await h.fire("session_start", {});
+
+    expect(h.shutdownCount).toBe(0);
+    expect(
+      readEvents(stageDir).some((e) => e.kind === "error" && e.code === "cursor_corrupt_fail_closed")
+    ).toBe(true);
+    // Corrupt cursor preserved untouched for operator forensics, and /factory-resume MUST refuse
+    expect(fs.readFileSync(path.join(stageDir, "bridge-cursor.json"), "utf8")).toBe(
+      "{corrupt-json!!!"
+    );
+    await h.commands.get("factory-resume")!.handler("force", h.ctx);
+    const completeBlocked = await h.tools
+      .get("factory_complete_stage")!
+      .execute("c", { verdict: "pass", summary: "blocked" }, undefined, undefined, h.ctx);
+    expect(completeBlocked.content[0].text).toContain("Human Takeover");
+    await h.fire("session_shutdown", {});
+
+    // Empty `{}` cursor object must ALSO fail schema validation & fail closed
+    const stageEmptyObj = createStageDir({
+      stage_run_id: "st-empty-cursor",
+      models: [{ provider: "anthropic", id: "claude-sonnet-4-6", thinking: "high" }],
+      max_transient_errors_before_failover: 1,
+      stage_budget_cap_usd: null,
+    });
+    fs.writeFileSync(path.join(stageEmptyObj, "bridge-cursor.json"), "{}");
+    process.env.FACTORY_STAGE_DIR = stageEmptyObj;
+    const hEmpty = new MockPiHarness();
+    factoryBridgeExtension(hEmpty.api() as never);
+    await hEmpty.fire("session_start", {});
+    expect(
+      readEvents(stageEmptyObj).some(
+        (e) => e.kind === "error" && e.code === "cursor_corrupt_fail_closed"
+      )
+    ).toBe(true);
+    await hEmpty.fire("session_shutdown", {});
+  });
+
+  test("P0: interactive takeover during in-flight failover stops further candidates and abort", async () => {
+    const stageDir = createStageDir({
+      stage_run_id: "st-inflight",
+      models: [
+        { provider: "anthropic", id: "claude-sonnet-4-6", thinking: "high" },
+        { provider: "openai", id: "gpt-6.3-astra", thinking: "high" },
+        { provider: "google", id: "gemini-2.5-pro", thinking: "medium" },
+      ],
+      max_transient_errors_before_failover: 1,
+      stage_budget_cap_usd: null,
+    });
+    process.env.FACTORY_STAGE_DIR = stageDir;
+
+    const h = new MockPiHarness();
+    h.failSetModelFor.add("openai/gpt-6.3-astra");
+    let attemptedModels: string[] = [];
+    h.setModelHook = async (model) => {
+      attemptedModels.push(`${model.provider}/${model.id}`);
+      // Human takes over while first candidate switch is in flight
+      await h.fire("input", { source: "interactive", text: "Hold on" });
+    };
+    factoryBridgeExtension(h.api() as never);
+    await h.fire("session_start", {});
+
+    await h.fire("after_provider_response", { status: 429 });
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Must NOT try gemini-2.5-pro or call ctx.abort() after takeover arrived!
+    expect(attemptedModels).toEqual(["openai/gpt-6.3-astra"]);
+    expect(h.abortedCount).toBe(0);
+    await h.fire("session_shutdown", {});
+  });
+
+  test("P1: pending completion reconciles on reload, single 429 is not double-counted, and missing usage fails closed", async () => {
+    const stageDir = createStageDir({
+      stage_run_id: "st-reconcile",
+      models: [
+        { provider: "anthropic", id: "claude-sonnet-4-6", thinking: "high" },
+        { provider: "openai", id: "gpt-6.3-astra", thinking: "high" },
+      ],
+      max_transient_errors_before_failover: 2,
+      stage_budget_cap_usd: 2.0,
+    });
+
+    // Simulate crash after writing pendingCompletion before events.jsonl append
+    fs.writeFileSync(
+      path.join(stageDir, "bridge-cursor.json"),
+      JSON.stringify({
+        inboxOffset: 0,
+        lastProcessedSeq: 0,
+        initialPromptSent: true,
+        takeoverActive: false,
+        stageCompleted: false,
+        completedVerdict: null,
+        pendingCompletion: { verdict: "pass", summary: "recovered", ts_ms: 12345 },
+        cumulativeCostUsd: 0,
+        budgetExhausted: false,
+        modelIndex: 0,
+        failoverExhausted: false,
+      })
+    );
+
+    process.env.FACTORY_STAGE_DIR = stageDir;
+    const h1 = new MockPiHarness();
+    factoryBridgeExtension(h1.api() as never);
+    await h1.fire("session_start", {});
+    expect(
+      readEvents(stageDir).some((e) => e.kind === "stage_completed" && e.summary === "recovered")
+    ).toBe(true);
+    await h1.fire("session_shutdown", {});
+
+    // Second crash window: stage_completed already written to events.jsonl, pendingCompletion not yet cleared
+    const stageDup = createStageDir({
+      stage_run_id: "st-reconcile-dedupe",
+      models: [{ provider: "anthropic", id: "claude-sonnet-4-6", thinking: "high" }],
+      max_transient_errors_before_failover: 1,
+      stage_budget_cap_usd: null,
+    });
+    fs.writeFileSync(
+      path.join(stageDup, "events.jsonl"),
+      `${JSON.stringify({ kind: "stage_completed", verdict: "pass", summary: "already-sent", ts_ms: 999 })}\n`
+    );
+    fs.writeFileSync(
+      path.join(stageDup, "bridge-cursor.json"),
+      JSON.stringify({
+        inboxOffset: 0,
+        lastProcessedSeq: 0,
+        initialPromptSent: true,
+        takeoverActive: false,
+        stageCompleted: false,
+        completedVerdict: null,
+        pendingCompletion: { verdict: "pass", summary: "already-sent", ts_ms: 999 },
+        cumulativeCostUsd: 0,
+        budgetExhausted: false,
+        modelIndex: 0,
+        failoverExhausted: false,
+      })
+    );
+    process.env.FACTORY_STAGE_DIR = stageDup;
+    const hDup = new MockPiHarness();
+    factoryBridgeExtension(hDup.api() as never);
+    await hDup.fire("session_start", {});
+    expect(readEvents(stageDup).filter((e) => e.kind === "stage_completed")).toHaveLength(1);
+    await hDup.fire("session_shutdown", {});
+
+    // Threshold=1: single 429 + same-turn timeout error MUST switch only ONCE (to gpt-6.3-astra, NOT gemini!)
+    const stageThresh1 = createStageDir({
+      stage_run_id: "st-thresh1",
+      models: [
+        { provider: "anthropic", id: "claude-sonnet-4-6", thinking: "high" },
+        { provider: "openai", id: "gpt-6.3-astra", thinking: "high" },
+        { provider: "google", id: "gemini-2.5-pro", thinking: "medium" },
+      ],
+      max_transient_errors_before_failover: 1,
+      stage_budget_cap_usd: 1.0,
+      fallback_rates: {
+        "*": { input_per_million: 100.0, output_per_million: 100.0 },
+      },
+    });
+    process.env.FACTORY_STAGE_DIR = stageThresh1;
+    const hT1 = new MockPiHarness();
+    factoryBridgeExtension(hT1.api() as never);
+    await hT1.fire("session_start", {});
+    await hT1.fire("turn_start", {});
+    await hT1.fire("after_provider_response", { status: 429 });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(hT1.currentModel.id).toBe("gpt-6.3-astra");
+    // Same turn ends with error + billable usage (0.50 USD) -> must NOT failover again, AND must count fallback cost!
+    await hT1.fire("turn_end", {
+      turnIndex: 1,
+      outcome: "error",
+      message: {
+        stopReason: "error",
+        errorMessage: "request timed out",
+        usage: { input: 5_000, output: 0 }, // 0.50 USD at 100/M
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(hT1.currentModel.id).toBe("gpt-6.3-astra");
+    const turnEvt = readEvents(stageThresh1).find((e) => e.kind === "turn_ended");
+    expect(turnEvt?.cost_usd).toBeCloseTo(0.5, 4);
+    await hT1.fire("session_shutdown", {});
+
+    // Fresh stage: verify 1 HTTP 429 + turn_end error does NOT double-count to threshold=2
+    const stage2 = createStageDir({
+      stage_run_id: "st-dedupe",
+      models: [
+        { provider: "anthropic", id: "claude-sonnet-4-6", thinking: "high" },
+        { provider: "openai", id: "gpt-6.3-astra", thinking: "high" },
+      ],
+      max_transient_errors_before_failover: 2,
+      stage_budget_cap_usd: 2.0,
+    });
+    process.env.FACTORY_STAGE_DIR = stage2;
+    const h2 = new MockPiHarness();
+    factoryBridgeExtension(h2.api() as never);
+    await h2.fire("session_start", {});
+    await h2.fire("turn_start", {});
+    await h2.fire("after_provider_response", { status: 429 });
+    await h2.fire("turn_end", {
+      turnIndex: 1,
+      outcome: "error",
+      message: { stopReason: "error", errorMessage: "HTTP 429 rate limit timeout" },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(h2.currentModel.id).toBe("claude-sonnet-4-6"); // threshold=2, only 1 error counted!
+
+    // Non-error turn with absent usage under budget cap MUST fail closed and block completion
+    await h2.fire("turn_start", {});
+    await h2.fire("turn_end", { turnIndex: 2, outcome: "completed", message: {} });
+    expect(h2.abortedCount).toBe(1);
+    expect(
+      readEvents(stage2).some(
+        (e) => e.kind === "error" && e.code === "budget_accounting_unavailable"
+      )
+    ).toBe(true);
+    const completeRes = await h2.tools
+      .get("factory_complete_stage")!
+      .execute("c", { verdict: "pass", summary: "try" }, undefined, undefined, h2.ctx);
+    expect(completeRes.content[0].text).toContain("budget cap");
+    await h2.fire("session_shutdown", {});
+  });
+});

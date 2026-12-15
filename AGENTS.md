@@ -7,7 +7,8 @@ These project-specific rules apply to all coding sessions on `aifragments-factor
 - **Vendor-Neutral Core:** Zero Datadog-internal or single-vendor code inside `crates/factory-*`. All org/vendor integrations (workspaces, internal CLIs, cost/observability suites, external trackers) attach exclusively via out-of-process JSON-RPC plugins.
 - **Strict Acyclic Crate Dependencies:**
   - `factory-domain` is pure data, validation, and `ts-rs` bindings — **zero I/O, zero async runtime, zero DB dependencies**.
-  - Adapter/persistence crates (`factory-store`, `factory-memory`, `factory-transport`, `factory-mux`, `factory-harness`, `factory-plugins`) depend on `factory-domain` only — never on `factory-engine` or `factory-daemon`.
+  - Base adapter & persistence crates (`factory-store`, `factory-memory`, `factory-transport`, `factory-mux`, `factory-plugins`) depend on `factory-domain` only — never on sibling adapters, `factory-engine`, or `factory-daemon`.
+  - `factory-harness` depends on `factory-domain` plus the `NodeTransport` and `MultiplexerAdapter` trait seams (`factory-transport`, `factory-mux`) per RFC-002 — never on `factory-store`, `factory-engine`, or `factory-daemon`.
   - `factory-engine` composes traits (`NodeTransport`, `MultiplexerAdapter`, `HarnessAdapter`) and never hardcodes local-only shortcuts.
   - `factory-daemon` and `factory-tui` are thin composition roots / API clients.
 - **Zero-Inbound Worker Networking:** Workers never initiate network connections back to the Coordinator. Every M1 local feature must remain expressible over one-way outbound SSH.
