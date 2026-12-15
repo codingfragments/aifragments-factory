@@ -1,0 +1,32 @@
+use factory_domain::MemoryLayer;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum MemoryError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("YAML parse error in `{path}`: {message}")]
+    Yaml { path: String, message: String },
+
+    #[error("memory root `{0}` must be a real directory (not a symlink or file)")]
+    InvalidMemoryRoot(String),
+
+    #[error("unsafe or out-of-scope memory path `{path}`: {reason}")]
+    UnsafePath { path: String, reason: String },
+
+    #[error("refusing to traverse or modify symlink at `{0}`")]
+    SymlinkNotAllowed(String),
+
+    #[error("memory file `{path}` exceeds maximum allowed size ({size} > {max} bytes)")]
+    FileTooLarge { path: String, size: u64, max: u64 },
+
+    #[error("cannot promote proposal `{proposal_id}` to layer `{layer:?}`: {reason}")]
+    InvalidPromotion {
+        proposal_id: String,
+        layer: MemoryLayer,
+        reason: String,
+    },
+}
+
+pub type MemoryResult<T> = Result<T, MemoryError>;
