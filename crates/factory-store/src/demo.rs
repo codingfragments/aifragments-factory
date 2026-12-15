@@ -1,0 +1,927 @@
+use factory_domain::*;
+
+use crate::{FactoryStore, StoreResult};
+
+const BASE_TS: i64 = 1_760_000_000_000;
+
+/// Populate a deterministic, realistic fixture dataset for `--demo` mode,
+/// onboarding/learning, and deterministic UI/TUI/unit tests.
+pub fn seed_demo(store: &FactoryStore) -> StoreResult<()> {
+    seed_nodes(store)?;
+    seed_personas(store)?;
+    seed_plugins(store)?;
+    seed_projects_and_repos(store)?;
+    seed_requirements_and_runs(store)?;
+    seed_memory(store)?;
+    seed_feedback(store)?;
+    Ok(())
+}
+
+fn seed_nodes(store: &FactoryStore) -> StoreResult<()> {
+    store.upsert_node(&Node {
+        id: NodeId::local(),
+        label: "Local MacBook (M1 Single-Node)".into(),
+        transport_kind: TransportKind::Local,
+        mux_kind: MuxKind::Rex,
+        ssh_host: None,
+        work_root: "~/.aifragments-factory/work".into(),
+        health: NodeHealth {
+            status: NodeStatus::Online,
+            message: Some("Rex server connected; pi 1.8.0 ready".into()),
+            git_available: true,
+            mux_available: true,
+            harness_available: true,
+            checked_at_ms: BASE_TS + 50_000,
+        },
+    })?;
+
+    store.upsert_node(&Node {
+        id: NodeId::from("devbox-eu-1"),
+        label: "Remote VPC Devbox (M2 One-Way SSH Hint)".into(),
+        transport_kind: TransportKind::Ssh,
+        mux_kind: MuxKind::Rex,
+        ssh_host: Some("ssh://devbox-eu-1".into()),
+        work_root: "/home/dev/.aifragments-factory/work".into(),
+        health: NodeHealth {
+            status: NodeStatus::Offline,
+            message: Some("Configured for M2 outbound SSH fleet".into()),
+            git_available: true,
+            mux_available: true,
+            harness_available: true,
+            checked_at_ms: BASE_TS + 10_000,
+        },
+    })?;
+
+    Ok(())
+}
+
+fn seed_personas(store: &FactoryStore) -> StoreResult<()> {
+    let personas = vec![
+        ResolvedPersona {
+            id: "staff-explorer".into(),
+            name: "Staff Explorer".into(),
+            role: "Discover affected code paths, ADRs, and constraints".into(),
+            system_instructions:
+                "Map architecture boundaries and surface ambiguities via factory_ask.".into(),
+            models: vec![
+                ModelSpec {
+                    provider: "anthropic".into(),
+                    id: "claude-sonnet-4-6".into(),
+                    thinking: ThinkingLevel::Medium,
+                },
+                ModelSpec {
+                    provider: "openai".into(),
+                    id: "gpt-6.3-astra".into(),
+                    thinking: ThinkingLevel::Medium,
+                },
+            ],
+            max_transient_errors_before_failover: 2,
+            stage_budget_cap_usd: Some(1.50),
+            skills: vec!["repo-discovery".into(), "adr-reader".into()],
+            extensions: vec!["factory-bridge.ts".into()],
+            mcp_allowlist: McpAllowlist::default(),
+        },
+        ResolvedPersona {
+            id: "staff-architect".into(),
+            name: "Staff Architect".into(),
+            role: "Draft minimal, boundary-safe implementation plans and interactive briefings"
+                .into(),
+            system_instructions: "Use factory_brief and factory_grill before finalizing plan.md."
+                .into(),
+            models: vec![
+                ModelSpec {
+                    provider: "anthropic".into(),
+                    id: "claude-opus-4-6".into(),
+                    thinking: ThinkingLevel::High,
+                },
+                ModelSpec {
+                    provider: "openai".into(),
+                    id: "gpt-6.3-astra".into(),
+                    thinking: ThinkingLevel::High,
+                },
+            ],
+            max_transient_errors_before_failover: 2,
+            stage_budget_cap_usd: Some(3.00),
+            skills: vec!["grill-me".into(), "architecture-check".into()],
+            extensions: vec!["factory-bridge.ts".into()],
+            mcp_allowlist: McpAllowlist::default(),
+        },
+        ResolvedPersona {
+            id: "careful-implementer".into(),
+            name: "Careful Implementer".into(),
+            role: "Execute approved plans cleanly with targeted tests".into(),
+            system_instructions: "Keep diffs minimal, follow repo conventions, emit test evidence."
+                .into(),
+            models: vec![
+                ModelSpec {
+                    provider: "anthropic".into(),
+                    id: "claude-sonnet-4-6".into(),
+                    thinking: ThinkingLevel::High,
+                },
+                ModelSpec {
+                    provider: "openai".into(),
+                    id: "gpt-6.3-astra".into(),
+                    thinking: ThinkingLevel::High,
+                },
+                ModelSpec {
+                    provider: "google".into(),
+                    id: "gemini-2.5-pro".into(),
+                    thinking: ThinkingLevel::Medium,
+                },
+            ],
+            max_transient_errors_before_failover: 2,
+            stage_budget_cap_usd: Some(4.50),
+            skills: vec!["rust-workspace".into(), "sveltekit-tailwind".into()],
+            extensions: vec!["factory-bridge.ts".into()],
+            mcp_allowlist: McpAllowlist::default(),
+        },
+        ResolvedPersona {
+            id: "adversarial-reviewer".into(),
+            name: "Adversarial Reviewer".into(),
+            role: "Cross-model code review, Cross-Architecture check, and Living-Docs sync".into(),
+            system_instructions:
+                "Verify declared topology rules (hard_blocker) and surface advisory design notes."
+                    .into(),
+            models: vec![
+                ModelSpec {
+                    provider: "openai".into(),
+                    id: "gpt-6.3-astra".into(),
+                    thinking: ThinkingLevel::High,
+                },
+                ModelSpec {
+                    provider: "anthropic".into(),
+                    id: "claude-opus-4-6".into(),
+                    thinking: ThinkingLevel::High,
+                },
+            ],
+            max_transient_errors_before_failover: 2,
+            stage_budget_cap_usd: Some(2.50),
+            skills: vec!["cross-arch-check".into(), "living-docs".into()],
+            extensions: vec!["factory-bridge.ts".into()],
+            mcp_allowlist: McpAllowlist::default(),
+        },
+    ];
+
+    for persona in &personas {
+        store.upsert_persona(persona)?;
+    }
+    Ok(())
+}
+
+fn seed_plugins(store: &FactoryStore) -> StoreResult<()> {
+    let plugins = vec![
+        PluginRecord {
+            id: "core-transport-local".into(),
+            name: "Local Transport".into(),
+            version: "0.1.0".into(),
+            builtin: true,
+            capabilities: vec!["compute.local".into(), "watch.notify".into()],
+            status: PluginStatus::Active,
+            message: Some("Built-in M1 local execution transport".into()),
+        },
+        PluginRecord {
+            id: "core-mux-rex".into(),
+            name: "Rex Multiplexer Adapter".into(),
+            version: "0.1.0".into(),
+            builtin: true,
+            capabilities: vec![
+                "mux.spawn".into(),
+                "mux.capture".into(),
+                "mux.focus_client".into(),
+            ],
+            status: PluginStatus::Active,
+            message: Some("Primary multiplexer with live client focus switching".into()),
+        },
+        PluginRecord {
+            id: "core-harness-pi".into(),
+            name: "pi.dev Harness Adapter".into(),
+            version: "0.1.0".into(),
+            builtin: true,
+            capabilities: vec![
+                "harness.structured_bridge".into(),
+                "harness.takeover_lease".into(),
+                "harness.model_failover".into(),
+            ],
+            status: PluginStatus::Active,
+            message: Some("Always-interactive Pi inside Rex + factory-bridge.ts".into()),
+        },
+        PluginRecord {
+            id: "core-telemetry-sqlite".into(),
+            name: "SQLite Local Ledger".into(),
+            version: "0.1.0".into(),
+            builtin: true,
+            capabilities: vec!["telemetry.events".into(), "cost.summary".into()],
+            status: PluginStatus::Active,
+            message: Some("Records retroactive token, failover, and gate timing metrics".into()),
+        },
+    ];
+
+    for plugin in &plugins {
+        store.upsert_plugin(plugin)?;
+    }
+    Ok(())
+}
+
+fn seed_projects_and_repos(store: &FactoryStore) -> StoreResult<()> {
+    store.upsert_project(&Project {
+        id: "proj-factory".into(),
+        slug: "aifragments-factory".into(),
+        name: "aifragments-factory".into(),
+        workflow_id: "default-sdlc-v1".into(),
+        memory_root: "~/.aifragments-factory/memory".into(),
+        trust_project_pi: false,
+        strict_arch_blocking: false,
+        created_at_ms: BASE_TS,
+    })?;
+
+    store.upsert_project(&Project {
+        id: "proj-atlas".into(),
+        slug: "atlas-commerce".into(),
+        name: "Atlas Commerce (Multi-Repo)".into(),
+        workflow_id: "default-sdlc-v1".into(),
+        memory_root: "~/.aifragments-factory/memory".into(),
+        trust_project_pi: false,
+        strict_arch_blocking: false,
+        created_at_ms: BASE_TS + 1_000,
+    })?;
+
+    let repos = vec![
+        Repository {
+            id: "repo-factory".into(),
+            project_id: "proj-factory".into(),
+            slug: "aifragments-factory".into(),
+            local_path: "/workspace/aifragments-factory".into(),
+            default_branch: "main".into(),
+            arch_role: "monorepo-core".into(),
+        },
+        Repository {
+            id: "repo-atlas-api".into(),
+            project_id: "proj-atlas".into(),
+            slug: "api".into(),
+            local_path: "/workspace/atlas/api".into(),
+            default_branch: "main".into(),
+            arch_role: "backend-api".into(),
+        },
+        Repository {
+            id: "repo-atlas-sdk".into(),
+            project_id: "proj-atlas".into(),
+            slug: "sdk".into(),
+            local_path: "/workspace/atlas/sdk".into(),
+            default_branch: "main".into(),
+            arch_role: "client-sdk".into(),
+        },
+        Repository {
+            id: "repo-atlas-web".into(),
+            project_id: "proj-atlas".into(),
+            slug: "web".into(),
+            local_path: "/workspace/atlas/web".into(),
+            default_branch: "main".into(),
+            arch_role: "frontend-web".into(),
+        },
+    ];
+
+    for repo in &repos {
+        store.upsert_repository(repo)?;
+    }
+    Ok(())
+}
+
+fn seed_requirements_and_runs(store: &FactoryStore) -> StoreResult<()> {
+    let wf_yaml =
+        "id: default-sdlc-v1\nstages: [discover, plan, implement, test, review, pr_deploy]\n";
+
+    // 1) Multi-repo rich Task-History Graph run in Review/PR Gate (retry + model failover + Cross-Arch advisory)
+    store.upsert_requirement(&Requirement {
+        id: "req-atlas-checkout".into(),
+        project_id: "proj-atlas".into(),
+        slug: "idempotent-checkout".into(),
+        title: "Add idempotency keys across Checkout API, SDK, and Web".into(),
+        description: "Introduce Idempotency-Key header validation in API, typed retries in SDK, and checkout button guard in Web.".into(),
+        target_repo_ids: vec![
+            "repo-atlas-api".into(),
+            "repo-atlas-sdk".into(),
+            "repo-atlas-web".into(),
+        ],
+        created_at_ms: BASE_TS + 2_000,
+    })?;
+
+    let atlas_ws = RequirementWorkspace::new(
+        "/work/atlas/req-atlas-checkout",
+        vec![
+            RepoWorktree {
+                repo_id: "repo-atlas-api".into(),
+                slug: "api".into(),
+                path: "/work/atlas/req-atlas-checkout/repos/api".into(),
+                branch: "factory/idempotent-checkout".into(),
+                base_ref: "main".into(),
+            },
+            RepoWorktree {
+                repo_id: "repo-atlas-sdk".into(),
+                slug: "sdk".into(),
+                path: "/work/atlas/req-atlas-checkout/repos/sdk".into(),
+                branch: "factory/idempotent-checkout".into(),
+                base_ref: "main".into(),
+            },
+            RepoWorktree {
+                repo_id: "repo-atlas-web".into(),
+                slug: "web".into(),
+                path: "/work/atlas/req-atlas-checkout/repos/web".into(),
+                branch: "factory/idempotent-checkout".into(),
+                base_ref: "main".into(),
+            },
+        ],
+    )
+    .expect("valid demo multi-repo workspace");
+
+    store.upsert_run(&Run {
+        id: "run-atlas-checkout".into(),
+        requirement_id: "req-atlas-checkout".into(),
+        workflow_id: "default-sdlc-v1".into(),
+        workflow_yaml: wf_yaml.into(),
+        status: RunStatus::WaitingForHuman,
+        current_stage: "review".into(),
+        workspace: atlas_ws,
+        pr_set: vec![
+            PrSetEntry {
+                repo_id: "repo-atlas-api".into(),
+                repo_slug: "api".into(),
+                branch: "factory/idempotent-checkout".into(),
+                pr_number: None,
+                url: None,
+                state: PrState::Draft,
+                merge_order: 1,
+            },
+            PrSetEntry {
+                repo_id: "repo-atlas-sdk".into(),
+                repo_slug: "sdk".into(),
+                branch: "factory/idempotent-checkout".into(),
+                pr_number: None,
+                url: None,
+                state: PrState::Draft,
+                merge_order: 2,
+            },
+            PrSetEntry {
+                repo_id: "repo-atlas-web".into(),
+                repo_slug: "web".into(),
+                branch: "factory/idempotent-checkout".into(),
+                pr_number: None,
+                url: None,
+                state: PrState::Draft,
+                merge_order: 3,
+            },
+        ],
+        created_at_ms: BASE_TS + 2_100,
+        updated_at_ms: BASE_TS + 48_000,
+    })?;
+
+    let atlas_attempts = vec![
+        StageAttempt {
+            id: "att-atlas-disc-1".into(),
+            run_id: "run-atlas-checkout".into(),
+            stage_id: "discover".into(),
+            attempt_no: 1,
+            parent_attempt_id: None,
+            transition_reason: Some("initial".into()),
+            node_id: NodeId::local(),
+            persona_id: "staff-explorer".into(),
+            mux_handle: None,
+            last_event_offset: 1200,
+            status: StageAttemptStatus::Succeeded,
+            verdict: Some(StageVerdict::Pass),
+            started_at_ms: BASE_TS + 2_200,
+            ended_at_ms: Some(BASE_TS + 8_000),
+        },
+        StageAttempt {
+            id: "att-atlas-plan-1".into(),
+            run_id: "run-atlas-checkout".into(),
+            stage_id: "plan".into(),
+            attempt_no: 1,
+            parent_attempt_id: Some("att-atlas-disc-1".into()),
+            transition_reason: Some("pass".into()),
+            node_id: NodeId::local(),
+            persona_id: "staff-architect".into(),
+            mux_handle: None,
+            last_event_offset: 2400,
+            status: StageAttemptStatus::Succeeded,
+            verdict: Some(StageVerdict::Pass),
+            started_at_ms: BASE_TS + 8_100,
+            ended_at_ms: Some(BASE_TS + 16_000),
+        },
+        StageAttempt {
+            id: "att-atlas-impl-1".into(),
+            run_id: "run-atlas-checkout".into(),
+            stage_id: "implement".into(),
+            attempt_no: 1,
+            parent_attempt_id: Some("att-atlas-plan-1".into()),
+            transition_reason: Some("plan_approved".into()),
+            node_id: NodeId::local(),
+            persona_id: "careful-implementer".into(),
+            mux_handle: None,
+            last_event_offset: 4800,
+            status: StageAttemptStatus::Succeeded,
+            verdict: Some(StageVerdict::Pass),
+            started_at_ms: BASE_TS + 16_200,
+            ended_at_ms: Some(BASE_TS + 26_000),
+        },
+        StageAttempt {
+            id: "att-atlas-test-1".into(),
+            run_id: "run-atlas-checkout".into(),
+            stage_id: "test".into(),
+            attempt_no: 1,
+            parent_attempt_id: Some("att-atlas-impl-1".into()),
+            transition_reason: Some("pass".into()),
+            node_id: NodeId::local(),
+            persona_id: "careful-implementer".into(),
+            mux_handle: None,
+            last_event_offset: 1800,
+            status: StageAttemptStatus::Failed,
+            verdict: Some(StageVerdict::BacktrackImplement),
+            started_at_ms: BASE_TS + 26_100,
+            ended_at_ms: Some(BASE_TS + 30_000),
+        },
+        StageAttempt {
+            id: "att-atlas-impl-2".into(),
+            run_id: "run-atlas-checkout".into(),
+            stage_id: "implement".into(),
+            attempt_no: 2,
+            parent_attempt_id: Some("att-atlas-test-1".into()),
+            transition_reason: Some("test_fail: sdk retry header test".into()),
+            node_id: NodeId::local(),
+            persona_id: "careful-implementer".into(),
+            mux_handle: None,
+            last_event_offset: 3600,
+            status: StageAttemptStatus::Succeeded,
+            verdict: Some(StageVerdict::Pass),
+            started_at_ms: BASE_TS + 30_200,
+            ended_at_ms: Some(BASE_TS + 38_000),
+        },
+        StageAttempt {
+            id: "att-atlas-test-2".into(),
+            run_id: "run-atlas-checkout".into(),
+            stage_id: "test".into(),
+            attempt_no: 2,
+            parent_attempt_id: Some("att-atlas-impl-2".into()),
+            transition_reason: Some("pass".into()),
+            node_id: NodeId::local(),
+            persona_id: "careful-implementer".into(),
+            mux_handle: None,
+            last_event_offset: 1600,
+            status: StageAttemptStatus::Succeeded,
+            verdict: Some(StageVerdict::Pass),
+            started_at_ms: BASE_TS + 38_100,
+            ended_at_ms: Some(BASE_TS + 42_000),
+        },
+        StageAttempt {
+            id: "att-atlas-rev-1".into(),
+            run_id: "run-atlas-checkout".into(),
+            stage_id: "review".into(),
+            attempt_no: 1,
+            parent_attempt_id: Some("att-atlas-test-2".into()),
+            transition_reason: Some("tests_green".into()),
+            node_id: NodeId::local(),
+            persona_id: "adversarial-reviewer".into(),
+            mux_handle: Some(MuxHandle {
+                node_id: NodeId::local(),
+                mux_kind: MuxKind::Rex,
+                session_id: "rex-sess-atlas-01".into(),
+                window_id: "rex-win-rev".into(),
+                block_id: "rex-blk-rev-01".into(),
+                session_label: "atlas-idempotent-checkout".into(),
+            }),
+            last_event_offset: 512,
+            status: StageAttemptStatus::WaitingForHuman,
+            verdict: Some(StageVerdict::Pass),
+            started_at_ms: BASE_TS + 42_200,
+            ended_at_ms: None,
+        },
+    ];
+    for attempt in &atlas_attempts {
+        store.upsert_stage_attempt(attempt)?;
+    }
+
+    store.upsert_artifact(&ArtifactRecord {
+        id: "art-atlas-arch".into(),
+        attempt_id: "att-atlas-rev-1".into(),
+        name: "arch-check.json".into(),
+        sha256: "e3b0c44298fc1c149afbf4c8996fb924".into(),
+        rel_path: "runs/run-atlas-checkout/att-atlas-rev-1/arch-check.json".into(),
+        mime_type: "application/json".into(),
+        created_at_ms: BASE_TS + 47_000,
+    })?;
+    store.upsert_artifact(&ArtifactRecord {
+        id: "art-atlas-docs".into(),
+        attempt_id: "att-atlas-rev-1".into(),
+        name: "docs-diff.md".into(),
+        sha256: "9f86d081884c7d659a2feaa0c55ad015".into(),
+        rel_path: "runs/run-atlas-checkout/att-atlas-rev-1/docs-diff.md".into(),
+        mime_type: "text/markdown".into(),
+        created_at_ms: BASE_TS + 47_200,
+    })?;
+
+    store.append_telemetry_event(
+        "run-atlas-checkout",
+        "att-atlas-impl-2",
+        &HarnessEvent::ModelSwitched {
+            from_model: "anthropic/claude-sonnet-4-6".into(),
+            to_model: "openai/gpt-6.3-astra".into(),
+            reason: "provider_429_rate_limit".into(),
+            ts_ms: BASE_TS + 32_000,
+        },
+    )?;
+    store.append_telemetry_event(
+        "run-atlas-checkout",
+        "att-atlas-impl-2",
+        &HarnessEvent::TurnEnded {
+            turn_index: 4,
+            model: "openai/gpt-6.3-astra".into(),
+            input_tokens: 42_800,
+            output_tokens: 6_150,
+            cache_read_tokens: 28_000,
+            cost_usd: Some(0.41),
+            ts_ms: BASE_TS + 37_500,
+        },
+    )?;
+
+    store.upsert_gate(&GateRecord {
+        id: "gate-atlas-pr".into(),
+        run_id: "run-atlas-checkout".into(),
+        attempt_id: "att-atlas-rev-1".into(),
+        gate_type: GateType::StageApproval,
+        status: GateStatus::Pending,
+        request: GatePayload::StageApproval {
+            stage_id: "review".into(),
+            artifact_ids: vec!["art-atlas-arch".into(), "art-atlas-docs".into()],
+            memory_proposal_ids: vec!["mp-atlas-idempotency".into()],
+        },
+        response: None,
+        created_at_ms: BASE_TS + 47_500,
+        resolved_at_ms: None,
+    })?;
+
+    // 2) Factory repo run paused at Plan Gate with embedded Brief
+    seed_simple_run(
+        store,
+        "proj-factory",
+        "repo-factory",
+        "aifragments-factory",
+        "req-m2-ssh",
+        "ssh-transport",
+        "Implement one-way SshTransport with multiplexed host watcher",
+        "run-m2-ssh",
+        "plan",
+        RunStatus::WaitingForHuman,
+        StageAttemptStatus::WaitingForHuman,
+        "staff-architect",
+        "att-m2-ssh-plan-1",
+        BASE_TS + 12_000,
+    )?;
+    store.upsert_gate(&GateRecord {
+        id: "gate-m2-ssh-brief".into(),
+        run_id: "run-m2-ssh".into(),
+        attempt_id: "att-m2-ssh-plan-1".into(),
+        gate_type: GateType::Brief,
+        status: GateStatus::Pending,
+        request: GatePayload::Brief {
+            title: "Plan Review: SshTransport & Per-Node Watcher".into(),
+            goal: "Confirm outbound SSH ControlMaster pooling and watcher script packaging before implementation.".into(),
+            tray: Some(BriefTray {
+                running_summary: Some("Strict one-way SSH transport with zero inbound connections.".into()),
+                key_context: vec!["Must honor ~/.ssh/config and ProxyJump".into()],
+                open_questions: vec!["Watcher script: POSIX sh vs python3 fallback".into()],
+            }),
+            chunks: vec![BriefChunk {
+                title: "Multiplexed Outbound Watcher".into(),
+                main_point: "One SSH watcher stream per host avoids OpenSSH MaxSessions saturation.".into(),
+                purpose: Some("Keep 10+ concurrent remote stages responsive.".into()),
+                key_points: vec![
+                    "Uses ControlMaster=auto + ControlPersist=10m".into(),
+                    "Commits last_event_offset strictly at LF boundaries".into(),
+                ],
+                details: Some("Falls back to 2s reconciliation sweep on reconnect.".into()),
+                remember: vec!["Zero inbound sockets from worker to coordinator".into()],
+                questions: vec![],
+            }],
+            summary_questions: vec![AskQuestion {
+                id: "q-approve-plan".into(),
+                question: "Approve this plan to proceed to Implement?".into(),
+                context: None,
+                multi_select: false,
+                options: vec![
+                    AskOption {
+                        label: "Approve & Implement".into(),
+                        description: Some("Start isolated worktree implementation.".into()),
+                        recommended: true,
+                        tradeoffs: vec![],
+                    },
+                    AskOption {
+                        label: "Revise Plan".into(),
+                        description: Some("Send back to Staff Architect with notes.".into()),
+                        recommended: false,
+                        tradeoffs: vec![],
+                    },
+                ],
+            }],
+        },
+        response: None,
+        created_at_ms: BASE_TS + 46_000,
+        resolved_at_ms: None,
+    })?;
+
+    // 3) Factory repo run in Discover waiting on `factory_ask`
+    seed_simple_run(
+        store,
+        "proj-factory",
+        "repo-factory",
+        "aifragments-factory",
+        "req-m2-herder",
+        "herder-adapter",
+        "Add HerderAdapter fallback behind MultiplexerAdapter",
+        "run-m2-herder",
+        "discover",
+        RunStatus::WaitingForHuman,
+        StageAttemptStatus::WaitingForHuman,
+        "staff-explorer",
+        "att-m2-herder-disc-1",
+        BASE_TS + 20_000,
+    )?;
+    store.upsert_gate(&GateRecord {
+        id: "gate-m2-herder-ask".into(),
+        run_id: "run-m2-herder".into(),
+        attempt_id: "att-m2-herder-disc-1".into(),
+        gate_type: GateType::Ask,
+        status: GateStatus::Pending,
+        request: GatePayload::Ask {
+            questions: vec![AskQuestion {
+                id: "q-herder-scrollback".into(),
+                question: "How many lines of scrollback should HerderAdapter capture by default?"
+                    .into(),
+                context: Some("Balances PTY fallback diagnostics against SSH payload size.".into()),
+                multi_select: false,
+                options: vec![
+                    AskOption {
+                        label: "2,000 lines (Recommended)".into(),
+                        description: Some(
+                            "Fast capture over SSH while retaining full test failures.".into(),
+                        ),
+                        recommended: true,
+                        tradeoffs: vec!["Small SSH payload".into()],
+                    },
+                    AskOption {
+                        label: "10,000 lines".into(),
+                        description: Some("Deeper scrollback for verbose compiler traces.".into()),
+                        recommended: false,
+                        tradeoffs: vec!["Larger capture transfer over slow links".into()],
+                    },
+                ],
+            }],
+        },
+        response: None,
+        created_at_ms: BASE_TS + 45_000,
+        resolved_at_ms: None,
+    })?;
+
+    // 4) Factory repo run in PausedForTakeover (human typed directly in Rex pane!)
+    seed_simple_run(
+        store,
+        "proj-factory",
+        "repo-factory",
+        "aifragments-factory",
+        "req-m1b-tui",
+        "ratatui-cockpit",
+        "Build Ratatui status cockpit with one-key Rex focus jump",
+        "run-m1b-tui",
+        "implement",
+        RunStatus::PausedForTakeover,
+        StageAttemptStatus::PausedForTakeover,
+        "careful-implementer",
+        "att-m1b-tui-impl-1",
+        BASE_TS + 25_000,
+    )?;
+    store.append_telemetry_event(
+        "run-m1b-tui",
+        "att-m1b-tui-impl-1",
+        &HarnessEvent::HumanTakeoverStarted {
+            trigger: "rex_pane_keyboard_input".into(),
+            ts_ms: BASE_TS + 44_000,
+        },
+    )?;
+
+    // 5) Completed run with historical Grill gate for reference
+    seed_simple_run(
+        store,
+        "proj-factory",
+        "repo-factory",
+        "aifragments-factory",
+        "req-m0-domain",
+        "domain-store-spine",
+        "Scaffold Rust workspace, factory-domain ts-rs contracts & SQLite store",
+        "run-m0-domain",
+        "pr_deploy",
+        RunStatus::Completed,
+        StageAttemptStatus::Succeeded,
+        "careful-implementer",
+        "att-m0-domain-pr-1",
+        BASE_TS + 5_000,
+    )?;
+    store.upsert_gate(&GateRecord {
+        id: "gate-m0-grill".into(),
+        run_id: "run-m0-domain".into(),
+        attempt_id: "att-m0-domain-pr-1".into(),
+        gate_type: GateType::Grill,
+        status: GateStatus::Resolved,
+        request: GatePayload::Grill {
+            topic: "SQLite FTS5 & Offset Monotonicity".into(),
+            round: 1,
+            question: AskQuestion {
+                id: "q-grill-offset".into(),
+                question: "Should advance_event_offset reject or clamp out-of-order offsets?"
+                    .into(),
+                context: Some(
+                    "Guards against stale polling sweeps overwriting newer watcher offsets.".into(),
+                ),
+                multi_select: false,
+                options: vec![
+                    AskOption {
+                        label: "Clamp via SQL MAX() (Recommended)".into(),
+                        description: Some(
+                            "Idempotent and crash-safe under concurrent reconciliation.".into(),
+                        ),
+                        recommended: true,
+                        tradeoffs: vec![],
+                    },
+                    AskOption {
+                        label: "Return error on regression".into(),
+                        description: Some(
+                            "Surfaces bugs loudly but complicates reconnect sweeps.".into(),
+                        ),
+                        recommended: false,
+                        tradeoffs: vec![],
+                    },
+                ],
+            },
+            prior_decisions: vec![],
+        },
+        response: Some(serde_json::json!({ "selected": "Clamp via SQL MAX() (Recommended)" })),
+        created_at_ms: BASE_TS + 6_000,
+        resolved_at_ms: Some(BASE_TS + 7_000),
+    })?;
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seed_simple_run(
+    store: &FactoryStore,
+    project_id: &str,
+    repo_id: &str,
+    repo_slug: &str,
+    req_id: &str,
+    slug: &str,
+    title: &str,
+    run_id: &str,
+    stage: &str,
+    run_status: RunStatus,
+    attempt_status: StageAttemptStatus,
+    persona_id: &str,
+    attempt_id: &str,
+    created_at_ms: i64,
+) -> StoreResult<()> {
+    store.upsert_requirement(&Requirement {
+        id: req_id.into(),
+        project_id: project_id.into(),
+        slug: slug.into(),
+        title: title.into(),
+        description: format!("Demo requirement for {title}."),
+        target_repo_ids: vec![repo_id.into()],
+        created_at_ms,
+    })?;
+
+    let ws = RequirementWorkspace::new(
+        format!("/work/{project_id}/{req_id}"),
+        vec![RepoWorktree {
+            repo_id: repo_id.into(),
+            slug: repo_slug.into(),
+            path: format!("/work/{project_id}/{req_id}/repos/{repo_slug}"),
+            branch: format!("factory/{slug}"),
+            base_ref: "main".into(),
+        }],
+    )
+    .expect("valid single-repo demo workspace");
+
+    store.upsert_run(&Run {
+        id: run_id.into(),
+        requirement_id: req_id.into(),
+        workflow_id: "default-sdlc-v1".into(),
+        workflow_yaml:
+            "id: default-sdlc-v1\nstages: [discover, plan, implement, test, review, pr_deploy]\n"
+                .into(),
+        status: run_status,
+        current_stage: stage.into(),
+        workspace: ws,
+        pr_set: vec![],
+        created_at_ms,
+        updated_at_ms: created_at_ms + 5_000,
+    })?;
+
+    store.upsert_stage_attempt(&StageAttempt {
+        id: attempt_id.into(),
+        run_id: run_id.into(),
+        stage_id: stage.into(),
+        attempt_no: 1,
+        parent_attempt_id: None,
+        transition_reason: Some("initial".into()),
+        node_id: NodeId::local(),
+        persona_id: persona_id.into(),
+        mux_handle: Some(MuxHandle {
+            node_id: NodeId::local(),
+            mux_kind: MuxKind::Rex,
+            session_id: format!("rex-sess-{slug}"),
+            window_id: format!("rex-win-{stage}"),
+            block_id: format!("rex-blk-{slug}-01"),
+            session_label: format!("{project_id}-{slug}"),
+        }),
+        last_event_offset: 256,
+        status: attempt_status,
+        verdict: if attempt_status == StageAttemptStatus::Succeeded {
+            Some(StageVerdict::Pass)
+        } else {
+            None
+        },
+        started_at_ms: created_at_ms + 100,
+        ended_at_ms: if attempt_status == StageAttemptStatus::Succeeded {
+            Some(created_at_ms + 4_500)
+        } else {
+            None
+        },
+    })?;
+
+    Ok(())
+}
+
+fn seed_memory(store: &FactoryStore) -> StoreResult<()> {
+    let docs = vec![
+        MemoryDoc {
+            id: "mem-global-standards".into(),
+            layer: MemoryLayer::Global,
+            scope_id: "global".into(),
+            rel_path: "global/standards.md".into(),
+            title: "Global Engineering Standards".into(),
+            body: "All services use explicit timeouts, structured logs, and zero-inbound worker security.".into(),
+            content_sha256: "sha256-global-1".into(),
+            updated_at_ms: BASE_TS + 1_000,
+        },
+        MemoryDoc {
+            id: "mem-proj-factory-arch".into(),
+            layer: MemoryLayer::Project,
+            scope_id: "proj-factory".into(),
+            rel_path: "projects/aifragments-factory/topology.yaml".into(),
+            title: "Factory Vendor-Neutral Core Topology".into(),
+            body: "Core crates must stay 100% vendor neutral; external enterprise plugins attach only via JSON-RPC stdio.".into(),
+            content_sha256: "sha256-proj-1".into(),
+            updated_at_ms: BASE_TS + 2_000,
+        },
+        MemoryDoc {
+            id: "mem-repo-atlas-api".into(),
+            layer: MemoryLayer::Repository,
+            scope_id: "repo-atlas-api".into(),
+            rel_path: "repos/api/conventions.md".into(),
+            title: "Atlas API Build & Idempotency Quirks".into(),
+            body: "Checkout mutations require Idempotency-Key TTL of 24h backed by Postgres advisory locks.".into(),
+            content_sha256: "sha256-repo-1".into(),
+            updated_at_ms: BASE_TS + 3_000,
+        },
+    ];
+    for doc in &docs {
+        store.upsert_memory_doc(doc)?;
+    }
+
+    store.upsert_memory_proposal(&MemoryProposal {
+        id: "mp-atlas-idempotency".into(),
+        run_id: "run-atlas-checkout".into(),
+        target_layer: MemoryLayer::Project,
+        scope_id: "proj-atlas".into(),
+        target_path: "projects/atlas-commerce/contracts.md".into(),
+        rationale: "Document shared Idempotency-Key header contract across API, SDK, and Web.".into(),
+        diff_markdown: "+ ## Checkout Idempotency Contract\n+ All POST /v1/checkout calls must send UUIDv7 `Idempotency-Key`.".into(),
+        status: MemoryProposalStatus::Pending,
+        created_at_ms: BASE_TS + 47_400,
+    })?;
+    Ok(())
+}
+
+fn seed_feedback(store: &FactoryStore) -> StoreResult<()> {
+    store.insert_feedback(&FeedbackItem {
+        id: "fb-demo-1".into(),
+        kind: FeedbackKind::Idea,
+        title: "Add keyboard shortcut to jump straight to next WaitingForHuman gate".into(),
+        notes: "Pressing `g` from the Swimlane Kanban should focus the oldest pending ask/brief/grill gate.".into(),
+        route: "/board".into(),
+        project_id: Some("proj-factory".into()),
+        run_id: Some("run-m2-ssh".into()),
+        stage_id: Some("plan".into()),
+        screenshot_path: None,
+        status: FeedbackStatus::New,
+        created_at_ms: BASE_TS + 49_000,
+    })?;
+    Ok(())
+}

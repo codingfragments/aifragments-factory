@@ -1,0 +1,25 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Node / SvelteKit
+node_modules/
+web/.svelte-kit/
+web/build/
+web/.vite/
+web/coverage/
+.pnpm-store/
+
+# Local runtime state & databases
+*.db
+*.db-shm
+*.db-wal
+.factory/
+.factory-stage/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
