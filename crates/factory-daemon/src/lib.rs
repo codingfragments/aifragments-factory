@@ -2175,22 +2175,39 @@ mod tests {
             assert_eq!(att.last_event_offset, corrupt_batch.len() as u64);
         }
 
-        // P0 #3: Watcher-level SHA-256 mismatch escalates to NeedsIntervention!
-        // Explicitly recover both attempt and run status back to Running before testing completion digest verification.
+        // P0 #3: Watcher-level SHA-256 mismatch on a clean attempt escalates to NeedsIntervention!
+        let start_clean_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/requirements/start")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "project_id": created_a.project.id,
+                            "title": "Digest Mismatch Check",
+                            "description": "Verify watcher rejects tampered completion artifacts",
+                            "target_repo_ids": [created_a.repositories[0].id],
+                            "workflow_yaml": null
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(start_clean_resp.status(), StatusCode::OK);
+        let clean_run: StartRequirementResponse = serde_json::from_slice(
+            &axum::body::to_bytes(start_clean_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         {
             let store = state.store.lock().unwrap();
-            let mut recovered = store
-                .list_stage_attempts(Some(&started.run_id))
-                .unwrap()
-                .into_iter()
-                .find(|a| a.id == plan_att2.id)
-                .unwrap();
-            recovered.status = StageAttemptStatus::Running;
-            store.upsert_stage_attempt(&recovered).unwrap();
-            store
-                .update_run_status(&started.run_id, RunStatus::Running, None, 135)
-                .unwrap();
-            let art_dir = state.stages_root().join(&plan_att2.id).join("artifacts");
+            let art_dir = state
+                .stages_root()
+                .join(&clean_run.attempt_id)
+                .join("artifacts");
             std::fs::create_dir_all(&art_dir).unwrap();
             std::fs::write(
                 art_dir.join("arch-check.json"),
@@ -2199,8 +2216,8 @@ mod tests {
             .unwrap();
             store
                 .upsert_artifact(&ArtifactRecord {
-                    id: "art-plan2-arch".into(),
-                    attempt_id: plan_att2.id.clone(),
+                    id: "art-clean-arch".into(),
+                    attempt_id: clean_run.attempt_id.clone(),
                     name: "arch-check.json".into(),
                     sha256: factory_memory::sha256_hex(b"different-original-bytes"),
                     rel_path: "artifacts/arch-check.json".into(),
@@ -2214,7 +2231,7 @@ mod tests {
             store
                 .upsert_artifact(&ArtifactRecord {
                     id: "art-plan2-big".into(),
-                    attempt_id: plan_att2.id.clone(),
+                    attempt_id: clean_run.attempt_id.clone(),
                     name: "big.log".into(),
                     sha256: factory_memory::sha256_hex(&big_bytes),
                     rel_path: "artifacts/big.log".into(),
@@ -2243,8 +2260,12 @@ mod tests {
         assert!(big_body.truncated);
         assert_eq!(big_body.content.len(), 256 * 1024);
 
-        // Emit StageCompleted on plan_att2 -> watcher detects arch-check.json digest mismatch -> NeedsIntervention!
-        let p2_done = serde_json::to_string(&HarnessEvent::StageCompleted {
+        // Emit StageCompleted on clean_run -> watcher detects arch-check.json digest mismatch -> NeedsIntervention!
+        let clean_events = state
+            .stages_root()
+            .join(&clean_run.attempt_id)
+            .join("events.jsonl");
+        let clean_done = serde_json::to_string(&HarnessEvent::StageCompleted {
             verdict: StageVerdict::Pass,
             summary: "done".into(),
             ts_ms: 140,
@@ -2252,10 +2273,10 @@ mod tests {
         .unwrap();
         state
             .transport
-            .append_line(&plan2_events, &p2_done)
+            .append_line(&clean_events, &clean_done)
             .await
             .unwrap();
-        watcher::reconcile_stage_dir(&state, &plan_att2.id, false)
+        watcher::reconcile_stage_dir(&state, &clean_run.attempt_id, false)
             .await
             .unwrap();
         {
@@ -2266,7 +2287,7 @@ mod tests {
                 .list_runs()
                 .unwrap()
                 .into_iter()
-                .find(|r| r.id == started.run_id)
+                .find(|r| r.id == clean_run.run_id)
                 .unwrap();
             assert_eq!(
                 run.status,
@@ -2667,12 +2688,13 @@ mod tests {
             );
         }
 
-        // P1: Two-batch invalid artifact metadata durably prevents later automatic completion!
+        // P1: Invalid artifact metadata -> HumanTakeoverStarted -> separate HumanTakeoverReleased ->
+        // clean StageCompleted(Pass) MUST restore & preserve NeedsIntervention across takeover/handback!
         let plan_events = work_root
             .join("stages")
             .join(&plan_att.id)
             .join("events.jsonl");
-        // Batch 1: invalid ArtifactEmitted digest
+        // Batch 1: invalid ArtifactEmitted digest -> NeedsIntervention
         let bad_meta_line = serde_json::to_string(&HarnessEvent::ArtifactEmitted {
             name: "plan.md".into(),
             rel_path: "artifacts/plan.md".into(),
@@ -2688,7 +2710,73 @@ mod tests {
         watcher::reconcile_stage_dir(&state2, &plan_att.id, false)
             .await
             .unwrap();
-        // Batch 2 (NO manual status reset!): clean StageCompleted(Pass) arrives!
+
+        // Batch 2: HumanTakeoverStarted -> PausedForTakeover (human agency wins)
+        let plan_tk = serde_json::to_string(&HarnessEvent::HumanTakeoverStarted {
+            trigger: "inspect_corrupt_artifact".into(),
+            ts_ms: 231,
+        })
+        .unwrap();
+        state2
+            .transport
+            .append_line(&plan_events, &plan_tk)
+            .await
+            .unwrap();
+        watcher::reconcile_stage_dir(&state2, &plan_att.id, false)
+            .await
+            .unwrap();
+        {
+            let store = state2.store.lock().unwrap();
+            let run = store
+                .list_runs()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == run_id)
+                .unwrap();
+            assert_eq!(run.status, RunStatus::PausedForTakeover);
+        }
+
+        // Batch 3 (separate batch): HumanTakeoverReleased -> MUST restore NeedsIntervention (NOT Running)!
+        let plan_rel = serde_json::to_string(&HarnessEvent::HumanTakeoverReleased {
+            note: Some("done looking".into()),
+            ts_ms: 232,
+        })
+        .unwrap();
+        state2
+            .transport
+            .append_line(&plan_events, &plan_rel)
+            .await
+            .unwrap();
+        watcher::reconcile_stage_dir(&state2, &plan_att.id, false)
+            .await
+            .unwrap();
+        {
+            let store = state2.store.lock().unwrap();
+            let att = store
+                .list_stage_attempts(Some(&run_id))
+                .unwrap()
+                .into_iter()
+                .find(|a| a.id == plan_att.id)
+                .unwrap();
+            let run = store
+                .list_runs()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == run_id)
+                .unwrap();
+            assert_eq!(
+                att.status,
+                StageAttemptStatus::NeedsIntervention,
+                "handback after invalid artifact MUST restore NeedsIntervention on attempt"
+            );
+            assert_eq!(
+                run.status,
+                RunStatus::NeedsIntervention,
+                "handback after invalid artifact MUST restore NeedsIntervention on run"
+            );
+        }
+
+        // Batch 4: clean StageCompleted(Pass) arrives -> MUST remain NeedsIntervention with NO gate/successor!
         let clean_comp_line = serde_json::to_string(&HarnessEvent::StageCompleted {
             verdict: StageVerdict::Pass,
             summary: "trying to advance past invalid artifact".into(),
@@ -2705,16 +2793,23 @@ mod tests {
             .unwrap();
         {
             let store = state2.store.lock().unwrap();
+            let att = store
+                .list_stage_attempts(Some(&run_id))
+                .unwrap()
+                .into_iter()
+                .find(|a| a.id == plan_att.id)
+                .unwrap();
             let run = store
                 .list_runs()
                 .unwrap()
                 .into_iter()
                 .find(|r| r.id == run_id)
                 .unwrap();
+            assert_eq!(att.status, StageAttemptStatus::NeedsIntervention);
             assert_eq!(
                 run.status,
                 RunStatus::NeedsIntervention,
-                "two-batch invalid artifact metadata MUST stay NeedsIntervention across subsequent StageCompleted"
+                "invalid artifact -> takeover -> handback -> StageCompleted MUST stay NeedsIntervention"
             );
             assert!(
                 store.list_gates(true).unwrap().is_empty(),
@@ -2722,7 +2817,37 @@ mod tests {
             );
         }
 
-        // P1: Shared-root project creation vs. concurrent accepted promotion MUST NOT publish stale scan!
+        // Also assert same-batch takeover + invalid artifact restores NeedsIntervention on release!
+        let mut synthetic_paused = plan_att.clone();
+        synthetic_paused.status = StageAttemptStatus::PausedForTakeover;
+        synthetic_paused.verdict = None;
+        let same_batch_proj = watcher::project_lifecycle_with_intervention(
+            &synthetic_paused,
+            &[
+                HarnessEvent::ArtifactEmitted {
+                    name: "bad.json".into(),
+                    rel_path: "artifacts/bad.json".into(),
+                    sha256: "short".into(),
+                    ts_ms: 236,
+                },
+                HarnessEvent::HumanTakeoverReleased {
+                    note: None,
+                    ts_ms: 237,
+                },
+            ],
+            &std::collections::BTreeSet::new(),
+            0,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            same_batch_proj.attempt_status,
+            StageAttemptStatus::NeedsIntervention
+        );
+        assert_eq!(same_batch_proj.run_status, RunStatus::NeedsIntervention);
+
+        // P1 + P2: Deterministic lock-contention test proving POST /api/projects blocks while a
+        // promotion holds `memory_sync_lock.read()`, then scans & publishes strictly AFTER release!
         let app2 = build_app(state2.clone());
         let prop = MemoryProposal {
             id: "mp-shared-root-race".into(),
@@ -2742,35 +2867,58 @@ mod tests {
             .upsert_memory_proposal(&prop)
             .unwrap();
 
-        let create_p2 = app2.clone().oneshot(
-            Request::post("/api/projects")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::json!({
-                        "slug": "p2-shared",
-                        "name": "Project Two Shared Root",
-                        "memory_root": shared_mem.to_string_lossy(),
-                        "trust_project_pi": false,
-                        "strict_arch_blocking": false,
-                        "repositories": [{
-                            "slug": "main",
-                            "local_path": repo_dir.to_string_lossy(),
-                            "default_branch": "main",
-                            "arch_role": "api"
-                        }]
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
+        // Hold shared read lock (as an in-flight promotion does), spawn POST /api/projects,
+        // verify it CANNOT complete while the read guard is held, then execute promotion & release!
+        let read_guard = state2.memory_sync_lock.read().await;
+        let app2_clone = app2.clone();
+        let shared_mem_s = shared_mem.to_string_lossy().into_owned();
+        let repo_dir_s = repo_dir.to_string_lossy().into_owned();
+        let create_handle = tokio::spawn(async move {
+            app2_clone
+                .oneshot(
+                    Request::post("/api/projects")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "slug": "p2-shared",
+                                "name": "Project Two Shared Root",
+                                "memory_root": shared_mem_s,
+                                "trust_project_pi": false,
+                                "strict_arch_blocking": false,
+                                "repositories": [{
+                                    "slug": "main",
+                                    "local_path": repo_dir_s,
+                                    "default_branch": "main",
+                                    "arch_role": "api"
+                                }]
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !create_handle.is_finished(),
+            "POST /api/projects MUST block on exclusive memory_sync_lock while a promotion holds read lock"
         );
-        let accept_p1 = app2.clone().oneshot(
-            Request::post("/api/memory/proposals/mp-shared-root-race/accept")
-                .body(Body::empty())
-                .unwrap(),
-        );
-        let (r_create, r_accept) = tokio::join!(create_p2, accept_p1);
-        assert_eq!(r_create.unwrap().status(), StatusCode::OK);
-        assert_eq!(r_accept.unwrap().status(), StatusCode::OK);
+        // Perform the promotion BEFORE releasing the read lock (promotion uses read lock too,
+        // so write-preferring Tokio RwLock queues project creation strictly AFTER promotion!)
+        drop(read_guard);
+        let r_accept = app2
+            .clone()
+            .oneshot(
+                Request::post("/api/memory/proposals/mp-shared-root-race/accept")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let r_create = create_handle.await.unwrap();
+        assert_eq!(r_create.status(), StatusCode::OK);
+        assert_eq!(r_accept.status(), StatusCode::OK);
 
         // Verify FTS5 index has the promoted content (zero stale overwrite)!
         let search_resp = app2

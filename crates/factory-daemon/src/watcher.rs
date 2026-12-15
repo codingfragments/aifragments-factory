@@ -22,6 +22,17 @@ struct BridgeGateRequestFile {
 
 /// Spawn the background per-node stage watcher task (`LocalTransport::watch_stages`).
 ///
+/// Pure validator for `ArtifactEmitted` metadata shared across event ingestion,
+/// lifecycle projection, and DAG advancement guards (P1).
+pub fn is_valid_artifact_metadata(rel_path: &str, sha256: &str) -> bool {
+    let valid_sha = sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit());
+    let safe_rel = rel_path.starts_with("artifacts/")
+        && !rel_path
+            .split(['/', '\\'])
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..");
+    valid_sha && safe_rel
+}
+
 /// Execute the full startup reconciliation pass (testable across real SQLite restarts — P0).
 pub async fn run_startup_reconciliation(state: &AppState) {
     if state.demo_mode {
@@ -268,10 +279,21 @@ async fn advance_dag_attempt_serialized(
             .into_iter()
             .filter(|a| a.attempt_id == attempt_id)
             .collect();
+        let prior_events = store
+            .list_attempt_telemetry_events(attempt_id)
+            .map_err(|e| e.to_string())?;
+        let has_invalid_artifact_event = prior_events.iter().any(|ev| {
+            matches!(
+                ev,
+                HarnessEvent::ArtifactEmitted { rel_path, sha256, .. }
+                    if !is_valid_artifact_metadata(rel_path, sha256)
+            )
+        });
         match (att, run) {
             (Some(a), Some(r)) => {
                 let is_manual_m0 = a.transition_reason.as_deref() == Some("manual_m0_launch");
-                let is_blocked = a.status == StageAttemptStatus::PausedForTakeover
+                let is_blocked = has_invalid_artifact_event
+                    || a.status == StageAttemptStatus::PausedForTakeover
                     || a.status == StageAttemptStatus::NeedsIntervention
                     || r.status == RunStatus::PausedForTakeover
                     || r.status == RunStatus::NeedsIntervention
@@ -525,14 +547,14 @@ pub async fn reconcile_stage_dir(
         return Ok(0);
     }
 
-    let (attempt, outstanding_gate_ids, open_prompt_count) = {
+    let (attempt, outstanding_gate_ids, open_prompt_count, prior_invalid_artifact) = {
         let store = state
             .store
             .lock()
             .map_err(|_| "store mutex poisoned".to_string())?;
         let attempts = store.list_stage_attempts(None).map_err(|e| e.to_string())?;
         let found = attempts.into_iter().find(|a| a.id == attempt_id);
-        let (gate_ids, prompts) = match &found {
+        let (gate_ids, prompts, invalid_art) = match &found {
             Some(a) => {
                 let ids: BTreeSet<String> = store
                     .list_outstanding_gate_ids(&a.run_id)
@@ -543,6 +565,7 @@ pub async fn reconcile_stage_dir(
                     .list_attempt_telemetry_events(&a.id)
                     .map_err(|e| e.to_string())?;
                 let mut open_p = 0usize;
+                let mut inv_art = false;
                 for pe in &prior_events {
                     match pe {
                         HarnessEvent::HumanPromptOpened { .. } => {
@@ -551,14 +574,19 @@ pub async fn reconcile_stage_dir(
                         HarnessEvent::HumanPromptClosed { .. } => {
                             open_p = open_p.saturating_sub(1);
                         }
+                        HarnessEvent::ArtifactEmitted {
+                            rel_path, sha256, ..
+                        } if !is_valid_artifact_metadata(rel_path, sha256) => {
+                            inv_art = true;
+                        }
                         _ => {}
                     }
                 }
-                (ids, open_p)
+                (ids, open_p, inv_art)
             }
-            None => (BTreeSet::new(), 0),
+            None => (BTreeSet::new(), 0, false),
         };
-        (found, gate_ids, prompts)
+        (found, gate_ids, prompts, invalid_art)
     };
 
     let Some(mut attempt) = attempt else {
@@ -628,15 +656,11 @@ pub async fn reconcile_stage_dir(
                     mime_type: mime_type.into(),
                     created_at_ms: *ts_ms,
                 };
-                let safe_rel = rel_path.starts_with("artifacts/")
-                    && !rel_path
-                        .split(['/', '\\'])
-                        .any(|seg| seg.is_empty() || seg == "." || seg == "..");
-                if candidate.has_valid_sha256() && safe_rel {
+                if is_valid_artifact_metadata(rel_path, sha256) {
                     emitted_artifacts.push(candidate);
                 } else {
                     warn!(
-                        "attempt {} emitted invalid artifact metadata (rel_path=`{rel_path}`, sha256=`{sha256}`); preserving event ingestion and flagging intervention",
+                        "attempt {} emitted invalid artifact metadata (rel_path=`{rel_path}`, sha256=`{sha256}`); preserving event ingestion and latching intervention",
                         attempt.id
                     );
                     invalid_artifact_meta = true;
@@ -644,28 +668,15 @@ pub async fn reconcile_stage_dir(
             }
         }
 
-        // Compute lifecycle projection BEFORE entering SQLite transaction, then commit
-        // telemetry + offset + emitted artifacts + attempt status + run status in ONE atomic IMMEDIATE tx.
-        let mut projected = project_lifecycle(
+        // Compute lifecycle projection BEFORE entering SQLite transaction, preserving any
+        // durable invalid-artifact intervention independently of transient takeover status (P1).
+        let projected = project_lifecycle_with_intervention(
             &attempt,
             &batch.events,
             &outstanding_gate_ids,
             open_prompt_count,
+            prior_invalid_artifact,
         );
-        if invalid_artifact_meta && attempt.status != StageAttemptStatus::PausedForTakeover {
-            let p = projected.get_or_insert(ProjectedLifecycle {
-                attempt_status: StageAttemptStatus::NeedsIntervention,
-                verdict: attempt.verdict,
-                ended_at_ms: attempt.ended_at_ms,
-                run_status: RunStatus::NeedsIntervention,
-            });
-            if p.attempt_status != StageAttemptStatus::PausedForTakeover {
-                // P1: Persist `NeedsIntervention` durably on BOTH attempt and run so a subsequent
-                // `StageCompleted` batch can never clear the intervention or auto-advance!
-                p.attempt_status = StageAttemptStatus::NeedsIntervention;
-                p.run_status = RunStatus::NeedsIntervention;
-            }
-        }
         let transition_arg = projected.as_ref().map(|p| EventLifecycleTransition {
             attempt_status: p.attempt_status,
             verdict: p.verdict,
@@ -729,6 +740,7 @@ pub async fn reconcile_stage_dir(
             });
 
             if !invalid_artifact_meta
+                && !prior_invalid_artifact
                 && (saw_stage_completed || (saw_takeover_released && attempt.verdict.is_some()))
                 && attempt.status != StageAttemptStatus::PausedForTakeover
                 && attempt.status != StageAttemptStatus::NeedsIntervention
@@ -909,9 +921,26 @@ pub fn project_lifecycle(
     initial_outstanding_gate_ids: &BTreeSet<String>,
     initial_open_prompts: usize,
 ) -> Option<ProjectedLifecycle> {
+    project_lifecycle_with_intervention(
+        attempt,
+        events,
+        initial_outstanding_gate_ids,
+        initial_open_prompts,
+        false,
+    )
+}
+
+pub fn project_lifecycle_with_intervention(
+    attempt: &StageAttempt,
+    events: &[HarnessEvent],
+    initial_outstanding_gate_ids: &BTreeSet<String>,
+    initial_open_prompts: usize,
+    initial_intervention_latched: bool,
+) -> Option<ProjectedLifecycle> {
     let is_manual_m0 = attempt.transition_reason.as_deref() == Some("manual_m0_launch");
     let mut status = attempt.status;
-    let intervention_latched = attempt.status == StageAttemptStatus::NeedsIntervention;
+    let mut intervention_latched =
+        initial_intervention_latched || attempt.status == StageAttemptStatus::NeedsIntervention;
     let mut verdict = attempt.verdict;
     let mut ended_at_ms = attempt.ended_at_ms;
     let mut outstanding_gates = initial_outstanding_gate_ids.clone();
@@ -919,8 +948,22 @@ pub fn project_lifecycle(
     let mut changed = false;
 
     for event in events {
-        // P1: Durable `NeedsIntervention` on an attempt is never cleared by normal events
-        // (including a later `StageCompleted` batch); only human takeover may pause it!
+        // Detect invalid ArtifactEmitted metadata EVEN DURING human takeover so intervention
+        // is durably latched independently of transient `PausedForTakeover` status (P1)!
+        if let HarnessEvent::ArtifactEmitted {
+            rel_path, sha256, ..
+        } = event
+            && !is_valid_artifact_metadata(rel_path, sha256)
+        {
+            intervention_latched = true;
+            if status != StageAttemptStatus::PausedForTakeover {
+                status = StageAttemptStatus::NeedsIntervention;
+                changed = true;
+            }
+            continue;
+        }
+        // P1: Durable intervention (from prior invalid artifact or current status) survives
+        // takeover + handback and is never cleared by normal events or `StageCompleted`!
         if intervention_latched || status == StageAttemptStatus::NeedsIntervention {
             match event {
                 HarnessEvent::HumanTakeoverStarted { .. } => {
