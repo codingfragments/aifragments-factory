@@ -874,6 +874,7 @@ fn seed_requirements_and_runs(store: &FactoryStore) -> StoreResult<()> {
         }),
         BASE_TS + 7_000,
     )?;
+    store.mark_gate_delivered("gate-m0-grill", BASE_TS + 7_050)?;
 
     Ok(())
 }

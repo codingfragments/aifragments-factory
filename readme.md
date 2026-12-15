@@ -7,6 +7,7 @@ A **sovereign, harness-agnostic agentic coding factory** for running parallel `D
 ## Documentation
 
 ### Core Docs (Evergreen / User-Facing Foundation)
+- [Quickstart & M0 Guide](docs/quickstart.md) — Running `factoryd` (`--demo` or live), SvelteKit UI, API/SSE endpoints, and full verification commands.
 - [Core Concepts](docs/concepts.md) — Work hierarchy, configurable SDLC DAG, interactive gates, Cross-Architecture & Living-Docs checks, Personas, and 4-layer Hybrid Memory.
 - [System Architecture](docs/architecture.md) — Coordinator daemon, Dual UI (SvelteKit + Native TUI), zero-inbound one-way SSH transport, `Rex`/`Herder` multiplexer seam, and two-tier `HarnessAdapter` (`pi.dev` first).
 - [Plugin Architecture](docs/plugins.md) — Vendor-neutral out-of-process JSON-RPC Plugin SDK and extension points.

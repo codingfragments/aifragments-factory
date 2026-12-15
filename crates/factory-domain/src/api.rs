@@ -1,0 +1,153 @@
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use crate::gates::GateType;
+use crate::harness::{HarnessEvent, MuxHandle};
+use crate::memory::{FeedbackKind, FeedbackStatus};
+use crate::workspace::NodeHealth;
+
+/// Normalized SSE event pushed over `GET /api/events`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "event_type", rename_all = "snake_case")]
+#[ts(export)]
+pub enum DaemonSseEvent {
+    HarnessEvent {
+        run_id: String,
+        attempt_id: String,
+        event: HarnessEvent,
+    },
+    GatePending {
+        run_id: String,
+        attempt_id: String,
+        gate_id: String,
+        gate_type: GateType,
+    },
+    GateResolved {
+        run_id: String,
+        gate_id: String,
+    },
+    StateUpdated {
+        reason: String,
+        #[ts(type = "number")]
+        ts_ms: i64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HealthResponse {
+    pub ok: bool,
+    pub version: String,
+    pub demo_mode: bool,
+    pub local_node: NodeHealth,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct LaunchStageRequest {
+    #[serde(default)]
+    pub project_name: Option<String>,
+    pub repo_path: String,
+    pub title: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub stage_id: Option<String>,
+    #[serde(default)]
+    pub persona_id: Option<String>,
+    #[serde(default)]
+    pub trust_project_pi: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct LaunchStageResponse {
+    pub run_id: String,
+    pub attempt_id: String,
+    pub mux_handle: MuxHandle,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum SteerMode {
+    #[default]
+    Steer,
+    FollowUp,
+    Abort,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SteerStageRequest {
+    #[serde(default)]
+    pub mode: SteerMode,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HandbackRequest {
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FocusRexRequest {
+    #[serde(default)]
+    pub client_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CommandAck {
+    pub ok: bool,
+    #[ts(type = "number")]
+    pub seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ResolveGateRequest {
+    pub response: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ResolveGateResponse {
+    pub ok: bool,
+    pub gate_id: String,
+    pub delivered: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CreateFeedbackRequest {
+    pub kind: FeedbackKind,
+    pub title: String,
+    #[serde(default)]
+    pub notes: String,
+    pub route: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub stage_id: Option<String>,
+    #[serde(default)]
+    pub screenshot_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UpdateFeedbackStatusRequest {
+    pub status: FeedbackStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UpdateFeedbackStatusResponse {
+    pub ok: bool,
+    pub id: String,
+}

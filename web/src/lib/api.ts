@@ -1,0 +1,174 @@
+import type {
+	CommandAck,
+	CreateFeedbackRequest,
+	FactorySnapshot,
+	FeedbackItem,
+	FocusOutcome,
+	FocusRexRequest,
+	HandbackRequest,
+	HarnessEvent,
+	HealthResponse,
+	JsonValue,
+	LaunchStageRequest,
+	LaunchStageResponse,
+	ResolveGateRequest,
+	ResolveGateResponse,
+	SteerMode,
+	SteerStageRequest,
+	UpdateFeedbackStatusRequest,
+	UpdateFeedbackStatusResponse
+} from './generated';
+
+export const DEFAULT_API_BASE =
+	(typeof import.meta !== 'undefined' &&
+		(import.meta as { env?: Record<string, string> }).env?.VITE_FACTORY_API_URL) ||
+	'http://127.0.0.1:4170';
+
+async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
+	const resp = await fetch(url, {
+		...init,
+		headers: {
+			'content-type': 'application/json',
+			accept: 'application/json',
+			...(init?.headers ?? {})
+		}
+	});
+	if (!resp.ok) {
+		let message = `${resp.status} ${resp.statusText}`;
+		try {
+			const errBody = (await resp.json()) as { error?: string };
+			if (errBody.error) message = errBody.error;
+		} catch {
+			// keep status text
+		}
+		throw new Error(message);
+	}
+	return (await resp.json()) as T;
+}
+
+export const factoryApi = {
+	async getHealth(base = DEFAULT_API_BASE, signal?: AbortSignal): Promise<HealthResponse> {
+		return fetchJson<HealthResponse>(`${base}/api/health`, { signal });
+	},
+
+	async getState(base = DEFAULT_API_BASE, signal?: AbortSignal): Promise<FactorySnapshot> {
+		return fetchJson<FactorySnapshot>(`${base}/api/state`, { signal });
+	},
+
+	async getRunEvents(
+		runId: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<HarnessEvent[]> {
+		return fetchJson<HarnessEvent[]>(`${base}/api/runs/${encodeURIComponent(runId)}/events`, {
+			signal
+		});
+	},
+
+	async launchStage(
+		payload: LaunchStageRequest,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<LaunchStageResponse> {
+		return fetchJson<LaunchStageResponse>(`${base}/api/stages/launch`, {
+			method: 'POST',
+			body: JSON.stringify(payload),
+			signal
+		});
+	},
+
+	async steerStage(
+		attemptId: string,
+		mode: SteerMode,
+		message?: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<CommandAck> {
+		const body: SteerStageRequest = { mode, message: message ?? null };
+		return fetchJson<CommandAck>(`${base}/api/stages/${encodeURIComponent(attemptId)}/steer`, {
+			method: 'POST',
+			body: JSON.stringify(body),
+			signal
+		});
+	},
+
+	async handbackStage(
+		attemptId: string,
+		note?: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<CommandAck> {
+		const body: HandbackRequest = { note: note ?? null };
+		return fetchJson<CommandAck>(
+			`${base}/api/stages/${encodeURIComponent(attemptId)}/handback`,
+			{
+				method: 'POST',
+				body: JSON.stringify(body),
+				signal
+			}
+		);
+	},
+
+	async focusRex(
+		attemptId: string,
+		clientId?: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<FocusOutcome> {
+		const body: FocusRexRequest = { client_id: clientId ?? null };
+		return fetchJson<FocusOutcome>(
+			`${base}/api/stages/${encodeURIComponent(attemptId)}/focus-rex`,
+			{
+				method: 'POST',
+				body: JSON.stringify(body),
+				signal
+			}
+		);
+	},
+
+	async resolveGate(
+		gateId: string,
+		response: JsonValue,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<ResolveGateResponse> {
+		const body: ResolveGateRequest = { response };
+		return fetchJson<ResolveGateResponse>(
+			`${base}/api/gates/${encodeURIComponent(gateId)}/resolve`,
+			{
+				method: 'POST',
+				body: JSON.stringify(body),
+				signal
+			}
+		);
+	},
+
+	async createFeedback(
+		payload: CreateFeedbackRequest,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<FeedbackItem> {
+		return fetchJson<FeedbackItem>(`${base}/api/feedback`, {
+			method: 'POST',
+			body: JSON.stringify(payload),
+			signal
+		});
+	},
+
+	async updateFeedbackStatus(
+		id: string,
+		status: UpdateFeedbackStatusRequest['status'],
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<UpdateFeedbackStatusResponse> {
+		const body: UpdateFeedbackStatusRequest = { status };
+		return fetchJson<UpdateFeedbackStatusResponse>(
+			`${base}/api/feedback/${encodeURIComponent(id)}`,
+			{
+				method: 'PATCH',
+				body: JSON.stringify(body),
+				signal
+			}
+		);
+	}
+};

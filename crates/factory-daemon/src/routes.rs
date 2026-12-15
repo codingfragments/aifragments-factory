@@ -1,0 +1,652 @@
+use std::path::Path as StdPath;
+use std::sync::Arc;
+
+use axum::extract::{Path, State};
+use axum::http::header;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, patch, post};
+use axum::{Json, Router};
+use factory_domain::*;
+use factory_harness::HarnessAdapter;
+use tokio_stream::StreamExt;
+use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
+use uuid::Uuid;
+
+use crate::error::{ApiError, ApiResult};
+use crate::state::{AppState, is_attempt_completed_or_terminal, validate_safe_id};
+
+pub fn api_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/api/health", get(get_health))
+        .route("/api/state", get(get_state))
+        .route("/api/events", get(get_events_sse))
+        .route("/api/runs/{run_id}/events", get(get_run_events))
+        .route("/api/stages/launch", post(post_launch_stage))
+        .route("/api/stages/{attempt_id}/steer", post(post_steer_stage))
+        .route(
+            "/api/stages/{attempt_id}/handback",
+            post(post_handback_stage),
+        )
+        .route("/api/stages/{attempt_id}/focus-rex", post(post_focus_rex))
+        .route("/api/gates/{gate_id}/resolve", post(post_resolve_gate))
+        .route("/api/feedback", get(get_feedback).post(post_feedback))
+        .route("/api/feedback/export.md", get(get_feedback_markdown))
+        .route("/api/feedback/{id}", patch(patch_feedback_status))
+        .with_state(state)
+}
+
+async fn get_health(State(state): State<Arc<AppState>>) -> ApiResult<Json<HealthResponse>> {
+    let local_node = if state.demo_mode {
+        NodeHealth {
+            status: NodeStatus::Online,
+            message: Some("Demo mode active (no live subprocesses spawned)".into()),
+            git_available: true,
+            mux_available: true,
+            harness_available: true,
+            checked_at_ms: chrono::Utc::now().timestamp_millis(),
+        }
+    } else {
+        let measured = state.transport.health_check().await?;
+        let _ = state.update_local_node_health(measured.clone());
+        measured
+    };
+
+    Ok(Json(HealthResponse {
+        ok: true,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        demo_mode: state.demo_mode,
+        local_node,
+    }))
+}
+
+async fn get_state(State(state): State<Arc<AppState>>) -> ApiResult<Json<FactorySnapshot>> {
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+    let snapshot = store.load_snapshot(state.demo_mode)?;
+    Ok(Json(snapshot))
+}
+
+async fn get_events_sse(
+    State(state): State<Arc<AppState>>,
+) -> Sse<impl tokio_stream::Stream<Item = Result<Event, std::convert::Infallible>>> {
+    let rx = state.events_tx.subscribe();
+    let stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
+        Ok(evt) => serde_json::to_string(&evt)
+            .ok()
+            .map(|data| Ok(Event::default().data(data))),
+        // P1-9: Emit explicit resync event when a slow client lags behind the broadcast buffer.
+        Err(BroadcastStreamRecvError::Lagged(_)) => {
+            let resync = DaemonSseEvent::StateUpdated {
+                reason: "stream_lag_resync".into(),
+                ts_ms: chrono::Utc::now().timestamp_millis(),
+            };
+            serde_json::to_string(&resync)
+                .ok()
+                .map(|data| Ok(Event::default().data(data)))
+        }
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+async fn get_run_events(
+    State(state): State<Arc<AppState>>,
+    Path(run_id): Path<String>,
+) -> ApiResult<Json<Vec<HarnessEvent>>> {
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+    let events = store.list_telemetry_events(&run_id)?;
+    Ok(Json(events))
+}
+
+async fn post_launch_stage(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<LaunchStageRequest>,
+) -> ApiResult<Json<LaunchStageResponse>> {
+    if state.demo_mode {
+        return Err(ApiError::BadRequest(
+            "Live stage launch is disabled in --demo mode. Restart factoryd without --demo to launch real Rex + Pi sessions."
+                .into(),
+        ));
+    }
+    if req.repo_path.trim().is_empty()
+        || req.title.trim().is_empty()
+        || req.prompt.trim().is_empty()
+    {
+        return Err(ApiError::BadRequest(
+            "repo_path, title, and prompt must all be non-empty".into(),
+        ));
+    }
+    if !StdPath::new(&req.repo_path).is_absolute() {
+        return Err(ApiError::BadRequest(
+            "repo_path must be an absolute path".into(),
+        ));
+    }
+
+    // P2-14: Preserve canonical workflow stage IDs like `pr_deploy` without rewriting `_` to `-`.
+    let stage_id = match req.stage_id.as_deref() {
+        Some(raw) => {
+            validate_safe_id(raw, "stage_id")?;
+            raw.to_string()
+        }
+        None => "discover".to_string(),
+    };
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let short_id = &Uuid::new_v4().simple().to_string()[..8];
+    let project_slug = slugify(req.project_name.as_deref().unwrap_or("local-workspace"));
+    let project_id = format!("proj-{project_slug}");
+    let repo_slug = StdPath::new(&req.repo_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(slugify)
+        .unwrap_or_else(|| "repo".into());
+    let repo_id = format!("repo-{project_slug}-{repo_slug}");
+    let req_slug = format!("{}-{short_id}", slugify(&req.title));
+    let req_id = format!("req-{short_id}");
+    let run_id = format!("run-{short_id}");
+    let attempt_id = format!("att-{short_id}-1");
+    let session_id = format!("pi-{short_id}");
+
+    let workspace = RequirementWorkspace::new(
+        state
+            .work_root
+            .join("workspaces")
+            .join(&project_slug)
+            .join(&req_id)
+            .to_string_lossy(),
+        vec![RepoWorktree {
+            repo_id: repo_id.clone(),
+            slug: repo_slug.clone(),
+            path: req.repo_path.clone(),
+            branch: "HEAD".into(),
+            base_ref: "main".into(),
+        }],
+    )
+    .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+
+    let persona = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let personas = store.list_personas()?;
+        if let Some(pid) = &req.persona_id {
+            personas
+                .into_iter()
+                .find(|p| p.id == *pid)
+                .ok_or_else(|| ApiError::NotFound(format!("persona `{pid}`")))?
+        } else {
+            personas
+                .into_iter()
+                .next()
+                .ok_or_else(|| ApiError::Internal("no default persona configured".into()))?
+        }
+    };
+
+    // P1-6 & P1-8: Persist durable launch intent BEFORE spawning Rex/Pi, preserving
+    // existing project policy and rejecting conflicting repository paths.
+    let default_project = Project {
+        id: project_id.clone(),
+        slug: project_slug.clone(),
+        name: req.project_name.unwrap_or_else(|| project_slug.clone()),
+        workflow_id: "default-sdlc-v1".into(),
+        memory_root: state
+            .work_root
+            .join("memory")
+            .to_string_lossy()
+            .into_owned(),
+        trust_project_pi: req.trust_project_pi.unwrap_or(false),
+        strict_arch_blocking: false,
+        created_at_ms: now_ms,
+    };
+    let repo_record = Repository {
+        id: repo_id.clone(),
+        project_id: project_id.clone(),
+        slug: repo_slug,
+        local_path: req.repo_path.clone(),
+        default_branch: "main".into(),
+        arch_role: "workspace".into(),
+    };
+    let req_record = Requirement {
+        id: req_id.clone(),
+        project_id: project_id.clone(),
+        slug: req_slug,
+        title: req.title,
+        description: req.prompt.clone(),
+        target_repo_ids: vec![repo_id],
+        status: RequirementStatus::Active,
+        created_at_ms: now_ms,
+    };
+    let run_record = Run {
+        id: run_id.clone(),
+        requirement_id: req_id,
+        workflow_id: "default-sdlc-v1".into(),
+        workflow_yaml: DEFAULT_WORKFLOW_YAML.into(),
+        status: RunStatus::Queued,
+        current_stage: stage_id.clone(),
+        workspace: workspace.clone(),
+        pr_set: vec![],
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+    };
+    let mut attempt_record = StageAttempt {
+        id: attempt_id.clone(),
+        run_id: run_id.clone(),
+        stage_id: stage_id.clone(),
+        attempt_no: 1,
+        parent_attempt_id: None,
+        transition_reason: Some("manual_m0_launch".into()),
+        node_id: NodeId::local(),
+        persona_id: persona.id.clone(),
+        mux_handle: None,
+        last_event_offset: 0,
+        status: StageAttemptStatus::Queued,
+        verdict: None,
+        started_at_ms: now_ms,
+        ended_at_ms: None,
+    };
+
+    let resolved_project = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store.persist_launch_intent(
+            &default_project,
+            &repo_record,
+            &req_record,
+            &run_record,
+            &attempt_record,
+        )?
+    };
+
+    // Resolve Pi trust from persisted project policy unless explicitly requested for a new project.
+    let effective_trust = resolved_project.trust_project_pi;
+    let stage_dir = state.stage_dir(&attempt_id)?;
+    let bundle_dir = state.work_root.join("bundles").join("m0-default");
+
+    let launch_cfg = StageLaunchConfig {
+        stage_run_id: attempt_id.clone(),
+        workspace: workspace.clone(),
+        bundle_dir: bundle_dir.to_string_lossy().into_owned(),
+        stage_dir: stage_dir.to_string_lossy().into_owned(),
+        session_id,
+        persona,
+        initial_prompt: req.prompt,
+        budget_cap_usd: None,
+        trust_project_pi: effective_trust,
+    };
+
+    let spawn_result: ApiResult<MuxHandle> = async {
+        let prepared = state
+            .harness
+            .prepare_env(state.transport.as_ref(), &launch_cfg, "")
+            .await?;
+        let session_label = format!("factory-{short_id}");
+        let window_label = format!("{stage_id}-1");
+        let spawn_spec = state.harness.build_spawn_spec(
+            &launch_cfg,
+            &prepared,
+            &session_label,
+            &window_label,
+        )?;
+        let rex_session_id = state
+            .mux
+            .ensure_session(&session_label, &workspace.active_cwd)
+            .await?;
+        Ok(state.mux.spawn_block(&rex_session_id, spawn_spec).await?)
+    }
+    .await;
+
+    let mux_handle = match spawn_result {
+        Ok(handle) => handle,
+        Err(err) => {
+            let fail_ts = chrono::Utc::now().timestamp_millis();
+            if let Ok(store) = state.store.lock() {
+                attempt_record.status = StageAttemptStatus::Failed;
+                attempt_record.ended_at_ms = Some(fail_ts);
+                let _ = store.upsert_stage_attempt(&attempt_record);
+                let _ = store.update_run_status(&run_id, RunStatus::Failed, None, fail_ts);
+            }
+            return Err(err);
+        }
+    };
+
+    let started_ts = chrono::Utc::now().timestamp_millis();
+    {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        // P0-2: Atomically attach mux_handle and transition ONLY still-Queued attempts/runs.
+        store.finalize_stage_launch(&run_id, &attempt_id, &mux_handle, started_ts)?;
+    }
+
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "stage_launched".into(),
+        ts_ms: started_ts,
+    });
+
+    Ok(Json(LaunchStageResponse {
+        run_id,
+        attempt_id,
+        mux_handle,
+    }))
+}
+
+async fn post_steer_stage(
+    State(state): State<Arc<AppState>>,
+    Path(attempt_id): Path<String>,
+    Json(req): Json<SteerStageRequest>,
+) -> ApiResult<Json<CommandAck>> {
+    validate_safe_id(&attempt_id, "attempt_id")?;
+    let attempt = find_attempt(&state, &attempt_id)?;
+    if is_attempt_completed_or_terminal(&attempt) {
+        return Err(ApiError::Conflict(format!(
+            "cannot steer completed/terminal stage attempt `{attempt_id}` (status={:?}, verdict={:?})",
+            attempt.status, attempt.verdict
+        )));
+    }
+
+    let command = match req.mode {
+        SteerMode::Steer => {
+            let msg = req
+                .message
+                .filter(|m| !m.trim().is_empty())
+                .ok_or_else(|| ApiError::BadRequest("message is required for steer".into()))?;
+            HarnessCommand::Steer { message: msg }
+        }
+        SteerMode::FollowUp => {
+            let msg = req
+                .message
+                .filter(|m| !m.trim().is_empty())
+                .ok_or_else(|| ApiError::BadRequest("message is required for follow_up".into()))?;
+            HarnessCommand::FollowUp { message: msg }
+        }
+        SteerMode::Abort => HarnessCommand::Abort {
+            reason: req.message.unwrap_or_else(|| "operator_abort".into()),
+        },
+    };
+
+    if state.demo_mode {
+        state.broadcast(DaemonSseEvent::StateUpdated {
+            reason: "demo_steer".into(),
+            ts_ms: chrono::Utc::now().timestamp_millis(),
+        });
+        return Ok(Json(CommandAck { ok: true, seq: 1 }));
+    }
+
+    let handle = attempt
+        .mux_handle
+        .clone()
+        .ok_or_else(|| ApiError::BadRequest("stage attempt has no active mux handle".into()))?;
+
+    let seq = state
+        .dispatch_inbox_command(&attempt_id, &handle, command)
+        .await?;
+
+    Ok(Json(CommandAck { ok: true, seq }))
+}
+
+async fn post_handback_stage(
+    State(state): State<Arc<AppState>>,
+    Path(attempt_id): Path<String>,
+    Json(req): Json<HandbackRequest>,
+) -> ApiResult<Json<CommandAck>> {
+    validate_safe_id(&attempt_id, "attempt_id")?;
+    let mut attempt = find_attempt(&state, &attempt_id)?;
+    if attempt.status != StageAttemptStatus::PausedForTakeover {
+        return Err(ApiError::Conflict(format!(
+            "stage attempt `{attempt_id}` is not in PausedForTakeover (status={:?})",
+            attempt.status
+        )));
+    }
+
+    if state.demo_mode {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        {
+            let store = state
+                .store
+                .lock()
+                .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+            let has_pending = store
+                .list_gates(true)?
+                .into_iter()
+                .any(|g| g.run_id == attempt.run_id);
+            let next_att = if has_pending {
+                StageAttemptStatus::WaitingForHuman
+            } else {
+                StageAttemptStatus::Running
+            };
+            let next_run = if has_pending {
+                RunStatus::WaitingForHuman
+            } else {
+                RunStatus::Running
+            };
+            attempt.status = next_att;
+            store.upsert_stage_attempt(&attempt)?;
+            store.update_run_status(&attempt.run_id, next_run, None, now_ms)?;
+        }
+        state.broadcast(DaemonSseEvent::StateUpdated {
+            reason: "demo_handback".into(),
+            ts_ms: now_ms,
+        });
+        return Ok(Json(CommandAck { ok: true, seq: 1 }));
+    }
+
+    let handle = attempt
+        .mux_handle
+        .clone()
+        .ok_or_else(|| ApiError::BadRequest("stage attempt has no active mux handle".into()))?;
+
+    let seq = state
+        .dispatch_inbox_command(
+            &attempt_id,
+            &handle,
+            HarnessCommand::ResumeTakeover { note: req.note },
+        )
+        .await?;
+
+    Ok(Json(CommandAck { ok: true, seq }))
+}
+
+async fn post_focus_rex(
+    State(state): State<Arc<AppState>>,
+    Path(attempt_id): Path<String>,
+    body: Option<Json<FocusRexRequest>>,
+) -> ApiResult<Json<FocusOutcome>> {
+    validate_safe_id(&attempt_id, "attempt_id")?;
+    let attempt = find_attempt(&state, &attempt_id)?;
+    let handle = attempt
+        .mux_handle
+        .ok_or_else(|| ApiError::BadRequest("stage attempt has no Rex mux handle".into()))?;
+
+    if state.demo_mode {
+        return Ok(Json(FocusOutcome::ManualHint {
+            reason: "Demo mode does not connect to a live Rex client.".into(),
+            cli_command: format!("rex focus -s {} {}", handle.session_id, handle.block_id),
+        }));
+    }
+
+    let client_id = body.and_then(|Json(r)| r.client_id);
+    let outcome = state
+        .mux
+        .focus_client(client_id.as_deref(), &handle)
+        .await?;
+    Ok(Json(outcome))
+}
+
+async fn post_resolve_gate(
+    State(state): State<Arc<AppState>>,
+    Path(gate_id): Path<String>,
+    Json(req): Json<ResolveGateRequest>,
+) -> ApiResult<Json<ResolveGateResponse>> {
+    validate_safe_id(&gate_id, "gate_id")?;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    // Step 1: Durably persist the human decision (delivered_at_ms stays NULL until file write succeeds).
+    let (run_id, attempt_id) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let gate = store
+            .list_gates(false)?
+            .into_iter()
+            .find(|g| g.id == gate_id)
+            .ok_or_else(|| ApiError::NotFound(format!("gate `{gate_id}`")))?;
+        store.resolve_gate(&gate_id, &req.response, now_ms)?;
+        (gate.run_id, gate.attempt_id)
+    };
+
+    // Step 2: Deliver `.res.json` atomically in live mode, then mark delivered (P0-4).
+    // If file write fails, the resolution remains durable in SQLite with delivered_at_ms = NULL
+    // so startup / periodic `reconcile_undelivered_gates` repairs delivery automatically!
+    if !state.demo_mode {
+        let res_path = state.gate_response_path(&attempt_id, &gate_id)?;
+        let payload = serde_json::to_vec_pretty(&req.response)
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        state
+            .transport
+            .write_file_atomic(&res_path, &payload)
+            .await?;
+    }
+
+    {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store.mark_gate_delivered(&gate_id, now_ms)?;
+    }
+
+    state.broadcast(DaemonSseEvent::GateResolved {
+        run_id,
+        gate_id: gate_id.clone(),
+    });
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "gate_resolved".into(),
+        ts_ms: now_ms,
+    });
+
+    Ok(Json(ResolveGateResponse {
+        ok: true,
+        gate_id,
+        delivered: true,
+    }))
+}
+
+// ---- Global Local Feedback Endpoints ----
+
+async fn get_feedback(State(state): State<Arc<AppState>>) -> ApiResult<Json<Vec<FeedbackItem>>> {
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+    Ok(Json(store.list_feedback()?))
+}
+
+async fn post_feedback(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateFeedbackRequest>,
+) -> ApiResult<Json<FeedbackItem>> {
+    if req.title.trim().is_empty() {
+        return Err(ApiError::BadRequest(
+            "feedback title must not be empty".into(),
+        ));
+    }
+    let item = FeedbackItem {
+        id: format!("fb-{}", &Uuid::new_v4().simple().to_string()[..8]),
+        kind: req.kind,
+        title: req.title.trim().to_string(),
+        notes: req.notes.trim().to_string(),
+        route: req.route,
+        project_id: req.project_id,
+        run_id: req.run_id,
+        stage_id: req.stage_id,
+        screenshot_path: req.screenshot_path,
+        status: FeedbackStatus::New,
+        created_at_ms: chrono::Utc::now().timestamp_millis(),
+    };
+    {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store.insert_feedback(&item)?;
+    }
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "feedback_created".into(),
+        ts_ms: item.created_at_ms,
+    });
+    Ok(Json(item))
+}
+
+async fn patch_feedback_status(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateFeedbackStatusRequest>,
+) -> ApiResult<Json<UpdateFeedbackStatusResponse>> {
+    validate_safe_id(&id, "feedback_id")?;
+    {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store.update_feedback_status(&id, req.status)?;
+    }
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "feedback_updated".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    Ok(Json(UpdateFeedbackStatusResponse { ok: true, id }))
+}
+
+async fn get_feedback_markdown(State(state): State<Arc<AppState>>) -> ApiResult<Response> {
+    let md = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store.export_feedback_markdown()?
+    };
+    Ok(([(header::CONTENT_TYPE, "text/markdown; charset=utf-8")], md).into_response())
+}
+
+fn find_attempt(state: &AppState, attempt_id: &str) -> ApiResult<StageAttempt> {
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+    store
+        .list_stage_attempts(None)?
+        .into_iter()
+        .find(|a| a.id == attempt_id)
+        .ok_or_else(|| ApiError::NotFound(format!("stage attempt `{attempt_id}`")))
+}
+
+fn slugify(input: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in input.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "item".to_string()
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}

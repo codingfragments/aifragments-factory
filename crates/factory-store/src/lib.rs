@@ -10,7 +10,20 @@ use rusqlite::{
 
 pub use error::{StoreError, StoreResult};
 
-const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("../migrations/0001_initial.sql"))];
+/// Atomic attempt + run lifecycle transition persisted inside `ingest_stage_events_with_transition`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventLifecycleTransition {
+    pub attempt_status: StageAttemptStatus,
+    pub verdict: Option<StageVerdict>,
+    pub ended_at_ms: Option<i64>,
+    pub run_status: RunStatus,
+    pub updated_at_ms: i64,
+}
+
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, include_str!("../migrations/0001_initial.sql")),
+    (2, include_str!("../migrations/0002_gate_delivery.sql")),
+];
 
 /// Maximum result count accepted by `search_memory` (prevents signed `i64` overflow to `-1`).
 pub const MAX_MEMORY_SEARCH_LIMIT: usize = 200;
@@ -496,6 +509,27 @@ impl FactoryStore {
         consumed_bytes: u64,
         events: &[HarnessEvent],
     ) -> StoreResult<u64> {
+        self.ingest_stage_events_with_transition(
+            run_id,
+            attempt_id,
+            expected_offset,
+            consumed_bytes,
+            events,
+            None,
+        )
+    }
+
+    /// Atomically persist telemetry events, advance `last_event_offset`, AND apply any
+    /// derived attempt + run lifecycle transition in a single `IMMEDIATE` transaction (P0-3).
+    pub fn ingest_stage_events_with_transition(
+        &self,
+        run_id: &str,
+        attempt_id: &str,
+        expected_offset: u64,
+        consumed_bytes: u64,
+        events: &[HarnessEvent],
+        transition: Option<EventLifecycleTransition>,
+    ) -> StoreResult<u64> {
         if !events.is_empty() && consumed_bytes == 0 {
             return Err(StoreError::ZeroByteEventBatch {
                 event_count: events.len(),
@@ -575,7 +609,307 @@ impl FactoryStore {
                 });
             }
 
+            if let Some(tr) = transition {
+                let att_status_s = encode_enum(&tr.attempt_status)?;
+                let verdict_s = tr.verdict.as_ref().map(encode_enum).transpose()?;
+                let run_status_s = encode_enum(&tr.run_status)?;
+                tx.execute(
+                    "UPDATE stage_attempts
+                     SET status = ?1, verdict = COALESCE(?2, verdict), ended_at_ms = COALESCE(?3, ended_at_ms)
+                     WHERE id = ?4 AND run_id = ?5",
+                    params![att_status_s, verdict_s, tr.ended_at_ms, attempt_id, run_id],
+                )?;
+                tx.execute(
+                    "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                    params![run_status_s, tr.updated_at_ms, run_id],
+                )?;
+            }
+
             Ok(next_offset)
+        })
+    }
+
+    /// Atomically register an incoming gate request AND transition attempt/run to
+    /// `WaitingForHuman` if newly created and not under `PausedForTakeover` or terminal (P0-3).
+    /// Returns `(record, was_newly_inserted)`.
+    pub fn register_gate_and_transition(
+        &self,
+        gate: &GateRecord,
+        now_ms: i64,
+    ) -> StoreResult<(GateRecord, bool)> {
+        self.with_write_tx(|tx| {
+            let existed: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM gates WHERE id = ?1",
+                    params![gate.id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let record = self.register_gate_request(gate)?;
+            let newly_inserted = existed.is_none();
+
+            if newly_inserted && record.status == GateStatus::Pending {
+                let current_att_status_s: String = tx.query_row(
+                    "SELECT status FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
+                    params![record.attempt_id, record.run_id],
+                    |row| row.get(0),
+                )?;
+                let current_att_status: StageAttemptStatus =
+                    decode_enum("stage_attempts.status", &current_att_status_s)?;
+                if matches!(
+                    current_att_status,
+                    StageAttemptStatus::Queued
+                        | StageAttemptStatus::Running
+                        | StageAttemptStatus::WaitingForHuman
+                ) {
+                    let wait_att = encode_enum(&StageAttemptStatus::WaitingForHuman)?;
+                    let wait_run = encode_enum(&RunStatus::WaitingForHuman)?;
+                    tx.execute(
+                        "UPDATE stage_attempts SET status = ?1 WHERE id = ?2 AND run_id = ?3",
+                        params![wait_att, record.attempt_id, record.run_id],
+                    )?;
+                    tx.execute(
+                        "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                        params![wait_run, now_ms, record.run_id],
+                    )?;
+                }
+            }
+
+            Ok((record, newly_inserted))
+        })
+    }
+
+    /// Mark a resolved gate as durably delivered to its worker `.res.json` file, and
+    /// transition attempt/run from `WaitingForHuman` -> `Running` ONLY when no other
+    /// pending or undelivered gates remain on that run (P0-4).
+    pub fn mark_gate_delivered(&self, gate_id: &str, delivered_at_ms: i64) -> StoreResult<()> {
+        self.with_write_tx(|tx| {
+            let row: Option<(String, String, String)> = tx
+                .query_row(
+                    "SELECT run_id, attempt_id, status FROM gates WHERE id = ?1",
+                    params![gate_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((run_id, attempt_id, status_s)) = row else {
+                return Err(StoreError::NotFound {
+                    entity: "gate",
+                    id: gate_id.to_string(),
+                });
+            };
+            let status: GateStatus = decode_enum("gates.status", &status_s)?;
+            if status != GateStatus::Resolved {
+                return Err(StoreError::GateConflict {
+                    gate_id: gate_id.to_string(),
+                    reason: "only resolved gates can be marked delivered".into(),
+                });
+            }
+
+            tx.execute(
+                "UPDATE gates SET delivered_at_ms = COALESCE(delivered_at_ms, ?1) WHERE id = ?2",
+                params![delivered_at_ms, gate_id],
+            )?;
+
+            let remaining: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM gates
+                 WHERE run_id = ?1 AND (status = 'pending' OR (status = 'resolved' AND delivered_at_ms IS NULL))",
+                params![run_id],
+                |r| r.get(0),
+            )?;
+
+            if remaining == 0 {
+                let att_status_s: String = tx.query_row(
+                    "SELECT status FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
+                    params![attempt_id, run_id],
+                    |r| r.get(0),
+                )?;
+                let att_status: StageAttemptStatus =
+                    decode_enum("stage_attempts.status", &att_status_s)?;
+                if att_status == StageAttemptStatus::WaitingForHuman {
+                    let running_att = encode_enum(&StageAttemptStatus::Running)?;
+                    let running_run = encode_enum(&RunStatus::Running)?;
+                    tx.execute(
+                        "UPDATE stage_attempts SET status = ?1 WHERE id = ?2 AND run_id = ?3",
+                        params![running_att, attempt_id, run_id],
+                    )?;
+                    tx.execute(
+                        "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                        params![running_run, delivered_at_ms, run_id],
+                    )?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// List resolved gates whose `.res.json` file has not yet been confirmed delivered (P0-4).
+    pub fn list_undelivered_resolved_gates(&self) -> StoreResult<Vec<GateRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, run_id, attempt_id, gate_type, status, request_json, response_json, created_at_ms, resolved_at_ms
+             FROM gates
+             WHERE status = 'resolved' AND delivered_at_ms IS NULL
+             ORDER BY resolved_at_ms ASC, id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let gate_type_s: String = row.get(3)?;
+            let status_s: String = row.get(4)?;
+            let req_s: String = row.get(5)?;
+            let res_s: Option<String> = row.get(6)?;
+            out.push(GateRecord {
+                id: row.get(0)?,
+                run_id: row.get(1)?,
+                attempt_id: row.get(2)?,
+                gate_type: decode_enum("gates.gate_type", &gate_type_s)?,
+                status: decode_enum("gates.status", &status_s)?,
+                request: serde_json::from_str(&req_s)?,
+                response: res_s.map(|s| serde_json::from_str(&s)).transpose()?,
+                created_at_ms: row.get(7)?,
+                resolved_at_ms: row.get(8)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Atomically attach `mux_handle` after spawn completes and transition `Queued` -> `Running`
+    /// WITHOUT overwriting any lifecycle transition (e.g. `PausedForTakeover` or terminal verdict)
+    /// already ingested by the watcher while spawn was in flight (P0-2).
+    pub fn finalize_stage_launch(
+        &self,
+        run_id: &str,
+        attempt_id: &str,
+        mux_handle: &MuxHandle,
+        started_at_ms: i64,
+    ) -> StoreResult<()> {
+        let mux_json = serde_json::to_string(mux_handle)?;
+        let running_att = encode_enum(&StageAttemptStatus::Running)?;
+        let running_run = encode_enum(&RunStatus::Running)?;
+        self.with_write_tx(|tx| {
+            let affected = tx.execute(
+                "UPDATE stage_attempts
+                 SET mux_handle_json = ?1,
+                     status = CASE WHEN status = 'queued' THEN ?2 ELSE status END
+                 WHERE id = ?3 AND run_id = ?4",
+                params![mux_json, running_att, attempt_id, run_id],
+            )?;
+            if affected == 0 {
+                return Err(StoreError::NotFound {
+                    entity: "stage_attempt",
+                    id: format!("{run_id}/{attempt_id}"),
+                });
+            }
+            tx.execute(
+                "UPDATE runs
+                 SET status = CASE WHEN status = 'queued' THEN ?1 ELSE status END,
+                     updated_at_ms = ?2
+                 WHERE id = ?3",
+                params![running_run, started_at_ms, run_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Return all gate IDs for `run_id` that are either still `pending` or `resolved`
+    /// awaiting `.res.json` delivery (P1-3).
+    pub fn list_outstanding_gate_ids(&self, run_id: &str) -> StoreResult<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM gates
+             WHERE run_id = ?1
+               AND (status = 'pending' OR (status = 'resolved' AND delivered_at_ms IS NULL))
+             ORDER BY created_at_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![run_id], |row| row.get(0))?;
+        collect_rows(rows)
+    }
+
+    /// List persisted telemetry events for a single stage attempt (ordered chronologically).
+    pub fn list_attempt_telemetry_events(
+        &self,
+        attempt_id: &str,
+    ) -> StoreResult<Vec<HarnessEvent>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT event_json FROM telemetry_events WHERE attempt_id = ?1 ORDER BY ts_ms ASC, id ASC",
+        )?;
+        let mut rows = stmt.query(params![attempt_id])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let raw: String = row.get(0)?;
+            out.push(serde_json::from_str(&raw)?);
+        }
+        Ok(out)
+    }
+
+    /// Atomically persist a pre-spawn launch intent (`Project` if new, `Repository` if new,
+    /// `Requirement`, `Run`, `StageAttempt`) in ONE `IMMEDIATE` transaction without overwriting
+    /// existing project policy or conflicting repository paths (P1-6 & P1-8).
+    pub fn persist_launch_intent(
+        &self,
+        default_project: &Project,
+        repo: &Repository,
+        requirement: &Requirement,
+        run: &Run,
+        attempt: &StageAttempt,
+    ) -> StoreResult<Project> {
+        run.workspace.validate()?;
+        self.with_write_tx(|tx| {
+            let existing_proj: Option<Project> = tx
+                .query_row(
+                    "SELECT id, slug, name, workflow_id, memory_root, trust_project_pi, strict_arch_blocking, created_at_ms
+                     FROM projects WHERE slug = ?1",
+                    params![default_project.slug],
+                    |row| {
+                        Ok(Project {
+                            id: row.get(0)?,
+                            slug: row.get(1)?,
+                            name: row.get(2)?,
+                            workflow_id: row.get(3)?,
+                            memory_root: row.get(4)?,
+                            trust_project_pi: row.get::<_, i64>(5)? != 0,
+                            strict_arch_blocking: row.get::<_, i64>(6)? != 0,
+                            created_at_ms: row.get(7)?,
+                        })
+                    },
+                )
+                .optional()?;
+
+            let project = match existing_proj {
+                Some(p) => p,
+                None => {
+                    self.upsert_project(default_project)?;
+                    default_project.clone()
+                }
+            };
+
+            let existing_repo_path: Option<String> = tx
+                .query_row(
+                    "SELECT local_path FROM repositories WHERE id = ?1",
+                    params![repo.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(prev_path) = existing_repo_path {
+                if prev_path != repo.local_path {
+                    return Err(StoreError::GateConflict {
+                        gate_id: repo.id.clone(),
+                        reason: format!(
+                            "repository `{}` already registered at `{prev_path}`",
+                            repo.id
+                        ),
+                    });
+                }
+            } else {
+                let mut repo_owned = repo.clone();
+                repo_owned.project_id = project.id.clone();
+                self.upsert_repository(&repo_owned)?;
+            }
+
+            let mut req_owned = requirement.clone();
+            req_owned.project_id = project.id.clone();
+            self.upsert_requirement(&req_owned)?;
+            self.upsert_run(run)?;
+            self.upsert_stage_attempt(attempt)?;
+            Ok(project)
         })
     }
 
