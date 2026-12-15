@@ -14,7 +14,9 @@ axum.workspace = true
 chrono.workspace = true
 clap.workspace = true
 factory-domain = { path = "../factory-domain" }
+factory-engine = { path = "../factory-engine" }
 factory-harness = { path = "../factory-harness" }
+factory-memory = { path = "../factory-memory" }
 factory-mux = { path = "../factory-mux" }
 factory-store = { path = "../factory-store" }
 factory-transport = { path = "../factory-transport" }

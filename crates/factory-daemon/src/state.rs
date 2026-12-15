@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use factory_domain::*;
+use factory_engine::FactoryEngine;
 use factory_harness::{HarnessAdapter, PiHarnessAdapter};
+use factory_memory::MemoryRepository;
 use factory_mux::MultiplexerAdapter;
 use factory_store::FactoryStore;
 use factory_transport::NodeTransport;
@@ -17,12 +19,14 @@ pub struct AppState {
     pub transport: Arc<dyn NodeTransport>,
     pub mux: Arc<dyn MultiplexerAdapter>,
     pub harness: Arc<PiHarnessAdapter>,
+    pub engine: Arc<FactoryEngine>,
     pub events_tx: broadcast::Sender<DaemonSseEvent>,
     pub shutdown_tx: watch::Sender<bool>,
     pub work_root: PathBuf,
     pub demo_mode: bool,
     inbox_seqs: Mutex<BTreeMap<String, u64>>,
     attempt_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
+    run_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
 }
 
 impl AppState {
@@ -36,18 +40,57 @@ impl AppState {
     ) -> Arc<Self> {
         let (events_tx, _) = broadcast::channel(512);
         let (shutdown_tx, _) = watch::channel(false);
+        let engine = Arc::new(FactoryEngine::new(
+            transport.clone(),
+            mux.clone(),
+            harness.clone(),
+            work_root.clone(),
+            None,
+        ));
         Arc::new(Self {
             store: Arc::new(Mutex::new(store)),
             transport,
             mux,
             harness,
+            engine,
             events_tx,
             shutdown_tx,
             work_root,
             demo_mode,
             inbox_seqs: Mutex::new(BTreeMap::new()),
             attempt_locks: Mutex::new(BTreeMap::new()),
+            run_locks: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    /// Per-run async lock serializing DAG advancement & gate progression for `run_id`.
+    pub fn run_lock(&self, run_id: &str) -> ApiResult<Arc<AsyncMutex<()>>> {
+        let mut locks = self
+            .run_locks
+            .lock()
+            .map_err(|_| ApiError::Internal("run_locks mutex poisoned".into()))?;
+        Ok(locks
+            .entry(run_id.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone())
+    }
+
+    /// Scan a Git-backed Layers 0–2 memory directory and upsert its docs into SQLite FTS5.
+    pub fn sync_memory_root_to_store(&self, memory_root: &std::path::Path) -> ApiResult<usize> {
+        if !memory_root.exists() {
+            return Ok(0);
+        }
+        let repo = MemoryRepository::open(memory_root)?;
+        let docs = repo.scan_all()?;
+        let count = docs.len();
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        for doc in &docs {
+            store.upsert_memory_doc(doc)?;
+        }
+        Ok(count)
     }
 
     pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
@@ -265,8 +308,14 @@ impl AppState {
         }
 
         if store.list_personas()?.is_empty() {
-            store.upsert_persona(&default_live_persona())?;
+            for persona in default_live_personas() {
+                store.upsert_persona(&persona)?;
+            }
         }
+
+        drop(store);
+        let default_mem_dir = self.work_root.join("memory");
+        let _ = self.sync_memory_root_to_store(&default_mem_dir);
 
         Ok(())
     }
@@ -349,28 +398,78 @@ fn default_builtin_plugins() -> Vec<PluginRecord> {
     ]
 }
 
-fn default_live_persona() -> ResolvedPersona {
-    ResolvedPersona {
-        id: "staff-engineer".into(),
-        name: "Staff Engineer".into(),
-        role: "General-purpose single-stage walking skeleton persona".into(),
-        system_instructions: "Inspect the repository carefully, propose or execute the requested change cleanly, and call `factory_complete_stage` when done.".into(),
-        models: vec![
-            ModelSpec {
-                provider: "anthropic".into(),
-                id: "claude-sonnet-4-6".into(),
-                thinking: ThinkingLevel::Medium,
-            },
-            ModelSpec {
-                provider: "openai".into(),
-                id: "gpt-6.3-astra".into(),
-                thinking: ThinkingLevel::Medium,
-            },
-        ],
-        max_transient_errors_before_failover: 2,
-        stage_budget_cap_usd: None,
-        skills: vec![],
-        extensions: vec!["factory-bridge.ts".into()],
-        mcp_allowlist: McpAllowlist::default(),
-    }
+fn default_live_personas() -> Vec<ResolvedPersona> {
+    let make = |id: &str,
+                name: &str,
+                role: &str,
+                instructions: &str,
+                primary: (&str, &str, ThinkingLevel)| {
+        ResolvedPersona {
+            id: id.into(),
+            name: name.into(),
+            role: role.into(),
+            system_instructions: instructions.into(),
+            models: vec![
+                ModelSpec {
+                    provider: primary.0.into(),
+                    id: primary.1.into(),
+                    thinking: primary.2,
+                },
+                ModelSpec {
+                    provider: "openai".into(),
+                    id: "gpt-6.3-astra".into(),
+                    thinking: ThinkingLevel::Medium,
+                },
+            ],
+            max_transient_errors_before_failover: 2,
+            stage_budget_cap_usd: None,
+            skills: vec![],
+            extensions: vec!["factory-bridge.ts".into()],
+            mcp_allowlist: McpAllowlist::default(),
+        }
+    };
+    vec![
+        make(
+            "staff-explorer",
+            "Staff Explorer",
+            "Discover affected code paths, ADRs, and constraints",
+            "Inspect affected repositories, ask clarifying questions via factory_ask, emit discovery.md, and call factory_complete_stage.",
+            ("anthropic", "claude-sonnet-4-6", ThinkingLevel::Medium),
+        ),
+        make(
+            "staff-architect",
+            "Staff Architect",
+            "Draft minimal, boundary-safe implementation plans and interactive briefings",
+            "Produce plan.md, stress-test ambiguities via factory_brief/factory_grill, and call factory_complete_stage.",
+            ("anthropic", "claude-opus-4-6", ThinkingLevel::High),
+        ),
+        make(
+            "careful-implementer",
+            "Careful Implementer",
+            "Execute approved plans cleanly with targeted tests",
+            "Implement the approved plan in the isolated worktree, verify builds/tests, and call factory_complete_stage.",
+            ("anthropic", "claude-sonnet-4-6", ThinkingLevel::High),
+        ),
+        make(
+            "test-verifier",
+            "Test Verifier",
+            "Run unit and integration tests and emit test-report.json",
+            "Run repository test suites, emit test-report.json, and call factory_complete_stage with pass or backtrack_implement.",
+            ("anthropic", "claude-sonnet-4-6", ThinkingLevel::Medium),
+        ),
+        make(
+            "adversarial-reviewer",
+            "Adversarial Reviewer",
+            "Code review, Cross-Architecture check, and Living-Docs sync",
+            "Review diffs, emit review.md / arch-check.json / docs-diff.md / memory-proposals.json, and call factory_complete_stage.",
+            ("openai", "gpt-6.3-astra", ThinkingLevel::High),
+        ),
+        make(
+            "release-operator",
+            "Release Operator",
+            "Prepare clean PRs in topological merge order",
+            "Verify git status/commits, prepare PR metadata in pr-result.json, and call factory_complete_stage.",
+            ("anthropic", "claude-sonnet-4-6", ThinkingLevel::Medium),
+        ),
+    ]
 }

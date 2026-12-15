@@ -18,6 +18,63 @@
 	let prompt = $state('');
 	let launching = $state(false);
 
+	// M1a: Full 6-stage isolated-worktree Requirement launcher
+	let newReqOpen = $state(false);
+	let selectedProjectId = $state('');
+	let selectedRepoIds = $state<string[]>([]);
+	let newReqTitle = $state('');
+	let newReqDescription = $state('');
+	let startingReq = $state(false);
+
+	const projectRepos = $derived(
+		missionStore.snapshot.repositories.filter((r) => r.project_id === selectedProjectId)
+	);
+
+	function openNewRequirementModal() {
+		const firstProj = missionStore.snapshot.projects[0];
+		selectedProjectId = firstProj?.id ?? '';
+		selectedRepoIds = missionStore.snapshot.repositories
+			.filter((r) => r.project_id === selectedProjectId)
+			.map((r) => r.id);
+		newReqOpen = true;
+	}
+
+	function selectProjectForReq(projectId: string) {
+		selectedProjectId = projectId;
+		selectedRepoIds = missionStore.snapshot.repositories
+			.filter((r) => r.project_id === projectId)
+			.map((r) => r.id);
+	}
+
+	function toggleRepoSelection(repoId: string) {
+		selectedRepoIds = selectedRepoIds.includes(repoId)
+			? selectedRepoIds.filter((id) => id !== repoId)
+			: [...selectedRepoIds, repoId];
+	}
+
+	async function handleStartRequirement(e: SubmitEvent) {
+		e.preventDefault();
+		if (!selectedProjectId || selectedRepoIds.length === 0) return;
+		startingReq = true;
+		try {
+			const runId = await missionStore.startRequirement({
+				project_id: selectedProjectId,
+				title: newReqTitle,
+				description: newReqDescription,
+				target_repo_ids: selectedRepoIds,
+				workflow_yaml: null
+			});
+			if (runId) {
+				newReqOpen = false;
+				newReqTitle = '';
+				newReqDescription = '';
+				await goto(`/runs/${runId}`);
+			}
+		} finally {
+			startingReq = false;
+		}
+	}
+
 	async function handleLaunch(e: SubmitEvent) {
 		e.preventDefault();
 		launching = true;
@@ -54,13 +111,22 @@
 			</p>
 		</div>
 
-		<button
-			type="button"
-			onclick={() => (launchOpen = true)}
-			class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3.5 py-2 text-xs font-semibold text-ctp-action-primary-text shadow transition cursor-pointer"
-		>
-			+ Launch Live Pi Stage
-		</button>
+		<div class="flex items-center gap-2">
+			<button
+				type="button"
+				onclick={() => (launchOpen = true)}
+				class="rounded-md border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-3 py-2 text-xs font-medium text-ctp-text transition cursor-pointer"
+			>
+				Quick Single Stage
+			</button>
+			<button
+				type="button"
+				onclick={openNewRequirementModal}
+				class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3.5 py-2 text-xs font-semibold text-ctp-action-primary-text shadow transition cursor-pointer"
+			>
+				+ New Requirement (6-Stage DAG)
+			</button>
+		</div>
 	</div>
 
 	{#each swimlanes as lane (lane.project.id)}
@@ -167,6 +233,102 @@
 		</section>
 	{/each}
 </div>
+
+{#if newReqOpen}
+	<div class="fixed inset-0 z-50 flex items-center justify-center bg-ctp-crust/80 backdrop-blur-xs p-4">
+		<div class="w-full max-w-lg rounded-xl border border-ctp-surface1 bg-ctp-mantle shadow-2xl">
+			<div class="px-5 py-4 border-b border-ctp-surface0 flex items-center justify-between">
+				<div>
+					<h2 class="text-sm font-semibold text-ctp-text">Start New Requirement (6-Stage DAG)</h2>
+					<p class="text-xs text-ctp-subtext0">
+						Creates isolated git worktrees (<code class="font-mono">factory/&lt;slug&gt;</code>) and runs
+						Discover → Plan → Implement → Test → Review/Arch/Docs → PR/Deploy.
+					</p>
+				</div>
+				<button
+					type="button"
+					onclick={() => (newReqOpen = false)}
+					class="text-ctp-subtext0 hover:text-ctp-text cursor-pointer"
+				>
+					✕
+				</button>
+			</div>
+
+			<form onsubmit={handleStartRequirement} class="p-5 space-y-3 text-xs">
+				<label class="space-y-1 block">
+					<span class="text-ctp-subtext0">Project</span>
+					<select
+						value={selectedProjectId}
+						onchange={(e) => selectProjectForReq((e.currentTarget as HTMLSelectElement).value)}
+						class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-ctp-text"
+					>
+						{#each missionStore.snapshot.projects as proj (proj.id)}
+							<option value={proj.id}>{proj.name} ({proj.slug})</option>
+						{/each}
+					</select>
+				</label>
+
+				<div class="space-y-1.5">
+					<span class="text-ctp-subtext0 block">Target Repositories (1..N isolated worktrees)</span>
+					<div class="grid sm:grid-cols-2 gap-1.5">
+						{#each projectRepos as repo (repo.id)}
+							{@const checked = selectedRepoIds.includes(repo.id)}
+							<button
+								type="button"
+								onclick={() => toggleRepoSelection(repo.id)}
+								class="text-left rounded-md border px-2.5 py-2 transition cursor-pointer {checked
+									? 'border-ctp-lavender bg-ctp-lavender/18 text-ctp-text'
+									: 'border-ctp-surface1 bg-ctp-base text-ctp-subtext0'}"
+							>
+								<div class="font-mono font-medium">{checked ? '☑' : '☐'} {repo.slug}</div>
+								<div class="text-[10px] text-ctp-overlay1 truncate">{repo.local_path}</div>
+							</button>
+						{/each}
+					</div>
+				</div>
+
+				<label class="space-y-1 block">
+					<span class="text-ctp-subtext0">Requirement Title</span>
+					<input
+						type="text"
+						bind:value={newReqTitle}
+						placeholder="Add idempotency keys across API, SDK, and Web"
+						required
+						class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-ctp-text"
+					/>
+				</label>
+
+				<label class="space-y-1 block">
+					<span class="text-ctp-subtext0">Requirement Description</span>
+					<textarea
+						bind:value={newReqDescription}
+						rows="4"
+						placeholder="Describe scope, acceptance criteria, and any architectural constraints..."
+						required
+						class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-ctp-text"
+					></textarea>
+				</label>
+
+				<div class="flex justify-end gap-2 pt-2">
+					<button
+						type="button"
+						onclick={() => (newReqOpen = false)}
+						class="rounded-md border border-ctp-surface1 px-3 py-1.5 text-ctp-subtext1 hover:bg-ctp-surface0 cursor-pointer"
+					>
+						Cancel
+					</button>
+					<button
+						type="submit"
+						disabled={startingReq || selectedRepoIds.length === 0}
+						class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover disabled:opacity-40 px-4 py-1.5 font-semibold text-ctp-action-primary-text cursor-pointer"
+					>
+						{startingReq ? 'Preparing Worktrees...' : 'Start 6-Stage Pipeline'}
+					</button>
+				</div>
+			</form>
+		</div>
+	</div>
+{/if}
 
 {#if launchOpen}
 	<div class="fixed inset-0 z-50 flex items-center justify-center bg-ctp-crust/80 backdrop-blur-xs p-4">

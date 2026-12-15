@@ -228,4 +228,25 @@ describe('FactoryMissionStore mode isolation, SSE reconnect resync & static gate
 		const returnedRunId = await launchPromise;
 		expect(returnedRunId).toBeNull();
 	});
+
+	it('M1a: loads static artifacts, filters memory search, and accepts/rejects memory proposals cleanly', async () => {
+		const store = new FactoryMissionStore();
+		store.enableStaticDemoMode();
+
+		const art = await store.loadArtifactContent('art-atlas-arch');
+		expect(art).not.toBeNull();
+		expect(art!.content).toContain('"advisory"');
+
+		const hits = await store.searchMemory('vendor neutral');
+		expect(hits).toHaveLength(1);
+		expect(hits[0].id).toBe('mem-proj-factory-arch');
+
+		const docCountBefore = store.snapshot.memory_docs.length;
+		const accepted = await store.acceptMemoryProposal('mp-atlas-idempotency');
+		expect(accepted).toBe(true);
+		expect(store.snapshot.memory_docs.length).toBe(docCountBefore + 1);
+		expect(
+			store.snapshot.memory_proposals.find((p) => p.id === 'mp-atlas-idempotency')?.status
+		).toBe('accepted');
+	});
 });

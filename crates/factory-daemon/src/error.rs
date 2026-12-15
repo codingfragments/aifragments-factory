@@ -1,7 +1,9 @@
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use factory_engine::EngineError;
 use factory_harness::HarnessError;
+use factory_memory::MemoryError;
 use factory_mux::MuxError;
 use factory_store::StoreError;
 use factory_transport::TransportError;
@@ -21,6 +23,12 @@ pub enum ApiError {
 
     #[error("store error: {0}")]
     Store(#[from] StoreError),
+
+    #[error("engine error: {0}")]
+    Engine(#[from] EngineError),
+
+    #[error("memory error: {0}")]
+    Memory(#[from] MemoryError),
 
     #[error("transport error: {0}")]
     Transport(#[from] TransportError),
@@ -63,6 +71,32 @@ impl IntoResponse for ApiError {
                 | StoreError::SearchLimitOutOfRange { .. },
             ) => (StatusCode::BAD_REQUEST, "invalid_input"),
             Self::Store(_) => (StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+            Self::Engine(EngineError::NotFound { .. }) => (StatusCode::NOT_FOUND, "not_found"),
+            Self::Engine(
+                EngineError::BundleIntegrityConflict { .. }
+                | EngineError::Store(
+                    StoreError::TransitionConflict(_)
+                    | StoreError::GateConflict { .. }
+                    | StoreError::GateAlreadyClosed { .. },
+                ),
+            ) => (StatusCode::CONFLICT, "conflict"),
+            Self::Engine(
+                EngineError::InvalidWorkflow { .. }
+                | EngineError::InvalidIdentifier { .. }
+                | EngineError::InvalidBundleResource { .. }
+                | EngineError::Workspace(_)
+                | EngineError::InvalidState(_),
+            ) => (StatusCode::BAD_REQUEST, "invalid_engine_input"),
+            Self::Engine(_) => (StatusCode::INTERNAL_SERVER_ERROR, "engine_error"),
+            Self::Memory(
+                MemoryError::UnsafePath { .. }
+                | MemoryError::SymlinkNotAllowed(_)
+                | MemoryError::InvalidPromotion { .. }
+                | MemoryError::FileTooLarge { .. }
+                | MemoryError::Yaml { .. }
+                | MemoryError::InvalidTopology { .. },
+            ) => (StatusCode::BAD_REQUEST, "invalid_memory_input"),
+            Self::Memory(_) => (StatusCode::INTERNAL_SERVER_ERROR, "memory_error"),
             Self::Harness(
                 HarnessError::Workspace(_)
                 | HarnessError::NoModelsConfigured(_)

@@ -986,4 +986,127 @@ mod tests {
         assert_eq!(stranded_att.status, StageAttemptStatus::NeedsIntervention);
         assert_eq!(snap.runs[0].status, RunStatus::NeedsIntervention);
     }
+
+    #[tokio::test]
+    async fn m1a_api_serves_artifact_content_memory_search_and_real_git_memory_promotion() {
+        // 1. Demo mode serves artifact content, FTS5 memory search, and proposal accept/reject
+        let (app, _state) = demo_app();
+        let art_resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/artifacts/art-atlas-arch/content")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(art_resp.status(), StatusCode::OK);
+        let art_body: ArtifactContentResponse = serde_json::from_slice(
+            &axum::body::to_bytes(art_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(art_body.content.contains("advisory"));
+
+        let search_resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/memory/search?q=vendor%20neutral")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(search_resp.status(), StatusCode::OK);
+        let search_body: MemorySearchResponse = serde_json::from_slice(
+            &axum::body::to_bytes(search_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!search_body.results.is_empty());
+
+        // 2. Live mode: accepting a MemoryProposal writes to disk atomically & re-indexes FTS5!
+        let tmp =
+            std::env::temp_dir().join(format!("factory-daemon-m1a-promo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mem_root = tmp.join("memory");
+        std::fs::create_dir_all(&mem_root).unwrap();
+
+        let store = FactoryStore::open_in_memory().unwrap();
+        demo::seed_demo(&store).unwrap();
+        store
+            .upsert_project(&Project {
+                id: "proj-atlas".into(),
+                slug: "atlas-commerce".into(),
+                name: "Atlas".into(),
+                workflow_id: "default-sdlc-v1".into(),
+                memory_root: mem_root.to_string_lossy().into_owned(),
+                trust_project_pi: false,
+                strict_arch_blocking: false,
+                created_at_ms: 1,
+            })
+            .unwrap();
+
+        let live_state = AppState::new(
+            store,
+            Arc::new(LocalTransport::local()),
+            Arc::new(RexAdapter::local()),
+            Arc::new(PiHarnessAdapter::new()),
+            tmp.join("work"),
+            false,
+        );
+        let live_app = build_app(live_state.clone());
+
+        let accept_resp = live_app
+            .clone()
+            .oneshot(
+                Request::post("/api/memory/proposals/mp-atlas-idempotency/accept")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(accept_resp.status(), StatusCode::OK);
+        let promoted_file = mem_root.join("projects/atlas-commerce/contracts.md");
+        assert!(promoted_file.exists());
+        assert!(
+            std::fs::read_to_string(&promoted_file)
+                .unwrap()
+                .contains("Idempotency-Key")
+        );
+
+        // Rejecting an already-accepted proposal MUST fail with 409 Conflict!
+        let conflict_reject = live_app
+            .clone()
+            .oneshot(
+                Request::post("/api/memory/proposals/mp-atlas-idempotency/reject")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conflict_reject.status(), StatusCode::CONFLICT);
+
+        // Immediately searchable via FTS5!
+        let fts_resp = live_app
+            .oneshot(
+                Request::get("/api/memory/search?q=UUIDv7")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fts_resp.status(), StatusCode::OK);
+        let fts_body: MemorySearchResponse = serde_json::from_slice(
+            &axum::body::to_bytes(fts_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fts_body.results.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

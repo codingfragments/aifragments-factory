@@ -1,18 +1,23 @@
 use std::path::Path as StdPath;
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::header;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use factory_domain::*;
+use factory_engine::StartRequirementInput;
 use factory_harness::HarnessAdapter;
+use factory_memory::{MemoryRepository, apply_memory_promotion};
+use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult};
 use crate::state::{AppState, is_attempt_completed_or_terminal, validate_safe_id};
+
+const MAX_ARTIFACT_READ_BYTES: usize = 256 * 1024;
 
 pub fn api_router(state: Arc<AppState>) -> Router {
     Router::new()
@@ -20,6 +25,18 @@ pub fn api_router(state: Arc<AppState>) -> Router {
         .route("/api/state", get(get_state))
         .route("/api/events", get(get_events_sse))
         .route("/api/runs/{run_id}/events", get(get_run_events))
+        .route("/api/projects", post(post_create_project))
+        .route("/api/requirements/start", post(post_start_requirement))
+        .route("/api/artifacts/{id}/content", get(get_artifact_content))
+        .route("/api/memory/search", get(get_memory_search))
+        .route(
+            "/api/memory/proposals/{id}/accept",
+            post(post_accept_memory_proposal),
+        )
+        .route(
+            "/api/memory/proposals/{id}/reject",
+            post(post_reject_memory_proposal),
+        )
         .route("/api/stages/launch", post(post_launch_stage))
         .route("/api/stages/{attempt_id}/steer", post(post_steer_stage))
         .route(
@@ -515,8 +532,7 @@ async fn post_resolve_gate(
     validate_safe_id(&gate_id, "gate_id")?;
     let now_ms = chrono::Utc::now().timestamp_millis();
 
-    // Step 1: Durably persist the human decision (delivered_at_ms stays NULL until file write succeeds).
-    let (run_id, attempt_id) = {
+    let (run_id, attempt_id, gate_type) = {
         let store = state
             .store
             .lock()
@@ -527,23 +543,26 @@ async fn post_resolve_gate(
             .find(|g| g.id == gate_id)
             .ok_or_else(|| ApiError::NotFound(format!("gate `{gate_id}`")))?;
         store.resolve_gate(&gate_id, &req.response, now_ms)?;
-        (gate.run_id, gate.attempt_id)
+        (gate.run_id, gate.attempt_id, gate.gate_type)
     };
 
-    // Step 2: Deliver `.res.json` atomically in live mode, then mark delivered (P0-4).
-    // If file write fails, the resolution remains durable in SQLite with delivered_at_ms = NULL
-    // so startup / periodic `reconcile_undelivered_gates` repairs delivery automatically!
-    if !state.demo_mode {
-        let res_path = state.gate_response_path(&attempt_id, &gate_id)?;
-        let payload = serde_json::to_vec_pretty(&req.response)
-            .map_err(|e| ApiError::Internal(e.to_string()))?;
-        state
-            .transport
-            .write_file_atomic(&res_path, &payload)
+    if gate_type == GateType::StageApproval && !state.demo_mode {
+        let run_lock = state.run_lock(&run_id)?;
+        let _guard = run_lock.lock().await;
+        let _ = state
+            .engine
+            .advance_after_stage_gate(&state.store, &run_id, &gate_id)
             .await?;
-    }
-
-    {
+    } else {
+        if !state.demo_mode {
+            let res_path = state.gate_response_path(&attempt_id, &gate_id)?;
+            let payload = serde_json::to_vec_pretty(&req.response)
+                .map_err(|e| ApiError::Internal(e.to_string()))?;
+            state
+                .transport
+                .write_file_atomic(&res_path, &payload)
+                .await?;
+        }
         let store = state
             .store
             .lock()
@@ -565,6 +584,423 @@ async fn post_resolve_gate(
         gate_id,
         delivered: true,
     }))
+}
+
+// ---- M1a Project, Requirement DAG, Artifact & Memory Endpoints ----
+
+async fn post_create_project(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateProjectRequest>,
+) -> ApiResult<Json<CreateProjectResponse>> {
+    if state.demo_mode {
+        return Err(ApiError::BadRequest(
+            "Creating projects is disabled in --demo mode.".into(),
+        ));
+    }
+    validate_safe_id(&req.slug, "slug")?;
+    if req.name.trim().is_empty() || req.repositories.is_empty() {
+        return Err(ApiError::BadRequest(
+            "project name and at least one repository are required".into(),
+        ));
+    }
+    for repo in &req.repositories {
+        validate_safe_id(&repo.slug, "repository.slug")?;
+        if !StdPath::new(&repo.local_path).is_absolute() {
+            return Err(ApiError::BadRequest(format!(
+                "repository `{}` local_path must be an absolute path",
+                repo.slug
+            )));
+        }
+        if repo.default_branch.trim().is_empty() {
+            return Err(ApiError::BadRequest(format!(
+                "repository `{}` default_branch must not be empty",
+                repo.slug
+            )));
+        }
+    }
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let project_id = format!("proj-{}", req.slug);
+    let memory_root = req
+        .memory_root
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            state
+                .work_root
+                .join("memory")
+                .to_string_lossy()
+                .into_owned()
+        });
+    if !StdPath::new(&memory_root).is_absolute() {
+        return Err(ApiError::BadRequest(
+            "memory_root must be an absolute path".into(),
+        ));
+    }
+
+    let project = Project {
+        id: project_id.clone(),
+        slug: req.slug.clone(),
+        name: req.name.trim().to_string(),
+        workflow_id: "default-sdlc-v1".into(),
+        memory_root: memory_root.clone(),
+        trust_project_pi: req.trust_project_pi,
+        strict_arch_blocking: req.strict_arch_blocking,
+        created_at_ms: now_ms,
+    };
+
+    let mut repositories = Vec::with_capacity(req.repositories.len());
+    for repo in req.repositories {
+        repositories.push(Repository {
+            id: format!("repo-{}-{}", req.slug, repo.slug),
+            project_id: project_id.clone(),
+            slug: repo.slug,
+            local_path: repo.local_path,
+            default_branch: repo.default_branch,
+            arch_role: if repo.arch_role.trim().is_empty() {
+                "workspace".into()
+            } else {
+                repo.arch_role.trim().to_string()
+            },
+        });
+    }
+
+    {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store.upsert_project(&project)?;
+        for repo in &repositories {
+            store.upsert_repository(repo)?;
+        }
+    }
+
+    let _ = state.sync_memory_root_to_store(StdPath::new(&memory_root));
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "project_created".into(),
+        ts_ms: now_ms,
+    });
+
+    Ok(Json(CreateProjectResponse {
+        project,
+        repositories,
+    }))
+}
+
+async fn post_start_requirement(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<StartRequirementRequest>,
+) -> ApiResult<Json<StartRequirementResponse>> {
+    if state.demo_mode {
+        return Err(ApiError::BadRequest(
+            "Starting live 6-stage requirements is disabled in --demo mode.".into(),
+        ));
+    }
+
+    let started = state
+        .engine
+        .start_requirement(
+            &state.store,
+            StartRequirementInput {
+                project_id: req.project_id,
+                title: req.title,
+                description: req.description,
+                target_repo_ids: req.target_repo_ids,
+                workflow_yaml: req.workflow_yaml,
+            },
+        )
+        .await?;
+
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "requirement_started".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+
+    Ok(Json(StartRequirementResponse {
+        requirement_id: started.requirement.id,
+        run_id: started.run.id,
+        attempt_id: started.initial_attempt.id,
+        bundle_hash: started.bundle_hash,
+        workspace: started.run.workspace,
+    }))
+}
+
+async fn get_artifact_content(
+    State(state): State<Arc<AppState>>,
+    Path(artifact_id): Path<String>,
+) -> ApiResult<Json<ArtifactContentResponse>> {
+    validate_safe_id(&artifact_id, "artifact_id")?;
+    let artifact = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store
+            .list_artifacts()?
+            .into_iter()
+            .find(|a| a.id == artifact_id)
+            .ok_or_else(|| ApiError::NotFound(format!("artifact `{artifact_id}`")))?
+    };
+
+    if state.demo_mode {
+        let content = demo_artifact_content(&artifact.id, &artifact.name);
+        return Ok(Json(ArtifactContentResponse {
+            artifact,
+            content,
+            truncated: false,
+        }));
+    }
+
+    if !artifact.rel_path.starts_with("artifacts/")
+        || artifact
+            .rel_path
+            .split(['/', '\\'])
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(ApiError::BadRequest(format!(
+            "artifact `{}` has unsafe relative path `{}`",
+            artifact.id, artifact.rel_path
+        )));
+    }
+    let stage_dir = state.stage_dir(&artifact.attempt_id)?;
+    let abs_path = stage_dir.join(&artifact.rel_path);
+    let (_, raw_bytes) = state.transport.read_from_offset(&abs_path, 0).await?;
+    if raw_bytes.is_empty() && !state.transport.path_exists(&abs_path).await? {
+        return Err(ApiError::NotFound(format!(
+            "artifact file `{}`",
+            artifact.rel_path
+        )));
+    }
+
+    let truncated = raw_bytes.len() > MAX_ARTIFACT_READ_BYTES;
+    let slice = if truncated {
+        &raw_bytes[..MAX_ARTIFACT_READ_BYTES]
+    } else {
+        &raw_bytes[..]
+    };
+    let content = String::from_utf8_lossy(slice).into_owned();
+
+    Ok(Json(ArtifactContentResponse {
+        artifact,
+        content,
+        truncated,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct MemorySearchQuery {
+    #[serde(default)]
+    q: String,
+    limit: Option<usize>,
+}
+
+async fn get_memory_search(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<MemorySearchQuery>,
+) -> ApiResult<Json<MemorySearchResponse>> {
+    let limit = params.limit.unwrap_or(20).clamp(1, 50);
+    let trimmed = params.q.trim();
+    let results = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        if trimmed.is_empty() {
+            store.list_memory_docs()?.into_iter().take(limit).collect()
+        } else {
+            let safe_query = build_safe_fts_query(trimmed);
+            if safe_query.is_empty() {
+                Vec::new()
+            } else {
+                store.search_memory(&safe_query, limit)?
+            }
+        }
+    };
+
+    Ok(Json(MemorySearchResponse {
+        query: trimmed.to_string(),
+        results,
+    }))
+}
+
+async fn post_accept_memory_proposal(
+    State(state): State<Arc<AppState>>,
+    Path(proposal_id): Path<String>,
+) -> ApiResult<Json<MemoryProposalDecisionResponse>> {
+    validate_safe_id(&proposal_id, "proposal_id")?;
+
+    let (proposal, project_memory_root, target_slug) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let proposal = store
+            .list_memory_proposals()?
+            .into_iter()
+            .find(|p| p.id == proposal_id)
+            .ok_or_else(|| ApiError::NotFound(format!("memory_proposal `{proposal_id}`")))?;
+        if proposal.status == MemoryProposalStatus::Rejected {
+            return Err(ApiError::Conflict(format!(
+                "memory proposal `{proposal_id}` was already rejected"
+            )));
+        }
+
+        let runs = store.list_runs()?;
+        let reqs = store.list_requirements()?;
+        let projects = store.list_projects()?;
+        let repos = store.list_repositories()?;
+
+        let project = runs
+            .iter()
+            .find(|r| r.id == proposal.run_id)
+            .and_then(|r| reqs.iter().find(|req| req.id == r.requirement_id))
+            .and_then(|req| projects.iter().find(|p| p.id == req.project_id))
+            .cloned();
+
+        let mem_root = project
+            .as_ref()
+            .map(|p| p.memory_root.clone())
+            .unwrap_or_else(|| {
+                state
+                    .work_root
+                    .join("memory")
+                    .to_string_lossy()
+                    .into_owned()
+            });
+
+        let slug = match proposal.target_layer {
+            MemoryLayer::Global => "global".to_string(),
+            MemoryLayer::Project => projects
+                .iter()
+                .find(|p| p.id == proposal.scope_id || p.slug == proposal.scope_id)
+                .map(|p| p.slug.clone())
+                .unwrap_or_else(|| proposal.scope_id.clone()),
+            MemoryLayer::Repository => repos
+                .iter()
+                .find(|r| r.id == proposal.scope_id || r.slug == proposal.scope_id)
+                .map(|r| r.slug.clone())
+                .unwrap_or_else(|| proposal.scope_id.clone()),
+            MemoryLayer::Run => {
+                return Err(ApiError::BadRequest(
+                    "Layer 3 (Run) memory cannot be promoted to Git Layers 0-2".into(),
+                ));
+            }
+        };
+
+        (proposal, mem_root, slug)
+    };
+
+    let mut accepted = proposal.clone();
+    accepted.status = MemoryProposalStatus::Accepted;
+
+    let updated_doc = if state.demo_mode {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let doc = MemoryDoc {
+            id: format!("mem-demo-{}", accepted.id),
+            layer: accepted.target_layer,
+            scope_id: accepted.scope_id.clone(),
+            rel_path: accepted.target_path.clone(),
+            title: accepted.target_path.clone(),
+            body: accepted.diff_markdown.clone(),
+            content_sha256: factory_memory::sha256_hex(accepted.diff_markdown.as_bytes()),
+            updated_at_ms: now_ms,
+        };
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store.set_memory_proposal_status(&proposal_id, MemoryProposalStatus::Accepted)?;
+        store.upsert_memory_doc(&doc)?;
+        Some(doc)
+    } else {
+        let mem_repo = MemoryRepository::open(&project_memory_root)?;
+        let doc = apply_memory_promotion(&mem_repo, &accepted, &target_slug)?;
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store.set_memory_proposal_status(&proposal_id, MemoryProposalStatus::Accepted)?;
+        store.upsert_memory_doc(&doc)?;
+        Some(doc)
+    };
+
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "memory_proposal_accepted".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+
+    Ok(Json(MemoryProposalDecisionResponse {
+        ok: true,
+        proposal_id,
+        status: MemoryProposalStatus::Accepted,
+        updated_doc,
+    }))
+}
+
+async fn post_reject_memory_proposal(
+    State(state): State<Arc<AppState>>,
+    Path(proposal_id): Path<String>,
+) -> ApiResult<Json<MemoryProposalDecisionResponse>> {
+    validate_safe_id(&proposal_id, "proposal_id")?;
+    {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let existing = store
+            .list_memory_proposals()?
+            .into_iter()
+            .find(|p| p.id == proposal_id)
+            .ok_or_else(|| ApiError::NotFound(format!("memory_proposal `{proposal_id}`")))?;
+        if existing.status == MemoryProposalStatus::Accepted {
+            return Err(ApiError::Conflict(format!(
+                "memory proposal `{proposal_id}` was already accepted"
+            )));
+        }
+        store.set_memory_proposal_status(&proposal_id, MemoryProposalStatus::Rejected)?;
+    }
+
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "memory_proposal_rejected".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+
+    Ok(Json(MemoryProposalDecisionResponse {
+        ok: true,
+        proposal_id,
+        status: MemoryProposalStatus::Rejected,
+        updated_doc: None,
+    }))
+}
+
+fn build_safe_fts_query(raw: &str) -> String {
+    raw.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|tok| !tok.is_empty())
+        .take(8)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn demo_artifact_content(artifact_id: &str, name: &str) -> String {
+    match artifact_id {
+        "art-atlas-arch" => serde_json::to_string_pretty(&ArchCheckReport {
+            verdict: ArchCheckVerdict::Warn,
+            violations: vec![ArchViolation {
+                severity: ArchViolationSeverity::Advisory,
+                origin: ArchViolationOrigin::LlmInferred,
+                rule_ref: "projects/atlas-commerce/contracts.md#idempotency".into(),
+                repo: "sdk".into(),
+                file: "src/checkout-client.ts".into(),
+                summary: "Retry helper reuses Idempotency-Key across 503 responses; consider documenting 24h TTL window in SDK README.".into(),
+                suggested_fix: "Add a short TTL note under SDK retry examples or accept as-is.".into(),
+            }],
+        })
+        .unwrap_or_default(),
+        "art-atlas-docs" => {
+            "# Living Documentation Diff\n\n- Updated `api/docs/checkout.md` with `Idempotency-Key` header specification.\n- Updated `sdk/readme.md` with automatic retry behavior.\n".into()
+        }
+        _ => format!("# Demo Artifact: {name}\n\nStatic preview content for `{artifact_id}`.\n"),
+    }
 }
 
 // ---- Global Local Feedback Endpoints ----

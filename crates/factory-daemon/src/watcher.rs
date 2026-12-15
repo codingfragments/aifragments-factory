@@ -326,17 +326,130 @@ pub async fn reconcile_stage_dir(
 
         if committed {
             ingested_count = batch.events.len();
-            for evt in batch.events {
+            let mut saw_stage_completed = false;
+            for evt in &batch.events {
+                if let HarnessEvent::ArtifactEmitted {
+                    name,
+                    rel_path,
+                    sha256,
+                    ts_ms,
+                } = evt
+                {
+                    let art_id = format!(
+                        "art-{}",
+                        &factory_memory::sha256_hex(
+                            format!("{}:{rel_path}:{sha256}", attempt.id).as_bytes()
+                        )[..16]
+                    );
+                    let mime_type = if name.ends_with(".json") {
+                        "application/json"
+                    } else {
+                        "text/markdown"
+                    };
+                    if let Ok(store) = state.store.lock() {
+                        let _ = store.upsert_artifact(&ArtifactRecord {
+                            id: art_id,
+                            attempt_id: attempt.id.clone(),
+                            name: name.clone(),
+                            sha256: sha256.clone(),
+                            rel_path: rel_path.clone(),
+                            mime_type: mime_type.into(),
+                            created_at_ms: *ts_ms,
+                        });
+                    }
+                }
+                if matches!(evt, HarnessEvent::StageCompleted { .. }) {
+                    saw_stage_completed = true;
+                }
                 state.broadcast(DaemonSseEvent::HarnessEvent {
                     run_id: attempt.run_id.clone(),
                     attempt_id: attempt.id.clone(),
-                    event: evt,
+                    event: evt.clone(),
                 });
             }
             state.broadcast(DaemonSseEvent::StateUpdated {
                 reason: "events_ingested".into(),
                 ts_ms: now_ms,
             });
+
+            // Auto-advance the 6-stage DAG cleanly when StageCompleted arrived and takeover is not active!
+            if saw_stage_completed
+                && attempt.status != StageAttemptStatus::PausedForTakeover
+                && let Ok(run_lock) = state.run_lock(&attempt.run_id)
+            {
+                let _guard = run_lock.lock().await;
+                let artifacts_dir = stage_dir.join("artifacts");
+                let llm_arch: Option<ArchCheckReport> = state
+                    .transport
+                    .read_from_offset(&artifacts_dir.join("arch-check.json"), 0)
+                    .await
+                    .ok()
+                    .and_then(|(_, b)| {
+                        if b.is_empty() {
+                            None
+                        } else {
+                            serde_json::from_slice(&b).ok()
+                        }
+                    });
+                let docs_diff: Option<String> = state
+                    .transport
+                    .read_from_offset(&artifacts_dir.join("docs-diff.md"), 0)
+                    .await
+                    .ok()
+                    .and_then(|(_, b)| {
+                        if b.is_empty() {
+                            None
+                        } else {
+                            String::from_utf8(b).ok()
+                        }
+                    });
+                let mem_props: Option<String> = state
+                    .transport
+                    .read_from_offset(&artifacts_dir.join("memory-proposals.json"), 0)
+                    .await
+                    .ok()
+                    .and_then(|(_, b)| {
+                        if b.is_empty() {
+                            None
+                        } else {
+                            String::from_utf8(b).ok()
+                        }
+                    });
+
+                match state
+                    .engine
+                    .advance_after_stage_completion(
+                        &state.store,
+                        &attempt.run_id,
+                        &attempt.id,
+                        llm_arch,
+                        docs_diff.as_deref(),
+                        mem_props.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(outcome) => {
+                        if let Some(gate) = outcome.opened_gate {
+                            state.broadcast(DaemonSseEvent::GatePending {
+                                run_id: gate.run_id,
+                                attempt_id: gate.attempt_id,
+                                gate_id: gate.id,
+                                gate_type: gate.gate_type,
+                            });
+                        }
+                        state.broadcast(DaemonSseEvent::StateUpdated {
+                            reason: "dag_stage_advanced".into(),
+                            ts_ms: chrono::Utc::now().timestamp_millis(),
+                        });
+                    }
+                    Err(err) => {
+                        debug!(
+                            "DAG auto-advance skipped or failed for {}/{}: {err}",
+                            attempt.run_id, attempt.id
+                        );
+                    }
+                }
+            }
         }
     }
 

@@ -1,8 +1,20 @@
 <script lang="ts">
+	import type { MemoryDoc } from '$lib/generated';
 	import { missionStore } from '$lib/store.svelte';
 
 	type HubTab = 'personas' | 'memory' | 'nodes' | 'plugins' | 'telemetry';
 	let activeTab = $state<HubTab>('personas');
+	let memoryQuery = $state('');
+	let memoryResults = $state<MemoryDoc[] | null>(null);
+
+	const displayedMemoryDocs = $derived(
+		memoryQuery.trim() && memoryResults !== null ? memoryResults : missionStore.snapshot.memory_docs
+	);
+
+	async function handleMemorySearch(e: SubmitEvent) {
+		e.preventDefault();
+		memoryResults = await missionStore.searchMemory(memoryQuery);
+	}
 </script>
 
 <div class="max-w-6xl mx-auto space-y-5">
@@ -69,26 +81,62 @@
 		</div>
 	{:else if activeTab === 'memory'}
 		<div class="space-y-4">
+			<form onsubmit={handleMemorySearch} class="flex gap-2">
+				<input
+					type="search"
+					bind:value={memoryQuery}
+					oninput={() => {
+						if (!memoryQuery.trim()) memoryResults = null;
+					}}
+					placeholder="Search Layers 0–2 Memory (SQLite FTS5)..."
+					class="flex-1 rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-xs text-ctp-text placeholder:text-ctp-overlay0"
+				/>
+				<button
+					type="submit"
+					class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3.5 py-2 text-xs font-semibold text-ctp-action-primary-text cursor-pointer"
+				>
+					Search
+				</button>
+			</form>
+
 			{#if missionStore.snapshot.memory_proposals.length > 0}
 				<div class="space-y-2">
-					<h2 class="text-xs font-semibold uppercase tracking-wider text-ctp-yellow">
-						Pending Memory Promotions ({missionStore.snapshot.memory_proposals.length})
+					<h2 class="text-xs font-semibold uppercase tracking-wider text-ctp-status-yellow">
+						Memory Promotion Proposals ({missionStore.snapshot.memory_proposals.length})
 					</h2>
 					{#each missionStore.snapshot.memory_proposals as mp (mp.id)}
-						<div class="rounded-xl border border-ctp-yellow/40 bg-ctp-mantle p-4 text-xs space-y-1.5">
+						<div class="rounded-xl border border-ctp-yellow/40 bg-ctp-mantle p-4 text-xs space-y-2">
 							<div class="flex items-center justify-between">
-								<span class="font-mono text-ctp-yellow">[{mp.target_layer}] {mp.target_path}</span>
+								<span class="font-mono text-ctp-status-yellow">[{mp.target_layer}] {mp.target_path}</span>
 								<span class="uppercase text-[10px] text-ctp-subtext0">{mp.status}</span>
 							</div>
 							<p class="text-ctp-subtext1">{mp.rationale}</p>
-							<pre class="rounded bg-ctp-base p-2.5 font-mono text-[11px] text-ctp-green overflow-x-auto">{mp.diff_markdown}</pre>
+							<pre class="rounded bg-ctp-base p-2.5 font-mono text-[11px] text-ctp-status-green overflow-x-auto">{mp.diff_markdown}</pre>
+							{#if mp.status === 'pending'}
+								<div class="flex gap-2">
+									<button
+										type="button"
+										onclick={() => void missionStore.acceptMemoryProposal(mp.id)}
+										class="rounded bg-ctp-action-success hover:bg-ctp-action-success-hover px-3 py-1 text-xs font-semibold text-ctp-action-success-text cursor-pointer"
+									>
+										Accept & Promote
+									</button>
+									<button
+										type="button"
+										onclick={() => void missionStore.rejectMemoryProposal(mp.id)}
+										class="rounded border border-ctp-surface1 px-3 py-1 text-xs text-ctp-subtext1 hover:bg-ctp-surface0 cursor-pointer"
+									>
+										Reject
+									</button>
+								</div>
+							{/if}
 						</div>
 					{/each}
 				</div>
 			{/if}
 
 			<div class="grid md:grid-cols-2 gap-4">
-				{#each missionStore.snapshot.memory_docs as doc (doc.id)}
+				{#each displayedMemoryDocs as doc (doc.id)}
 					<div class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-4 space-y-1.5 text-xs">
 						<div class="flex items-center justify-between">
 							<span class="font-semibold text-ctp-text">{doc.title}</span>

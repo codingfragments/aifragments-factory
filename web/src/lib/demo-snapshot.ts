@@ -883,3 +883,27 @@ export const STATIC_DEMO_EVENTS: Record<string, HarnessEvent[]> = {
 		}
 	]
 };
+
+export const STATIC_DEMO_ARTIFACTS: Record<string, string> = {
+	'art-atlas-arch': JSON.stringify(
+		{
+			verdict: 'warn',
+			violations: [
+				{
+					severity: 'advisory',
+					origin: 'llm_inferred',
+					rule_ref: 'projects/atlas-commerce/contracts.md#idempotency',
+					repo: 'sdk',
+					file: 'src/checkout-client.ts',
+					summary:
+						'Retry helper reuses Idempotency-Key across 503 responses; consider documenting 24h TTL window in SDK README.',
+					suggested_fix: 'Add a short TTL note under SDK retry examples or accept as-is.'
+				}
+			]
+		},
+		null,
+		2
+	),
+	'art-atlas-docs':
+		'# Living Documentation Diff\n\n- Updated `api/docs/checkout.md` with `Idempotency-Key` header specification.\n- Updated `sdk/readme.md` with automatic retry behavior.\n'
+};

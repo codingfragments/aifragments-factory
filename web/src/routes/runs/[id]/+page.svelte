@@ -1,7 +1,14 @@
 <script lang="ts">
 	import { page } from '$app/state';
 	import { formatRunStatus, statusBadgeClasses } from '$lib/board';
-	import type { AskQuestion, GateRecord, JsonValue, StageAttemptStatus, SteerMode } from '$lib/generated';
+	import type {
+		ArchCheckReport,
+		AskQuestion,
+		GateRecord,
+		JsonValue,
+		StageAttemptStatus,
+		SteerMode
+	} from '$lib/generated';
 	import { missionStore } from '$lib/store.svelte';
 
 	const runId = $derived(page.params.id ?? '');
@@ -41,8 +48,29 @@
 		if (runId && !missionStore.staticMode) {
 			void missionStore.loadRunEvents(runId);
 		}
+		// Pre-load artifacts linked to any pending StageApproval gate on this run
+		for (const g of pendingGates) {
+			if (g.request.type === 'stage_approval') {
+				for (const artId of g.request.artifact_ids) {
+					void missionStore.loadArtifactContent(artId);
+				}
+			}
+		}
 		return () => missionStore.setActiveRunId(null);
 	});
+
+	function tryParseArchReport(raw: string | undefined): ArchCheckReport | null {
+		if (!raw) return null;
+		try {
+			const parsed = JSON.parse(raw) as Partial<ArchCheckReport>;
+			if (typeof parsed.verdict === 'string' && Array.isArray(parsed.violations)) {
+				return parsed as ArchCheckReport;
+			}
+		} catch {
+			// not an ArchCheckReport JSON
+		}
+		return null;
+	}
 
 	async function handleSteer(e: SubmitEvent) {
 		e.preventDefault();
@@ -440,13 +468,58 @@
 									Stage Sign-Off for `{approvalReq.stage_id}`
 								</div>
 								{#if linkedArtifacts.length > 0}
-									<div class="space-y-1.5">
-										<div class="text-[11px] font-semibold text-ctp-subtext0">Linked Artifacts:</div>
+									<div class="space-y-2">
+										<div class="text-[11px] font-semibold text-ctp-subtext0">
+											Stage Artifacts & Quality Checks:
+										</div>
 										{#each linkedArtifacts as art (art.id)}
-											<div class="rounded border border-ctp-surface0 bg-ctp-base px-3 py-2 text-[11px] font-mono">
-												<span class="text-ctp-lavender">{art.name}</span>
-												<span class="text-ctp-subtext0 ml-2">{art.rel_path}</span>
-												<span class="text-ctp-overlay0 ml-2">sha256:{art.sha256.slice(0, 12)}…</span>
+											{@const loaded = missionStore.artifactContents[art.id]}
+											{@const arch = art.name === 'arch-check.json' ? tryParseArchReport(loaded?.content) : null}
+											<div class="rounded-lg border border-ctp-surface0 bg-ctp-base p-3 space-y-2">
+												<div class="flex items-center justify-between text-[11px] font-mono">
+													<span class="text-ctp-lavender font-semibold">{art.name}</span>
+													<span class="text-ctp-overlay1">sha256:{art.sha256.slice(0, 12)}…</span>
+												</div>
+												{#if arch}
+													<div class="space-y-2">
+														<div class="text-xs font-medium text-ctp-text">
+															Cross-Architecture Verdict:
+															<span
+																class="ml-1 uppercase font-mono {arch.verdict === 'fail'
+																	? 'text-ctp-status-red'
+																	: arch.verdict === 'warn'
+																		? 'text-ctp-status-yellow'
+																		: 'text-ctp-status-green'}"
+															>
+																{arch.verdict}
+															</span>
+														</div>
+														{#each arch.violations as v}
+															<div
+																class="rounded border p-2.5 text-xs space-y-1 {v.severity ===
+																'hard_blocker'
+																	? 'border-ctp-red/50 bg-ctp-red/12'
+																	: 'border-ctp-yellow/50 bg-ctp-yellow/12'}"
+															>
+																<div class="flex items-center justify-between gap-2 font-mono text-[10px]">
+																	<span class="uppercase font-semibold {v.severity === 'hard_blocker' ? 'text-ctp-status-red' : 'text-ctp-status-yellow'}">
+																		{v.severity} · {v.origin}
+																	</span>
+																	<span class="text-ctp-subtext0">{v.repo}:{v.file}</span>
+																</div>
+																<div class="text-ctp-text">{v.summary}</div>
+																<div class="text-[11px] text-ctp-subtext0">
+																	Rule: <span class="font-mono">{v.rule_ref}</span> · Fix: {v.suggested_fix}
+																</div>
+															</div>
+														{/each}
+													</div>
+												{:else if loaded}
+													<pre
+														class="max-h-56 overflow-auto rounded bg-ctp-mantle p-2.5 font-mono text-[11px] text-ctp-subtext1 whitespace-pre-wrap">{loaded.content}</pre>
+												{:else}
+													<div class="text-[11px] text-ctp-overlay1">Loading artifact content…</div>
+												{/if}
 											</div>
 										{/each}
 									</div>
@@ -454,12 +527,38 @@
 								{#if linkedProposals.length > 0}
 									<div class="space-y-1.5">
 										<div class="text-[11px] font-semibold text-ctp-subtext0">
-											Proposed Memory Promotions (applied in M1a):
+											Proposed Memory Promotions (Git Layers 0–2 + FTS5):
 										</div>
 										{#each linkedProposals as mp (mp.id)}
-											<div class="rounded border border-ctp-surface0 bg-ctp-base p-2.5 text-xs space-y-1">
-												<div class="font-mono text-ctp-yellow">[{mp.target_layer}] {mp.target_path}</div>
-												<pre class="font-mono text-[11px] text-ctp-green overflow-x-auto">{mp.diff_markdown}</pre>
+											<div class="rounded border border-ctp-surface0 bg-ctp-base p-2.5 text-xs space-y-2">
+												<div class="flex items-center justify-between gap-2">
+													<span class="font-mono text-ctp-status-yellow">
+														[{mp.target_layer}] {mp.target_path}
+													</span>
+													<span class="uppercase font-mono text-[10px] text-ctp-subtext0">
+														{mp.status}
+													</span>
+												</div>
+												<p class="text-[11px] text-ctp-subtext1">{mp.rationale}</p>
+												<pre class="font-mono text-[11px] text-ctp-status-green overflow-x-auto">{mp.diff_markdown}</pre>
+												{#if mp.status === 'pending'}
+													<div class="flex gap-2">
+														<button
+															type="button"
+															onclick={() => void missionStore.acceptMemoryProposal(mp.id)}
+															class="rounded bg-ctp-action-success hover:bg-ctp-action-success-hover px-2.5 py-1 text-[11px] font-semibold text-ctp-action-success-text cursor-pointer"
+														>
+															Accept & Promote
+														</button>
+														<button
+															type="button"
+															onclick={() => void missionStore.rejectMemoryProposal(mp.id)}
+															class="rounded border border-ctp-surface1 px-2.5 py-1 text-[11px] text-ctp-subtext1 hover:bg-ctp-surface0 cursor-pointer"
+														>
+															Reject
+														</button>
+													</div>
+												{/if}
 											</div>
 										{/each}
 									</div>
