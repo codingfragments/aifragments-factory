@@ -5,6 +5,7 @@
 	import { countTotalAttention } from '$lib/board';
 	import type { FeedbackKind, FeedbackStatus } from '$lib/generated';
 	import { missionStore } from '$lib/store.svelte';
+	import { themeStore } from '$lib/theme.svelte';
 
 	let { children } = $props();
 
@@ -18,6 +19,7 @@
 	const currentRunId = $derived(page.params.id ?? null);
 
 	onMount(() => {
+		themeStore.init();
 		const params = new URLSearchParams(window.location.search);
 		const wantStatic = params.get('demo') === '1';
 		void missionStore.init(wantStatic);
@@ -44,7 +46,6 @@
 			stage_id: activeRun?.current_stage ?? null,
 			screenshot_path: null
 		});
-		// P2-16: Only clear form inputs when feedback persistence succeeded.
 		if (created) {
 			fbTitle = '';
 			fbNotes = '';
@@ -61,22 +62,22 @@
 	}
 </script>
 
-<div class="min-h-screen flex flex-col bg-zinc-950 text-zinc-100">
+<div class="min-h-screen flex flex-col bg-ctp-crust text-ctp-text transition-colors duration-150">
 	<header
-		class="sticky top-0 z-30 border-b border-zinc-800/80 bg-zinc-950/90 backdrop-blur px-5 py-3 flex items-center justify-between gap-4"
+		class="sticky top-0 z-30 border-b border-ctp-surface0 bg-ctp-mantle/95 backdrop-blur px-5 py-3 flex flex-wrap items-center justify-between gap-4"
 	>
 		<div class="flex items-center gap-6">
 			<a href="/" class="flex items-center gap-2.5 group">
 				<span
-					class="h-7 w-7 rounded-md bg-indigo-500/20 border border-indigo-400/40 text-indigo-300 font-mono text-xs font-bold flex items-center justify-center"
+					class="h-7 w-7 rounded-md bg-ctp-lavender/20 border border-ctp-lavender/50 text-ctp-lavender font-mono text-xs font-bold flex items-center justify-center"
 				>
 					AF
 				</span>
 				<div>
-					<div class="text-sm font-semibold tracking-tight text-zinc-100 group-hover:text-white">
+					<div class="text-sm font-semibold tracking-tight text-ctp-text group-hover:text-ctp-lavender transition-colors">
 						aifragments-factory
 					</div>
-					<div class="text-[11px] text-zinc-400 leading-none">
+					<div class="text-[11px] text-ctp-subtext0 leading-none">
 						Sovereign Agentic Coding Factory · M0
 					</div>
 				</div>
@@ -86,39 +87,39 @@
 				<a
 					href="/"
 					class="px-3 py-1.5 rounded-md transition {currentRoute === '/'
-						? 'bg-zinc-800 text-white font-medium'
-						: 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900'}"
+						? 'bg-ctp-surface0 text-ctp-text font-medium'
+						: 'text-ctp-subtext0 hover:text-ctp-text hover:bg-ctp-base'}"
 				>
 					Swimlane Board
 				</a>
 				<a
 					href="/hub"
 					class="px-3 py-1.5 rounded-md transition {currentRoute.startsWith('/hub')
-						? 'bg-zinc-800 text-white font-medium'
-						: 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900'}"
+						? 'bg-ctp-surface0 text-ctp-text font-medium'
+						: 'text-ctp-subtext0 hover:text-ctp-text hover:bg-ctp-base'}"
 				>
 					Factory Hub
 				</a>
 			</nav>
 		</div>
 
-		<div class="flex items-center gap-3">
+		<div class="flex flex-wrap items-center gap-2.5">
 			{#if attentionCount > 0}
 				<span
-					class="inline-flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-xs font-medium text-amber-300"
+					class="inline-flex items-center gap-1.5 rounded-full border border-ctp-yellow/50 bg-ctp-yellow/18 px-2.5 py-1 text-xs font-medium text-ctp-status-yellow"
 				>
-					<span class="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse"></span>
+					<span class="h-1.5 w-1.5 rounded-full bg-ctp-yellow animate-pulse"></span>
 					{attentionCount} need attention
 				</span>
 			{/if}
 
-			<div class="inline-flex rounded-md border border-zinc-800 bg-zinc-900 p-0.5 text-xs">
+			<div class="inline-flex rounded-md border border-ctp-surface1 bg-ctp-base p-0.5 text-xs">
 				<button
 					type="button"
 					onclick={() => void missionStore.connectLive()}
 					class="px-2.5 py-1 rounded transition cursor-pointer {!missionStore.staticMode
-						? 'bg-emerald-500/20 text-emerald-300 font-medium'
-						: 'text-zinc-400 hover:text-zinc-200'}"
+						? 'bg-ctp-green/18 text-ctp-status-green font-medium'
+						: 'text-ctp-subtext0 hover:text-ctp-text'}"
 				>
 					{missionStore.connected ? '● Live' : 'Live'}
 				</button>
@@ -126,8 +127,8 @@
 					type="button"
 					onclick={() => missionStore.enableStaticDemoMode()}
 					class="px-2.5 py-1 rounded transition cursor-pointer {missionStore.staticMode
-						? 'bg-indigo-500/25 text-indigo-300 font-medium'
-						: 'text-zinc-400 hover:text-zinc-200'}"
+						? 'bg-ctp-lavender/18 text-ctp-status-lavender font-medium'
+						: 'text-ctp-subtext0 hover:text-ctp-text'}"
 				>
 					Static Demo
 				</button>
@@ -135,12 +136,22 @@
 
 			<button
 				type="button"
+				onclick={() => themeStore.toggle()}
+				class="inline-flex items-center gap-1.5 rounded-md border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2.5 py-1.5 text-xs font-medium text-ctp-subtext1 hover:text-ctp-text transition cursor-pointer"
+				title="Cycle color theme ({themeStore.definition.label})"
+				aria-label="Toggle color theme"
+			>
+				<span>{themeStore.definition.shortLabel}</span>
+			</button>
+
+			<button
+				type="button"
 				onclick={() => (feedbackOpen = true)}
-				class="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900 hover:bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 transition cursor-pointer"
+				class="inline-flex items-center gap-1.5 rounded-md border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-3 py-1.5 text-xs font-medium text-ctp-text transition cursor-pointer"
 				title="Capture local dogfooding feedback for this screen"
 			>
 				<span>✎ Feedback</span>
-				<span class="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
+				<span class="rounded bg-ctp-surface0 px-1.5 py-0.5 text-[10px] text-ctp-subtext0">
 					{missionStore.snapshot.feedback_items.length}
 				</span>
 			</button>
@@ -153,23 +164,23 @@
 			<div
 				class="rounded-lg border px-4 py-2.5 text-xs flex items-center justify-between gap-4 {n.tone ===
 				'error'
-					? 'border-rose-500/40 bg-rose-500/10 text-rose-200'
+					? 'border-ctp-red/50 bg-ctp-red/15 text-ctp-red'
 					: n.tone === 'warn'
-						? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+						? 'border-ctp-yellow/50 bg-ctp-yellow/15 text-ctp-yellow'
 						: n.tone === 'success'
-							? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
-							: 'border-indigo-500/40 bg-indigo-500/10 text-indigo-200'}"
+							? 'border-ctp-green/50 bg-ctp-green/15 text-ctp-green'
+							: 'border-ctp-lavender/50 bg-ctp-lavender/15 text-ctp-lavender'}"
 			>
 				<div class="flex flex-wrap items-center gap-2">
 					<span class="font-semibold">{n.title}</span>
 					{#if n.detail}
-						<span class="opacity-85">{n.detail}</span>
+						<span class="text-ctp-text/90">{n.detail}</span>
 					{/if}
 					{#if n.copyText}
 						<button
 							type="button"
 							onclick={() => copyText(n.copyText!)}
-							class="font-mono bg-zinc-950/70 border border-current/25 rounded px-2 py-0.5 hover:bg-zinc-900 cursor-pointer"
+							class="font-mono bg-ctp-base border border-ctp-surface1 text-ctp-text rounded px-2 py-0.5 hover:bg-ctp-surface0 cursor-pointer"
 						>
 							{n.copyText} · Copy
 						</button>
@@ -191,25 +202,27 @@
 	</main>
 
 	{#if feedbackOpen}
-		<div class="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-xs">
+		<div class="fixed inset-0 z-50 flex justify-end bg-ctp-crust/75 backdrop-blur-xs">
 			<div
-				class="w-full max-w-md bg-zinc-900 border-l border-zinc-800 h-full flex flex-col shadow-2xl"
+				class="w-full max-w-md bg-ctp-mantle border-l border-ctp-surface0 h-full flex flex-col shadow-2xl"
 			>
-				<div class="px-5 py-4 border-b border-zinc-800 flex items-center justify-between">
+				<div class="px-5 py-4 border-b border-ctp-surface0 flex items-center justify-between">
 					<div>
-						<h2 class="text-sm font-semibold text-white">Local Dogfooding Feedback</h2>
-						<p class="text-xs text-zinc-400">Route: <span class="font-mono">{currentRoute}</span></p>
+						<h2 class="text-sm font-semibold text-ctp-text">Local Dogfooding Feedback</h2>
+						<p class="text-xs text-ctp-subtext0">
+							Route: <span class="font-mono">{currentRoute}</span>
+						</p>
 					</div>
 					<button
 						type="button"
 						onclick={() => (feedbackOpen = false)}
-						class="text-zinc-400 hover:text-white cursor-pointer"
+						class="text-ctp-subtext0 hover:text-ctp-text cursor-pointer"
 					>
 						✕
 					</button>
 				</div>
 
-				<form onsubmit={handleSubmitFeedback} class="p-5 border-b border-zinc-800 space-y-3">
+				<form onsubmit={handleSubmitFeedback} class="p-5 border-b border-ctp-surface0 space-y-3">
 					<div class="flex gap-2">
 						{#each ['bug', 'feature', 'polish', 'idea'] as kind}
 							<button
@@ -217,8 +230,8 @@
 								onclick={() => (fbKind = kind as FeedbackKind)}
 								class="flex-1 rounded-md border px-2 py-1 text-xs capitalize transition cursor-pointer {fbKind ===
 								kind
-									? 'border-indigo-400 bg-indigo-500/20 text-indigo-200 font-medium'
-									: 'border-zinc-700 bg-zinc-950 text-zinc-400 hover:text-zinc-200'}"
+									? 'border-ctp-lavender bg-ctp-lavender/20 text-ctp-lavender font-medium'
+									: 'border-ctp-surface1 bg-ctp-base text-ctp-subtext0 hover:text-ctp-text'}"
 							>
 								{kind}
 							</button>
@@ -229,25 +242,25 @@
 						bind:value={fbTitle}
 						placeholder="Short summary..."
 						required
-						class="w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-indigo-400 focus:outline-none"
+						class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-sm text-ctp-text placeholder:text-ctp-overlay0 focus:border-ctp-lavender focus:outline-none"
 					/>
 					<textarea
 						bind:value={fbNotes}
 						rows="3"
 						placeholder="Details, friction, or expected behavior..."
-						class="w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-indigo-400 focus:outline-none"
+						class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-xs text-ctp-text placeholder:text-ctp-overlay0 focus:border-ctp-lavender focus:outline-none"
 					></textarea>
 					<div class="flex items-center justify-between gap-2">
 						<button
 							type="button"
 							onclick={() => copyText(missionStore.getFeedbackMarkdown())}
-							class="text-xs text-zinc-400 hover:text-zinc-200 underline cursor-pointer"
+							class="text-xs text-ctp-subtext0 hover:text-ctp-text underline cursor-pointer"
 						>
 							Copy Markdown export
 						</button>
 						<button
 							type="submit"
-							class="rounded-md bg-indigo-500 hover:bg-indigo-400 px-3.5 py-1.5 text-xs font-semibold text-white transition cursor-pointer"
+							class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3.5 py-1.5 text-xs font-semibold text-ctp-action-primary-text transition cursor-pointer"
 						>
 							Save Feedback
 						</button>
@@ -256,10 +269,10 @@
 
 				<div class="flex-1 overflow-y-auto p-5 space-y-2.5">
 					{#each missionStore.snapshot.feedback_items as item (item.id)}
-						<div class="rounded-lg border border-zinc-800 bg-zinc-950/70 p-3 space-y-1.5">
+						<div class="rounded-lg border border-ctp-surface0 bg-ctp-base p-3 space-y-1.5">
 							<div class="flex items-center justify-between gap-2">
 								<span
-									class="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-indigo-300"
+									class="rounded bg-ctp-surface0 px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-ctp-lavender font-medium"
 								>
 									{item.kind}
 								</span>
@@ -270,7 +283,7 @@
 											item.id,
 											(e.currentTarget as HTMLSelectElement).value as FeedbackStatus
 										)}
-									class="rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[11px] text-zinc-300"
+									class="rounded border border-ctp-surface1 bg-ctp-mantle px-1.5 py-0.5 text-[11px] text-ctp-text"
 								>
 									<option value="new">new</option>
 									<option value="triaged">triaged</option>
@@ -279,11 +292,11 @@
 									<option value="dismissed">dismissed</option>
 								</select>
 							</div>
-							<div class="text-xs font-medium text-zinc-100">{item.title}</div>
+							<div class="text-xs font-medium text-ctp-text">{item.title}</div>
 							{#if item.notes}
-								<p class="text-[11px] text-zinc-400">{item.notes}</p>
+								<p class="text-[11px] text-ctp-subtext0">{item.notes}</p>
 							{/if}
-							<div class="text-[10px] font-mono text-zinc-500">
+							<div class="text-[10px] font-mono text-ctp-overlay1">
 								{item.id} · {item.route}
 							</div>
 						</div>

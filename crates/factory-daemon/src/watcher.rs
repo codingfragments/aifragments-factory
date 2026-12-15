@@ -54,7 +54,15 @@ pub fn spawn_stage_watcher(state: Arc<AppState>) -> Option<JoinHandle<()>> {
             }
         };
 
-        while let Some(evt) = watch_handle.rx.recv().await {
+        let mut shutdown_rx = state.subscribe_shutdown();
+        loop {
+            let evt = tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                maybe = watch_handle.rx.recv() => match maybe {
+                    Some(e) => e,
+                    None => break,
+                }
+            };
             match evt {
                 StageWatchEvent::EventsUpdated { stage_run_id } => {
                     if let Err(err) = reconcile_stage_dir(&state, &stage_run_id, false).await {
