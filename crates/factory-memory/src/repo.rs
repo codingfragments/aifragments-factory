@@ -157,18 +157,18 @@ impl MemoryRepository {
                     reason: "non-UTF-8 filename is not supported in memory repository".into(),
                 });
             };
-            // Skip internal per-target promotion lock files (`.*.lock`) and temp files.
-            if name_str.starts_with('.')
-                && (name_str.ends_with(".lock") || name_str.contains(".tmp."))
-            {
-                continue;
-            }
-
             let meta = fs::symlink_metadata(&path)?;
             if meta.file_type().is_symlink() {
                 return Err(MemoryError::SymlinkNotAllowed(
                     path.to_string_lossy().into_owned(),
                 ));
+            }
+            // Only skip regular internal promotion lock/temp dotfiles AFTER symlink rejection (P1).
+            if meta.is_file()
+                && name_str.starts_with('.')
+                && (name_str.ends_with(".lock") || name_str.contains(".tmp."))
+            {
+                continue;
             }
             if meta.is_dir() {
                 self.collect_dir(&path, layer, scope_id, out)?;

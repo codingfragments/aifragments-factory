@@ -95,16 +95,31 @@ mod tests {
             updated_at_ms: 1,
         };
 
+        // P1: Unrelated scanned doc under `projects/proj-atlas/` MUST NOT match `ScopeRef::new("proj-atlas", "atlas-commerce")`!
+        let unrelated_proj_doc = MemoryDoc {
+            id: "mem-unrelated-proj".into(),
+            layer: MemoryLayer::Project,
+            scope_id: "proj-atlas".into(),
+            rel_path: "projects/proj-atlas/other.md".into(),
+            title: "Unrelated Project".into(),
+            body: "Should not bleed into atlas-commerce slice.".into(),
+            content_sha256: "b".repeat(64),
+            updated_at_ms: 1,
+        };
+        let mut docs_with_collision = docs.clone();
+        docs_with_collision.push(unrelated_proj_doc);
+
         // P1: Distinct DB entity IDs (`proj-atlas`, `repo-atlas-api`) vs directory slugs (`atlas-commerce`, `api`)
         let project_scope = ScopeRef::new("proj-atlas", "atlas-commerce");
         let repo_scopes = vec![ScopeRef::new("repo-atlas-api", "api")];
         let full = compile_memory_slice(
-            &docs,
+            &docs_with_collision,
             &project_scope,
             &repo_scopes,
             &[docs[0].clone(), fts_extra.clone()],
             10_000,
         );
+        assert!(!full.markdown.contains("Unrelated Project"));
         // 5 scanned docs + 1 extra FTS hit (duplicate docs[0] deduplicated!)
         assert_eq!(full.included_doc_ids.len(), 6);
         assert!(full.truncated_doc_ids.is_empty());
@@ -275,13 +290,15 @@ repos:
         let doc_sub = apply_memory_promotion(&repo, &sub_prop, "atlas-commerce").unwrap();
         assert!(doc_sub.body.ends_with("\n\nIdempotency-Key\n"));
 
-        // P1: Standard unified diff (with `+# Heading` and indented `+  code`) extracts cleanly
+        // P1: Standard unified diff preserves first-line indentation AND hunk lines starting with `++`!
         let mut unified = accepted.clone();
         unified.id = "mp-unified".into();
         unified.target_path = "projects/atlas-commerce/unified.md".into();
-        unified.diff_markdown = "--- a/unified.md\n+++ b/unified.md\n@@ -0,0 +1,3 @@\n+# Retry Policy\n+  indented line\n-removed line\n".into();
+        unified.diff_markdown =
+            "--- a/unified.md\n+++ b/unified.md\n@@ -0,0 +1,3 @@\n+    indented_first_line();\n++++plus_literal\n-removed line\n"
+                .into();
         let udoc = apply_memory_promotion(&repo, &unified, "atlas-commerce").unwrap();
-        assert_eq!(udoc.body, "# Retry Policy\n  indented line\n");
+        assert_eq!(udoc.body, "    indented_first_line();\n+++plus_literal\n");
 
         // P1: Raw Markdown containing a `+ bullet` list preserves surrounding non-prefixed lines!
         let mut raw_md = accepted.clone();
@@ -350,7 +367,7 @@ repos:
         assert!(conc_body.contains("Concurrent Section 1"));
         assert!(conc_body.contains("Concurrent Section 2"));
 
-        // Symlinked parent directory inside memory root refused
+        // Symlinked parent directory AND symlinked `.lock` file inside memory root refused!
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&outside, root.join("projects/atlas-commerce/escape-dir"))
@@ -362,6 +379,26 @@ repos:
                 Err(MemoryError::SymlinkNotAllowed(_))
             ));
             assert!(!outside.join("pwn.md").exists());
+
+            // Symlinked lock file refused by BOTH promotion AND scan_all!
+            let _ = fs::remove_file(root.join("projects/atlas-commerce/escape-dir"));
+            let outside_lock_target = outside.join("not-a-lock");
+            fs::write(&outside_lock_target, "keep").unwrap();
+            std::os::unix::fs::symlink(
+                &outside_lock_target,
+                root.join("projects/atlas-commerce/.locked.md.lock"),
+            )
+            .unwrap();
+            let mut sym_lock = accepted.clone();
+            sym_lock.target_path = "projects/atlas-commerce/locked.md".into();
+            assert!(matches!(
+                apply_memory_promotion(&repo, &sym_lock, "atlas-commerce"),
+                Err(MemoryError::SymlinkNotAllowed(_))
+            ));
+            assert!(matches!(
+                repo.scan_all(),
+                Err(MemoryError::SymlinkNotAllowed(_))
+            ));
         }
 
         let _ = fs::remove_dir_all(&root);

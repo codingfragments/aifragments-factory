@@ -31,11 +31,13 @@ impl ScopeRef {
     }
 
     fn matches_doc(&self, doc: &MemoryDoc, dir_root: &str) -> bool {
-        doc.scope_id == self.id
-            || doc.scope_id == self.slug
-            || doc
-                .rel_path
-                .starts_with(&format!("{dir_root}/{}/", self.slug))
+        let prefix = format!("{dir_root}/");
+        if let Some(rest) = doc.rel_path.strip_prefix(&prefix)
+            && let Some((path_slug, _)) = rest.split_once('/')
+        {
+            return path_slug == self.slug;
+        }
+        doc.scope_id == self.id || doc.scope_id == self.slug
     }
 }
 

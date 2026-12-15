@@ -139,6 +139,24 @@ fn acquire_target_lock(target: &Path) -> MemoryResult<TargetFileLock> {
         .and_then(|s| s.to_str())
         .unwrap_or("memory");
     let lock_path = target.with_file_name(format!(".{name}.lock"));
+    // Validate lock path before opening so a symlinked lock file is never followed (P1).
+    match fs::symlink_metadata(&lock_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(MemoryError::SymlinkNotAllowed(
+                    lock_path.to_string_lossy().into_owned(),
+                ));
+            }
+            if !meta.is_file() {
+                return Err(MemoryError::UnsafePath {
+                    path: lock_path.to_string_lossy().into_owned(),
+                    reason: "lock path exists and is not a regular file".into(),
+                });
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(MemoryError::Io(err)),
+    }
     let file = OpenOptions::new()
         .create(true)
         .read(true)
@@ -251,10 +269,22 @@ fn resolve_safe_promotion_target(
     Ok(canonical_root.join(candidate_rel))
 }
 
+/// Trim leading and trailing blank lines ONLY — never stripping meaningful indentation
+/// from the first content line (e.g. `    indented code`).
+fn trim_blank_boundary_lines(lines: &[&str]) -> String {
+    let start = lines.iter().position(|l| !l.trim().is_empty());
+    let end = lines.iter().rposition(|l| !l.trim().is_empty());
+    match (start, end) {
+        (Some(s), Some(e)) => lines[s..=e].join("\n"),
+        _ => String::new(),
+    }
+}
+
 /// Extract clean added lines from:
-/// 1. Standard unified diffs (`---` / `+++` / `@@` hunks -> strips exactly one leading `+`),
+/// 1. Standard unified diffs (`---`/`+++` headers skipped only outside hunks; `@@` starts hunk body ->
+///    strips exactly one `+`, preserving hunk lines starting with `++` and leading indentation!),
 /// 2. Simplified proposal diffs where EVERY non-empty line starts with `+` (or `-`),
-/// 3. Raw Markdown (including Markdown containing `+ item` bullet lists) preserved verbatim!
+/// 3. Raw Markdown (including Markdown containing `+ item` bullet lists & indented blocks) preserved verbatim!
 pub(crate) fn extract_promotion_addition(diff_markdown: &str) -> String {
     let lines: Vec<&str> = diff_markdown.lines().collect();
     let non_empty: Vec<&str> = lines
@@ -266,65 +296,66 @@ pub(crate) fn extract_promotion_addition(diff_markdown: &str) -> String {
         return String::new();
     }
 
-    // Case 1: Standard unified diff with hunk header (`@@ ... @@`) or `--- `/`+++ ` headers
     let is_standard_unified = lines.iter().any(|l| l.starts_with("@@ "))
         || (lines.iter().any(|l| l.starts_with("--- "))
             && lines.iter().any(|l| l.starts_with("+++ ")));
 
     if is_standard_unified {
         let mut out = Vec::new();
-        for line in &lines {
-            if line.starts_with("+++") || line.starts_with("---") || line.starts_with("@@") {
+        let mut in_hunk = false;
+        for &line in &lines {
+            if line.starts_with("@@ ") {
+                in_hunk = true;
+                continue;
+            }
+            if !in_hunk {
                 continue;
             }
             if let Some(rest) = line.strip_prefix('+') {
                 out.push(rest);
             }
         }
-        return out.join("\n").trim().to_string();
+        return trim_blank_boundary_lines(&out);
     }
 
-    // Case 2: Simplified proposal diff where EVERY non-empty line carries a diff prefix (`+` or `-`)
     let all_prefixed = non_empty
         .iter()
         .all(|l| l.starts_with("+ ") || *l == "+" || l.starts_with("- ") || *l == "-");
     if all_prefixed {
         let mut out = Vec::new();
-        for line in &lines {
+        for &line in &lines {
             if let Some(rest) = line.strip_prefix("+ ") {
                 out.push(rest);
-            } else if *line == "+" {
+            } else if line == "+" {
                 out.push("");
             }
         }
-        return out.join("\n").trim().to_string();
+        return trim_blank_boundary_lines(&out);
     }
 
-    // Case 3: Raw Markdown (preserves `+ bullet` lists and indentation untouched!)
-    diff_markdown.trim().to_string()
+    trim_blank_boundary_lines(&lines)
 }
 
-/// Append `addition` as a standalone block, deduplicating strictly by exact normalized block
-/// equality (separated by blank lines) rather than arbitrary substring matching (P2).
+/// Append `addition` as a standalone block, deduplicating strictly by exact block equality
+/// (preserving meaningful leading indentation on content lines).
 fn merge_markdown_addition(existing: &str, addition: &str) -> String {
-    let trimmed_existing = existing.trim_end();
+    let existing_lines: Vec<&str> = existing.lines().collect();
+    let trimmed_existing = trim_blank_boundary_lines(&existing_lines);
     if trimmed_existing.is_empty() {
         return format!("{addition}\n");
     }
 
-    let norm_addition = addition.trim();
-    // Exact full-document or paragraph/section-boundary block match:
-    if trimmed_existing.trim() == norm_addition {
+    let add_lines: Vec<&str> = addition.lines().collect();
+    let norm_addition = trim_blank_boundary_lines(&add_lines);
+    if trimmed_existing == norm_addition {
         return format!("{trimmed_existing}\n");
     }
     let blocks: Vec<&str> = trimmed_existing.split("\n\n").collect();
     let add_blocks: Vec<&str> = norm_addition.split("\n\n").collect();
     if add_blocks.len() <= blocks.len()
-        && blocks.windows(add_blocks.len()).any(|win| {
-            win.iter()
-                .zip(&add_blocks)
-                .all(|(a, b)| a.trim() == b.trim())
-        })
+        && blocks
+            .windows(add_blocks.len())
+            .any(|win| win.iter().zip(&add_blocks).all(|(a, b)| a == b))
     {
         return format!("{trimmed_existing}\n");
     }
