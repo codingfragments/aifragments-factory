@@ -336,6 +336,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "factory-engine"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "factory-domain",
+ "factory-harness",
+ "factory-memory",
+ "factory-mux",
+ "factory-store",
+ "factory-transport",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "factory-harness"
 version = "0.1.0"
 dependencies = [

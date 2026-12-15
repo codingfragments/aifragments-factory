@@ -672,6 +672,16 @@ impl FactoryStore {
                         "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
                         params![wait_run, now_ms, record.run_id],
                     )?;
+                } else if current_att_status == StageAttemptStatus::Succeeded
+                    && record.gate_type == GateType::StageApproval
+                {
+                    // Stage-boundary approval gate opens AFTER the stage attempt Succeeded:
+                    // keep attempt Succeeded while transitioning the Run to WaitingForHuman.
+                    let wait_run = encode_enum(&RunStatus::WaitingForHuman)?;
+                    tx.execute(
+                        "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                        params![wait_run, now_ms, record.run_id],
+                    )?;
                 }
             }
 
