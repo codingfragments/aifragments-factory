@@ -316,6 +316,29 @@ mod tests {
         );
         assert!(diff2.repos[1].unified_diff.contains("pub fn x"));
 
+        // P1 #7: Renaming a code file into docs/ keeps the old code path as Deleted!
+        let run_git_wt2 = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&ws2.repos[0].path)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        fs::create_dir_all(Path::new(&ws2.repos[0].path).join("docs")).unwrap();
+        run_git_wt2(&["mv", "src/lib.rs", "docs/moved.md"]);
+        run_git_wt2(&["commit", "-m", "rename code into docs"]);
+        let diff_rename = mgr.collect_workspace_diffs(&transport, &ws2).await.unwrap();
+        assert!(
+            diff_rename.repos[0]
+                .changed_entries
+                .iter()
+                .any(|e| { e.rel_path == "src/lib.rs" && e.kind == ChangedPathKind::Deleted })
+        );
+        assert!(diff_rename.repos[0].changed_entries.iter().any(|e| {
+            e.rel_path == "docs/moved.md" && e.kind == ChangedPathKind::ModifiedOrAdded
+        }));
+
         // P2: Replay-safe cleanup (calling twice succeeds!)
         mgr.cleanup_workspace(&transport, &ws1, std::slice::from_ref(&api_repo))
             .await
@@ -369,6 +392,16 @@ mod tests {
             .await
             .unwrap();
         assert!(second.cache_hit);
+
+        // P1 #4: Tampering with a published bundle FILE while keeping manifest.json unchanged
+        // MUST yield BundleIntegrityConflict (never blindly trust manifest header!)
+        fs::write(first.remote_dir.join("persona.md"), "TAMPERED").unwrap();
+        assert!(matches!(
+            builder
+                .build_and_publish(&transport, &persona, "# Mem", "plan", "Draft plan")
+                .await,
+            Err(EngineError::BundleIntegrityConflict { .. })
+        ));
 
         // P1 #5: Tampering with published manifest MUST yield BundleIntegrityConflict (never overwrite!)
         fs::write(
@@ -592,6 +625,39 @@ stages:
                     None,
                     None
                 )
+                .await,
+            Err(EngineError::Store(StoreError::TransitionConflict(_)))
+        ));
+
+        // Stage 2: plan -> test P0 #1: a resolved StageApproval gate on an UNCOMPLETED/UNCONSUMED
+        // attempt MUST be rejected (cannot bypass completed-stage checks!)
+        let forged_gate = GateRecord {
+            id: "gate-forged-bypass".into(),
+            run_id: run_id.clone(),
+            attempt_id: plan_att.id.clone(),
+            gate_type: GateType::StageApproval,
+            status: GateStatus::Pending,
+            request: GatePayload::StageApproval {
+                stage_id: "plan".into(),
+                artifact_ids: vec![],
+                memory_proposal_ids: vec![],
+            },
+            response: None,
+            created_at_ms: 1500,
+            resolved_at_ms: None,
+        };
+        store.register_gate_request(&forged_gate).unwrap();
+        store
+            .resolve_gate(
+                &forged_gate.id,
+                &serde_json::json!({"approved": true}),
+                1501,
+            )
+            .unwrap();
+        store.mark_gate_delivered(&forged_gate.id, 1502).unwrap();
+        assert!(matches!(
+            engine
+                .advance_after_stage_gate(&store, &run_id, &forged_gate.id)
                 .await,
             Err(EngineError::Store(StoreError::TransitionConflict(_)))
         ));

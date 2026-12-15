@@ -1130,8 +1130,19 @@ impl FactoryStore {
         })
     }
 
+    /// Pre-check whether `parent_attempt_id` is currently consumable (latest, unconsumed,
+    /// non-takeover, zero outstanding gates) before doing external side effects like artifact writes.
+    pub fn check_attempt_consumable(
+        &self,
+        run_id: &str,
+        parent_attempt_id: &str,
+    ) -> StoreResult<()> {
+        verify_consumable_parent_attempt(&self.conn, run_id, parent_attempt_id)
+    }
+
     /// Load & validate a persisted `Resolved` `StageApproval` gate (must not be pending, cancelled,
-    /// or already consumed) and return `(gate_record, approved_bool)` (P0 #1).
+    /// or already consumed, AND its attempt must have `Succeeded` with `Pass` and been consumed by
+    /// the coordinator completion transition — P0 #1).
     pub fn load_consumable_stage_approval_gate(
         &self,
         run_id: &str,
@@ -1216,6 +1227,9 @@ impl FactoryStore {
                 ))
             })?;
 
+        // Verify the gated attempt completed with Succeeded + Pass and was consumed into this boundary gate (P0).
+        verify_stage_approval_attempt_binding(&self.conn, run_id, &g.attempt_id, gate_id)?;
+
         let record = GateRecord {
             id: gate_id.to_string(),
             run_id: g.run_id,
@@ -1275,7 +1289,7 @@ impl FactoryStore {
                 )));
             }
 
-            // Ensure the gated attempt is still the latest attempt on this run
+            // Ensure the gated attempt is still the latest attempt AND succeeded/passed/consumed (P0).
             let latest_att_id: String = tx.query_row(
                 "SELECT id FROM stage_attempts WHERE run_id = ?1 ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
                 params![run_id],
@@ -1286,6 +1300,7 @@ impl FactoryStore {
                     "gate `{gate_id}` belongs to stale attempt `{g_att}` (latest is `{latest_att_id}`)"
                 )));
             }
+            verify_stage_approval_attempt_binding(tx, run_id, &g_att, gate_id)?;
 
             let affected = tx.execute(
                 "UPDATE gates
@@ -1494,12 +1509,12 @@ impl FactoryStore {
             "SELECT id, run_id, stage_id, attempt_no, parent_attempt_id, transition_reason,
                     node_id, persona_id, mux_handle_json, last_event_offset, status, verdict,
                     started_at_ms, ended_at_ms
-             FROM stage_attempts WHERE run_id = ?1 ORDER BY started_at_ms ASC, id ASC"
+             FROM stage_attempts WHERE run_id = ?1 ORDER BY started_at_ms ASC, rowid ASC"
         } else {
             "SELECT id, run_id, stage_id, attempt_no, parent_attempt_id, transition_reason,
                     node_id, persona_id, mux_handle_json, last_event_offset, status, verdict,
                     started_at_ms, ended_at_ms
-             FROM stage_attempts ORDER BY started_at_ms ASC, id ASC"
+             FROM stage_attempts ORDER BY started_at_ms ASC, rowid ASC"
         };
         let mut stmt = self.conn.prepare(sql)?;
         let mut rows = if let Some(rid) = run_id {
@@ -2245,6 +2260,41 @@ impl FactoryStore {
         tx.commit()?;
         Ok(snapshot)
     }
+}
+
+fn verify_stage_approval_attempt_binding(
+    tx: &Connection,
+    run_id: &str,
+    attempt_id: &str,
+    gate_id: &str,
+) -> StoreResult<()> {
+    let row: Option<(String, Option<String>, Option<i64>)> = tx
+        .query_row(
+            "SELECT status, verdict, consumed_at_ms FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
+            params![attempt_id, run_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((status_s, verdict_s, consumed_at_ms)) = row else {
+        return Err(StoreError::NotFound {
+            entity: "stage_attempt",
+            id: attempt_id.to_string(),
+        });
+    };
+    let status: StageAttemptStatus = decode_enum("stage_attempts.status", &status_s)?;
+    let verdict: Option<StageVerdict> = verdict_s
+        .as_deref()
+        .map(|s| decode_enum("stage_attempts.verdict", s))
+        .transpose()?;
+    if status != StageAttemptStatus::Succeeded
+        || verdict != Some(StageVerdict::Pass)
+        || consumed_at_ms.is_none()
+    {
+        return Err(StoreError::TransitionConflict(format!(
+            "stage approval gate `{gate_id}` cannot advance attempt `{attempt_id}` (requires Succeeded + Pass + completed coordinator boundary transition)"
+        )));
+    }
+    Ok(())
 }
 
 fn verify_consumable_parent_attempt(

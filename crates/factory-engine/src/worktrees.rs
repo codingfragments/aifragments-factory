@@ -410,7 +410,14 @@ impl WorktreeManager {
                 if (status_tok.starts_with('R') || status_tok.starts_with('C'))
                     && idx + 2 < tokens.len()
                 {
+                    let old_path = tokens[idx + 1];
                     let new_path = tokens[idx + 2];
+                    // P1 #7: Record the removed source path as Deleted for renames (not copies).
+                    if status_tok.starts_with('R') && is_safe_rel_path(old_path) {
+                        entries_map
+                            .entry(old_path.to_string())
+                            .or_insert(ChangedPathKind::Deleted);
+                    }
                     if is_safe_rel_path(new_path) {
                         entries_map.insert(new_path.to_string(), ChangedPathKind::ModifiedOrAdded);
                     }
@@ -558,26 +565,43 @@ impl WorktreeManager {
                 errors.push(format!("unknown source repository id `{}`", wt.repo_id));
                 continue;
             };
-            // Replay-safe: if worktree path no longer exists, prune metadata and succeed
-            if !transport
-                .path_exists(Path::new(&wt.path))
-                .await
-                .unwrap_or(false)
-            {
-                let _ = transport
-                    .exec(
-                        &[
-                            "git".into(),
-                            "-C".into(),
-                            source_repo.local_path.clone(),
-                            "worktree".into(),
-                            "prune".into(),
-                        ],
-                        None,
-                        GIT_TIMEOUT,
-                    )
-                    .await;
-                continue;
+            // Replay-safe: check existence propagating transport errors cleanly; if absent, prune and check exit!
+            match transport.path_exists(Path::new(&wt.path)).await {
+                Ok(false) => {
+                    match transport
+                        .exec(
+                            &[
+                                "git".into(),
+                                "-C".into(),
+                                source_repo.local_path.clone(),
+                                "worktree".into(),
+                                "prune".into(),
+                            ],
+                            None,
+                            GIT_TIMEOUT,
+                        )
+                        .await
+                    {
+                        Ok(out) if out.exit_code == 0 => {}
+                        Ok(out) => errors.push(format!(
+                            "repo `{}` prune failed: {}",
+                            wt.slug,
+                            out.stderr.trim()
+                        )),
+                        Err(e) => {
+                            errors.push(format!("repo `{}` prune transport error: {e}", wt.slug))
+                        }
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    errors.push(format!(
+                        "repo `{}` path_exists transport error: {e}",
+                        wt.slug
+                    ));
+                    continue;
+                }
+                Ok(true) => {}
             }
             match transport
                 .exec(

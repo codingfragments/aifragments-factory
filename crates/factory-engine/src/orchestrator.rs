@@ -197,8 +197,14 @@ impl FactoryEngine {
             ended_at_ms: None,
         };
 
-        // P0 #3 & P1 #12: Single atomic insert-only transaction before any external spawn.
-        store.create_requirement_run_intent(&requirement, &run, &attempt)?;
+        // P0 #3 & P1 #6: Single atomic insert-only transaction before any external spawn;
+        // roll back newly prepared worktrees if intent persistence fails!
+        if let Err(err) = store.create_requirement_run_intent(&requirement, &run, &attempt) {
+            let _ = wt_mgr
+                .cleanup_workspace(self.transport.as_ref(), &workspace, &target_repos)
+                .await;
+            return Err(EngineError::Store(err));
+        }
 
         let launch_res = self
             .launch_stage_attempt(
@@ -270,14 +276,9 @@ impl FactoryEngine {
             });
         }
 
-        // Verify attempt_id is the current latest attempt before doing any external work
-        if prior_attempts.last().map(|a| a.id.as_str()) != Some(attempt_id) {
-            return Err(EngineError::Store(
-                factory_store::StoreError::TransitionConflict(format!(
-                    "attempt `{attempt_id}` is not the current latest attempt for run `{run_id}`"
-                )),
-            ));
-        }
+        // P0 #2: Verify attempt is consumable (latest, unconsumed, non-takeover, zero outstanding gates)
+        // BEFORE performing any external artifact writes!
+        store.check_attempt_consumable(run_id, attempt_id)?;
 
         let workflow = parse_and_validate_workflow(&run.workflow_yaml)?;
         let stage = find_stage(&workflow, &completed_attempt.stage_id)?;
@@ -338,12 +339,18 @@ impl FactoryEngine {
                 );
                 let bytes = serde_json::to_vec_pretty(&report)?;
                 let sha = sha256_hex(&bytes);
-                let rel_path = "artifacts/engine-arch-check.json".to_string();
+                // P0 #2 & P1 #3: Digest-addressed immutable filename + attempt-scoped artifact ID!
+                let file_name = format!("engine-arch-check-{}.json", &sha[..16]);
+                let rel_path = format!("artifacts/{file_name}");
+                let art_id = format!(
+                    "art-arch-{}",
+                    &sha256_hex(format!("{}:{sha}", completed_attempt.id).as_bytes())[..16]
+                );
                 self.transport
-                    .write_file_atomic(&stage_artifacts_dir.join("engine-arch-check.json"), &bytes)
+                    .write_file_atomic(&stage_artifacts_dir.join(&file_name), &bytes)
                     .await?;
                 evaluated_artifacts.push(ArtifactRecord {
-                    id: format!("art-arch-{}", &sha[..16]),
+                    id: art_id,
                     attempt_id: completed_attempt.id.clone(),
                     name: "arch-check.json".into(),
                     sha256: sha,
@@ -357,12 +364,17 @@ impl FactoryEngine {
                 let summary = evaluate_living_docs(&changed_entries, docs_diff_artifact);
                 let bytes = serde_json::to_vec_pretty(&summary)?;
                 let sha = sha256_hex(&bytes);
-                let rel_path = "artifacts/engine-docs-check.json".to_string();
+                let file_name = format!("engine-docs-check-{}.json", &sha[..16]);
+                let rel_path = format!("artifacts/{file_name}");
+                let art_id = format!(
+                    "art-docs-{}",
+                    &sha256_hex(format!("{}:{sha}", completed_attempt.id).as_bytes())[..16]
+                );
                 self.transport
-                    .write_file_atomic(&stage_artifacts_dir.join("engine-docs-check.json"), &bytes)
+                    .write_file_atomic(&stage_artifacts_dir.join(&file_name), &bytes)
                     .await?;
                 evaluated_artifacts.push(ArtifactRecord {
-                    id: format!("art-docs-{}", &sha[..16]),
+                    id: art_id,
                     attempt_id: completed_attempt.id.clone(),
                     name: "docs-check.json".into(),
                     sha256: sha,

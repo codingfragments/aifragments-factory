@@ -372,6 +372,14 @@ pub async fn reconcile_stage_dir(
             warn!("ignoring gate file {name} with unsafe id `{}`", req_file.id);
             continue;
         }
+        // P0: StageApproval gates are strictly coordinator-created at verified stage boundaries —
+        // never accept a worker-originated StageApproval request from gates/*.req.json!
+        if req_file.gate_type == GateType::StageApproval
+            || matches!(req_file.request, GatePayload::StageApproval { .. })
+        {
+            warn!("rejecting unauthorized worker-originated StageApproval gate file `{name}`");
+            continue;
+        }
 
         let candidate = GateRecord {
             id: req_file.id.clone(),

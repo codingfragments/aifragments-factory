@@ -137,9 +137,9 @@ impl BundleBuilder {
             .join("bundles")
             .join(&bundle_hash[..16]);
 
-        // If destination already exists, verify integrity & reuse (or fail with conflict — NEVER overwrite!)
+        // If destination already exists, verify manifest AND actual file digests (never overwrite!)
         if transport.path_exists(&remote_dir).await? {
-            verify_existing_bundle(transport, &remote_dir, &bundle_hash).await?;
+            verify_existing_bundle(transport, &remote_dir, &manifest).await?;
             return Ok(PublishedBundle {
                 bundle_hash,
                 remote_dir,
@@ -166,8 +166,8 @@ impl BundleBuilder {
             .push_dir_create_only(&staging.path, &remote_dir)
             .await?;
         if !newly_published {
-            // Concurrent publisher won the race — verify its published manifest matches our hash!
-            verify_existing_bundle(transport, &remote_dir, &bundle_hash).await?;
+            // Concurrent publisher won the race — verify its manifest AND file digests!
+            verify_existing_bundle(transport, &remote_dir, &manifest).await?;
             return Ok(PublishedBundle {
                 bundle_hash,
                 remote_dir,
@@ -185,10 +185,12 @@ impl BundleBuilder {
     }
 }
 
+/// Verify BOTH `manifest.json` equality AND actual on-node file presence, length, and SHA-256
+/// for every declared bundle entry before treating an existing bundle as a cache hit (P1 #4).
 async fn verify_existing_bundle(
     transport: &dyn NodeTransport,
     remote_dir: &Path,
-    expected_hash: &str,
+    expected: &BundleManifest,
 ) -> EngineResult<()> {
     let manifest_path = remote_dir.join("manifest.json");
     let (_, bytes) = transport
@@ -209,14 +211,41 @@ async fn verify_existing_bundle(
             path: remote_dir.to_string_lossy().into_owned(),
             reason: format!("existing bundle manifest.json is malformed: {e}"),
         })?;
-    if existing.bundle_hash != expected_hash {
+    if &existing != expected {
         return Err(EngineError::BundleIntegrityConflict {
             path: remote_dir.to_string_lossy().into_owned(),
             reason: format!(
-                "manifest bundle_hash `{}` does not match expected `{expected_hash}`",
-                existing.bundle_hash
+                "existing manifest (hash `{}`) does not match expected (hash `{}`)",
+                existing.bundle_hash, expected.bundle_hash
             ),
         });
+    }
+
+    for entry in &expected.files {
+        let file_path = remote_dir.join(&entry.path);
+        if !transport.path_exists(&file_path).await.unwrap_or(false) {
+            return Err(EngineError::BundleIntegrityConflict {
+                path: file_path.to_string_lossy().into_owned(),
+                reason: "published bundle file is missing".into(),
+            });
+        }
+        let (_, content) = transport
+            .read_from_offset(&file_path, 0)
+            .await
+            .map_err(|e| EngineError::BundleIntegrityConflict {
+                path: file_path.to_string_lossy().into_owned(),
+                reason: format!("failed to read published bundle file: {e}"),
+            })?;
+        let actual_sha = sha256_hex(&content);
+        if content.len() != entry.bytes || actual_sha != entry.sha256 {
+            return Err(EngineError::BundleIntegrityConflict {
+                path: file_path.to_string_lossy().into_owned(),
+                reason: format!(
+                    "published file digest mismatch (expected {}, got {actual_sha})",
+                    entry.sha256
+                ),
+            });
+        }
     }
     Ok(())
 }
