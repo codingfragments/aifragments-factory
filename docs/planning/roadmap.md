@@ -40,7 +40,7 @@ M1 is **done** when we can execute the following end-to-end on a single machine:
 
 ---
 
-## 4. Recommended Next Step After Locking Runtime (Rust vs. Go)
+## 4. Next Step — M0 Technical RFCs (Rust Workspace)
 
 Before writing implementation code for M0, produce three short **M0 Technical RFCs** (under `docs/planning/rfcs/`) covering the highest-risk seams:
 1. **RFC-001:** `RexAdapter` & One-Way SSH Bundle Sync Contract (including Rex client focus switching & `Herder` fallback interface).

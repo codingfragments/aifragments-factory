@@ -54,7 +54,7 @@ flowchart TB
 ## 2. Core Components
 
 ### Coordinator Daemon
-> **Implementation Runtime:** Rust (`tokio` + `axum` + `rusqlite` bundled WAL/FTS5 + `ts-rs` for generated TypeScript contracts) — *preferred candidate; final confirmation pending against Go*.
+> **Implementation Runtime:** **Rust** — Cargo workspace using `tokio` (async runtime), `axum` (HTTP/WebSocket/SSE API), `rusqlite` (`bundled` SQLite WAL + FTS5), `ratatui` (native TUI cockpit), and `ts-rs` (generated TypeScript contracts shared with the SvelteKit UI). Keep crates small and modular for fast incremental builds and `cargo nextest` loops.
 
 The daemon owns all durable state, scheduling, artifact storage, memory indexing, persona/skill bundling, and plugin execution. Closing a browser tab or TUI never interrupts running agents.
 

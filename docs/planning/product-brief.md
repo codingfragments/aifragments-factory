@@ -51,7 +51,11 @@ It combines:
 
 ---
 
-## 5. Open Decisions to Finalize Before M0 Scaffolding
+## 5. Locked Stack & Remaining Pre-Launch Decisions
 
-- **Coordinator + TUI Runtime:** **Rust** (`tokio` + `axum` + `rusqlite` + `ratatui` + `ts-rs`, preferred by founder) vs. **Go** (`Bubbletea`, faster agent compile/test loop during dogfooding).
-- **Standalone Brand Name:** Decide whether to keep `aifragments-factory` or adopt a dedicated startup product name before external launch.
+- **Locked Runtime Stack:**
+  - **Coordinator Daemon & Native TUI:** **Rust** (`tokio` + `axum` + `rusqlite` bundled WAL/FTS5 + `ratatui` + `ts-rs`)
+  - **Browser UI:** **SvelteKit + Tailwind CSS v4** (consuming generated Rust TypeScript contracts)
+  - **Plugin Boundary:** Out-of-process JSON-RPC 2.0 over stdio (language-agnostic)
+- **Open Before External Launch:**
+  - **Standalone Brand Name:** Decide whether to keep `aifragments-factory` or adopt a dedicated startup product name before external launch.
