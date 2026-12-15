@@ -56,10 +56,16 @@ pub trait NodeTransport: Send + Sync {
     async fn append_line(&self, remote: &Utf8Path, line: &str) -> Result<()>;
 
     /// Read bytes from `remote` starting at `offset`, returning `(new_offset, bytes)`.
+    /// Callers MUST commit `last_event_offset` only up to the last complete `\n` (0x0A) byte.
     async fn read_from_offset(&self, remote: &Utf8Path, offset: u64) -> Result<(u64, Vec<u8>)>;
 
     /// List files matching a directory prefix (used to discover pending gate requests).
     async fn list_dir(&self, remote: &Utf8Path) -> Result<Vec<String>>;
+
+    /// Open a single multiplexed per-node event/gate watcher stream for all active stages on this node.
+    /// - `LocalTransport`: native `notify` (FSEvents/inotify) watcher + 2s reconciliation sweep.
+    /// - `SshTransport`: single long-lived outbound SSH watcher multiplexing all active stages (avoids OpenSSH MaxSessions saturation).
+    async fn watch_stages(&self, stages_root: &Utf8Path) -> Result<StageWatchStream>;
 }
 ```
 
@@ -212,7 +218,10 @@ Every node uses a predictable root (`~/.aifragments-factory/work/` by default, c
 │       ├── extensions/               # Synced central extensions + factory-bridge.ts
 │       └── prompts/                  # Stage prompt templates
 ├── worktrees/
-│   └── <project>/<req-id>/<repo>/    # Isolated git worktree per requirement & repo
+│   └── <project>/<req-id>/           # RequirementWorkspace root
+│       ├── .factory-workspace.json   # Repo map, base refs, optional PR merge order
+│       └── repos/
+│           └── <repo-slug>/          # Isolated git worktree per affected repo
 └── stages/
     └── <stage-run-id>/               # Per-stage mailbox & outputs
         ├── stage.env.json            # Non-secret stage config (IDs, model policy, artifact paths)
@@ -231,12 +240,12 @@ Every node uses a predictable root (`~/.aifragments-factory/work/` by default, c
 - Bundles contain **zero secrets** — only Persona prompts, Skills, Extensions, and Git-backed Memory slices.
 
 ### Sync Lifecycle per Stage Execution
-1. **Bundle Build & Deduplicated Push:** Coordinator computes `sha256` over the bundle directory. If `<node-root>/bundles/<hash>/manifest.json` already exists on the node, push is skipped (O(1) cache hit). Otherwise push atomically (`rex cp -r` or `tar | ssh` to `.tmp` + `mv`).
-2. **Worktree Preparation:** Ensure `<worktrees>/<project>/<req>/<repo>` exists on branch `factory/<req-slug>` off the target base ref.
+1. **Bundle Build & Deduplicated Push:** Coordinator computes `sha256` over the bundle directory. If `<node-root>/bundles/<hash>/manifest.json` already exists on the node, push is skipped (O(1) cache hit). Otherwise push atomically using standard `tar -czf - | ssh <host> ...` to `.tmp` + `mv` (keeping `Rex` and `Herder`/fallback nodes 100% consistent, with optional `rex cp` fast-path).
+2. **Requirement Workspace Preparation:** Ensure `<worktrees>/<project>/<req-id>/repos/<repo>/` worktrees exist on branch `factory/<req-slug>` off each repo's base ref, and write `.factory-workspace.json`. Single-repo requirements launch with direct repo `cwd`; multi-repo requirements launch at the parent workspace root.
 3. **Launch:** Spawn harness via `MultiplexerAdapter::spawn_block` pointing at `<stages>/<stage-run-id>/`.
-4. **Live Tailing (Outbound Pull Loop):** Coordinator polls/tails `events.jsonl` via `read_from_offset` (250ms local / 500ms SSH adaptive backoff) and checks `gates/` for new `*.req.json` files.
+4. **Live Multiplexed Watching (Outbound Stream):** Coordinator subscribes to the node's single `watch_stages()` stream (`notify` locally in M1; one long-lived multiplexed outbound SSH watcher per host in M2) plus a 2s reconciliation sweep. Every `events.jsonl` read buffers incomplete trailing bytes and advances `last_event_offset` strictly to the last complete `\n` (`0x0A`) boundary so torn writes never corrupt or drop events.
 5. **Steering & Gate Responses (Outbound Push):** Coordinator appends steering/abort commands to `inbox.jsonl` via `append_line` and writes `gates/<gate-id>.res.json` via `write_file_atomic`.
-6. **Checkpoint Artifact Pull:** On `stage_completed` / `stage_failed` / `aborted`, Coordinator pulls `artifacts/`, git diff summary, and `session/` transcript into the Coordinator's local artifact store and indexes metadata into SQLite.
+6. **Checkpoint Artifact Pull:** On `stage_completed` / `stage_failed` / `aborted`, Coordinator pulls `artifacts/`, per-repo git diff summaries, and `session/` transcript into the Coordinator's local artifact store and indexes metadata into SQLite.
 
 ---
 

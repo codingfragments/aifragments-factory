@@ -89,6 +89,7 @@ pub enum RunStatus {
     Queued,
     Running,
     WaitingForHuman,    // Interactive gate (ask/brief/grill), Plan approval, PR sign-off, or Pi UI prompt
+    PausedForTakeover,  // Human typed directly into the live Rex Pi pane; auto-advance frozen until handback
     NeedsIntervention,  // Budget cap hit, fallback chain exhausted, retry limit hit, or process crash
     Paused,
     Completed,
@@ -113,7 +114,7 @@ Embedded single-file database at `~/.aifragments-factory/state.db` (`PRAGMA jour
 | `repositories` | Repos belonging to a project (`id`, `project_id`, `local_path`, `default_branch`, `arch_role`) |
 | `nodes` | Worker nodes (`id`, `label`, `transport_kind`, `mux_kind`, `ssh_host`, `work_root`, `health_json`) — M1 seeds `local` |
 | `requirements` | Concurrent work items (`id`, `project_id`, `title`, `description`, `target_repos_json`, `status`, `created_at`) |
-| `runs` | Workflow DAG runs per requirement (`id`, `requirement_id`, `workflow_yaml`, `status`, `current_stage`, `worktrees_json`) |
+| `runs` | Workflow DAG runs per requirement (`id`, `requirement_id`, `workflow_yaml`, `status`, `current_stage`, `workspace_json` holding `RequirementWorkspace`, `pr_set_json` for multi-repo PR sets) |
 | `stage_attempts` | Every node in the Task-History Graph (`id`, `run_id`, `stage_id`, `attempt_no`, `parent_attempt_id`, `transition_reason`, `node_id`, `persona_id`, `mux_handle_json`, `last_event_offset`, `status`, `started_at`, `ended_at`) |
 | `artifacts` | Structured outputs per stage attempt (`id`, `attempt_id`, `name`, `sha256`, `rel_path`, `mime_type`) |
 | `gates` | Live `ask`/`brief`/`grill` & stage-boundary approval records (`id`, `run_id`, `attempt_id`, `gate_type`, `status`, `request_json`, `response_json`, `created_at`, `resolved_at`) |
@@ -121,6 +122,7 @@ Embedded single-file database at `~/.aifragments-factory/state.db` (`PRAGMA jour
 | `memory_docs` + `memory_fts` | Virtual FTS5 table indexing Git-backed Memory Layers 0–2 (`layer`, `scope_id`, `rel_path`, `title`, `body`, `content_sha256`) |
 | `memory_proposals` | Agent-proposed updates awaiting human accept/reject at PR gate (`id`, `run_id`, `target_layer`, `target_path`, `diff_markdown`, `status`) |
 | `plugins` | Registered core & external plugins (`id`, `version`, `capabilities_json`, `status`) |
+| `feedback_items` | Local in-app dogfooding feedback captured from every Web UI & TUI view (`id`, `kind`, `title`, `notes`, `route`, `run_id`, `stage_id`, `screenshot_path`, `status`, `created_at`) |
 
 ---
 
@@ -195,17 +197,20 @@ pub enum GatePayload {
 
 ## 6. M1 Contracts for Cross-Architecture & Living-Docs Checks
 
-To keep M1 tight yet genuinely useful from Day 1, both checks run as structured sub-passes during the **Review** stage with typed JSON output rendered natively in the PR Gate UI:
+To keep M1 tight, high-signal, and immune to false-positive retry loops during dogfooding, findings use a **two-tier severity policy**:
+- **`hard_blocker` (Deterministic / Declared Rules):** Explicit constraints declared in Layer 1 `topology.yaml` (e.g., crate/module dependency prohibitions), schema drift checks, or broken links in `docs/`. These safely auto-backtrack to **Implement** within retry caps.
+- **`advisory` (LLM-Inferred Architecture & Doc Suggestions):** Nuanced architectural critiques, boundary smells, or suggested ADR additions. Surfaced prominently as one-click **"Send Back to Implement"** vs. **"Accept / Dismiss"** cards at Gate 2 (PR Sign-Off). Projects may opt into `strict_blocking: true` once their Layer 1 rules are calibrated.
 
 ### Cross-Architecture Check (`arch-check.json`)
-- **Inputs:** Unified diff across all worktrees of the Requirement + Layer 1 (`topology.yaml`, `adrs/`, `contracts.md`).
+- **Inputs:** Unified diffs across all `RequirementWorkspace.repos[]` + Layer 1 (`topology.yaml`, `adrs/`, `contracts.md`).
 - **Output Schema:**
   ```json
   {
     "verdict": "pass | warn | fail",
     "violations": [
       {
-        "severity": "blocker | warning",
+        "severity": "hard_blocker | advisory",
+        "origin": "declared_rule | llm_inferred",
         "rule_ref": "ADR-0002 / topology.yaml#core-vendor-neutral",
         "repo": "aifragments-factory",
         "file": "crates/factory-engine/src/scheduler.rs",
@@ -215,8 +220,21 @@ To keep M1 tight yet genuinely useful from Day 1, both checks run as structured 
     ]
   }
   ```
-- Any `blocker` automatically backtracks to **Implement** (or **Plan** if an ADR amendment is required) within retry caps.
 
 ### Living Documentation Check (`docs-diff.md`)
-- **Inputs:** Requirement diff + repository `docs/` & `readme.md` index.
-- **Output:** Either `no_docs_impact` with justification, or concrete doc updates applied directly to the worktree branch (plus a flag if a new ADR is warranted), displayed side-by-side at the PR Gate.
+- **Inputs:** Per-repo diffs across `RequirementWorkspace.repos[]` + repository `docs/` & `readme.md` index.
+- **Output:** Either `no_docs_impact` with justification, or concrete doc updates applied directly to the worktree branch(es) plus an advisory ADR flag if warranted, displayed side-by-side at Gate 2 alongside the Requirement PR Set (one PR per dirty repo, ordered by `topology.yaml` merge dependencies when present).
+
+---
+
+## 7. Built-In Local Feedback Capture & Static Demo / Test Mode
+
+Two first-class developer-experience capabilities ship across **all UI surfaces** (SvelteKit + Ratatui TUI) starting in M0/M1:
+
+1. **Global Local Feedback Button (All UI Views):**
+   - Persistent feedback trigger in the SvelteKit top bar / floating action button and a dedicated hotkey in the Ratatui TUI.
+   - Captures `kind` (`bug | feature | polish | idea`), `title`, `notes`, active route/project/run/stage context, and optional local screenshot path into SQLite `feedback_items`.
+   - Exportable as Markdown or promotable straight into a new `Requirement` during dogfooding.
+2. **Static Data / Demo Mode (`factoryd --demo` & Frontend Fixture Mode):**
+   - Deterministic, realistic in-memory / fixture dataset covering multiple projects, multi-repo requirements, concurrent stages across the Swimlane Kanban, a rich Task-History Graph (showing a test retry + model failover + takeover event), pending `ask` / `brief` / `grill` gates, Cross-Arch & Living-Docs PR-Gate cards, Memory promotion proposals, Personas, Skills, Nodes, Plugins, and Telemetry summaries.
+   - Serves three purposes simultaneously: **interactive onboarding/learning**, **seed demos without burning LLM tokens**, and **fast deterministic unit / component / E2E UI tests**.

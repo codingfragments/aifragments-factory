@@ -17,15 +17,32 @@ To deliver **both** deterministic structured orchestration **and** zero-friction
 
 ```rust
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct RepoWorktree {
+    pub repo_id: String,
+    pub slug: String,
+    pub path: String,
+    pub branch: String,
+    pub base_ref: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct RequirementWorkspace {
+    pub root: String,                 // <worktrees>/<project>/<req-id>
+    pub repos: Vec<RepoWorktree>,     // 1..N isolated repo worktrees
+    pub active_cwd: String,           // Direct repo path for 1-repo; `root` for N-repo
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct StageLaunchConfig {
     pub stage_run_id: String,
-    pub worktree_path: String,
+    pub workspace: RequirementWorkspace,
     pub bundle_dir: String,
     pub stage_dir: String,            // <node-root>/stages/<stage-run-id>
     pub session_id: String,
     pub persona: ResolvedPersona,
     pub initial_prompt: String,
     pub budget_cap_usd: Option<f64>,
+    pub trust_project_pi: bool,       // Default false (--no-approve)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -47,6 +64,8 @@ pub enum HarnessEvent {
     ModelSwitched { from_model: String, to_model: String, reason: String, ts_ms: i64 },
     HumanPromptOpened { source: String, title: Option<String>, ts_ms: i64 },
     HumanPromptClosed { source: String, ts_ms: i64 },
+    HumanTakeoverStarted { trigger: String, ts_ms: i64 },
+    HumanTakeoverReleased { note: Option<String>, ts_ms: i64 },
     GateRequested { gate_id: String, gate_type: GateType, ts_ms: i64 },
     GateResolved { gate_id: String, ts_ms: i64 },
     ArtifactEmitted { name: String, rel_path: String, sha256: String, ts_ms: i64 },
@@ -87,12 +106,17 @@ pub trait HarnessAdapter: Send + Sync {
 
 Verified against Pi 1.8.0 CLI (`docs/cli.md`) and Extension API (`docs/extensions.md`).
 
-### 3.1 Exact Invocation & Isolation
-`PiHarnessAdapter::prepare_env` creates `<stage_dir>/pi-agent/` as an isolated `--agent-dir` that:
-- Links/references user provider credentials (`auth.json` and `models.json` when present) without mutating `~/.pi/agent`
-- Writes `stage-prompt.md` (initial task + stage contract) and `persona-memory.md` (`persona.md` + `memory-slice.md`)
+### 3.1 Exact Invocation, Credential Hygiene & MCP/Trust Isolation
+`PiHarnessAdapter::prepare_env` creates `<stage_dir>/pi-agent/` as an isolated `--agent-dir`:
+- **Credentials & Model Catalogs:** Symlinks host `<host-pi-agent-dir>/auth.json` and `models.json` (when present) into `<stage_dir>/pi-agent/` so Pi's atomic OAuth token refreshes stay shared across concurrent runs without mutating `~/.pi/agent` settings. Headless/remote nodes without `auth.json` continue using environment API keys normally.
+- **Opt-In Layered MCP Resolution (No Personal MCP Leakage):** Personal `~/.pi/agent/mcp.json` is **never** inherited silently. Instead, the Coordinator resolves allowed MCP servers from three explicit layers:
+  1. **Global Factory MCP Allowlist** (centralized factory config shared across Personas),
+  2. **Project MCP Additions** (project-level config), and
+  3. **Persona MCP Additions** (stage-specific tools).
+  If the resolved allowlist is empty, Pi runs with `--no-mcp`; otherwise the Coordinator materializes `<stage_dir>/pi-agent/mcp.json` with only the resolved servers.
+- **Prompts & Memory:** Writes `stage-prompt.md` (initial task + stage contract) and `persona-memory.md` (`persona.md` + `memory-slice.md`).
 
-`build_spawn_spec` launches interactive `pi` directly inside Rex:
+`build_spawn_spec` launches interactive `pi` directly inside Rex (`cwd = cfg.workspace.active_cwd`):
 
 ```text
 pi \
@@ -107,12 +131,14 @@ pi \
   [-e <bundle_dir>/extensions/<central-ext> ...] \
   --no-skills \
   [--skill <bundle_dir>/skills/<central-skill> ...] \
+  [--no-mcp] \
   --append-system-prompt <stage_dir>/persona-memory.md \
-  --approve
+  --no-approve
 ```
 
 **Why these exact flags:**
-- `--no-extensions` + explicit `-e` and `--no-skills` + explicit `--skill` guarantee **100% deterministic, centrally controlled tooling** per Persona (preventing stray user dotfiles from causing non-reproducible factory runs).
+- `--no-extensions` + explicit `-e` and `--no-skills` + explicit `--skill` guarantee **100% deterministic, centrally controlled tooling** per Persona.
+- **`--no-approve` by default** prevents untrusted third-party repo `.pi/` scripts/extensions from executing automatically while still allowing repo `AGENTS.md` / `CLAUDE.md` coding conventions to load. Projects that explicitly rely on repo-local `.pi/` extensions can opt in via `trust_project_pi: true` (passing `--approve`).
 - `--session-dir` + `--session-id` isolates each stage's JSONL session tree cleanly for checkpoint pulling and M3 Session Insights.
 - Launching `pi` in interactive mode (no `--mode rpc` / `--print`) keeps the live Pi TUI active inside the Rex block at all times.
 - Environment variable `FACTORY_STAGE_DIR=<stage_dir>` (non-secret path) tells `factory-bridge.ts` where its mailbox directory lives.
@@ -132,9 +158,16 @@ pi \
 | `tool_execution_start` / `end` | `ToolStarted` / `ToolEnded` | Powers live activity feed in Browser UI & TUI |
 | `model_select` | `ModelSwitched` | Logs manual or automatic failover transitions |
 | `ui_prompt_start` / `end` | `HumanPromptOpened` / `Closed` | **Crucial:** Immediately flags the run as `NeedsIntervention` in Kanban/TUI even if an unexpected terminal dialog opens in Rex |
+| `input` | `HumanTakeoverStarted` | **Takeover Lease:** Any human-typed TUI input (not originated by `inbox.jsonl`) immediately freezes auto-advance & stage teardown until explicit handback (`/factory-resume` or UI button) |
 | `after_provider_response` | Failover trigger | Detects retryable `429`/`5xx`/provider errors and advances Persona fallback chain via `pi.setModel(...)` |
-| `agent_settled` | `AgentSettled` | Signals idle/settled state; if no explicit `factory_complete_stage` was called, emits a prompt or settles for human inspection |
+| `agent_settled` | `AgentSettled` | **1-Strike Silent-Settlement Guard:** If settled during automated mode without `factory_complete_stage`, sends 1 structured nudge (*"Emit required artifacts and call `factory_complete_stage`"*); if still silent, escalates to `WaitingForHuman` |
 | `session_shutdown` | `SessionEnded` | Flushes remaining events cleanly |
+
+#### A.1 Human Takeover Lease & `/factory-resume`
+Because humans and the Coordinator share a live interactive Pi TUI inside Rex:
+- `factory-bridge.ts` tracks prompts injected by `inbox.jsonl`. Any other `pi.on("input")` event emits `HumanTakeoverStarted` and transitions the run to `PausedForTakeover` (shown visibly in Pi's TUI status bar, Kanban, and TUI cockpit).
+- While in `PausedForTakeover`, the Coordinator never auto-advances, retries, or tears down the Rex pane.
+- The user hands control back either by running `/factory-resume [note]` inside Pi (registered via `pi.registerCommand("factory-resume", ...)`) or clicking **"Hand Back to Factory"** in SvelteKit/TUI (which delivers a `resume_takeover` command via `inbox.jsonl`), emitting `HumanTakeoverReleased`.
 
 #### B. Coordinator -> Pi Control via `inbox.jsonl`
 `factory-bridge.ts` watches `<stage_dir>/inbox.jsonl` (fs watch + 250ms fallback poll) and processes newline-delimited commands idempotently by `seq`:
