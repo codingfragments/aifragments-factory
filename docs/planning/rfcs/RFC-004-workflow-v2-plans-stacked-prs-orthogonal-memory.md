@@ -179,23 +179,27 @@ StageCompleted {
 
 When a harness emits an unrecognized `transition` key not present in `stage.transitions`, the engine refuses silent fallback and escalates cleanly to `NeedsIntervention`.
 
+**Durable Persistence Across Crash Recovery:** The resolved transition key is persisted atomically in `stage_attempts.outcome_transition` inside `ingest_stage_events_with_transition_and_artifacts` (alongside `verdict` and `last_event_offset`). `reconcile_unconsumed_completions` ALWAYS reads `stage_attempts.outcome_transition` verbatim (falling back to the legacy v1 `verdict -> transition` mapping ONLY when `outcome_transition IS NULL`), guaranteeing non-default transitions such as `verdict: Pass, transition: "re_discover"` survive crashes identically!
+
 ### 4.2 Static Validation Rules (Enforced at Load & Launch Time)
 
 1. **Scope-constrained control targets:**
    - Outer stages may target another outer stage ID, `$completed`, `$cancelled`, or `$needs_intervention`. (`$change_done` and `$replan` are **forbidden** outside `change_loop`.)
    - Inner `change_loop` stages may target another inner stage ID, `$change_done`, `$replan`, or `$needs_intervention`. (`$completed` and `$cancelled` are **forbidden** inside `change_loop` so one Change can never prematurely terminate the entire Run!)
-2. **Executor purity:**
-   - `kind: harness` MUST declare a valid `persona` and `outputs`/`memory`.
-   - `kind: human` and `kind: wait` MUST NOT declare a `persona`.
+2. **Executor purity & required fields:**
+   - `kind: harness` MUST declare `persona` (non-empty) and `max_retries` (`>= 1` when participating in any cycle; defaults to `1` if acyclic). `outputs`, `memory`, and `artifact_inputs` are optional (defaulting to `[]` / default read policy).
+   - `kind: human` and `kind: wait` MUST NOT declare `persona` and MUST declare `max_cycles >= 1` if participating in any cycle.
    - At most one `kind: change_loop` stage per workflow.
-3. **Universal cycle bounding (zero unbounded loops):**
-   - Build the directed graph over ALL transition edges (not only `pass`/`next`!).
-   - Every strongly connected component / cycle MUST traverse at least one stage declaring an explicit `max_cycles: u32` (for `human`/`wait` or cross-stage loops) or `max_retries: u32` (for `harness` stages).
-   - `max_retries` / `max_cycles` counts executions scoped to `(run_id, change_id_or_outer, stage_id)` (fixing M1a's stage-only retry counter!). Exceeding any bound deterministically transitions to `$needs_intervention`.
-4. **Delivery & Memory bounds:**
+3. **Mathematical cycle bounding (zero unbounded cycles or subcycles):**
+   - Construct the full directed transition graph `G = (V, E)` over ALL transition edges in each scope.
+   - Let `V_unbounded` be all vertices in `V` that do NOT declare an explicit positive cycle cap (`max_retries >= 1` for `harness`, `max_cycles >= 1` for `human`/`wait`).
+   - Run Kahn's topological sort on the induced subgraph `G[V_unbounded]`: **the workflow is rejected unless `G[V_unbounded]` is strictly acyclic!** This mathematically proves every cycle — including nested subcycles inside larger SCCs — traverses at least one bounded vertex.
+   - Counters are scoped strictly to `(run_id, change_id_or_outer, stage_id)`. Exceeding any cap deterministically transitions to `$needs_intervention`.
+4. **Delivery, Memory & Artifact-Input Bounds:**
    - `branch_strategy` is strictly `rebase_on_main | stacked` (parallelism is controlled strictly via `execution: sequential | dependency_dag`).
-   - Every `memory.read` entry (including `task`) carries an explicit `max_bytes` (or inherits the workflow's `memory_defaults.task_max_bytes`, default `8192`).
-   - `in_repo_memory_editable: true` is permitted **only** on stages running inside an open Change PR worktree (forbidden on post-merge outer `doc` stages!).
+   - Every `memory.read` entry (including `task`) carries an explicit `max_bytes` (or inherits `memory_defaults.task_max_bytes`, default `8192`).
+   - Large full-fidelity inputs (such as conflict diffs for `merge-verifier`) are delivered via **`artifact_inputs`** — immutable, SHA-256-verified files materialized under `<stage_dir>/inputs/` with **no byte truncation**; missing or digest-mismatched required `artifact_inputs` fail closed (`NeedsIntervention`).
+   - `in_repo_memory_editable: true` is permitted on any `change_loop` stage operating inside a Change's own isolated worktree (pre-PR or open-PR, so edits land in that Change's PR), and is **forbidden** on post-merge outer stages (such as closing `doc`).
 
 ### 4.3 Reference End-to-End Workflow (`feature-sdlc-v2` — Passes Every Validator Rule!)
 
@@ -235,9 +239,7 @@ task_memory:
   change:
     - { key: impl_notes, file: impl-notes.md }
     - { key: review_comments, file: review-comments.json }
-    - { key: conflict_report, file: conflict-report.md }
-    - { key: original_diff, file: original.diff }
-    - { key: parent_merge_diff, file: parent-merge.diff }
+    - { key: conflict_summary, file: conflict-summary.md }
 
 stages:
   - id: enqueue
@@ -405,6 +407,12 @@ stages:
         persona: release-operator
         max_retries: 2
         require_human_confirm: true
+        memory:
+          read:
+            - { scope: repo, max_bytes: 6144 }
+            - { scope: persona, max_bytes: 4096 }
+            - { scope: task, keys: [initiative.plan_spec], max_bytes: 8192 }
+        outputs: [merge-result.json]
         transitions:
           pass: $change_done
           conflict: conflict_resolve
@@ -415,10 +423,12 @@ stages:
         board_column: implement
         persona: careful-implementer
         max_retries: 2
+        artifact_inputs: [conflict-report.md, original.diff, parent-merge.diff]
         memory:
           read:
             - { scope: repo, max_bytes: 8192 }
-            - { scope: task, keys: [initiative.plan_spec, change.conflict_report], max_bytes: 12288 }
+            - { scope: task, keys: [initiative.plan_spec, change.conflict_summary], max_bytes: 12288 }
+        outputs: [conflict-resolution.md]
         transitions:
           pass: merge_verify
 
@@ -428,11 +438,13 @@ stages:
         board_column: verify
         persona: merge-verifier
         max_retries: 2                     # Bounds `merge_verify -> fail -> conflict_resolve`!
+        # Full, hash-pinned, untruncated diffs materialized in `<stage_dir>/inputs/` (fail-closed if missing/mismatched!):
+        artifact_inputs: [conflict-report.md, original.diff, parent-merge.diff, resolved.diff]
         memory:
           read:
             - { scope: repo, max_bytes: 8192 }
             - { scope: persona, max_bytes: 6144 }
-            - { scope: task, keys: [initiative.plan_spec, change.conflict_report, change.original_diff, change.parent_merge_diff], max_bytes: 16384 }
+            - { scope: task, keys: [initiative.plan_spec, change.conflict_summary], max_bytes: 12288 }
         outputs: [merge-verify.md]
         transitions:
           pass: test_review                # Flows through test_review -> pr_signoff -> push_pr!
@@ -487,13 +499,20 @@ stages:
    `PausedForTakeover` > `NeedsIntervention` > `WaitingForHuman` > `Running` > `WaitingForExternal` > `Queued` > `Completed`.
 4. **Pinned Task Memory Revisions:** Every `task_memory_entries` update increments `revision` (and stores immutable `content_sha256`). Each stage attempt's bundle manifest records the exact `(mem_key, revision, content_sha256)` sliced, so revising `plan.yaml` in `Plan v2` never rewrites the audit trail of earlier attempts.
 
-### 5.2 Multi-Repository `Change` PR Set Aggregation (`change_repo_prs`)
+### 5.2 Multi-Repository `Change` PR Set Aggregation & Merge-Eligibility Invariant
 
-A single `Change` (such as `ch-03-sdk-web` spanning `[atlas-sdk, atlas-web]`) owns one `change_repo_prs` row per affected repository (recording `repo_id`, `branch`, `base_branch`, `merge_order`, `pr_number: Option<u32>`, `expected_head_sha`, `remote_head_sha`, `parent_change_id`, `branch_point_sha`, `restack_state`, `merge_commit_sha`, `state`, `cursor_json`).
+A single `Change` (such as `ch-03-sdk-web` spanning `[atlas-sdk, atlas-web]`) owns one `change_repo_prs` row per affected repository (recording `repo_id`, `branch`, `base_branch`, `merge_order`, `pr_number: Option<u32>`, `expected_head_sha`, `remote_head_sha`, `pre_push_remote_sha`, `pending_push_head_sha`, `parent_change_id`, `branch_point_sha`, `restack_state`, `merge_commit_sha`, `state`, `cursor_json`).
+
+**Per-Repository Merge Eligibility Invariant (Mandatory for Stacked & Multi-Repo Safety):**
+A `change_repo_prs` entry is eligible for automated `merge` (`approved_and_green -> merge`) OR counted as integrated toward `merged_externally -> $change_done` **ONLY IF ALL FOUR HOLD:**
+1. **Parent Integrated:** Same-repository `parent_change_id` is `NULL`, OR its parent `change_repo_prs` row has `state = 'merged'` AND this row has `restack_state = 'idle'`.
+2. **Final Integration Base Verified:** Live PR `base_branch` (and for `PrMerged`, `merged_into_branch`) equals `repository.default_branch` (e.g., `main`). Merging a stacked child PR into its unmerged parent feature branch **NEVER** satisfies Change completion — it instead escalates both child and parent to `NeedsIntervention` because the parent branch head was mutated out-of-band!
+3. **Head SHA Verified:** Live PR head SHA equals `expected_head_sha` (re-verified after any restack).
+4. **Checks & Approval Valid on Final Base:** Approval and green CI checks apply specifically to `(expected_head_sha, repository.default_branch)`.
 
 **Aggregation Rules for `pr_review_wait` and `merge`:**
-- **Partial Merge Never Completes a Change:** `merged_externally` (`$change_done`) fires **only when EVERY required repository PR in `change_repo_prs` has `state = Merged`**.
-- **Ordered Merge:** Automated `merge` merges required PRs strictly in ascending `(merge_order, repo_slug)` order (derived from `topology.yaml`), binding each merge to its verified `expected_head_sha`.
+- **Partial Merge Never Completes a Change:** `merged_externally` (`$change_done`) fires **only when EVERY required repository PR in `change_repo_prs` has `state = Merged` into its final `repository.default_branch`**.
+- **Ordered Merge:** Automated `merge` merges eligible required PRs strictly in ascending `(merge_order, repo_slug)` order (derived from `topology.yaml`), passing `expected_head_sha` to `pr.merge`.
 - **Partial Merge + Sibling Failure:** If `atlas-sdk` merged while `atlas-web` received `ChangesRequested` or `ChecksFailed`, the coordinator **never** attempts to auto-revert `atlas-sdk`; it preserves `atlas-sdk`'s `Merged` state and routes only the unmerged `atlas-web` PR back through `implement` (or `NeedsIntervention` on `ClosedWithoutMerge`).
 
 ---
@@ -555,6 +574,7 @@ pub enum ExternalEvent {
         pr_number: u32,
         external_event_id: String,
         head_sha: String,
+        base_branch: String,       // Must match repository.default_branch for merge eligibility!
         #[ts(type = "number")]
         ts_ms: i64,
     },
@@ -563,6 +583,7 @@ pub enum ExternalEvent {
         repo_id: String,
         pr_number: u32,
         external_event_id: String,
+        merged_into_branch: String, // Must match repository.default_branch; non-final base escalates!
         merge_commit_sha: String,
         merged_by: Option<String>,
         #[ts(type = "number")]
@@ -605,26 +626,31 @@ pub enum ExternalEvent {
 
 ```mermaid
 flowchart TB
-    P1["Parent PR Merged (squash)\nold head: branch_point_sha -> main: sha_main_new"] --> Check{Takeover Lease\non Child Change?}
+    P1["Parent PR Merged into main (squash)\nold head: ch2.branch_point_sha -> main: sha_main_new"] --> Check{Takeover Lease\non Child Change?}
     Check -- Active --> Defer[Record observation;\nmark restack_state=Pending]
-    Check -- None --> Rebase["git rebase --onto origin/main <branch_point_sha> <child_branch>"]
-    Rebase -- Clean --> Push["Re-check Takeover Lease;\ngit push --force-with-lease=<branch>:<expected_remote_sha>"]
-    Push --> Retarget["Update expected_remote_sha;\nplugin pr.retarget_base(pr, main);\nupdate grandchild branch_point_sha"]
+    Check -- None --> Rebase["git rebase --onto origin/main <ch2.branch_point_sha> <ch2_branch>"]
+    Rebase -- Clean --> PersistPre["Persist pre_push_remote_sha + pending_push_head_sha\n(restack_state=rebased_pending_push)"]
+    PersistPre --> Push["Re-check Takeover Lease;\ngit push --force-with-lease=<branch>:<pre_push_remote_sha>"]
+    Push --> Retarget["restack_state=pushed_pending_retarget;\nplugin pr.retarget_base(pr, main);\nrestack_state=idle (preserve ch3's OLD branch_point_sha!)"]
+    Retarget --> Grandchild["Topologically restack ch3 using ch3's OLD branch_point_sha\nonto ch2's new head, THEN update ch3.branch_point_sha"]
     Rebase -- Conflict --> Policy{conflict_policy.mode?}
     Policy -- human_gate --> HumPause[Pause in WaitingForHuman]
-    Policy -- harness_resolve --> Suspend[Invalidate prior ExternalWait;\nwrite conflict-report.md + diffs]
+    Policy -- harness_resolve --> Suspend["Invalidate prior ExternalWait;\nwrite hash-pinned full diffs to <stage_dir>/inputs/"]
     Suspend --> Res[conflict_resolve: careful-implementer]
-    Res --> Ver[merge_verify: merge-verifier Persona]
+    Res --> Ver["merge_verify: merge-verifier Persona\n(full untruncated artifact_inputs)"]
     Ver -- Pass --> TR[Mandatory test_review -> pr_signoff -> push_pr]
     Ver -- Fail --> Res
 ```
 
 **Hard Operational Guarantees:**
-1. **Immutable `branch_point_sha`:** Recorded per repository at exact branch creation (or updated atomically when a middle Change in a 3-deep stack restacks), never conflated with a mutable `parent_head_sha`.
-2. **Explicit Expected-SHA Force Lease:** Every push uses `git push --force-with-lease=<branch>:<expected_remote_sha>`, failing closed if an external human or CI bot pushed an unexpected commit to the remote branch.
-3. **Multi-Step Restack Crash Recovery (`restack_state`):** Persists `Idle -> Pending -> RebasedPendingPush -> PushedPendingRetarget -> Idle` (or `Conflict`). A crash between `git push` and `pr.retarget_base` resumes cleanly at `PushedPendingRetarget` on daemon startup without re-rebasing!
-4. **3-Deep Stack Order:** Restacks execute strictly in topological parent-to-child order: `ch-02` rebases onto `origin/main` and pushes `new_c2_sha`, then `ch-03` rebases `--onto <new_c2_sha> <ch03.branch_point_sha>` and updates `ch-03.branch_point_sha = new_c2_sha`.
-5. **Per-Operation Takeover Guard:** `PausedForTakeover` is re-verified immediately before `git rebase`, `git push`, `pr.retarget_base`, and `pr.merge`.
+1. **Immutable `branch_point_sha` Per Child:** Recorded per repository at exact branch creation and **preserved unchanged until that specific child itself completes its own rebase** (retaining `ch-03.branch_point_sha` while `ch-02` pushes & retargets so `ch-03` can run `git rebase --onto <new_c2_sha> <ch03.branch_point_sha> feat/ch-03` before updating `ch-03.branch_point_sha = <new_c2_sha>`!).
+2. **Pre-Push Crash-Safe Force-With-Lease Protocol:** Before running `git push --force-with-lease=<branch>:<pre_push_remote_sha>`, the coordinator durably persists BOTH `pre_push_remote_sha` (old remote head) and `pending_push_head_sha` (intended new local rebased head) with `restack_state = 'rebased_pending_push'`. On restart recovery:
+   - Fetch `actual_remote_sha` for `<branch>`:
+   - If `actual_remote_sha == pre_push_remote_sha` → push never landed; retry force-with-lease push.
+   - If `actual_remote_sha == pending_push_head_sha` → push ALREADY landed before crash; advance directly to `pushed_pending_retarget` and invoke `pr.retarget_base`!
+   - Otherwise → unexpected external commit on remote; escalate cleanly to `NeedsIntervention`.
+3. **Full Untruncated Conflict-Verification Inputs:** Before launching `conflict_resolve` / `merge_verify`, the coordinator materializes immutable, SHA-256-verified full diff artifacts (`conflict-report.md`, `original.diff`, `parent-merge.diff`, and post-resolution `resolved.diff`) under `<stage_dir>/inputs/` without byte-cap truncation; missing or mismatched required `artifact_inputs` fail closed (`NeedsIntervention`).
+4. **Per-Operation Takeover Guard:** `PausedForTakeover` is re-verified immediately before `git rebase`, `git push`, `pr.retarget_base`, and `pr.merge`.
 
 ---
 
@@ -672,13 +698,13 @@ pub enum MemoryGovernancePolicy {
 
 ### 8.2 Collision-Free Canonical Identity & Hybrid Worktree Isolation
 
-Every `MemoryDoc.id` is derived deterministically from `(source_kind, scope_owner_id, layer, normalized_rel_path)`:
-- **`FactoryRepo`:** `sha256("factory_repo:" + canonical_memory_root + ":" + layer + ":" + normalized_rel_path)[..16]` — with repository notes stored under `repos/<project_slug>/<repo_slug>/*.md` (falling back to legacy `repos/<repo_slug>/` for M1a compatibility) so two projects with a repo named `api` never collide!
+Every `MemoryDoc.id` is derived deterministically from `(source_kind, scope_owner_id, layer, normalized_rel_path)` — always including the stable `scope_owner_id` (`"global"`, `project.id`, `repository.id`, `workflow_family`, or `persona.id`):
+- **`FactoryRepo`:** `sha256("factory_repo:" + canonical_memory_root + ":" + scope_owner_id + ":" + layer + ":" + normalized_rel_path)[..16]`. Repository notes use project-qualified paths `repos/<project_slug>/<repo_slug>/*.md`. Legacy M1a `repos/<repo_slug>/*.md` fallback is permitted **only when `repo_slug` resolves unambiguously to a single `Repository` under that `memory_root`**; if two projects sharing a `memory_root` both own a repo named `api`, the scanner emits an explicit diagnostic requiring migration to `repos/<project_slug>/<repo_slug>/` instead of silently colliding!
 - **`InRepo`:** `sha256("in_repo:" + repository.id + ":repository:" + normalized_rel_path)[..16]` — two repositories both opting into `AGENTS.md` always produce distinct canonical IDs!
 - **Revision & Isolation:**
   - Hub FTS5 indexes `in_repo_memory_paths` strictly from each repository's configured `default_branch` checkout (symlink-safe containment enforced inside repo root).
   - Running `Change` bundles slice `in_repo_memory_paths` from **that Change's own isolated worktree**, so concurrent Changes never leak unmerged memory edits into each other!
-  - Updates to `in_repo_memory_paths` happen **exclusively inside an open Change's PR** (never out-of-band and never in post-merge outer `doc` stages).
+  - Updates to `in_repo_memory_paths` happen **exclusively inside a Change's own isolated worktree** (landing in that Change's PR, never out-of-band and never in post-merge outer `doc` stages).
 
 ### 8.3 Crash-Safe Awareness Feed & Conflict-Safe 1-Click Revert
 
@@ -697,18 +723,33 @@ Every `MemoryDoc.id` is derived deterministically from `(source_kind, scope_owne
    ```
 2. **Atomic Write → Git Commit → Index:** Under `memory_sync_lock.read()` + canonical `memory_target_lock`, atomically replace the file, commit with Git trailer `Factory-Op: <operation_id>`, then atomically update `memory_awareness_events.status = 'indexed'`, `commit_sha`, `after_file_sha256`, and upsert `memory_docs` FTS5.
 3. **Startup Reconciliation:** Any `pending_write` row on daemon boot checks Git log for `Factory-Op: <operation_id>` — if already committed, finalizes `indexed` + FTS5 without creating a duplicate commit; if absent, retries cleanly or marks `failed`.
-4. **Conflict-Safe, Idempotent 1-Click Revert:**
+4. **Crash-Idempotent, Conflict-Safe 1-Click Revert:**
    - Acquires `memory_sync_lock.read()` + canonical `memory_target_lock`.
    - If already `reverted`, returns idempotent `200 OK`.
-   - Extracts the exact block between `:start` and `:end` markers and verifies its SHA-256 matches `promoted_block_sha256` (or `edited_block_sha256` if refined via Hub **Edit** — manual edits to other parts of the file are 100% preserved!).
-   - If the block was modified out-of-band (hash mismatch), sets `status = 'revert_conflict'` and surfaces the diff to the operator instead of silently overwriting human edits!
-   - On clean match, removes the delimited block atomically, commits a Git revert commit (`Factory-Revert-Op: <operation_id>`), re-indexes FTS5, and marks `status = 'reverted'`, `reverted_at_ms`.
+   - Generates (or reuses existing) deterministic `revert_operation_id` and persists `status = 'reverting'` BEFORE mutating disk!
+   - Reconciles against Git & disk (used identically on startup recovery AND repeated Revert calls):
+     1. If Git log already contains trailer `Factory-Revert-Op: <revert_operation_id>` → finalize `status = 'reverted'`, record `revert_commit_sha`, re-index FTS5, return `200 OK`!
+     2. Else if the delimited block is already cleanly absent and file SHA-256 matches expected post-revert content (crash between atomic file write and `git commit`) → commit `Factory-Revert-Op: <revert_operation_id>`, finalize `status = 'reverted'`, re-index FTS5, return `200 OK`!
+     3. Else extract the block between `:start` and `:end` markers and verify its SHA-256 matches `promoted_block_sha256` (or `edited_block_sha256` if updated via Hub **Edit** — manual edits elsewhere in the file are 100% preserved!):
+        - On clean match → remove the delimited block atomically, commit `Factory-Revert-Op: <revert_operation_id>`, re-index FTS5, mark `status = 'reverted'`, `reverted_at_ms`.
+        - On hash mismatch or out-of-band deletion → set `status = 'revert_conflict'` and surface the diff to the operator instead of silently overwriting human edits!
 
 ---
 
 ## 9. SQLite Migration `0004_workflow_v2_plans_memory.sql` & M1a Compatibility
 
-### 9.1 Exact, Valid SQLite Schema (Composite Same-Run FKs + Partial Unique Indexes)
+### 9.1 Migration Runner Safety Protocol (`stage_attempts` Table Rebuild)
+
+Because `FactoryStore::open` enables `PRAGMA foreign_keys = ON` and existing `artifacts`, `gates`, and `telemetry_events` reference `stage_attempts` with `ON DELETE CASCADE`, **dropping `stage_attempts` while `foreign_keys = ON` would destroy all existing M1a artifacts, gates, and telemetry!** Moreover, SQLite ignores `PRAGMA foreign_keys = OFF` inside an active transaction.
+
+Therefore, `run_migrations()` MUST execute table-rebuilding migrations (`0004`) via a dedicated **outside-transaction rebuild protocol**:
+1. Record pre-migration row counts of `stage_attempts`, `artifacts`, `gates`, and `telemetry_events`.
+2. Execute `PRAGMA foreign_keys = OFF;` **outside** any transaction, guarded by an RAII drop guard that unconditionally executes `PRAGMA foreign_keys = ON;` on exit (success or error!).
+3. Open `BEGIN IMMEDIATE`, run the executable Migration `0004` SQL below (preserving `attempt_no >= 1`, `last_event_offset >= 0`, `idx_stage_attempts_run_id`, and non-FK `persona_id TEXT` for legacy persona compatibility), copy all existing rows verbatim, swap tables, and create the new partial unique indexes.
+4. Before `COMMIT`: run `PRAGMA foreign_key_check;` (abort & rollback if ANY row returns!) AND assert post-migration row counts for `stage_attempts`, `artifacts`, `gates`, and `telemetry_events` equal their pre-migration counts!
+5. `COMMIT`, then restore `PRAGMA foreign_keys = ON;` via the RAII guard and record migration `0004` in `schema_migrations`.
+
+### 9.2 Exact Executable SQLite Schema (`0004_workflow_v2_plans_memory.sql`)
 
 ```sql
 -- Additive columns on existing tables
@@ -721,7 +762,7 @@ ALTER TABLE memory_docs ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'factory_re
 CREATE TABLE plans (
     id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-    version INTEGER NOT NULL,
+    version INTEGER NOT NULL CHECK(version >= 1),
     implicit INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL, -- draft | active | superseded | completed
     summary TEXT NOT NULL,
@@ -749,7 +790,7 @@ CREATE TABLE changes (
     branch_strategy TEXT NOT NULL DEFAULT 'rebase_on_main',
     status TEXT NOT NULL, -- queued | running | waiting_for_human | waiting_for_external | paused_for_takeover | needs_intervention | merged | superseded | cancelled
     current_stage TEXT,
-    review_cycle_count INTEGER NOT NULL DEFAULT 0,
+    review_cycle_count INTEGER NOT NULL DEFAULT 0 CHECK(review_cycle_count >= 0),
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL,
     merged_at_ms INTEGER,
@@ -759,7 +800,7 @@ CREATE TABLE changes (
     FOREIGN KEY (run_id, plan_id) REFERENCES plans(run_id, id) ON DELETE CASCADE
 );
 
--- 3. Per-Repository PR State & Stacked Lineage (supports multi-repo Changes + same-Plan parent FK!)
+-- 3. Per-Repository PR State & Same-Plan/Same-Repo Stacked Lineage
 CREATE TABLE change_repo_prs (
     id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL,
@@ -774,24 +815,25 @@ CREATE TABLE change_repo_prs (
     pr_url TEXT,
     expected_head_sha TEXT,
     remote_head_sha TEXT,
+    pre_push_remote_sha TEXT,      -- Persisted BEFORE git push for crash-safe lease recovery!
+    pending_push_head_sha TEXT,    -- Intended new local head SHA persisted BEFORE git push!
     parent_change_id TEXT,
-    branch_point_sha TEXT, -- Immutable parent head SHA at branch creation / last restack
+    branch_point_sha TEXT,         -- Immutable parent head SHA until THIS child rebases!
     restack_state TEXT NOT NULL DEFAULT 'idle', -- idle | pending | rebased_pending_push | pushed_pending_retarget | conflict
     merge_commit_sha TEXT,
     state TEXT NOT NULL DEFAULT 'draft', -- draft | open | approved | checks_failed | changes_requested | merged | closed_without_merge
     cursor_json TEXT NOT NULL DEFAULT '{}',
     updated_at_ms INTEGER NOT NULL,
     UNIQUE(change_id, repo_id),
+    UNIQUE(plan_id, change_id, repo_id),
     CHECK(parent_change_id IS NULL OR parent_change_id != change_id),
     FOREIGN KEY (run_id, change_id) REFERENCES changes(run_id, id) ON DELETE CASCADE,
     FOREIGN KEY (plan_id, change_id) REFERENCES changes(plan_id, id) ON DELETE CASCADE,
-    FOREIGN KEY (plan_id, parent_change_id) REFERENCES changes(plan_id, id)
+    -- Enforces branch parent belongs to the EXACT SAME Plan AND EXACT SAME Repository!
+    FOREIGN KEY (plan_id, parent_change_id, repo_id) REFERENCES change_repo_prs(plan_id, change_id, repo_id)
 );
 
--- 4. Transactional Rebuild of `stage_attempts`:
---    - Nullable `change_id`, `node_id`, `persona_id` with executor-kind CHECK
---    - Separate partial unique indexes for outer (change_id IS NULL) vs Change-scoped attempts
---    - Preserves `consumed_at_ms`, `parent_attempt_id`, and `UNIQUE(run_id, id)` for existing composite FKs
+-- 4. Executable Transactional Rebuild of `stage_attempts` (executed under §9.1 FK protocol):
 CREATE TABLE stage_attempts_new (
     id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
@@ -800,15 +842,16 @@ CREATE TABLE stage_attempts_new (
     stage_kind TEXT NOT NULL DEFAULT 'harness',
     board_column TEXT NOT NULL DEFAULT 'implement',
     stage_label TEXT,
-    attempt_no INTEGER NOT NULL,
+    attempt_no INTEGER NOT NULL CHECK(attempt_no >= 1),
     parent_attempt_id TEXT,
     transition_reason TEXT,
     node_id TEXT REFERENCES nodes(id),
-    persona_id TEXT REFERENCES personas(id),
+    persona_id TEXT,               -- Matches M1a (no FK on personas) + nullable for human/wait!
     mux_handle_json TEXT,
-    last_event_offset INTEGER NOT NULL DEFAULT 0,
+    last_event_offset INTEGER NOT NULL DEFAULT 0 CHECK(last_event_offset >= 0),
     status TEXT NOT NULL,
     verdict TEXT,
+    outcome_transition TEXT,       -- Durable resolved v2 transition key for crash recovery!
     started_at_ms INTEGER NOT NULL,
     ended_at_ms INTEGER,
     consumed_at_ms INTEGER,
@@ -818,20 +861,35 @@ CREATE TABLE stage_attempts_new (
         OR (stage_kind != 'harness' AND persona_id IS NULL)
     ),
     FOREIGN KEY (run_id, change_id) REFERENCES changes(run_id, id) ON DELETE CASCADE,
-    FOREIGN KEY (run_id, parent_attempt_id) REFERENCES stage_attempts_new(run_id, id)
+    FOREIGN KEY (run_id, parent_attempt_id) REFERENCES stage_attempts_new(run_id, id) ON DELETE RESTRICT
 );
--- (Migration copies existing `stage_attempts` rows with `stage_kind = 'harness'`, swaps table,
---  re-verifies PRAGMA foreign_key_check, and creates partial unique indexes:)
+
+INSERT INTO stage_attempts_new (
+    id, run_id, change_id, stage_id, stage_kind, board_column, stage_label,
+    attempt_no, parent_attempt_id, transition_reason, node_id, persona_id,
+    mux_handle_json, last_event_offset, status, verdict, outcome_transition,
+    started_at_ms, ended_at_ms, consumed_at_ms
+)
+SELECT
+    id, run_id, NULL, stage_id, 'harness', 'implement', stage_id,
+    attempt_no, parent_attempt_id, transition_reason, node_id, persona_id,
+    mux_handle_json, last_event_offset, status, verdict, NULL,
+    started_at_ms, ended_at_ms, consumed_at_ms
+FROM stage_attempts;
+
+DROP TABLE stage_attempts;
+ALTER TABLE stage_attempts_new RENAME TO stage_attempts;
+
+CREATE INDEX idx_stage_attempts_run_id ON stage_attempts(run_id);
 CREATE UNIQUE INDEX idx_stage_attempts_outer_unique
     ON stage_attempts(run_id, stage_id, attempt_no) WHERE change_id IS NULL;
 CREATE UNIQUE INDEX idx_stage_attempts_change_unique
     ON stage_attempts(run_id, change_id, stage_id, attempt_no) WHERE change_id IS NOT NULL;
 
--- 5. External Waits & Cross-Generation Deduplication Ledger
+-- 5. External Waits (Change ownership derived strictly via `(run_id, attempt_id)` — zero dual-FK drift!)
 CREATE TABLE external_waits (
     id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL,
-    change_id TEXT,
     attempt_id TEXT NOT NULL,
     plugin_id TEXT NOT NULL,
     status TEXT NOT NULL, -- pending | resolved | superseded | cancelled
@@ -839,8 +897,7 @@ CREATE TABLE external_waits (
     created_at_ms INTEGER NOT NULL,
     resolved_at_ms INTEGER,
     consumed_at_ms INTEGER,
-    FOREIGN KEY (run_id, attempt_id) REFERENCES stage_attempts(run_id, id) ON DELETE CASCADE,
-    FOREIGN KEY (run_id, change_id) REFERENCES changes(run_id, id) ON DELETE CASCADE
+    FOREIGN KEY (run_id, attempt_id) REFERENCES stage_attempts(run_id, id) ON DELETE CASCADE
 );
 
 CREATE TABLE external_event_ledger (
@@ -879,14 +936,15 @@ CREATE UNIQUE INDEX idx_task_memory_initiative_unique
 CREATE UNIQUE INDEX idx_task_memory_change_unique
     ON task_memory_entries(run_id, change_id, mem_key) WHERE change_id IS NOT NULL;
 
--- 7. Crash-Safe Memory Awareness Journal
+-- 7. Crash-Safe Memory Awareness Journal (supports both `pending_write` and `reverting` recovery!)
 CREATE TABLE memory_awareness_events (
     id TEXT PRIMARY KEY,
     operation_id TEXT NOT NULL UNIQUE,
+    revert_operation_id TEXT UNIQUE,
     proposal_id TEXT NOT NULL UNIQUE REFERENCES memory_proposals(id) ON DELETE CASCADE,
     run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-    change_id TEXT,
-    persona_id TEXT REFERENCES personas(id),
+    change_id TEXT REFERENCES changes(id) ON DELETE SET NULL,
+    persona_id TEXT,
     target_layer TEXT NOT NULL,
     scope_id TEXT NOT NULL,
     rel_path TEXT NOT NULL,
@@ -897,15 +955,14 @@ CREATE TABLE memory_awareness_events (
     commit_sha TEXT,
     revert_commit_sha TEXT,
     diff_markdown TEXT NOT NULL,
-    status TEXT NOT NULL, -- pending_write | indexed | reverted | revert_conflict | failed
+    status TEXT NOT NULL, -- pending_write | indexed | reverting | reverted | revert_conflict | failed
     created_at_ms INTEGER NOT NULL,
     acknowledged_at_ms INTEGER,
-    reverted_at_ms INTEGER,
-    FOREIGN KEY (run_id, change_id) REFERENCES changes(run_id, id) ON DELETE SET NULL
+    reverted_at_ms INTEGER
 );
 ```
 
-### 9.2 Explicit M1a Backward Compatibility
+### 9.3 Explicit M1a Backward Compatibility
 - **Versionless v1 Workflow Adapter:** Any pinned `runs.workflow_yaml` lacking a `version` field (such as M1a's `id: default-sdlc-v1`) is validated against the v1 schema and deterministically adapted in memory to `WorkflowSpecV2` (every v1 stage maps to `kind: harness`, `gate_after` maps to `StageApproval`, and the original `runs.workflow_yaml` text stays untouched).
 - **In-Flight Runs & Gates:** Existing `stage_attempts` (`change_id IS NULL`, `stage_kind = 'harness'`) and pending/resolved `StageApproval` gates keep running cleanly after Migration `0004`.
 - **Legacy `MemoryLayer::Run`:** `#[serde(alias = "run")]` on `MemoryLayer::Task` reads existing rows seamlessly while writing canonical `"task"`.
@@ -915,13 +972,13 @@ CREATE TABLE memory_awareness_events (
 ## 10. Mandatory Acceptance Checks & Phased Delivery Order
 
 ### Acceptance Checks (Required Before Closing M1b-Pre)
-1. **M1a Upgrade Migration:** Apply Migration `0004` to a populated M1a database containing an active `StageApproval` gate, a versionless `default-sdlc-v1` pinned workflow, and a legacy `"run"` memory row; verify zero data loss and clean continuation.
-2. **Schema & Partial-Index Invariants:** Insert two `implement` `attempt_no = 1` rows for different Changes in the same Run (succeeds); verify duplicate same-scope attempts, cross-Run `change_id` references, and duplicate NULL-scoped `initiative` Task memory keys are all rejected by SQLite.
-3. **Cross-Generation PR Comment Deduplication:** Replay the exact same PR comment after a daemon restart AND after entering a new `pr_review_wait` attempt following a fix push; verify strictly one fix cycle runs.
-4. **Multi-Repo Change Aggregation:** Merge 1 of 2 required PRs on a multi-repo Change (`atlas-sdk` merged, `atlas-web` open) and verify the Change stays in `WaitingForExternal` (never completing early); fail CI on `atlas-web` and verify `atlas-sdk` stays `Merged` without rollback.
-5. **3-Deep Squash Stack + Conflict + Takeover + Crash Recovery:** Exercise `ch-01 -> ch-02 -> ch-03` with `ch-01` squash-merge, `ch-02` human takeover deferring restack, post-handback conflict resolved by `careful-implementer` → failed then passing `merge-verifier` → mandatory `test_review` + `pr_signoff`, and simulated crash between `git push` and `pr.retarget_base` recovering cleanly.
-6. **Concurrent Replan & Stale-Wait Rejection:** Trigger `auto_replan_v2` while another Change is running/waiting; verify merged Changes stay frozen, superseded waits reject late events, and active takeover blocks silent teardown.
-7. **Crash-Safe Awareness Journal & Conflict-Safe Revert:** Simulate crash between Git commit (`Factory-Op`) and SQLite `indexed` update; verify startup recovers strictly one Awareness Event without duplicate commits; verify Revert succeeds cleanly after unrelated edits elsewhere in the file, returns `revert_conflict` after overlapping edits inside the marker block, and is idempotent on repeat calls.
+1. **M1a Upgrade Migration:** Apply Migration `0004` through the real `run_migrations()` runner to a populated M1a database containing existing `artifacts`, `telemetry_events`, `last_event_offset`s, legacy `persona_id` references, an active `StageApproval` gate, a versionless `default-sdlc-v1` pinned workflow, and a legacy `"run"` memory row; assert identical row counts, `PRAGMA foreign_key_check` clean, `foreign_keys = ON` restored, and clean continuation.
+2. **Schema & Partial-Index Invariants:** Insert two `implement` `attempt_no = 1` rows for different Changes in the same Run (succeeds); verify duplicate same-scope attempts, cross-Run `change_id` references, cross-repo `change_repo_prs` parent lineage, and duplicate NULL-scoped `initiative` Task memory keys are all rejected by SQLite.
+3. **Cross-Generation PR Comment Deduplication & Named Transition Recovery:** Replay the exact same PR comment after a daemon restart AND after entering a new `pr_review_wait` attempt following a fix push (strictly one fix cycle); crash between ingesting a non-default named transition (`verdict: Pass, transition: "re_discover"`) and engine consumption, then verify restart recovery executes `"re_discover"` (not `"pass"`).
+4. **Multi-Repo Change Aggregation & Stacked Merge Eligibility:** Merge 1 of 2 required PRs on a multi-repo Change (`atlas-sdk` merged, `atlas-web` open) and verify the Change stays in `WaitingForExternal`; fail CI on `atlas-web` and verify `atlas-sdk` stays `Merged` without rollback; verify automated or external merge of a stacked child PR into a non-final parent feature branch is **rejected** and never completes the Change!
+5. **3-Deep Squash Stack + Conflict + Takeover + Crash Recovery + Full Diffs:** Exercise `ch-01 -> ch-02 -> ch-03` with `ch-01` squash-merge, `ch-02` human takeover deferring restack, simulated crash **immediately after `git push` succeeds but before SQLite updates `restack_state`** (verifying `pending_push_head_sha` recovery AND that `ch-03`'s old `branch_point_sha` survived intact!), post-handback conflict with **diffs exceeding 16 KiB** delivered via hash-pinned `artifact_inputs` to `careful-implementer` → failed then passing `merge-verifier` → mandatory `test_review` + `pr_signoff`, and crash recovery between push and `pr.retarget_base`.
+6. **Concurrent Replan & Stale-Wait Rejection:** Trigger `auto_replan_v2` while another Change is running/waiting; verify merged Changes stay frozen, attempts to consume a superseded wait (even against another active Change in the same Run) are rejected, and active takeover blocks silent teardown.
+7. **Crash-Safe Awareness Journal & Crash-Idempotent Revert:** Simulate crash between `Factory-Op` Git commit and SQLite `indexed` update (strictly one event, zero duplicate commits); simulate crash **between `Factory-Revert-Op` Git commit and SQLite `reverted` update**, restart and retry Revert (cleanly finalizes idempotent `reverted`!); verify Revert succeeds cleanly after unrelated edits elsewhere in the file and returns `revert_conflict` after overlapping edits inside the marker block.
 
 ### Delivery Sequence (Before M1b Cockpit UI/TUI)
 1. **M1b-Pre PR 1 (`feat/v2-domain-plans-memory`):** `factory-domain` v2 types + `ts-rs` codegen, `factory-store` Migration `0004` (with transactional `stage_attempts` rebuild & composite FKs), and `factory-memory` 6-dimension Orthogonal Hybrid Memory + crash-safe Awareness Journal + conflict-safe Revert.

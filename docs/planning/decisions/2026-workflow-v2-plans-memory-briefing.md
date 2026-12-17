@@ -91,7 +91,7 @@ erDiagram
 
 **Core Idea:** Both strategies belong as overridable `delivery:` policies (`Global -> Project -> Workflow -> Plan`):
 - **`rebase_on_main` (Default):** Clean linear history, zero restack churn; each Change starts from updated `origin/main` after the parent Change merges.
-- **`stacked` (Opt-in):** Dependent Change N starts right after Change N-1 pushes its PR (`feat/ch-N` targeting `feat/ch-(N-1)`). On parent squash-merge, coordinator executes squash-safe `git rebase --onto origin/main <old_parent_sha>` and retargets the GitHub PR base to `main` via `gh pr edit --base main`, strictly gated by Human Takeover Leases.
+- **`stacked` (Opt-in):** Dependent Change N starts right after Change N-1 pushes its PR (`feat/ch-N` targeting `feat/ch-(N-1)`). On parent squash-merge, coordinator executes squash-safe `git rebase --onto origin/main <old_parent_sha>` and retargets the PR base to `main` via the external PR plugin (`pr.retarget_base`), strictly gated by Human Takeover Leases.
 
 | Question | Selected Option | Verbatim Operator Comment |
 |---|---|---|
