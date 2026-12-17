@@ -8139,6 +8139,53 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
             .find(|g| g.run_id == started.run_id)
             .unwrap();
 
+        // P2 (Replay with STILL-ATTACHED direct child `parent_change_id == Some("ch-p1")`):
+        // Verify precondition (`parent_change_id == Some("ch-p1")` & `restack_state == Conflict` & `verified == true`),
+        // then replay `restack_dependent_changes_after_parent_merge` for `ch-p1` -> MUST preserve
+        // `verified == true` and resolver identity untouched!
+        {
+            let pr_a_now = state
+                .store
+                .lock()
+                .unwrap()
+                .list_change_repo_prs(Some("ch-c2"))
+                .unwrap()
+                .into_iter()
+                .find(|p| p.repo_id == first_repo_id)
+                .unwrap();
+            assert_eq!(pr_a_now.parent_change_id.as_deref(), Some("ch-p1"));
+            assert_eq!(pr_a_now.restack_state, RestackState::Conflict);
+        }
+        let _ = state
+            .engine
+            .restack_dependent_changes_after_parent_merge(
+                &state.store,
+                &started.run_id,
+                "ch-p1",
+                t_ser + 5,
+            )
+            .await
+            .unwrap();
+        {
+            let ctx_after_replay: factory_engine::ConflictRepoContext = serde_json::from_str(
+                &state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .list_task_memory_entries(&started.run_id, Some("ch-c2"))
+                    .unwrap()
+                    .into_iter()
+                    .find(|e| e.mem_key == format!("conflict/repo/{first_repo_id}"))
+                    .unwrap()
+                    .content,
+            )
+            .unwrap();
+            assert!(
+                ctx_after_replay.verified && ctx_after_replay.merge_verified,
+                "replaying parent-merge restack on an attached direct child in Conflict MUST preserve verification state!"
+            );
+        }
+
         // P0 #1 (Delayed second conflict during downstream `pr_signoff`!):
         // Simulate Repo B re-running restack and encountering a conflict WHILE Repo A is waiting
         // at `pr_signoff` -> MUST NOT insert a competing attempt or invalidate Repo A's gate!
@@ -8410,11 +8457,42 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
         let second_resolved_head = git(second_wt, &["rev-parse", "HEAD"]);
 
         let b1 = finish_stage(&started.run_id, "conflict_resolve", t_ser + 20);
+        // P1 #2 PROVEN: A non-publication stage (`conflict_resolve`) emitting `pr-result.json`
+        // attempting to overwrite verified sibling Repo A's head MUST be ignored completely!
+        let b1_arts = work_root.join("stages").join(&b1).join("artifacts");
+        std::fs::create_dir_all(&b1_arts).unwrap();
+        std::fs::write(
+            b1_arts.join("pr-result.json"),
+            serde_json::json!([{
+                "repo_id": first_repo_id,
+                "branch": "feat/c2",
+                "base_branch": "main",
+                "pr_number": 903,
+                "head_sha": "rogue-head-from-conflict-resolve"
+            }])
+            .to_string(),
+        )
+        .unwrap();
         state
             .engine
             .advance_after_stage_completion(&state.store, &started.run_id, &b1, None, None, None)
             .await
             .unwrap();
+        assert_eq!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .list_change_repo_prs(Some("ch-c2"))
+                .unwrap()
+                .into_iter()
+                .find(|p| p.repo_id == first_repo_id)
+                .unwrap()
+                .expected_head_sha
+                .as_deref(),
+            Some(first_resolved_head.as_str()),
+            "P1 #2: non-publication stage (`conflict_resolve`) MUST NOT mutate sibling PR head via pr-result.json!"
+        );
         let b2 = finish_stage(&started.run_id, "merge_verify", t_ser + 22);
         state
             .engine

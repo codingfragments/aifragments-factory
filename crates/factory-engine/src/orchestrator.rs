@@ -3199,13 +3199,13 @@ impl FactoryEngine {
                             .await?
                         {
                             MergeCompletionCheck::VerifiedMerged => {
-                                let _ = self
-                                    .restack_dependent_changes_after_parent_merge(
-                                        store, run_id, cid, now_ms,
-                                    )
-                                    .await;
-                                // P1 #1: Propagate scheduling errors so `execute_merge` intent is
-                                // NEVER deleted if post-merge fan-out fails!
+                                // P1 #1: Propagate BOTH restack-preparation AND scheduling errors
+                                // so `execute_merge` intent is NEVER deleted if durable Pending
+                                // obligations or post-merge fan-out failed to persist!
+                                self.restack_dependent_changes_after_parent_merge(
+                                    store, run_id, cid, now_ms,
+                                )
+                                .await?;
                                 self.advance_change_loop_after_merge(
                                     store, run_id, &workflow, now_ms,
                                 )
@@ -3235,11 +3235,10 @@ impl FactoryEngine {
                 }
                 "post_merge" | "complete_after_merge" => {
                     if !cid.is_empty() {
-                        let _ = self
-                            .restack_dependent_changes_after_parent_merge(
-                                store, run_id, cid, now_ms,
-                            )
-                            .await;
+                        self.restack_dependent_changes_after_parent_merge(
+                            store, run_id, cid, now_ms,
+                        )
+                        .await?;
                     }
                     self.advance_change_loop_after_merge(store, run_id, &workflow, now_ms)
                         .await?;
@@ -5387,14 +5386,16 @@ impl FactoryEngine {
             ingested_draft_plan = Some((draft_id, yaml_str));
         }
 
-        // 2. Ingest `pr-result.json` on Change-scoped stages (e.g. `push_pr`):
-        //    - P1 #4: For a passing conflict-bound `push_pr`, FAIL CLOSED if `pr-result.json` is
-        //      missing, unreadable, truncated, empty, or omits/fails to clear the bound repository!
+        // 2. P1 #2: Restrict mutable `pr-result.json` ingestion strictly to PASSING publication
+        //    stages (`push_pr` or a stage declaring `pr-result.json` in `outputs`) so non-publication
+        //    stages (`conflict_resolve`, `implement`, `merge_verify`) or non-passing `push_pr`
+        //    completions can NEVER mutate coordinator-owned `change_repo_prs`!
+        let is_passing_pr_publication = completed_attempt.verdict == Some(StageVerdict::Pass)
+            && (completed_attempt.stage_id == "push_pr"
+                || find_stage_v2(workflow, &completed_attempt.stage_id, true)
+                    .is_ok_and(|st| st.outputs.iter().any(|o| o == "pr-result.json")));
         let mut required_conflict_clear_repo: Option<String> = None;
-        if completed_attempt.stage_id == "push_pr"
-            && completed_attempt.verdict == Some(StageVerdict::Pass)
-            && let Some(ref cid) = completed_attempt.change_id
-        {
+        if is_passing_pr_publication && let Some(ref cid) = completed_attempt.change_id {
             required_conflict_clear_repo = with_store(store, |s| {
                 let prior = s.list_stage_attempts(Some(&run.id))?;
                 let Some(repo_id) = conflict_repo_id_from_attempt_chain(&prior, completed_attempt)
@@ -5414,7 +5415,8 @@ impl FactoryEngine {
         }
 
         let mut cleared_required_conflict = false;
-        if let Some(ref cid) = completed_attempt.change_id
+        if is_passing_pr_publication
+            && let Some(ref cid) = completed_attempt.change_id
             && self
                 .transport
                 .path_exists(&artifacts_root.join("pr-result.json"))
