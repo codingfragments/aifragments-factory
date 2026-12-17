@@ -187,7 +187,7 @@ When a harness emits an unrecognized `transition` key not present in `stage.tran
    - Outer stages may target another outer stage ID, `$completed`, `$cancelled`, or `$needs_intervention`. (`$change_done` and `$replan` are **forbidden** outside `change_loop`.)
    - Inner `change_loop` stages may target another inner stage ID, `$change_done`, `$replan`, or `$needs_intervention`. (`$completed` and `$cancelled` are **forbidden** inside `change_loop` so one Change can never prematurely terminate the entire Run!)
 2. **Executor purity & required fields:**
-   - `kind: harness` MUST declare `persona` (non-empty) and `max_retries` (`>= 1` when participating in any cycle; defaults to `1` if acyclic). `outputs`, `memory`, and `artifact_inputs` are optional (defaulting to `[]` / default read policy).
+   - `kind: harness` MUST declare `persona` (non-empty) and `max_retries >= 1`. `outputs`, `memory`, and `artifact_inputs` are optional (defaulting to `[]` / default read policy).
    - `kind: human` and `kind: wait` MUST NOT declare `persona` and MUST declare `max_cycles >= 1` if participating in any cycle.
    - At most one `kind: change_loop` stage per workflow.
 3. **Mathematical cycle bounding (zero unbounded cycles or subcycles):**
@@ -505,7 +505,7 @@ A single `Change` (such as `ch-03-sdk-web` spanning `[atlas-sdk, atlas-web]`) ow
 
 **Per-Repository Merge Eligibility Invariant (Mandatory for Stacked & Multi-Repo Safety):**
 A `change_repo_prs` entry is eligible for automated `merge` (`approved_and_green -> merge`) OR counted as integrated toward `merged_externally -> $change_done` **ONLY IF ALL FOUR HOLD:**
-1. **Parent Integrated:** Same-repository `parent_change_id` is `NULL`, OR its parent `change_repo_prs` row has `state = 'merged'` AND this row has `restack_state = 'idle'`.
+1. **Restack Idle & Parent Integrated:** `restack_state = 'idle' AND (parent_change_id IS NULL OR parent.state = 'merged')` (unconditionally requiring `restack_state = 'idle'` even for parentless PRs undergoing a `main`-drift rebase!).
 2. **Final Integration Base Verified:** Live PR `base_branch` (and for `PrMerged`, `merged_into_branch`) equals `repository.default_branch` (e.g., `main`). Merging a stacked child PR into its unmerged parent feature branch **NEVER** satisfies Change completion — it instead escalates both child and parent to `NeedsIntervention` because the parent branch head was mutated out-of-band!
 3. **Head SHA Verified:** Live PR head SHA equals `expected_head_sha` (re-verified after any restack).
 4. **Checks & Approval Valid on Final Base:** Approval and green CI checks apply specifically to `(expected_head_sha, repository.default_branch)`.
@@ -726,13 +726,13 @@ Every `MemoryDoc.id` is derived deterministically from `(source_kind, scope_owne
 4. **Crash-Idempotent, Conflict-Safe 1-Click Revert:**
    - Acquires `memory_sync_lock.read()` + canonical `memory_target_lock`.
    - If already `reverted`, returns idempotent `200 OK`.
-   - Generates (or reuses existing) deterministic `revert_operation_id` and persists `status = 'reverting'` BEFORE mutating disk!
+   - Generates (or reuses existing) deterministic `revert_operation_id`, computes the exact post-revert file contents (preserving any unrelated edits elsewhere in the file) and its SHA-256 digest `revert_expected_file_sha256`, and durably persists `status = 'reverting'`, `revert_operation_id`, and `revert_expected_file_sha256` BEFORE mutating disk!
    - Reconciles against Git & disk (used identically on startup recovery AND repeated Revert calls):
      1. If Git log already contains trailer `Factory-Revert-Op: <revert_operation_id>` → finalize `status = 'reverted'`, record `revert_commit_sha`, re-index FTS5, return `200 OK`!
-     2. Else if the delimited block is already cleanly absent and file SHA-256 matches expected post-revert content (crash between atomic file write and `git commit`) → commit `Factory-Revert-Op: <revert_operation_id>`, finalize `status = 'reverted'`, re-index FTS5, return `200 OK`!
+     2. Else if the delimited block is absent AND the on-disk file SHA-256 equals the persisted `revert_expected_file_sha256` (exact crash window between atomic file write and `git commit`) → commit `Factory-Revert-Op: <revert_operation_id>`, finalize `status = 'reverted'`, re-index FTS5, return `200 OK`!
      3. Else extract the block between `:start` and `:end` markers and verify its SHA-256 matches `promoted_block_sha256` (or `edited_block_sha256` if updated via Hub **Edit** — manual edits elsewhere in the file are 100% preserved!):
         - On clean match → remove the delimited block atomically, commit `Factory-Revert-Op: <revert_operation_id>`, re-index FTS5, mark `status = 'reverted'`, `reverted_at_ms`.
-        - On hash mismatch or out-of-band deletion → set `status = 'revert_conflict'` and surface the diff to the operator instead of silently overwriting human edits!
+        - On hash mismatch or out-of-band deletion (where on-disk SHA-256 does NOT match `revert_expected_file_sha256`) → set `status = 'revert_conflict'` and surface the diff to the operator instead of silently overwriting human edits!
 
 ---
 
@@ -746,8 +746,8 @@ Therefore, `run_migrations()` MUST execute table-rebuilding migrations (`0004`) 
 1. Record pre-migration row counts of `stage_attempts`, `artifacts`, `gates`, and `telemetry_events`.
 2. Execute `PRAGMA foreign_keys = OFF;` **outside** any transaction, guarded by an RAII drop guard that unconditionally executes `PRAGMA foreign_keys = ON;` on exit (success or error!).
 3. Open `BEGIN IMMEDIATE`, run the executable Migration `0004` SQL below (preserving `attempt_no >= 1`, `last_event_offset >= 0`, `idx_stage_attempts_run_id`, and non-FK `persona_id TEXT` for legacy persona compatibility), copy all existing rows verbatim, swap tables, and create the new partial unique indexes.
-4. Before `COMMIT`: run `PRAGMA foreign_key_check;` (abort & rollback if ANY row returns!) AND assert post-migration row counts for `stage_attempts`, `artifacts`, `gates`, and `telemetry_events` equal their pre-migration counts!
-5. `COMMIT`, then restore `PRAGMA foreign_keys = ON;` via the RAII guard and record migration `0004` in `schema_migrations`.
+4. Before `COMMIT` (still inside the same `BEGIN IMMEDIATE` transaction): run `PRAGMA foreign_key_check;` (abort & rollback if ANY row returns!), assert post-migration row counts for `stage_attempts`, `artifacts`, `gates`, and `telemetry_events` equal their pre-migration counts, and **insert the `0004` version record into `schema_migrations` atomically inside this transaction**!
+5. `COMMIT`, then unconditionally restore `PRAGMA foreign_keys = ON;` via the RAII drop guard. Because `schema_migrations` is committed atomically with the schema swap, a crash immediately after `COMMIT` can never re-execute Migration `0004`.
 
 ### 9.2 Exact Executable SQLite Schema (`0004_workflow_v2_plans_memory.sql`)
 
@@ -950,6 +950,7 @@ CREATE TABLE memory_awareness_events (
     rel_path TEXT NOT NULL,
     before_file_sha256 TEXT,
     after_file_sha256 TEXT,
+    revert_expected_file_sha256 TEXT, -- Computed & persisted BEFORE atomic revert write (preserves unrelated edits!)
     promoted_block_sha256 TEXT NOT NULL,
     edited_block_sha256 TEXT,
     commit_sha TEXT,
@@ -972,13 +973,13 @@ CREATE TABLE memory_awareness_events (
 ## 10. Mandatory Acceptance Checks & Phased Delivery Order
 
 ### Acceptance Checks (Required Before Closing M1b-Pre)
-1. **M1a Upgrade Migration:** Apply Migration `0004` through the real `run_migrations()` runner to a populated M1a database containing existing `artifacts`, `telemetry_events`, `last_event_offset`s, legacy `persona_id` references, an active `StageApproval` gate, a versionless `default-sdlc-v1` pinned workflow, and a legacy `"run"` memory row; assert identical row counts, `PRAGMA foreign_key_check` clean, `foreign_keys = ON` restored, and clean continuation.
+1. **M1a Upgrade Migration & Post-Commit Restart:** Apply Migration `0004` through the real `run_migrations()` runner to a populated M1a database containing existing `artifacts`, `telemetry_events`, `last_event_offset`s, legacy `persona_id` references, an active `StageApproval` gate, a versionless `default-sdlc-v1` pinned workflow, and a legacy `"run"` memory row; assert identical row counts, `PRAGMA foreign_key_check` clean, `foreign_keys = ON` restored, atomic `schema_migrations` recording (reopening & re-running `run_migrations()` immediately after `COMMIT` is a clean no-op), and clean continuation.
 2. **Schema & Partial-Index Invariants:** Insert two `implement` `attempt_no = 1` rows for different Changes in the same Run (succeeds); verify duplicate same-scope attempts, cross-Run `change_id` references, cross-repo `change_repo_prs` parent lineage, and duplicate NULL-scoped `initiative` Task memory keys are all rejected by SQLite.
 3. **Cross-Generation PR Comment Deduplication & Named Transition Recovery:** Replay the exact same PR comment after a daemon restart AND after entering a new `pr_review_wait` attempt following a fix push (strictly one fix cycle); crash between ingesting a non-default named transition (`verdict: Pass, transition: "re_discover"`) and engine consumption, then verify restart recovery executes `"re_discover"` (not `"pass"`).
 4. **Multi-Repo Change Aggregation & Stacked Merge Eligibility:** Merge 1 of 2 required PRs on a multi-repo Change (`atlas-sdk` merged, `atlas-web` open) and verify the Change stays in `WaitingForExternal`; fail CI on `atlas-web` and verify `atlas-sdk` stays `Merged` without rollback; verify automated or external merge of a stacked child PR into a non-final parent feature branch is **rejected** and never completes the Change!
 5. **3-Deep Squash Stack + Conflict + Takeover + Crash Recovery + Full Diffs:** Exercise `ch-01 -> ch-02 -> ch-03` with `ch-01` squash-merge, `ch-02` human takeover deferring restack, simulated crash **immediately after `git push` succeeds but before SQLite updates `restack_state`** (verifying `pending_push_head_sha` recovery AND that `ch-03`'s old `branch_point_sha` survived intact!), post-handback conflict with **diffs exceeding 16 KiB** delivered via hash-pinned `artifact_inputs` to `careful-implementer` → failed then passing `merge-verifier` → mandatory `test_review` + `pr_signoff`, and crash recovery between push and `pr.retarget_base`.
 6. **Concurrent Replan & Stale-Wait Rejection:** Trigger `auto_replan_v2` while another Change is running/waiting; verify merged Changes stay frozen, attempts to consume a superseded wait (even against another active Change in the same Run) are rejected, and active takeover blocks silent teardown.
-7. **Crash-Safe Awareness Journal & Crash-Idempotent Revert:** Simulate crash between `Factory-Op` Git commit and SQLite `indexed` update (strictly one event, zero duplicate commits); simulate crash **between `Factory-Revert-Op` Git commit and SQLite `reverted` update**, restart and retry Revert (cleanly finalizes idempotent `reverted`!); verify Revert succeeds cleanly after unrelated edits elsewhere in the file and returns `revert_conflict` after overlapping edits inside the marker block.
+7. **Crash-Safe Awareness Journal & Crash-Idempotent Revert:** Simulate crash between `Factory-Op` Git commit and SQLite `indexed` update (strictly one event, zero duplicate commits); make unrelated edits elsewhere in the file, start Revert, simulate crash **between atomic block removal and `Factory-Revert-Op` Git commit** (verifying recovery via `revert_expected_file_sha256` commits cleanly while preserving unrelated edits!); simulate crash **between `Factory-Revert-Op` Git commit and SQLite `reverted` update**, restart and retry Revert (cleanly finalizes idempotent `reverted`!); and verify overlapping edits inside the marker block return `revert_conflict`.
 
 ### Delivery Sequence (Before M1b Cockpit UI/TUI)
 1. **M1b-Pre PR 1 (`feat/v2-domain-plans-memory`):** `factory-domain` v2 types + `ts-rs` codegen, `factory-store` Migration `0004` (with transactional `stage_attempts` rebuild & composite FKs), and `factory-memory` 6-dimension Orthogonal Hybrid Memory + crash-safe Awareness Journal + conflict-safe Revert.
