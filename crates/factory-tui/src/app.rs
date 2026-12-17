@@ -462,6 +462,7 @@ pub enum ActiveModal {
         attempt_id: String,
         reason: String,
         cli_command: String,
+        scroll: u16,
     },
     Help,
 }
@@ -483,6 +484,8 @@ pub struct App {
     /// Exact wrapped max scroll bounds updated by `ui::render` from Ratatui's `Paragraph::line_count`.
     pub dag_max_scroll: Cell<u16>,
     pub hub_max_scroll: Cell<u16>,
+    pub brief_chunk_max_scroll: Cell<u16>,
+    pub rex_fallback_max_scroll: Cell<u16>,
     pub modal: Option<ActiveModal>,
     pub toast: Option<Toast>,
     pub submitting: bool,
@@ -515,6 +518,8 @@ impl App {
             hub_scroll: 0,
             dag_max_scroll: Cell::new(u16::MAX),
             hub_max_scroll: Cell::new(u16::MAX),
+            brief_chunk_max_scroll: Cell::new(u16::MAX),
+            rex_fallback_max_scroll: Cell::new(u16::MAX),
             modal: None,
             toast: None,
             submitting: false,
@@ -770,6 +775,7 @@ impl App {
                             attempt_id,
                             reason: reason.clone(),
                             cli_command: cli_command.clone(),
+                            scroll: 0,
                         });
                         self.set_toast(ToastTone::Info, format!("Rex command: {cli_command}"));
                     }
@@ -779,6 +785,7 @@ impl App {
                             reason: "Attach directly to the live Rex pane using this command:"
                                 .into(),
                             cli_command: cli_command.clone(),
+                            scroll: 0,
                         });
                         self.set_toast(ToastTone::Info, format!("Rex command: {cli_command}"));
                     }
@@ -1140,9 +1147,18 @@ impl App {
                 }
                 None
             }
-            ActiveModal::RexFallback { .. } => {
-                if matches!(key.code, KeyCode::Enter | KeyCode::Char('q')) {
-                    return None;
+            ActiveModal::RexFallback { scroll, .. } => {
+                match key.code {
+                    KeyCode::Enter | KeyCode::Char('q') => return None,
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        *scroll = scroll.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        *scroll = scroll
+                            .saturating_add(1)
+                            .min(self.rex_fallback_max_scroll.get());
+                    }
+                    _ => {}
                 }
                 None
             }
@@ -1380,7 +1396,6 @@ impl App {
                 }
             }
             GateModalKind::Brief {
-                chunk_lines,
                 chunk_scroll,
                 acknowledged,
                 questions,
@@ -1468,7 +1483,7 @@ impl App {
                     KeyCode::Down => {
                         match *focus {
                             BriefFocus::Chunks => {
-                                let max_scroll = chunk_lines.len().saturating_sub(1) as u16;
+                                let max_scroll = self.brief_chunk_max_scroll.get();
                                 *chunk_scroll = chunk_scroll.saturating_add(1).min(max_scroll);
                             }
                             BriefFocus::QuestionOptions(idx) => {
@@ -1510,7 +1525,7 @@ impl App {
                     {
                         match *focus {
                             BriefFocus::Chunks => {
-                                let max_scroll = chunk_lines.len().saturating_sub(1) as u16;
+                                let max_scroll = self.brief_chunk_max_scroll.get();
                                 *chunk_scroll = chunk_scroll.saturating_add(1).min(max_scroll);
                             }
                             BriefFocus::QuestionOptions(idx) => {

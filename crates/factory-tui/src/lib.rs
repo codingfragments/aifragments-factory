@@ -17,7 +17,7 @@ pub use dag::{
     latest_attempt_for_run, resolve_run_semantic_column, run_needs_attention,
 };
 pub use theme::{ThemeKind, ThemePalette, contrast_ratio};
-pub use ui::{buffer_to_svg, render};
+pub use ui::{buffer_to_svg, exact_wrapped_rows, render};
 
 #[cfg(test)]
 mod tests {
@@ -631,20 +631,22 @@ mod tests {
         app.submitting = false;
         app.modal = None;
 
-        // 4. P1: Feedback modal at 60x16 renders Kind, Title, Notes (with long wrapped end), and validation error!
+        // 4. P1/P2: Feedback modal at 60x16 renders Kind, Title, Notes (with long wrapped end), error, AND compact action bar!
         app.handle_key(key(KeyCode::Char('f')));
         // Trigger validation error on empty Title
         assert!(app.handle_key(key(KeyCode::Enter)).is_none());
         let mut term60 = Terminal::new(TestBackend::new(60, 16)).unwrap();
         term60.draw(|f| render(f, &app)).unwrap();
-        let err_screen: String = term60
+        let title_screen: String = term60
             .backend()
             .buffer()
             .content()
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(err_screen.contains("Error: Title is required"));
+        assert!(title_screen.contains("Error: Title is required"));
+        assert!(title_screen.contains("▶ Title:"));
+        assert!(title_screen.contains("Tab:Field Enter:Save Esc:Cancel"));
 
         // Switch to Notes and type long text ending in ZZZEND
         app.handle_key(key(KeyCode::Tab));
@@ -659,13 +661,127 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
+        assert!(notes_screen.contains("ZZZEND"));
+
+        // Tab -> Kind field must visibly show `▶ Kind`
+        app.handle_key(key(KeyCode::Tab));
+        term60.draw(|f| render(f, &app)).unwrap();
+        let kind_screen: String = term60
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(kind_screen.contains("▶ Kind"));
+        app.handle_key(key(KeyCode::Esc));
+
+        // 5. P1: Ratatui native `exact_wrapped_rows` handles boundary spaces & combining grapheme clusters identically!
+        let boundary = format!("{} {}", "a".repeat(46), "b".repeat(46));
+        assert_eq!(
+            exact_wrapped_rows(&[ratatui::text::Line::from(boundary)], 46),
+            2,
+            "boundary separator space must not add a phantom 3rd row"
+        );
+        let combining = "e\u{0301}".repeat(46);
+        assert_eq!(
+            exact_wrapped_rows(&[ratatui::text::Line::from(combining)], 46),
+            1,
+            "46 combining grapheme clusters must measure as 46 display columns (1 row)"
+        );
+
+        // 6. P1: Long single-chunk questionless Brief lets user read BOTH START_ANCHOR and END_ANCHOR at 60x16!
+        let long_brief = GateRecord {
+            id: "gate-long-brief".into(),
+            run_id: "run-m2-ssh".into(),
+            attempt_id: "att-m2-ssh-plan-1".into(),
+            gate_type: GateType::Brief,
+            status: GateStatus::Pending,
+            request: GatePayload::Brief {
+                title: "Long Single-Chunk Brief".into(),
+                goal: "Inspect full wrapped chunk".into(),
+                tray: None,
+                chunks: vec![BriefChunk {
+                    title: "Spec".into(),
+                    main_point: format!(
+                        "START_ANCHOR {} END_ANCHOR",
+                        "middle details word ".repeat(16)
+                    ),
+                    purpose: None,
+                    key_points: vec![],
+                    details: None,
+                    remember: vec![],
+                    questions: vec![],
+                }],
+                summary_questions: vec![],
+            },
+            response: None,
+            created_at_ms: 3,
+            resolved_at_ms: None,
+        };
+        app.modal = Some(ActiveModal::Gate(crate::app::GateModalState::from_gate(
+            &long_brief,
+        )));
+        term60.draw(|f| render(f, &app)).unwrap();
+        let brief_top: String = term60
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
         assert!(
-            notes_screen.contains("ZZZEND"),
-            "Feedback modal must auto-scroll Notes so the active typing position stays visible at 60x16"
+            brief_top.contains("START_ANCHOR"),
+            "Beginning of long Brief chunk must be visible BEFORE scrolling"
+        );
+        assert!(
+            brief_top.contains("Acknowledge Brief"),
+            "Acknowledge control must remain visible simultaneously"
+        );
+        for _ in 0..25 {
+            app.handle_key(key(KeyCode::Down));
+        }
+        term60.draw(|f| render(f, &app)).unwrap();
+        let brief_bottom: String = term60
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            brief_bottom.contains("END_ANCHOR"),
+            "End of long single-chunk Brief must be reachable by visual-row scrolling"
         );
         app.handle_key(key(KeyCode::Esc));
 
-        // 5. P1: DAG scrolling at 60x16 uses exact wrapped bounds so the final DAG blocker row is reachable!
+        // 7. P1: Rex fallback modal keeps full copyable command visible even with 300-char stderr reason at 60x16!
+        app.apply_command_result(CommandResult::RexFocused {
+            attempt_id: "att-long-reason".into(),
+            result: Ok(FocusOutcome::ManualHint {
+                reason: format!(
+                    "Multiple Rex clients connected: {}",
+                    "client-node-alpha, ".repeat(18)
+                ),
+                cli_command:
+                    "rex focus -s rex-sess-long --client prod-macbook --final-arg-sentinel".into(),
+            }),
+        });
+        term60.draw(|f| render(f, &app)).unwrap();
+        let rex_long_buf: String = term60
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            rex_long_buf.contains("--final-arg-sentinel"),
+            "Rex fallback command must stay visible even when reason exceeds 300 chars at 60x16"
+        );
+        app.handle_key(key(KeyCode::Esc));
+
+        // 8. P1: DAG scrolling at 60x16 uses exact wrapped bounds so the final DAG blocker row is reachable!
         app.selected_run_id = Some("run-atlas-stacked-v2".into());
         app.dag_scroll = 0;
         term60.draw(|f| render(f, &app)).unwrap();

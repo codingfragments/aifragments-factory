@@ -25,69 +25,15 @@ const CANONICAL_COLUMNS: [(SemanticBoardColumn, &str); 7] = [
     (SemanticBoardColumn::Done, "DONE"),
 ];
 
-/// Compute exact word-wrapped visual row count for `lines` inside `inner_width` matching
-/// Ratatui's `Wrap { trim: false }` word-boundary wrapping (P1).
-fn exact_wrapped_rows(lines: &[Line<'_>], inner_width: u16) -> usize {
-    let max_w = usize::from(inner_width.max(1));
-    let mut total = 0usize;
-    for line in lines {
-        let mut full = String::new();
-        for span in &line.spans {
-            full.push_str(span.content.as_ref());
-        }
-        if full.is_empty() {
-            total += 1;
-            continue;
-        }
-        let mut rows = 1usize;
-        let mut col = 0usize;
-        // Split into alternating whitespace / non-whitespace runs preserving leading spaces (`trim: false`)
-        let mut chars = full.chars().peekable();
-        while chars.peek().is_some() {
-            let is_ws = chars.peek().is_some_and(|c| c.is_whitespace());
-            let mut token_w = 0usize;
-            while let Some(&c) = chars.peek() {
-                if c.is_whitespace() != is_ws {
-                    break;
-                }
-                chars.next();
-                let mut buf = [0u8; 4];
-                let s: &str = c.encode_utf8(&mut buf);
-                token_w += Span::raw(s).width().max(1);
-            }
-            if col == 0 {
-                if token_w <= max_w {
-                    col = token_w;
-                } else {
-                    rows += (token_w - 1) / max_w;
-                    col = ((token_w - 1) % max_w) + 1;
-                }
-            } else if col + token_w <= max_w {
-                col += token_w;
-            } else if is_ws {
-                // Whitespace that overflows wraps onto next row
-                rows += 1;
-                let rem = token_w;
-                if rem <= max_w {
-                    col = rem;
-                } else {
-                    rows += (rem - 1) / max_w;
-                    col = ((rem - 1) % max_w) + 1;
-                }
-            } else {
-                // Non-whitespace word moves to next line
-                rows += 1;
-                if token_w <= max_w {
-                    col = token_w;
-                } else {
-                    rows += (token_w - 1) / max_w;
-                    col = ((token_w - 1) % max_w) + 1;
-                }
-            }
-        }
-        total += rows;
+/// Compute EXACT Ratatui word-wrapped visual row count for `lines` inside `inner_width`
+/// using Ratatui 0.30's native `Paragraph::line_count()` (handles boundary spaces & grapheme clusters identically).
+pub fn exact_wrapped_rows(lines: &[Line<'_>], inner_width: u16) -> usize {
+    if lines.is_empty() {
+        return 0;
     }
-    total
+    Paragraph::new(lines.to_vec())
+        .wrap(Wrap { trim: false })
+        .line_count(inner_width.max(1))
 }
 
 fn max_scroll_for(total_rows: usize, viewport_rows: u16) -> u16 {
@@ -155,13 +101,23 @@ pub fn render(frame: &mut Frame, app: &App) {
 
     if let Some(ref modal) = app.modal {
         match modal {
-            ActiveModal::Gate(gm) => render_gate_modal(frame, gm, area, &p),
+            ActiveModal::Gate(gm) => render_gate_modal(frame, app, gm, area, &p),
             ActiveModal::Feedback(fb) => render_feedback_modal(frame, fb, area, &p),
             ActiveModal::RexFallback {
                 attempt_id,
                 reason,
                 cli_command,
-            } => render_rex_fallback_modal(frame, attempt_id, reason, cli_command, area, &p),
+                scroll,
+            } => render_rex_fallback_modal(
+                frame,
+                app,
+                attempt_id,
+                reason,
+                cli_command,
+                *scroll,
+                area,
+                &p,
+            ),
             ActiveModal::Help => render_help_modal(frame, area, &p),
         }
     }
@@ -1010,7 +966,13 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
 }
 
 /// P1-7: Gate modal uses a pinned header + auto-scrolled body keeping the active control visible + pinned action bar!
-fn render_gate_modal(frame: &mut Frame, gm: &GateModalState, area: Rect, p: &ThemePalette) {
+fn render_gate_modal(
+    frame: &mut Frame,
+    app: &App,
+    gm: &GateModalState,
+    area: Rect,
+    p: &ThemePalette,
+) {
     let popup = centered_rect(80, 78, area);
     frame.render_widget(Clear, popup);
 
@@ -1055,7 +1017,216 @@ fn render_gate_modal(frame: &mut Frame, gm: &GateModalState, area: Rect, p: &The
         modal_rows[0],
     );
 
-    // Scrollable Body tracking active control line
+    // Special two-pane layout for Brief so long chunk content scrolls independently by visual rows
+    // without ever scrolling the beginning away before the user can read & acknowledge (P1)!
+    if let GateModalKind::Brief {
+        title,
+        goal,
+        chunk_lines,
+        chunk_scroll,
+        acknowledged,
+        questions,
+        focus,
+        notes,
+    } = &gm.kind
+    {
+        let brief_panes = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+            .split(modal_rows[1]);
+
+        // Top pane: Independently scrollable Brief Chunks (compact bottom-only divider saves vertical rows at 60x16!)
+        let mut preview_lines = vec![Line::from(vec![
+            Span::styled(
+                title.clone(),
+                Style::default().fg(p.text).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!(" — {goal}"), Style::default().fg(p.subtext0)),
+        ])];
+        for cl in chunk_lines {
+            preview_lines.push(Line::from(Span::styled(
+                cl.clone(),
+                Style::default().fg(p.subtext1),
+            )));
+        }
+        let chunk_border_color = if *focus == BriefFocus::Chunks {
+            p.lavender
+        } else {
+            p.surface1
+        };
+        let chunk_block = Block::default()
+            .borders(Borders::BOTTOM)
+            .border_style(Style::default().fg(chunk_border_color))
+            .style(Style::default().bg(p.base));
+        let chunk_inner = chunk_block.inner(brief_panes[0]);
+        let total_chunk_rows = exact_wrapped_rows(&preview_lines, chunk_inner.width);
+        let chunk_max = max_scroll_for(total_chunk_rows, chunk_inner.height);
+        app.brief_chunk_max_scroll.set(chunk_max);
+        let clamped_chunk_scroll =
+            clamp_scroll(*chunk_scroll, total_chunk_rows, chunk_inner.height);
+        frame.render_widget(
+            Paragraph::new(preview_lines)
+                .block(chunk_block)
+                .scroll((clamped_chunk_scroll, 0))
+                .wrap(Wrap { trim: false }),
+            brief_panes[0],
+        );
+
+        // Bottom pane: Acknowledge + Structured Questions + Notes (independently focus-end scrolled!)
+        let mut ctrl_lines: Vec<Line> = Vec::new();
+        let mut ctrl_focus_idx: usize = 0;
+
+        if *focus == BriefFocus::Chunks {
+            ctrl_focus_idx = ctrl_lines.len();
+        }
+        ctrl_lines.push(Line::from(Span::styled(
+            format!(
+                "{} {} Acknowledge Brief (Space)",
+                if *focus == BriefFocus::Chunks {
+                    "▶"
+                } else {
+                    " "
+                },
+                if *acknowledged { "[x]" } else { "[ ]" }
+            ),
+            Style::default()
+                .fg(if *acknowledged {
+                    p.status_green
+                } else if *focus == BriefFocus::Chunks {
+                    p.lavender
+                } else {
+                    p.subtext1
+                })
+                .add_modifier(if *acknowledged || *focus == BriefFocus::Chunks {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+        )));
+
+        if !questions.is_empty() {
+            for (q_idx, q) in questions.iter().enumerate() {
+                let opts_focused = *focus == BriefFocus::QuestionOptions(q_idx);
+                let custom_focused = *focus == BriefFocus::QuestionCustom(q_idx);
+                ctrl_lines.push(Line::from(Span::styled(
+                    format!("Q{}: {}", q_idx + 1, q.question.question),
+                    Style::default()
+                        .fg(if opts_focused || custom_focused {
+                            p.lavender
+                        } else {
+                            p.text
+                        })
+                        .add_modifier(Modifier::BOLD),
+                )));
+                for (o_idx, opt) in q.question.options.iter().enumerate() {
+                    let is_cur = opts_focused && o_idx == q.cursor;
+                    let is_sel = q.selected.contains(&o_idx);
+                    if is_cur {
+                        ctrl_focus_idx = ctrl_lines.len();
+                    }
+                    let box_char = if q.question.multi_select {
+                        if is_sel { "[x]" } else { "[ ]" }
+                    } else if is_sel {
+                        "(●)"
+                    } else {
+                        "( )"
+                    };
+                    let rec = if opt.recommended { " ★" } else { "" };
+                    ctrl_lines.push(Line::from(Span::styled(
+                        format!(
+                            "  {} {} {}{rec}",
+                            if is_cur { "▶" } else { " " },
+                            box_char,
+                            opt.label
+                        ),
+                        Style::default().fg(if is_sel {
+                            p.status_green
+                        } else if is_cur {
+                            p.lavender
+                        } else {
+                            p.subtext1
+                        }),
+                    )));
+                }
+                if custom_focused {
+                    ctrl_focus_idx = ctrl_lines.len();
+                }
+                ctrl_lines.push(Line::from(Span::styled(
+                    format!(
+                        "  {} Custom{}: {}",
+                        if custom_focused { "▶" } else { " " },
+                        if custom_focused { " [typing]" } else { "" },
+                        q.custom
+                    ),
+                    Style::default().fg(if custom_focused {
+                        p.lavender
+                    } else {
+                        p.subtext0
+                    }),
+                )));
+            }
+        }
+
+        if *focus == BriefFocus::Notes {
+            ctrl_focus_idx = ctrl_lines.len();
+        }
+        ctrl_lines.push(Line::from(Span::styled(
+            format!(
+                "{} Notes{}: {}",
+                if *focus == BriefFocus::Notes {
+                    "▶"
+                } else {
+                    " "
+                },
+                if *focus == BriefFocus::Notes {
+                    " [typing]"
+                } else {
+                    " (Tab)"
+                },
+                notes
+            ),
+            Style::default().fg(if *focus == BriefFocus::Notes {
+                p.lavender
+            } else {
+                p.subtext1
+            }),
+        )));
+
+        let ctrl_focus_end = exact_wrapped_rows(
+            &ctrl_lines[..(ctrl_focus_idx + 1).min(ctrl_lines.len())],
+            brief_panes[1].width,
+        );
+        let ctrl_total = exact_wrapped_rows(&ctrl_lines, brief_panes[1].width);
+        let ctrl_scroll =
+            scroll_to_keep_focus_end_visible(ctrl_focus_end, ctrl_total, brief_panes[1].height);
+
+        frame.render_widget(
+            Paragraph::new(ctrl_lines)
+                .style(Style::default().bg(p.mantle))
+                .scroll((ctrl_scroll, 0))
+                .wrap(Wrap { trim: false }),
+            brief_panes[1],
+        );
+
+        let action_text = if modal_rows[2].width >= 66 {
+            "Space: Select/Ack  ·  Tab: Next Field  ·  Enter: Submit  ·  Esc: Cancel"
+        } else {
+            "Space:Ack/Sel Tab:Next Enter:OK Esc:X"
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                action_text,
+                Style::default()
+                    .fg(p.status_yellow)
+                    .add_modifier(Modifier::BOLD),
+            )))
+            .style(Style::default().bg(p.surface0)),
+            modal_rows[2],
+        );
+        return;
+    }
+
+    // Scrollable Body tracking active control line (Ask, Grill, StageApproval, HumanStageDecision)
     let mut body: Vec<Line> = Vec::new();
     let mut focus_line_idx: usize = 0;
 
@@ -1273,153 +1444,8 @@ fn render_gate_modal(frame: &mut Frame, gm: &GateModalState, area: Rect, p: &The
                 )));
             }
         }
-        GateModalKind::Brief {
-            title,
-            goal,
-            chunk_lines,
-            chunk_scroll,
-            acknowledged,
-            questions,
-            focus,
-            notes,
-        } => {
-            body.push(Line::from(Span::styled(
-                title.clone(),
-                Style::default().fg(p.text).add_modifier(Modifier::BOLD),
-            )));
-            body.push(Line::from(Span::styled(
-                format!("Goal: {goal}"),
-                Style::default().fg(p.subtext1),
-            )));
-            body.push(Line::raw(""));
-            let max_chunk_preview = usize::from((modal_rows[1].height / 2).max(3));
-            for cl in chunk_lines
-                .iter()
-                .skip(usize::from(*chunk_scroll))
-                .take(max_chunk_preview)
-            {
-                body.push(Line::from(Span::styled(
-                    cl.clone(),
-                    Style::default().fg(p.subtext1),
-                )));
-            }
-            if *focus == BriefFocus::Chunks {
-                focus_line_idx = body.len();
-            }
-            body.push(Line::from(Span::styled(
-                format!(
-                    "{} {} Acknowledge Brief (Space)",
-                    if *focus == BriefFocus::Chunks {
-                        "▶"
-                    } else {
-                        " "
-                    },
-                    if *acknowledged { "[x]" } else { "[ ]" }
-                ),
-                Style::default()
-                    .fg(if *acknowledged {
-                        p.status_green
-                    } else if *focus == BriefFocus::Chunks {
-                        p.lavender
-                    } else {
-                        p.subtext1
-                    })
-                    .add_modifier(if *acknowledged || *focus == BriefFocus::Chunks {
-                        Modifier::BOLD
-                    } else {
-                        Modifier::empty()
-                    }),
-            )));
-            // P0-2: Render ALL structured Brief chunk & summary questions interactively!
-            if !questions.is_empty() {
-                body.push(Line::raw(""));
-                body.push(Line::from(Span::styled(
-                    format!(
-                        "Structured Questions ({} — Tab cycle · Space select):",
-                        questions.len()
-                    ),
-                    Style::default().fg(p.teal).add_modifier(Modifier::BOLD),
-                )));
-                for (q_idx, q) in questions.iter().enumerate() {
-                    let opts_focused = *focus == BriefFocus::QuestionOptions(q_idx);
-                    let custom_focused = *focus == BriefFocus::QuestionCustom(q_idx);
-                    body.push(Line::from(Span::styled(
-                        format!("Q{}: {}", q_idx + 1, q.question.question),
-                        Style::default()
-                            .fg(if opts_focused || custom_focused {
-                                p.lavender
-                            } else {
-                                p.text
-                            })
-                            .add_modifier(Modifier::BOLD),
-                    )));
-                    for (o_idx, opt) in q.question.options.iter().enumerate() {
-                        let is_cur = opts_focused && o_idx == q.cursor;
-                        let is_sel = q.selected.contains(&o_idx);
-                        if is_cur {
-                            focus_line_idx = body.len();
-                        }
-                        let box_char = if q.question.multi_select {
-                            if is_sel { "[x]" } else { "[ ]" }
-                        } else if is_sel {
-                            "(●)"
-                        } else {
-                            "( )"
-                        };
-                        let rec = if opt.recommended { " ★" } else { "" };
-                        body.push(Line::from(Span::styled(
-                            format!(
-                                "  {} {} {}{rec}",
-                                if is_cur { "▶" } else { " " },
-                                box_char,
-                                opt.label
-                            ),
-                            Style::default().fg(if is_sel {
-                                p.status_green
-                            } else if is_cur {
-                                p.lavender
-                            } else {
-                                p.subtext1
-                            }),
-                        )));
-                    }
-                    if custom_focused {
-                        focus_line_idx = body.len();
-                    }
-                    body.push(Line::from(Span::styled(
-                        format!(
-                            "  Custom{}: {}",
-                            if custom_focused { " [typing]" } else { "" },
-                            q.custom
-                        ),
-                        Style::default().fg(if custom_focused {
-                            p.lavender
-                        } else {
-                            p.subtext0
-                        }),
-                    )));
-                }
-            }
-            body.push(Line::raw(""));
-            if *focus == BriefFocus::Notes {
-                focus_line_idx = body.len();
-            }
-            body.push(Line::from(Span::styled(
-                format!(
-                    "Notes{}: {}",
-                    if *focus == BriefFocus::Notes {
-                        " [typing]"
-                    } else {
-                        " (Tab to edit)"
-                    },
-                    notes
-                ),
-                Style::default().fg(if *focus == BriefFocus::Notes {
-                    p.lavender
-                } else {
-                    p.subtext1
-                }),
-            )));
+        GateModalKind::Brief { .. } => {
+            unreachable!("Brief uses dedicated two-pane layout above")
         }
         GateModalKind::Grill {
             topic,
@@ -1682,16 +1708,19 @@ fn render_feedback_modal(frame: &mut Frame, fb: &FeedbackModalState, area: Rect,
     );
 }
 
-/// Dedicated wrapped modal displaying the full, unobstructed, copyable Rex CLI fallback command (RFC-001).
+/// Dedicated wrapped modal displaying a 1-line explanation + reserved scrollable copyable Rex CLI command (RFC-001 §181).
+#[allow(clippy::too_many_arguments)]
 fn render_rex_fallback_modal(
     frame: &mut Frame,
+    app: &App,
     attempt_id: &str,
     reason: &str,
     cli_command: &str,
+    scroll: u16,
     area: Rect,
     p: &ThemePalette,
 ) {
-    let popup = centered_rect(82, 58, area);
+    let popup = centered_rect(86, 68, area);
     frame.render_widget(Clear, popup);
 
     let outer = Block::default()
@@ -1705,43 +1734,67 @@ fn render_rex_fallback_modal(
     let inner = outer.inner(popup);
     frame.render_widget(outer, popup);
 
+    // Reserve dedicated command space: 1-line clipped reason + scrollable command box + 1-line footer!
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(3), Constraint::Length(1)])
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ])
         .split(inner);
 
-    let lines = vec![
-        Line::from(Span::styled(
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
             format!("Attempt: {attempt_id}"),
             Style::default().fg(p.subtext0),
-        )),
-        Line::from(Span::styled(
-            reason.to_string(),
+        )))
+        .style(Style::default().bg(p.mantle)),
+        rows[0],
+    );
+    // Single-line explanation so arbitrary stderr / client lists NEVER push the command off-screen!
+    let single_line_reason = reason.replace(['\r', '\n'], " ");
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            single_line_reason,
             Style::default().fg(p.subtext1),
-        )),
-        Line::raw(""),
-        Line::from(Span::styled(
-            cli_command.to_string(),
-            Style::default()
-                .fg(p.status_green)
-                .bg(p.base)
-                .add_modifier(Modifier::BOLD),
-        )),
-    ];
+        )))
+        .style(Style::default().bg(p.mantle)),
+        rows[1],
+    );
+
+    let cmd_lines = vec![Line::from(Span::styled(
+        cli_command.to_string(),
+        Style::default()
+            .fg(p.status_green)
+            .bg(p.base)
+            .add_modifier(Modifier::BOLD),
+    ))];
+    let cmd_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(p.surface1))
+        .style(Style::default().bg(p.base));
+    let cmd_inner = cmd_block.inner(rows[2]);
+    let total_cmd_rows = exact_wrapped_rows(&cmd_lines, cmd_inner.width);
+    let cmd_max = max_scroll_for(total_cmd_rows, cmd_inner.height);
+    app.rex_fallback_max_scroll.set(cmd_max);
+    let clamped = clamp_scroll(scroll, total_cmd_rows, cmd_inner.height);
 
     frame.render_widget(
-        Paragraph::new(lines)
-            .style(Style::default().bg(p.mantle))
+        Paragraph::new(cmd_lines)
+            .block(cmd_block)
+            .scroll((clamped, 0))
             .wrap(Wrap { trim: false }),
-        rows[0],
+        rows[2],
     );
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            "Enter / Esc: Close",
+            "↑/↓ Scroll Cmd  ·  Enter/Esc: Close",
             Style::default().fg(p.teal).add_modifier(Modifier::BOLD),
         )))
         .style(Style::default().bg(p.surface0)),
-        rows[1],
+        rows[3],
     );
 }
 

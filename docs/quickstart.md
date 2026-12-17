@@ -84,7 +84,28 @@ factoryd status [--pid-file <path>]
 
 ---
 
-## 4. Running the Full Verification Gate
+## 4. Native Ratatui TUI Cockpit (`factory-tui`)
+
+Launch the terminal cockpit against a running `factoryd` daemon (SSE live updates + polling fallback) or in standalone `--demo` mode with zero daemon required:
+
+```fish
+# Standalone --demo mode (deterministic in-memory fixtures)
+mise run tui-demo
+
+# Live mode against factoryd on http://127.0.0.1:4170 (auto-falls back to --demo if unreachable)
+mise run tui
+
+# Custom URL / Catppuccin Latte light theme
+cargo run -p factory-tui -- --url http://127.0.0.1:4170 --theme latte
+```
+
+- **Minimum terminal size:** `60×16` (below that, interactive actions pause safely until resized).
+- **Principal keybindings:** `1`/`2`/`3`/`Tab` switch views (Runs + ASCII DAG, Pending Gates, Hub Summary); `j`/`k` select Run or Gate; `J`/`K` scroll the ASCII DAG; `g` opens the interactive Gate modal (strictly for the selected Run on the Runs tab); `x` jumps Rex focus (`POST /api/stages/{id}/focus-rex`, opening a dedicated copyable command modal on fallback); `f` opens Global Local Feedback; `t` toggles Catppuccin Macchiato / Latte; `s` toggles superseded Plans; `r` refreshes; `?` help; `q`/`Ctrl-C` quits.
+- **Explicit gate confirmation:** All 5 gate types (`Ask`, `Brief`, `Grill`, `StageApproval`, `HumanStageDecision`) start with zero pre-selected decisions — press `Space` (or `a`/`r`) to choose explicitly before pressing `Enter` to submit.
+
+---
+
+## 5. Running the Full Verification Gate
 
 ```fish
 mise run check
