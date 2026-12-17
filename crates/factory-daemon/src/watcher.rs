@@ -432,13 +432,15 @@ pub async fn reconcile_queued_v2_harness_attempts(state: &AppState) -> Result<us
                     "failed launching queued v2 attempt {}/{}: {err}",
                     att.run_id, att.id
                 );
-                // P1 #7: Durably escalate permanent launch/pinned-input verification errors to
-                // `NeedsIntervention` so tampered/missing `artifact_inputs` never retry indefinitely!
+                // P1 #1 / P1 #7: Durably escalate permanent launch/pinned-input integrity errors
+                // (including `BundleIntegrityConflict`!) to `NeedsIntervention` so tampered/missing
+                // `artifact_inputs` never retry indefinitely!
                 if matches!(
                     err,
                     factory_engine::EngineError::InvalidState(_)
                         | factory_engine::EngineError::InvalidWorkflow { .. }
                         | factory_engine::EngineError::NotFound { .. }
+                        | factory_engine::EngineError::BundleIntegrityConflict { .. }
                 ) {
                     let now_ms = chrono::Utc::now().timestamp_millis();
                     if let Ok(store) = state.store.lock() {

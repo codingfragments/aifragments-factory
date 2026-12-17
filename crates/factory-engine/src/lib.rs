@@ -28,7 +28,7 @@ pub use plan_v2::{
     supersede_active_plan_with_optional_draft,
 };
 pub use restack::{
-    ArtifactInputManifest, PinnedArtifactInputs, RestackOutcome,
+    ArtifactInputManifest, ConflictRepoContext, PinnedArtifactInputs, RestackOutcome,
     materialize_resolved_diff_for_merge_verifier, restack_change_repo_pr,
     verify_required_artifact_inputs, write_verified_artifact_inputs,
 };

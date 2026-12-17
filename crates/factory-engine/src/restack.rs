@@ -25,8 +25,26 @@ use factory_transport::NodeTransport;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{EngineError, EngineResult};
+use crate::v2_runtime::find_stage_v2;
+use crate::workflow_v2::{is_legacy_v1_yaml, parse_and_validate_workflow_v2};
 
 const GIT_CMD_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Per-repository conflict metadata persisted under `conflict/repo/<repo_id>` so simultaneous
+/// multi-repository conflicts on one Change NEVER overwrite each other (P0 #4 & P1 #6).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConflictRepoContext {
+    pub repo_id: String,
+    pub new_base_branch: String,
+    pub new_base_ref: String,
+    pub conflict_dir: String,
+    pub manifest_sha256: String,
+    pub verify_dir: Option<String>,
+    pub verify_manifest_sha256: Option<String>,
+    pub resolved_base_sha: Option<String>,
+    pub merge_verified: bool,
+    pub verified: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactInputManifest {
@@ -297,7 +315,8 @@ pub async fn restack_change_repo_pr(
         pr_row.pending_push_head_sha = None;
         pr_row.restack_state = RestackState::Idle;
         pr_row.updated_at_ms = now_ms;
-        persist_pr(store, &pr_row)?;
+        // P0 #2: Atomically mark PR `Idle` AND immediate descendants `Pending` in ONE transaction!
+        complete_pr_and_mark_children_pending(store, &pr_row, now_ms)?;
         return Ok(RestackOutcome::Completed {
             new_head_sha: pr_row.expected_head_sha.unwrap_or_default(),
         });
@@ -468,8 +487,18 @@ pub async fn restack_change_repo_pr(
 
         pr_row.restack_state = RestackState::Conflict;
         pr_row.updated_at_ms = now_ms;
-        persist_pr(store, &pr_row)?;
-        invalidate_pending_waits_for_change(store, run_id, change_id, now_ms)?;
+        // P0 #3, P0 #4 & P1 #2: Atomically commit `Conflict` + supersede pending waits + per-repo
+        // `ConflictRepoContext` + immutable repo-bound resolver attempt OR `HumanGate` in ONE tx!
+        commit_conflict_entry_atomic(
+            store,
+            &pr_row,
+            new_base_branch,
+            new_base_ref,
+            conflict_stage_dir,
+            &pinned_inputs.manifest_sha256,
+            transport.node_id(),
+            now_ms,
+        )?;
 
         return Ok(RestackOutcome::ConflictDetected {
             conflicting_files,
@@ -526,7 +555,8 @@ pub async fn restack_change_repo_pr(
     pr_row.pending_push_head_sha = None;
     pr_row.restack_state = RestackState::Idle;
     pr_row.updated_at_ms = now_ms;
-    persist_pr(store, &pr_row)?;
+    // P0 #2: Atomically mark PR `Idle` AND immediate descendants `Pending` in ONE transaction!
+    complete_pr_and_mark_children_pending(store, &pr_row, now_ms)?;
 
     Ok(RestackOutcome::Completed {
         new_head_sha: new_local_head,
@@ -622,28 +652,171 @@ fn escalate_change_and_run(
     Ok(())
 }
 
-fn invalidate_pending_waits_for_change(
+fn complete_pr_and_mark_children_pending(
     store: &Mutex<FactoryStore>,
-    run_id: &str,
-    change_id: &str,
+    pr: &ChangeRepoPr,
     now_ms: i64,
 ) -> EngineResult<()> {
     let s = store
         .lock()
         .map_err(|_| EngineError::InvalidState("store mutex poisoned".into()))?;
-    let att_ids: std::collections::BTreeSet<String> = s
-        .list_stage_attempts(Some(run_id))?
-        .into_iter()
-        .filter(|a| a.change_id.as_deref() == Some(change_id))
-        .map(|a| a.id)
-        .collect();
-    for mut w in s.list_external_waits(Some(run_id), true)? {
-        if att_ids.contains(&w.attempt_id) {
-            w.status = ExternalWaitStatus::Superseded;
-            w.resolved_at_ms = Some(now_ms);
-            s.upsert_external_wait(&w)?;
+    let _ = s.complete_restack_and_mark_children_pending_atomic(pr, now_ms)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_conflict_entry_atomic(
+    store: &Mutex<FactoryStore>,
+    pr: &ChangeRepoPr,
+    new_base_branch: &str,
+    new_base_ref: &str,
+    conflict_stage_dir: Option<&Path>,
+    manifest_sha256: &str,
+    node_id: &NodeId,
+    now_ms: i64,
+) -> EngineResult<()> {
+    let s = store
+        .lock()
+        .map_err(|_| EngineError::InvalidState("store mutex poisoned".into()))?;
+    let ctx = ConflictRepoContext {
+        repo_id: pr.repo_id.clone(),
+        new_base_branch: new_base_branch.to_string(),
+        new_base_ref: new_base_ref.to_string(),
+        conflict_dir: conflict_stage_dir
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        manifest_sha256: manifest_sha256.to_string(),
+        verify_dir: None,
+        verify_manifest_sha256: None,
+        resolved_base_sha: None,
+        merge_verified: false,
+        verified: false,
+    };
+    let ctx_json = serde_json::to_string(&ctx)?;
+    let ctx_entry = TaskMemoryEntry {
+        id: format!("tm-cctx-{}-{}", pr.change_id, pr.repo_id),
+        run_id: pr.run_id.clone(),
+        change_id: Some(pr.change_id.clone()),
+        scope_kind: TaskMemoryScopeKind::Change,
+        mem_key: format!("conflict/repo/{}", pr.repo_id),
+        revision: 1,
+        content_sha256: sha256_hex(ctx_json.as_bytes()),
+        content: ctx_json,
+        updated_at_ms: now_ms,
+    };
+
+    let mut next_attempt: Option<StageAttempt> = None;
+    let mut next_human_gate: Option<GateRecord> = None;
+
+    if let Some(run) = s.list_runs()?.into_iter().find(|r| r.id == pr.run_id)
+        && !is_legacy_v1_yaml(&run.workflow_yaml)
+        && let Ok(wf) = parse_and_validate_workflow_v2(&run.workflow_yaml)
+    {
+        let prior = s.list_stage_attempts(Some(&pr.run_id))?;
+        let repo_tag = format!("restack_conflict:{}", pr.repo_id);
+        match wf.delivery.conflict_policy.mode {
+            ConflictPolicyMode::HumanGate => {
+                // P1 #2 (RFC-004 §7.2): Create an actionable `HumanStageDecision` gate in `WaitingForHuman`!
+                let stage_id = "conflict_human_gate".to_string();
+                let next_no = prior
+                    .iter()
+                    .filter(|a| {
+                        a.stage_id == stage_id
+                            && a.change_id.as_deref() == Some(pr.change_id.as_str())
+                    })
+                    .map(|a| a.attempt_no)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                let att_id = format!("att-{}", uuid::Uuid::new_v4().simple());
+                next_attempt = Some(StageAttempt {
+                    id: att_id.clone(),
+                    run_id: pr.run_id.clone(),
+                    change_id: Some(pr.change_id.clone()),
+                    stage_id: stage_id.clone(),
+                    stage_kind: StageKind::Human,
+                    board_column: SemanticBoardColumn::PrAndMerge,
+                    stage_label: Some(format!("Resolve Conflict ({})", pr.repo_slug)),
+                    attempt_no: next_no,
+                    parent_attempt_id: None,
+                    transition_reason: Some(repo_tag),
+                    node_id: None,
+                    persona_id: None,
+                    mux_handle: None,
+                    last_event_offset: 0,
+                    status: StageAttemptStatus::WaitingForHuman,
+                    verdict: None,
+                    outcome_transition: None,
+                    started_at_ms: now_ms,
+                    ended_at_ms: None,
+                });
+                next_human_gate = Some(GateRecord {
+                    id: format!("gate-{}", uuid::Uuid::new_v4().simple()),
+                    run_id: pr.run_id.clone(),
+                    attempt_id: att_id,
+                    gate_type: GateType::HumanStageDecision,
+                    status: GateStatus::Pending,
+                    request: GatePayload::HumanStageDecision {
+                        stage_id,
+                        stage_label: Some(format!("Resolve Conflict ({})", pr.repo_slug)),
+                        prompt: Some(format!(
+                            "Rebase conflict in repo `{}` (`{}`) onto `{new_base_branch}` requires human resolution.",
+                            pr.repo_slug, pr.branch
+                        )),
+                        transitions: vec!["resolved_repush".into(), "escalate_intervention".into()],
+                        artifact_ids: vec![],
+                        allow_plan_edit: false,
+                    },
+                    response: None,
+                    created_at_ms: now_ms,
+                    resolved_at_ms: None,
+                });
+            }
+            ConflictPolicyMode::HarnessResolve => {
+                if let Ok(cr_stage) = find_stage_v2(&wf, "conflict_resolve", true) {
+                    let next_no = prior
+                        .iter()
+                        .filter(|a| {
+                            a.stage_id == cr_stage.id
+                                && a.change_id.as_deref() == Some(pr.change_id.as_str())
+                        })
+                        .map(|a| a.attempt_no)
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    next_attempt = Some(StageAttempt {
+                        id: format!("att-{}", uuid::Uuid::new_v4().simple()),
+                        run_id: pr.run_id.clone(),
+                        change_id: Some(pr.change_id.clone()),
+                        stage_id: cr_stage.id.clone(),
+                        stage_kind: StageKind::Harness,
+                        board_column: cr_stage.board_column,
+                        stage_label: cr_stage.label.clone().or_else(|| Some(cr_stage.id.clone())),
+                        attempt_no: next_no,
+                        parent_attempt_id: None,
+                        transition_reason: Some(repo_tag),
+                        node_id: Some(node_id.clone()),
+                        persona_id: cr_stage.persona.clone(),
+                        mux_handle: None,
+                        last_event_offset: 0,
+                        status: StageAttemptStatus::Queued,
+                        verdict: None,
+                        outcome_transition: None,
+                        started_at_ms: now_ms,
+                        ended_at_ms: None,
+                    });
+                }
+            }
         }
     }
+
+    s.commit_restack_conflict_atomic(
+        pr,
+        &ctx_entry,
+        next_attempt.as_ref(),
+        next_human_gate.as_ref(),
+        now_ms,
+    )?;
     Ok(())
 }
 

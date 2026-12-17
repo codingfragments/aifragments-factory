@@ -319,6 +319,7 @@ impl FactoryStore {
                     remote_head_sha = excluded.remote_head_sha,
                     pre_push_remote_sha = excluded.pre_push_remote_sha,
                     pending_push_head_sha = excluded.pending_push_head_sha,
+                    parent_change_id = excluded.parent_change_id,
                     branch_point_sha = excluded.branch_point_sha,
                     restack_state = excluded.restack_state,
                     merge_commit_sha = COALESCE(excluded.merge_commit_sha, change_repo_prs.merge_commit_sha),
@@ -2023,9 +2024,10 @@ impl FactoryStore {
                     active.id
                 )));
             }
-            if active.version >= max_plan_revisions {
+            if active.version >= max_plan_revisions || new_plan.version > max_plan_revisions {
                 return Err(StoreError::TransitionConflict(format!(
-                    "plan revision cap ({max_plan_revisions}) reached for run `{run_id}`"
+                    "plan revision cap ({max_plan_revisions}) exceeded for run `{run_id}` (active={}, new={})",
+                    active.version, new_plan.version
                 )));
             }
 
@@ -2124,6 +2126,250 @@ impl FactoryStore {
                 params![now_ms, run_id],
             )?;
             Ok(superseded_ids)
+        })
+    }
+
+    /// Atomically commit Change-loop fan-out (Plan + Changes + Queued initial attempts + optional
+    /// deletion of `control/pending_action/schedule_loop`) in ONE `BEGIN IMMEDIATE` transaction (P0 #1).
+    pub fn commit_change_loop_fanout_atomic(
+        &self,
+        run_id: &str,
+        plan: &Plan,
+        changes: &[Change],
+        attempts: &[StageAttempt],
+        clear_schedule_intent: bool,
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        self.with_write_tx(|tx| {
+            self.upsert_plan(plan)?;
+            for ch in changes {
+                self.upsert_change(ch)?;
+            }
+            for att in attempts {
+                self.upsert_stage_attempt(att)?;
+            }
+            if clear_schedule_intent {
+                tx.execute(
+                    "DELETE FROM task_memory_entries
+                     WHERE run_id = ?1 AND change_id IS NULL AND mem_key = 'control/pending_action/schedule_loop'",
+                    params![run_id],
+                )?;
+            }
+            let all_chs = self.list_changes(Some(run_id), None)?;
+            let mut agg = aggregate_run_status_from_changes(&all_chs);
+            if agg == RunStatus::Completed {
+                agg = RunStatus::Running;
+            }
+            let agg_s = encode_enum(&agg)?;
+            if let Some(first) = attempts.first() {
+                tx.execute(
+                    "UPDATE runs SET status = ?1, current_stage = ?2, updated_at_ms = ?3 WHERE id = ?4",
+                    params![agg_s, first.stage_id, now_ms, run_id],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                    params![agg_s, now_ms, run_id],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Atomically finalize a completed child restack (`RestackState::Idle`) AND mark every immediate
+    /// active-Plan descendant on the same `(plan_id, repo_id)` as `RestackState::Pending` in ONE
+    /// `BEGIN IMMEDIATE` transaction (P0 #2: zero child-to-grandchild crash boundary!).
+    pub fn complete_restack_and_mark_children_pending_atomic(
+        &self,
+        completed_pr: &ChangeRepoPr,
+        now_ms: i64,
+    ) -> StoreResult<usize> {
+        self.with_write_tx(|_tx| {
+            let mut marked = 0usize;
+            for mut child in self.list_change_repo_prs(None)? {
+                if child.run_id == completed_pr.run_id
+                    && child.plan_id == completed_pr.plan_id
+                    && child.repo_id == completed_pr.repo_id
+                    && child.parent_change_id.as_deref() == Some(completed_pr.change_id.as_str())
+                    && child.state != ChangePrState::Merged
+                    && child.restack_state == RestackState::Idle
+                {
+                    child.restack_state = RestackState::Pending;
+                    child.updated_at_ms = now_ms;
+                    self.upsert_change_repo_pr(&child)?;
+                    marked += 1;
+                }
+            }
+            self.upsert_change_repo_pr(completed_pr)?;
+            Ok(marked)
+        })
+    }
+
+    /// Atomically commit restack conflict entry (`ChangeRepoPr::Conflict`, supersede pending waits,
+    /// per-repo `ConflictRepoContext`, and `conflict_resolve` or `HumanStageDecision` gate) in ONE
+    /// `BEGIN IMMEDIATE` transaction (P0 #3 & P1 #2).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_restack_conflict_atomic(
+        &self,
+        pr: &ChangeRepoPr,
+        conflict_ctx_entry: &TaskMemoryEntry,
+        next_attempt: Option<&StageAttempt>,
+        next_human_gate: Option<&GateRecord>,
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        self.with_write_tx(|tx| {
+            self.upsert_change_repo_pr(pr)?;
+            // Invalidate any pending external waits for this Change in the same transaction
+            let ch_att_ids: std::collections::BTreeSet<String> = self
+                .list_stage_attempts(Some(&pr.run_id))?
+                .into_iter()
+                .filter(|a| a.change_id.as_deref() == Some(pr.change_id.as_str()))
+                .map(|a| a.id)
+                .collect();
+            for mut w in self.list_external_waits(Some(&pr.run_id), true)? {
+                if ch_att_ids.contains(&w.attempt_id) {
+                    w.status = ExternalWaitStatus::Superseded;
+                    w.resolved_at_ms = Some(now_ms);
+                    self.upsert_external_wait(&w)?;
+                }
+            }
+            self.upsert_task_memory_entry(conflict_ctx_entry)?;
+            if let Some(att) = next_attempt {
+                self.upsert_stage_attempt(att)?;
+                if let Some(gate) = next_human_gate {
+                    let _ = self.register_gate_request(gate)?;
+                }
+                let ch_st = match att.stage_kind {
+                    StageKind::Human => ChangeStatus::WaitingForHuman,
+                    _ => ChangeStatus::Queued,
+                };
+                let ch_s = encode_enum(&ch_st)?;
+                tx.execute(
+                    "UPDATE changes SET status = ?1, current_stage = ?2, updated_at_ms = ?3
+                     WHERE id = ?4 AND run_id = ?5",
+                    params![ch_s, att.stage_id, now_ms, pr.change_id, pr.run_id],
+                )?;
+                let run_st = match att.stage_kind {
+                    StageKind::Human => RunStatus::WaitingForHuman,
+                    _ => RunStatus::Running,
+                };
+                let run_s = encode_enum(&run_st)?;
+                tx.execute(
+                    "UPDATE runs SET status = ?1, current_stage = ?2, updated_at_ms = ?3 WHERE id = ?4",
+                    params![run_s, att.stage_id, now_ms, pr.run_id],
+                )?;
+            } else {
+                let ni_c = encode_enum(&ChangeStatus::NeedsIntervention)?;
+                let ni_r = encode_enum(&RunStatus::NeedsIntervention)?;
+                tx.execute(
+                    "UPDATE changes SET status = ?1, updated_at_ms = ?2 WHERE id = ?3 AND run_id = ?4",
+                    params![ni_c, now_ms, pr.change_id, pr.run_id],
+                )?;
+                tx.execute(
+                    "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                    params![ni_r, now_ms, pr.run_id],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Atomically commit `pr-result.json` ingestion (updated PR rows + verified conflict-context
+    /// cleanup + retired lineage seeds + descendant `RestackState::Pending` obligations + any
+    /// immediate restack control intents) in ONE `BEGIN IMMEDIATE` transaction (P0 #3 & P1 #5).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_pr_result_ingestion_atomic(
+        &self,
+        run_id: &str,
+        change_id: &str,
+        prs_to_upsert: &[ChangeRepoPr],
+        entries_to_upsert: &[TaskMemoryEntry],
+        keys_to_delete: &[(Option<String>, String)],
+        mark_children_pending_for_repos: &[String],
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        self.with_write_tx(|tx| {
+            for pr in prs_to_upsert {
+                self.upsert_change_repo_pr(pr)?;
+            }
+            if !mark_children_pending_for_repos.is_empty()
+                && let Some(active_plan) = self.get_active_plan(run_id)?
+            {
+                let repo_set: std::collections::BTreeSet<&str> = mark_children_pending_for_repos
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                for mut child in self.list_change_repo_prs(None)? {
+                    if child.run_id == run_id
+                        && child.plan_id == active_plan.id
+                        && child.parent_change_id.as_deref() == Some(change_id)
+                        && repo_set.contains(child.repo_id.as_str())
+                        && child.state != ChangePrState::Merged
+                        && child.restack_state == RestackState::Idle
+                    {
+                        child.restack_state = RestackState::Pending;
+                        child.updated_at_ms = now_ms;
+                        self.upsert_change_repo_pr(&child)?;
+                    }
+                }
+            }
+            for entry in entries_to_upsert {
+                self.upsert_task_memory_entry(entry)?;
+            }
+            for (cid_opt, key) in keys_to_delete {
+                match cid_opt.as_deref() {
+                    Some(cid) => {
+                        tx.execute(
+                            "DELETE FROM task_memory_entries WHERE run_id = ?1 AND change_id = ?2 AND mem_key = ?3",
+                            params![run_id, cid, key],
+                        )?;
+                    }
+                    None => {
+                        tx.execute(
+                            "DELETE FROM task_memory_entries WHERE run_id = ?1 AND change_id IS NULL AND mem_key = ?2",
+                            params![run_id, key],
+                        )?;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Atomically consume a pending control-action intent AND insert a queued successor `StageAttempt`
+    /// (verifying Run is NOT `PausedForTakeover`) in ONE `BEGIN IMMEDIATE` transaction (P1 #4 & P1 #7).
+    pub fn consume_control_action_and_queue_attempt_atomic(
+        &self,
+        run_id: &str,
+        mem_key: &str,
+        attempt: &StageAttempt,
+        now_ms: i64,
+    ) -> StoreResult<bool> {
+        self.with_write_tx(|tx| {
+            let run_status_s: String = tx.query_row(
+                "SELECT status FROM runs WHERE id = ?1",
+                params![run_id],
+                |r| r.get(0),
+            )?;
+            let run_status: RunStatus = decode_enum("runs.status", &run_status_s)?;
+            if run_status == RunStatus::PausedForTakeover {
+                return Ok(false);
+            }
+            let deleted = tx.execute(
+                "DELETE FROM task_memory_entries
+                 WHERE run_id = ?1 AND change_id IS NULL AND mem_key = ?2",
+                params![run_id, mem_key],
+            )?;
+            if deleted != 1 {
+                return Ok(false);
+            }
+            self.upsert_stage_attempt(attempt)?;
+            let running_s = encode_enum(&RunStatus::Running)?;
+            tx.execute(
+                "UPDATE runs SET status = ?1, current_stage = ?2, updated_at_ms = ?3 WHERE id = ?4",
+                params![running_s, attempt.stage_id, now_ms, run_id],
+            )?;
+            Ok(true)
         })
     }
 
