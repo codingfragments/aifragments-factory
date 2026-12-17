@@ -33,9 +33,11 @@ Before beginning M1b UI/TUI implementation, the operator requested a detailed ar
 erDiagram
     PROJECT ||--o{ REPOSITORY : contains
     PROJECT ||--o{ REQUIREMENT : tracks
-    REQUIREMENT ||--o{ PLAN : versions
+    REQUIREMENT ||--o{ RUN : executes
+    RUN ||--o{ PLAN : versions
     PLAN ||--o{ CHANGE : defines
-    CHANGE ||--o{ STAGE_ATTEMPT : executes
+    RUN ||--o{ STAGE_ATTEMPT : owns_attempts
+    CHANGE |o--o{ STAGE_ATTEMPT : scopes_inner_attempts
     STAGE_ATTEMPT ||--o{ ARTIFACT : emits
     STAGE_ATTEMPT ||--o{ GATE_OR_WAIT : pauses_at
     WORKFLOW ||--o{ STAGE_SPEC : declares
@@ -156,9 +158,9 @@ Each stage explicitly declares `memory.read` scopes + byte budgets and `memory.w
 
 ## 3. Master Decision Matrix (Quick Reference for Implementers & Doc Authors)
 
-1. **Hierarchy:** `Project -> Repository (1..N)` and `Project -> Requirement (+ workflow_type) -> Plan (v1..vN) -> Change (1..N) -> StageAttempt (1..N)`.
+1. **Hierarchy:** `Project -> Repository (1..N)` and `Project -> Requirement (+ workflow_family) -> Run -> Plan (v1..vN) -> Change (1..N) -> StageAttempt (1..N, outer stages with change_id = NULL)`.
 2. **Stage Executors:** `harness` | `human` | `wait` | `change_loop` — zero hardcoded stage IDs in engine.
-3. **PR Sensors:** Unified `ExternalEvent` contract; ship zero-inbound scheduled `gh` poller first; support optional GitHub Action / webhook push later.
+3. **PR Sensors (Vendor-Neutral):** Unified `ExternalEvent` contract in core; ship zero-inbound scheduled GitHub poller as a minimal out-of-process JSON-RPC plugin (`plugins/factory-plugin-github/`) first; support optional GitHub Action / webhook push later.
 4. **Merge Mode:** Both external merge detection (`pr.merged`) and optional harness `merge` stage (`release-operator` Persona).
 5. **Workflow Composition:** Flat outer stages + single `change_loop`; `doc` timing configurable per workflow/plan (per-Change code docs + optional closing cross-cutting `doc` stage).
 6. **Multi-Change Scheduling:** `sequential` default, opt-in `dependency_dag` parallelism; mid-flight plan invalidation configurable (`escalate_human` default, `auto_replan_v2` opt-in freezing merged Changes).

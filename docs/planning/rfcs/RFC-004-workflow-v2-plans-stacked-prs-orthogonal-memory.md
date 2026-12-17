@@ -1,26 +1,26 @@
 # RFC-004: Workflow v2, First-Class Plans & Changes, External PR Sensors, Stacked PRs & Orthogonal Memory
 
-> **Status:** Accepted Design Contract (Pre-M1b Foundation)  
+> **Status:** Accepted Design Contract (Pre-M1b Foundation — Stress-Tested v2)  
 > **Depends On:** [RFC-001](RFC-001-transport-multiplexer-sync.md), [RFC-002](RFC-002-pi-harness-adapter.md), [RFC-003](RFC-003-dag-gates-layered-memory.md)  
 > **Decision Record:** [2026 Workflow v2, Plans & Memory Briefing](../decisions/2026-workflow-v2-plans-memory-briefing.md)  
-> **Scope:** Generalizes M1a's single-PR 6-stage harness loop into a multi-Change, playbook-driven engineering factory with zero-harness human & external-wait stages, asynchronous PR review/merge sensors, squash-safe stacked PRs, and a 6-dimension Hybrid Orthogonal Memory system.
+> **Scope:** Generalizes M1a's single-PR 6-stage harness loop into a multi-Change, playbook-driven engineering factory with zero-harness human & external-wait stages, vendor-neutral external PR sensors, squash-safe stacked PRs, and a 6-dimension Hybrid Orthogonal Memory system.
 
 ---
 
 ## 1. Motivation & Design Principles
 
-Milestone M1a proved the end-to-end single-node factory loop (`factory-memory` + `factory-engine` + `factoryd` + SvelteKit UI), but exposed four structural ceilings before building the M1b DAG Task-History Graph, 6-Pillar Hub, and Ratatui TUI:
+Milestone M1a proved the end-to-end single-node factory loop (`factory-memory` + `factory-engine` + `factoryd` + SvelteKit UI), while revealing four structural ceilings to resolve before building the M1b DAG Task-History Graph, 6-Pillar Hub, and Ratatui TUI:
 
-1. **1 Requirement = 1 PR assumption:** Real planning frequently decomposes a `Requirement` into 2..N sequential or stacked PRs (`Change`s) that each run their own `implement -> test/review -> push_pr -> pr_review_wait -> merge` cycle.
-2. **Every stage assumed a live Harness:** Pure human decision phases (`enqueue`, `plan_signoff`) and multi-hour PR review waits (`pr_review_wait`) should consume **zero LLM tokens**, spawn **zero Rex panes**, and advance deterministically on operator clicks or external PR events.
+1. **1 Requirement = 1 PR assumption:** Real planning frequently decomposes a `Requirement` into 2..N sequential or stacked PRs (`Change`s), each running its own `implement -> test_review -> push_pr -> pr_review_wait -> merge` loop.
+2. **Every stage assumed a live Harness:** Pure human decision phases (`enqueue`, `plan_signoff`) and multi-hour PR review waits (`pr_review_wait`) must consume **zero LLM tokens**, spawn **zero Rex panes**, and advance deterministically on operator clicks or external PR events.
 3. **Hardcoded SDLC shape:** Fast bugfixes, stacked refactors, doc-syncs, and no-PR research spikes need distinct, versioned **Workflows** coexisting cleanly on one Project Swimlane Kanban.
-4. **Linear 4-layer memory ceiling:** `Workflow-Type`, `Persona`, and workflow-configured `Task` memories are **orthogonal** to `Global / Project / Repository` domain layers, and operational learnings need a non-blocking **Awareness Feed** with 1-click revert instead of forcing manual gate approvals on every minor tip.
+4. **Linear 4-layer memory ceiling:** `Workflow-Type`, `Persona`, and workflow-configured `Task` memories are **orthogonal** to `Global / Project / Repository` domain layers, and operational learnings need a crash-safe, non-blocking **Awareness Feed** with conflict-safe 1-click Revert.
 
 ### Preserved Core Invariants
-- **Zero-Inbound Networking:** Coordinator-initiated polling (`gh` / GitHub REST) works behind NAT on laptops with zero inbound tunnels; optional push/webhook bridges feed the exact same `ExternalEvent` seam via out-of-process plugins.
-- **Human Agency Always Wins:** A `PausedForTakeover` lease on a `Change` worktree immediately freezes stage advancement, automatic rebases/restacks, `git push --force-with-lease`, and automated merges until explicit handback.
-- **Vendor-Neutral Core:** Zero vendor-specific code inside `crates/factory-*`; GitHub PR polling, CI adapters, and webhooks attach behind a clean `ExternalSensor` / plugin interface.
-- **Single Source of Truth (`ts-rs`):** Every new domain, event, workflow, and API type lives in `crates/factory-domain` and exports directly to `web/src/lib/generated/`.
+- **Zero-Inbound Networking:** Coordinator-initiated polling works behind NAT on laptops with zero inbound tunnels; optional webhook / GitHub Action push bridges feed the exact same `ExternalEvent` seam via out-of-process plugins.
+- **Vendor-Neutral Core:** Zero vendor-specific code (no GitHub API calls, no `gh` CLI logic, no Linear/Datadog code) inside `crates/factory-*`. Scheduling, normalized `ExternalEvent` ingestion, durable deduplication cursors, and state transitions live in core; GitHub polling, PR base retargeting, and PR merging attach via a minimal out-of-process JSON-RPC 2.0 stdio plugin (`plugins/factory-plugin-github/`).
+- **Human Agency Always Wins:** A `PausedForTakeover` lease on a `Change` worktree is checked right before every destructive or mutating operation (`rebase`, `push --force-with-lease`, `retarget_base`, `merge_pr`, worktree teardown, and automatic stage advancement). External sensors may still record durable observations while paused, but execution stays frozen until explicit handback.
+- **Single Source of Truth (`ts-rs`):** All new domain, event, workflow, and HTTP/SSE contracts live in `crates/factory-domain` and export to `web/src/lib/generated/`.
 
 ---
 
@@ -33,29 +33,40 @@ erDiagram
     REQUIREMENT ||--o{ RUN : executes
     RUN ||--o{ PLAN : versions
     PLAN ||--o{ CHANGE : defines
-    RUN ||--o{ STAGE_ATTEMPT : outer_stages
-    CHANGE ||--o{ STAGE_ATTEMPT : change_stages
+    CHANGE ||--o{ CHANGE_REPO_PR : tracks_per_repo
+    RUN ||--o{ STAGE_ATTEMPT : owns_attempts
+    CHANGE |o--o{ STAGE_ATTEMPT : scopes_inner_attempts
     STAGE_ATTEMPT ||--o{ ARTIFACT : emits
     STAGE_ATTEMPT ||--o{ GATE : human_gates
     STAGE_ATTEMPT ||--o{ EXTERNAL_WAIT : external_waits
 ```
 
-| Term | Canonical Definition | SQLite Table |
+> **Optional Change ownership on `StageAttempt`:** Outer stages (`enqueue`, `discover`, `discuss`, `plan`, `plan_signoff`, `doc`) and legacy M1a runs have `change_id = NULL`. Inner `change_loop` stages and implicit singleton delivery workflows bind `StageAttempt` to `(run_id, change_id)`.
+
+### Naming Taxonomy (Separating Kind, Family, and Versioned Template)
+
+| Identifier | Example | Purpose |
 |---|---|---|
-| **Project** | Logical product/system owning 1..N `Repository` records, cross-repo `topology.yaml`, default workflow catalog preferences, and memory governance overrides. | `projects` |
+| `requirement.workflow_family` | `feature-sdlc`, `bugfix-fast`, `refactor-stacked`, `research-spike`, `doc-sync` | Stable playbook family name used for UI filtering AND as the canonical key for **`WorkflowType` Memory** (`workflows/<workflow_family>/*.md`) so learnings survive `v2 -> v3` template bumps! |
+| `workflow.id` | `feature-sdlc-v2`, `bugfix-fast-v2` | Specific versioned Workflow template ID selected at launch. |
+| `runs.workflow_yaml` | *(full YAML snapshot)* | Immutable pinned copy frozen per Run so editing catalog files never corrupts in-flight work. |
+
+| Term | Canonical Definition | Persistence |
+|---|---|---|
+| **Project** | Logical product/system owning 1..N `Repository` records, cross-repo `topology.yaml`, `trust_project_pi`, `trust_project_workflows` (default `false`), and memory governance overrides. | `projects` |
 | **Repository** | Concrete Git repository (`local_path`, `default_branch`, `arch_role`, optional `in_repo_memory_paths`). | `repositories` |
-| **Requirement** | Top-level user ask / work item with an explicit `workflow_type` (`feature-sdlc`, `bugfix-fast`, `refactor-stacked`, `research-spike`, etc.). | `requirements` |
-| **Workflow** | Reusable, versioned YAML playbook defining stages, executor kinds, semantic board columns, delivery policy, and memory bindings. Frozen into `runs.workflow_yaml` on start. | `workflows` (catalog) + `runs.workflow_yaml` (pinned) |
-| **Run** | Live execution instance of a `Workflow` for a `Requirement`. Owns outer stages (`enqueue`, `discover`, `discuss`, `plan`, `doc`) and coordinates 0..N `Plan` versions. | `runs` |
-| **Plan** | First-class, versioned entity (`version = 1, 2, ...`) backed by validated `plan.yaml` + `plan.md`, declaring an ordered DAG of 1..N `Change`s plus optional `delivery` overrides. | `plans` |
-| **Change** | One concrete, mergeable delivery unit spawned from a `Plan` (1 single-repo PR or 1 coordinated cross-repo PR set) with its own isolated `RequirementWorkspace`, branch lineage, PR metadata, and inner `StageAttempt` loop. | `changes` |
-| **Stage** | Declarative step in a Workflow with a `kind` (`harness`, `human`, `wait`, `change_loop`), private `label`/`id`, semantic `board_column`, `memory` rules, and named `transitions`. | Inside `WorkflowSpecV2` |
-| **StageAttempt** | One execution or retry of a Stage (either outer-Run scoped or `Change`-scoped), forming a node in the Task-History Graph. | `stage_attempts` |
-| **Persona** | Versioned execution profile bound to `kind: harness` stages (including `merge-verifier` and `release-operator`). | `personas` |
+| **Requirement** | Top-level user ask / work item tagged with `workflow_family`. | `requirements` |
+| **Workflow** | Reusable declarative YAML playbook stored in Git (`<factory_root>/workflows/*.yaml`, plus opt-in trusted project override) and pinned onto `runs.workflow_yaml`. | Git catalog + `runs.workflow_yaml` |
+| **Run** | Live execution instance of a `Workflow` for a `Requirement`. Owns outer stages and 0..N versioned `Plan`s (at most one `active`). | `runs` |
+| **Plan** | First-class, versioned entity (`version = 1, 2, ...`, `implicit: bool`) backed by validated `plan.yaml` + `plan.md`, declaring an ordered DAG of 1..N `Change`s plus optional `delivery_override`. | `plans` |
+| **Change** | One concrete, mergeable delivery unit spawned from a `Plan` (1 single-repo PR or 1 coordinated cross-repo PR set) owning isolated worktrees, per-repo PR state (`change_repo_prs`), and inner `StageAttempt`s. | `changes` + `change_repo_prs` |
+| **Stage** | Declarative step in a Workflow with `kind`, private `label`/`id`, global semantic `board_column`, memory rules, cycle cap, and named `transitions`. | Inside `WorkflowSpecV2` |
+| **StageAttempt** | One execution or retry of a Stage (outer Run-scoped or Change-scoped) — a node in the Task-History DAG. | `stage_attempts` |
+| **Persona** | Versioned execution profile bound strictly to `kind: harness` stages (including `merge-verifier`, `release-operator`, `docs-curator`). | `personas` |
 
 ---
 
-## 3. Generalized Stage Executor Model & State Machine
+## 3. Generalized Stage Executor Model, Gates & State Machine
 
 ### 3.1 Four Stage Executor Kinds (`StageKind`)
 
@@ -68,7 +79,7 @@ pub enum StageKind {
     Harness,
     /// Pure human decision phase in Web UI / TUI: zero harness, zero tokens, zero Rex pane.
     Human,
-    /// Asynchronous external wait (e.g., GitHub PR review / CI / merge): zero harness, zero tokens.
+    /// Asynchronous external wait (PR review / CI / merge): zero harness, zero tokens.
     Wait,
     /// Structured fan-out executing inner stages for each Change declared in the active Plan.
     ChangeLoop,
@@ -77,7 +88,7 @@ pub enum StageKind {
 
 ### 3.2 Semantic Board Columns + Private Stage Labels
 
-Mixed workflow types (`feature-sdlc`, `bugfix-fast`, `research-spike`, `doc-sync`) coexist on one Project Swimlane Kanban via **Semantic Board Columns**, while every card visibly displays **both** its workflow's private stage name/label (e.g., `discuss`, `pr_review_wait`, `merge_verify`) **and** its global semantic column badge:
+Every stage declares a global **`SemanticBoardColumn`** that defines the Swimlane Kanban structure, while every card visibly displays **both** its workflow's private stage label/ID (e.g., `Architecture Discussion`, `PR Awaiting Review`) **and** its global semantic column badge:
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -94,103 +105,146 @@ pub enum SemanticBoardColumn {
 }
 ```
 
-### 3.3 Unified Lifecycle State Machine
+### 3.3 Unified State Machine (Cleanly Separating Mid-Stage Gates vs. Human Stages)
 
-Add `WaitingForExternal` to `RunStatus` and `StageAttemptStatus` (and `ChangeStatus` for per-Change tracking):
+Add `WaitingForExternal` to `RunStatus`, `StageAttemptStatus`, and `ChangeStatus`:
 
 ```mermaid
 stateDiagram-v2
     [*] --> Queued
     Queued --> Running : kind=harness (spawn Rex + Pi + Persona)
-    Queued --> WaitingForHuman : kind=human (open HumanStageDecision gate, 0 tokens)
+    Queued --> WaitingForHumanStage : kind=human (open HumanStageDecision gate, 0 tokens)
     Queued --> WaitingForExternal : kind=wait (register ExternalWait sensor, 0 tokens)
 
-    Running --> WaitingForHuman : mid-stage ask / brief / grill tool
+    Running --> WaitingForWorkerGate : mid-stage ask / brief / grill tool
+    WaitingForWorkerGate --> Running : .res.json delivered (resumes SAME harness)
     Running --> PausedForTakeover : human keyboard input in Rex pane
     PausedForTakeover --> Running : explicit handback (or NeedsIntervention if latched)
     Running --> NeedsIntervention : budget / failover / retry / invalid artifact
-    Running --> TransitionEval : StageCompleted(verdict)
+    Running --> TransitionEval : StageCompleted(transition)
 
-    WaitingForHuman --> TransitionEval : operator selects named transition
-    WaitingForExternal --> TransitionEval : ExternalEvent matches transition
-    WaitingForExternal --> WaitingForHuman : operator manual override
+    WaitingForHumanStage --> TransitionEval : operator picks named transition (consumes gate + attempt)
+    WaitingForExternal --> TransitionEval : ExternalEvent or manual override matches transition
 
     TransitionEval --> Queued : next / backtrack / next Change
     TransitionEval --> Completed : $completed / $change_done
     TransitionEval --> Cancelled : $cancelled
+    TransitionEval --> NeedsIntervention : $needs_intervention
 ```
 
-### 3.4 Pure Human Decision Stages (`kind: human`)
-- Entering a `kind: human` stage creates a `StageAttempt` (`status: WaitingForHuman`, `mux_handle: None`) and opens a coordinator-owned `GateRecord` (`GateType::HumanStageDecision`) referencing `review_artifacts` and the declared `transitions` map (e.g., `approve`, `revise`, `back_to_discuss`, `cancel`).
-- No worktree file is touched, no Rex session is spawned, and no model is called.
-- Resolving the gate under the per-run lock atomically consumes the gate (`consumed_at_ms`), records the operator's chosen transition key + optional structured notes/Plan edits, and advances the state machine cleanly — using the exact same crash-recovery guarantees hardened in M1a (`reconcile_unconsumed_stage_approvals`).
+### 3.4 Gate Classes & Coordinator-Only Consumption Contract
+
+Partition `GateType` explicitly into two disjoint classes so worker-delivery reconciliation and coordinator-only reconciliation can never collide:
+
+| Gate Class | `GateType` Variants | Requires `.res.json` Delivery? | Consumer & Lifecycle Effect |
+|---|---|---|---|
+| **Worker-Delivered** | `Ask`, `Brief`, `Grill` | **Yes** (`reconcile_undelivered_gates`) | Writes `<stage_dir>/gates/<gate_id>.res.json`; marks `delivered_at_ms`; **resumes the existing running harness** (`WaitingForHuman -> Running`, never advances workflow). |
+| **Coordinator-Only (Legacy v1)** | `StageApproval` | **No** (excluded from `.res.json` & worker pending counts) | Belongs to an already-completed `Pass` attempt; `advance_after_stage_gate` consumes `gates.consumed_at_ms`. |
+| **Coordinator-Only (v2 Human Stage)** | `HumanStageDecision` | **No** (excluded from `.res.json` & worker pending counts) | Belongs to an **unconsumed** `WaitingForHuman` `kind: human` attempt (`mux_handle = NULL`, `persona_id = NULL`). |
+
+**Transactional `consume_human_stage_decision(run_id, gate_id)` contract:**
+1. Runs under per-run async lock (`run_lock`).
+2. Validates `response.transition` is a declared key in `stage.transitions` (before persisting `resolve_gate`!).
+3. Validates `attempt_id` is current & unconsumed (`consumed_at_ms IS NULL`), belongs to the `active` Plan version (if Change-scoped), and has no active `PausedForTakeover`.
+4. Atomically commits in one `BEGIN IMMEDIATE` transaction:
+   - `gates.consumed_at_ms = now_ms`
+   - `stage_attempts.status = 'succeeded'`, `stage_attempts.ended_at_ms = now_ms`, `stage_attempts.consumed_at_ms = now_ms`
+   - Optional structured Plan edits (when `allow_plan_edit: true` on `plan_signoff`)
+   - Next transition (`Queued` next attempt, `change_loop` fan-out, `$completed`, or `$cancelled`).
+5. Startup and periodic reconciliation (`reconcile_unconsumed_coordinator_gates`) recovers both `StageApproval` and `HumanStageDecision` gates idempotently after a crash.
 
 ---
 
-## 4. Declarative Workflow v2 YAML Specification
+## 4. Declarative Workflow v2 YAML & Harness Outcome Contract
 
-### 4.1 Schema & Static Validation
+### 4.1 v2 Harness Outcome Contract (`StageOutcome`)
 
-A Workflow v2 YAML file (`version: 2`, backward-compatible with M1a `version: 1` flat workflows via a deterministic upgrader in `factory-engine`) declares:
-- Top-level metadata: `id`, `version`, `workflow_type`, `description`
-- `delivery`: default `branch_strategy`, `stacked` / `rebase_on_main` options, `conflict_policy`, `merge_mode`, `on_plan_invalidated`
-- `task_memory`: declared `initiative` and `change` working-memory keys
-- `stages`: ordered outer stage definitions, optionally containing **at most one** `kind: change_loop` stage (start simple, discover real-world limits before considering arbitrarily nested sub-workflows).
+Legacy v1 `StageVerdict` only had 4 fixed variants (`Pass`, `BacktrackImplement`, `BacktrackPlan`, `NeedsHuman`). Workflow v2 generalizes `HarnessEvent::StageCompleted` cleanly while remaining 100% backward-compatible with v1 bridges:
 
-**Static Validation Rules (enforced at load and launch time):**
-1. Every `transitions` target must name an existing stage ID in the same scope, or a reserved terminal/control target (`$completed`, `$cancelled`, `$change_done`, `$replan`).
-2. `$change_done` and `$replan` are only valid inside a `change_loop`.
-3. Every `kind: harness` stage must specify a valid `persona`; `kind: human` and `kind: wait` stages must NOT specify a `persona`.
-4. Every stage must declare a valid `board_column` (`SemanticBoardColumn`) and optional human-friendly `label` (defaults to `id`).
-5. The forward `pass` / `approve` graph must remain acyclic; backtrack/retry edges (`revise`, `backtrack_implement`, `review_comment`, `ci_failed`, `conflict`) must obey explicit `max_retries` or `max_cycles` bounds so runaway loops escalate to `NeedsIntervention`.
+```rust
+// Inside HarnessEvent::StageCompleted:
+StageCompleted {
+    verdict: StageVerdict,
+    /// Optional explicit v2 transition key (e.g. "pass", "re_discover", "plan_broken", "conflict", "fail").
+    /// When omitted (legacy v1 bridge), mapped deterministically from `verdict`:
+    /// Pass -> "pass", BacktrackImplement -> "backtrack_implement",
+    /// BacktrackPlan -> "backtrack_plan", NeedsHuman -> "$needs_intervention".
+    #[serde(default)]
+    transition: Option<String>,
+    summary: String,
+    #[ts(type = "number")]
+    ts_ms: i64,
+}
+```
 
-### 4.2 Reference End-to-End Workflow (`feature-sdlc-v2`)
+When a harness emits an unrecognized `transition` key not present in `stage.transitions`, the engine refuses silent fallback and escalates cleanly to `NeedsIntervention`.
+
+### 4.2 Static Validation Rules (Enforced at Load & Launch Time)
+
+1. **Scope-constrained control targets:**
+   - Outer stages may target another outer stage ID, `$completed`, `$cancelled`, or `$needs_intervention`. (`$change_done` and `$replan` are **forbidden** outside `change_loop`.)
+   - Inner `change_loop` stages may target another inner stage ID, `$change_done`, `$replan`, or `$needs_intervention`. (`$completed` and `$cancelled` are **forbidden** inside `change_loop` so one Change can never prematurely terminate the entire Run!)
+2. **Executor purity:**
+   - `kind: harness` MUST declare a valid `persona` and `outputs`/`memory`.
+   - `kind: human` and `kind: wait` MUST NOT declare a `persona`.
+   - At most one `kind: change_loop` stage per workflow.
+3. **Universal cycle bounding (zero unbounded loops):**
+   - Build the directed graph over ALL transition edges (not only `pass`/`next`!).
+   - Every strongly connected component / cycle MUST traverse at least one stage declaring an explicit `max_cycles: u32` (for `human`/`wait` or cross-stage loops) or `max_retries: u32` (for `harness` stages).
+   - `max_retries` / `max_cycles` counts executions scoped to `(run_id, change_id_or_outer, stage_id)` (fixing M1a's stage-only retry counter!). Exceeding any bound deterministically transitions to `$needs_intervention`.
+4. **Delivery & Memory bounds:**
+   - `branch_strategy` is strictly `rebase_on_main | stacked` (parallelism is controlled strictly via `execution: sequential | dependency_dag`).
+   - Every `memory.read` entry (including `task`) carries an explicit `max_bytes` (or inherits the workflow's `memory_defaults.task_max_bytes`, default `8192`).
+   - `in_repo_memory_editable: true` is permitted **only** on stages running inside an open Change PR worktree (forbidden on post-merge outer `doc` stages!).
+
+### 4.3 Reference End-to-End Workflow (`feature-sdlc-v2` — Passes Every Validator Rule!)
 
 ```yaml
 id: feature-sdlc-v2
 version: 2
-workflow_type: feature
+workflow_family: feature-sdlc
 description: Enqueue, discover, discuss, plan 1..N Changes, PR review/merge loop, and closing docs.
 
+memory_defaults:
+  task_max_bytes: 8192
+
 delivery:
-  branch_strategy: rebase_on_main          # rebase_on_main | stacked | parallel
+  branch_strategy: rebase_on_main          # rebase_on_main | stacked
   on_plan_invalidated: escalate_human      # escalate_human | auto_replan_v2
+  max_plan_revisions: 3                    # Bounds `plan_invalidated -> plan` cycles!
   stacked:
     start_next_after: push_pr              # test_review | push_pr | pr_approved
     restack_timing: on_parent_merge        # on_parent_merge | eager
-    retarget_github_base: true
-    push_mode: force_with_lease
+    retarget_base: true                    # Vendor-neutral! Implemented by PR plugin.
+    push_mode: force_with_lease_expected_sha
   rebase_on_main:
     auto_rebase_before_pr: true
     auto_rebase_on_main_drift: on_merge
   conflict_policy:
     mode: harness_resolve                  # harness_resolve | human_gate
     resolver_persona: careful-implementer
-    verifier_persona: merge-verifier       # Dedicated conflict verification persona!
+    verifier_persona: merge-verifier
     require_test_review: true
   merge_mode: squash
 
 task_memory:
   initiative:
-    - key: discovery_notes
-      file: discovery.md
-    - key: decisions
-      file: decisions.md
-    - key: plan_spec
-      file: plan.yaml
+    - { key: discovery_notes, file: discovery.md }
+    - { key: decisions, file: decisions.md }
+    - { key: plan_spec, file: plan.yaml }
   change:
-    - key: impl_notes
-      file: impl-notes.md
-    - key: review_comments
-      file: review-comments.json
-    - key: conflict_report
-      file: conflict-report.md
+    - { key: impl_notes, file: impl-notes.md }
+    - { key: review_comments, file: review-comments.json }
+    - { key: conflict_report, file: conflict-report.md }
+    - { key: original_diff, file: original.diff }
+    - { key: parent_merge_diff, file: parent-merge.diff }
 
 stages:
   - id: enqueue
     label: "Triage & Enqueue"
     kind: human
     board_column: intake
+    max_cycles: 1
     prompt: "Confirm target repos, priority, and delivery overrides before spending tokens."
     transitions:
       start: discover
@@ -201,6 +255,7 @@ stages:
     kind: harness
     board_column: discover
     persona: staff-explorer
+    max_retries: 2                         # Bounds `discuss -> re_discover -> discover`!
     memory:
       read:
         - { scope: global, max_bytes: 8192 }
@@ -218,12 +273,13 @@ stages:
     kind: harness
     board_column: discover
     persona: staff-architect
+    max_retries: 3                         # Bounds `plan_signoff -> back_to_discuss`!
     interactive_tools: [ask, brief, grill]
     memory:
       read:
         - { scope: project, max_bytes: 16384 }
         - { scope: repo, max_bytes: 8192 }
-        - { scope: task, keys: [initiative.discovery_notes] }
+        - { scope: task, keys: [initiative.discovery_notes], max_bytes: 8192 }
       write: [task.initiative.decisions]
     outputs: [decisions.md]
     transitions:
@@ -235,13 +291,14 @@ stages:
     kind: harness
     board_column: plan
     persona: staff-architect
+    max_retries: 4                         # Bounds `plan_signoff -> revise` and replans!
     memory:
       read:
         - { scope: global, max_bytes: 8192 }
         - { scope: project, max_bytes: 16384 }
         - { scope: repo, max_bytes: 12288 }
         - { scope: workflow_type, max_bytes: 6144 }
-        - { scope: task, keys: [initiative.discovery_notes, initiative.decisions] }
+        - { scope: task, keys: [initiative.discovery_notes, initiative.decisions], max_bytes: 12288 }
       write: [task.initiative.plan_spec]
     outputs: [plan.md, plan.yaml]
     transitions:
@@ -251,6 +308,7 @@ stages:
     label: "Plan Sign-Off"
     kind: human
     board_column: plan
+    max_cycles: 4
     review_artifacts: [plan.md, plan.yaml]
     allow_plan_edit: true
     transitions:
@@ -266,7 +324,7 @@ stages:
     source: plan.yaml#changes
     execution: sequential                  # sequential | dependency_dag
     transitions:
-      all_merged: doc                      # Configurable: set `$completed` to skip closing doc!
+      all_merged: doc                      # Set `$completed` on workflows without closing docs
       plan_invalidated: plan
     stages:
       - id: implement
@@ -274,16 +332,16 @@ stages:
         kind: harness
         board_column: implement
         persona: careful-implementer
-        max_retries: 3
+        max_retries: 4
         memory:
           read:
             - { scope: global, max_bytes: 6144 }
             - { scope: project, max_bytes: 12288 }
             - { scope: repo, max_bytes: 12288 }
             - { scope: persona, max_bytes: 6144 }
-            - { scope: task, keys: [initiative.plan_spec, change.review_comments, change.conflict_report] }
+            - { scope: task, keys: [initiative.plan_spec, change.review_comments], max_bytes: 12288 }
           write: [task.change.impl_notes]
-          in_repo_memory_editable: true    # Edits to repo's `in_repo_memory_paths` land inside this PR!
+          in_repo_memory_editable: true    # Edits to `in_repo_memory_paths` ride in this Change's PR!
         transitions:
           pass: test_review
           plan_broken: $replan
@@ -293,6 +351,7 @@ stages:
         kind: harness
         board_column: verify
         persona: adversarial-reviewer
+        max_retries: 4
         checks: [tests, cross-arch, living-docs]
         outputs: [test-report.json, review.md, arch-check.json, docs-diff.md]
         transitions:
@@ -304,16 +363,18 @@ stages:
         label: "Pre-PR Sign-Off"
         kind: human
         board_column: pr_and_merge
+        max_cycles: 5
         review_artifacts: [review.md, engine-arch-check.json, docs-diff.md]
         transitions:
           approve: push_pr
           revise: implement
 
       - id: push_pr
-        label: "Push & Open PR"
+        label: "Push & Open/Update PR"
         kind: harness
         board_column: pr_and_merge
         persona: release-operator
+        max_retries: 3
         outputs: [pr-result.json]
         transitions:
           pass: pr_review_wait
@@ -322,16 +383,19 @@ stages:
         label: "PR Awaiting Review"
         kind: wait
         board_column: pr_and_merge
-        max_review_cycles: 5
+        max_cycles: 5
         sensor:
-          provider: github_pr
+          plugin: pr-sensor                # Vendor-neutral plugin capability name!
           poll_interval_secs: 90
-          ignore_authors: ["dependabot[bot]"]
+          config:                          # Opaque JSON passed to external plugin
+            ignore_authors: ["dependabot[bot]"]
         transitions:
           review_comment: implement
           changes_requested: implement
           ci_failed: implement
-          approved_and_green: merge        # Omit or remove to wait strictly for manual GitHub merge
+          restack_conflict: conflict_resolve   # Triggered by coordinator when parent-merge restack conflicts!
+          closed_without_merge: $needs_intervention
+          approved_and_green: merge            # Omit to wait strictly for manual merge
           merged_externally: $change_done
 
       - id: merge
@@ -339,7 +403,8 @@ stages:
         kind: harness
         board_column: pr_and_merge
         persona: release-operator
-        require_human_confirm: true        # Optional safety confirmation before running `gh pr merge`
+        max_retries: 2
+        require_human_confirm: true
         transitions:
           pass: $change_done
           conflict: conflict_resolve
@@ -353,7 +418,7 @@ stages:
         memory:
           read:
             - { scope: repo, max_bytes: 8192 }
-            - { scope: task, keys: [initiative.plan_spec, change.conflict_report] }
+            - { scope: task, keys: [initiative.plan_spec, change.conflict_report], max_bytes: 12288 }
         transitions:
           pass: merge_verify
 
@@ -361,10 +426,16 @@ stages:
         label: "Verify Conflict Resolution"
         kind: harness
         board_column: verify
-        persona: merge-verifier            # Dedicated verifier checking semantic intent & clean diff
+        persona: merge-verifier
+        max_retries: 2                     # Bounds `merge_verify -> fail -> conflict_resolve`!
+        memory:
+          read:
+            - { scope: repo, max_bytes: 8192 }
+            - { scope: persona, max_bytes: 6144 }
+            - { scope: task, keys: [initiative.plan_spec, change.conflict_report, change.original_diff, change.parent_merge_diff], max_bytes: 16384 }
         outputs: [merge-verify.md]
         transitions:
-          pass: test_review                # Mandatory full test_review re-run before push/merge!
+          pass: test_review                # Flows through test_review -> pr_signoff -> push_pr!
           fail: conflict_resolve
 
   - id: doc
@@ -372,75 +443,71 @@ stages:
     kind: harness
     board_column: done
     persona: docs-curator
+    max_retries: 2
     memory:
       read:
         - { scope: project, max_bytes: 16384 }
         - { scope: repo, max_bytes: 12288 }
-        - { scope: task, keys: [initiative.plan_spec, initiative.decisions] }
+        - { scope: task, keys: [initiative.plan_spec, initiative.decisions], max_bytes: 12288 }
       propose_promotions: [project, repo, workflow_type, persona]
+      in_repo_memory_editable: false       # All Changes already merged; emits Factory Memory promotions only!
     outputs: [docs-summary.md, memory-proposals.json]
     transitions:
       pass: $completed
 ```
 
-### 4.3 Built-In Workflow Catalog & Storage
-- **Built-in templates shipped with `factoryd`:**
-  1. `feature-sdlc-v2` — Full multi-Change SDLC shown above.
-  2. `bugfix-fast-v2` — `reproduce -> implement -> test_review -> push_pr -> pr_review_wait -> merge`.
-  3. `refactor-stacked-v2` — `discover -> plan -> plan_signoff -> execute_changes(branch_strategy: stacked, strict_arch_blocking: true) -> doc`.
-  4. `research-spike-v2` — `discover -> discuss -> brief_signoff(human) -> doc` (**zero PRs**, outputs ADR + memory proposals).
-  5. `doc-sync-v2` — `discover -> doc -> pr_signoff(human) -> push_pr -> pr_review_wait`.
-- **Source of truth:** Central Git-backed Factory Config/Memory Repo (`<factory_root>/workflows/*.yaml`), with optional project-level override (`<repo>/.factory/workflows/*.yaml`) honored **only** when `project.trust_project_workflows == true` (mirroring `trust_project_pi` security posture).
+### 4.4 Built-In Workflow Catalog & Implicit Singleton Execution Owner
+
+| Template ID | `workflow_family` | Execution Owner | Shape |
+|---|---|---|---|
+| `feature-sdlc-v2` | `feature-sdlc` | Explicit `Plan` → 1..N `Change`s | Full flow above |
+| `bugfix-fast-v2` | `bugfix-fast` | **Implicit singleton `Plan` (`implicit=true`) + singleton `Change` (`slug="default"`)** | `reproduce -> implement -> test_review -> push_pr -> pr_review_wait -> merge` |
+| `refactor-stacked-v2` | `refactor-stacked` | Explicit `Plan` → 1..N `Change`s (`branch_strategy: stacked`, `strict_arch_blocking: true`) | `discover -> plan -> plan_signoff -> execute_changes -> doc` |
+| `research-spike-v2` | `research-spike` | **Run-only (zero Plans, zero Changes, zero PRs)** | `discover -> discuss -> brief_signoff(human) -> doc` |
+| `doc-sync-v2` | `doc-sync` | **Implicit singleton `Plan` + singleton `Change`** | `discover -> doc -> pr_signoff(human) -> push_pr -> pr_review_wait` |
+
+- **Why implicit singleton `Plan`/`Change` for `bugfix-fast-v2` and `doc-sync-v2`?** Every delivery workflow with PR waits shares one uniform `Change` + `change_repo_prs` + `ExternalEvent` machinery, while non-delivery workflows (`research-spike-v2`) stay genuinely Plan/PR-free!
+- **Catalog storage:** Central Git-backed Factory Config/Memory Repo (`<factory_root>/workflows/*.yaml`), with optional repo override (`<repo>/.factory/workflows/*.yaml`) honored **only** when `project.trust_project_workflows == true` (default `false`).
 
 ---
 
-## 5. First-Class `Plan` & `Change` Entities
+## 5. First-Class `Plan`, Multi-Repo `Change`s & Replanning Semantics
 
-### 5.1 Structured `plan.yaml` Schema
+### 5.1 Active Plan Uniqueness, Replanning & Supersession
+1. **Single Active Plan:** Partial unique index guarantees at most one `plans.status = 'active'` row per `run_id`.
+2. **Supersession Rules (`on_plan_invalidated`):**
+   - `escalate_human` *(default)*: Halts unstarted Changes and transitions Run to `NeedsIntervention`; operator chooses **Replan (`Plan v2`)**, **Patch Current Change**, or **Split Requirement**.
+   - `auto_replan_v2` *(opt-in, bounded by `delivery.max_plan_revisions`)*:
+     - If any non-merged Change currently holds `PausedForTakeover`, supersession **pauses in `NeedsIntervention`** instead of tearing down or hijacking an active human terminal!
+     - Otherwise, all non-merged Changes from `Plan v1` are atomically marked `status = 'superseded'` (invalidating their open `external_waits` and pending coordinator gates; open remote PRs are recorded as `superseded` and left intact for human cleanup or draft conversion).
+     - Already-`Merged` Changes are carried forward as immutable `Merged` entries into `Plan v2`.
+     - Late events or webhook payloads referencing a `Superseded` Plan/Change/wait are archived for audit and **deterministically ignored** (zero state mutation).
+3. **Run Status Aggregation Across Concurrent Changes (`dependency_dag`):**
+   When multiple Changes execute concurrently, `runs.status` computes deterministically by strict priority:
+   `PausedForTakeover` > `NeedsIntervention` > `WaitingForHuman` > `Running` > `WaitingForExternal` > `Queued` > `Completed`.
+4. **Pinned Task Memory Revisions:** Every `task_memory_entries` update increments `revision` (and stores immutable `content_sha256`). Each stage attempt's bundle manifest records the exact `(mem_key, revision, content_sha256)` sliced, so revising `plan.yaml` in `Plan v2` never rewrites the audit trail of earlier attempts.
 
-```yaml
-plan_version: 1
-summary: "Roll out idempotency keys across API, SDK, and Web in 3 reviewable Changes."
-delivery_override:
-  branch_strategy: stacked        # Optional Plan-level override
-  closing_doc_stage: true         # Optional Plan-level toggle for closing doc stage
-changes:
-  - id: ch-01-schema
-    title: "Add idempotency_keys migration and domain types"
-    target_repos: [atlas-api]
-    depends_on: []
-    acceptance_criteria:
-      - "Migration adds unique (tenant_id, key) index"
-      - "Unit tests verify replay and conflict"
+### 5.2 Multi-Repository `Change` PR Set Aggregation (`change_repo_prs`)
 
-  - id: ch-02-middleware
-    title: "Enforce Idempotency-Key header on POST /checkout"
-    target_repos: [atlas-api]
-    depends_on: [ch-01-schema]
-    acceptance_criteria:
-      - "Concurrent duplicate requests return identical response"
+A single `Change` (such as `ch-03-sdk-web` spanning `[atlas-sdk, atlas-web]`) owns one `change_repo_prs` row per affected repository (recording `repo_id`, `branch`, `base_branch`, `merge_order`, `pr_number: Option<u32>`, `expected_head_sha`, `remote_head_sha`, `parent_change_id`, `branch_point_sha`, `restack_state`, `merge_commit_sha`, `state`, `cursor_json`).
 
-  - id: ch-03-sdk-web
-    title: "Propagate Idempotency-Key in TypeScript SDK and Web Checkout"
-    target_repos: [atlas-sdk, atlas-web]
-    depends_on: [ch-02-middleware]
-```
-
-### 5.2 Scheduling & Mid-Flight Invalidation
-- **Scheduling (`execution`):**
-  - `sequential` *(default)*: Executes Changes strictly in topological `plan.yaml` order (`ch-01` → `ch-02` → `ch-03`), respecting `delivery.branch_strategy` (wait for merge under `rebase_on_main`, or start after `start_next_after` under `stacked`).
-  - `dependency_dag` *(opt-in)*: Launches any Change whose `depends_on` predecessors have satisfied their readiness condition in its own isolated worktree concurrently (bounded by project/node concurrency limits).
-- **Mid-Flight Invalidation (`delivery.on_plan_invalidated`):**
-  - `escalate_human` *(default)*: Freezes unstarted Changes and transitions the Run to `NeedsIntervention` with the triggering Change's rationale; the operator chooses in Web/TUI to **Replan (`Plan v2`)**, **Patch Current Change**, or **Split into New Requirement**.
-  - `auto_replan_v2` *(opt-in)*: Freezes all `Merged` Changes as immutable facts in `Plan v1`, automatically invokes `plan` with the merged diffs + failure rationale to produce **`Plan v2`**, and pauses at `plan_signoff` (`kind: human`) before resuming remaining Changes.
+**Aggregation Rules for `pr_review_wait` and `merge`:**
+- **Partial Merge Never Completes a Change:** `merged_externally` (`$change_done`) fires **only when EVERY required repository PR in `change_repo_prs` has `state = Merged`**.
+- **Ordered Merge:** Automated `merge` merges required PRs strictly in ascending `(merge_order, repo_slug)` order (derived from `topology.yaml`), binding each merge to its verified `expected_head_sha`.
+- **Partial Merge + Sibling Failure:** If `atlas-sdk` merged while `atlas-web` received `ChangesRequested` or `ChecksFailed`, the coordinator **never** attempts to auto-revert `atlas-sdk`; it preserves `atlas-sdk`'s `Merged` state and routes only the unmerged `atlas-web` PR back through `implement` (or `NeedsIntervention` on `ClosedWithoutMerge`).
 
 ---
 
-## 6. External PR Review & Merge Sensor (`ExternalEvent` API)
+## 6. Vendor-Neutral External PR Sensor & Event Ledger
 
-### 6.1 Unified `ExternalEvent` Contract
+### 6.1 Out-of-Process Plugin Seam (`crates/factory-plugins` + `plugins/factory-plugin-github/`)
+- **Core Coordinator (`crates/factory-daemon` + `crates/factory-engine`):** Owns the polling schedule, durable event ledger, per-PR cursor persistence, multi-repo aggregation, precedence rules, and workflow transitions — **zero GitHub code in `crates/factory-*`**.
+- **External GitHub Plugin (`plugins/factory-plugin-github/`):** Minimal JSON-RPC 2.0 stdio plugin shipped in M1b-Pre implementing three methods over `gh` / GitHub REST:
+  - `pr.poll(repo_remote, pr_number, cursor) -> { events[], next_cursor, live_head_sha, live_state }`
+  - `pr.retarget_base(repo_remote, pr_number, new_base_branch)`
+  - `pr.merge(repo_remote, pr_number, merge_mode, expected_head_sha)`
 
-Both the **zero-inbound scheduled coordinator poller** (shipped first) and future **GitHub Action / webhook push plugins** emit the exact same normalized `ExternalEvent`:
+### 6.2 Normalized `ExternalEvent` Types & Canonical Mapping
 
 ```rust
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -449,108 +516,121 @@ Both the **zero-inbound scheduled coordinator poller** (shipped first) and futur
 pub enum ExternalEvent {
     PrReviewComment {
         change_id: String,
-        repo_slug: String,
-        pr_number: u64,
-        comment_id: String,       // Deduplication cursor key!
+        repo_id: String,
+        pr_number: u32,
+        external_event_id: String, // Stable provider ID for durable deduplication!
+        head_sha: String,
         author: String,
         body: String,
         path: Option<String>,
         line: Option<u32>,
+        #[ts(type = "number")]
         ts_ms: i64,
     },
     PrChangesRequested {
         change_id: String,
-        repo_slug: String,
-        pr_number: u64,
-        review_id: String,
+        repo_id: String,
+        pr_number: u32,
+        external_event_id: String,
+        head_sha: String,
         author: String,
         body: String,
+        #[ts(type = "number")]
         ts_ms: i64,
     },
     PrChecksFailed {
         change_id: String,
-        repo_slug: String,
-        pr_number: u64,
+        repo_id: String,
+        pr_number: u32,
+        external_event_id: String,
         head_sha: String,
         failed_checks: Vec<String>,
         details_url: Option<String>,
+        #[ts(type = "number")]
         ts_ms: i64,
     },
     PrApprovedAndGreen {
         change_id: String,
-        repo_slug: String,
-        pr_number: u64,
+        repo_id: String,
+        pr_number: u32,
+        external_event_id: String,
         head_sha: String,
+        #[ts(type = "number")]
         ts_ms: i64,
     },
     PrMerged {
         change_id: String,
-        repo_slug: String,
-        pr_number: u64,
+        repo_id: String,
+        pr_number: u32,
+        external_event_id: String,
         merge_commit_sha: String,
         merged_by: Option<String>,
+        #[ts(type = "number")]
         ts_ms: i64,
     },
     PrClosedWithoutMerge {
         change_id: String,
-        repo_slug: String,
-        pr_number: u64,
+        repo_id: String,
+        pr_number: u32,
+        external_event_id: String,
+        #[ts(type = "number")]
         ts_ms: i64,
     },
 }
 ```
 
-### 6.2 Deduplication, Batching & Safety Rules
-1. **Durable Cursor (`external_waits.cursor_json`):** Records `last_seen_comment_ids`, `last_seen_review_ids`, and `last_checked_head_sha` in SQLite so daemon restarts never replay old PR comments into duplicate fix loops.
-2. **Comment Coalescing:** A single poll pass batches all new review comments on the PR into one `artifacts/review-comments.json` artifact (also copied into `task.change.review_comments`) before transitioning once to `implement` — preventing 5 review comments in one review from spawning 5 separate fix attempts.
-3. **Self-Authored & Bot Filtering:** Ignores comments from configured `ignore_authors` and comments previously posted by the factory itself.
-4. **Loop Protection:** `max_review_cycles` caps how many `pr_review_wait -> implement -> push_pr` cycles run before escalating to `NeedsIntervention`.
-5. **Dual Merge Support:**
-   - If a human clicks Merge on GitHub, the sensor emits `PrMerged` → matches `merged_externally: $change_done` → skips `merge` stage, records `merge_commit_sha`, and triggers downstream Change start / restack.
-   - If `approved_and_green: merge` is configured, the engine enters the `merge` harness stage (`release-operator` Persona, optionally gated by `require_human_confirm: true`).
+| Rust Variant | Serde `type` Tag | Workflow YAML Transition Key | Poll Precedence (1 = Highest) |
+|---|---|---|---|
+| `PrClosedWithoutMerge` | `pr_closed_without_merge` | `closed_without_merge` | **1** (Immediate escalation) |
+| `PrMerged` *(all required PRs merged)* | `pr_merged` | `merged_externally` | **2** (Completes Change) |
+| `PrChangesRequested` | `pr_changes_requested` | `changes_requested` | **3** (Coalesced into `review-comments.json`) |
+| `PrReviewComment` | `pr_review_comment` | `review_comment` | **4** (Coalesced into `review-comments.json`) |
+| `PrChecksFailed` | `pr_checks_failed` | `ci_failed` | **5** (Only if `head_sha == expected_head_sha`) |
+| `PrApprovedAndGreen` *(all required PRs ready)* | `pr_approved_and_green` | `approved_and_green` | **6** (Only if `head_sha == expected_head_sha`) |
+
+### 6.3 Cross-Generation Deduplication, Head-SHA Verification & Concurrency
+1. **Durable Event Ledger (`external_event_ledger`):** Uniquely indexed by `(provider, repo_id, pr_number, external_event_id)` — **persists across wait attempt generations** (`pr_review_wait #1 -> implement #2 -> push_pr #2 -> pr_review_wait #2`), making comment replay after restarts or re-entry impossible!
+2. **Expected-Head Verification:** `PrChecksFailed` and `PrApprovedAndGreen` (and automated `pr.merge`) verify `event.head_sha == change_repo_pr.expected_head_sha`, rejecting delayed CI/approval signals from superseded commits.
+3. **Atomic Compare-and-Consume:** Both sensor transitions and operator manual overrides acquire `run_lock` and atomically consume `external_waits.consumed_at_ms` + `stage_attempts.consumed_at_ms` in one `BEGIN IMMEDIATE` transaction so a manual click and a poll tick can never double-advance.
 
 ---
 
 ## 7. Branch & PR Strategies: Rebase-on-Main vs. Stacked PRs
 
-### 7.1 Strategy Comparison & Hierarchy
-Configuration cascades cleanly: **Global Default → Project → Workflow → Plan override** (`rebase_on_main` default; `stacked` opt-in).
+### 7.1 Logical Dependencies vs. Same-Repository Branch Parents
+- **`changes.depends_on` (Logical DAG):** Can span **different repositories** (e.g., `ch-03-sdk-web` logically depends on `ch-02-middleware` in `atlas-api`). Controls scheduling readiness.
+- **`change_repo_prs.parent_change_id` & `branch_point_sha` (Git Lineage):** Strictly **same-repository**! A Change in `atlas-sdk` branches from `origin/main`, never from an `atlas-api` commit. If a Change has multiple logical parents in the same repo, it waits for all of them to merge into `main` (never attempting an unsupported octopus stack).
+
+### 7.2 Squash-Safe Multi-Depth Stacked Restack & Crash Recovery
 
 ```mermaid
 flowchart TB
-    P1[Change 1 PR #101 Merged via Squash\nold head: sha_c1_head -> main: sha_main_new] --> Detect[Sensor emits PrMerged]
-    Detect --> Mode{Branch Strategy?}
-    Mode -- rebase_on_main --> NextMain[Spawn Change 2 worktree directly\noff updated origin/main]
-    Mode -- stacked --> Lease{Takeover Lease\non Change 2?}
-    Lease -- Active --> Hold[Hold Restack\nMark NeedsRestack]
-    Lease -- None --> Rebase["git rebase --onto origin/main <sha_c1_head> feat/ch-02"]
-    Rebase -- Clean --> Retarget["gh pr edit #102 --base main\ngit push --force-with-lease"]
-    Rebase -- Conflict --> Resolve[conflict_resolve: careful-implementer]
-    Resolve --> Verify[merge_verify: merge-verifier Persona]
-    Verify --> TestRev[Mandatory test_review re-run]
-    TestRev -- Pass --> Retarget
+    P1["Parent PR Merged (squash)\nold head: branch_point_sha -> main: sha_main_new"] --> Check{Takeover Lease\non Child Change?}
+    Check -- Active --> Defer[Record observation;\nmark restack_state=Pending]
+    Check -- None --> Rebase["git rebase --onto origin/main <branch_point_sha> <child_branch>"]
+    Rebase -- Clean --> Push["Re-check Takeover Lease;\ngit push --force-with-lease=<branch>:<expected_remote_sha>"]
+    Push --> Retarget["Update expected_remote_sha;\nplugin pr.retarget_base(pr, main);\nupdate grandchild branch_point_sha"]
+    Rebase -- Conflict --> Policy{conflict_policy.mode?}
+    Policy -- human_gate --> HumPause[Pause in WaitingForHuman]
+    Policy -- harness_resolve --> Suspend[Invalidate prior ExternalWait;\nwrite conflict-report.md + diffs]
+    Suspend --> Res[conflict_resolve: careful-implementer]
+    Res --> Ver[merge_verify: merge-verifier Persona]
+    Ver -- Pass --> TR[Mandatory test_review -> pr_signoff -> push_pr]
+    Ver -- Fail --> Res
 ```
 
-### 7.2 Mandatory Stacked PR Safety Mechanics
-1. **Squash-Safe `rebase --onto`:** Each stacked `Change` persists `parent_change_id` and `parent_head_sha_at_branch`. When the parent PR squash-merges into `main`, the engine runs:
-   - `git fetch origin <default_branch>`
-   - `git rebase --onto origin/<default_branch> <parent_head_sha_at_branch> <change_branch>`
-   - `gh pr edit <pr_number> --base <default_branch>`
-   - `git push --force-with-lease`
-   This completely eliminates the classic duplicate-commit conflict bug caused by naive `git rebase origin/main` after a GitHub squash merge.
-2. **Restack Timing Default (`on_parent_merge`):** Downstream stacked Changes restack once when their parent merges (avoiding CI storms and noisy force-pushes on every minor parent review comment). Projects can still opt into `restack_timing: eager`.
-3. **Dedicated `merge-verifier` Persona on Conflicts:** When `conflict_policy.mode == harness_resolve` and a rebase hits a conflict:
-   - Engine writes `conflict-report.md` (conflicting files, parent merge diff, conflict markers) into `task.change.conflict_report`.
-   - `conflict_resolve` (`careful-implementer`) resolves markers and completes the rebase.
-   - **`merge_verify` (`merge-verifier` Persona)** inspects the resolution diff against both parent and Change intent to verify zero silent regressions or dropped parent fixes.
-   - **Mandatory `test_review`** re-runs full tests + Cross-Arch + Living-Docs before any push or merge!
-4. **Takeover Protection:** Automatic rebase, restack, and `git push --force-with-lease` are **strictly refused** while `PausedForTakeover` is active on that Change.
+**Hard Operational Guarantees:**
+1. **Immutable `branch_point_sha`:** Recorded per repository at exact branch creation (or updated atomically when a middle Change in a 3-deep stack restacks), never conflated with a mutable `parent_head_sha`.
+2. **Explicit Expected-SHA Force Lease:** Every push uses `git push --force-with-lease=<branch>:<expected_remote_sha>`, failing closed if an external human or CI bot pushed an unexpected commit to the remote branch.
+3. **Multi-Step Restack Crash Recovery (`restack_state`):** Persists `Idle -> Pending -> RebasedPendingPush -> PushedPendingRetarget -> Idle` (or `Conflict`). A crash between `git push` and `pr.retarget_base` resumes cleanly at `PushedPendingRetarget` on daemon startup without re-rebasing!
+4. **3-Deep Stack Order:** Restacks execute strictly in topological parent-to-child order: `ch-02` rebases onto `origin/main` and pushes `new_c2_sha`, then `ch-03` rebases `--onto <new_c2_sha> <ch03.branch_point_sha>` and updates `ch-03.branch_point_sha = new_c2_sha`.
+5. **Per-Operation Takeover Guard:** `PausedForTakeover` is re-verified immediately before `git rebase`, `git push`, `pr.retarget_base`, and `pr.merge`.
 
 ---
 
-## 8. Orthogonal 6-Dimension Memory Matrix & Governance
+## 8. Orthogonal 6-Dimension Hybrid Memory & Crash-Safe Governance
 
-### 8.1 Three Axes, Six First-Class Dimensions
+### 8.1 Three Axes, Six Dimensions & Backward-Compatible Alias
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
@@ -565,6 +645,7 @@ pub enum MemoryLayer {
     WorkflowType,
     Persona,
     // Ephemeral Working Axis (THIS WORK — configured in Workflow YAML)
+    #[serde(alias = "run")] // Deserializes legacy M1a "run" rows; always serializes canonical "task"!
     Task,
 }
 
@@ -587,68 +668,262 @@ pub enum MemoryGovernancePolicy {
 }
 ```
 
-### 8.2 Layout & Deterministic Slicing
-- **Factory Memory Git Repo (`<memory_root>/`):**
-  - `global/*.md` — Org standards, security policies (`strict_pr`)
-  - `projects/<project_slug>/topology.yaml` & `*.md` — Cross-repo topology (`strict_pr`) & ADRs/contracts (`approval_gate`)
-  - `repos/<repo_slug>/*.md` — Private/local repo quirks, flaky tests (`auto_with_awareness`)
-  - `workflows/<workflow_id>/*.md` — Workflow-type playbooks & checklists (`auto_with_awareness`)
-  - `personas/<persona_id>/*.md` — Role-specific traps & heuristics (`auto_with_awareness`)
-- **Hybrid In-Repo Memory (`repository.in_repo_memory_paths`):**
-  - Each `Repository` may declare optional paths such as `["AGENTS.md", "docs/adr/", ".factory/memory/"]`.
-  - Indexed read-only into SQLite FTS5 with `source_kind = InRepo` (tagged visually in Hub & bundles so provenance is always clear).
-  - Agent updates to `in_repo_memory_paths` are **applied directly inside the Change's own PR worktree** during `implement`/`doc` (never silently committed out-of-band!), reviewed atomically alongside the code diff.
-- **Coordinator-Managed Ephemeral Task Memory (`MemoryLayer::Task`):**
-  - Materialized per stage bundle under `<stage_dir>/task-memory/` and tracked in SQLite (`task_memory_entries` keyed by `(run_id, change_id_or_empty, key)` + `sha256`).
-  - Zero target-repo git clutter; survives restarts; shared cleanly across `initiative` keys (all Changes) vs. isolated `change` keys (e.g., `review_comments`, `conflict_report`).
-- **Deterministic Per-Stage Slicing:** `compile_memory_slice_v2` evaluates each stage's `memory.read` list in declared order under explicit per-scope `max_bytes` caps, producing one reproducible `memory-slice.md` with source provenance headers and SHA-256 manifest.
+> **Preserved promotion boundary:** `MemoryLayer::Task` (like legacy `MemoryLayer::Run`) can NEVER be promoted directly as a target layer — agents promote distilled learnings **from** `Task` into durable layers (`Global`, `Project`, `Repository`, `WorkflowType`, `Persona`).
 
-### 8.3 3-Tier Governance & The Awareness Feed ("Raising Awareness")
+### 8.2 Collision-Free Canonical Identity & Hybrid Worktree Isolation
 
-| Target Scope | Default Policy | Mutation Path | Hard Floor |
-|---|---|---|---|
-| `Global`, `topology.yaml`, `in_repo_memory_paths` | `strict_pr` | Explicit Approval Gate or PR (in-repo edits ride in the Change PR) | **Never** auto-applied silently |
-| `Project` ADRs & contracts | `approval_gate` | Diff card at gate / Hub queue (1-click Accept / Edit / Reject) | Overridable per project |
-| `Repository` (factory-repo), `WorkflowType`, `Persona` | `auto_with_awareness` | Atomic write + Git commit in Factory Memory Repo (`[run:<id> change:<id> persona:<id>]`) + `memory_awareness_events` row | Bounded diff size, symlink-safe, idempotent marker, 1-click **Revert** |
+Every `MemoryDoc.id` is derived deterministically from `(source_kind, scope_owner_id, layer, normalized_rel_path)`:
+- **`FactoryRepo`:** `sha256("factory_repo:" + canonical_memory_root + ":" + layer + ":" + normalized_rel_path)[..16]` — with repository notes stored under `repos/<project_slug>/<repo_slug>/*.md` (falling back to legacy `repos/<repo_slug>/` for M1a compatibility) so two projects with a repo named `api` never collide!
+- **`InRepo`:** `sha256("in_repo:" + repository.id + ":repository:" + normalized_rel_path)[..16]` — two repositories both opting into `AGENTS.md` always produce distinct canonical IDs!
+- **Revision & Isolation:**
+  - Hub FTS5 indexes `in_repo_memory_paths` strictly from each repository's configured `default_branch` checkout (symlink-safe containment enforced inside repo root).
+  - Running `Change` bundles slice `in_repo_memory_paths` from **that Change's own isolated worktree**, so concurrent Changes never leak unmerged memory edits into each other!
+  - Updates to `in_repo_memory_paths` happen **exclusively inside an open Change's PR** (never out-of-band and never in post-merge outer `doc` stages).
 
-**Awareness Feed UX (Web Hub & TUI):**
-- Non-blocking top-bar badge (`N unread memory updates`) — never pauses a PR or merge!
-- Each Awareness Event shows: timestamp, scope badge (`repo` / `workflow_type` / `persona`), source Run/Change/Persona link, unified diff, Git commit SHA, and three 1-click actions:
-  1. **Acknowledge** (marks `acknowledged_at_ms`)
-  2. **Edit** (opens inline Markdown editor + atomic commit + FTS5 re-index)
-  3. **Revert** (reverts the exact promotion marker/commit in Factory Memory Repo, re-indexes FTS5 under `memory_sync_lock`, and marks `reverted_at_ms`)
+### 8.3 Crash-Safe Awareness Feed & Conflict-Safe 1-Click Revert
 
----
+| Target Scope | Default Policy | Hard Safety Floor |
+|---|---|---|
+| `Global`, `topology.yaml`, `in_repo_memory_paths` | `strict_pr` | **Never** auto-applied silently |
+| `Project` ADRs & contracts | `approval_gate` | Explicit Accept / Edit / Reject card |
+| `Repository` (factory-repo), `WorkflowType`, `Persona` | `auto_with_awareness` | Crash-safe journal + Git commit + Awareness Feed + conflict-safe 1-click Revert |
 
-## 9. SQLite Schema Migration (`0004_workflow_v2_plans_memory.sql`) & M1a Compatibility
-
-### 9.1 New Tables & Additive Columns
-- `requirements`: add `workflow_type TEXT NOT NULL DEFAULT 'feature'`.
-- `repositories`: add `in_repo_memory_paths_json TEXT NOT NULL DEFAULT '[]'`.
-- `plans`: `(id, run_id, version, status, summary, plan_yaml, delivery_override_json, created_at_ms, approved_at_ms, UNIQUE(run_id, version))`.
-- `changes`: `(id, run_id, plan_id, slug, title, target_repos_json, depends_on_json, acceptance_criteria_json, workspace_json, pr_set_json, branch_strategy, parent_change_id, parent_head_sha, status, current_stage, review_cycle_count, created_at_ms, updated_at_ms, merged_at_ms)`.
-- `stage_attempts`: add nullable `change_id TEXT REFERENCES changes(id)`, `stage_kind TEXT NOT NULL DEFAULT 'harness'`, `board_column TEXT NOT NULL DEFAULT 'implement'`, `stage_label TEXT`.
-- `external_waits`: `(id, run_id, change_id, attempt_id, provider, status, sensor_config_json, cursor_json, created_at_ms, resolved_at_ms, consumed_at_ms)`.
-- `task_memory_entries`: `(id, run_id, change_id, scope_kind, mem_key, content, content_sha256, updated_at_ms, UNIQUE(run_id, COALESCE(change_id, ''), scope_kind, mem_key))`.
-- `memory_docs`: add `source_kind TEXT NOT NULL DEFAULT 'factory_repo'` (extend `layer` enum to include `workflow_type`, `persona`, `task`).
-- `memory_awareness_events`: `(id, proposal_id, run_id, change_id, persona_id, target_layer, scope_id, rel_path, commit_sha, diff_markdown, status, created_at_ms, acknowledged_at_ms, reverted_at_ms)`.
-
-### 9.2 Backward Compatibility With M1a
-- Existing M1a `runs` (which have `change_id IS NULL` and `version: 1` `DEFAULT_WORKFLOW_YAML`) continue loading and executing cleanly via a deterministic `v1 -> v2` in-memory workflow adapter.
-- Legacy `MemoryLayer::Run` values deserialize cleanly as `MemoryLayer::Task` via `#[serde(alias = "run")]`.
+**Crash-Safe Write & Revert Protocol (`memory_awareness_events`):**
+1. **Durable Operation Journal:** Every `auto_with_awareness` promotion generates a deterministic `operation_id` and `UNIQUE(proposal_id)` row in `memory_awareness_events` with `status = 'pending_write'` BEFORE touching disk, recording `before_file_sha256`, `promoted_block_sha256`, and delimited block markers:
+   ```markdown
+   <!-- factory-memory-proposal:<proposal_id>:start -->
+   ...promoted content...
+   <!-- factory-memory-proposal:<proposal_id>:end -->
+   ```
+2. **Atomic Write → Git Commit → Index:** Under `memory_sync_lock.read()` + canonical `memory_target_lock`, atomically replace the file, commit with Git trailer `Factory-Op: <operation_id>`, then atomically update `memory_awareness_events.status = 'indexed'`, `commit_sha`, `after_file_sha256`, and upsert `memory_docs` FTS5.
+3. **Startup Reconciliation:** Any `pending_write` row on daemon boot checks Git log for `Factory-Op: <operation_id>` — if already committed, finalizes `indexed` + FTS5 without creating a duplicate commit; if absent, retries cleanly or marks `failed`.
+4. **Conflict-Safe, Idempotent 1-Click Revert:**
+   - Acquires `memory_sync_lock.read()` + canonical `memory_target_lock`.
+   - If already `reverted`, returns idempotent `200 OK`.
+   - Extracts the exact block between `:start` and `:end` markers and verifies its SHA-256 matches `promoted_block_sha256` (or `edited_block_sha256` if refined via Hub **Edit** — manual edits to other parts of the file are 100% preserved!).
+   - If the block was modified out-of-band (hash mismatch), sets `status = 'revert_conflict'` and surfaces the diff to the operator instead of silently overwriting human edits!
+   - On clean match, removes the delimited block atomically, commits a Git revert commit (`Factory-Revert-Op: <operation_id>`), re-indexes FTS5, and marks `status = 'reverted'`, `reverted_at_ms`.
 
 ---
 
-## 10. Stress-Test Invariants & Phased Implementation Order
+## 9. SQLite Migration `0004_workflow_v2_plans_memory.sql` & M1a Compatibility
 
-### Key Edge Cases Enforced by Construction
-1. **Duplicate PR Comment Replay After Crash:** Sensor persists `cursor_json` atomically alongside the `ExternalEvent` transition (`consumed_at_ms`), guaranteeing each review comment triggers at most one fix cycle.
-2. **Manual GitHub Merge Racing Automated `merge` Stage:** Before `release-operator` executes `gh pr merge`, it checks live PR state; if already merged externally, it emits `StageCompleted(Pass)` with the external `merge_commit_sha` cleanly instead of failing.
-3. **Human Takeover During Stacked Restack:** Restack checks `PausedForTakeover` under the per-Change lock and defers cleanly until handback.
-4. **In-Repo Memory Symlink / Path Escape:** `in_repo_memory_paths` scanning and slicing strictly reuse symlink-safe canonical containment inside the repository root (identical to `factory-memory` and `factory-transport`).
-5. **Memory Awareness Revert Safety:** 1-click Revert holds `memory_sync_lock` + canonical `memory_target_lock` and verifies the target file contains the expected promotion marker before rolling back and re-indexing FTS5.
+### 9.1 Exact, Valid SQLite Schema (Composite Same-Run FKs + Partial Unique Indexes)
+
+```sql
+-- Additive columns on existing tables
+ALTER TABLE projects ADD COLUMN trust_project_workflows INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE requirements ADD COLUMN workflow_family TEXT NOT NULL DEFAULT 'feature-sdlc';
+ALTER TABLE repositories ADD COLUMN in_repo_memory_paths_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE memory_docs ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'factory_repo';
+
+-- 1. Versioned First-Class Plans (at most one `active` per Run)
+CREATE TABLE plans (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL,
+    implicit INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL, -- draft | active | superseded | completed
+    summary TEXT NOT NULL,
+    plan_yaml TEXT NOT NULL,
+    delivery_override_json TEXT,
+    created_at_ms INTEGER NOT NULL,
+    approved_at_ms INTEGER,
+    UNIQUE(run_id, id),
+    UNIQUE(run_id, version)
+);
+CREATE UNIQUE INDEX idx_plans_single_active_per_run
+    ON plans(run_id) WHERE status = 'active';
+
+-- 2. First-Class Changes (same-Run + same-Plan composite FK guarantees)
+CREATE TABLE changes (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    plan_id TEXT NOT NULL,
+    slug TEXT NOT NULL,
+    title TEXT NOT NULL,
+    target_repos_json TEXT NOT NULL,
+    depends_on_json TEXT NOT NULL DEFAULT '[]',
+    acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+    workspace_json TEXT NOT NULL,
+    branch_strategy TEXT NOT NULL DEFAULT 'rebase_on_main',
+    status TEXT NOT NULL, -- queued | running | waiting_for_human | waiting_for_external | paused_for_takeover | needs_intervention | merged | superseded | cancelled
+    current_stage TEXT,
+    review_cycle_count INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    merged_at_ms INTEGER,
+    UNIQUE(run_id, id),
+    UNIQUE(plan_id, id),
+    UNIQUE(plan_id, slug),
+    FOREIGN KEY (run_id, plan_id) REFERENCES plans(run_id, id) ON DELETE CASCADE
+);
+
+-- 3. Per-Repository PR State & Stacked Lineage (supports multi-repo Changes + same-Plan parent FK!)
+CREATE TABLE change_repo_prs (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    plan_id TEXT NOT NULL,
+    change_id TEXT NOT NULL,
+    repo_id TEXT NOT NULL REFERENCES repositories(id),
+    repo_slug TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    base_branch TEXT NOT NULL,
+    merge_order INTEGER NOT NULL DEFAULT 0,
+    pr_number INTEGER,
+    pr_url TEXT,
+    expected_head_sha TEXT,
+    remote_head_sha TEXT,
+    parent_change_id TEXT,
+    branch_point_sha TEXT, -- Immutable parent head SHA at branch creation / last restack
+    restack_state TEXT NOT NULL DEFAULT 'idle', -- idle | pending | rebased_pending_push | pushed_pending_retarget | conflict
+    merge_commit_sha TEXT,
+    state TEXT NOT NULL DEFAULT 'draft', -- draft | open | approved | checks_failed | changes_requested | merged | closed_without_merge
+    cursor_json TEXT NOT NULL DEFAULT '{}',
+    updated_at_ms INTEGER NOT NULL,
+    UNIQUE(change_id, repo_id),
+    CHECK(parent_change_id IS NULL OR parent_change_id != change_id),
+    FOREIGN KEY (run_id, change_id) REFERENCES changes(run_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (plan_id, change_id) REFERENCES changes(plan_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (plan_id, parent_change_id) REFERENCES changes(plan_id, id)
+);
+
+-- 4. Transactional Rebuild of `stage_attempts`:
+--    - Nullable `change_id`, `node_id`, `persona_id` with executor-kind CHECK
+--    - Separate partial unique indexes for outer (change_id IS NULL) vs Change-scoped attempts
+--    - Preserves `consumed_at_ms`, `parent_attempt_id`, and `UNIQUE(run_id, id)` for existing composite FKs
+CREATE TABLE stage_attempts_new (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    change_id TEXT,
+    stage_id TEXT NOT NULL,
+    stage_kind TEXT NOT NULL DEFAULT 'harness',
+    board_column TEXT NOT NULL DEFAULT 'implement',
+    stage_label TEXT,
+    attempt_no INTEGER NOT NULL,
+    parent_attempt_id TEXT,
+    transition_reason TEXT,
+    node_id TEXT REFERENCES nodes(id),
+    persona_id TEXT REFERENCES personas(id),
+    mux_handle_json TEXT,
+    last_event_offset INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    verdict TEXT,
+    started_at_ms INTEGER NOT NULL,
+    ended_at_ms INTEGER,
+    consumed_at_ms INTEGER,
+    UNIQUE(run_id, id),
+    CHECK(
+        (stage_kind = 'harness' AND node_id IS NOT NULL AND persona_id IS NOT NULL)
+        OR (stage_kind != 'harness' AND persona_id IS NULL)
+    ),
+    FOREIGN KEY (run_id, change_id) REFERENCES changes(run_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (run_id, parent_attempt_id) REFERENCES stage_attempts_new(run_id, id)
+);
+-- (Migration copies existing `stage_attempts` rows with `stage_kind = 'harness'`, swaps table,
+--  re-verifies PRAGMA foreign_key_check, and creates partial unique indexes:)
+CREATE UNIQUE INDEX idx_stage_attempts_outer_unique
+    ON stage_attempts(run_id, stage_id, attempt_no) WHERE change_id IS NULL;
+CREATE UNIQUE INDEX idx_stage_attempts_change_unique
+    ON stage_attempts(run_id, change_id, stage_id, attempt_no) WHERE change_id IS NOT NULL;
+
+-- 5. External Waits & Cross-Generation Deduplication Ledger
+CREATE TABLE external_waits (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    change_id TEXT,
+    attempt_id TEXT NOT NULL,
+    plugin_id TEXT NOT NULL,
+    status TEXT NOT NULL, -- pending | resolved | superseded | cancelled
+    sensor_config_json TEXT NOT NULL DEFAULT '{}',
+    created_at_ms INTEGER NOT NULL,
+    resolved_at_ms INTEGER,
+    consumed_at_ms INTEGER,
+    FOREIGN KEY (run_id, attempt_id) REFERENCES stage_attempts(run_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (run_id, change_id) REFERENCES changes(run_id, id) ON DELETE CASCADE
+);
+
+CREATE TABLE external_event_ledger (
+    id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    repo_id TEXT NOT NULL REFERENCES repositories(id),
+    pr_number INTEGER NOT NULL,
+    external_event_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    head_sha TEXT,
+    payload_json TEXT NOT NULL,
+    observed_at_ms INTEGER NOT NULL,
+    consumed_by_wait_id TEXT REFERENCES external_waits(id),
+    UNIQUE(provider, repo_id, pr_number, external_event_id)
+);
+
+-- 6. Workflow-Configured Task Memory (NULL-safe partial unique indexes!)
+CREATE TABLE task_memory_entries (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    change_id TEXT,
+    scope_kind TEXT NOT NULL, -- initiative | change
+    mem_key TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1,
+    content TEXT NOT NULL,
+    content_sha256 TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    CHECK(
+        (scope_kind = 'initiative' AND change_id IS NULL)
+        OR (scope_kind = 'change' AND change_id IS NOT NULL)
+    ),
+    FOREIGN KEY (run_id, change_id) REFERENCES changes(run_id, id) ON DELETE CASCADE
+);
+CREATE UNIQUE INDEX idx_task_memory_initiative_unique
+    ON task_memory_entries(run_id, mem_key) WHERE change_id IS NULL;
+CREATE UNIQUE INDEX idx_task_memory_change_unique
+    ON task_memory_entries(run_id, change_id, mem_key) WHERE change_id IS NOT NULL;
+
+-- 7. Crash-Safe Memory Awareness Journal
+CREATE TABLE memory_awareness_events (
+    id TEXT PRIMARY KEY,
+    operation_id TEXT NOT NULL UNIQUE,
+    proposal_id TEXT NOT NULL UNIQUE REFERENCES memory_proposals(id) ON DELETE CASCADE,
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    change_id TEXT,
+    persona_id TEXT REFERENCES personas(id),
+    target_layer TEXT NOT NULL,
+    scope_id TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    before_file_sha256 TEXT,
+    after_file_sha256 TEXT,
+    promoted_block_sha256 TEXT NOT NULL,
+    edited_block_sha256 TEXT,
+    commit_sha TEXT,
+    revert_commit_sha TEXT,
+    diff_markdown TEXT NOT NULL,
+    status TEXT NOT NULL, -- pending_write | indexed | reverted | revert_conflict | failed
+    created_at_ms INTEGER NOT NULL,
+    acknowledged_at_ms INTEGER,
+    reverted_at_ms INTEGER,
+    FOREIGN KEY (run_id, change_id) REFERENCES changes(run_id, id) ON DELETE SET NULL
+);
+```
+
+### 9.2 Explicit M1a Backward Compatibility
+- **Versionless v1 Workflow Adapter:** Any pinned `runs.workflow_yaml` lacking a `version` field (such as M1a's `id: default-sdlc-v1`) is validated against the v1 schema and deterministically adapted in memory to `WorkflowSpecV2` (every v1 stage maps to `kind: harness`, `gate_after` maps to `StageApproval`, and the original `runs.workflow_yaml` text stays untouched).
+- **In-Flight Runs & Gates:** Existing `stage_attempts` (`change_id IS NULL`, `stage_kind = 'harness'`) and pending/resolved `StageApproval` gates keep running cleanly after Migration `0004`.
+- **Legacy `MemoryLayer::Run`:** `#[serde(alias = "run")]` on `MemoryLayer::Task` reads existing rows seamlessly while writing canonical `"task"`.
+
+---
+
+## 10. Mandatory Acceptance Checks & Phased Delivery Order
+
+### Acceptance Checks (Required Before Closing M1b-Pre)
+1. **M1a Upgrade Migration:** Apply Migration `0004` to a populated M1a database containing an active `StageApproval` gate, a versionless `default-sdlc-v1` pinned workflow, and a legacy `"run"` memory row; verify zero data loss and clean continuation.
+2. **Schema & Partial-Index Invariants:** Insert two `implement` `attempt_no = 1` rows for different Changes in the same Run (succeeds); verify duplicate same-scope attempts, cross-Run `change_id` references, and duplicate NULL-scoped `initiative` Task memory keys are all rejected by SQLite.
+3. **Cross-Generation PR Comment Deduplication:** Replay the exact same PR comment after a daemon restart AND after entering a new `pr_review_wait` attempt following a fix push; verify strictly one fix cycle runs.
+4. **Multi-Repo Change Aggregation:** Merge 1 of 2 required PRs on a multi-repo Change (`atlas-sdk` merged, `atlas-web` open) and verify the Change stays in `WaitingForExternal` (never completing early); fail CI on `atlas-web` and verify `atlas-sdk` stays `Merged` without rollback.
+5. **3-Deep Squash Stack + Conflict + Takeover + Crash Recovery:** Exercise `ch-01 -> ch-02 -> ch-03` with `ch-01` squash-merge, `ch-02` human takeover deferring restack, post-handback conflict resolved by `careful-implementer` → failed then passing `merge-verifier` → mandatory `test_review` + `pr_signoff`, and simulated crash between `git push` and `pr.retarget_base` recovering cleanly.
+6. **Concurrent Replan & Stale-Wait Rejection:** Trigger `auto_replan_v2` while another Change is running/waiting; verify merged Changes stay frozen, superseded waits reject late events, and active takeover blocks silent teardown.
+7. **Crash-Safe Awareness Journal & Conflict-Safe Revert:** Simulate crash between Git commit (`Factory-Op`) and SQLite `indexed` update; verify startup recovers strictly one Awareness Event without duplicate commits; verify Revert succeeds cleanly after unrelated edits elsewhere in the file, returns `revert_conflict` after overlapping edits inside the marker block, and is idempotent on repeat calls.
 
 ### Delivery Sequence (Before M1b Cockpit UI/TUI)
-1. **M1b-Pre PR 1 (`feat/v2-domain-plans-memory`):** `factory-domain` v2 types + `ts-rs` codegen, `factory-store` migration `0004`, and `factory-memory` 6-dimension Orthogonal Hybrid Memory + Awareness Feed + 1-click Revert.
-2. **M1b-Pre PR 2 (`feat/v2-engine-sensors-stacked-prs`):** `factory-engine` v2 generic `harness`/`human`/`wait`/`change_loop` evaluator, `Plan` → `Change` scheduler, squash-safe `rebase_on_main`/`stacked` restacker + `merge-verifier` persona, and scheduled `github_pr` poller in `factoryd`.
-3. **M1b PR 1–3:** Build the **Interactive Branching DAG Task-History Graph**, **Full 6-Pillar Factory Hub** (including Awareness Feed & Workflow Catalog), and **Ratatui Native TUI Cockpit** directly on top of the v2 model with zero throwaway work.
+1. **M1b-Pre PR 1 (`feat/v2-domain-plans-memory`):** `factory-domain` v2 types + `ts-rs` codegen, `factory-store` Migration `0004` (with transactional `stage_attempts` rebuild & composite FKs), and `factory-memory` 6-dimension Orthogonal Hybrid Memory + crash-safe Awareness Journal + conflict-safe Revert.
+2. **M1b-Pre PR 2 (`feat/v2-engine-sensors-stacked-prs`):** `factory-engine` v2 generic `harness`/`human`/`wait`/`change_loop` evaluator, `Plan` → `Change` scheduler, squash-safe `rebase_on_main`/`stacked` restacker + `merge-verifier` Persona, minimal JSON-RPC stdio plugin host (`crates/factory-plugins`), and out-of-process `plugins/factory-plugin-github/` sensor/PR plugin.
+3. **M1b PR 1–3:** Build the **Interactive Branching DAG Task-History Graph**, **Full 6-Pillar Factory Hub** (Personas, Workflow Catalog, Skills, 6-Dimension Memory + Awareness Feed, Nodes, Plugins, Telemetry), and **Ratatui Native TUI Cockpit** natively on top of v2.

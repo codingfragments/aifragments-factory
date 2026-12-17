@@ -20,8 +20,8 @@ Project (1..N Repositories)
 |---|---|
 | **Project** | A logical product or system spanning 1..N **Repositories**, shared architecture (`topology.yaml`), workflow preferences, and memory governance rules. |
 | **Repository** | A concrete Git repository (`local_path`, `default_branch`, `arch_role`, and optional `in_repo_memory_paths`). |
-| **Requirement** | A top-level unit of work (`feature`, `bugfix`, `refactor`, `research-spike`, `doc-sync`) tracked independently. Multiple requirements execute concurrently without colliding. |
-| **Workflow** | A reusable, versioned YAML engineering playbook (`feature-sdlc`, `bugfix-fast`, `refactor-stacked`, `research-spike`, `doc-sync`). Pinned onto each Run at launch so edits never corrupt in-flight work. |
+| **Requirement** | A top-level unit of work tagged with a stable `workflow_family` (`feature-sdlc`, `bugfix-fast`, `refactor-stacked`, `research-spike`, `doc-sync`) tracked independently. Multiple requirements execute concurrently without colliding. |
+| **Workflow** | A reusable, versioned YAML engineering playbook (`feature-sdlc-v2`, `bugfix-fast-v2`, etc.) belonging to a `workflow_family`. Pinned onto each Run at launch so edits never corrupt in-flight work. |
 | **Plan** | A first-class, versioned entity (`plan.yaml` + `plan.md`) produced by planning and approved by a human, decomposing a Requirement into an ordered DAG of 1..N **Changes**. |
 | **Change** | One concrete, mergeable delivery unit spawned from a Plan (a single-repo PR or coordinated cross-repo PR set) running its own `implement -> test_review -> push_pr -> pr_review_wait -> merge` loop in an isolated worktree. |
 | **Stage** | A declared step in a Workflow with an explicit executor kind (`harness`, `human`, `wait`, or `change_loop`), a private display label, a global semantic `board_column`, memory rules, and named transitions. |
@@ -96,8 +96,8 @@ Validates a Change's diff against system-wide invariants before a PR reaches rev
 
 ### Living Documentation Engine
 Treats documentation as a first-class artifact alongside code and tests:
-- Code-local docs update inside each Change's PR (`living-docs` check in `test_review`).
-- Cross-cutting narrative docs and memory distillation run in a configurable closing `doc` stage after all Changes in a Plan merge.
+- Code-local docs and `in_repo_memory_paths` update inside each Change's own open PR (`living-docs` check in `test_review`).
+- Cross-cutting narrative docs and Factory Memory Repo distillation run in a configurable closing `doc` stage after all Changes in a Plan merge (never mutating target code repositories outside an open PR).
 
 ---
 
