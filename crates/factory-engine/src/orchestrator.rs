@@ -920,6 +920,23 @@ impl FactoryEngine {
 
         let stage_dir = self.work_root.join("stages").join(&attempt.id);
 
+        // P1 #2: Crash-safe idempotent invalidation BEFORE launching any conflict-bound revised
+        // `implement` attempt (so even a crash between queuing `implement` and inline invalidation
+        // ALWAYS invalidates stale verification before the revised implementation runs!).
+        if attempt.stage_id == "implement"
+            && let Some(ref cid) = attempt.change_id
+        {
+            let prior = with_store(store, |s| Ok(s.list_stage_attempts(Some(&run.id))?))?;
+            invalidate_conflict_verification_if_in_chain(
+                store,
+                &run.id,
+                cid,
+                &prior,
+                attempt,
+                chrono::Utc::now().timestamp_millis(),
+            )?;
+        }
+
         // P1 #4: If this Workflow v2 stage declares `artifact_inputs` (e.g. `conflict_resolve` or
         // `merge_verify`), verify EVERY required input against its independently pinned `manifest_sha256`
         // from coordinator SQLite and materialize the verified files into `stages/<attempt.id>/inputs/`
@@ -3475,8 +3492,11 @@ impl FactoryEngine {
                     && pr.plan_id == active_plan.id
                     && pr.parent_change_id.as_deref() == Some(merged_change_id)
                     && pr.state != ChangePrState::Merged
+                    && pr.restack_state != RestackState::Conflict
                 {
-                    // P0 #4: Persist restack obligation BEFORE attempting Git/plugin I/O!
+                    // P0 #4 & P1 #1: Persist restack obligation BEFORE attempting Git/plugin I/O,
+                    // while skipping any PR already in `RestackState::Conflict` so replay never
+                    // overwrites an active conflict's verification state!
                     if pr.restack_state == RestackState::Idle {
                         pr.restack_state = RestackState::Pending;
                         pr.updated_at_ms = now_ms;
@@ -3579,6 +3599,7 @@ impl FactoryEngine {
                         && p.repo_id == repo_id
                         && p.parent_change_id.as_deref() == Some(parent_cid.as_str())
                         && p.state != ChangePrState::Merged
+                        && p.restack_state != RestackState::Conflict
                     {
                         if p.restack_state == RestackState::Idle {
                             p.restack_state = RestackState::Pending;
@@ -4502,20 +4523,31 @@ impl FactoryEngine {
                         ChangeStatus::Merged | ChangeStatus::Superseded | ChangeStatus::Cancelled
                     )
                 });
-            let run = s.list_runs()?.into_iter().find(|r| r.id == run_id);
-            let req = run.as_ref().and_then(|r| {
-                s.list_requirements()
-                    .ok()?
-                    .into_iter()
-                    .find(|rq| rq.id == r.requirement_id)
-            });
-            let proj = req.as_ref().and_then(|rq| {
-                s.list_projects()
-                    .ok()?
-                    .into_iter()
-                    .find(|p| p.id == rq.project_id)
-            });
-            Ok((done, proj.zip(req).zip(run)))
+            let run = s
+                .list_runs()?
+                .into_iter()
+                .find(|r| r.id == run_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "run",
+                    id: run_id.to_string(),
+                })?;
+            let req = s
+                .list_requirements()?
+                .into_iter()
+                .find(|rq| rq.id == run.requirement_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "requirement",
+                    id: run.requirement_id.clone(),
+                })?;
+            let proj = s
+                .list_projects()?
+                .into_iter()
+                .find(|p| p.id == req.project_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "project",
+                    id: req.project_id.clone(),
+                })?;
+            Ok((done, Some(((proj, req), run))))
         })?;
 
         if all_merged {
@@ -5487,6 +5519,35 @@ impl FactoryEngine {
                         && prev.state == ChangePrState::Merged
                     {
                         continue;
+                    }
+                    // P1 #3: During serialized conflict publication (`required_conflict_clear_repo`),
+                    // NEVER allow a later repo's `push_pr` to replace an already-verified sibling
+                    // PR's head, branch, base, or PR number!
+                    if let Some(ref bound_repo) = required_conflict_clear_repo
+                        && repo.id != *bound_repo
+                    {
+                        if let Some(prev) = existing_pr {
+                            if prev.expected_head_sha.as_deref() != Some(entry.head_sha.as_str())
+                                || prev.branch != entry.branch
+                                || prev.base_branch != entry.base_branch
+                                || prev.pr_number != Some(entry.pr_number)
+                                || (entry.parent_change_id.is_some()
+                                    && prev.parent_change_id != entry.parent_change_id)
+                                || (entry.branch_point_sha.is_some()
+                                    && prev.branch_point_sha != entry.branch_point_sha)
+                            {
+                                return Err(EngineError::InvalidState(format!(
+                                    "conflict publication for repo `{bound_repo}` attempted to overwrite verified sibling repo `{}` (expected head={:?}, got `{}`)",
+                                    repo.id, prev.expected_head_sha, entry.head_sha
+                                )));
+                            }
+                            continue;
+                        } else {
+                            return Err(EngineError::InvalidState(format!(
+                                "conflict publication for repo `{bound_repo}` cannot introduce unverified sibling repo `{}`",
+                                repo.id
+                            )));
+                        }
                     }
                     let existing_id = existing_pr
                         .map(|p| p.id.clone())

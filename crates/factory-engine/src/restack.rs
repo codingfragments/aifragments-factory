@@ -304,6 +304,15 @@ pub async fn restack_change_repo_pr(
         load_restack_context(store, run_id, change_id, repo_id)?;
     let wt = Path::new(&worktree_path);
 
+    // P1 #1 (defense-in-depth): NEVER re-enter fresh restack for a PR already in `RestackState::Conflict`
+    // (doing so would overwrite its in-progress ConflictRepoContext & verification state!).
+    if pr_row.restack_state == RestackState::Conflict {
+        return Err(EngineError::InvalidState(format!(
+            "change_repo_pr `{}` is already in RestackState::Conflict; resolve existing conflict first",
+            pr_row.id
+        )));
+    }
+
     // P1 #7: Preserve recovery checkpoints (`RebasedPendingPush`, `PushedPendingRetarget`) while paused!
     if is_takeover_active(store, run_id, change_id)? {
         if pr_row.restack_state == RestackState::Idle {
@@ -780,31 +789,49 @@ fn commit_conflict_entry_atomic(
         && let Ok(wf) = parse_and_validate_workflow_v2(&run.workflow_yaml)
     {
         let prior = s.list_stage_attempts(Some(&pr.run_id))?;
-        // P0 #1: Serialize concurrent AND delayed repository conflicts per Change by walking the
-        // FULL attempt ancestry (`conflict_repo_id_from_attempt_chain`) AND checking completed-but-
-        // unconsumed conflict attempts so a delayed conflict on Repo B NEVER invalidates Repo A's
-        // downstream `test_review` / `pr_signoff` / `push_pr` chain!
+        let active_conflict_repos: std::collections::BTreeSet<String> = s
+            .list_task_memory_entries(&pr.run_id, Some(&pr.change_id))?
+            .into_iter()
+            .filter_map(|e| e.mem_key.strip_prefix("conflict/repo/").map(str::to_string))
+            .filter(|rid| rid != &pr.repo_id)
+            .collect();
+
+        // P0 #1: A conflict chain on another repository is active ONLY when:
+        //  1. That repository STILL has an outstanding `conflict/repo/<other_repo>` context (once
+        //     Repo A completes `push_pr` and deletes its context, downstream `pr_review_wait` is NOT
+        //     an active conflict chain!).
+        //  2. The attempt is NOT a `Wait` / `WaitingForExternal` stage.
+        //  3. The attempt is either actively running/queued/waiting-for-human OR a terminal harness
+        //     completion (`Succeeded` / `Failed`) that is still current & unconsumed!
         let mut has_active_conflict_chain = false;
-        for a in &prior {
-            if a.change_id.as_deref() != Some(pr.change_id.as_str()) {
-                continue;
-            }
-            let in_conflict_chain = conflict_repo_id_from_attempt_chain(&prior, a).is_some()
-                || a.stage_id == "conflict_resolve"
-                || a.stage_id == "merge_verify"
-                || a.stage_id == "conflict_human_gate";
-            if !in_conflict_chain {
-                continue;
-            }
-            let still_live = matches!(
-                a.status,
-                StageAttemptStatus::Queued
-                    | StageAttemptStatus::Running
-                    | StageAttemptStatus::WaitingForHuman
-            ) || s.is_attempt_current_and_unconsumed(&pr.run_id, &a.id)?;
-            if still_live {
-                has_active_conflict_chain = true;
-                break;
+        if !active_conflict_repos.is_empty() {
+            for a in &prior {
+                if a.change_id.as_deref() != Some(pr.change_id.as_str())
+                    || a.stage_kind == StageKind::Wait
+                    || a.status == StageAttemptStatus::WaitingForExternal
+                {
+                    continue;
+                }
+                let Some(bound_repo) = conflict_repo_id_from_attempt_chain(&prior, a) else {
+                    continue;
+                };
+                if !active_conflict_repos.contains(&bound_repo) {
+                    continue;
+                }
+                let still_live = matches!(
+                    a.status,
+                    StageAttemptStatus::Queued
+                        | StageAttemptStatus::Running
+                        | StageAttemptStatus::WaitingForHuman
+                ) || (matches!(
+                    a.status,
+                    StageAttemptStatus::Succeeded | StageAttemptStatus::Failed
+                ) && s
+                    .is_attempt_current_and_unconsumed(&pr.run_id, &a.id)?);
+                if still_live {
+                    has_active_conflict_chain = true;
+                    break;
+                }
             }
         }
         if has_active_conflict_chain {

@@ -8490,6 +8490,59 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                 .is_err(),
             "restoring removed parent_change_id via pr-result.json on stacked Change MUST fail closed!"
         );
+        // P1 #3 PROVEN: Sibling head replacement during Repo B's conflict `push_pr` MUST FAIL CLOSED
+        // and preserve Repo A's previously verified `expected_head_sha`!
+        std::fs::write(
+            b_arts.join("pr-result.json"),
+            serde_json::json!([
+                {
+                    "repo_id": first_repo_id,
+                    "branch": "feat/c2",
+                    "base_branch": "main",
+                    "pr_number": 903,
+                    "head_sha": "rogue-replaced-sibling-head"
+                },
+                {
+                    "repo_id": second_repo_id,
+                    "branch": "feat/c2",
+                    "base_branch": "main",
+                    "pr_number": 904,
+                    "head_sha": second_resolved_head
+                }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        assert!(
+            state
+                .engine
+                .advance_after_stage_completion(
+                    &state.store,
+                    &started.run_id,
+                    &b_push,
+                    None,
+                    None,
+                    None
+                )
+                .await
+                .is_err(),
+            "P1 #3: Repo B's conflict publication MUST reject replacing Repo A's verified head!"
+        );
+        assert_eq!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .list_change_repo_prs(Some("ch-c2"))
+                .unwrap()
+                .into_iter()
+                .find(|p| p.repo_id == first_repo_id)
+                .unwrap()
+                .expected_head_sha
+                .as_deref(),
+            Some(first_resolved_head.as_str())
+        );
+
         // Valid publication clears Repo B -> BOTH repos Idle AND opens fresh `pr_review_wait`!
         std::fs::write(
             b_arts.join("pr-result.json"),
@@ -8536,6 +8589,200 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                 .is_empty(),
             "completing the last serialized conflict MUST open a fresh pr_review_wait!"
         );
+
+        // P0 #1 (Delayed conflict AFTER `pr_review_wait` opened — wait ancestry STILL contains `restack_conflict:`!):
+        // Push a new conflicting commit to `first_repo_id`'s main & trigger a fresh restack on `ch-c2`:
+        // MUST NOT treat `pr_review_wait` as an active conflict chain; MUST supersede wait & queue `conflict_resolve`!
+        let (first_main_wt, first_child_wt) = if first_repo_id == repo_a_id {
+            (&wt_a_main, &wt_a_child)
+        } else {
+            (&wt_b_main, &wt_b_child)
+        };
+        git(first_child_wt, &["push", "--force", "origin", "feat/c2"]);
+        std::fs::write(
+            first_main_wt.join("shared.txt"),
+            "post-wait-main-conflict\n",
+        )
+        .unwrap();
+        git(first_main_wt, &["add", "shared.txt"]);
+        git(first_main_wt, &["commit", "-m", "post-wait conflict"]);
+        git(first_main_wt, &["push", "origin", "main"]);
+        let cr_count_before = state
+            .store
+            .lock()
+            .unwrap()
+            .list_stage_attempts(Some(&started.run_id))
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.change_id.as_deref() == Some("ch-c2") && a.stage_id == "conflict_resolve")
+            .count();
+        let direct_p_post = factory_plugins::JsonRpcStdioPrPlugin::new(
+            "final-pr",
+            "node",
+            vec![plugin_script.to_string_lossy().into_owned()],
+        );
+        let post_wait_cdir = work_root.join("stages/conflict-post-wait");
+        let pw_res = factory_engine::restack_change_repo_pr(
+            &state.store,
+            state.transport.as_ref(),
+            &direct_p_post,
+            &started.run_id,
+            "ch-c2",
+            &first_repo_id,
+            "main",
+            "origin/main",
+            Some(&post_wait_cdir),
+            t_ser + 28,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            pw_res,
+            factory_engine::RestackOutcome::ConflictDetected { .. }
+        ));
+        let cr_count_after = state
+            .store
+            .lock()
+            .unwrap()
+            .list_stage_attempts(Some(&started.run_id))
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.change_id.as_deref() == Some("ch-c2") && a.stage_id == "conflict_resolve")
+            .count();
+        assert_eq!(
+            cr_count_after,
+            cr_count_before + 1,
+            "P0 #1: delayed conflict AFTER pr_review_wait opened MUST queue a new conflict_resolve (never strand behind wait ancestry)!"
+        );
+
+        // P1 #1 & P1 #2 PROVEN:
+        // (a) Replaying `restack_dependent_changes_after_parent_merge` while child is already `Conflict`
+        //     with `merge_verified = true` MUST NOT overwrite `merge_verified`!
+        // (b) Startup recovery (`reconcile_queued_v2_harness_attempts`) launching a queued revised
+        //     `implement` inside a conflict chain MUST idempotently invalidate `verified` & `resolved_head_sha`!
+        let cr_post_id = state
+            .store
+            .lock()
+            .unwrap()
+            .list_stage_attempts(Some(&started.run_id))
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.change_id.as_deref() == Some("ch-c2") && a.stage_id == "conflict_resolve")
+            .max_by_key(|a| a.attempt_no)
+            .unwrap()
+            .id;
+        {
+            let s = state.store.lock().unwrap();
+            let ctx_key = format!("conflict/repo/{first_repo_id}");
+            let mut ctx: factory_engine::ConflictRepoContext = serde_json::from_str(
+                &s.list_task_memory_entries(&started.run_id, Some("ch-c2"))
+                    .unwrap()
+                    .into_iter()
+                    .find(|e| e.mem_key == ctx_key)
+                    .unwrap()
+                    .content,
+            )
+            .unwrap();
+            ctx.merge_verified = true;
+            ctx.verified = true;
+            ctx.resolved_head_sha = Some("stale-pre-crash-head".into());
+            let j = serde_json::to_string(&ctx).unwrap();
+            s.upsert_task_memory_entry(&TaskMemoryEntry {
+                id: format!("tm-cctx-ch-c2-{first_repo_id}"),
+                run_id: started.run_id.clone(),
+                change_id: Some("ch-c2".into()),
+                scope_kind: TaskMemoryScopeKind::Change,
+                mem_key: ctx_key,
+                revision: 9,
+                content_sha256: "e".repeat(64),
+                content: j,
+                updated_at_ms: t_ser + 29,
+            })
+            .unwrap();
+        }
+        // Replaying parent-merge restack MUST preserve `merge_verified == true`!
+        let _ = state
+            .engine
+            .restack_dependent_changes_after_parent_merge(
+                &state.store,
+                &started.run_id,
+                "ch-p1",
+                t_ser + 29,
+            )
+            .await
+            .unwrap();
+        {
+            let ctx: factory_engine::ConflictRepoContext = serde_json::from_str(
+                &state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .list_task_memory_entries(&started.run_id, Some("ch-c2"))
+                    .unwrap()
+                    .into_iter()
+                    .find(|e| e.mem_key == format!("conflict/repo/{first_repo_id}"))
+                    .unwrap()
+                    .content,
+            )
+            .unwrap();
+            assert!(
+                ctx.merge_verified,
+                "P1 #1: replaying parent-merge restack MUST NOT clobber existing Conflict verification state!"
+            );
+        }
+        // Simulate crash right after queuing revised `implement` BEFORE inline invalidation ->
+        // startup recovery (`launch_queued_v2_attempt`) MUST invalidate `verified` & `resolved_head_sha`!
+        {
+            let s = state.store.lock().unwrap();
+            s.upsert_stage_attempt(&StageAttempt {
+                id: "att-c2-crash-rev-imp".into(),
+                run_id: started.run_id.clone(),
+                change_id: Some("ch-c2".into()),
+                stage_id: "implement".into(),
+                stage_kind: StageKind::Harness,
+                board_column: SemanticBoardColumn::Implement,
+                stage_label: Some("Implement".into()),
+                attempt_no: 99,
+                parent_attempt_id: Some(cr_post_id),
+                transition_reason: Some("human:revise".into()),
+                node_id: Some(NodeId::local()),
+                persona_id: Some("careful-implementer".into()),
+                mux_handle: None,
+                last_event_offset: 0,
+                status: StageAttemptStatus::Queued,
+                verdict: None,
+                outcome_transition: None,
+                started_at_ms: t_ser + 29,
+                ended_at_ms: None,
+            })
+            .unwrap();
+        }
+        assert!(
+            state
+                .engine
+                .launch_queued_v2_attempt(&state.store, &started.run_id, "att-c2-crash-rev-imp")
+                .await
+                .unwrap()
+        );
+        {
+            let ctx: factory_engine::ConflictRepoContext = serde_json::from_str(
+                &state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .list_task_memory_entries(&started.run_id, Some("ch-c2"))
+                    .unwrap()
+                    .into_iter()
+                    .find(|e| e.mem_key == format!("conflict/repo/{first_repo_id}"))
+                    .unwrap()
+                    .content,
+            )
+            .unwrap();
+            assert!(
+                !ctx.verified && ctx.resolved_head_sha.is_none(),
+                "P1 #2: launching recovered revised `implement` MUST idempotently invalidate stale conflict verification!"
+            );
+        }
 
         // Prior P1 #5 PROVEN: Late grandchild C3 publishing against an OPEN parent (`ch-c2`) whose
         // `expected_head_sha` already moved ahead of C3's immutable `branch_point_sha` -> `Pending`!
