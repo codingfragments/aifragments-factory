@@ -210,7 +210,7 @@ stages:
         kind: harness
         board_column: implement
         persona: careful-implementer
-        max_retries: 2
+        max_retries: 6
         artifact_inputs: [conflict-report.md, original.diff, parent-merge.diff]
         memory:
           read:
@@ -224,7 +224,7 @@ stages:
         kind: harness
         board_column: verify
         persona: merge-verifier
-        max_retries: 2
+        max_retries: 6
         artifact_inputs: [conflict-report.md, original.diff, parent-merge.diff, resolved.diff]
         memory:
           read:
@@ -444,7 +444,7 @@ stages:
         kind: harness
         board_column: implement
         persona: careful-implementer
-        max_retries: 2
+        max_retries: 6
         artifact_inputs: [conflict-report.md, original.diff, parent-merge.diff]
         transitions:
           pass: merge_verify
@@ -453,7 +453,7 @@ stages:
         kind: harness
         board_column: verify
         persona: merge-verifier
-        max_retries: 2
+        max_retries: 6
         artifact_inputs: [conflict-report.md, original.diff, parent-merge.diff, resolved.diff]
         outputs: [merge-verify.md]
         transitions:

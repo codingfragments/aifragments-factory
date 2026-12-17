@@ -5996,6 +5996,8 @@ changes:
                 "verify_dir": null,
                 "verify_manifest_sha256": null,
                 "resolved_base_sha": head_a,
+                "resolved_head_sha": head_a,
+                "human_resolved": false,
                 "merge_verified": true,
                 "verified": true
             })
@@ -8069,7 +8071,7 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
         std::fs::write(first_wt.join("shared.txt"), "main-conflict\nchild-edit\n").unwrap();
         git(first_wt, &["add", "shared.txt"]);
         git(first_wt, &["commit", "-m", "resolved first repo"]);
-        let first_resolved_head = git(first_wt, &["rev-parse", "HEAD"]);
+        let first_resolved_head_v1 = git(first_wt, &["rev-parse", "HEAD"]);
 
         let finish_stage = |run_id: &str, stage_id: &str, ts: i64| {
             let s = state.store.lock().unwrap();
@@ -8136,10 +8138,132 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
             .into_iter()
             .find(|g| g.run_id == started.run_id)
             .unwrap();
+
+        // P0 #1 (Delayed second conflict during downstream `pr_signoff`!):
+        // Simulate Repo B re-running restack and encountering a conflict WHILE Repo A is waiting
+        // at `pr_signoff` -> MUST NOT insert a competing attempt or invalidate Repo A's gate!
+        {
+            let s = state.store.lock().unwrap();
+            let mut pr_b = s
+                .list_change_repo_prs(Some("ch-c2"))
+                .unwrap()
+                .into_iter()
+                .find(|p| p.repo_id == second_repo_id)
+                .unwrap();
+            pr_b.restack_state = RestackState::Pending;
+            s.upsert_change_repo_pr(&pr_b).unwrap();
+        }
+        let _ = watcher::reconcile_external_waits_and_restacks(&state)
+            .await
+            .unwrap();
+        assert_eq!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .list_stage_attempts(Some(&started.run_id))
+                .unwrap()
+                .into_iter()
+                .filter(
+                    |a| a.change_id.as_deref() == Some("ch-c2") && a.stage_id == "conflict_resolve"
+                )
+                .count(),
+            1,
+            "P0 #1: delayed second conflict during Repo A's downstream `pr_signoff` MUST defer without stealing latest attempt!"
+        );
+
+        // P1 #3 (Revised implementation inside conflict chain!):
+        // Resolve `pr_signoff` with `revise` -> invalidates `verified` & `resolved_head_sha`, then
+        // make a NEW commit in `first_wt`, complete `implement` -> MUST re-route through `merge_verify`!
         assert_eq!(
             app.clone()
                 .oneshot(
                     Request::post(format!("/api/gates/{}/resolve", c2_ps.id))
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"response":{"transition":"revise"}}"#))
+                        .unwrap()
+                )
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        {
+            let ctx_entry = state
+                .store
+                .lock()
+                .unwrap()
+                .list_task_memory_entries(&started.run_id, Some("ch-c2"))
+                .unwrap()
+                .into_iter()
+                .find(|e| e.mem_key == format!("conflict/repo/{first_repo_id}"))
+                .unwrap();
+            let ctx: factory_engine::ConflictRepoContext =
+                serde_json::from_str(&ctx_entry.content).unwrap();
+            assert!(!ctx.verified && ctx.resolved_head_sha.is_none());
+        }
+        std::fs::write(
+            first_wt.join("shared.txt"),
+            "main-conflict\nchild-edit-v2\n",
+        )
+        .unwrap();
+        git(first_wt, &["add", "shared.txt"]);
+        git(first_wt, &["commit", "-m", "revised conflict resolution"]);
+        let first_resolved_head = git(first_wt, &["rev-parse", "HEAD"]);
+        assert_ne!(first_resolved_head, first_resolved_head_v1);
+
+        let imp_rev = finish_stage(&started.run_id, "implement", t_ser + 6);
+        state
+            .engine
+            .advance_after_stage_completion(
+                &state.store,
+                &started.run_id,
+                &imp_rev,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let mv_rev = finish_stage(&started.run_id, "merge_verify", t_ser + 8);
+        state
+            .engine
+            .advance_after_stage_completion(
+                &state.store,
+                &started.run_id,
+                &mv_rev,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let tr_rev = finish_stage(&started.run_id, "test_review", t_ser + 10);
+        state
+            .engine
+            .advance_after_stage_completion(
+                &state.store,
+                &started.run_id,
+                &tr_rev,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let c2_ps2 = state
+            .store
+            .lock()
+            .unwrap()
+            .list_gates(true)
+            .unwrap()
+            .into_iter()
+            .find(|g| g.run_id == started.run_id)
+            .unwrap();
+        assert_eq!(
+            app.clone()
+                .oneshot(
+                    Request::post(format!("/api/gates/{}/resolve", c2_ps2.id))
                         .header("content-type", "application/json")
                         .body(Body::from(r#"{"response":{"transition":"approve"}}"#))
                         .unwrap()
@@ -8149,12 +8273,45 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                 .status(),
             StatusCode::OK
         );
-        let push_att_id = finish_stage(&started.run_id, "push_pr", t_ser + 6);
+        let push_att_id = finish_stage(&started.run_id, "push_pr", t_ser + 12);
         let push_arts = work_root
             .join("stages")
             .join(&push_att_id)
             .join("artifacts");
         std::fs::create_dir_all(&push_arts).unwrap();
+
+        // P1 #4 PROVEN: Passing conflict-bound `push_pr` with MISSING or EMPTY `pr-result.json` MUST FAIL CLOSED!
+        assert!(
+            state
+                .engine
+                .advance_after_stage_completion(
+                    &state.store,
+                    &started.run_id,
+                    &push_att_id,
+                    None,
+                    None,
+                    None
+                )
+                .await
+                .is_err(),
+            "P1 #4: missing pr-result.json on conflict-bound push_pr MUST fail closed!"
+        );
+        std::fs::write(push_arts.join("pr-result.json"), "[]").unwrap();
+        assert!(
+            state
+                .engine
+                .advance_after_stage_completion(
+                    &state.store,
+                    &started.run_id,
+                    &push_att_id,
+                    None,
+                    None,
+                    None
+                )
+                .await
+                .is_err(),
+            "P1 #4: empty pr-result.json on conflict-bound push_pr MUST fail closed!"
+        );
 
         // P1 #2 PROVEN: Publishing a MISMATCHED head_sha (different from verified `first_resolved_head`) MUST FAIL CLOSED!
         std::fs::write(
@@ -8239,6 +8396,256 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
             "P0 #2: clearing first repo conflict MUST immediately launch second repo's serialized conflict_resolve!"
         );
 
+        // Complete SECOND repository (`second_repo_id`) all the way through `push_pr -> pr_review_wait`!
+        let second_wt = if second_repo_id == repo_a_id {
+            &wt_a_child
+        } else {
+            &wt_b_child
+        };
+        git(second_wt, &["fetch", "origin"]);
+        git(second_wt, &["reset", "--hard", "origin/main"]);
+        std::fs::write(second_wt.join("shared.txt"), "main-conflict\nsecond-ok\n").unwrap();
+        git(second_wt, &["add", "shared.txt"]);
+        git(second_wt, &["commit", "-m", "resolved second repo"]);
+        let second_resolved_head = git(second_wt, &["rev-parse", "HEAD"]);
+
+        let b1 = finish_stage(&started.run_id, "conflict_resolve", t_ser + 20);
+        state
+            .engine
+            .advance_after_stage_completion(&state.store, &started.run_id, &b1, None, None, None)
+            .await
+            .unwrap();
+        let b2 = finish_stage(&started.run_id, "merge_verify", t_ser + 22);
+        state
+            .engine
+            .advance_after_stage_completion(&state.store, &started.run_id, &b2, None, None, None)
+            .await
+            .unwrap();
+        let b3 = finish_stage(&started.run_id, "test_review", t_ser + 24);
+        state
+            .engine
+            .advance_after_stage_completion(&state.store, &started.run_id, &b3, None, None, None)
+            .await
+            .unwrap();
+        let b_ps = state
+            .store
+            .lock()
+            .unwrap()
+            .list_gates(true)
+            .unwrap()
+            .into_iter()
+            .find(|g| g.run_id == started.run_id)
+            .unwrap();
+        assert_eq!(
+            app.clone()
+                .oneshot(
+                    Request::post(format!("/api/gates/{}/resolve", b_ps.id))
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"response":{"transition":"approve"}}"#))
+                        .unwrap()
+                )
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let b_push = finish_stage(&started.run_id, "push_pr", t_ser + 26);
+        let b_arts = work_root.join("stages").join(&b_push).join("artifacts");
+        std::fs::create_dir_all(&b_arts).unwrap();
+        // Prior P1 #3 PROVEN: Attempting to restore removed `parent_change_id: "ch-p1"` on first_repo_id MUST fail closed!
+        std::fs::write(
+            b_arts.join("pr-result.json"),
+            serde_json::json!([
+                {
+                    "repo_id": first_repo_id,
+                    "branch": "feat/c2",
+                    "base_branch": "main",
+                    "pr_number": 903,
+                    "head_sha": first_resolved_head,
+                    "parent_change_id": "ch-p1"
+                },
+                {
+                    "repo_id": second_repo_id,
+                    "branch": "feat/c2",
+                    "base_branch": "main",
+                    "pr_number": 904,
+                    "head_sha": second_resolved_head
+                }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        assert!(
+            state
+                .engine
+                .advance_after_stage_completion(
+                    &state.store,
+                    &started.run_id,
+                    &b_push,
+                    None,
+                    None,
+                    None
+                )
+                .await
+                .is_err(),
+            "restoring removed parent_change_id via pr-result.json on stacked Change MUST fail closed!"
+        );
+        // Valid publication clears Repo B -> BOTH repos Idle AND opens fresh `pr_review_wait`!
+        std::fs::write(
+            b_arts.join("pr-result.json"),
+            serde_json::json!([{
+                "repo_id": second_repo_id,
+                "branch": "feat/c2",
+                "base_branch": "main",
+                "pr_number": 904,
+                "head_sha": second_resolved_head
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        state
+            .engine
+            .advance_after_stage_completion(
+                &state.store,
+                &started.run_id,
+                &b_push,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .list_change_repo_prs(Some("ch-c2"))
+                .unwrap()
+                .iter()
+                .all(|p| p.restack_state == RestackState::Idle),
+            "both dual-repo conflicts MUST now be Idle!"
+        );
+        assert!(
+            !state
+                .store
+                .lock()
+                .unwrap()
+                .list_external_waits(Some(&started.run_id), true)
+                .unwrap()
+                .is_empty(),
+            "completing the last serialized conflict MUST open a fresh pr_review_wait!"
+        );
+
+        // Prior P1 #5 PROVEN: Late grandchild C3 publishing against an OPEN parent (`ch-c2`) whose
+        // `expected_head_sha` already moved ahead of C3's immutable `branch_point_sha` -> `Pending`!
+        {
+            let s = state.store.lock().unwrap();
+            s.upsert_change(&Change {
+                id: "ch-c3-late".into(),
+                run_id: started.run_id.clone(),
+                plan_id: "plan-dual".into(),
+                slug: "c3-late".into(),
+                title: "Late C3".into(),
+                target_repos: vec![first_repo_id.clone()],
+                depends_on: vec!["c2".into()],
+                acceptance_criteria: vec![],
+                workspace: RequirementWorkspace::new(
+                    wt_a_child.to_string_lossy(),
+                    vec![RepoWorktree {
+                        repo_id: first_repo_id.clone(),
+                        slug: "svc-a".into(),
+                        path: wt_a_child.to_string_lossy().into_owned(),
+                        branch: "feat/c3-late".into(),
+                        base_ref: "feat/c2".into(),
+                    }],
+                )
+                .unwrap(),
+                branch_strategy: BranchStrategy::Stacked,
+                status: ChangeStatus::Running,
+                current_stage: Some("push_pr".into()),
+                review_cycle_count: 0,
+                created_at_ms: t_ser + 30,
+                updated_at_ms: t_ser + 30,
+                merged_at_ms: None,
+            })
+            .unwrap();
+            // Coordinator seeded C3's branch point at C2's OLD head (`c2_a_head`, before C2 resolved!)
+            let seed =
+                serde_json::json!({ first_repo_id.clone(): ["ch-c2", c2_a_head] }).to_string();
+            s.upsert_task_memory_entry(&TaskMemoryEntry {
+                id: "tm-c3-seed".into(),
+                run_id: started.run_id.clone(),
+                change_id: Some("ch-c3-late".into()),
+                scope_kind: TaskMemoryScopeKind::Change,
+                mem_key: "stack/parent_links".into(),
+                revision: 1,
+                content_sha256: "d".repeat(64),
+                content: seed,
+                updated_at_ms: t_ser + 30,
+            })
+            .unwrap();
+            s.upsert_stage_attempt(&StageAttempt {
+                id: "att-c3-late-push".into(),
+                run_id: started.run_id.clone(),
+                change_id: Some("ch-c3-late".into()),
+                stage_id: "push_pr".into(),
+                stage_kind: StageKind::Harness,
+                board_column: SemanticBoardColumn::PrAndMerge,
+                stage_label: Some("Push PR".into()),
+                attempt_no: 1,
+                parent_attempt_id: None,
+                transition_reason: None,
+                node_id: Some(NodeId::local()),
+                persona_id: Some("release-operator".into()),
+                mux_handle: None,
+                last_event_offset: 0,
+                status: StageAttemptStatus::Succeeded,
+                verdict: Some(StageVerdict::Pass),
+                outcome_transition: Some("pass".into()),
+                started_at_ms: t_ser + 31,
+                ended_at_ms: Some(t_ser + 32),
+            })
+            .unwrap();
+        }
+        let c3l_arts = work_root.join("stages/att-c3-late-push/artifacts");
+        std::fs::create_dir_all(&c3l_arts).unwrap();
+        std::fs::write(
+            c3l_arts.join("pr-result.json"),
+            serde_json::json!([{
+                "repo_id": first_repo_id,
+                "branch": "feat/c3-late",
+                "base_branch": "feat/c2",
+                "pr_number": 909,
+                "head_sha": c2_a_head
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        state
+            .engine
+            .advance_after_stage_completion(
+                &state.store,
+                &started.run_id,
+                "att-c3-late-push",
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .list_change_repo_prs(Some("ch-c3-late"))
+                .unwrap()[0]
+                .restack_state,
+            RestackState::Pending,
+            "late grandchild publishing against an already-restacked OPEN parent MUST be marked RestackState::Pending!"
+        );
+
         // --- Test C (P1 #4): `ConflictPolicyMode::HumanGate` creates a real `WaitingForHuman` gate,
         //     and resolving `escalate_intervention` updates BOTH Change AND Run to `NeedsIntervention`! ---
         let hg_wf = r#"id: human-gate-conflict-v2
@@ -8299,18 +8706,35 @@ stages:
             .list_changes(Some(&hg_start.run_id), None)
             .unwrap()[0]
             .clone();
-        // Point hg_ch at `wt_b_child` (still un-rebased and conflicting against repo-b main!)
+        // Create a fresh conflicting worktree `wt_hg` on repo-b (independent of resolved `wt_b_child`)!
+        let wt_hg = tmp.join("wt-hg-conflict");
+        git(
+            &wt_b_main,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/hg-c",
+                wt_hg.to_str().unwrap(),
+                &p1_b_head,
+            ],
+        );
+        std::fs::write(wt_hg.join("shared.txt"), "hg-child-conflict\n").unwrap();
+        git(&wt_hg, &["add", "shared.txt"]);
+        git(&wt_hg, &["commit", "-m", "hg conflict"]);
+        git(&wt_hg, &["push", "-u", "origin", "feat/hg-c"]);
+        let hg_head = git(&wt_hg, &["rev-parse", "HEAD"]);
         {
             let s = state.store.lock().unwrap();
             let mut ch = hg_ch.clone();
             ch.target_repos = vec![repo_b_id.clone()];
             ch.workspace = RequirementWorkspace::new(
-                wt_b_child.to_string_lossy(),
+                wt_hg.to_string_lossy(),
                 vec![RepoWorktree {
                     repo_id: repo_b_id.clone(),
                     slug: "svc-b".into(),
-                    path: wt_b_child.to_string_lossy().into_owned(),
-                    branch: "feat/c2".into(),
+                    path: wt_hg.to_string_lossy().into_owned(),
+                    branch: "feat/hg-c".into(),
                     base_ref: "feat/p1".into(),
                 }],
             )
@@ -8323,13 +8747,13 @@ stages:
                 change_id: ch.id.clone(),
                 repo_id: repo_b_id.clone(),
                 repo_slug: "svc-b".into(),
-                branch: "feat/c2".into(),
+                branch: "feat/hg-c".into(),
                 base_branch: "feat/p1".into(),
                 merge_order: 0,
                 pr_number: Some(910),
                 pr_url: None,
-                expected_head_sha: Some(c2_b_head.clone()),
-                remote_head_sha: Some(c2_b_head.clone()),
+                expected_head_sha: Some(hg_head.clone()),
+                remote_head_sha: Some(hg_head),
                 pre_push_remote_sha: None,
                 pending_push_head_sha: None,
                 parent_change_id: None,

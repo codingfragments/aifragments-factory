@@ -29,8 +29,9 @@ pub use plan_v2::{
 };
 pub use restack::{
     ArtifactInputManifest, ConflictRepoContext, PinnedArtifactInputs, RestackOutcome,
-    materialize_resolved_diff_for_merge_verifier, restack_change_repo_pr,
-    verify_required_artifact_inputs, write_verified_artifact_inputs,
+    conflict_repo_id_from_attempt_chain, materialize_resolved_diff_for_merge_verifier,
+    materialize_resolved_diff_pinned, restack_change_repo_pr, verify_required_artifact_inputs,
+    write_verified_artifact_inputs,
 };
 pub use sensor::{
     SensorEvaluationOutcome, evaluate_poll_batch_in_store, poll_and_evaluate_external_wait,

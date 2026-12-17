@@ -28,7 +28,7 @@ use crate::plan_v2::{
 };
 use crate::restack::{
     ConflictRepoContext, RestackOutcome, build_conflict_entry_attempt_and_gate,
-    materialize_resolved_diff_for_merge_verifier, restack_change_repo_pr,
+    conflict_repo_id_from_attempt_chain, materialize_resolved_diff_pinned, restack_change_repo_pr,
     verify_required_artifact_inputs, write_verified_artifact_inputs,
 };
 use crate::sensor::{SensorEvaluationOutcome, poll_and_evaluate_external_wait};
@@ -1392,8 +1392,34 @@ impl FactoryEngine {
             .map(|s| s.require_human_confirm)
             .unwrap_or(false);
 
-        let target =
+        let mut target =
             resolve_attempt_v2_transition_target(store, &workflow, &run.id, &completed_attempt.id)?;
+
+        // P1 #3: When a revised `implement` completes inside an active conflict chain (after
+        // `test_review -> backtrack_implement` or `pr_signoff -> revise`), route the newly
+        // materialized commit back through `merge_verify` before allowing signoff & publication!
+        if completed_attempt.stage_id == "implement"
+            && completed_attempt.verdict == Some(StageVerdict::Pass)
+            && matches!(target, V2TransitionTarget::Stage(ref s) if s != "merge_verify")
+            && let Some(ref cid) = completed_attempt.change_id
+            && let Some(repo_id) =
+                conflict_repo_id_from_attempt_chain(prior_attempts, completed_attempt)
+            && find_stage_v2(&workflow, "merge_verify", true).is_ok()
+        {
+            let still_unverified_conflict = with_store(store, |s| {
+                let ctx_key = format!("conflict/repo/{repo_id}");
+                let has_unverified = s
+                    .list_task_memory_entries(&run.id, Some(cid))?
+                    .into_iter()
+                    .find(|e| e.mem_key == ctx_key)
+                    .and_then(|e| serde_json::from_str::<ConflictRepoContext>(&e.content).ok())
+                    .is_some_and(|c| !c.verified);
+                Ok(has_unverified)
+            })?;
+            if still_unverified_conflict {
+                target = V2TransitionTarget::Stage("merge_verify".into());
+            }
+        }
 
         match target {
             V2TransitionTarget::Completed => {
@@ -1922,6 +1948,7 @@ impl FactoryEngine {
                         && let Ok(mut ctx) =
                             serde_json::from_str::<ConflictRepoContext>(&entry.content)
                     {
+                        ctx.human_resolved = true;
                         ctx.merge_verified = true;
                         ctx.verified = true;
                         let json = serde_json::to_string(&ctx)?;
@@ -2378,6 +2405,21 @@ impl FactoryEngine {
                             )?;
                             Ok((persona, next_att))
                         })?;
+
+                        // P1 #3: Entering `implement` from a conflict chain (`pr_signoff -> revise`)
+                        // invalidates prior conflict verification & pinned `resolved_head_sha`!
+                        if next_stage.id == "implement"
+                            && let Some(ref cid) = gated_attempt.change_id
+                        {
+                            invalidate_conflict_verification_if_in_chain(
+                                store,
+                                run_id,
+                                cid,
+                                &prior_attempts,
+                                &gated_attempt,
+                                now_ms,
+                            )?;
+                        }
 
                         let prompt = build_v2_stage_prompt(
                             &requirement,
@@ -3145,11 +3187,12 @@ impl FactoryEngine {
                                         store, run_id, cid, now_ms,
                                     )
                                     .await;
-                                let _ = self
-                                    .advance_change_loop_after_merge(
-                                        store, run_id, &workflow, now_ms,
-                                    )
-                                    .await;
+                                // P1 #1: Propagate scheduling errors so `execute_merge` intent is
+                                // NEVER deleted if post-merge fan-out fails!
+                                self.advance_change_loop_after_merge(
+                                    store, run_id, &workflow, now_ms,
+                                )
+                                .await?;
                                 clear_intent = true;
                             }
                             MergeCompletionCheck::NeedsHumanConfirm {
@@ -3708,6 +3751,21 @@ impl FactoryEngine {
                     )?;
                     Ok((persona, next_att))
                 })?;
+
+                // P1 #3: Entering `implement` from a conflict chain (`test_review -> backtrack_implement`)
+                // invalidates prior conflict verification & pinned `resolved_head_sha`!
+                if next_stage.id == "implement"
+                    && let Some(cid) = change_id
+                {
+                    invalidate_conflict_verification_if_in_chain(
+                        store,
+                        &run.id,
+                        cid,
+                        prior_attempts,
+                        parent_attempt,
+                        now_ms,
+                    )?;
+                }
 
                 let prompt = build_v2_stage_prompt(requirement, &next_stage.id, Some(reason));
                 let (launched, _) = self
@@ -5298,21 +5356,51 @@ impl FactoryEngine {
         }
 
         // 2. Ingest `pr-result.json` on Change-scoped stages (e.g. `push_pr`):
-        //    - P1 #7: Preserve already-`Merged` sibling PRs untouched!
-        //    - P1 #7: Derive authoritative `merge_order` from `topology.yaml`!
-        //    - P0 #1: Preserve seeded `parent_change_id` / `branch_point_sha` from worktree creation!
+        //    - P1 #4: For a passing conflict-bound `push_pr`, FAIL CLOSED if `pr-result.json` is
+        //      missing, unreadable, truncated, empty, or omits/fails to clear the bound repository!
+        let mut required_conflict_clear_repo: Option<String> = None;
+        if completed_attempt.stage_id == "push_pr"
+            && completed_attempt.verdict == Some(StageVerdict::Pass)
+            && let Some(ref cid) = completed_attempt.change_id
+        {
+            required_conflict_clear_repo = with_store(store, |s| {
+                let prior = s.list_stage_attempts(Some(&run.id))?;
+                let Some(repo_id) = conflict_repo_id_from_attempt_chain(&prior, completed_attempt)
+                else {
+                    return Ok(None);
+                };
+                let ctx_key = format!("conflict/repo/{repo_id}");
+                let has_conflict = s
+                    .list_task_memory_entries(&run.id, Some(cid))?
+                    .iter()
+                    .any(|e| e.mem_key == ctx_key)
+                    || s.list_change_repo_prs(Some(cid))?
+                        .iter()
+                        .any(|p| p.repo_id == repo_id && p.restack_state == RestackState::Conflict);
+                Ok(if has_conflict { Some(repo_id) } else { None })
+            })?;
+        }
+
+        let mut cleared_required_conflict = false;
         if let Some(ref cid) = completed_attempt.change_id
             && self
                 .transport
                 .path_exists(&artifacts_root.join("pr-result.json"))
                 .await
                 .unwrap_or(false)
-            && let Ok(Some((bytes, truncated))) = self
+        {
+            let (bytes, truncated) = self
                 .transport
                 .read_bounded_contained_file(&artifacts_root, "pr-result.json", 256 * 1024)
-                .await
-            && !truncated
-        {
+                .await?
+                .ok_or_else(|| {
+                    EngineError::InvalidState("pr-result.json disappeared during read".into())
+                })?;
+            if truncated {
+                return Err(EngineError::InvalidState(
+                    "pr-result.json exceeded maximum size (256 KiB)".into(),
+                ));
+            }
             #[derive(serde::Deserialize)]
             #[serde(untagged)]
             enum PrResultFile {
@@ -5458,13 +5546,19 @@ impl FactoryEngine {
                         && let Some(ref cctx) = conflict_ctx_opt
                         && cctx.verified
                     {
-                        if let Some(ref verified_head) = cctx.resolved_head_sha
-                            && *verified_head != entry.head_sha
-                        {
-                            return Err(EngineError::InvalidState(format!(
-                                "pr-result.json head_sha `{}` does not match verified conflict resolution head `{verified_head}`",
-                                entry.head_sha
-                            )));
+                        if !cctx.human_resolved {
+                            let Some(ref verified_head) = cctx.resolved_head_sha else {
+                                return Err(EngineError::InvalidState(format!(
+                                    "conflict context for repo `{}` missing required verified `resolved_head_sha`",
+                                    repo.id
+                                )));
+                            };
+                            if verified_head.trim().is_empty() || *verified_head != entry.head_sha {
+                                return Err(EngineError::InvalidState(format!(
+                                    "pr-result.json head_sha `{}` does not match verified conflict resolution head `{verified_head}`",
+                                    entry.head_sha
+                                )));
+                            }
                         }
                         next_restack = RestackState::Idle;
                         effective_base_branch = cctx.new_base_branch.clone();
@@ -5563,6 +5657,16 @@ impl FactoryEngine {
                     }
                 }
 
+                // P1 #4: Fail closed if conflict-bound `push_pr` omitted or failed to clear its bound repo!
+                if let Some(ref req_repo) = required_conflict_clear_repo {
+                    if !cleared_conflict_repos.contains(req_repo) {
+                        return Err(EngineError::InvalidState(format!(
+                            "conflict-bound push_pr did not publish verified result for bound repo `{req_repo}`"
+                        )));
+                    }
+                    cleared_required_conflict = true;
+                }
+
                 // P0 #2: If we just cleared a conflicted repository, check whether ANY other
                 // serialized repository conflict (`conflict/repo/<other_repo>`) is still queued
                 // on this Change and atomically dispatch its resolver/gate next!
@@ -5637,10 +5741,20 @@ impl FactoryEngine {
                 Ok(())
             })?;
         }
+        // P1 #4: Fail closed if conflict-bound `push_pr` had NO `pr-result.json` file at all!
+        if let Some(ref req_repo) = required_conflict_clear_repo
+            && !cleared_required_conflict
+        {
+            return Err(EngineError::InvalidState(format!(
+                "conflict-bound push_pr missing pr-result.json for bound repo `{req_repo}`"
+            )));
+        }
 
-        // 3. P0 #4 & P1 #6: Resolve exact repo_id from the immutable attempt chain (ZERO mutable `active_repo`!),
-        //    materialize `resolved.diff` from THAT repo's worktree, and store `verify_manifest_sha256` per-repo!
-        if completed_attempt.stage_id == "conflict_resolve"
+        // 3. P1 #2 & P1 #3: Resolve BOTH immutable commit OIDs BEFORE diffing via
+        //    `materialize_resolved_diff_pinned` on `conflict_resolve` OR revised `implement`!
+        if (completed_attempt.stage_id == "conflict_resolve"
+            || completed_attempt.stage_id == "implement")
+            && completed_attempt.verdict == Some(StageVerdict::Pass)
             && let Some(ref cid) = completed_attempt.change_id
         {
             let maybe_ctx = with_store(store, |s| {
@@ -5658,6 +5772,9 @@ impl FactoryEngine {
                 else {
                     return Ok(None);
                 };
+                if completed_attempt.stage_id == "implement" && ctx.verified {
+                    return Ok(None);
+                }
                 let repo_wt = s
                     .list_changes(Some(&run.id), None)?
                     .into_iter()
@@ -5676,42 +5793,22 @@ impl FactoryEngine {
                     .work_root
                     .join("stages")
                     .join(format!("verify-{cid}-{}-{now_ms}", ctx.repo_id));
-                let pinned = materialize_resolved_diff_for_merge_verifier(
-                    self.transport.as_ref(),
-                    Path::new(&repo_wt_path),
-                    &ctx.new_base_ref,
-                    Path::new(&ctx.conflict_dir),
-                    &ctx.manifest_sha256,
-                    &verifier_dir,
-                )
-                .await?;
-                let resolved_base_oid = self
-                    .transport
-                    .exec(
-                        &["git".into(), "rev-parse".into(), ctx.new_base_ref.clone()],
-                        Some(Path::new(&repo_wt_path)),
-                        std::time::Duration::from_secs(15),
+                let (pinned, resolved_base_oid, resolved_head_oid) =
+                    materialize_resolved_diff_pinned(
+                        self.transport.as_ref(),
+                        Path::new(&repo_wt_path),
+                        &ctx.new_base_ref,
+                        Path::new(&ctx.conflict_dir),
+                        &ctx.manifest_sha256,
+                        &verifier_dir,
                     )
-                    .await
-                    .ok()
-                    .filter(|o| o.exit_code == 0)
-                    .map(|o| o.stdout.trim().to_string());
-                // P1 #2: Pin the exact resolved commit SHA whose `resolved.diff` is being verified!
-                let resolved_head_oid = self
-                    .transport
-                    .exec(
-                        &["git".into(), "rev-parse".into(), "HEAD".into()],
-                        Some(Path::new(&repo_wt_path)),
-                        std::time::Duration::from_secs(15),
-                    )
-                    .await
-                    .ok()
-                    .filter(|o| o.exit_code == 0)
-                    .map(|o| o.stdout.trim().to_string());
+                    .await?;
                 ctx.verify_dir = Some(verifier_dir.to_string_lossy().into_owned());
                 ctx.verify_manifest_sha256 = Some(pinned.manifest_sha256);
-                ctx.resolved_base_sha = resolved_base_oid;
-                ctx.resolved_head_sha = resolved_head_oid;
+                ctx.resolved_base_sha = Some(resolved_base_oid);
+                ctx.resolved_head_sha = Some(resolved_head_oid);
+                ctx.merge_verified = false;
+                ctx.verified = false;
                 let updated_json = serde_json::to_string(&ctx)?;
                 with_store(store, |s| {
                     s.upsert_task_memory_entry(&TaskMemoryEntry {
@@ -5792,31 +5889,46 @@ impl FactoryEngine {
     }
 }
 
-/// Walk `attempt` and its `parent_attempt_id` ancestors to extract the immutable repository ID
-/// bound at conflict entry (`transition_reason = "restack_conflict:<repo_id>"` — P0 #4).
-fn conflict_repo_id_from_attempt_chain(
+/// Invalidate conflict verification flags and `resolved_head_sha` when a conflict-bound chain
+/// enters `implement` (via `test_review -> backtrack_implement` or `pr_signoff -> revise`) so
+/// revised commits MUST re-verify through `merge_verify` before publication (P1 #3).
+fn invalidate_conflict_verification_if_in_chain(
+    store: &Mutex<FactoryStore>,
+    run_id: &str,
+    change_id: &str,
     prior_attempts: &[StageAttempt],
-    attempt: &StageAttempt,
-) -> Option<String> {
-    let mut cur: Option<&StageAttempt> = Some(attempt);
-    let mut depth = 0usize;
-    while let Some(a) = cur {
-        if let Some(ref reason) = a.transition_reason
-            && let Some(repo_id) = reason.strip_prefix("restack_conflict:")
-            && !repo_id.is_empty()
+    parent_attempt: &StageAttempt,
+    now_ms: i64,
+) -> EngineResult<()> {
+    let Some(repo_id) = conflict_repo_id_from_attempt_chain(prior_attempts, parent_attempt) else {
+        return Ok(());
+    };
+    with_store(store, |s| {
+        let ctx_key = format!("conflict/repo/{repo_id}");
+        if let Some(entry) = s
+            .list_task_memory_entries(run_id, Some(change_id))?
+            .into_iter()
+            .find(|e| e.mem_key == ctx_key)
+            && let Ok(mut ctx) = serde_json::from_str::<ConflictRepoContext>(&entry.content)
         {
-            return Some(repo_id.to_string());
+            ctx.merge_verified = false;
+            ctx.verified = false;
+            ctx.resolved_head_sha = None;
+            let json = serde_json::to_string(&ctx)?;
+            s.upsert_task_memory_entry(&TaskMemoryEntry {
+                id: format!("tm-cctx-{change_id}-{repo_id}"),
+                run_id: run_id.to_string(),
+                change_id: Some(change_id.to_string()),
+                scope_kind: TaskMemoryScopeKind::Change,
+                mem_key: ctx_key,
+                revision: entry.revision.saturating_add(1),
+                content_sha256: factory_memory::sha256_hex(json.as_bytes()),
+                content: json,
+                updated_at_ms: now_ms,
+            })?;
         }
-        depth += 1;
-        if depth > 32 {
-            break;
-        }
-        cur = a
-            .parent_attempt_id
-            .as_deref()
-            .and_then(|pid| prior_attempts.iter().find(|p| p.id == pid));
-    }
-    None
+        Ok(())
+    })
 }
 
 enum MergeCompletionCheck {

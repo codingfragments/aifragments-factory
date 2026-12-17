@@ -45,8 +45,39 @@ pub struct ConflictRepoContext {
     /// Exact worktree HEAD commit SHA whose `resolved.diff` was verified by `merge_verify` (P1 #2).
     #[serde(default)]
     pub resolved_head_sha: Option<String>,
+    /// True ONLY when resolved explicitly via `conflict_human_gate` (`resolved_repush`);
+    /// harness-resolved conflicts ALWAYS require an exact verified `resolved_head_sha` (P1 #2).
+    #[serde(default)]
+    pub human_resolved: bool,
     pub merge_verified: bool,
     pub verified: bool,
+}
+
+/// Walk `attempt` and its `parent_attempt_id` ancestors to extract the immutable repository ID
+/// bound at conflict entry (`transition_reason = "restack_conflict:<repo_id>"` — P0 #1).
+pub fn conflict_repo_id_from_attempt_chain(
+    prior_attempts: &[StageAttempt],
+    attempt: &StageAttempt,
+) -> Option<String> {
+    let mut cur: Option<&StageAttempt> = Some(attempt);
+    let mut depth = 0usize;
+    while let Some(a) = cur {
+        if let Some(ref reason) = a.transition_reason
+            && let Some(repo_id) = reason.strip_prefix("restack_conflict:")
+            && !repo_id.is_empty()
+        {
+            return Some(repo_id.to_string());
+        }
+        depth += 1;
+        if depth > 64 {
+            break;
+        }
+        cur = a
+            .parent_attempt_id
+            .as_deref()
+            .and_then(|pid| prior_attempts.iter().find(|p| p.id == pid));
+    }
+    None
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,16 +151,16 @@ pub async fn write_verified_artifact_inputs(
 }
 
 /// Materialize `resolved.diff` alongside existing conflict inputs (`conflict-report.md`, `original.diff`,
-/// `parent-merge.diff`) after `conflict_resolve` finishes so `merge-verifier` receives the complete,
-/// hash-pinned 4-file set (P1 #13).
-pub async fn materialize_resolved_diff_for_merge_verifier(
+/// `parent-merge.diff`) using IMMUTABLE pre-resolved `(base_oid, head_oid)` commit SHAs so a moving
+/// worktree can NEVER produce a diff for one commit and record another (P1 #2 & P1 #13).
+pub async fn materialize_resolved_diff_pinned(
     transport: &dyn NodeTransport,
     worktree_path: &Path,
     new_base_ref: &str,
     prior_conflict_stage_dir: &Path,
     prior_manifest_sha256: &str,
     verifier_stage_dir: &Path,
-) -> EngineResult<PinnedArtifactInputs> {
+) -> EngineResult<(PinnedArtifactInputs, String, String)> {
     let prior = verify_required_artifact_inputs(
         transport,
         prior_conflict_stage_dir,
@@ -141,13 +172,22 @@ pub async fn materialize_resolved_diff_for_merge_verifier(
         ],
     )
     .await?;
+    // Resolve BOTH immutable commit OIDs BEFORE generating the diff (fail closed on error)!
+    let base_oid = git_rev_parse(transport, worktree_path, new_base_ref).await?;
+    let head_oid = git_rev_parse(transport, worktree_path, "HEAD").await?;
+    if base_oid.trim().is_empty() || head_oid.trim().is_empty() {
+        return Err(EngineError::GitFailed {
+            repo: worktree_path.to_string_lossy().into_owned(),
+            message: "empty base or HEAD commit OID when materializing resolved.diff".into(),
+        });
+    }
     let resolved_diff = run_git_raw_bytes(
         transport,
         worktree_path,
-        &["diff", &format!("{new_base_ref}..HEAD")],
+        &["diff", &format!("{base_oid}..{head_oid}")],
     )
     .await?;
-    write_verified_artifact_inputs(
+    let pinned = write_verified_artifact_inputs(
         transport,
         verifier_stage_dir,
         &[
@@ -157,7 +197,28 @@ pub async fn materialize_resolved_diff_for_merge_verifier(
             ("resolved.diff", &resolved_diff),
         ],
     )
-    .await
+    .await?;
+    Ok((pinned, base_oid, head_oid))
+}
+
+pub async fn materialize_resolved_diff_for_merge_verifier(
+    transport: &dyn NodeTransport,
+    worktree_path: &Path,
+    new_base_ref: &str,
+    prior_conflict_stage_dir: &Path,
+    prior_manifest_sha256: &str,
+    verifier_stage_dir: &Path,
+) -> EngineResult<PinnedArtifactInputs> {
+    let (pinned, _, _) = materialize_resolved_diff_pinned(
+        transport,
+        worktree_path,
+        new_base_ref,
+        prior_conflict_stage_dir,
+        prior_manifest_sha256,
+        verifier_stage_dir,
+    )
+    .await?;
+    Ok(pinned)
 }
 
 /// Fail-closed verification that `manifest.json` matches the caller-pinned `expected_manifest_sha256`
@@ -693,6 +754,7 @@ fn commit_conflict_entry_atomic(
         verify_manifest_sha256: None,
         resolved_base_sha: None,
         resolved_head_sha: None,
+        human_resolved: false,
         merge_verified: false,
         verified: false,
     };
@@ -718,24 +780,33 @@ fn commit_conflict_entry_atomic(
         && let Ok(wf) = parse_and_validate_workflow_v2(&run.workflow_yaml)
     {
         let prior = s.list_stage_attempts(Some(&pr.run_id))?;
-        // P0 #2: Serialize concurrent repository conflicts per Change! If another repository's
-        // conflict chain is already active (Queued / Running / WaitingForHuman) on this Change,
-        // persist this repository's ConflictRepoContext without inserting a competing attempt!
-        let has_active_conflict_chain = prior.iter().any(|a| {
-            a.change_id.as_deref() == Some(pr.change_id.as_str())
-                && matches!(
-                    a.status,
-                    StageAttemptStatus::Queued
-                        | StageAttemptStatus::Running
-                        | StageAttemptStatus::WaitingForHuman
-                )
-                && (a.stage_id == "conflict_resolve"
-                    || a.stage_id == "merge_verify"
-                    || a.stage_id == "conflict_human_gate"
-                    || a.transition_reason
-                        .as_deref()
-                        .is_some_and(|r| r.starts_with("restack_conflict:")))
-        });
+        // P0 #1: Serialize concurrent AND delayed repository conflicts per Change by walking the
+        // FULL attempt ancestry (`conflict_repo_id_from_attempt_chain`) AND checking completed-but-
+        // unconsumed conflict attempts so a delayed conflict on Repo B NEVER invalidates Repo A's
+        // downstream `test_review` / `pr_signoff` / `push_pr` chain!
+        let mut has_active_conflict_chain = false;
+        for a in &prior {
+            if a.change_id.as_deref() != Some(pr.change_id.as_str()) {
+                continue;
+            }
+            let in_conflict_chain = conflict_repo_id_from_attempt_chain(&prior, a).is_some()
+                || a.stage_id == "conflict_resolve"
+                || a.stage_id == "merge_verify"
+                || a.stage_id == "conflict_human_gate";
+            if !in_conflict_chain {
+                continue;
+            }
+            let still_live = matches!(
+                a.status,
+                StageAttemptStatus::Queued
+                    | StageAttemptStatus::Running
+                    | StageAttemptStatus::WaitingForHuman
+            ) || s.is_attempt_current_and_unconsumed(&pr.run_id, &a.id)?;
+            if still_live {
+                has_active_conflict_chain = true;
+                break;
+            }
+        }
         if has_active_conflict_chain {
             deferred_behind_active = true;
         } else {
