@@ -263,6 +263,24 @@ fn failed_bind_does_not_mutate_existing_queued_launch_intent_in_live_db() {
             ended_at_ms: None,
         };
         store
+            .upsert_persona(&ResolvedPersona {
+                id: "staff-engineer".into(),
+                name: "Staff Engineer".into(),
+                role: "Test".into(),
+                system_instructions: String::new(),
+                models: vec![ModelSpec {
+                    provider: "anthropic".into(),
+                    id: "claude-sonnet-4-6".into(),
+                    thinking: ThinkingLevel::Medium,
+                }],
+                max_transient_errors_before_failover: 2,
+                stage_budget_cap_usd: None,
+                skills: vec![],
+                extensions: vec![],
+                mcp_allowlist: McpAllowlist::default(),
+            })
+            .unwrap();
+        store
             .persist_launch_intent(&proj, &repo, &req, &run, &att)
             .unwrap();
     }

@@ -1,0 +1,1699 @@
+[
+  {
+    "id": "feature-sdlc-v2",
+    "version": 2,
+    "workflow_family": "feature-sdlc",
+    "description": "Enqueue, discover, discuss, plan 1..N Changes, PR review/merge loop, and closing docs.",
+    "memory_defaults": {
+      "task_max_bytes": 8192
+    },
+    "delivery": {
+      "branch_strategy": "rebase_on_main",
+      "on_plan_invalidated": "escalate_human",
+      "max_plan_revisions": 3,
+      "stacked": {
+        "start_next_after": "push_pr",
+        "restack_timing": "on_parent_merge",
+        "retarget_base": true,
+        "push_mode": "force_with_lease_expected_sha"
+      },
+      "rebase_on_main": {
+        "auto_rebase_before_pr": true,
+        "auto_rebase_on_main_drift": "on_merge"
+      },
+      "conflict_policy": {
+        "mode": "harness_resolve",
+        "resolver_persona": "careful-implementer",
+        "verifier_persona": "merge-verifier",
+        "require_test_review": true
+      },
+      "merge_mode": "squash"
+    },
+    "task_memory": {
+      "initiative": [
+        {
+          "key": "discovery_notes",
+          "file": "discovery.md"
+        },
+        {
+          "key": "decisions",
+          "file": "decisions.md"
+        },
+        {
+          "key": "plan_spec",
+          "file": "plan.yaml"
+        }
+      ],
+      "change": [
+        {
+          "key": "impl_notes",
+          "file": "impl-notes.md"
+        },
+        {
+          "key": "review_comments",
+          "file": "review-comments.json"
+        },
+        {
+          "key": "conflict_summary",
+          "file": "conflict-summary.md"
+        }
+      ]
+    },
+    "stages": [
+      {
+        "id": "enqueue",
+        "label": "Triage & Enqueue",
+        "kind": "human",
+        "board_column": "intake",
+        "persona": null,
+        "prompt": "Confirm target repos, priority, and delivery overrides before spending tokens.",
+        "max_retries": null,
+        "max_cycles": 1,
+        "interactive_tools": [],
+        "checks": [],
+        "outputs": [],
+        "artifact_inputs": [],
+        "review_artifacts": [],
+        "allow_plan_edit": false,
+        "require_human_confirm": false,
+        "memory": null,
+        "sensor": null,
+        "source": null,
+        "execution": null,
+        "stages": [],
+        "transitions": {
+          "cancel": "$cancelled",
+          "start": "discover"
+        }
+      },
+      {
+        "id": "discover",
+        "label": "Codebase Discovery",
+        "kind": "harness",
+        "board_column": "discover",
+        "persona": "staff-explorer",
+        "prompt": null,
+        "max_retries": 2,
+        "max_cycles": null,
+        "interactive_tools": [],
+        "checks": [],
+        "outputs": [
+          "discovery.md"
+        ],
+        "artifact_inputs": [],
+        "review_artifacts": [],
+        "allow_plan_edit": false,
+        "require_human_confirm": false,
+        "memory": {
+          "read": [
+            {
+              "scope": "global",
+              "keys": [],
+              "max_bytes": 8192
+            },
+            {
+              "scope": "project",
+              "keys": [],
+              "max_bytes": 16384
+            },
+            {
+              "scope": "repository",
+              "keys": [],
+              "max_bytes": 12288
+            },
+            {
+              "scope": "workflow_type",
+              "keys": [],
+              "max_bytes": 6144
+            },
+            {
+              "scope": "persona",
+              "keys": [],
+              "max_bytes": 6144
+            }
+          ],
+          "write": [
+            "task.initiative.discovery_notes"
+          ],
+          "propose_promotions": [],
+          "in_repo_memory_editable": false
+        },
+        "sensor": null,
+        "source": null,
+        "execution": null,
+        "stages": [],
+        "transitions": {
+          "pass": "discuss"
+        }
+      },
+      {
+        "id": "discuss",
+        "label": "Architecture Discussion",
+        "kind": "harness",
+        "board_column": "discover",
+        "persona": "staff-architect",
+        "prompt": null,
+        "max_retries": 3,
+        "max_cycles": null,
+        "interactive_tools": [
+          "ask",
+          "brief",
+          "grill"
+        ],
+        "checks": [],
+        "outputs": [
+          "decisions.md"
+        ],
+        "artifact_inputs": [],
+        "review_artifacts": [],
+        "allow_plan_edit": false,
+        "require_human_confirm": false,
+        "memory": {
+          "read": [
+            {
+              "scope": "project",
+              "keys": [],
+              "max_bytes": 16384
+            },
+            {
+              "scope": "repository",
+              "keys": [],
+              "max_bytes": 8192
+            },
+            {
+              "scope": "task",
+              "keys": [
+                "initiative.discovery_notes"
+              ],
+              "max_bytes": 8192
+            }
+          ],
+          "write": [
+            "task.initiative.decisions"
+          ],
+          "propose_promotions": [],
+          "in_repo_memory_editable": false
+        },
+        "sensor": null,
+        "source": null,
+        "execution": null,
+        "stages": [],
+        "transitions": {
+          "pass": "plan",
+          "re_discover": "discover"
+        }
+      },
+      {
+        "id": "plan",
+        "label": "Multi-Change Planning",
+        "kind": "harness",
+        "board_column": "plan",
+        "persona": "staff-architect",
+        "prompt": null,
+        "max_retries": 4,
+        "max_cycles": null,
+        "interactive_tools": [],
+        "checks": [],
+        "outputs": [
+          "plan.md",
+          "plan.yaml"
+        ],
+        "artifact_inputs": [],
+        "review_artifacts": [],
+        "allow_plan_edit": false,
+        "require_human_confirm": false,
+        "memory": {
+          "read": [
+            {
+              "scope": "global",
+              "keys": [],
+              "max_bytes": 8192
+            },
+            {
+              "scope": "project",
+              "keys": [],
+              "max_bytes": 16384
+            },
+            {
+              "scope": "repository",
+              "keys": [],
+              "max_bytes": 12288
+            },
+            {
+              "scope": "workflow_type",
+              "keys": [],
+              "max_bytes": 6144
+            },
+            {
+              "scope": "task",
+              "keys": [
+                "initiative.discovery_notes",
+                "initiative.decisions"
+              ],
+              "max_bytes": 12288
+            }
+          ],
+          "write": [
+            "task.initiative.plan_spec"
+          ],
+          "propose_promotions": [],
+          "in_repo_memory_editable": false
+        },
+        "sensor": null,
+        "source": null,
+        "execution": null,
+        "stages": [],
+        "transitions": {
+          "pass": "plan_signoff"
+        }
+      },
+      {
+        "id": "plan_signoff",
+        "label": "Plan Sign-Off",
+        "kind": "human",
+        "board_column": "plan",
+        "persona": null,
+        "prompt": null,
+        "max_retries": null,
+        "max_cycles": 4,
+        "interactive_tools": [],
+        "checks": [],
+        "outputs": [],
+        "artifact_inputs": [],
+        "review_artifacts": [
+          "plan.md",
+          "plan.yaml"
+        ],
+        "allow_plan_edit": true,
+        "require_human_confirm": false,
+        "memory": null,
+        "sensor": null,
+        "source": null,
+        "execution": null,
+        "stages": [],
+        "transitions": {
+          "approve": "execute_changes",
+          "back_to_discuss": "discuss",
+          "cancel": "$cancelled",
+          "revise": "plan"
+        }
+      },
+      {
+        "id": "execute_changes",
+        "label": "Change Delivery Loop",
+        "kind": "change_loop",
+        "board_column": "implement",
+        "persona": null,
+        "prompt": null,
+        "max_retries": null,
+        "max_cycles": null,
+        "interactive_tools": [],
+        "checks": [],
+        "outputs": [],
+        "artifact_inputs": [],
+        "review_artifacts": [],
+        "allow_plan_edit": false,
+        "require_human_confirm": false,
+        "memory": null,
+        "sensor": null,
+        "source": "plan.yaml#changes",
+        "execution": "sequential",
+        "stages": [
+          {
+            "id": "implement",
+            "label": "Implement Change",
+            "kind": "harness",
+            "board_column": "implement",
+            "persona": "careful-implementer",
+            "prompt": null,
+            "max_retries": 4,
+            "max_cycles": null,
+            "interactive_tools": [],
+            "checks": [],
+            "outputs": [],
+            "artifact_inputs": [],
+            "review_artifacts": [],
+            "allow_plan_edit": false,
+            "require_human_confirm": false,
+            "memory": {
+              "read": [
+                {
+                  "scope": "global",
+                  "keys": [],
+                  "max_bytes": 6144
+                },
+                {
+                  "scope": "project",
+                  "keys": [],
+                  "max_bytes": 12288
+                },
+                {
+                  "scope": "repository",
+                  "keys": [],
+                  "max_bytes": 12288
+                },
+                {
+                  "scope": "persona",
+                  "keys": [],
+                  "max_bytes": 6144
+                },
+                {
+                  "scope": "task",
+                  "keys": [
+                    "initiative.plan_spec",
+                    "change.review_comments"
+                  ],
+                  "max_bytes": 12288
+                }
+              ],
+              "write": [
+                "task.change.impl_notes"
+              ],
+              "propose_promotions": [],
+              "in_repo_memory_editable": true
+            },
+            "sensor": null,
+            "source": null,
+            "execution": null,
+            "stages": [],
+            "transitions": {
+              "pass": "test_review",
+              "plan_broken": "$replan"
+            }
+          },
+          {
+            "id": "test_review",
+            "label": "Test, Review & Arch Check",
+            "kind": "harness",
+            "board_column": "verify",
+            "persona": "adversarial-reviewer",
+            "prompt": null,
+            "max_retries": 4,
+            "max_cycles": null,
+            "interactive_tools": [],
+            "checks": [
+              "tests",
+              "cross-arch",
+              "living-docs"
+            ],
+            "outputs": [
+              "test-report.json",
+              "review.md",
+              "arch-check.json",
+              "docs-diff.md"
+            ],
+            "artifact_inputs": [],
+            "review_artifacts": [],
+            "allow_plan_edit": false,
+            "require_human_confirm": false,
+            "memory": null,
+            "sensor": null,
+            "source": null,
+            "execution": null,
+            "stages": [],
+            "transitions": {
+              "backtrack_implement": "implement",
+              "backtrack_plan": "$replan",
+              "pass": "pr_signoff"
+            }
+          },
+          {
+            "id": "pr_signoff",
+            "label": "Pre-PR Sign-Off",
+            "kind": "human",
+            "board_column": "pr_and_merge",
+            "persona": null,
+            "prompt": null,
+            "max_retries": null,
+            "max_cycles": 5,
+            "interactive_tools": [],
+            "checks": [],
+            "outputs": [],
+            "artifact_inputs": [],
+            "review_artifacts": [
+              "review.md",
+              "engine-arch-check.json",
+              "docs-diff.md"
+            ],
+            "allow_plan_edit": false,
+            "require_human_confirm": false,
+            "memory": null,
+            "sensor": null,
+            "source": null,
+            "execution": null,
+            "stages": [],
+            "transitions": {
+              "approve": "push_pr",
+              "revise": "implement"
+            }
+          },
+          {
+            "id": "push_pr",
+            "label": "Push & Open/Update PR",
+            "kind": "harness",
+            "board_column": "pr_and_merge",
+            "persona": "release-operator",
+            "prompt": null,
+            "max_retries": 3,
+            "max_cycles": null,
+            "interactive_tools": [],
+            "checks": [],
+            "outputs": [
+              "pr-result.json"
+            ],
+            "artifact_inputs": [],
+            "review_artifacts": [],
+            "allow_plan_edit": false,
+            "require_human_confirm": false,
+            "memory": null,
+            "sensor": null,
+            "source": null,
+            "execution": null,
+            "stages": [],
+            "transitions": {
+              "pass": "pr_review_wait"
+            }
+          },
+          {
+            "id": "pr_review_wait",
+            "label": "PR Awaiting Review",
+            "kind": "wait",
+            "board_column": "pr_and_merge",
+            "persona": null,
+            "prompt": null,
+            "max_retries": null,
+            "max_cycles": 5,
+            "interactive_tools": [],
+            "checks": [],
+            "outputs": [],
+            "artifact_inputs": [],
+            "review_artifacts": [],
+            "allow_plan_edit": false,
+            "require_human_confirm": false,
+            "memory": null,
+            "sensor": {
+              "plugin": "pr-sensor",
+              "poll_interval_secs": 90,
+              "config": {}
+            },
+            "source": null,
+            "execution": null,
+            "stages": [],
+            "transitions": {
+              "approved_and_green": "merge",
+              "changes_requested": "implement",
+              "ci_failed": "implement",
+              "closed_without_merge": "$needs_intervention",
+              "merged_externally": "$change_done",
+              "restack_conflict": "conflict_resolve",
+              "review_comment": "implement"
+            }
+          },
+          {
+            "id": "merge",
+            "label": "Automated Merge",
+            "kind": "harness",
+            "board_column": "pr_and_merge",
+            "persona": "release-operator",
+            "prompt": null,
+            "max_retries": 2,
+            "max_cycles": null,
+            "interactive_tools": [],
+            "checks": [],
+            "outputs": [
+              "merge-result.json"
+            ],
+            "artifact_inputs": [],
+            "review_artifacts": [],
+            "allow_plan_edit": false,
+            "require_human_confirm": true,
+            "memory": {
+              "read": [
+                {
+                  "scope": "repository",
+                  "keys": [],
+                  "max_bytes": 6144
+                },
+                {
+                  "scope": "persona",
+                  "keys": [],
+                  "max_bytes": 4096
+                },
+                {
+                  "scope": "task",
+                  "keys": [
+                    "initiative.plan_spec"
+                  ],
+                  "max_bytes": 8192
+                }
+              ],
+              "write": [],
+              "propose_promotions": [],
+              "in_repo_memory_editable": false
+            },
+            "sensor": null,
+            "source": null,
+            "execution": null,
+            "stages": [],
+            "transitions": {
+              "conflict": "conflict_resolve",
+              "pass": "$change_done"
+            }
+          },
+          {
+            "id": "conflict_resolve",
+            "label": "Resolve Rebase Conflict",
+            "kind": "harness",
+            "board_column": "implement",
+            "persona": "careful-implementer",
+            "prompt": null,
+            "max_retries": 6,
+            "max_cycles": null,
+            "interactive_tools": [],
+            "checks": [],
+            "outputs": [
+              "conflict-resolution.md"
+            ],
+            "artifact_inputs": [
+              "conflict-report.md",
+              "original.diff",
+              "parent-merge.diff"
+            ],
+            "review_artifacts": [],
+            "allow_plan_edit": false,
+            "require_human_confirm": false,
+            "memory": {
+              "read": [
+                {
+                  "scope": "repository",
+                  "keys": [],
+                  "max_bytes": 8192
+                },
+                {
+                  "scope": "task",
+                  "keys": [
+                    "initiative.plan_spec",
+                    "change.conflict_summary"
+                  ],
+                  "max_bytes": 12288
+                }
+              ],
+              "write": [],
+              "propose_promotions": [],
+              "in_repo_memory_editable": false
+            },
+            "sensor": null,
+            "source": null,
+            "execution": null,
+            "stages": [],
+            "transitions": {
+              "pass": "merge_verify"
+            }
+          },
+          {
+            "id": "merge_verify",
+            "label": "Verify Conflict Resolution",
+            "kind": "harness",
+            "board_column": "verify",
+            "persona": "merge-verifier",
+            "prompt": null,
+            "max_retries": 6,
+            "max_cycles": null,
+            "interactive_tools": [],
+            "checks": [],
+            "outputs": [
+              "merge-verify.md"
+            ],
+            "artifact_inputs": [
+              "conflict-report.md",
+              "original.diff",
+              "parent-merge.diff",
+              "resolved.diff"
+            ],
+            "review_artifacts": [],
+            "allow_plan_edit": false,
+            "require_human_confirm": false,
+            "memory": {
+              "read": [
+                {
+                  "scope": "repository",
+                  "keys": [],
+                  "max_bytes": 8192
+                },
+                {
+                  "scope": "persona",
+                  "keys": [],
+                  "max_bytes": 6144
+                },
+                {
+                  "scope": "task",
+                  "keys": [
+                    "initiative.plan_spec",
+                    "change.conflict_summary"
+                  ],
+                  "max_bytes": 12288
+                }
+              ],
+              "write": [],
+              "propose_promotions": [],
+              "in_repo_memory_editable": false
+            },
+            "sensor": null,
+            "source": null,
+            "execution": null,
+            "stages": [],
+            "transitions": {
+              "fail": "conflict_resolve",
+              "pass": "test_review"
+            }
+          }
+        ],
+        "transitions": {
+          "all_merged": "doc",
+          "plan_invalidated": "plan"
+        }
+      },
+      {
+        "id": "doc",
+        "label": "Closing Docs & Memory",
+        "kind": "harness",
+        "board_column": "done",
+        "persona": "docs-curator",
+        "prompt": null,
+        "max_retries": 2,
+        "max_cycles": null,
+        "interactive_tools": [],
+        "checks": [],
+        "outputs": [
+          "docs-summary.md",
+          "memory-proposals.json"
+        ],
+        "artifact_inputs": [],
+        "review_artifacts": [],
+        "allow_plan_edit": false,
+        "require_human_confirm": false,
+        "memory": {
+          "read": [
+            {
+              "scope": "project",
+              "keys": [],
+              "max_bytes": 16384
+            },
+            {
+              "scope": "repository",
+              "keys": [],
+              "max_bytes": 12288
+            },
+            {
+              "scope": "task",
+              "keys": [
+                "initiative.plan_spec",
+                "initiative.decisions"
+              ],
+              "max_bytes": 12288
+            }
+          ],
+          "write": [],
+          "propose_promotions": [
+            "project",
+            "repository",
+            "workflow_type",
+            "persona"
+          ],
+          "in_repo_memory_editable": false
+        },
+        "sensor": null,
+        "source": null,
+        "execution": null,
+        "stages": [],
+        "transitions": {
+          "pass": "$completed"
+        }
+      }
+    ]
+  },
+  {
+    "id": "bugfix-fast-v2",
+    "version": 2,
+    "workflow_family": "bugfix-fast",
+    "description": "Fast reproduction, fix, test/review, and PR review/merge loop (implicit singleton Change).",
+    "memory_defaults": {
+      "task_max_bytes": 8192
+    },
+    "delivery": {
+      "branch_strategy": "rebase_on_main",
+      "on_plan_invalidated": "escalate_human",
+      "max_plan_revisions": 3,
+      "stacked": {
+        "start_next_after": "push_pr",
+        "restack_timing": "on_parent_merge",
+        "retarget_base": true,
+        "push_mode": "force_with_lease_expected_sha"
+      },
+      "rebase_on_main": {
+        "auto_rebase_before_pr": true,
+        "auto_rebase_on_main_drift": "on_merge"
+      },
+      "conflict_policy": {
+        "mode": "harness_resolve",
+        "resolver_persona": "careful-implementer",
+        "verifier_persona": "merge-verifier",
+        "require_test_review": true
+      },
+      "merge_mode": "squash"
+    },
+    "task_memory": {
+      "initiative": [],
+      "change": []
+    },
+    "stages": [
+      {
+        "id": "reproduce",
+        "label": "Reproduce Bug",
+        "kind": "harness",
+        "board_column": "discover",
+        "persona": "staff-explorer",
+        "prompt": null,
+        "max_retries": 2,
+        "max_cycles": null,
+        "interactive_tools": [],
+        "checks": [],
+        "outputs": [
+          "repro.md"
+        ],
+        "artifact_inputs": [],
+        "review_artifacts": [],
+        "allow_plan_edit": false,
+        "require_human_confirm": false,
+        "memory": null,
+        "sensor": null,
+        "source": null,
+        "execution": null,
+        "stages": [],
+        "transitions": {
+          "pass": "implement"
+        }
+      },
+      {
+        "id": "implement",
+        "label": "Fix & Regression Test",
+        "kind": "harness",
+        "board_column": "implement",
+        "persona": "careful-implementer",
+        "prompt": null,
+        "max_retries": 4,
+        "max_cycles": null,
+        "interactive_tools": [],
+        "checks": [],
+        "outputs": [],
+        "artifact_inputs": [],
+        "review_artifacts": [],
+        "allow_plan_edit": false,
+        "require_human_confirm": false,
+        "memory": null,
+        "sensor": null,
+        "source": null,
+        "execution": null,
+        "stages": [],
+        "transitions": {
+          "pass": "test_review"
+        }
+      },
+      {
+        "id": "test_review",
+        "label": "Verify Fix",
+        "kind": "harness",
+        "board_column": "verify",
+        "persona": "adversarial-reviewer",
+        "prompt": null,
+        "max_retries": 3,
+        "max_cycles": null,
+        "interactive_tools": [],
+        "checks": [
+          "tests",
+          "cross-arch"
+        ],
+        "outputs": [
+          "test-report.json",
+          "review.md"
+        ],
+        "artifact_inputs": [],
+        "review_artifacts": [],
+        "allow_plan_edit": false,
+        "require_human_confirm": false,
+        "memory": null,
+        "sensor": null,
+        "source": null,
+        "execution": null,
+        "stages": [],
+        "transitions": {
+          "backtrack_implement": "implement",
+          "pass": "push_pr"
+        }
+      },
+      {
+        "id": "push_pr",
+        "label": "Push & Open PR",
+        "kind": "harness",
+        "board_column": "pr_and_merge",
+        "persona": "release-operator",
+        "prompt": null,
+        "max_retries": 2,
+        "max_cycles": null,
+        "interactive_tools": [],
+        "checks": [],
+        "outputs": [
+          "pr-result.json"
+        ],
+        "artifact_inputs": [],
+        "review_artifacts": [],
+        "allow_plan_edit": false,
+        "require_human_confirm": false,
+        "memory": null,
+        "sensor": null,
+        "source": null,
+        "execution": null,
+        "stages": [],
+        "transitions": {
+          "pass": "pr_review_wait"
+        }
+      },
+      {
+        "id": "pr_review_wait",
+        "label": "PR Awaiting Review",
+        "kind": "wait",
+        "board_column": "pr_and_merge",
+        "persona": null,
+        "prompt": null,
+        "max_retries": null,
+        "max_cycles": 5,
+        "interactive_tools": [],
+        "checks": [],
+        "outputs": [],
+        "artifact_inputs": [],
+        "review_artifacts": [],
+        "allow_plan_edit": false,
+        "require_human_confirm": false,
+        "memory": null,
+        "sensor": {
+          "plugin": "pr-sensor",
+          "poll_interval_secs": 90,
+          "config": {}
+        },
+        "source": null,
+        "execution": null,
+        "stages": [],
+        "transitions": {
+          "approved_and_green": "merge",
+          "changes_requested": "implement",
+          "ci_failed": "implement",
+          "closed_without_merge": "$needs_intervention",
+          "merged_externally": "$completed",
+          "review_comment": "implement"
+        }
+      },
+      {
+        "id": "merge",
+        "label": "Merge PR",
+        "kind": "harness",
+        "board_column": "pr_and_merge",
+        "persona": "release-operator",
+        "prompt": null,
+        "max_retries": 2,
+        "max_cycles": null,
+        "interactive_tools": [],
+        "checks": [],
+        "outputs": [
+          "merge-result.json"
+        ],
+        "artifact_inputs": [],
+        "review_artifacts": [],
+        "allow_plan_edit": false,
+        "require_human_confirm": true,
+        "memory": null,
+        "sensor": null,
+        "source": null,
+        "execution": null,
+        "stages": [],
+        "transitions": {
+          "conflict": "implement",
+          "pass": "$completed"
+        }
+      }
+    ]
+  },
+  {
+    "id": "refactor-stacked-v2",
+    "version": 2,
+    "workflow_family": "refactor-stacked",
+    "description": "Stacked multi-PR refactor with strict Cross-Architecture enforcement.",
+    "memory_defaults": {
+      "task_max_bytes": 8192
+    },
+    "delivery": {
+      "branch_strategy": "stacked",
+      "on_plan_invalidated": "auto_replan_v2",
+      "max_plan_revisions": 3,
+      "stacked": {
+        "start_next_after": "push_pr",
+        "restack_timing": "on_parent_merge",
+        "retarget_base": true,
+        "push_mode": "force_with_lease_expected_sha"
+      },
+      "rebase_on_main": {
+        "auto_rebase_before_pr": true,
+        "auto_rebase_on_main_drift": "on_merge"
+      },
+      "conflict_policy": {
+        "mode": "harness_resolve",
+        "resolver_persona": "careful-implementer",
+        "verifier_persona": "merge-verifier",
+        "require_test_review": true
+      },
+      "merge_mode": "squash"
+    },
+    "task_memory": {
+      "initiative": [],
+      "change": []
+    },
+    "stages": [
+      {
+        "id": "discover",
+        "label": "Refactor Discovery",
+        "kind": "harness",
+        "board_column": "discover",
+        "persona": "staff-explorer",
+        "prompt": null,
+        "max_retries": 2,
+        "max_cycles": null,
+        "interactive_tools": [],
+        "checks": [],
+        "outputs": [
+          "discovery.md"
+        ],
+        "artifact_inputs": [],
+        "review_artifacts": [],
+        "allow_plan_edit": false,
+        "require_human_confirm": false,
+        "memory": null,
+        "sensor": null,
+        "source": null,
+        "execution": null,
+        "stages": [],
+        "transitions": {
+          "pass": "plan"
+        }
+      },
+      {
+        "id": "plan",
+        "label": "Stacked Refactor Plan",
+        "kind": "harness",
+        "board_column": "plan",
+        "persona": "staff-architect",
+        "prompt": null,
+        "max_retries": 4,
+        "max_cycles": null,
+        "interactive_tools": [],
+        "checks": [],
+        "outputs": [
+          "plan.md",
+          "plan.yaml"
+        ],
+        "artifact_inputs": [],
+        "review_artifacts": [],
+        "allow_plan_edit": false,
+        "require_human_confirm": false,
+        "memory": null,
+        "sensor": null,
+        "source": null,
+        "execution": null,
+        "stages": [],
+        "transitions": {
+          "pass": "plan_signoff"
+        }
+      },
+      {
+        "id": "plan_signoff",
+        "label": "Plan Sign-Off",
+        "kind": "human",
+        "board_column": "plan",
+        "persona": null,
+        "prompt": null,
+        "max_retries": null,
+        "max_cycles": 4,
+        "interactive_tools": [],
+        "checks": [],
+        "outputs": [],
+        "artifact_inputs": [],
+        "review_artifacts": [
+          "plan.md",
+          "plan.yaml"
+        ],
+        "allow_plan_edit": true,
+        "require_human_confirm": false,
+        "memory": null,
+        "sensor": null,
+        "source": null,
+        "execution": null,
+        "stages": [],
+        "transitions": {
+          "approve": "execute_changes",
+          "cancel": "$cancelled",
+          "revise": "plan"
+        }
+      },
+      {
+        "id": "execute_changes",
+        "label": "Stacked Changes",
+        "kind": "change_loop",
+        "board_column": "implement",
+        "persona": null,
+        "prompt": null,
+        "max_retries": null,
+        "max_cycles": null,
+        "interactive_tools": [],
+        "checks": [],
+        "outputs": [],
+        "artifact_inputs": [],
+        "review_artifacts": [],
+        "allow_plan_edit": false,
+        "require_human_confirm": false,
+        "memory": null,
+        "sensor": null,
+        "source": "plan.yaml#changes",
+        "execution": "sequential",
+        "stages": [
+          {
+            "id": "implement",
+            "label": "Implement Stacked Change",
+            "kind": "harness",
+            "board_column": "implement",
+            "persona": "careful-implementer",
+            "prompt": null,
+            "max_retries": 4,
+            "max_cycles": null,
+            "interactive_tools": [],
+            "checks": [],
+            "outputs": [],
+            "artifact_inputs": [],
+            "review_artifacts": [],
+            "allow_plan_edit": false,
+            "require_human_confirm": false,
+            "memory": null,
+            "sensor": null,
+            "source": null,
+            "execution": null,
+            "stages": [],
+            "transitions": {
+              "pass": "test_review",
+              "plan_broken": "$replan"
+            }
+          },
+          {
+            "id": "test_review",
+            "label": "Verify & Strict Cross-Arch",
+            "kind": "harness",
+            "board_column": "verify",
+            "persona": "adversarial-reviewer",
+            "prompt": null,
+            "max_retries": 4,
+            "max_cycles": null,
+            "interactive_tools": [],
+            "checks": [
+              "tests",
+              "cross-arch",
+              "living-docs"
+            ],
+            "outputs": [
+              "test-report.json",
+              "review.md",
+              "arch-check.json"
+            ],
+            "artifact_inputs": [],
+            "review_artifacts": [],
+            "allow_plan_edit": false,
+            "require_human_confirm": false,
+            "memory": null,
+            "sensor": null,
+            "source": null,
+            "execution": null,
+            "stages": [],
+            "transitions": {
+              "backtrack_implement": "implement",
+              "backtrack_plan": "$replan",
+              "pass": "pr_signoff"
+            }
+          },
+          {
+            "id": "pr_signoff",
+            "label": "Pre-PR Sign-Off",
+            "kind": "human",
+            "board_column": "pr_and_merge",
+            "persona": null,
+            "prompt": null,
+            "max_retries": null,
+            "max_cycles": 5,
+            "interactive_tools": [],
+            "checks": [],
+            "outputs": [],
+            "artifact_inputs": [],
+            "review_artifacts": [
+              "review.md",
+              "engine-arch-check.json",
+              "merge-verify.md"
+            ],
+            "allow_plan_edit": false,
+            "require_human_confirm": false,
+            "memory": null,
+            "sensor": null,
+            "source": null,
+            "execution": null,
+            "stages": [],
+            "transitions": {
+              "approve": "push_pr",
+              "revise": "implement"
+            }
+          },
+          {
+            "id": "push_pr",
+            "label": "Push Stacked PR",
+            "kind": "harness",
+            "board_column": "pr_and_merge",
+            "persona": "release-operator",
+            "prompt": null,
+            "max_retries": 3,
+            "max_cycles": null,
+            "interactive_tools": [],
+            "checks": [],
+            "outputs": [
+              "pr-result.json"
+            ],
+            "artifact_inputs": [],
+            "review_artifacts": [],
+            "allow_plan_edit": false,
+            "require_human_confirm": false,
+            "memory": null,
+            "sensor": null,
+            "source": null,
+            "execution": null,
+            "stages": [],
+            "transitions": {
+              "pass": "pr_review_wait"
+            }
+          },
+          {
+            "id": "pr_review_wait",
+            "label": "PR Awaiting Review",
+            "kind": "wait",
+            "board_column": "pr_and_merge",
+            "persona": null,
+            "prompt": null,
+            "max_retries": null,
+            "max_cycles": 5,
+            "interactive_tools": [],
+            "checks": [],
+            "outputs": [],
+            "artifact_inputs": [],
+            "review_artifacts": [],
+            "allow_plan_edit": false,
+            "require_human_confirm": false,
+            "memory": null,
+            "sensor": {
+              "plugin": "pr-sensor",
+              "poll_interval_secs": 90,
+              "config": {}
+            },
+            "source": null,
+            "execution": null,
+            "stages": [],
+            "transitions": {
+              "approved_and_green": "merge",
+              "changes_requested": "implement",
+              "ci_failed": "implement",
+              "closed_without_merge": "$needs_intervention",
+              "merged_externally": "$change_done",
+              "restack_conflict": "conflict_resolve",
+              "review_comment": "implement"
+            }
+          },
+          {
+            "id": "merge",
+            "label": "Merge Eligible PR",
+            "kind": "harness",
+            "board_column": "pr_and_merge",
+            "persona": "release-operator",
+            "prompt": null,
+            "max_retries": 2,
+            "max_cycles": null,
+            "interactive_tools": [],
+            "checks": [],
+            "outputs": [
+              "merge-result.json"
+            ],
+            "artifact_inputs": [],
+            "review_artifacts": [],
+            "allow_plan_edit": false,
+            "require_human_confirm": true,
+            "memory": null,
+            "sensor": null,
+            "source": null,
+            "execution": null,
+            "stages": [],
+            "transitions": {
+              "conflict": "conflict_resolve",
+              "pass": "$change_done"
+            }
+          },
+          {
+            "id": "conflict_resolve",
+            "label": "Resolve Restack Conflict",
+            "kind": "harness",
+            "board_column": "implement",
+            "persona": "careful-implementer",
+            "prompt": null,
+            "max_retries": 6,
+            "max_cycles": null,
+            "interactive_tools": [],
+            "checks": [],
+            "outputs": [],
+            "artifact_inputs": [
+              "conflict-report.md",
+              "original.diff",
+              "parent-merge.diff"
+            ],
+            "review_artifacts": [],
+            "allow_plan_edit": false,
+            "require_human_confirm": false,
+            "memory": null,
+            "sensor": null,
+            "source": null,
+            "execution": null,
+            "stages": [],
+            "transitions": {
+              "pass": "merge_verify"
+            }
+          },
+          {
+            "id": "merge_verify",
+            "label": "Verify Conflict Resolution",
+            "kind": "harness",
+            "board_column": "verify",
+            "persona": "merge-verifier",
+            "prompt": null,
+            "max_retries": 6,
+            "max_cycles": null,
+            "interactive_tools": [],
+            "checks": [],
+            "outputs": [
+              "merge-verify.md"
+            ],
+            "artifact_inputs": [
+              "conflict-report.md",
+              "original.diff",
+              "parent-merge.diff",
+              "resolved.diff"
+            ],
+            "review_artifacts": [],
+            "allow_plan_edit": false,
+            "require_human_confirm": false,
+            "memory": null,
+            "sensor": null,
+            "source": null,
+            "execution": null,
+            "stages": [],
+            "transitions": {
+              "fail": "conflict_resolve",
+              "pass": "test_review"
+            }
+          }
+        ],
+        "transitions": {
+          "all_merged": "doc",
+          "plan_invalidated": "plan"
+        }
+      },
+      {
+        "id": "doc",
+        "label": "Closing Docs & Memory",
+        "kind": "harness",
+        "board_column": "done",
+        "persona": "docs-curator",
+        "prompt": null,
+        "max_retries": 2,
+        "max_cycles": null,
+        "interactive_tools": [],
+        "checks": [],
+        "outputs": [
+          "docs-summary.md",
+          "memory-proposals.json"
+        ],
+        "artifact_inputs": [],
+        "review_artifacts": [],
+        "allow_plan_edit": false,
+        "require_human_confirm": false,
+        "memory": null,
+        "sensor": null,
+        "source": null,
+        "execution": null,
+        "stages": [],
+        "transitions": {
+          "pass": "$completed"
+        }
+      }
+    ]
+  },
+  {
+    "id": "research-spike-v2",
+    "version": 2,
+    "workflow_family": "research-spike",
+    "description": "Exploration, interactive briefing, and ADR/memory distillation (zero PRs).",
+    "memory_defaults": {
+      "task_max_bytes": 8192
+    },
+    "delivery": {
+      "branch_strategy": "rebase_on_main",
+      "on_plan_invalidated": "escalate_human",
+      "max_plan_revisions": 3,
+      "stacked": {
+        "start_next_after": "push_pr",
+        "restack_timing": "on_parent_merge",
+        "retarget_base": true,
+        "push_mode": "force_with_lease_expected_sha"
+      },
+      "rebase_on_main": {
+        "auto_rebase_before_pr": true,
+        "auto_rebase_on_main_drift": "on_merge"
+      },
+      "conflict_policy": {
+        "mode": "harness_resolve",
+        "resolver_persona": "careful-implementer",
+        "verifier_persona": "merge-verifier",
+        "require_test_review": true
+      },
+      "merge_mode": "squash"
+    },
+    "task_memory": {
+      "initiative": [],
+      "change": []
+    },
+    "stages": [
+      {
+        "id": "discover",
+        "label": "Explore & Prototype",
+        "kind": "harness",
+        "board_column": "discover",
+        "persona": "staff-explorer",
+        "prompt": null,
+        "max_retries": 2,
+        "max_cycles": null,
+        "interactive_tools": [],
+        "checks": [],
+        "outputs": [
+          "discovery.md"
+        ],
+        "artifact_inputs": [],
+        "review_artifacts": [],
+        "allow_plan_edit": false,
+        "require_human_confirm": false,
+        "memory": null,
+        "sensor": null,
+        "source": null,
+        "execution": null,
+        "stages": [],
+        "transitions": {
+          "pass": "discuss"
+        }
+      },
+      {
+        "id": "discuss",
+        "label": "Interactive Briefing & Grill",
+        "kind": "harness",
+        "board_column": "discover",
+        "persona": "staff-architect",
+        "prompt": null,
+        "max_retries": 3,
+        "max_cycles": null,
+        "interactive_tools": [
+          "ask",
+          "brief",
+          "grill"
+        ],
+        "checks": [],
+        "outputs": [
+          "decisions.md"
+        ],
+        "artifact_inputs": [],
+        "review_artifacts": [],
+        "allow_plan_edit": false,
+        "require_human_confirm": false,
+        "memory": null,
+        "sensor": null,
+        "source": null,
+        "execution": null,
+        "stages": [],
+        "transitions": {
+          "pass": "brief_signoff",
+          "re_discover": "discover"
+        }
+      },
+      {
+        "id": "brief_signoff",
+        "label": "Spike Sign-Off",
+        "kind": "human",
+        "board_column": "plan",
+        "persona": null,
+        "prompt": null,
+        "max_retries": null,
+        "max_cycles": 3,
+        "interactive_tools": [],
+        "checks": [],
+        "outputs": [],
+        "artifact_inputs": [],
+        "review_artifacts": [
+          "discovery.md",
+          "decisions.md"
+        ],
+        "allow_plan_edit": false,
+        "require_human_confirm": false,
+        "memory": null,
+        "sensor": null,
+        "source": null,
+        "execution": null,
+        "stages": [],
+        "transitions": {
+          "approve": "doc",
+          "cancel": "$cancelled",
+          "revise": "discuss"
+        }
+      },
+      {
+        "id": "doc",
+        "label": "Distill ADR & Memory",
+        "kind": "harness",
+        "board_column": "done",
+        "persona": "docs-curator",
+        "prompt": null,
+        "max_retries": 2,
+        "max_cycles": null,
+        "interactive_tools": [],
+        "checks": [],
+        "outputs": [
+          "docs-summary.md",
+          "memory-proposals.json"
+        ],
+        "artifact_inputs": [],
+        "review_artifacts": [],
+        "allow_plan_edit": false,
+        "require_human_confirm": false,
+        "memory": null,
+        "sensor": null,
+        "source": null,
+        "execution": null,
+        "stages": [],
+        "transitions": {
+          "pass": "$completed"
+        }
+      }
+    ]
+  },
+  {
+    "id": "doc-sync-v2",
+    "version": 2,
+    "workflow_family": "doc-sync",
+    "description": "Documentation audit and docs-only PR loop (implicit singleton Change).",
+    "memory_defaults": {
+      "task_max_bytes": 8192
+    },
+    "delivery": {
+      "branch_strategy": "rebase_on_main",
+      "on_plan_invalidated": "escalate_human",
+      "max_plan_revisions": 3,
+      "stacked": {
+        "start_next_after": "push_pr",
+        "restack_timing": "on_parent_merge",
+        "retarget_base": true,
+        "push_mode": "force_with_lease_expected_sha"
+      },
+      "rebase_on_main": {
+        "auto_rebase_before_pr": true,
+        "auto_rebase_on_main_drift": "on_merge"
+      },
+      "conflict_policy": {
+        "mode": "harness_resolve",
+        "resolver_persona": "careful-implementer",
+        "verifier_persona": "merge-verifier",
+        "require_test_review": true
+      },
+      "merge_mode": "squash"
+    },
+    "task_memory": {
+      "initiative": [],
+      "change": []
+    },
+    "stages": [
+      {
+        "id": "discover",
+        "label": "Audit Stale Docs",
+        "kind": "harness",
+        "board_column": "discover",
+        "persona": "staff-explorer",
+        "prompt": null,
+        "max_retries": 2,
+        "max_cycles": null,
+        "interactive_tools": [],
+        "checks": [],
+        "outputs": [
+          "discovery.md"
+        ],
+        "artifact_inputs": [],
+        "review_artifacts": [],
+        "allow_plan_edit": false,
+        "require_human_confirm": false,
+        "memory": null,
+        "sensor": null,
+        "source": null,
+        "execution": null,
+        "stages": [],
+        "transitions": {
+          "pass": "doc"
+        }
+      },
+      {
+        "id": "doc",
+        "label": "Draft Documentation Updates",
+        "kind": "harness",
+        "board_column": "implement",
+        "persona": "docs-curator",
+        "prompt": null,
+        "max_retries": 3,
+        "max_cycles": null,
+        "interactive_tools": [],
+        "checks": [],
+        "outputs": [
+          "docs-diff.md"
+        ],
+        "artifact_inputs": [],
+        "review_artifacts": [],
+        "allow_plan_edit": false,
+        "require_human_confirm": false,
+        "memory": null,
+        "sensor": null,
+        "source": null,
+        "execution": null,
+        "stages": [],
+        "transitions": {
+          "pass": "pr_signoff"
+        }
+      },
+      {
+        "id": "pr_signoff",
+        "label": "Docs Sign-Off",
+        "kind": "human",
+        "board_column": "pr_and_merge",
+        "persona": null,
+        "prompt": null,
+        "max_retries": null,
+        "max_cycles": 3,
+        "interactive_tools": [],
+        "checks": [],
+        "outputs": [],
+        "artifact_inputs": [],
+        "review_artifacts": [
+          "docs-diff.md"
+        ],
+        "allow_plan_edit": false,
+        "require_human_confirm": false,
+        "memory": null,
+        "sensor": null,
+        "source": null,
+        "execution": null,
+        "stages": [],
+        "transitions": {
+          "approve": "push_pr",
+          "cancel": "$cancelled",
+          "revise": "doc"
+        }
+      },
+      {
+        "id": "push_pr",
+        "label": "Open Docs PR",
+        "kind": "harness",
+        "board_column": "pr_and_merge",
+        "persona": "release-operator",
+        "prompt": null,
+        "max_retries": 2,
+        "max_cycles": null,
+        "interactive_tools": [],
+        "checks": [],
+        "outputs": [
+          "pr-result.json"
+        ],
+        "artifact_inputs": [],
+        "review_artifacts": [],
+        "allow_plan_edit": false,
+        "require_human_confirm": false,
+        "memory": null,
+        "sensor": null,
+        "source": null,
+        "execution": null,
+        "stages": [],
+        "transitions": {
+          "pass": "pr_review_wait"
+        }
+      },
+      {
+        "id": "pr_review_wait",
+        "label": "Docs PR Awaiting Review",
+        "kind": "wait",
+        "board_column": "pr_and_merge",
+        "persona": null,
+        "prompt": null,
+        "max_retries": null,
+        "max_cycles": 5,
+        "interactive_tools": [],
+        "checks": [],
+        "outputs": [],
+        "artifact_inputs": [],
+        "review_artifacts": [],
+        "allow_plan_edit": false,
+        "require_human_confirm": false,
+        "memory": null,
+        "sensor": {
+          "plugin": "pr-sensor",
+          "poll_interval_secs": 90,
+          "config": {}
+        },
+        "source": null,
+        "execution": null,
+        "stages": [],
+        "transitions": {
+          "changes_requested": "doc",
+          "ci_failed": "doc",
+          "closed_without_merge": "$needs_intervention",
+          "merged_externally": "$completed",
+          "review_comment": "doc"
+        }
+      }
+    ]
+  }
+]

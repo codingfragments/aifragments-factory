@@ -1262,52 +1262,54 @@ impl FactoryEngine {
             }
         };
 
+        let singleton_plan_and_change = singleton_change_id.as_ref().map(|cid| {
+            let plan_id = format!("plan-{}", Uuid::new_v4().simple());
+            let plan = Plan {
+                id: plan_id.clone(),
+                run_id: run_id.clone(),
+                version: 1,
+                implicit: true,
+                status: PlanStatus::Active,
+                summary: requirement.title.clone(),
+                plan_yaml: format!(
+                    "plan_version: 1\nsummary: {:?}\nchanges:\n  - id: default\n    title: {:?}\n    target_repos: {:?}\n",
+                    requirement.title, requirement.title, input.target_repo_ids
+                ),
+                delivery_override_json: None,
+                created_at_ms: now_ms,
+                approved_at_ms: Some(now_ms),
+            };
+            let change = Change {
+                id: cid.clone(),
+                run_id: run_id.clone(),
+                plan_id,
+                slug: "default".into(),
+                title: requirement.title.clone(),
+                target_repos: input.target_repo_ids.clone(),
+                depends_on: vec![],
+                acceptance_criteria: vec![],
+                workspace: workspace.clone(),
+                branch_strategy: workflow.delivery.branch_strategy,
+                status: ChangeStatus::Running,
+                current_stage: Some(first_stage.id.clone()),
+                review_cycle_count: 0,
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+                merged_at_ms: None,
+            };
+            (plan, change)
+        });
+
         with_store(store, |s| {
-            s.upsert_requirement(&requirement)?;
-            s.upsert_run(&run)?;
-            if let Some(ref cid) = singleton_change_id {
-                let plan_id = format!("plan-{}", Uuid::new_v4().simple());
-                s.upsert_plan(&Plan {
-                    id: plan_id.clone(),
-                    run_id: run_id.clone(),
-                    version: 1,
-                    implicit: true,
-                    status: PlanStatus::Active,
-                    summary: requirement.title.clone(),
-                    plan_yaml: format!(
-                        "plan_version: 1\nsummary: {:?}\nchanges:\n  - id: default\n    title: {:?}\n    target_repos: {:?}\n",
-                        requirement.title, requirement.title, input.target_repo_ids
-                    ),
-                    delivery_override_json: None,
-                    created_at_ms: now_ms,
-                    approved_at_ms: Some(now_ms),
-                })?;
-                s.upsert_change(&Change {
-                    id: cid.clone(),
-                    run_id: run_id.clone(),
-                    plan_id,
-                    slug: "default".into(),
-                    title: requirement.title.clone(),
-                    target_repos: input.target_repo_ids.clone(),
-                    depends_on: vec![],
-                    acceptance_criteria: vec![],
-                    workspace: workspace.clone(),
-                    branch_strategy: workflow.delivery.branch_strategy,
-                    status: ChangeStatus::Running,
-                    current_stage: Some(first_stage.id.clone()),
-                    review_cycle_count: 0,
-                    created_at_ms: now_ms,
-                    updated_at_ms: now_ms,
-                    merged_at_ms: None,
-                })?;
-            }
-            if let Some(ref gate) = maybe_gate {
-                s.open_human_stage_and_gate_atomic(&attempt, gate, now_ms)?;
-            } else if let Some(ref wait) = maybe_wait {
-                s.open_wait_stage_and_external_wait_atomic(&attempt, wait, now_ms)?;
-            } else {
-                s.upsert_stage_attempt(&attempt)?;
-            }
+            s.persist_requirement_start_v2_atomic(
+                &requirement,
+                &run,
+                singleton_plan_and_change.as_ref().map(|(p, c)| (p, c)),
+                &attempt,
+                maybe_gate.as_ref(),
+                maybe_wait.as_ref(),
+                now_ms,
+            )?;
             Ok(())
         })?;
 

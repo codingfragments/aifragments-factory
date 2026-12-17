@@ -3,6 +3,23 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+/// Canonical built-in personas required by built-in workflows and recreated by live defaults.
+/// These cannot be deleted via the Persona CRUD API.
+pub const BUILTIN_PERSONA_IDS: &[&str] = &[
+    "staff-explorer",
+    "staff-architect",
+    "careful-implementer",
+    "adversarial-reviewer",
+    "test-verifier",
+    "release-operator",
+    "merge-verifier",
+    "docs-curator",
+];
+
+pub fn is_builtin_persona_id(id: &str) -> bool {
+    BUILTIN_PERSONA_IDS.contains(&id)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]

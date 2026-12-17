@@ -4,6 +4,7 @@ import type {
 	CreateFeedbackRequest,
 	CreateProjectRequest,
 	CreateProjectResponse,
+	DeletePersonaResponse,
 	FactorySnapshot,
 	FeedbackItem,
 	FocusOutcome,
@@ -14,8 +15,11 @@ import type {
 	JsonValue,
 	LaunchStageRequest,
 	LaunchStageResponse,
+	MemoryAwarenessActionResponse,
 	MemoryProposalDecisionResponse,
 	MemorySearchResponse,
+	PersonaActionResponse,
+	ResolvedPersona,
 	ResolveGateRequest,
 	ResolveGateResponse,
 	StartRequirementRequest,
@@ -253,6 +257,70 @@ export const factoryApi = {
 		return fetchJson<MemoryProposalDecisionResponse>(
 			`${base}/api/memory/proposals/${encodeURIComponent(proposalId)}/reject`,
 			{ method: 'POST', signal }
+		);
+	},
+
+	async acknowledgeMemoryAwareness(
+		eventId: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<MemoryAwarenessActionResponse> {
+		return fetchJson<MemoryAwarenessActionResponse>(
+			`${base}/api/memory/awareness/${encodeURIComponent(eventId)}/acknowledge`,
+			{ method: 'POST', signal }
+		);
+	},
+
+	async revertMemoryAwareness(
+		eventId: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<MemoryAwarenessActionResponse> {
+		return fetchJson<MemoryAwarenessActionResponse>(
+			`${base}/api/memory/awareness/${encodeURIComponent(eventId)}/revert`,
+			{ method: 'POST', signal }
+		);
+	},
+
+	async createPersona(
+		persona: ResolvedPersona,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<PersonaActionResponse> {
+		return fetchJson<PersonaActionResponse>(`${base}/api/personas`, {
+			method: 'POST',
+			body: JSON.stringify(persona),
+			signal
+		});
+	},
+
+	async updatePersona(
+		personaId: string,
+		persona: ResolvedPersona,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<PersonaActionResponse> {
+		return fetchJson<PersonaActionResponse>(
+			`${base}/api/personas/${encodeURIComponent(personaId)}`,
+			{
+				method: 'PUT',
+				body: JSON.stringify(persona),
+				signal
+			}
+		);
+	},
+
+	async deletePersona(
+		personaId: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<DeletePersonaResponse> {
+		return fetchJson<DeletePersonaResponse>(
+			`${base}/api/personas/${encodeURIComponent(personaId)}`,
+			{
+				method: 'DELETE',
+				signal
+			}
 		);
 	}
 };

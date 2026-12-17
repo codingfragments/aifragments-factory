@@ -212,6 +212,64 @@ fn seed_personas(store: &FactoryStore) -> StoreResult<()> {
             stage_budget_cap_usd: Some(1.50),
             skills: vec![],
             extensions: vec!["factory-bridge.ts".into()],
+            mcp_allowlist: McpAllowlist {
+                servers: vec![McpServerSpec {
+                    name: "github-ro".into(),
+                    command: Some("npx".into()),
+                    args: vec!["-y".into(), "@factory/mcp-github-readonly".into()],
+                    url: None,
+                    env_passthrough: vec!["GITHUB_READONLY_TOKEN".into()],
+                }],
+            },
+        },
+        ResolvedPersona {
+            id: "merge-verifier".into(),
+            name: "Merge Verifier".into(),
+            role: "Audit restack & conflict resolutions against SHA-256 pinned original, parent-merge, and resolved diffs".into(),
+            system_instructions:
+                "Compare conflict-report.md, original.diff, parent-merge.diff, and resolved.diff; fail loudly on silently dropped logic."
+                    .into(),
+            models: vec![
+                ModelSpec {
+                    provider: "openai".into(),
+                    id: "gpt-6.3-astra".into(),
+                    thinking: ThinkingLevel::High,
+                },
+                ModelSpec {
+                    provider: "anthropic".into(),
+                    id: "claude-opus-4-6".into(),
+                    thinking: ThinkingLevel::High,
+                },
+            ],
+            max_transient_errors_before_failover: 2,
+            stage_budget_cap_usd: Some(2.25),
+            skills: vec!["conflict-audit".into(), "cross-arch-check".into()],
+            extensions: vec!["factory-bridge.ts".into()],
+            mcp_allowlist: McpAllowlist::default(),
+        },
+        ResolvedPersona {
+            id: "docs-curator".into(),
+            name: "Docs Curator".into(),
+            role: "Keep evergreen architecture docs, living glossaries, and repository runbooks synchronized with code changes".into(),
+            system_instructions:
+                "Verify README, docs/architecture.md, and ADR links stay current without introducing drift."
+                    .into(),
+            models: vec![
+                ModelSpec {
+                    provider: "anthropic".into(),
+                    id: "claude-sonnet-4-6".into(),
+                    thinking: ThinkingLevel::Medium,
+                },
+                ModelSpec {
+                    provider: "google".into(),
+                    id: "gemini-2.5-pro".into(),
+                    thinking: ThinkingLevel::Medium,
+                },
+            ],
+            max_transient_errors_before_failover: 2,
+            stage_budget_cap_usd: Some(1.75),
+            skills: vec!["living-docs".into(), "architecture-check".into()],
+            extensions: vec!["factory-bridge.ts".into()],
             mcp_allowlist: McpAllowlist::default(),
         },
     ];
@@ -1769,6 +1827,50 @@ fn seed_memory(store: &FactoryStore) -> StoreResult<()> {
             content_sha256: "486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7".into(),
             updated_at_ms: BASE_TS + 3_000,
         },
+        MemoryDoc {
+            id: "mem-repo-factory-agents".into(),
+            layer: MemoryLayer::Repository,
+            source_kind: MemorySourceKind::InRepo,
+            scope_id: "repo-factory".into(),
+            rel_path: "AGENTS.md".into(),
+            title: "In-Repo AGENTS.md (Read-Only Source)".into(),
+            body: "Acyclic Cargo workspace layering: factory-domain -> base adapters -> factory-harness -> factory-engine -> daemon/tui.".into(),
+            content_sha256: "9b74c9897bac770ffc029102a200c5de11111111111111111111111111111111".into(),
+            updated_at_ms: BASE_TS + 3_200,
+        },
+        MemoryDoc {
+            id: "mem-workflow-refactor-stacked".into(),
+            layer: MemoryLayer::WorkflowType,
+            source_kind: MemorySourceKind::FactoryRepo,
+            scope_id: "refactor-stacked".into(),
+            rel_path: "workflows/refactor-stacked/playbook-notes.md".into(),
+            title: "Stacked Refactor Playbook Heuristics".into(),
+            body: "Always record parent_head_sha before squash-merge so git rebase --onto drops superseded parent commits cleanly.".into(),
+            content_sha256: "5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8".into(),
+            updated_at_ms: BASE_TS + 3_500,
+        },
+        MemoryDoc {
+            id: "mem-persona-merge-verifier".into(),
+            layer: MemoryLayer::Persona,
+            source_kind: MemorySourceKind::FactoryRepo,
+            scope_id: "merge-verifier".into(),
+            rel_path: "personas/merge-verifier/heuristics.md".into(),
+            title: "Merge Verifier Conflict-Audit Checklist".into(),
+            body: "Verify exported TypeScript symbols and retry backoff jitter survive rebase conflict resolution without silent truncation.".into(),
+            content_sha256: "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b".into(),
+            updated_at_ms: BASE_TS + 3_800,
+        },
+        MemoryDoc {
+            id: "mem-task-atlas-stacked".into(),
+            layer: MemoryLayer::Task,
+            source_kind: MemorySourceKind::FactoryRepo,
+            scope_id: "req-atlas-stacked-v2".into(),
+            rel_path: "tasks/req-atlas-stacked-v2/initiative-notes.md".into(),
+            title: "Gateway v2 Initiative Shared Scratchpad".into(),
+            body: "Plan v2 split SDK & Web into independent stacked PRs while freezing merged API PR #101.".into(),
+            content_sha256: "d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35".into(),
+            updated_at_ms: BASE_TS + 4_100,
+        },
     ];
     for doc in &docs {
         store.upsert_memory_doc(doc)?;
@@ -1787,6 +1889,86 @@ fn seed_memory(store: &FactoryStore) -> StoreResult<()> {
                 .into(),
         status: MemoryProposalStatus::Pending,
         created_at_ms: BASE_TS + 47_400,
+    })?;
+
+    store.upsert_memory_proposal(&MemoryProposal {
+        id: "prop-mv-01".into(),
+        run_id: "run-atlas-stacked-v2".into(),
+        target_layer: MemoryLayer::Persona,
+        scope_id: "merge-verifier".into(),
+        target_path: "personas/merge-verifier/heuristics.md".into(),
+        rationale: "Auto-promoted merge-verifier checklist rule after squash-merge restack audit."
+            .into(),
+        diff_markdown:
+            "+ ## Squash-Merge Rebase Symbol Check\n+ Always diff exported SDK type declarations before signing off on restack resolutions."
+                .into(),
+        status: MemoryProposalStatus::Accepted,
+        created_at_ms: BASE_TS + 53_000,
+    })?;
+
+    store.upsert_memory_proposal(&MemoryProposal {
+        id: "prop-wf-02".into(),
+        run_id: "run-atlas-stacked-v2".into(),
+        target_layer: MemoryLayer::WorkflowType,
+        scope_id: "refactor-stacked".into(),
+        target_path: "workflows/refactor-stacked/playbook-notes.md".into(),
+        rationale: "Auto-promoted stacked-refactor replanning heuristic from Plan v1 -> v2."
+            .into(),
+        diff_markdown:
+            "+ ## Freeze Merged Prefix on Replan\n+ Carry merged parent Changes forward verbatim when superseding Plan v1 -> v2."
+                .into(),
+        status: MemoryProposalStatus::Accepted,
+        created_at_ms: BASE_TS + 42_400,
+    })?;
+
+    store.upsert_memory_awareness_event(&MemoryAwarenessEvent {
+        id: "aware-mv-01".into(),
+        operation_id: "op-aware-mv-01".into(),
+        revert_operation_id: None,
+        proposal_id: "prop-mv-01".into(),
+        run_id: "run-atlas-stacked-v2".into(),
+        change_id: Some("ch-gw-v2-sdk".into()),
+        persona_id: Some("merge-verifier".into()),
+        target_layer: MemoryLayer::Persona,
+        scope_id: "merge-verifier".into(),
+        rel_path: "personas/merge-verifier/heuristics.md".into(),
+        before_file_sha256: Some("aaaaaaaa11111111aaaaaaaa11111111aaaaaaaa11111111aaaaaaaa11111111".into()),
+        after_file_sha256: Some("6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b".into()),
+        revert_expected_file_sha256: None,
+        promoted_block_sha256: "ef2d127de37b942baad06145e54b0c619a1f22327b2ebbcfbec78f5564afe39d".into(),
+        edited_block_sha256: None,
+        commit_sha: Some("c4f81a9e2b7d".into()),
+        revert_commit_sha: None,
+        diff_markdown: "+ ## Squash-Merge Rebase Symbol Check\n+ Always diff exported SDK type declarations before signing off on restack resolutions.".into(),
+        status: MemoryAwarenessStatus::Indexed,
+        created_at_ms: BASE_TS + 53_100,
+        acknowledged_at_ms: None,
+        reverted_at_ms: None,
+    })?;
+
+    store.upsert_memory_awareness_event(&MemoryAwarenessEvent {
+        id: "aware-wf-02".into(),
+        operation_id: "op-aware-wf-02".into(),
+        revert_operation_id: None,
+        proposal_id: "prop-wf-02".into(),
+        run_id: "run-atlas-stacked-v2".into(),
+        change_id: None,
+        persona_id: Some("staff-architect".into()),
+        target_layer: MemoryLayer::WorkflowType,
+        scope_id: "refactor-stacked".into(),
+        rel_path: "workflows/refactor-stacked/playbook-notes.md".into(),
+        before_file_sha256: Some("bbbbbbbb22222222bbbbbbbb22222222bbbbbbbb22222222bbbbbbbb22222222".into()),
+        after_file_sha256: Some("5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8".into()),
+        revert_expected_file_sha256: None,
+        promoted_block_sha256: "7902699be42c8a8e46fbbb4501726517e86b22c56a189f7625a6da49081b2451".into(),
+        edited_block_sha256: None,
+        commit_sha: Some("8a21d04f7c33".into()),
+        revert_commit_sha: None,
+        diff_markdown: "+ ## Freeze Merged Prefix on Replan\n+ Carry merged parent Changes forward verbatim when superseding Plan v1 -> v2.".into(),
+        status: MemoryAwarenessStatus::Indexed,
+        created_at_ms: BASE_TS + 42_500,
+        acknowledged_at_ms: Some(BASE_TS + 44_000),
+        reverted_at_ms: None,
     })?;
     Ok(())
 }

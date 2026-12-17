@@ -23,6 +23,15 @@ pub struct EventLifecycleTransition {
     pub updated_at_ms: i64,
 }
 
+/// Result of attempting to delete a persona atomically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PersonaDeleteOutcome {
+    Deleted,
+    NotFound,
+    BuiltInProtected,
+    InUse { attempt_count: usize },
+}
+
 struct MigrationSpec {
     version: i64,
     sql: &'static str,
@@ -425,6 +434,102 @@ impl FactoryStore {
         Ok(())
     }
 
+    /// Atomically insert a new persona, returning `Ok(false)` if a persona with the same id already exists.
+    pub fn insert_persona_if_absent(&self, persona: &ResolvedPersona) -> StoreResult<bool> {
+        let persona_json = serde_json::to_string(persona)?;
+        let rows = self.conn.execute(
+            "INSERT OR IGNORE INTO personas (id, name, role, persona_json)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![persona.id, persona.name, persona.role, persona_json],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Atomically update an existing persona, returning `Ok(false)` if no row matches `persona.id`.
+    pub fn update_persona_if_exists(&self, persona: &ResolvedPersona) -> StoreResult<bool> {
+        let persona_json = serde_json::to_string(persona)?;
+        let rows = self.conn.execute(
+            "UPDATE personas SET name = ?2, role = ?3, persona_json = ?4 WHERE id = ?1",
+            params![persona.id, persona.name, persona.role, persona_json],
+        )?;
+        Ok(rows > 0)
+    }
+
+    pub fn get_persona(&self, id: &str) -> StoreResult<Option<ResolvedPersona>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT persona_json FROM personas WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.map(|r| serde_json::from_str(&r).map_err(StoreError::from))
+            .transpose()
+    }
+
+    /// Atomically delete a persona only if it exists, is not a required built-in persona,
+    /// and is not referenced by any `stage_attempts`.
+    pub fn delete_persona_if_unreferenced(&self, id: &str) -> StoreResult<PersonaDeleteOutcome> {
+        if is_builtin_persona_id(id) {
+            return Ok(PersonaDeleteOutcome::BuiltInProtected);
+        }
+        let tx = self.begin_tx(TransactionBehavior::Immediate)?;
+        let exists: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM personas WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )?;
+        if exists == 0 {
+            tx.commit()?;
+            return Ok(PersonaDeleteOutcome::NotFound);
+        }
+        let attempt_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM stage_attempts WHERE persona_id = ?1",
+            params![id],
+            |row| row.get(0),
+        )?;
+        if attempt_count > 0 {
+            tx.commit()?;
+            return Ok(PersonaDeleteOutcome::InUse {
+                attempt_count: usize::try_from(attempt_count).unwrap_or(usize::MAX),
+            });
+        }
+        tx.execute("DELETE FROM personas WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(PersonaDeleteOutcome::Deleted)
+    }
+
+    fn verify_persona_exists_for_new_attempt(
+        &self,
+        attempt_id: &str,
+        persona_id: Option<&str>,
+    ) -> StoreResult<()> {
+        let Some(pid) = persona_id else {
+            return Ok(());
+        };
+        let attempt_exists: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM stage_attempts WHERE id = ?1",
+            params![attempt_id],
+            |row| row.get(0),
+        )?;
+        if attempt_exists > 0 {
+            return Ok(());
+        }
+        let persona_exists: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM personas WHERE id = ?1",
+            params![pid],
+            |row| row.get(0),
+        )?;
+        if persona_exists == 0 {
+            return Err(StoreError::NotFound {
+                entity: "persona",
+                id: pid.to_string(),
+            });
+        }
+        Ok(())
+    }
+
     pub fn list_personas(&self) -> StoreResult<Vec<ResolvedPersona>> {
         let mut stmt = self
             .conn
@@ -598,42 +703,48 @@ impl FactoryStore {
         let status = encode_enum(&attempt.status)?;
         let verdict = attempt.verdict.as_ref().map(encode_enum).transpose()?;
 
-        self.conn.execute(
-            "INSERT INTO stage_attempts (
-                id, run_id, change_id, stage_id, stage_kind, board_column, stage_label,
-                attempt_no, parent_attempt_id, transition_reason,
-                node_id, persona_id, mux_handle_json, last_event_offset, status, verdict,
-                outcome_transition, started_at_ms, ended_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
-             ON CONFLICT(id) DO UPDATE SET
-               mux_handle_json = excluded.mux_handle_json,
-               status = excluded.status,
-               verdict = excluded.verdict,
-               outcome_transition = COALESCE(excluded.outcome_transition, stage_attempts.outcome_transition),
-               ended_at_ms = excluded.ended_at_ms",
-            params![
-                attempt.id,
-                attempt.run_id,
-                attempt.change_id,
-                attempt.stage_id,
-                stage_kind,
-                board_column,
-                attempt.stage_label,
-                attempt.attempt_no,
-                attempt.parent_attempt_id,
-                attempt.transition_reason,
-                attempt.node_id.as_ref().map(NodeId::as_str),
-                attempt.persona_id,
-                mux_handle_json,
-                offset,
-                status,
-                verdict,
-                attempt.outcome_transition,
-                attempt.started_at_ms,
-                attempt.ended_at_ms,
-            ],
-        )?;
-        Ok(())
+        self.with_write_tx(|tx| {
+            self.verify_persona_exists_for_new_attempt(
+                &attempt.id,
+                attempt.persona_id.as_deref(),
+            )?;
+            tx.execute(
+                "INSERT INTO stage_attempts (
+                    id, run_id, change_id, stage_id, stage_kind, board_column, stage_label,
+                    attempt_no, parent_attempt_id, transition_reason,
+                    node_id, persona_id, mux_handle_json, last_event_offset, status, verdict,
+                    outcome_transition, started_at_ms, ended_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                 ON CONFLICT(id) DO UPDATE SET
+                   mux_handle_json = excluded.mux_handle_json,
+                   status = excluded.status,
+                   verdict = excluded.verdict,
+                   outcome_transition = COALESCE(excluded.outcome_transition, stage_attempts.outcome_transition),
+                   ended_at_ms = excluded.ended_at_ms",
+                params![
+                    attempt.id,
+                    attempt.run_id,
+                    attempt.change_id,
+                    attempt.stage_id,
+                    stage_kind,
+                    board_column,
+                    attempt.stage_label,
+                    attempt.attempt_no,
+                    attempt.parent_attempt_id,
+                    attempt.transition_reason,
+                    attempt.node_id.as_ref().map(NodeId::as_str),
+                    attempt.persona_id,
+                    mux_handle_json,
+                    offset,
+                    status,
+                    verdict,
+                    attempt.outcome_transition,
+                    attempt.started_at_ms,
+                    attempt.ended_at_ms,
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     /// Atomically persist a batch of decoded `events.jsonl` events and advance `last_event_offset`
@@ -1462,6 +1573,10 @@ impl FactoryStore {
                     run.updated_at_ms,
                 ],
             )?;
+            self.verify_persona_exists_for_new_attempt(
+                &initial_attempt.id,
+                initial_attempt.persona_id.as_deref(),
+            )?;
             let stage_kind = encode_enum(&initial_attempt.stage_kind)?;
             let board_column = encode_enum(&initial_attempt.board_column)?;
             tx.execute(
@@ -1636,6 +1751,10 @@ impl FactoryStore {
             )?;
             let stage_kind = encode_enum(&next_attempt.stage_kind)?;
             let board_column = encode_enum(&next_attempt.board_column)?;
+            self.verify_persona_exists_for_new_attempt(
+                &next_attempt.id,
+                next_attempt.persona_id.as_deref(),
+            )?;
             tx.execute(
                 "INSERT INTO stage_attempts (
                     id, run_id, change_id, stage_id, stage_kind, board_column, stage_label,
@@ -1956,6 +2075,7 @@ impl FactoryStore {
                 let queued_run = encode_enum(&RunStatus::Queued)?;
                 let active_req = encode_enum(&RequirementStatus::Active)?;
                 let stage_kind = encode_enum(&att.stage_kind)?;
+                self.verify_persona_exists_for_new_attempt(&att.id, att.persona_id.as_deref())?;
                 let board_column = encode_enum(&att.board_column)?;
                 tx.execute(
                     "INSERT INTO stage_attempts (
@@ -3853,6 +3973,24 @@ mod tests {
             started_at_ms: 31,
             ended_at_ms: None,
         };
+        reopened
+            .upsert_persona(&ResolvedPersona {
+                id: "careful-implementer".into(),
+                name: "Careful Implementer".into(),
+                role: "Implement".into(),
+                system_instructions: String::new(),
+                models: vec![ModelSpec {
+                    provider: "anthropic".into(),
+                    id: "claude-sonnet-4-6".into(),
+                    thinking: ThinkingLevel::High,
+                }],
+                max_transient_errors_before_failover: 2,
+                stage_budget_cap_usd: None,
+                skills: vec![],
+                extensions: vec![],
+                mcp_allowlist: McpAllowlist::default(),
+            })
+            .unwrap();
         reopened
             .consume_stage_gate_and_transition("run-leg", "gate-leg-1", Some(&next_impl), 31)
             .expect("preserved M1a StageApproval gate must advance workflow cleanly after Migration 0004");
