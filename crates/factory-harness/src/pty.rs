@@ -86,6 +86,7 @@ impl GenericPtyHarnessAdapter {
                 if self.screen_contains_sentinel(&text) {
                     events.push(HarnessEvent::StageCompleted {
                         verdict: StageVerdict::Pass,
+                        transition: None,
                         summary: "PTY completion sentinel detected".into(),
                         ts_ms,
                     });
@@ -99,6 +100,7 @@ impl GenericPtyHarnessAdapter {
                 if self.screen_contains_sentinel(&text) || exit_code == Some(0) {
                     events.push(HarnessEvent::StageCompleted {
                         verdict: StageVerdict::Pass,
+                        transition: None,
                         summary: format!("PTY process exited cleanly (code={exit_code:?})"),
                         ts_ms,
                     });

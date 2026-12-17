@@ -30,6 +30,35 @@ pub enum MemoryError {
         layer: MemoryLayer,
         reason: String,
     },
+
+    #[error(
+        "ambiguous legacy repository memory directory `repos/{slug}/` shared by multiple projects ({projects:?}); migrate to `repos/<project_slug>/{slug}/`"
+    )]
+    AmbiguousLegacyRepoScope { slug: String, projects: Vec<String> },
+
+    #[error(
+        "unowned legacy repository memory directory `repos/{slug}/` matches zero registered repositories; migrate to `repos/<project_slug>/{slug}/` or register the repository"
+    )]
+    UnownedLegacyRepoScope { slug: String },
+
+    #[error(
+        "unowned project-qualified repository memory directory `repos/{project_slug}/{repo_slug}/` matches zero registered repositories"
+    )]
+    UnownedQualifiedRepoScope {
+        project_slug: String,
+        repo_slug: String,
+    },
+
+    #[error("unowned project memory directory `projects/{slug}/` matches zero registered projects")]
+    UnownedProjectScope { slug: String },
+
+    #[error(
+        "ambiguous repository memory directory `repos/{slug}/` contains both direct legacy files and matches a registered project slug; migrate legacy files to `repos/<project_slug>/<repo_slug>/`"
+    )]
+    AmbiguousProjectRepoDirectory { slug: String },
+
+    #[error("git memory operation failed: {0}")]
+    Git(String),
 }
 
 pub type MemoryResult<T> = Result<T, MemoryError>;

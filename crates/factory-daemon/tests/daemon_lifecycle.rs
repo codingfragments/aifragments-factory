@@ -194,6 +194,7 @@ fn failed_bind_does_not_mutate_existing_queued_launch_intent_in_live_db() {
             workflow_id: "default-sdlc-v1".into(),
             memory_root: "/tmp/m".into(),
             trust_project_pi: false,
+            trust_project_workflows: false,
             strict_arch_blocking: false,
             created_at_ms: 1,
         };
@@ -204,6 +205,7 @@ fn failed_bind_does_not_mutate_existing_queued_launch_intent_in_live_db() {
             local_path: "/tmp/r1".into(),
             default_branch: "main".into(),
             arch_role: "workspace".into(),
+            in_repo_memory_paths: vec![],
         };
         let ws = RequirementWorkspace::new(
             "/tmp/w/p1/req1",
@@ -223,6 +225,7 @@ fn failed_bind_does_not_mutate_existing_queued_launch_intent_in_live_db() {
             title: "In-flight launch".into(),
             description: "desc".into(),
             target_repo_ids: vec!["r1".into()],
+            workflow_family: "feature-sdlc".into(),
             status: RequirementStatus::Active,
             created_at_ms: 1,
         };
@@ -241,16 +244,21 @@ fn failed_bind_does_not_mutate_existing_queued_launch_intent_in_live_db() {
         let att = StageAttempt {
             id: "att1".into(),
             run_id: "run1".into(),
+            change_id: None,
             stage_id: "discover".into(),
+            stage_kind: StageKind::Harness,
+            board_column: SemanticBoardColumn::Discover,
+            stage_label: None,
             attempt_no: 1,
             parent_attempt_id: None,
             transition_reason: None,
-            node_id: NodeId::local(),
-            persona_id: "staff-engineer".into(),
+            node_id: Some(NodeId::local()),
+            persona_id: Some("staff-engineer".into()),
             mux_handle: None,
             last_event_offset: 0,
             status: StageAttemptStatus::Queued,
             verdict: None,
+            outcome_transition: None,
             started_at_ms: 1,
             ended_at_ms: None,
         };

@@ -125,6 +125,8 @@ export function statusBadgeClasses(status: RunStatus): string {
 	switch (status) {
 		case 'waiting_for_human':
 			return 'bg-ctp-yellow/18 text-ctp-status-yellow border-ctp-yellow/50';
+		case 'waiting_for_external':
+			return 'bg-ctp-lavender/18 text-ctp-lavender border-ctp-lavender/50';
 		case 'paused_for_takeover':
 			return 'bg-ctp-mauve/18 text-ctp-status-mauve border-ctp-mauve/50';
 		case 'needs_intervention':
@@ -142,6 +144,8 @@ export function formatRunStatus(status: RunStatus): string {
 	switch (status) {
 		case 'waiting_for_human':
 			return 'Waiting for Human';
+		case 'waiting_for_external':
+			return 'Awaiting External';
 		case 'paused_for_takeover':
 			return 'Human Takeover';
 		case 'needs_intervention':

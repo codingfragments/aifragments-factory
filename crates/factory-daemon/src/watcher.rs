@@ -49,6 +49,9 @@ pub async fn run_startup_reconciliation(state: &AppState) {
     }
     let _ = reconcile_unconsumed_completions(state).await;
     let _ = reconcile_unconsumed_stage_approvals(state).await;
+    if let Err(err) = state.reconcile_pending_awareness_events().await {
+        warn!("startup awareness journal reconciliation failed: {err}");
+    }
 }
 
 /// On startup, immediately reconciles active attempts, undelivered resolved gates,
@@ -680,6 +683,7 @@ pub async fn reconcile_stage_dir(
         let transition_arg = projected.as_ref().map(|p| EventLifecycleTransition {
             attempt_status: p.attempt_status,
             verdict: p.verdict,
+            outcome_transition: p.outcome_transition.clone(),
             ended_at_ms: p.ended_at_ms,
             run_status: p.run_status,
             updated_at_ms: now_ms,
@@ -782,12 +786,15 @@ pub async fn reconcile_stage_dir(
             warn!("ignoring gate file {name} with unsafe id `{}`", req_file.id);
             continue;
         }
-        // P0: StageApproval gates are strictly coordinator-created at verified stage boundaries —
-        // never accept a worker-originated StageApproval request from gates/*.req.json!
-        if req_file.gate_type == GateType::StageApproval
-            || matches!(req_file.request, GatePayload::StageApproval { .. })
+        // P0 #1 (RFC-004 §3.4): Coordinator-only gates (`StageApproval` & `HumanStageDecision`)
+        // are strictly coordinator-created — NEVER accept worker-originated requests from gates/*.req.json!
+        if req_file.gate_type.is_coordinator_only()
+            || req_file.request.gate_type().is_coordinator_only()
         {
-            warn!("rejecting unauthorized worker-originated StageApproval gate file `{name}`");
+            warn!(
+                "rejecting unauthorized worker-originated coordinator-only gate `{:?}` from `{name}`",
+                req_file.gate_type
+            );
             continue;
         }
 
@@ -905,6 +912,7 @@ fn mark_unexpected_exit(state: &AppState, attempt: &mut StageAttempt) -> Result<
 pub struct ProjectedLifecycle {
     pub attempt_status: StageAttemptStatus,
     pub verdict: Option<StageVerdict>,
+    pub outcome_transition: Option<String>,
     pub ended_at_ms: Option<i64>,
     pub run_status: RunStatus,
 }
@@ -942,6 +950,7 @@ pub fn project_lifecycle_with_intervention(
     let mut intervention_latched =
         initial_intervention_latched || attempt.status == StageAttemptStatus::NeedsIntervention;
     let mut verdict = attempt.verdict;
+    let mut outcome_transition = attempt.outcome_transition.clone();
     let mut ended_at_ms = attempt.ended_at_ms;
     let mut outstanding_gates = initial_outstanding_gate_ids.clone();
     let mut open_prompts = initial_open_prompts;
@@ -1055,22 +1064,36 @@ pub fn project_lifecycle_with_intervention(
                 }
             }
             HarnessEvent::StageCompleted {
-                verdict: v, ts_ms, ..
+                verdict: v,
+                transition,
+                ts_ms,
+                ..
             } => {
                 // Takeover remains authoritative until explicit handback (P1-5).
                 if status == StageAttemptStatus::PausedForTakeover {
                     continue;
                 }
-                verdict = Some(*v);
-                ended_at_ms = Some(*ts_ms);
-                status = match v {
-                    StageVerdict::Pass => StageAttemptStatus::Succeeded,
-                    StageVerdict::NeedsHuman => StageAttemptStatus::WaitingForHuman,
-                    StageVerdict::BacktrackImplement | StageVerdict::BacktrackPlan => {
-                        StageAttemptStatus::Failed
+                match HarnessEvent::resolve_stage_transition(*v, transition.as_deref()) {
+                    Ok(resolved) => {
+                        verdict = Some(*v);
+                        outcome_transition = Some(resolved);
+                        ended_at_ms = Some(*ts_ms);
+                        status = match v {
+                            StageVerdict::Pass => StageAttemptStatus::Succeeded,
+                            StageVerdict::NeedsHuman => StageAttemptStatus::WaitingForHuman,
+                            StageVerdict::BacktrackImplement | StageVerdict::BacktrackPlan => {
+                                StageAttemptStatus::Failed
+                            }
+                        };
+                        changed = true;
                     }
-                };
-                changed = true;
+                    Err(_) => {
+                        // Explicit blank transition key escalates fail-closed to NeedsIntervention (P2).
+                        ended_at_ms = Some(*ts_ms);
+                        status = StageAttemptStatus::NeedsIntervention;
+                        changed = true;
+                    }
+                }
             }
             HarnessEvent::SessionEnded { ts_ms } => {
                 if status != StageAttemptStatus::PausedForTakeover
@@ -1099,6 +1122,7 @@ pub fn project_lifecycle_with_intervention(
         StageAttemptStatus::Queued => RunStatus::Queued,
         StageAttemptStatus::Running => RunStatus::Running,
         StageAttemptStatus::WaitingForHuman => RunStatus::WaitingForHuman,
+        StageAttemptStatus::WaitingForExternal => RunStatus::WaitingForExternal,
         StageAttemptStatus::PausedForTakeover => RunStatus::PausedForTakeover,
         StageAttemptStatus::NeedsIntervention => RunStatus::NeedsIntervention,
         StageAttemptStatus::Succeeded => {
@@ -1128,6 +1152,7 @@ pub fn project_lifecycle_with_intervention(
     Some(ProjectedLifecycle {
         attempt_status: status,
         verdict,
+        outcome_transition,
         ended_at_ms,
         run_status,
     })

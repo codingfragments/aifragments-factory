@@ -1,18 +1,141 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum MemoryLayer {
-    /// Layer 0: Global / Org standards & security policies.
+    /// Domain Axis: Global / Org standards & security policies.
     Global,
-    /// Layer 1: Project / Cross-Repo Architecture (ADRs, contracts, topology).
+    /// Domain Axis: Project / Cross-Repo Architecture (ADRs, contracts, topology).
     Project,
-    /// Layer 2: Repository conventions, build/test quirks, hot spots.
+    /// Domain Axis: Repository conventions, build/test quirks, hot spots.
+    #[serde(alias = "repo")]
     Repository,
-    /// Layer 3: Requirement & Run state.
-    Run,
+    /// Craft Axis: Workflow-family playbooks & checklists (`workflows/<workflow_family>/`).
+    WorkflowType,
+    /// Craft Axis: Persona role heuristics (`personas/<persona_id>/`).
+    Persona,
+    /// Ephemeral Working Axis: Requirement/Plan/Change Task memory declared in Workflow YAML.
+    /// Deserializes legacy M1a `"run"` values via serde alias while serializing canonical `"task"` (RFC-004 §8.1).
+    #[serde(alias = "run")]
+    Task,
+}
+
+impl MemoryLayer {
+    /// Returns true if this layer is durable Git-backed memory eligible for promotions.
+    pub fn is_durable(self) -> bool {
+        !matches!(self, Self::Task)
+    }
+
+    /// Default 3-tier governance policy per RFC-004 §8.3 (overridable per project except hard floors).
+    pub fn default_governance(self) -> MemoryGovernancePolicy {
+        match self {
+            Self::Global => MemoryGovernancePolicy::StrictPr,
+            Self::Project => MemoryGovernancePolicy::ApprovalGate,
+            Self::Repository | Self::WorkflowType | Self::Persona => {
+                MemoryGovernancePolicy::AutoWithAwareness
+            }
+            Self::Task => MemoryGovernancePolicy::ApprovalGate,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum MemorySourceKind {
+    #[default]
+    FactoryRepo,
+    InRepo,
+    CoordinatorTask,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum MemoryGovernancePolicy {
+    StrictPr,
+    ApprovalGate,
+    AutoWithAwareness,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum TaskMemoryScopeKind {
+    Initiative,
+    Change,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TaskMemoryEntry {
+    pub id: String,
+    pub run_id: String,
+    #[serde(default)]
+    pub change_id: Option<String>,
+    pub scope_kind: TaskMemoryScopeKind,
+    pub mem_key: String,
+    pub revision: u32,
+    pub content: String,
+    pub content_sha256: String,
+    #[ts(type = "number")]
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum MemoryAwarenessStatus {
+    PendingWrite,
+    Indexed,
+    Reverting,
+    Reverted,
+    RevertConflict,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MemoryAwarenessEvent {
+    pub id: String,
+    pub operation_id: String,
+    #[serde(default)]
+    pub revert_operation_id: Option<String>,
+    pub proposal_id: String,
+    pub run_id: String,
+    #[serde(default)]
+    pub change_id: Option<String>,
+    #[serde(default)]
+    pub persona_id: Option<String>,
+    pub target_layer: MemoryLayer,
+    pub scope_id: String,
+    pub rel_path: String,
+    #[serde(default)]
+    pub before_file_sha256: Option<String>,
+    #[serde(default)]
+    pub after_file_sha256: Option<String>,
+    /// Exact SHA-256 of computed post-revert file persisted BEFORE atomic block removal (RFC-004 §8.3).
+    #[serde(default)]
+    pub revert_expected_file_sha256: Option<String>,
+    pub promoted_block_sha256: String,
+    #[serde(default)]
+    pub edited_block_sha256: Option<String>,
+    #[serde(default)]
+    pub commit_sha: Option<String>,
+    #[serde(default)]
+    pub revert_commit_sha: Option<String>,
+    pub diff_markdown: String,
+    pub status: MemoryAwarenessStatus,
+    #[ts(type = "number")]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub acknowledged_at_ms: Option<i64>,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub reverted_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -20,6 +143,8 @@ pub enum MemoryLayer {
 pub struct MemoryDoc {
     pub id: String,
     pub layer: MemoryLayer,
+    #[serde(default)]
+    pub source_kind: MemorySourceKind,
     pub scope_id: String,
     pub rel_path: String,
     pub title: String,

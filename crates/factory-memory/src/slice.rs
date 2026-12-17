@@ -1,6 +1,9 @@
 use std::collections::BTreeSet;
 
-use factory_domain::{MemoryDoc, MemoryLayer};
+use factory_domain::{
+    MemoryDoc, MemoryLayer, MemorySourceKind, StageMemoryReadRule, TaskMemoryEntry,
+    TaskMemoryScopeKind,
+};
 
 /// Default character budget for a compiled stage `memory-slice.md` (~6k tokens).
 pub const DEFAULT_MEMORY_SLICE_MAX_CHARS: usize = 24_000;
@@ -128,7 +131,9 @@ pub fn compile_memory_slice(
             MemoryLayer::Global => "Layer 0 / Global",
             MemoryLayer::Project => "Layer 1 / Project",
             MemoryLayer::Repository => "Layer 2 / Repo",
-            MemoryLayer::Run => "Layer 3 / Run",
+            MemoryLayer::WorkflowType => "Craft / Workflow-Type",
+            MemoryLayer::Persona => "Craft / Persona",
+            MemoryLayer::Task => "Task Memory",
         };
         let header = format!("## [{layer_tag}] {} (`{}`)\n\n", doc.title, doc.rel_path);
         let header_chars = header.chars().count();
@@ -183,5 +188,301 @@ fn project_doc_priority(rel_path: &str) -> u8 {
         3
     } else {
         2
+    }
+}
+
+/// Execution context for orthogonal per-stage `compile_memory_slice_v2` (RFC-004 §8.2).
+/// Carries explicit `run_id` and optional `change_id` so Change-local Task memory never bleeds
+/// across concurrent Changes or into outer Run stages (P1 #11).
+#[derive(Debug, Clone)]
+pub struct MemorySliceContextV2 {
+    pub run_id: String,
+    pub change_id: Option<String>,
+    pub project: ScopeRef,
+    pub repos: Vec<ScopeRef>,
+    pub workflow_family: String,
+    pub persona_id: Option<String>,
+}
+
+/// Pinned provenance entry recorded in a stage bundle manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlicedDocProvenance {
+    pub doc_id: String,
+    pub layer: MemoryLayer,
+    pub source_kind: MemorySourceKind,
+    pub rel_path: String,
+    pub content_sha256: String,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlicedTaskProvenance {
+    pub scope_kind: TaskMemoryScopeKind,
+    pub mem_key: String,
+    pub revision: u32,
+    pub content_sha256: String,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledMemorySliceV2 {
+    pub markdown: String,
+    pub docs: Vec<SlicedDocProvenance>,
+    pub task_entries: Vec<SlicedTaskProvenance>,
+    pub total_bytes: usize,
+}
+
+/// Deterministically compose a stage's `memory-slice.md` from all 6 orthogonal memory dimensions
+/// in the exact order and per-scope byte budgets declared in `stage.memory.read` (RFC-004 §8.2).
+pub fn compile_memory_slice_v2(
+    all_docs: &[MemoryDoc],
+    task_entries: &[TaskMemoryEntry],
+    ctx: &MemorySliceContextV2,
+    read_rules: &[StageMemoryReadRule],
+    default_task_max_bytes: usize,
+) -> CompiledMemorySliceV2 {
+    let mut markdown = String::new();
+    let mut included_docs = Vec::new();
+    let mut included_tasks = Vec::new();
+    let mut seen_doc_ids = BTreeSet::new();
+    let mut seen_task_keys = BTreeSet::new();
+
+    for rule in read_rules {
+        let budget = rule.max_bytes.unwrap_or(default_task_max_bytes);
+        if budget == 0 {
+            continue;
+        }
+        let mut rule_used_bytes = 0usize;
+
+        if rule.scope == MemoryLayer::Task {
+            // P1 #11: Strictly filter task entries by `(ctx.run_id, ctx.change_id)`!
+            // Outer stages (`ctx.change_id == None`) see ONLY `Initiative` entries;
+            // Change stages see `Initiative` entries + ONLY their own `Change`'s entries!
+            let scoped_tasks: Vec<&TaskMemoryEntry> = task_entries
+                .iter()
+                .filter(|te| {
+                    te.run_id == ctx.run_id
+                        && match te.scope_kind {
+                            TaskMemoryScopeKind::Initiative => te.change_id.is_none(),
+                            TaskMemoryScopeKind::Change => {
+                                ctx.change_id.is_some() && te.change_id == ctx.change_id
+                            }
+                        }
+                })
+                .collect();
+
+            let mut matching: Vec<&TaskMemoryEntry> = if rule.keys.is_empty() {
+                scoped_tasks
+            } else {
+                rule.keys
+                    .iter()
+                    .filter_map(|full_key| {
+                        let (want_scope, want_key) = parse_task_key(full_key);
+                        scoped_tasks.iter().copied().find(|te| {
+                            te.mem_key == want_key
+                                && want_scope.map(|s| s == te.scope_kind).unwrap_or(true)
+                        })
+                    })
+                    .collect()
+            };
+            if rule.keys.is_empty() {
+                matching.sort_by(|a, b| {
+                    a.scope_kind
+                        .cmp(&b.scope_kind)
+                        .then_with(|| a.mem_key.cmp(&b.mem_key))
+                });
+            }
+            for te in matching {
+                let dedup = (te.scope_kind, te.mem_key.as_str());
+                if !seen_task_keys.insert(dedup) || rule_used_bytes >= budget {
+                    continue;
+                }
+                let scope_lbl = match te.scope_kind {
+                    TaskMemoryScopeKind::Initiative => "initiative",
+                    TaskMemoryScopeKind::Change => "change",
+                };
+                let header = format!(
+                    "## [task/{scope_lbl} | coordinator_task | rev:{}] `{}`\n\n",
+                    te.revision, te.mem_key
+                );
+                match append_bounded_section(
+                    &mut markdown,
+                    &header,
+                    te.content.trim(),
+                    budget,
+                    &mut rule_used_bytes,
+                ) {
+                    AppendResult::Skipped => {}
+                    AppendResult::Full => {
+                        included_tasks.push(SlicedTaskProvenance {
+                            scope_kind: te.scope_kind,
+                            mem_key: te.mem_key.clone(),
+                            revision: te.revision,
+                            content_sha256: te.content_sha256.clone(),
+                            truncated: false,
+                        });
+                    }
+                    AppendResult::Truncated => {
+                        included_tasks.push(SlicedTaskProvenance {
+                            scope_kind: te.scope_kind,
+                            mem_key: te.mem_key.clone(),
+                            revision: te.revision,
+                            content_sha256: te.content_sha256.clone(),
+                            truncated: true,
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+
+        let mut matching_docs: Vec<&MemoryDoc> = all_docs
+            .iter()
+            .filter(|d| doc_matches_v2_rule(d, rule.scope, ctx))
+            .collect();
+        if rule.scope == MemoryLayer::Project {
+            matching_docs.sort_by(|a, b| {
+                project_doc_priority(&a.rel_path)
+                    .cmp(&project_doc_priority(&b.rel_path))
+                    .then_with(|| a.rel_path.cmp(&b.rel_path))
+            });
+        } else {
+            matching_docs.sort_by(|a, b| a.rel_path.cmp(&b.rel_path).then_with(|| a.id.cmp(&b.id)));
+        }
+
+        for doc in matching_docs {
+            if !seen_doc_ids.insert(doc.id.as_str()) || rule_used_bytes >= budget {
+                continue;
+            }
+            let src_lbl = match doc.source_kind {
+                MemorySourceKind::FactoryRepo => "factory_repo",
+                MemorySourceKind::InRepo => "in_repo",
+                MemorySourceKind::CoordinatorTask => "coordinator_task",
+            };
+            let header = format!(
+                "## [{:?} | {src_lbl} | `{}`] {}\n\n",
+                doc.layer, doc.rel_path, doc.title
+            );
+            match append_bounded_section(
+                &mut markdown,
+                &header,
+                doc.body.trim(),
+                budget,
+                &mut rule_used_bytes,
+            ) {
+                AppendResult::Skipped => {}
+                AppendResult::Full => {
+                    included_docs.push(SlicedDocProvenance {
+                        doc_id: doc.id.clone(),
+                        layer: doc.layer,
+                        source_kind: doc.source_kind,
+                        rel_path: doc.rel_path.clone(),
+                        content_sha256: doc.content_sha256.clone(),
+                        truncated: false,
+                    });
+                }
+                AppendResult::Truncated => {
+                    included_docs.push(SlicedDocProvenance {
+                        doc_id: doc.id.clone(),
+                        layer: doc.layer,
+                        source_kind: doc.source_kind,
+                        rel_path: doc.rel_path.clone(),
+                        content_sha256: doc.content_sha256.clone(),
+                        truncated: true,
+                    });
+                }
+            }
+        }
+    }
+
+    CompiledMemorySliceV2 {
+        total_bytes: markdown.len(),
+        markdown,
+        docs: included_docs,
+        task_entries: included_tasks,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppendResult {
+    Skipped,
+    Full,
+    Truncated,
+}
+
+fn parse_task_key(raw: &str) -> (Option<TaskMemoryScopeKind>, &str) {
+    if let Some(rest) = raw.strip_prefix("initiative.") {
+        (Some(TaskMemoryScopeKind::Initiative), rest)
+    } else if let Some(rest) = raw.strip_prefix("change.") {
+        (Some(TaskMemoryScopeKind::Change), rest)
+    } else {
+        (None, raw)
+    }
+}
+
+fn doc_matches_v2_rule(doc: &MemoryDoc, scope: MemoryLayer, ctx: &MemorySliceContextV2) -> bool {
+    if doc.layer != scope {
+        return false;
+    }
+    match scope {
+        MemoryLayer::Global => true,
+        MemoryLayer::Project => {
+            doc.scope_id == ctx.project.id
+                || (ctx.project.id == ctx.project.slug && ctx.project.matches_doc(doc, "projects"))
+        }
+        // P1 #9: Match strictly by resolved stable ownership (`doc.scope_id == r.id`) so identical
+        // repository slugs across distinct memory roots NEVER bleed AND nested legacy paths like
+        // `repos/api/adr/decision.md` work cleanly without guessing layout from path depth!
+        MemoryLayer::Repository => ctx.repos.iter().any(|r| {
+            doc.scope_id == r.id
+                || (doc.source_kind == MemorySourceKind::FactoryRepo
+                    && r.id == r.slug
+                    && doc.scope_id == r.slug)
+        }),
+        MemoryLayer::WorkflowType => {
+            doc.scope_id == ctx.workflow_family
+                || doc
+                    .rel_path
+                    .starts_with(&format!("workflows/{}/", ctx.workflow_family))
+        }
+        MemoryLayer::Persona => ctx.persona_id.as_deref().is_some_and(|pid| {
+            doc.scope_id == pid || doc.rel_path.starts_with(&format!("personas/{pid}/"))
+        }),
+        MemoryLayer::Task => false,
+    }
+}
+
+fn append_bounded_section(
+    markdown: &mut String,
+    header: &str,
+    body: &str,
+    budget_bytes: usize,
+    used_bytes: &mut usize,
+) -> AppendResult {
+    if *used_bytes + header.len() >= budget_bytes {
+        return AppendResult::Skipped;
+    }
+    let remaining = budget_bytes - *used_bytes - header.len();
+    if body.len() + 2 <= remaining {
+        markdown.push_str(header);
+        markdown.push_str(body);
+        markdown.push_str("\n\n");
+        *used_bytes += header.len() + body.len() + 2;
+        AppendResult::Full
+    } else {
+        let suffix = "\n…[truncated]\n\n";
+        if remaining <= suffix.len() {
+            return AppendResult::Skipped;
+        }
+        let max_body = remaining - suffix.len();
+        let mut end = max_body.min(body.len());
+        while end > 0 && !body.is_char_boundary(end) {
+            end -= 1;
+        }
+        markdown.push_str(header);
+        markdown.push_str(&body[..end]);
+        markdown.push_str(suffix);
+        *used_bytes = budget_bytes;
+        AppendResult::Truncated
     }
 }

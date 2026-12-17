@@ -4,6 +4,7 @@ pub mod harness;
 pub mod ids;
 pub mod memory;
 pub mod persona;
+pub mod plan;
 pub mod workflow;
 pub mod workspace;
 
@@ -16,6 +17,7 @@ pub use harness::*;
 pub use ids::*;
 pub use memory::*;
 pub use persona::*;
+pub use plan::*;
 pub use workflow::*;
 pub use workspace::*;
 
@@ -29,13 +31,23 @@ pub struct FactorySnapshot {
     pub nodes: Vec<Node>,
     pub requirements: Vec<Requirement>,
     pub runs: Vec<Run>,
+    #[serde(default)]
+    pub plans: Vec<Plan>,
+    #[serde(default)]
+    pub changes: Vec<Change>,
+    #[serde(default)]
+    pub change_repo_prs: Vec<ChangeRepoPr>,
     pub stage_attempts: Vec<StageAttempt>,
     pub artifacts: Vec<ArtifactRecord>,
     pub gates: Vec<GateRecord>,
+    #[serde(default)]
+    pub external_waits: Vec<ExternalWait>,
     pub telemetry_summaries: Vec<RunTelemetrySummary>,
     pub personas: Vec<ResolvedPersona>,
     pub memory_docs: Vec<MemoryDoc>,
     pub memory_proposals: Vec<MemoryProposal>,
+    #[serde(default)]
+    pub memory_awareness_events: Vec<MemoryAwarenessEvent>,
     pub plugins: Vec<PluginRecord>,
     pub feedback_items: Vec<FeedbackItem>,
 }
@@ -565,9 +577,23 @@ mod tests {
             "CommandAck",
             "CreateFeedbackRequest",
             "CreateProjectRequest",
+            "BranchStrategy",
+            "Change",
+            "ChangeExecutionMode",
+            "ChangePrState",
+            "ChangeRepoPr",
+            "ChangeStatus",
+            "ConflictPolicyConfig",
+            "ConflictPolicyMode",
+            "CreateProjectRequest",
             "CreateProjectResponse",
             "CreateRepositoryInput",
             "DaemonSseEvent",
+            "DeliveryConfig",
+            "ExternalEvent",
+            "ExternalEventLedgerEntry",
+            "ExternalWait",
+            "ExternalWaitStatus",
             "FactorySnapshot",
             "FeedbackItem",
             "FeedbackKind",
@@ -591,13 +617,19 @@ mod tests {
             "LaunchStageResponse",
             "McpAllowlist",
             "McpServerSpec",
+            "MemoryAwarenessEvent",
+            "MemoryAwarenessStatus",
+            "MemoryDefaultsConfig",
             "MemoryDoc",
+            "MemoryGovernancePolicy",
             "MemoryLayer",
             "MemoryProposal",
             "MemoryProposalDecisionResponse",
             "MemoryProposalStatus",
             "MemorySearchQuery",
             "MemorySearchResponse",
+            "MemorySourceKind",
+            "MergeMode",
             "ModelSpec",
             "ModelSwitchKind",
             "MuxClientInfo",
@@ -607,11 +639,15 @@ mod tests {
             "NodeHealth",
             "NodeId",
             "NodeStatus",
+            "Plan",
+            "PlanInvalidationPolicy",
+            "PlanStatus",
             "PluginRecord",
             "PluginStatus",
             "PrSetEntry",
             "PrState",
             "Project",
+            "RebaseOnMainConfig",
             "RepoWorktree",
             "Repository",
             "Requirement",
@@ -620,24 +656,38 @@ mod tests {
             "ResolveGateRequest",
             "ResolveGateResponse",
             "ResolvedPersona",
+            "RestackState",
+            "RestackTiming",
             "Run",
             "RunStatus",
             "RunTelemetrySummary",
+            "SemanticBoardColumn",
+            "SensorConfig",
             "SpawnSpec",
+            "StackedDeliveryConfig",
             "StageAttempt",
             "StageAttemptStatus",
+            "StageKind",
             "StageLaunchConfig",
+            "StageMemoryConfig",
+            "StageMemoryReadRule",
             "StageVerdict",
             "StartRequirementRequest",
             "StartRequirementResponse",
             "SteerMode",
             "SteerStageRequest",
+            "TaskMemoryConfig",
+            "TaskMemoryEntry",
+            "TaskMemoryFileDecl",
+            "TaskMemoryScopeKind",
             "ThinkingLevel",
             "TransportKind",
             "UpdateFeedbackStatusRequest",
             "UpdateFeedbackStatusResponse",
             "WorkflowSpec",
+            "WorkflowSpecV2",
             "WorkflowStageSpec",
+            "WorkflowStageSpecV2",
             "serde_json/JsonValue",
         ];
         stems.sort();
@@ -657,5 +707,214 @@ mod tests {
             barrel.push_str(&format!("export type * from './{stem}';\n"));
         }
         std::fs::write(out_dir.join("index.ts"), barrel).expect("write generated index.ts");
+    }
+
+    #[test]
+    fn rfc004_domain_invariants_memory_alias_gates_merge_eligibility_and_events() {
+        let legacy: MemoryLayer = serde_json::from_str("\"run\"").unwrap();
+        assert_eq!(legacy, MemoryLayer::Task);
+        assert_eq!(serde_json::to_string(&legacy).unwrap(), "\"task\"");
+        assert!(!MemoryLayer::Task.is_durable());
+        assert!(MemoryLayer::WorkflowType.is_durable());
+        assert!(MemoryLayer::Persona.is_durable());
+
+        assert!(GateType::StageApproval.is_coordinator_only());
+        assert!(GateType::HumanStageDecision.is_coordinator_only());
+        assert!(GateType::Ask.is_worker_delivered());
+        assert!(GateType::Brief.is_worker_delivered());
+        assert!(GateType::Grill.is_worker_delivered());
+
+        let bad_gate = GatePayload::HumanStageDecision {
+            stage_id: "plan_signoff".into(),
+            stage_label: None,
+            prompt: None,
+            artifact_ids: vec![],
+            transitions: vec![],
+            allow_plan_edit: false,
+        };
+        assert_eq!(
+            bad_gate.validate(),
+            Err(GateValidationError::EmptyTransitions)
+        );
+
+        let mut pr = ChangeRepoPr {
+            id: "crp-1".into(),
+            run_id: "run-1".into(),
+            plan_id: "plan-1".into(),
+            change_id: "ch-2".into(),
+            repo_id: "repo-api".into(),
+            repo_slug: "api".into(),
+            branch: "feat/ch-2".into(),
+            base_branch: "feat/ch-1".into(),
+            merge_order: 1,
+            pr_number: Some(42),
+            pr_url: None,
+            expected_head_sha: Some("aaa111".into()),
+            remote_head_sha: Some("aaa111".into()),
+            pre_push_remote_sha: None,
+            pending_push_head_sha: None,
+            parent_change_id: Some("ch-1".into()),
+            branch_point_sha: Some("000parent".into()),
+            restack_state: RestackState::Idle,
+            merge_commit_sha: None,
+            state: ChangePrState::Approved,
+            cursor_json: "{}".into(),
+            updated_at_ms: 1,
+        };
+        // Non-final base / unmerged parent / non-idle / missing approval / ChecksFailed MUST fail!
+        assert!(!pr.is_merge_eligible(
+            Some(ChangePrState::Open),
+            "main",
+            "feat/ch-1",
+            "aaa111",
+            true
+        ));
+        assert!(!pr.is_final_external_merge(
+            Some(ChangePrState::Open),
+            "main",
+            "feat/ch-1",
+            "aaa111",
+            true
+        ));
+        assert!(!pr.is_final_external_merge(
+            Some(ChangePrState::Open),
+            "main",
+            "main",
+            "aaa111",
+            true
+        ));
+        pr.restack_state = RestackState::Pending;
+        assert!(!pr.is_merge_eligible(Some(ChangePrState::Merged), "main", "main", "aaa111", true));
+        let mut parentless = pr.clone();
+        parentless.parent_change_id = None;
+        assert!(!parentless.is_merge_eligible(None, "main", "main", "aaa111", true));
+
+        pr.restack_state = RestackState::Idle;
+        pr.state = ChangePrState::ChecksFailed;
+        assert!(
+            !pr.is_merge_eligible(Some(ChangePrState::Merged), "main", "main", "aaa111", true),
+            "ChecksFailed PR MUST NOT be merge-eligible"
+        );
+        assert!(
+            !pr.is_final_external_merge(
+                Some(ChangePrState::Merged),
+                "main",
+                "main",
+                "aaa111",
+                true
+            ),
+            "ChecksFailed PR MUST NOT satisfy external merge eligibility"
+        );
+        pr.state = ChangePrState::Approved;
+        assert!(
+            !pr.is_merge_eligible(Some(ChangePrState::Merged), "main", "main", "aaa111", false),
+            "unverified checks/approval on final head+base MUST NOT be merge-eligible"
+        );
+        assert!(
+            !pr.is_final_external_merge(
+                Some(ChangePrState::Merged),
+                "main",
+                "main",
+                "aaa111",
+                false
+            ),
+            "unverified checks/approval MUST NOT satisfy external merge eligibility"
+        );
+        let mut no_expected = pr.clone();
+        no_expected.expected_head_sha = None;
+        assert!(
+            !no_expected.is_final_external_merge(
+                Some(ChangePrState::Merged),
+                "main",
+                "main",
+                "aaa111",
+                true
+            ),
+            "absent expected_head_sha MUST NOT satisfy external merge eligibility"
+        );
+        assert!(pr.is_merge_eligible(Some(ChangePrState::Merged), "main", "main", "aaa111", true));
+        assert!(!pr.is_merge_eligible(
+            Some(ChangePrState::Merged),
+            "main",
+            "main",
+            "stale999",
+            true
+        ));
+        assert!(pr.is_final_external_merge(
+            Some(ChangePrState::Merged),
+            "main",
+            "main",
+            "aaa111",
+            true
+        ));
+        assert!(!pr.is_final_external_merge(
+            Some(ChangePrState::Merged),
+            "main",
+            "main",
+            "wrong-head",
+            true
+        ));
+
+        let closed = ExternalEvent::PrClosedWithoutMerge {
+            change_id: "c1".into(),
+            repo_id: "r1".into(),
+            pr_number: 7,
+            external_event_id: "ev-1".into(),
+            ts_ms: 1,
+        };
+        let approved = ExternalEvent::PrApprovedAndGreen {
+            change_id: "c1".into(),
+            repo_id: "r1".into(),
+            pr_number: 7,
+            external_event_id: "ev-2".into(),
+            head_sha: "abc".into(),
+            base_branch: "main".into(),
+            ts_ms: 2,
+        };
+        assert_eq!(closed.transition_key(), "closed_without_merge");
+        assert_eq!(approved.transition_key(), "approved_and_green");
+        assert!(closed.poll_precedence() < approved.poll_precedence());
+
+        assert_eq!(
+            HarnessEvent::resolve_stage_transition(StageVerdict::Pass, Some("re_discover")),
+            Ok("re_discover".into())
+        );
+        assert_eq!(
+            HarnessEvent::resolve_stage_transition(StageVerdict::BacktrackPlan, None),
+            Ok("backtrack_plan".into())
+        );
+        assert!(
+            HarnessEvent::resolve_stage_transition(StageVerdict::Pass, Some("   ")).is_err(),
+            "explicit blank transition key MUST be rejected"
+        );
+
+        // P1 #3: Deserialize the COMPLETE RFC-004 reference `feature-sdlc-v2` playbook (incl. `scope: repo`!)
+        let rfc_md = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../docs/planning/rfcs/RFC-004-workflow-v2-plans-stacked-prs-orthogonal-memory.md"),
+        )
+        .expect("RFC-004 doc must exist");
+        let marker = "```yaml\nid: feature-sdlc-v2\n";
+        let start = rfc_md
+            .find(marker)
+            .expect("RFC-004 must contain feature-sdlc-v2 yaml block")
+            + "```yaml\n".len();
+        let end = rfc_md[start..]
+            .find("\n```")
+            .expect("yaml block must close")
+            + start;
+        let wf: WorkflowSpecV2 = serde_yaml::from_str(&rfc_md[start..end])
+            .expect("RFC-004 reference YAML must deserialize cleanly");
+        assert_eq!(wf.id, "feature-sdlc-v2");
+        assert_eq!(wf.version, 2);
+        assert_eq!(wf.workflow_family, "feature-sdlc");
+        assert_eq!(wf.stages.len(), 7);
+        let loop_stage = wf
+            .stages
+            .iter()
+            .find(|s| s.id == "execute_changes")
+            .expect("change_loop stage present");
+        assert_eq!(loop_stage.kind, StageKind::ChangeLoop);
+        assert_eq!(loop_stage.stages.len(), 8);
     }
 }

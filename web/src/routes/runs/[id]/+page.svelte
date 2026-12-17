@@ -608,7 +608,9 @@
 								</span>
 								<span class="font-mono text-[10px] text-ctp-subtext0">{att.status}</span>
 							</div>
-							<div class="text-[11px] text-ctp-subtext0">persona: {att.persona_id}</div>
+							<div class="text-[11px] text-ctp-subtext0">
+								persona: {att.persona_id ?? att.stage_kind}
+							</div>
 							{#if att.transition_reason}
 								<div class="text-[11px] font-mono text-ctp-yellow">
 									↳ {att.transition_reason}

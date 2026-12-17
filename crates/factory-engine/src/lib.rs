@@ -204,6 +204,7 @@ mod tests {
             local_path: repo_api_dir.to_string_lossy().into_owned(),
             default_branch: "main".into(),
             arch_role: "backend".into(),
+            in_repo_memory_paths: vec![],
         };
         let sdk_repo = Repository {
             id: "r-sdk".into(),
@@ -212,6 +213,7 @@ mod tests {
             local_path: repo_sdk_dir.to_string_lossy().into_owned(),
             default_branch: "main".into(),
             arch_role: "client".into(),
+            in_repo_memory_paths: vec![],
         };
 
         // P1 #4: Duplicate repo inputs fail BEFORE creating any worktree
@@ -240,6 +242,7 @@ mod tests {
                 .into_owned(),
             default_branch: "main".into(),
             arch_role: "bad".into(),
+            in_repo_memory_paths: vec![],
         };
         assert!(
             mgr.prepare_workspace(
@@ -464,16 +467,21 @@ stages:
         let att = StageAttempt {
             id: "a1".into(),
             run_id: "r1".into(),
+            change_id: None,
             stage_id: "review".into(),
+            stage_kind: StageKind::Harness,
+            board_column: SemanticBoardColumn::Verify,
+            stage_label: None,
             attempt_no: 1,
             parent_attempt_id: None,
             transition_reason: None,
-            node_id: NodeId::local(),
-            persona_id: "p".into(),
+            node_id: Some(NodeId::local()),
+            persona_id: Some("p".into()),
             mux_handle: None,
             last_event_offset: 0,
             status: StageAttemptStatus::Succeeded,
             verdict: Some(StageVerdict::Pass),
+            outcome_transition: None,
             started_at_ms: 1,
             ended_at_ms: Some(2),
         };
@@ -548,6 +556,7 @@ stages:
                 workflow_id: "default-sdlc-v1".into(),
                 memory_root: mem_dir.to_string_lossy().into_owned(),
                 trust_project_pi: false,
+                trust_project_workflows: false,
                 strict_arch_blocking: false,
                 created_at_ms: 1,
             })
@@ -560,6 +569,7 @@ stages:
                 local_path: repo_dir.to_string_lossy().into_owned(),
                 default_branch: "main".into(),
                 arch_role: "monorepo-core".into(),
+                in_repo_memory_paths: vec![],
             })
             .unwrap();
         let store = std::sync::Mutex::new(store_inner);
@@ -661,11 +671,14 @@ stages:
                 1501,
             )
             .unwrap();
-        store
-            .lock()
-            .unwrap()
-            .mark_gate_delivered(&forged_gate.id, 1502)
-            .unwrap();
+        // Coordinator-only StageApproval gates MUST NOT enter worker `.res.json` delivery (RFC-004 §3.4)!
+        assert!(matches!(
+            store
+                .lock()
+                .unwrap()
+                .mark_gate_delivered(&forged_gate.id, 1502),
+            Err(StoreError::GateConflict { .. })
+        ));
         assert!(matches!(
             engine
                 .advance_after_stage_gate(&store, &run_id, &forged_gate.id)
@@ -725,7 +738,7 @@ stages:
             .unwrap();
         let test_att = adv_test.launched_attempt.unwrap();
         assert_eq!(test_att.stage_id, "test");
-        assert_eq!(test_att.persona_id, "test-verifier");
+        assert_eq!(test_att.persona_id.as_deref(), Some("test-verifier"));
 
         // Stage 4: test -> Stage 5: review
         complete_att(&test_att);
@@ -790,7 +803,7 @@ stages:
             .unwrap();
         let pr_att = adv_pr.launched_attempt.unwrap();
         assert_eq!(pr_att.stage_id, "pr_deploy");
-        assert_eq!(pr_att.persona_id, "release-operator");
+        assert_eq!(pr_att.persona_id.as_deref(), Some("release-operator"));
 
         // Stage 6: pr_deploy -> CompleteRun (both Run & Requirement Completed!)
         complete_att(&pr_att);

@@ -494,16 +494,21 @@ mod tests {
             s.upsert_stage_attempt(&StageAttempt {
                 id: attempt_id.into(),
                 run_id: "run-m2-ssh".into(),
+                change_id: None,
                 stage_id: "implement".into(),
+                stage_kind: StageKind::Harness,
+                board_column: SemanticBoardColumn::Implement,
+                stage_label: None,
                 attempt_no: 1,
                 parent_attempt_id: None,
                 transition_reason: Some("test".into()),
-                node_id: NodeId::local(),
-                persona_id: "careful-implementer".into(),
+                node_id: Some(NodeId::local()),
+                persona_id: Some("careful-implementer".into()),
                 mux_handle: None,
                 last_event_offset: 0,
                 status: StageAttemptStatus::Running,
                 verdict: None,
+                outcome_transition: None,
                 started_at_ms: chrono::Utc::now().timestamp_millis(),
                 ended_at_ms: None,
             })
@@ -518,6 +523,7 @@ mod tests {
         };
         let e2 = HarnessEvent::StageCompleted {
             verdict: StageVerdict::Pass,
+            transition: None,
             summary: "blocked by takeover".into(),
             ts_ms: 510,
         };
@@ -626,16 +632,21 @@ mod tests {
         let base_attempt = StageAttempt {
             id: "a1".into(),
             run_id: "r1".into(),
+            change_id: None,
             stage_id: "plan".into(),
+            stage_kind: StageKind::Harness,
+            board_column: SemanticBoardColumn::Implement,
+            stage_label: None,
             attempt_no: 1,
             parent_attempt_id: None,
             transition_reason: None,
-            node_id: NodeId::local(),
-            persona_id: "p".into(),
+            node_id: Some(NodeId::local()),
+            persona_id: Some("p".into()),
             mux_handle: None,
             last_event_offset: 0,
             status: StageAttemptStatus::Running,
             verdict: None,
+            outcome_transition: None,
             started_at_ms: 1,
             ended_at_ms: None,
         };
@@ -750,6 +761,7 @@ mod tests {
             workflow_id: "strict-wf-v2".into(),
             memory_root: "/custom/mem".into(),
             trust_project_pi: true,
+            trust_project_workflows: false,
             strict_arch_blocking: true,
             created_at_ms: 1,
         };
@@ -780,6 +792,7 @@ mod tests {
             workflow_id: "default-sdlc-v1".into(),
             memory_root: "/tmp/mem".into(),
             trust_project_pi: false,
+            trust_project_workflows: false,
             strict_arch_blocking: false,
             created_at_ms: 2,
         };
@@ -790,6 +803,7 @@ mod tests {
             local_path: "/repos/app".into(),
             default_branch: "main".into(),
             arch_role: "workspace".into(),
+            in_repo_memory_paths: vec![],
         };
         let ws = RequirementWorkspace::new(
             "/work/custom/req-1",
@@ -809,6 +823,7 @@ mod tests {
             title: "Deploy".into(),
             description: "Run pr_deploy".into(),
             target_repo_ids: vec![repo.id.clone()],
+            workflow_family: "feature-sdlc".into(),
             status: RequirementStatus::Active,
             created_at_ms: 2,
         };
@@ -827,12 +842,16 @@ mod tests {
         let att = StageAttempt {
             id: "att-pr-deploy-1".into(),
             run_id: "run-1".into(),
+            change_id: None,
             stage_id: "pr_deploy".into(),
+            stage_kind: StageKind::Harness,
+            board_column: SemanticBoardColumn::Implement,
+            stage_label: None,
             attempt_no: 1,
             parent_attempt_id: None,
             transition_reason: None,
-            node_id: NodeId::local(),
-            persona_id: "release-operator".into(),
+            node_id: Some(NodeId::local()),
+            persona_id: Some("release-operator".into()),
             mux_handle: Some(MuxHandle {
                 node_id: NodeId::local(),
                 mux_kind: MuxKind::Rex,
@@ -844,6 +863,7 @@ mod tests {
             last_event_offset: 0,
             status: StageAttemptStatus::Running,
             verdict: None,
+            outcome_transition: None,
             started_at_ms: 2,
             ended_at_ms: None,
         };
@@ -1060,6 +1080,7 @@ mod tests {
                 workflow_id: "default-sdlc-v1".into(),
                 memory_root: mem_root.to_string_lossy().into_owned(),
                 trust_project_pi: false,
+                trust_project_workflows: false,
                 strict_arch_blocking: false,
                 created_at_ms: 1,
             })
@@ -1361,6 +1382,7 @@ mod tests {
             &[
                 HarnessEvent::StageCompleted {
                     verdict: StageVerdict::Pass,
+                    transition: None,
                     summary: "done".into(),
                     ts_ms: 10,
                 },
@@ -1382,6 +1404,7 @@ mod tests {
             &active_att,
             &[HarnessEvent::StageCompleted {
                 verdict: StageVerdict::Pass,
+                transition: None,
                 summary: "discover complete".into(),
                 ts_ms: 12,
             }],
@@ -1399,6 +1422,7 @@ mod tests {
             &m0_att,
             &[HarnessEvent::StageCompleted {
                 verdict: StageVerdict::Pass,
+                transition: None,
                 summary: "m0 done".into(),
                 ts_ms: 13,
             }],
@@ -1730,7 +1754,8 @@ mod tests {
                 .find(|a| a.id == ql_body.attempt_id)
                 .unwrap();
             assert_eq!(
-                att.persona_id, "staff-explorer",
+                att.persona_id.as_deref(),
+                Some("staff-explorer"),
                 "upgraded DB with legacy staff-engineer MUST still default to staff-explorer"
             );
             let run = store
@@ -1785,6 +1810,7 @@ mod tests {
             "{}\n{}\n",
             serde_json::to_string(&HarnessEvent::StageCompleted {
                 verdict: StageVerdict::Pass,
+                transition: None,
                 summary: "discover ok".into(),
                 ts_ms: 100,
             })
@@ -1877,6 +1903,7 @@ mod tests {
             .join("events.jsonl");
         let plan_done = serde_json::to_string(&HarnessEvent::StageCompleted {
             verdict: StageVerdict::Pass,
+            transition: None,
             summary: "plan ready".into(),
             ts_ms: 110,
         })
@@ -1954,6 +1981,7 @@ mod tests {
             .join("events.jsonl");
         let impl_done = serde_json::to_string(&HarnessEvent::StageCompleted {
             verdict: StageVerdict::Pass,
+            transition: None,
             summary: "implemented".into(),
             ts_ms: 118,
         })
@@ -1983,6 +2011,7 @@ mod tests {
             let store = state.store.lock().unwrap();
             let bt_impl_evt = HarnessEvent::StageCompleted {
                 verdict: StageVerdict::BacktrackImplement,
+                transition: None,
                 summary: "unit tests failed".into(),
                 ts_ms: 119,
             };
@@ -2008,6 +2037,7 @@ mod tests {
                     Some(factory_store::EventLifecycleTransition {
                         attempt_status: proj.attempt_status,
                         verdict: proj.verdict,
+                        outcome_transition: None,
                         ended_at_ms: proj.ended_at_ms,
                         run_status: proj.run_status,
                         updated_at_ms: 119,
@@ -2037,6 +2067,7 @@ mod tests {
             let ev_path = state.stages_root().join(&stage_att_id).join("events.jsonl");
             let line = serde_json::to_string(&HarnessEvent::StageCompleted {
                 verdict: StageVerdict::Pass,
+                transition: None,
                 summary: "fixed".into(),
                 ts_ms: ts,
             })
@@ -2058,6 +2089,7 @@ mod tests {
         let test2_ev = state.stages_root().join(&test_att2.id).join("events.jsonl");
         let test2_done = serde_json::to_string(&HarnessEvent::StageCompleted {
             verdict: StageVerdict::Pass,
+            transition: None,
             summary: "tests pass".into(),
             ts_ms: 121,
         })
@@ -2085,6 +2117,7 @@ mod tests {
             let store = state.store.lock().unwrap();
             let bt_evt = HarnessEvent::StageCompleted {
                 verdict: StageVerdict::BacktrackPlan,
+                transition: None,
                 summary: "need schema update".into(),
                 ts_ms: 122,
             };
@@ -2110,6 +2143,7 @@ mod tests {
                     Some(factory_store::EventLifecycleTransition {
                         attempt_status: proj.attempt_status,
                         verdict: proj.verdict,
+                        outcome_transition: None,
                         ended_at_ms: proj.ended_at_ms,
                         run_status: proj.run_status,
                         updated_at_ms: 122,
@@ -2267,6 +2301,7 @@ mod tests {
             .join("events.jsonl");
         let clean_done = serde_json::to_string(&HarnessEvent::StageCompleted {
             verdict: StageVerdict::Pass,
+            transition: None,
             summary: "done".into(),
             ts_ms: 140,
         })
@@ -2523,6 +2558,7 @@ mod tests {
                 .join("events.jsonl");
             let comp_evt = HarnessEvent::StageCompleted {
                 verdict: StageVerdict::Pass,
+                transition: None,
                 summary: "discover done".into(),
                 ts_ms: 200,
             };
@@ -2540,6 +2576,7 @@ mod tests {
                         Some(factory_store::EventLifecycleTransition {
                             attempt_status: StageAttemptStatus::Succeeded,
                             verdict: Some(StageVerdict::Pass),
+                            outcome_transition: None,
                             ended_at_ms: Some(200),
                             run_status: RunStatus::Running,
                             updated_at_ms: 200,
@@ -2779,6 +2816,7 @@ mod tests {
         // Batch 4: clean StageCompleted(Pass) arrives -> MUST remain NeedsIntervention with NO gate/successor!
         let clean_comp_line = serde_json::to_string(&HarnessEvent::StageCompleted {
             verdict: StageVerdict::Pass,
+            transition: None,
             summary: "trying to advance past invalid artifact".into(),
             ts_ms: 235,
         })
@@ -2942,6 +2980,904 @@ mod tests {
             "shared-root project creation MUST NOT overwrite concurrent promotion with stale scan"
         );
         let _ = repo_id;
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn rfc004_pr1_gate_isolation_awareness_recovery_qualified_repo_and_default_branch_in_repo()
+     {
+        let tmp = std::env::temp_dir().join(format!(
+            "factory-rfc004-pr1-e2e-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("factory.db");
+        let work_root = tmp.join("work");
+        let mem_root = tmp.join("memory-git");
+        let repo_dir = tmp.join("repo-api");
+
+        // Initialize real Git target repository with `AGENTS.md` on `main`, then switch checkout
+        // to a dirty feature branch with unmerged edits (P1 #12)!
+        init_temp_git_repo(&repo_dir);
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        std::fs::write(
+            repo_dir.join("AGENTS.md"),
+            "# API Agents\nMAIN_ONLY_INVARIANT_77\n",
+        )
+        .unwrap();
+        run_git(&repo_dir, &["add", "AGENTS.md"]);
+        run_git(&repo_dir, &["commit", "-m", "add AGENTS.md on main"]);
+        run_git(&repo_dir, &["checkout", "-b", "feat/dirty-unmerged"]);
+        std::fs::write(
+            repo_dir.join("AGENTS.md"),
+            "# Dirty Feature\nFEATURE_UNMERGED_LEAK_88\n",
+        )
+        .unwrap();
+
+        // Initialize real Git Factory Memory repository with project-qualified `repos/alpha/api/`!
+        init_temp_git_repo(&mem_root);
+        std::fs::create_dir_all(mem_root.join("repos/alpha/api")).unwrap();
+        std::fs::create_dir_all(mem_root.join("personas/merge-verifier")).unwrap();
+        std::fs::write(
+            mem_root.join("repos/alpha/api/notes.md"),
+            "# Alpha API Notes\nBase note.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mem_root.join("personas/merge-verifier/rules.md"),
+            "# Merge Verifier\nCheck imports.\n",
+        )
+        .unwrap();
+        run_git(&mem_root, &["add", "."]);
+        run_git(&mem_root, &["commit", "-m", "seed memory"]);
+
+        // --- Boot Daemon #1 on real file-backed SQLite ---
+        let (run_id, aw_pending_id, aw_reverting_id) = {
+            let store = FactoryStore::open(&db_path).unwrap();
+            let state = AppState::new(
+                store,
+                Arc::new(LocalTransport::local()),
+                Arc::new(FakeMux::new()),
+                Arc::new(PiHarnessAdapter::new()),
+                work_root.clone(),
+                false,
+            );
+            state.ensure_live_defaults().unwrap();
+            let app = build_app(state.clone());
+
+            // P1 #12: POST /api/projects accepts `in_repo_memory_paths` and indexes ONLY `main`!
+            let create_resp = app
+                .clone()
+                .oneshot(
+                    Request::post("/api/projects")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "slug": "alpha",
+                                "name": "Alpha",
+                                "memory_root": mem_root.to_string_lossy(),
+                                "trust_project_pi": false,
+                                "strict_arch_blocking": false,
+                                "repositories": [{
+                                    "slug": "api",
+                                    "local_path": repo_dir.to_string_lossy(),
+                                    "default_branch": "main",
+                                    "arch_role": "api",
+                                    "in_repo_memory_paths": ["AGENTS.md"]
+                                }]
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(create_resp.status(), StatusCode::OK);
+            let created: CreateProjectResponse = serde_json::from_slice(
+                &axum::body::to_bytes(create_resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let docs_after_create = state.store.lock().unwrap().list_memory_docs().unwrap();
+            assert!(
+                docs_after_create
+                    .iter()
+                    .any(|d| d.source_kind == MemorySourceKind::InRepo
+                        && d.body.contains("MAIN_ONLY_INVARIANT_77")),
+                "default-branch AGENTS.md must be indexed"
+            );
+            assert!(
+                !docs_after_create
+                    .iter()
+                    .any(|d| d.body.contains("FEATURE_UNMERGED_LEAK_88")),
+                "unmerged feature-branch AGENTS.md edits MUST NOT be indexed"
+            );
+
+            // Start requirement so we have a real Run & Attempt!
+            let start_resp = app
+                .clone()
+                .oneshot(
+                    Request::post("/api/requirements/start")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "project_id": created.project.id,
+                                "title": "PR1 E2E Checks",
+                                "description": "Test gates, qualified repo promotion, and awareness recovery",
+                                "target_repo_ids": [created.repositories[0].id],
+                                "workflow_yaml": null
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(start_resp.status(), StatusCode::OK);
+            let started: StartRequirementResponse = serde_json::from_slice(
+                &axum::body::to_bytes(start_resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+
+            // P0 #1: Worker-originated `HumanStageDecision` `.req.json` MUST be rejected by watcher!
+            let gates_dir = work_root
+                .join("stages")
+                .join(&started.attempt_id)
+                .join("gates");
+            std::fs::create_dir_all(&gates_dir).unwrap();
+            let rogue_gate_req = serde_json::json!({
+                "id": "gate-rogue-hsd",
+                "gate_type": "human_stage_decision",
+                "request": {
+                    "type": "human_stage_decision",
+                    "stage_id": "plan_signoff",
+                    "transitions": ["approve", "revise"]
+                },
+                "created_at_ms": 500
+            });
+            std::fs::write(
+                gates_dir.join("gate-rogue-hsd.req.json"),
+                rogue_gate_req.to_string(),
+            )
+            .unwrap();
+            watcher::reconcile_stage_dir(&state, &started.attempt_id, false)
+                .await
+                .unwrap();
+            assert!(
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .list_gates(false)
+                    .unwrap()
+                    .is_empty(),
+                "worker-originated HumanStageDecision MUST be rejected by watcher"
+            );
+
+            // P0 #1: Even if a coordinator-created HumanStageDecision exists in SQLite,
+            // POST /api/gates/{id}/resolve MUST NOT write a worker `.res.json` file!
+            state
+                .store
+                .lock()
+                .unwrap()
+                .register_gate_request(&GateRecord {
+                    id: "gate-coord-hsd".into(),
+                    run_id: started.run_id.clone(),
+                    attempt_id: started.attempt_id.clone(),
+                    gate_type: GateType::HumanStageDecision,
+                    status: GateStatus::Pending,
+                    request: GatePayload::HumanStageDecision {
+                        stage_id: "plan_signoff".into(),
+                        stage_label: Some("Plan Sign-Off".into()),
+                        prompt: None,
+                        artifact_ids: vec![],
+                        transitions: vec!["approve".into()],
+                        allow_plan_edit: false,
+                    },
+                    response: None,
+                    created_at_ms: 510,
+                    resolved_at_ms: None,
+                })
+                .unwrap();
+            let hsd_resp = app
+                .clone()
+                .oneshot(
+                    Request::post("/api/gates/gate-coord-hsd/resolve")
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"response":{"transition":"approve"}}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(hsd_resp.status(), StatusCode::BAD_REQUEST);
+            assert!(
+                !gates_dir.join("gate-coord-hsd.res.json").exists(),
+                "HumanStageDecision MUST NEVER write a worker .res.json file"
+            );
+
+            // P1 #10: Project-qualified `repos/alpha/api/notes.md` promotion via HTTP route succeeds
+            // AND updates the EXACT same scanned MemoryDoc.id without creating duplicates!
+            let prop_qual = MemoryProposal {
+                id: "mp-qual-alpha-api".into(),
+                run_id: started.run_id.clone(),
+                target_layer: MemoryLayer::Repository,
+                scope_id: created.repositories[0].id.clone(),
+                target_path: "repos/alpha/api/notes.md".into(),
+                rationale: "Qualified repo path".into(),
+                diff_markdown: "+QUALIFIED_REPO_RULE_42".into(),
+                status: MemoryProposalStatus::Pending,
+                created_at_ms: 520,
+            };
+            state
+                .store
+                .lock()
+                .unwrap()
+                .upsert_memory_proposal(&prop_qual)
+                .unwrap();
+            let acc_qual = app
+                .clone()
+                .oneshot(
+                    Request::post("/api/memory/proposals/mp-qual-alpha-api/accept")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                acc_qual.status(),
+                StatusCode::OK,
+                "project-qualified repos/alpha/api/notes.md promotion MUST succeed"
+            );
+            let matching_notes: Vec<_> = state
+                .store
+                .lock()
+                .unwrap()
+                .list_memory_docs()
+                .unwrap()
+                .into_iter()
+                .filter(|d| d.rel_path == "repos/alpha/api/notes.md")
+                .collect();
+            assert_eq!(
+                matching_notes.len(),
+                1,
+                "qualified promotion MUST update scanned doc in place without duplicates"
+            );
+            assert!(matching_notes[0].body.contains("QUALIFIED_REPO_RULE_42"));
+
+            // P1 #4 (Acceptance Check #7 with REAL Git + REAL file-backed SQLite drop & reopen!):
+            // Window A: Persist `PendingWrite`, execute Git commit (`Factory-Op`), then CRASH before SQLite `indexed`!
+            let prop_crash_promote = MemoryProposal {
+                id: "mp-aw-crash-1".into(),
+                run_id: started.run_id.clone(),
+                target_layer: MemoryLayer::Persona,
+                scope_id: "merge-verifier".into(),
+                target_path: "personas/merge-verifier/rules.md".into(),
+                rationale: "Crash window A".into(),
+                diff_markdown: "+CRASH_WINDOW_A_TOKEN".into(),
+                status: MemoryProposalStatus::Pending,
+                created_at_ms: 530,
+            };
+            state
+                .store
+                .lock()
+                .unwrap()
+                .upsert_memory_proposal(&prop_crash_promote)
+                .unwrap();
+            let mem_repo = factory_memory::MemoryRepository::open(&mem_root).unwrap();
+            let prep_a = factory_memory::prepare_awareness_promotion(
+                &mem_repo,
+                &prop_crash_promote,
+                "merge-verifier",
+                "merge-verifier",
+                "op-crash-a",
+                MemoryGovernancePolicy::AutoWithAwareness,
+            )
+            .unwrap();
+            let aw_pending = MemoryAwarenessEvent {
+                id: "aw-crash-a".into(),
+                operation_id: "op-crash-a".into(),
+                revert_operation_id: None,
+                proposal_id: prop_crash_promote.id.clone(),
+                run_id: started.run_id.clone(),
+                change_id: None,
+                persona_id: Some("merge-verifier".into()),
+                target_layer: MemoryLayer::Persona,
+                scope_id: "merge-verifier".into(),
+                rel_path: "personas/merge-verifier/rules.md".into(),
+                before_file_sha256: prep_a.before_file_sha256.clone(),
+                after_file_sha256: None,
+                revert_expected_file_sha256: None,
+                promoted_block_sha256: prep_a.promoted_block_sha256.clone(),
+                edited_block_sha256: None,
+                commit_sha: None,
+                revert_commit_sha: None,
+                diff_markdown: prop_crash_promote.diff_markdown.clone(),
+                status: MemoryAwarenessStatus::PendingWrite,
+                created_at_ms: 531,
+                acknowledged_at_ms: None,
+                reverted_at_ms: None,
+            };
+            state
+                .store
+                .lock()
+                .unwrap()
+                .upsert_memory_awareness_event(&aw_pending)
+                .unwrap();
+            // Commit to Git (`Factory-Op: op-crash-a`), then drop Daemon #1 BEFORE SQLite finalize!
+            let _ = factory_memory::execute_awareness_write_and_commit(&mem_repo, &prep_a).unwrap();
+
+            // Window B: Apply a second awareness promotion cleanly, prepare Revert (`Reverting`),
+            // execute the Git revert commit (`Factory-Revert-Op`), then CRASH before SQLite `reverted`!
+            let prop_crash_revert = MemoryProposal {
+                id: "mp-aw-crash-2".into(),
+                run_id: started.run_id.clone(),
+                target_layer: MemoryLayer::Persona,
+                scope_id: "merge-verifier".into(),
+                target_path: "personas/merge-verifier/rules.md".into(),
+                rationale: "Crash window B".into(),
+                diff_markdown: "+CRASH_WINDOW_B_REVERT_ME".into(),
+                status: MemoryProposalStatus::Pending,
+                created_at_ms: 535,
+            };
+            state
+                .store
+                .lock()
+                .unwrap()
+                .upsert_memory_proposal(&prop_crash_revert)
+                .unwrap();
+            let aw_b = state
+                .apply_awareness_promotion_durable(
+                    &prop_crash_revert,
+                    Some("merge-verifier".into()),
+                    None,
+                    MemoryGovernancePolicy::AutoWithAwareness,
+                )
+                .await
+                .unwrap();
+            assert_eq!(aw_b.status, MemoryAwarenessStatus::Indexed);
+            let prep_rev_b = factory_memory::prepare_awareness_revert(
+                &mem_repo,
+                &aw_b,
+                "merge-verifier",
+                "revop-crash-b",
+            )
+            .unwrap()
+            .unwrap();
+            state
+                .store
+                .lock()
+                .unwrap()
+                .mark_awareness_reverting(
+                    &aw_b.id,
+                    &prep_rev_b.revert_operation_id,
+                    &prep_rev_b.revert_expected_file_sha256,
+                )
+                .unwrap();
+            let mut aw_b_rev = aw_b.clone();
+            aw_b_rev.status = MemoryAwarenessStatus::Reverting;
+            aw_b_rev.revert_operation_id = Some(prep_rev_b.revert_operation_id);
+            aw_b_rev.revert_expected_file_sha256 = Some(prep_rev_b.revert_expected_file_sha256);
+            let _ = factory_memory::execute_or_recover_awareness_revert(
+                &mem_repo,
+                &aw_b_rev,
+                "merge-verifier",
+                "merge-verifier",
+            )
+            .unwrap();
+
+            (started.run_id, aw_pending.id, aw_b.id)
+            // Daemon #1 crashes/drops here!
+        };
+
+        let commits_before_restart = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-list", "--count", "HEAD"])
+                .current_dir(&mem_root)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .parse::<usize>()
+        .unwrap();
+
+        // --- Boot Daemon #2 on reopened file-backed SQLite & run startup reconciliation! ---
+        let store2 = FactoryStore::open(&db_path).unwrap();
+        let state2 = AppState::new(
+            store2,
+            Arc::new(LocalTransport::local()),
+            Arc::new(FakeMux::new()),
+            Arc::new(PiHarnessAdapter::new()),
+            work_root.clone(),
+            false,
+        );
+        watcher::run_startup_reconciliation(&state2).await;
+
+        let commits_after_restart = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-list", "--count", "HEAD"])
+                .current_dir(&mem_root)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .parse::<usize>()
+        .unwrap();
+        assert_eq!(
+            commits_before_restart, commits_after_restart,
+            "startup awareness recovery MUST NOT create duplicate Git commits"
+        );
+
+        let recovered_events = state2
+            .store
+            .lock()
+            .unwrap()
+            .list_memory_awareness_events()
+            .unwrap();
+        assert_eq!(recovered_events.len(), 2);
+        let ev_a = recovered_events
+            .iter()
+            .find(|e| e.id == aw_pending_id)
+            .unwrap();
+        assert_eq!(ev_a.status, MemoryAwarenessStatus::Indexed);
+        assert!(ev_a.commit_sha.is_some());
+        let ev_b = recovered_events
+            .iter()
+            .find(|e| e.id == aw_reverting_id)
+            .unwrap();
+        assert_eq!(ev_b.status, MemoryAwarenessStatus::Reverted);
+        assert!(ev_b.revert_commit_sha.is_some());
+
+        // FTS5 reflects A applied and B reverted!
+        let fts_a = state2
+            .store
+            .lock()
+            .unwrap()
+            .search_memory("\"CRASH_WINDOW_A_TOKEN\"", 5)
+            .unwrap();
+        assert_eq!(fts_a.len(), 1);
+        let fts_b = state2
+            .store
+            .lock()
+            .unwrap()
+            .search_memory("\"CRASH_WINDOW_B_REVERT_ME\"", 5)
+            .unwrap();
+        assert!(fts_b.is_empty());
+
+        // P1 #4 & P2: 100% deterministic lock-contended concurrent Revert (zero sleeps!) —
+        // pin both futures and poll each directly to `Poll::Pending` while holding `held_guard`
+        // so BOTH callers have provably read `Indexed` and queued on `_target_guard`, then release!
+        let canon_mem = std::fs::canonicalize(&mem_root).unwrap();
+        let target_key = state::canonical_memory_target_key(
+            &canon_mem,
+            MemoryLayer::Persona,
+            "merge-verifier",
+            "personas/merge-verifier/rules.md",
+        );
+        let held_lock = state2.memory_target_lock(&target_key).unwrap();
+        let held_guard = held_lock.lock().await;
+        let mut fut1 = Box::pin(state2.revert_awareness_event_durable(&aw_pending_id));
+        let mut fut2 = Box::pin(state2.revert_awareness_event_durable(&aw_pending_id));
+        {
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            assert!(
+                std::future::Future::poll(fut1.as_mut(), &mut cx).is_pending(),
+                "fut1 must read Indexed and park on target_lock"
+            );
+            assert!(
+                std::future::Future::poll(fut2.as_mut(), &mut cx).is_pending(),
+                "fut2 must read Indexed and park on target_lock"
+            );
+        }
+        drop(held_guard);
+        let (conc_rev1, conc_rev2) = tokio::join!(fut1, fut2);
+        assert_eq!(conc_rev1.unwrap().status, MemoryAwarenessStatus::Reverted);
+        assert_eq!(conc_rev2.unwrap().status, MemoryAwarenessStatus::Reverted);
+        let final_a = state2
+            .store
+            .lock()
+            .unwrap()
+            .list_memory_awareness_events()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == aw_pending_id)
+            .unwrap();
+        assert_eq!(final_a.status, MemoryAwarenessStatus::Reverted);
+
+        // P1 #4: Unrecoverable `PendingWrite` (targeting hard-floored Global layer) transitions durably
+        // to `MemoryAwarenessStatus::Failed` on startup recovery instead of stranding in `PendingWrite`!
+        let prop_unrec = MemoryProposal {
+            id: "mp-unrecoverable-global".into(),
+            run_id: run_id.clone(),
+            target_layer: MemoryLayer::Global,
+            scope_id: "global".into(),
+            target_path: "global/forbidden.md".into(),
+            rationale: "unrecoverable".into(),
+            diff_markdown: "+blocked".into(),
+            status: MemoryProposalStatus::Pending,
+            created_at_ms: 600,
+        };
+        {
+            let store = state2.store.lock().unwrap();
+            store.upsert_memory_proposal(&prop_unrec).unwrap();
+            store
+                .upsert_memory_awareness_event(&MemoryAwarenessEvent {
+                    id: "aw-unrec".into(),
+                    operation_id: "op-unrec".into(),
+                    revert_operation_id: None,
+                    proposal_id: prop_unrec.id.clone(),
+                    run_id: run_id.clone(),
+                    change_id: None,
+                    persona_id: None,
+                    target_layer: MemoryLayer::Global,
+                    scope_id: "global".into(),
+                    rel_path: "global/forbidden.md".into(),
+                    before_file_sha256: None,
+                    after_file_sha256: None,
+                    revert_expected_file_sha256: None,
+                    promoted_block_sha256: "a".repeat(64),
+                    edited_block_sha256: None,
+                    commit_sha: None,
+                    revert_commit_sha: None,
+                    diff_markdown: "+blocked".into(),
+                    status: MemoryAwarenessStatus::PendingWrite,
+                    created_at_ms: 601,
+                    acknowledged_at_ms: None,
+                    reverted_at_ms: None,
+                })
+                .unwrap();
+        }
+        let _ = state2.reconcile_pending_awareness_events().await.unwrap();
+        let unrec_after = state2
+            .store
+            .lock()
+            .unwrap()
+            .list_memory_awareness_events()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == "aw-unrec")
+            .unwrap();
+        assert_eq!(
+            unrec_after.status,
+            MemoryAwarenessStatus::Failed,
+            "permanently unrecoverable PendingWrite MUST transition to Failed"
+        );
+
+        // P1 #10: Cross-project foreign ownership MUST be rejected on BOTH HTTP accept and durable awareness!
+        let app2 = build_app(state2.clone());
+        let create_beta = app2
+            .clone()
+            .oneshot(
+                Request::post("/api/projects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "slug": "beta",
+                            "name": "Beta",
+                            "memory_root": mem_root.to_string_lossy(),
+                            "trust_project_pi": false,
+                            "strict_arch_blocking": false,
+                            "repositories": [{
+                                "slug": "beta-svc",
+                                "local_path": repo_dir.to_string_lossy(),
+                                "default_branch": "main",
+                                "arch_role": "api"
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_beta.status(), StatusCode::OK);
+        let beta: CreateProjectResponse = serde_json::from_slice(
+            &axum::body::to_bytes(create_beta.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        let foreign_repo_prop = MemoryProposal {
+            id: "mp-foreign-repo".into(),
+            run_id: run_id.clone(), // originates in Project Alpha!
+            target_layer: MemoryLayer::Repository,
+            scope_id: beta.repositories[0].id.clone(), // Beta's repo ID!
+            target_path: "repos/beta/beta-svc/notes.md".into(),
+            rationale: "cross-project attempt".into(),
+            diff_markdown: "+stolen".into(),
+            status: MemoryProposalStatus::Pending,
+            created_at_ms: 610,
+        };
+        let foreign_proj_prop = MemoryProposal {
+            id: "mp-foreign-proj".into(),
+            run_id: run_id.clone(), // originates in Project Alpha!
+            target_layer: MemoryLayer::Project,
+            scope_id: beta.project.id.clone(), // Beta's project ID!
+            target_path: "projects/beta/adr.md".into(),
+            rationale: "cross-project attempt".into(),
+            diff_markdown: "+stolen".into(),
+            status: MemoryProposalStatus::Pending,
+            created_at_ms: 611,
+        };
+        {
+            let store = state2.store.lock().unwrap();
+            store.upsert_memory_proposal(&foreign_repo_prop).unwrap();
+            store.upsert_memory_proposal(&foreign_proj_prop).unwrap();
+        }
+        let rej_repo = app2
+            .clone()
+            .oneshot(
+                Request::post("/api/memory/proposals/mp-foreign-repo/accept")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rej_repo.status(), StatusCode::BAD_REQUEST);
+        let rej_proj = app2
+            .clone()
+            .oneshot(
+                Request::post("/api/memory/proposals/mp-foreign-proj/accept")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rej_proj.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            state2
+                .apply_awareness_promotion_durable(
+                    &foreign_repo_prop,
+                    None,
+                    None,
+                    MemoryGovernancePolicy::AutoWithAwareness
+                )
+                .await
+                .is_err(),
+            "durable awareness promotion MUST also reject foreign-project repo IDs"
+        );
+        assert!(
+            state2
+                .apply_awareness_promotion_durable(
+                    &foreign_proj_prop,
+                    None,
+                    None,
+                    MemoryGovernancePolicy::AutoWithAwareness
+                )
+                .await
+                .is_err(),
+            "durable awareness promotion MUST also reject foreign-project project IDs"
+        );
+
+        // P1 #1 (Legacy repo slug colliding with a project slug on the same memory root):
+        // Register repo slug `beta` inside project `alpha` (while project `beta` exists on the SAME mem_root!).
+        // A proposal from `alpha` targeting legacy `repos/beta/beta-svc/notes.md` MUST be rejected
+        // on BOTH HTTP accept AND durable awareness promotion!
+        let alpha_proj_id = state2
+            .store
+            .lock()
+            .unwrap()
+            .list_projects()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.slug == "alpha")
+            .unwrap()
+            .id;
+        state2
+            .store
+            .lock()
+            .unwrap()
+            .upsert_repository(&Repository {
+                id: "repo-alpha-named-beta".into(),
+                project_id: alpha_proj_id,
+                slug: "beta".into(),
+                local_path: repo_dir.to_string_lossy().into_owned(),
+                default_branch: "main".into(),
+                arch_role: "collision".into(),
+                in_repo_memory_paths: vec![],
+            })
+            .unwrap();
+        let colliding_legacy_prop = MemoryProposal {
+            id: "mp-collide-proj-ns".into(),
+            run_id: run_id.clone(), // Project `alpha`
+            target_layer: MemoryLayer::Repository,
+            scope_id: "repo-alpha-named-beta".into(), // alpha's own repo named `beta`!
+            target_path: "repos/beta/beta-svc/notes.md".into(), // collides with project `beta`'s qualified namespace!
+            rationale: "legacy collision check".into(),
+            diff_markdown: "+should be rejected".into(),
+            status: MemoryProposalStatus::Pending,
+            created_at_ms: 615,
+        };
+        state2
+            .store
+            .lock()
+            .unwrap()
+            .upsert_memory_proposal(&colliding_legacy_prop)
+            .unwrap();
+        let rej_collide = app2
+            .oneshot(
+                Request::post("/api/memory/proposals/mp-collide-proj-ns/accept")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rej_collide.status(),
+            StatusCode::CONFLICT,
+            "legacy repo path colliding with another project slug MUST be rejected"
+        );
+        assert!(
+            state2
+                .apply_awareness_promotion_durable(
+                    &colliding_legacy_prop,
+                    None,
+                    None,
+                    MemoryGovernancePolicy::AutoWithAwareness
+                )
+                .await
+                .is_err(),
+            "durable awareness promotion MUST reject legacy repo path colliding with project namespace"
+        );
+
+        // P1 #3: Retryable Git error during PendingWrite recovery MUST keep status `PendingWrite`
+        // (NOT prematurely mark `Failed`), and succeed once Git is available again!
+        let prop_retryable = MemoryProposal {
+            id: "mp-retryable-git".into(),
+            run_id: run_id.clone(),
+            target_layer: MemoryLayer::Persona,
+            scope_id: "merge-verifier".into(),
+            target_path: "personas/merge-verifier/retryable.md".into(),
+            rationale: "transient git error".into(),
+            diff_markdown: "+RETRYABLE_RECOVERED_TOKEN".into(),
+            status: MemoryProposalStatus::Pending,
+            created_at_ms: 620,
+        };
+        {
+            let store = state2.store.lock().unwrap();
+            store.upsert_memory_proposal(&prop_retryable).unwrap();
+            store
+                .upsert_memory_awareness_event(&MemoryAwarenessEvent {
+                    id: "aw-retryable".into(),
+                    operation_id: "op-retryable".into(),
+                    revert_operation_id: None,
+                    proposal_id: prop_retryable.id.clone(),
+                    run_id: run_id.clone(),
+                    change_id: None,
+                    persona_id: Some("merge-verifier".into()),
+                    target_layer: MemoryLayer::Persona,
+                    scope_id: "merge-verifier".into(),
+                    rel_path: "personas/merge-verifier/retryable.md".into(),
+                    before_file_sha256: None,
+                    after_file_sha256: None,
+                    revert_expected_file_sha256: None,
+                    promoted_block_sha256: factory_memory::sha256_hex(b"RETRYABLE_RECOVERED_TOKEN"),
+                    edited_block_sha256: None,
+                    commit_sha: None,
+                    revert_commit_sha: None,
+                    diff_markdown: prop_retryable.diff_markdown.clone(),
+                    status: MemoryAwarenessStatus::PendingWrite,
+                    created_at_ms: 621,
+                    acknowledged_at_ms: None,
+                    reverted_at_ms: None,
+                })
+                .unwrap();
+        }
+        // Temporarily move `.git` aside to simulate transient Git unavailability -> stays PendingWrite!
+        let git_dir = mem_root.join(".git");
+        let git_backup = tmp.join("git-backup");
+        std::fs::rename(&git_dir, &git_backup).unwrap();
+        let _ = state2.reconcile_pending_awareness_events().await.unwrap();
+        let mid_retry = state2
+            .store
+            .lock()
+            .unwrap()
+            .list_memory_awareness_events()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == "aw-retryable")
+            .unwrap();
+        assert_eq!(
+            mid_retry.status,
+            MemoryAwarenessStatus::PendingWrite,
+            "transient Git error MUST leave PendingWrite retryable (not Failed)"
+        );
+        // Restore `.git` -> next reconciliation recovers cleanly to Indexed!
+        std::fs::rename(&git_backup, &git_dir).unwrap();
+        assert_eq!(
+            state2.reconcile_pending_awareness_events().await.unwrap(),
+            1
+        );
+        let after_retry = state2
+            .store
+            .lock()
+            .unwrap()
+            .list_memory_awareness_events()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == "aw-retryable")
+            .unwrap();
+        assert_eq!(after_retry.status, MemoryAwarenessStatus::Indexed);
+
+        // P1: A persisted `Reverting` event encountering a deterministic `ApiError::Memory(UnsafePath)`
+        // MUST transition durably to `MemoryAwarenessStatus::Failed` (not remain stuck in `Reverting`)!
+        let prop_bad_rev = MemoryProposal {
+            id: "mp-bad-reverting-path".into(),
+            run_id: run_id.clone(),
+            target_layer: MemoryLayer::Persona,
+            scope_id: "merge-verifier".into(),
+            target_path: "personas/merge-verifier/../escape.md".into(),
+            rationale: "unsafe revert path".into(),
+            diff_markdown: "+x".into(),
+            status: MemoryProposalStatus::Accepted,
+            created_at_ms: 630,
+        };
+        {
+            let store = state2.store.lock().unwrap();
+            store.upsert_memory_proposal(&prop_bad_rev).unwrap();
+            store
+                .upsert_memory_awareness_event(&MemoryAwarenessEvent {
+                    id: "aw-bad-reverting".into(),
+                    operation_id: "op-bad-rev".into(),
+                    revert_operation_id: Some("revop-bad-rev".into()),
+                    proposal_id: prop_bad_rev.id.clone(),
+                    run_id: run_id.clone(),
+                    change_id: None,
+                    persona_id: Some("merge-verifier".into()),
+                    target_layer: MemoryLayer::Persona,
+                    scope_id: "merge-verifier".into(),
+                    rel_path: "personas/merge-verifier/../escape.md".into(),
+                    before_file_sha256: None,
+                    after_file_sha256: None,
+                    revert_expected_file_sha256: Some("b".repeat(64)),
+                    promoted_block_sha256: "a".repeat(64),
+                    edited_block_sha256: None,
+                    commit_sha: Some("deadbeef".into()),
+                    revert_commit_sha: None,
+                    diff_markdown: "+x".into(),
+                    status: MemoryAwarenessStatus::Reverting,
+                    created_at_ms: 631,
+                    acknowledged_at_ms: None,
+                    reverted_at_ms: None,
+                })
+                .unwrap();
+        }
+        let _ = state2.reconcile_pending_awareness_events().await.unwrap();
+        let bad_rev_after = state2
+            .store
+            .lock()
+            .unwrap()
+            .list_memory_awareness_events()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == "aw-bad-reverting")
+            .unwrap();
+        assert_eq!(
+            bad_rev_after.status,
+            MemoryAwarenessStatus::Failed,
+            "permanent ApiError::Memory(UnsafePath) during Reverting recovery MUST transition to Failed"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

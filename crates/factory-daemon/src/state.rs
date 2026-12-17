@@ -5,7 +5,11 @@ use std::sync::{Arc, Mutex};
 use factory_domain::*;
 use factory_engine::FactoryEngine;
 use factory_harness::{HarnessAdapter, PiHarnessAdapter};
-use factory_memory::MemoryRepository;
+use factory_memory::{
+    MemoryRepository, RepoOwnerHint, RevertOutcome, execute_awareness_write_and_commit,
+    execute_or_recover_awareness_revert, prepare_awareness_promotion, prepare_awareness_revert,
+    scan_in_repo_memory_paths_at_default_branch,
+};
 use factory_mux::MultiplexerAdapter;
 use factory_store::FactoryStore;
 use factory_transport::NodeTransport;
@@ -14,21 +18,19 @@ use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult};
 
-/// Canonical root-scoped MemoryDoc ID shared by full scans AND promotions (P1 #4).
+/// Canonical collision-free MemoryDoc ID shared by full scans AND promotions (RFC-004 §8.2).
 pub fn canonical_memory_doc_id(
     canonical_root: &Path,
+    scope_owner_id: &str,
     layer: MemoryLayer,
     rel_path: &str,
 ) -> String {
-    let norm_rel = rel_path.replace('\\', "/");
-    let scoped_seed = format!(
-        "{}:{:?}:{norm_rel}",
-        canonical_root.to_string_lossy(),
-        layer
-    );
-    format!(
-        "mem-{}",
-        &factory_memory::sha256_hex(scoped_seed.as_bytes())[..16]
+    factory_memory::canonical_memory_doc_id(
+        MemorySourceKind::FactoryRepo,
+        canonical_root,
+        scope_owner_id,
+        layer,
+        rel_path,
     )
 }
 
@@ -238,28 +240,68 @@ impl AppState {
     }
 
     /// Strictly open, validate (rejecting symlinks, regular files, and invalid parents like
-    /// `<regular-file>/memory`), and scan a memory root before committing project creation (P1).
-    pub fn validate_and_scan_memory_root_strict(root: &Path) -> ApiResult<Vec<MemoryDoc>> {
+    /// `<regular-file>/memory`), and scan a memory root with explicit ownership hints (RFC-004 §8.2).
+    pub fn validate_and_scan_memory_root_strict(
+        root: &Path,
+        owners: &[RepoOwnerHint],
+    ) -> ApiResult<Vec<MemoryDoc>> {
         let repo = MemoryRepository::open(root)?;
-        let canonical_root = repo.root().to_path_buf();
-        let mut docs = repo.scan_all()?;
-        for doc in &mut docs {
-            doc.id = canonical_memory_doc_id(&canonical_root, doc.layer, &doc.rel_path);
-        }
-        Ok(docs)
+        Ok(repo.scan_all_with_owners(owners)?)
     }
 
-    /// Scan one memory root if present and produce canonical root-scoped `MemoryDoc`s (P1 #4 & #8).
-    pub fn scan_memory_root_scoped(root: &Path) -> ApiResult<Vec<MemoryDoc>> {
+    /// Scan one memory root if present and produce canonical owner-scoped `MemoryDoc`s.
+    pub fn scan_memory_root_scoped(
+        root: &Path,
+        owners: &[RepoOwnerHint],
+    ) -> ApiResult<Vec<MemoryDoc>> {
         if !root.exists() {
             return Ok(Vec::new());
         }
-        Self::validate_and_scan_memory_root_strict(root)
+        Self::validate_and_scan_memory_root_strict(root, owners)
+    }
+
+    /// Collect stable `(project_id, project_slug, repo_id, repo_slug)` ownership hints for a memory root.
+    pub fn collect_owner_hints_for_root(
+        projects: &[Project],
+        repositories: &[Repository],
+        root: &Path,
+    ) -> Vec<RepoOwnerHint> {
+        let canonical_target = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let mut hints = Vec::new();
+        for proj in projects {
+            let proj_root = PathBuf::from(&proj.memory_root);
+            let canonical_proj = std::fs::canonicalize(&proj_root).unwrap_or(proj_root);
+            if canonical_proj != canonical_target {
+                continue;
+            }
+            let proj_repos: Vec<&Repository> = repositories
+                .iter()
+                .filter(|r| r.project_id == proj.id)
+                .collect();
+            if proj_repos.is_empty() {
+                hints.push(RepoOwnerHint {
+                    project_id: proj.id.clone(),
+                    project_slug: proj.slug.clone(),
+                    repo_id: String::new(),
+                    repo_slug: String::new(),
+                });
+            } else {
+                for r in proj_repos {
+                    hints.push(RepoOwnerHint {
+                        project_id: proj.id.clone(),
+                        project_slug: proj.slug.clone(),
+                        repo_id: r.id.clone(),
+                        repo_slug: r.slug.clone(),
+                    });
+                }
+            }
+        }
+        hints
     }
 
     /// Scan the canonical memory root AND all distinct configured project memory roots under the
     /// exclusive memory sync write lock, reconciling additions/updates AND pruning deleted files
-    /// without racing concurrent accepted promotions (P1 #4, #5, #9).
+    /// without racing concurrent accepted promotions (P1 #4, #5, #9 & RFC-004 §8.2).
     pub async fn sync_all_memory_roots_locked(&self) -> ApiResult<usize> {
         let _write_guard = self.memory_sync_lock.write().await;
         self.sync_all_memory_roots_inner()
@@ -275,25 +317,46 @@ impl AppState {
     }
 
     fn sync_all_memory_roots_inner(&self) -> ApiResult<usize> {
-        let mut roots = std::collections::BTreeSet::new();
-        roots.insert(self.work_root.join("memory"));
-        {
+        let (projects, repositories) = {
             let store = self
                 .store
                 .lock()
                 .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-            for proj in store.list_projects()? {
-                let p = PathBuf::from(&proj.memory_root);
-                if p.is_absolute() {
-                    roots.insert(p);
-                }
+            (store.list_projects()?, store.list_repositories()?)
+        };
+
+        let mut roots = std::collections::BTreeSet::new();
+        roots.insert(self.work_root.join("memory"));
+        for proj in &projects {
+            let p = PathBuf::from(&proj.memory_root);
+            if p.is_absolute() {
+                roots.insert(p);
             }
         }
 
         let mut all_docs: BTreeMap<String, MemoryDoc> = BTreeMap::new();
         for root in roots {
-            for doc in Self::scan_memory_root_scoped(&root)? {
+            let owners = Self::collect_owner_hints_for_root(&projects, &repositories, &root);
+            for doc in Self::scan_memory_root_scoped(&root, &owners)? {
                 all_docs.insert(doc.id.clone(), doc);
+            }
+        }
+        // Index optional `in_repo_memory_paths` strictly from each repository's configured
+        // `default_branch` Git tree (never reading unmerged feature-branch edits — P1 #12).
+        for repo in &repositories {
+            if repo.in_repo_memory_paths.is_empty() {
+                continue;
+            }
+            let repo_path = Path::new(&repo.local_path);
+            if repo_path.is_dir() {
+                for doc in scan_in_repo_memory_paths_at_default_branch(
+                    repo_path,
+                    &repo.id,
+                    &repo.default_branch,
+                    &repo.in_repo_memory_paths,
+                )? {
+                    all_docs.insert(doc.id.clone(), doc);
+                }
             }
         }
 
@@ -305,6 +368,534 @@ impl AppState {
             .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
         store.replace_synced_memory_docs(&docs_vec)?;
         Ok(count)
+    }
+
+    /// Resolve `(memory_root, target_slug, scope_owner_id)` for a durable promotion or awareness event
+    /// strictly scoped to its originating project (P1 #4 & P1 #10).
+    pub fn resolve_memory_target_context(
+        &self,
+        run_id: &str,
+        target_layer: MemoryLayer,
+        scope_id: &str,
+        target_path: &str,
+    ) -> ApiResult<(String, String, String)> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let runs = store.list_runs()?;
+        let reqs = store.list_requirements()?;
+        let projects = store.list_projects()?;
+        let repos = store.list_repositories()?;
+
+        let project = runs
+            .iter()
+            .find(|r| r.id == run_id)
+            .and_then(|r| reqs.iter().find(|req| req.id == r.requirement_id))
+            .and_then(|req| projects.iter().find(|p| p.id == req.project_id))
+            .cloned();
+
+        let mem_root = project
+            .as_ref()
+            .map(|p| p.memory_root.clone())
+            .unwrap_or_else(|| self.work_root.join("memory").to_string_lossy().into_owned());
+
+        let (slug, owner_id) = match target_layer {
+            MemoryLayer::Global => ("global".to_string(), "global".to_string()),
+            MemoryLayer::Project => {
+                // P1 #10: Strictly require originating project and refuse foreign project IDs/slugs!
+                let Some(ref orig_proj) = project else {
+                    return Err(ApiError::BadRequest(format!(
+                        "cannot resolve originating project for run `{run_id}`"
+                    )));
+                };
+                if orig_proj.id != scope_id && orig_proj.slug != scope_id {
+                    return Err(ApiError::BadRequest(format!(
+                        "project memory target `{scope_id}` does not match originating project `{}`",
+                        orig_proj.id
+                    )));
+                }
+                (orig_proj.slug.clone(), orig_proj.id.clone())
+            }
+            MemoryLayer::Repository => {
+                // P1 #10: Require originating project and resolve Repository EXCLUSIVELY within it!
+                let Some(ref orig_proj) = project else {
+                    return Err(ApiError::BadRequest(format!(
+                        "cannot resolve originating project for run `{run_id}`"
+                    )));
+                };
+                let matched_repo = repos.iter().find(|r| {
+                    r.project_id == orig_proj.id && (r.id == scope_id || r.slug == scope_id)
+                });
+                let Some(repo) = matched_repo else {
+                    return Err(ApiError::BadRequest(format!(
+                        "repository `{scope_id}` does not belong to originating project `{}`",
+                        orig_proj.id
+                    )));
+                };
+                let norm_path = target_path.replace('\\', "/");
+                let qualified_prefix = format!("repos/{}/{}/", orig_proj.slug, repo.slug);
+                if norm_path.starts_with(&qualified_prefix) {
+                    (format!("{}/{}", orig_proj.slug, repo.slug), repo.id.clone())
+                } else {
+                    let owners_on_root =
+                        Self::collect_owner_hints_for_root(&projects, &repos, Path::new(&mem_root));
+                    let same_slug_count = owners_on_root
+                        .iter()
+                        .filter(|h| h.repo_slug == repo.slug)
+                        .count();
+                    // P1 #1: Reject legacy `repos/<repo_slug>/...` whenever `<repo_slug>` ALSO
+                    // collides with ANY project slug on the same memory root (prevents writing into
+                    // another project's qualified namespace `repos/<other_project>/<other_repo>/...`)!
+                    let collides_with_project_slug = owners_on_root
+                        .iter()
+                        .any(|h| !h.project_slug.is_empty() && h.project_slug == repo.slug);
+                    if same_slug_count != 1 || collides_with_project_slug {
+                        return Err(ApiError::Conflict(format!(
+                            "legacy repository memory path `{target_path}` is ambiguous or collides with a project namespace under `{mem_root}`; use project-qualified `repos/{}/{}/...`",
+                            orig_proj.slug, repo.slug
+                        )));
+                    }
+                    (repo.slug.clone(), repo.id.clone())
+                }
+            }
+            MemoryLayer::WorkflowType | MemoryLayer::Persona => {
+                (scope_id.to_string(), scope_id.to_string())
+            }
+            MemoryLayer::Task => {
+                return Err(ApiError::BadRequest(
+                    "Ephemeral Task memory cannot be promoted directly as a durable target layer"
+                        .into(),
+                ));
+            }
+        };
+
+        Ok((mem_root, slug, owner_id))
+    }
+
+    /// Execute a full durable `auto_with_awareness` promotion:
+    /// 1. Hold `memory_sync_lock.read()` + canonical `memory_target_lock`.
+    /// 2. Prepare & persist `PendingWrite` journal row BEFORE touching disk.
+    /// 3. Write delimited block & isolate Git commit (`Factory-Op`).
+    /// 4. Atomically finalize `Indexed` + upsert FTS5 `MemoryDoc` (P1 #4).
+    pub async fn apply_awareness_promotion_durable(
+        &self,
+        proposal: &MemoryProposal,
+        persona_id: Option<String>,
+        change_id: Option<String>,
+        effective_policy: MemoryGovernancePolicy,
+    ) -> ApiResult<MemoryAwarenessEvent> {
+        let (mem_root, target_slug, scope_owner_id) = self.resolve_memory_target_context(
+            &proposal.run_id,
+            proposal.target_layer,
+            &proposal.scope_id,
+            &proposal.target_path,
+        )?;
+        let _sync_read = self.memory_sync_lock.read().await;
+        let mem_repo = MemoryRepository::open(&mem_root)?;
+        let canonical_root = mem_repo.root().to_path_buf();
+        let target_key = canonical_memory_target_key(
+            &canonical_root,
+            proposal.target_layer,
+            &target_slug,
+            &proposal.target_path,
+        );
+        let target_lock = self.memory_target_lock(&target_key)?;
+        let _target_guard = target_lock.lock().await;
+
+        let op_id = format!("op-{}", Uuid::new_v4().simple());
+        let prepared = prepare_awareness_promotion(
+            &mem_repo,
+            proposal,
+            &target_slug,
+            &scope_owner_id,
+            op_id.clone(),
+            effective_policy,
+        )?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut ev = MemoryAwarenessEvent {
+            id: format!("aw-{}", Uuid::new_v4().simple()),
+            operation_id: op_id,
+            revert_operation_id: None,
+            proposal_id: proposal.id.clone(),
+            run_id: proposal.run_id.clone(),
+            change_id,
+            persona_id,
+            target_layer: proposal.target_layer,
+            scope_id: scope_owner_id.clone(),
+            rel_path: proposal.target_path.clone(),
+            before_file_sha256: prepared.before_file_sha256.clone(),
+            after_file_sha256: None,
+            revert_expected_file_sha256: None,
+            promoted_block_sha256: prepared.promoted_block_sha256.clone(),
+            edited_block_sha256: None,
+            commit_sha: None,
+            revert_commit_sha: None,
+            diff_markdown: proposal.diff_markdown.clone(),
+            status: MemoryAwarenessStatus::PendingWrite,
+            created_at_ms: now_ms,
+            acknowledged_at_ms: None,
+            reverted_at_ms: None,
+        };
+        {
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+            store.upsert_memory_awareness_event(&ev)?;
+        }
+
+        let applied = execute_awareness_write_and_commit(&mem_repo, &prepared)?;
+        {
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+            store.finalize_awareness_promotion_and_upsert_doc(
+                &ev.id,
+                &applied.commit_sha,
+                &applied.after_file_sha256,
+                &applied.doc,
+            )?;
+        }
+        ev.status = MemoryAwarenessStatus::Indexed;
+        ev.commit_sha = Some(applied.commit_sha);
+        ev.after_file_sha256 = Some(applied.after_file_sha256);
+        Ok(ev)
+    }
+
+    /// Execute a durable, conflict-safe, crash-idempotent 1-click Awareness Revert holding
+    /// `memory_sync_lock.read()` + canonical `memory_target_lock` across prepare, persist, and execute (P1 #4 & #6).
+    pub async fn revert_awareness_event_durable(
+        &self,
+        event_id: &str,
+    ) -> ApiResult<MemoryAwarenessEvent> {
+        let initial_ev = {
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+            store
+                .list_memory_awareness_events()?
+                .into_iter()
+                .find(|e| e.id == event_id)
+                .ok_or_else(|| ApiError::NotFound(format!("memory_awareness_event `{event_id}`")))?
+        };
+        if initial_ev.status == MemoryAwarenessStatus::Reverted {
+            return Ok(initial_ev);
+        }
+
+        let (mem_root, target_slug, scope_owner_id) = self.resolve_memory_target_context(
+            &initial_ev.run_id,
+            initial_ev.target_layer,
+            &initial_ev.scope_id,
+            &initial_ev.rel_path,
+        )?;
+        let _sync_read = self.memory_sync_lock.read().await;
+        let mem_repo = MemoryRepository::open(&mem_root)?;
+        let canonical_root = mem_repo.root().to_path_buf();
+        let target_key = canonical_memory_target_key(
+            &canonical_root,
+            initial_ev.target_layer,
+            &target_slug,
+            &initial_ev.rel_path,
+        );
+        let target_lock = self.memory_target_lock(&target_key)?;
+        let _target_guard = target_lock.lock().await;
+
+        // P1 #4: Reload freshly AFTER acquiring target lock so concurrent Reverts return idempotent Reverted!
+        let mut ev = {
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+            store
+                .list_memory_awareness_events()?
+                .into_iter()
+                .find(|e| e.id == event_id)
+                .ok_or_else(|| ApiError::NotFound(format!("memory_awareness_event `{event_id}`")))?
+        };
+        if ev.status == MemoryAwarenessStatus::Reverted {
+            return Ok(ev);
+        }
+
+        if ev.status != MemoryAwarenessStatus::Reverting || ev.revert_operation_id.is_none() {
+            let rev_op_id = ev
+                .revert_operation_id
+                .clone()
+                .unwrap_or_else(|| format!("revop-{}", Uuid::new_v4().simple()));
+            match prepare_awareness_revert(&mem_repo, &ev, &target_slug, rev_op_id)? {
+                Ok(prep) => {
+                    {
+                        let store = self
+                            .store
+                            .lock()
+                            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+                        store.mark_awareness_reverting(
+                            &ev.id,
+                            &prep.revert_operation_id,
+                            &prep.revert_expected_file_sha256,
+                        )?;
+                    }
+                    ev.status = MemoryAwarenessStatus::Reverting;
+                    ev.revert_operation_id = Some(prep.revert_operation_id);
+                    ev.revert_expected_file_sha256 = Some(prep.revert_expected_file_sha256);
+                }
+                Err(_) => {
+                    let store = self
+                        .store
+                        .lock()
+                        .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+                    let changed = store.mark_awareness_revert_conflict(&ev.id)?;
+                    if changed {
+                        ev.status = MemoryAwarenessStatus::RevertConflict;
+                    } else if let Some(fresh) = store
+                        .list_memory_awareness_events()?
+                        .into_iter()
+                        .find(|e| e.id == event_id)
+                    {
+                        return Ok(fresh);
+                    }
+                    return Ok(ev);
+                }
+            }
+        }
+
+        let outcome =
+            execute_or_recover_awareness_revert(&mem_repo, &ev, &target_slug, &scope_owner_id)?;
+        let outcome = match outcome {
+            RevertOutcome::NeedsReprepare {
+                updated_expected_file_sha256,
+            } => {
+                let rev_op = ev.revert_operation_id.clone().unwrap_or_default();
+                {
+                    let store = self
+                        .store
+                        .lock()
+                        .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+                    store.mark_awareness_reverting(
+                        &ev.id,
+                        &rev_op,
+                        &updated_expected_file_sha256,
+                    )?;
+                }
+                ev.revert_expected_file_sha256 = Some(updated_expected_file_sha256);
+                execute_or_recover_awareness_revert(&mem_repo, &ev, &target_slug, &scope_owner_id)?
+            }
+            other => other,
+        };
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        match outcome {
+            RevertOutcome::AlreadyReverted { commit_sha } => {
+                ev.status = MemoryAwarenessStatus::Reverted;
+                ev.revert_commit_sha = commit_sha;
+                Ok(ev)
+            }
+            RevertOutcome::Reverted {
+                doc,
+                revert_commit_sha,
+            } => {
+                let store = self
+                    .store
+                    .lock()
+                    .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+                store.finalize_awareness_revert_and_upsert_doc(
+                    &ev.id,
+                    &revert_commit_sha,
+                    now_ms,
+                    &doc,
+                )?;
+                ev.status = MemoryAwarenessStatus::Reverted;
+                ev.revert_commit_sha = Some(revert_commit_sha);
+                ev.reverted_at_ms = Some(now_ms);
+                Ok(ev)
+            }
+            RevertOutcome::Conflict { .. } | RevertOutcome::NeedsReprepare { .. } => {
+                let store = self
+                    .store
+                    .lock()
+                    .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+                store.mark_awareness_revert_conflict(&ev.id)?;
+                ev.status = MemoryAwarenessStatus::RevertConflict;
+                Ok(ev)
+            }
+        }
+    }
+
+    /// Startup recovery for any `PendingWrite` or `Reverting` awareness journal rows left behind by
+    /// a daemon crash between Git commit / atomic write and SQLite finalization (P1 #4 & RFC-004 §8.3).
+    pub async fn reconcile_pending_awareness_events(&self) -> ApiResult<usize> {
+        if self.demo_mode {
+            return Ok(0);
+        }
+        let pending = {
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+            store.list_pending_awareness_recovery_events()?
+        };
+        let mut recovered = 0usize;
+        for ev in pending {
+            match ev.status {
+                MemoryAwarenessStatus::PendingWrite => {
+                    let proposal = {
+                        let store = self
+                            .store
+                            .lock()
+                            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+                        store
+                            .list_memory_proposals()?
+                            .into_iter()
+                            .find(|p| p.id == ev.proposal_id)
+                    };
+                    let Some(proposal) = proposal else {
+                        tracing::warn!(
+                            operation_id = %ev.operation_id,
+                            event_id = %ev.id,
+                            proposal_id = %ev.proposal_id,
+                            "awareness recovery failed permanently: source proposal missing"
+                        );
+                        self.mark_awareness_failed_strict(&ev.id)?;
+                        continue;
+                    };
+                    let (mem_root, target_slug, scope_owner_id) = match self
+                        .resolve_memory_target_context(
+                            &ev.run_id,
+                            ev.target_layer,
+                            &ev.scope_id,
+                            &ev.rel_path,
+                        ) {
+                        Ok(ctx) => ctx,
+                        Err(err) => {
+                            let permanent = is_permanent_api_error(&err);
+                            tracing::warn!(
+                                operation_id = %ev.operation_id,
+                                event_id = %ev.id,
+                                permanent,
+                                error = %err,
+                                "awareness recovery target resolution error"
+                            );
+                            if permanent {
+                                self.mark_awareness_failed_strict(&ev.id)?;
+                            }
+                            continue;
+                        }
+                    };
+                    let _sync_read = self.memory_sync_lock.read().await;
+                    let mem_repo = match MemoryRepository::open(&mem_root) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            let permanent = is_permanent_memory_error(&err);
+                            tracing::warn!(
+                                operation_id = %ev.operation_id,
+                                event_id = %ev.id,
+                                memory_root = %mem_root,
+                                permanent,
+                                error = %err,
+                                "awareness recovery failed opening memory root"
+                            );
+                            if permanent {
+                                self.mark_awareness_failed_strict(&ev.id)?;
+                            }
+                            continue;
+                        }
+                    };
+                    let canonical_root = mem_repo.root().to_path_buf();
+                    let target_key = canonical_memory_target_key(
+                        &canonical_root,
+                        ev.target_layer,
+                        &target_slug,
+                        &ev.rel_path,
+                    );
+                    let target_lock = self.memory_target_lock(&target_key)?;
+                    let _target_guard = target_lock.lock().await;
+                    let prepared = match prepare_awareness_promotion(
+                        &mem_repo,
+                        &proposal,
+                        &target_slug,
+                        &scope_owner_id,
+                        ev.operation_id.clone(),
+                        MemoryGovernancePolicy::AutoWithAwareness,
+                    ) {
+                        Ok(p) => p,
+                        Err(err) => {
+                            // P1 #3: Separate deterministic validation/governance errors from retryable I/O!
+                            let permanent = is_permanent_memory_error(&err);
+                            tracing::warn!(
+                                operation_id = %ev.operation_id,
+                                event_id = %ev.id,
+                                permanent,
+                                error = %err,
+                                "awareness recovery preparation error"
+                            );
+                            if permanent {
+                                self.mark_awareness_failed_strict(&ev.id)?;
+                            }
+                            continue;
+                        }
+                    };
+                    match execute_awareness_write_and_commit(&mem_repo, &prepared) {
+                        Ok(applied) => {
+                            let store = self
+                                .store
+                                .lock()
+                                .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+                            store.finalize_awareness_promotion_and_upsert_doc(
+                                &ev.id,
+                                &applied.commit_sha,
+                                &applied.after_file_sha256,
+                                &applied.doc,
+                            )?;
+                            recovered += 1;
+                        }
+                        Err(err) => {
+                            let permanent = is_permanent_memory_error(&err);
+                            tracing::warn!(
+                                operation_id = %ev.operation_id,
+                                event_id = %ev.id,
+                                permanent,
+                                error = %err,
+                                "awareness recovery execute error"
+                            );
+                            if permanent {
+                                self.mark_awareness_failed_strict(&ev.id)?;
+                            }
+                        }
+                    }
+                }
+                MemoryAwarenessStatus::Reverting => {
+                    match self.revert_awareness_event_durable(&ev.id).await {
+                        Ok(_) => recovered += 1,
+                        Err(err) => {
+                            let permanent = is_permanent_api_error(&err);
+                            tracing::warn!(
+                                operation_id = ?ev.revert_operation_id,
+                                event_id = %ev.id,
+                                permanent,
+                                error = %err,
+                                "awareness revert recovery failed"
+                            );
+                            if permanent {
+                                self.mark_awareness_failed_strict(&ev.id)?;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(recovered)
+    }
+
+    fn mark_awareness_failed_strict(&self, event_id: &str) -> ApiResult<()> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store.mark_awareness_failed(event_id)?;
+        Ok(())
     }
 
     pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
@@ -689,4 +1280,29 @@ fn default_live_personas() -> Vec<ResolvedPersona> {
             ("anthropic", "claude-sonnet-4-6", ThinkingLevel::Medium),
         ),
     ]
+}
+
+/// Classify deterministic validation/governance/ownership errors as permanent vs. retryable I/O & Git (P1 #3).
+fn is_permanent_memory_error(err: &factory_memory::MemoryError) -> bool {
+    matches!(
+        err,
+        factory_memory::MemoryError::InvalidPromotion { .. }
+            | factory_memory::MemoryError::UnsafePath { .. }
+            | factory_memory::MemoryError::SymlinkNotAllowed(_)
+            | factory_memory::MemoryError::InvalidMemoryRoot(_)
+            | factory_memory::MemoryError::FileTooLarge { .. }
+            | factory_memory::MemoryError::AmbiguousLegacyRepoScope { .. }
+            | factory_memory::MemoryError::UnownedLegacyRepoScope { .. }
+            | factory_memory::MemoryError::UnownedQualifiedRepoScope { .. }
+            | factory_memory::MemoryError::UnownedProjectScope { .. }
+            | factory_memory::MemoryError::AmbiguousProjectRepoDirectory { .. }
+    )
+}
+
+fn is_permanent_api_error(err: &ApiError) -> bool {
+    match err {
+        ApiError::BadRequest(_) | ApiError::Conflict(_) | ApiError::NotFound(_) => true,
+        ApiError::Memory(mem_err) => is_permanent_memory_error(mem_err),
+        _ => false,
+    }
 }

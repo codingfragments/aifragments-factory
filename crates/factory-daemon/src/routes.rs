@@ -251,6 +251,7 @@ async fn post_launch_stage(
             .to_string_lossy()
             .into_owned(),
         trust_project_pi: req.trust_project_pi.unwrap_or(false),
+        trust_project_workflows: false,
         strict_arch_blocking: false,
         created_at_ms: now_ms,
     };
@@ -261,6 +262,7 @@ async fn post_launch_stage(
         local_path: req.repo_path.clone(),
         default_branch: "main".into(),
         arch_role: "workspace".into(),
+        in_repo_memory_paths: vec![],
     };
     let req_record = Requirement {
         id: req_id.clone(),
@@ -269,6 +271,7 @@ async fn post_launch_stage(
         title: req.title,
         description: req.prompt.clone(),
         target_repo_ids: vec![repo_id],
+        workflow_family: "feature-sdlc".into(),
         status: RequirementStatus::Active,
         created_at_ms: now_ms,
     };
@@ -287,16 +290,21 @@ async fn post_launch_stage(
     let mut attempt_record = StageAttempt {
         id: attempt_id.clone(),
         run_id: run_id.clone(),
+        change_id: None,
         stage_id: stage_id.clone(),
+        stage_kind: StageKind::Harness,
+        board_column: SemanticBoardColumn::from_legacy_stage_id(&stage_id),
+        stage_label: Some(stage_id.clone()),
         attempt_no: 1,
         parent_attempt_id: None,
         transition_reason: Some("manual_m0_launch".into()),
-        node_id: NodeId::local(),
-        persona_id: persona.id.clone(),
+        node_id: Some(NodeId::local()),
+        persona_id: Some(persona.id.clone()),
         mux_handle: None,
         last_event_offset: 0,
         status: StageAttemptStatus::Queued,
         verdict: None,
+        outcome_transition: None,
         started_at_ms: now_ms,
         ended_at_ms: None,
     };
@@ -552,48 +560,63 @@ async fn post_resolve_gate(
         (gate.run_id, gate.attempt_id, gate.gate_type)
     };
 
-    if gate_type == GateType::StageApproval && !state.demo_mode {
-        // P0 #3: Validate boolean `approved` AND acquire per-run lock BEFORE persisting!
-        if req
-            .response
-            .get("approved")
-            .and_then(|v| v.as_bool())
-            .is_none()
-        {
+    if gate_type.is_coordinator_only() {
+        if gate_type == GateType::HumanStageDecision {
+            // P0 #1 (RFC-004 §3.4): Coordinator-only HumanStageDecision MUST NEVER enter the
+            // worker `.res.json` delivery path! Reject before mutation until PR 2 wires the v2 evaluator.
             return Err(ApiError::BadRequest(
-                "StageApproval gate response requires boolean `approved` field".into(),
+                "HumanStageDecision gates are coordinator-only (v2 evaluator lands in M1b-Pre PR 2) and cannot be worker-delivered".into(),
             ));
         }
-        let run_lock = state.run_lock(&run_id)?;
-        let _guard = run_lock.lock().await;
+        if !state.demo_mode {
+            // P0 #3: Validate boolean `approved` AND acquire per-run lock BEFORE persisting!
+            if req
+                .response
+                .get("approved")
+                .and_then(|v| v.as_bool())
+                .is_none()
+            {
+                return Err(ApiError::BadRequest(
+                    "StageApproval gate response requires boolean `approved` field".into(),
+                ));
+            }
+            let run_lock = state.run_lock(&run_id)?;
+            let _guard = run_lock.lock().await;
 
-        let already_consumed_same = {
-            let store = state
-                .store
-                .lock()
-                .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-            store.is_stage_approval_consumed_with_response(&gate_id, &req.response)?
-        };
-        if already_consumed_same {
-            return Ok(Json(ResolveGateResponse {
-                ok: true,
-                gate_id,
-                delivered: true,
-            }));
-        }
+            let already_consumed_same = {
+                let store = state
+                    .store
+                    .lock()
+                    .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+                store.is_stage_approval_consumed_with_response(&gate_id, &req.response)?
+            };
+            if already_consumed_same {
+                return Ok(Json(ResolveGateResponse {
+                    ok: true,
+                    gate_id,
+                    delivered: true,
+                }));
+            }
 
-        {
+            {
+                let store = state
+                    .store
+                    .lock()
+                    .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+                store.resolve_gate(&gate_id, &req.response, now_ms)?;
+            }
+
+            let _ = state
+                .engine
+                .advance_after_stage_gate(&state.store, &run_id, &gate_id)
+                .await?;
+        } else {
             let store = state
                 .store
                 .lock()
                 .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
             store.resolve_gate(&gate_id, &req.response, now_ms)?;
         }
-
-        let _ = state
-            .engine
-            .advance_after_stage_gate(&state.store, &run_id, &gate_id)
-            .await?;
     } else {
         {
             let store = state
@@ -698,20 +721,14 @@ async fn post_create_project(
     // sharing the same memory root can never be overwritten by a stale scan!
     let _sync_write = state.memory_sync_lock.write().await;
 
-    // P1: Strictly open & validate `memory_root` (rejecting symlinks, regular files, and
-    // unusable paths like `<regular-file>/memory`) BEFORE committing the project to SQLite!
-    let scanned_docs = AppState::validate_and_scan_memory_root_strict(StdPath::new(&memory_root))
-        .map_err(|e| {
-        ApiError::BadRequest(format!("invalid memory_root `{memory_root}`: {e}"))
-    })?;
-
     let project = Project {
         id: project_id.clone(),
         slug: req.slug.clone(),
         name: req.name.trim().to_string(),
         workflow_id: "default-sdlc-v1".into(),
-        memory_root,
+        memory_root: memory_root.clone(),
         trust_project_pi: req.trust_project_pi,
+        trust_project_workflows: false,
         strict_arch_blocking: req.strict_arch_blocking,
         created_at_ms: now_ms,
     };
@@ -729,7 +746,53 @@ async fn post_create_project(
             } else {
                 repo.arch_role.trim().to_string()
             },
+            in_repo_memory_paths: repo.in_repo_memory_paths,
         });
+    }
+
+    let owner_hints = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let mut all_projects = store.list_projects()?;
+        let mut all_repos = store.list_repositories()?;
+        all_projects.push(project.clone());
+        all_repos.extend(repositories.clone());
+        AppState::collect_owner_hints_for_root(
+            &all_projects,
+            &all_repos,
+            StdPath::new(&memory_root),
+        )
+    };
+
+    // P1: Strictly open & validate `memory_root` (rejecting symlinks, regular files, ambiguous legacy
+    // repo dirs, and unusable paths like `<regular-file>/memory`) BEFORE committing to SQLite!
+    let mut scanned_docs =
+        AppState::validate_and_scan_memory_root_strict(StdPath::new(&memory_root), &owner_hints)
+            .map_err(|e| {
+                ApiError::BadRequest(format!("invalid memory_root `{memory_root}`: {e}"))
+            })?;
+
+    // P1 #12: Validate & scan opt-in `in_repo_memory_paths` strictly from each repository's
+    // configured `default_branch` Git tree BEFORE committing!
+    for repo in &repositories {
+        if repo.in_repo_memory_paths.is_empty() {
+            continue;
+        }
+        let repo_docs = factory_memory::scan_in_repo_memory_paths_at_default_branch(
+            StdPath::new(&repo.local_path),
+            &repo.id,
+            &repo.default_branch,
+            &repo.in_repo_memory_paths,
+        )
+        .map_err(|e| {
+            ApiError::BadRequest(format!(
+                "invalid in_repo_memory_paths for repository `{}`: {e}",
+                repo.slug
+            ))
+        })?;
+        scanned_docs.extend(repo_docs);
     }
 
     {
@@ -876,65 +939,31 @@ async fn post_accept_memory_proposal(
     let prop_lock = state.proposal_lock(&proposal_id)?;
     let _prop_guard = prop_lock.lock().await;
 
-    let (proposal, project_memory_root, target_slug) = {
-        let store = state
-            .store
-            .lock()
-            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-        let proposal = store
-            .list_memory_proposals()?
-            .into_iter()
-            .find(|p| p.id == proposal_id)
-            .ok_or_else(|| ApiError::NotFound(format!("memory_proposal `{proposal_id}`")))?;
-        if proposal.status == MemoryProposalStatus::Rejected {
-            return Err(ApiError::Conflict(format!(
-                "memory proposal `{proposal_id}` was already rejected"
-            )));
-        }
-
-        let runs = store.list_runs()?;
-        let reqs = store.list_requirements()?;
-        let projects = store.list_projects()?;
-        let repos = store.list_repositories()?;
-
-        let project = runs
-            .iter()
-            .find(|r| r.id == proposal.run_id)
-            .and_then(|r| reqs.iter().find(|req| req.id == r.requirement_id))
-            .and_then(|req| projects.iter().find(|p| p.id == req.project_id))
-            .cloned();
-
-        let mem_root = project
-            .as_ref()
-            .map(|p| p.memory_root.clone())
-            .unwrap_or_else(|| {
-                state
-                    .work_root
-                    .join("memory")
-                    .to_string_lossy()
-                    .into_owned()
-            });
-
-        let slug = match proposal.target_layer {
-            MemoryLayer::Global => "global".to_string(),
-            MemoryLayer::Project => projects
-                .iter()
-                .find(|p| p.id == proposal.scope_id || p.slug == proposal.scope_id)
-                .map(|p| p.slug.clone())
-                .unwrap_or_else(|| proposal.scope_id.clone()),
-            MemoryLayer::Repository => repos
-                .iter()
-                .find(|r| r.id == proposal.scope_id || r.slug == proposal.scope_id)
-                .map(|r| r.slug.clone())
-                .unwrap_or_else(|| proposal.scope_id.clone()),
-            MemoryLayer::Run => {
-                return Err(ApiError::BadRequest(
-                    "Layer 3 (Run) memory cannot be promoted to Git Layers 0-2".into(),
-                ));
+    let (proposal, project_memory_root, target_slug, scope_owner_id) = {
+        let proposal = {
+            let store = state
+                .store
+                .lock()
+                .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+            let proposal = store
+                .list_memory_proposals()?
+                .into_iter()
+                .find(|p| p.id == proposal_id)
+                .ok_or_else(|| ApiError::NotFound(format!("memory_proposal `{proposal_id}`")))?;
+            if proposal.status == MemoryProposalStatus::Rejected {
+                return Err(ApiError::Conflict(format!(
+                    "memory proposal `{proposal_id}` was already rejected"
+                )));
             }
+            proposal
         };
-
-        (proposal, mem_root, slug)
+        let (mem_root, slug, owner_id) = state.resolve_memory_target_context(
+            &proposal.run_id,
+            proposal.target_layer,
+            &proposal.scope_id,
+            &proposal.target_path,
+        )?;
+        (proposal, mem_root, slug, owner_id)
     };
 
     let mut accepted = proposal.clone();
@@ -948,6 +977,7 @@ async fn post_accept_memory_proposal(
         let doc = MemoryDoc {
             id: format!("mem-demo-{}", accepted.id),
             layer: accepted.target_layer,
+            source_kind: MemorySourceKind::FactoryRepo,
             scope_id: accepted.scope_id.clone(),
             rel_path: accepted.target_path.clone(),
             title: accepted.target_path.clone(),
@@ -977,7 +1007,9 @@ async fn post_accept_memory_proposal(
         let _target_guard = target_lock.lock().await;
 
         let mut doc = apply_memory_promotion(&mem_repo, &accepted, &target_slug)?;
-        doc.id = canonical_memory_doc_id(&canonical_root, doc.layer, &doc.rel_path);
+        doc.scope_id = scope_owner_id.clone();
+        doc.id =
+            canonical_memory_doc_id(&canonical_root, &scope_owner_id, doc.layer, &doc.rel_path);
         let store = state
             .store
             .lock()

@@ -25,6 +25,8 @@ pub enum GateValidationError {
     InvalidGrillHeader,
     #[error("stage approval gate must specify a non-empty stage_id")]
     EmptyStageId,
+    #[error("human stage decision gate must specify at least one non-empty transition key")]
+    EmptyTransitions,
     #[error(
         "invalid gate lifecycle state for status `{status:?}` (has_response={has_response}, has_resolved_at={has_resolved_at})"
     )]
@@ -43,6 +45,20 @@ pub enum GateType {
     Brief,
     Grill,
     StageApproval,
+    /// Coordinator-only v2 pure human decision stage (`kind: human`, zero harness — RFC-004 §3.4).
+    HumanStageDecision,
+}
+
+impl GateType {
+    /// Coordinator-only gates are NEVER written to worker `.res.json` files.
+    pub fn is_coordinator_only(self) -> bool {
+        matches!(self, Self::StageApproval | Self::HumanStageDecision)
+    }
+
+    /// Worker-delivered gates (`Ask`, `Brief`, `Grill`) resume an existing running harness.
+    pub fn is_worker_delivered(self) -> bool {
+        !self.is_coordinator_only()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -167,6 +183,18 @@ pub enum GatePayload {
         #[serde(default)]
         memory_proposal_ids: Vec<String>,
     },
+    HumanStageDecision {
+        stage_id: String,
+        #[serde(default)]
+        stage_label: Option<String>,
+        #[serde(default)]
+        prompt: Option<String>,
+        #[serde(default)]
+        artifact_ids: Vec<String>,
+        transitions: Vec<String>,
+        #[serde(default)]
+        allow_plan_edit: bool,
+    },
 }
 
 impl GatePayload {
@@ -176,6 +204,7 @@ impl GatePayload {
             Self::Brief { .. } => GateType::Brief,
             Self::Grill { .. } => GateType::Grill,
             Self::StageApproval { .. } => GateType::StageApproval,
+            Self::HumanStageDecision { .. } => GateType::HumanStageDecision,
         }
     }
 
@@ -227,6 +256,18 @@ impl GatePayload {
             Self::StageApproval { stage_id, .. } => {
                 if stage_id.trim().is_empty() {
                     return Err(GateValidationError::EmptyStageId);
+                }
+            }
+            Self::HumanStageDecision {
+                stage_id,
+                transitions,
+                ..
+            } => {
+                if stage_id.trim().is_empty() {
+                    return Err(GateValidationError::EmptyStageId);
+                }
+                if transitions.is_empty() || transitions.iter().any(|t| t.trim().is_empty()) {
+                    return Err(GateValidationError::EmptyTransitions);
                 }
             }
         }
