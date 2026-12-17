@@ -49,6 +49,7 @@ pub async fn run_startup_reconciliation(state: &AppState) {
     }
     let _ = reconcile_unconsumed_completions(state).await;
     let _ = reconcile_unconsumed_stage_approvals(state).await;
+    let _ = reconcile_unconsumed_human_stage_decisions(state).await;
     if let Err(err) = state.reconcile_pending_awareness_events().await {
         warn!("startup awareness journal reconciliation failed: {err}");
     }
@@ -107,6 +108,7 @@ pub fn spawn_stage_watcher(state: Arc<AppState>) -> Option<JoinHandle<()>> {
                     }
                     let _ = reconcile_unconsumed_completions(&state).await;
                     let _ = reconcile_unconsumed_stage_approvals(&state).await;
+                    let _ = reconcile_unconsumed_human_stage_decisions(&state).await;
                 }
             }
         }
@@ -242,6 +244,52 @@ pub async fn reconcile_unconsumed_stage_approvals(state: &AppState) -> Result<us
         }
     }
     Ok(advanced)
+}
+
+/// Reconcile any coordinator-only `HumanStageDecision` gates that were resolved before a crash
+/// but not yet atomically consumed (RFC-004 §3.4).
+pub async fn reconcile_unconsumed_human_stage_decisions(state: &AppState) -> Result<usize, String> {
+    if state.demo_mode {
+        return Ok(0);
+    }
+    let pending = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| "store mutex poisoned".to_string())?;
+        store
+            .list_unconsumed_resolved_human_stage_decisions()
+            .map_err(|e| e.to_string())?
+    };
+
+    let mut consumed = 0usize;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    for (run_id, gate_id) in pending {
+        let Ok(run_lock) = state.run_lock(&run_id) else {
+            continue;
+        };
+        let _guard = run_lock.lock().await;
+        let res = {
+            let store = state
+                .store
+                .lock()
+                .map_err(|_| "store mutex poisoned".to_string())?;
+            store.consume_human_stage_decision_atomic(&run_id, &gate_id, now_ms)
+        };
+        match res {
+            Ok(_) => {
+                consumed += 1;
+                state.broadcast(DaemonSseEvent::StateUpdated {
+                    reason: "human_stage_decision_reconciled".into(),
+                    ts_ms: now_ms,
+                });
+            }
+            Err(err) => {
+                warn!("human stage decision reconciliation failed for {run_id}/{gate_id}: {err}");
+            }
+        }
+    }
+    Ok(consumed)
 }
 
 async fn advance_dag_attempt_serialized(

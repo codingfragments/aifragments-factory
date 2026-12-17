@@ -1273,6 +1273,20 @@ fn default_live_personas() -> Vec<ResolvedPersona> {
             ("openai", "gpt-6.3-astra", ThinkingLevel::High),
         ),
         make(
+            "merge-verifier",
+            "Merge Conflict Verifier",
+            "Semantic rebase/conflict resolution verification against full untruncated diffs",
+            "Inspect conflict-report.md, original.diff, parent-merge.diff, and resolved.diff under inputs/, verify zero dropped parent fixes or regressions, emit merge-verify.md, and call factory_complete_stage with pass or fail.",
+            ("openai", "gpt-6.3-astra", ThinkingLevel::High),
+        ),
+        make(
+            "docs-curator",
+            "Living Docs & Memory Curator",
+            "Cross-cutting documentation synthesis and durable memory proposal distillation",
+            "Synthesize merged Plan outcomes into docs-summary.md and memory-proposals.json without mutating target code repositories outside an open Change PR, then call factory_complete_stage.",
+            ("anthropic", "claude-sonnet-4-6", ThinkingLevel::Medium),
+        ),
+        make(
             "release-operator",
             "Release Operator",
             "Prepare clean PRs in topological merge order",

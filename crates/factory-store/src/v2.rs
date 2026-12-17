@@ -1032,6 +1032,257 @@ impl FactoryStore {
         )?;
         Ok(updated == 1)
     }
+
+    // ---- Coordinator-Only `HumanStageDecision` Transactional Consumption (RFC-004 §3.4) ----
+
+    /// Atomically validate & consume a resolved coordinator-only `HumanStageDecision` gate and its
+    /// zero-harness `WaitingForHuman` stage attempt in ONE `IMMEDIATE` transaction:
+    /// - Verifies `gate_type == HumanStageDecision`, `status == Resolved`, `consumed_at_ms IS NULL`.
+    /// - Verifies `response.transition` is a declared transition key in the gate request.
+    /// - Verifies the bound attempt is `kind == human`, `WaitingForHuman`, unconsumed, current in its
+    ///   `(run_id, change_id)` scope, belongs to the `active` Plan (if Change-scoped), and has no
+    ///   active `PausedForTakeover`.
+    /// - Atomically sets `gates.consumed_at_ms`, `stage_attempts.consumed_at_ms`,
+    ///   `stage_attempts.status = 'succeeded'`, `stage_attempts.outcome_transition = transition`,
+    ///   and transitions `runs.status` cleanly (`Cancelled` for cancel, else `Running`).
+    pub fn consume_human_stage_decision_atomic(
+        &self,
+        run_id: &str,
+        gate_id: &str,
+        now_ms: i64,
+    ) -> StoreResult<(String, String)> {
+        self.with_write_tx(|tx| {
+            struct HumanGateRow {
+                run_id: String,
+                attempt_id: String,
+                gate_type: String,
+                status: String,
+                request_json: Option<String>,
+                consumed_at_ms: Option<i64>,
+            }
+            let row: Option<HumanGateRow> = tx
+                .query_row(
+                    "SELECT run_id, attempt_id, gate_type, status, request_json, consumed_at_ms
+                     FROM gates WHERE id = ?1",
+                    params![gate_id],
+                    |r| {
+                        Ok(HumanGateRow {
+                            run_id: r.get(0)?,
+                            attempt_id: r.get(1)?,
+                            gate_type: r.get(2)?,
+                            status: r.get(3)?,
+                            request_json: r.get(4)?,
+                            consumed_at_ms: r.get(5)?,
+                        })
+                    },
+                )
+                .optional()?;
+            let Some(HumanGateRow {
+                run_id: g_run_id,
+                attempt_id,
+                gate_type: g_type_s,
+                status: g_status_s,
+                request_json: req_s,
+                consumed_at_ms: g_consumed,
+            }) = row
+            else {
+                return Err(StoreError::NotFound {
+                    entity: "gate",
+                    id: gate_id.to_string(),
+                });
+            };
+            if g_run_id != run_id {
+                return Err(StoreError::TransitionConflict(format!(
+                    "gate `{gate_id}` does not belong to run `{run_id}`"
+                )));
+            }
+            let g_type: GateType = decode_enum("gates.gate_type", &g_type_s)?;
+            if g_type != GateType::HumanStageDecision {
+                return Err(StoreError::TransitionConflict(format!(
+                    "gate `{gate_id}` is `{g_type:?}`, expected HumanStageDecision"
+                )));
+            }
+            let g_status: GateStatus = decode_enum("gates.status", &g_status_s)?;
+            if g_status != GateStatus::Resolved || g_consumed.is_some() {
+                return Err(StoreError::TransitionConflict(format!(
+                    "human stage decision gate `{gate_id}` is not resolved or already consumed"
+                )));
+            }
+
+            let res_s: Option<String> = tx.query_row(
+                "SELECT response_json FROM gates WHERE id = ?1",
+                params![gate_id],
+                |r| r.get(0),
+            )?;
+            let response: serde_json::Value = res_s
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?
+                .ok_or_else(|| {
+                    StoreError::TransitionConflict(format!(
+                        "gate `{gate_id}` missing response payload"
+                    ))
+                })?;
+            let chosen_transition = response
+                .get("transition")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    StoreError::TransitionConflict(
+                        "HumanStageDecision response requires non-empty `transition` string".into(),
+                    )
+                })?
+                .to_string();
+
+            let req_payload: GatePayload = serde_json::from_str(req_s.as_deref().unwrap_or("{}"))?;
+            if let GatePayload::HumanStageDecision { transitions, .. } = req_payload
+                && !transitions.iter().any(|t| t == &chosen_transition)
+            {
+                return Err(StoreError::TransitionConflict(format!(
+                    "transition `{chosen_transition}` is not declared on gate `{gate_id}`"
+                )));
+            }
+
+            let run_status_s: String = tx.query_row(
+                "SELECT status FROM runs WHERE id = ?1",
+                params![run_id],
+                |r| r.get(0),
+            )?;
+            let run_status: RunStatus = decode_enum("runs.status", &run_status_s)?;
+            if run_status == RunStatus::PausedForTakeover {
+                return Err(StoreError::TransitionConflict(
+                    "run is PausedForTakeover; human stage consumption deferred".into(),
+                ));
+            }
+
+            let (change_id, stage_kind_s, att_status_s, att_consumed): (
+                Option<String>,
+                String,
+                String,
+                Option<i64>,
+            ) = tx.query_row(
+                "SELECT change_id, stage_kind, status, consumed_at_ms
+                 FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
+                params![attempt_id, run_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+            let stage_kind: StageKind = decode_enum("stage_attempts.stage_kind", &stage_kind_s)?;
+            let att_status: StageAttemptStatus =
+                decode_enum("stage_attempts.status", &att_status_s)?;
+            if stage_kind != StageKind::Human
+                || att_status != StageAttemptStatus::WaitingForHuman
+                || att_consumed.is_some()
+            {
+                return Err(StoreError::TransitionConflict(format!(
+                    "attempt `{attempt_id}` is not an unconsumed WaitingForHuman human stage"
+                )));
+            }
+
+            // If Change-scoped, verify Change belongs to the active Plan and is not superseded/paused!
+            if let Some(ref cid) = change_id {
+                let (c_plan_id, c_status_s): (String, String) = tx.query_row(
+                    "SELECT plan_id, status FROM changes WHERE id = ?1 AND run_id = ?2",
+                    params![cid, run_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let c_status: ChangeStatus = decode_enum("changes.status", &c_status_s)?;
+                if matches!(
+                    c_status,
+                    ChangeStatus::Superseded
+                        | ChangeStatus::Cancelled
+                        | ChangeStatus::PausedForTakeover
+                ) {
+                    return Err(StoreError::TransitionConflict(format!(
+                        "change `{cid}` is `{c_status:?}` and cannot consume human stage decision"
+                    )));
+                }
+                let active_plan_id: Option<String> = tx
+                    .query_row(
+                        "SELECT id FROM plans WHERE run_id = ?1 AND status = 'active'",
+                        params![run_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if active_plan_id.as_deref() != Some(c_plan_id.as_str()) {
+                    return Err(StoreError::TransitionConflict(format!(
+                        "change `{cid}` belongs to non-active plan `{c_plan_id}`"
+                    )));
+                }
+            }
+
+            let succeeded_s = encode_enum(&StageAttemptStatus::Succeeded)?;
+            let pass_s = encode_enum(&StageVerdict::Pass)?;
+            tx.execute(
+                "UPDATE gates SET consumed_at_ms = ?1 WHERE id = ?2 AND consumed_at_ms IS NULL",
+                params![now_ms, gate_id],
+            )?;
+            tx.execute(
+                "UPDATE stage_attempts
+                 SET status = ?1, verdict = ?2, outcome_transition = ?3,
+                     ended_at_ms = COALESCE(ended_at_ms, ?4), consumed_at_ms = ?4
+                 WHERE id = ?5 AND run_id = ?6 AND consumed_at_ms IS NULL",
+                params![
+                    succeeded_s,
+                    pass_s,
+                    chosen_transition,
+                    now_ms,
+                    attempt_id,
+                    run_id
+                ],
+            )?;
+            let next_run_status = if chosen_transition == "cancel" {
+                RunStatus::Cancelled
+            } else {
+                RunStatus::Running
+            };
+            let next_run_s = encode_enum(&next_run_status)?;
+            tx.execute(
+                "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                params![next_run_s, now_ms, run_id],
+            )?;
+            Ok((attempt_id, chosen_transition))
+        })
+    }
+
+    pub fn is_human_stage_decision_consumed_with_response(
+        &self,
+        gate_id: &str,
+        response: &serde_json::Value,
+    ) -> StoreResult<bool> {
+        let row: Option<(String, Option<String>, Option<i64>)> = self
+            .conn
+            .query_row(
+                "SELECT gate_type, response_json, consumed_at_ms FROM gates WHERE id = ?1",
+                params![gate_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((gt_s, res_s, Some(_))) = row else {
+            return Ok(false);
+        };
+        let gt: GateType = decode_enum("gates.gate_type", &gt_s)?;
+        if gt != GateType::HumanStageDecision {
+            return Ok(false);
+        }
+        let stored: Option<serde_json::Value> =
+            res_s.as_deref().map(serde_json::from_str).transpose()?;
+        Ok(stored.as_ref() == Some(response))
+    }
+
+    pub fn list_unconsumed_resolved_human_stage_decisions(
+        &self,
+    ) -> StoreResult<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT run_id, id FROM gates
+             WHERE gate_type = 'human_stage_decision'
+               AND status = 'resolved'
+               AND consumed_at_ms IS NULL
+             ORDER BY resolved_at_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        collect_rows(rows)
+    }
 }
 
 struct PlanRow {

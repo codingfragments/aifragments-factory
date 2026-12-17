@@ -3,8 +3,10 @@ use ts_rs::TS;
 
 use crate::gates::GateType;
 use crate::harness::{HarnessEvent, MuxHandle};
-use crate::memory::{FeedbackKind, FeedbackStatus, MemoryDoc, MemoryProposalStatus};
-use crate::workflow::ArtifactRecord;
+use crate::memory::{
+    FeedbackKind, FeedbackStatus, MemoryAwarenessEvent, MemoryDoc, MemoryProposalStatus,
+};
+use crate::workflow::{ArtifactRecord, WorkflowSpecV2};
 use crate::workspace::{NodeHealth, Project, Repository, RequirementWorkspace};
 
 /// Normalized SSE event pushed over `GET /api/events`.
@@ -240,4 +242,19 @@ pub struct MemorySearchQuery {
 pub struct MemorySearchResponse {
     pub query: String,
     pub results: Vec<MemoryDoc>,
+}
+
+// ---- RFC-004 Workflow Catalog & Awareness Feed Contracts ----
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct WorkflowCatalogResponse {
+    pub workflows: Vec<WorkflowSpecV2>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MemoryAwarenessActionResponse {
+    pub ok: bool,
+    pub event: MemoryAwarenessEvent,
 }

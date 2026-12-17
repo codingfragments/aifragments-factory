@@ -11,6 +11,7 @@ factory-domain = { path = "../factory-domain" }
 factory-harness = { path = "../factory-harness" }
 factory-memory = { path = "../factory-memory" }
 factory-mux = { path = "../factory-mux" }
+factory-plugins = { path = "../factory-plugins" }
 factory-store = { path = "../factory-store" }
 factory-transport = { path = "../factory-transport" }
 serde.workspace = true

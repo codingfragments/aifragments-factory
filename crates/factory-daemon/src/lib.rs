@@ -3172,44 +3172,86 @@ mod tests {
 
             // P0 #1: Even if a coordinator-created HumanStageDecision exists in SQLite,
             // POST /api/gates/{id}/resolve MUST NOT write a worker `.res.json` file!
-            state
-                .store
-                .lock()
-                .unwrap()
-                .register_gate_request(&GateRecord {
-                    id: "gate-coord-hsd".into(),
-                    run_id: started.run_id.clone(),
-                    attempt_id: started.attempt_id.clone(),
-                    gate_type: GateType::HumanStageDecision,
-                    status: GateStatus::Pending,
-                    request: GatePayload::HumanStageDecision {
-                        stage_id: "plan_signoff".into(),
-                        stage_label: Some("Plan Sign-Off".into()),
-                        prompt: None,
-                        artifact_ids: vec![],
-                        transitions: vec!["approve".into()],
-                        allow_plan_edit: false,
-                    },
-                    response: None,
-                    created_at_ms: 510,
-                    resolved_at_ms: None,
-                })
-                .unwrap();
-            let hsd_resp = app
+            // P0 #1 + RFC-004 §3.4: Coordinator-created HumanStageDecision:
+            // 1. Undeclared transition key -> 400 Bad Request before mutation!
+            // 2. Valid transition on a genuine `kind: human` attempt -> 200 OK, atomic consumption,
+            //    idempotent retry, and ZERO `.res.json` file written!
+            let wf_v2 = factory_engine::parse_and_validate_workflow_v2(
+                factory_engine::FEATURE_SDLC_V2_YAML,
+            )
+            .unwrap();
+            let signoff_spec =
+                factory_engine::find_stage_v2(&wf_v2, "plan_signoff", false).unwrap();
+            let (_hsd_att, hsd_gate) = factory_engine::open_human_stage_decision(
+                &state.store,
+                &started.run_id,
+                None,
+                signoff_spec,
+                Some(&started.attempt_id),
+                Some("test_signoff"),
+                vec![],
+                510,
+            )
+            .unwrap();
+            let bad_hsd_resp = app
                 .clone()
                 .oneshot(
-                    Request::post("/api/gates/gate-coord-hsd/resolve")
+                    Request::post(format!("/api/gates/{}/resolve", hsd_gate.id))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            r#"{"response":{"transition":"undeclared_key"}}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad_hsd_resp.status(), StatusCode::BAD_REQUEST);
+
+            let ok_hsd_resp = app
+                .clone()
+                .oneshot(
+                    Request::post(format!("/api/gates/{}/resolve", hsd_gate.id))
                         .header("content-type", "application/json")
                         .body(Body::from(r#"{"response":{"transition":"approve"}}"#))
                         .unwrap(),
                 )
                 .await
                 .unwrap();
-            assert_eq!(hsd_resp.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(ok_hsd_resp.status(), StatusCode::OK);
+            // Idempotent retry on already-consumed HumanStageDecision returns 200 OK!
+            let retry_hsd_resp = app
+                .clone()
+                .oneshot(
+                    Request::post(format!("/api/gates/{}/resolve", hsd_gate.id))
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"response":{"transition":"approve"}}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(retry_hsd_resp.status(), StatusCode::OK);
             assert!(
-                !gates_dir.join("gate-coord-hsd.res.json").exists(),
+                !gates_dir.join(format!("{}.res.json", hsd_gate.id)).exists(),
                 "HumanStageDecision MUST NEVER write a worker .res.json file"
             );
+
+            // Verify GET /api/workflows serves all 5 built-in Workflow v2 playbooks & 8 built-in personas!
+            let wf_resp = app
+                .clone()
+                .oneshot(Request::get("/api/workflows").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(wf_resp.status(), StatusCode::OK);
+            let wf_body: WorkflowCatalogResponse = serde_json::from_slice(
+                &axum::body::to_bytes(wf_resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(wf_body.workflows.len(), 5);
+            let personas = state.store.lock().unwrap().list_personas().unwrap();
+            assert!(personas.iter().any(|p| p.id == "merge-verifier"));
+            assert!(personas.iter().any(|p| p.id == "docs-curator"));
 
             // P1 #10: Project-qualified `repos/alpha/api/notes.md` promotion via HTTP route succeeds
             // AND updates the EXACT same scanned MemoryDoc.id without creating duplicates!
@@ -3750,7 +3792,7 @@ mod tests {
             scope_id: "merge-verifier".into(),
             target_path: "personas/merge-verifier/retryable.md".into(),
             rationale: "transient git error".into(),
-            diff_markdown: "+RETRYABLE_RECOVERED_TOKEN".into(),
+            diff_markdown: "+ RETRYABLE_RECOVERED_TOKEN".into(),
             status: MemoryProposalStatus::Pending,
             created_at_ms: 620,
         };
@@ -3819,6 +3861,43 @@ mod tests {
             .find(|e| e.id == "aw-retryable")
             .unwrap();
         assert_eq!(after_retry.status, MemoryAwarenessStatus::Indexed);
+
+        // Verify HTTP Awareness Feed routes: POST /api/memory/awareness/{id}/acknowledge & /revert!
+        let app_aw = build_app(state2.clone());
+        let ack_resp = app_aw
+            .clone()
+            .oneshot(
+                Request::post("/api/memory/awareness/aw-retryable/acknowledge")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ack_resp.status(), StatusCode::OK);
+        let ack_body: MemoryAwarenessActionResponse = serde_json::from_slice(
+            &axum::body::to_bytes(ack_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(ack_body.event.acknowledged_at_ms.is_some());
+
+        let rev_http = app_aw
+            .oneshot(
+                Request::post("/api/memory/awareness/aw-retryable/revert")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rev_http.status(), StatusCode::OK);
+        let rev_body: MemoryAwarenessActionResponse = serde_json::from_slice(
+            &axum::body::to_bytes(rev_http.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rev_body.event.status, MemoryAwarenessStatus::Reverted);
 
         // P1: A persisted `Reverting` event encountering a deterministic `ApiError::Memory(UnsafePath)`
         // MUST transition durably to `MemoryAwarenessStatus::Failed` (not remain stuck in `Reverting`)!

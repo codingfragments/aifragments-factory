@@ -1,0 +1,210 @@
+//! Workflow v2 Runtime Helpers:
+//! - Zero-harness `kind: human` stage creation & transactional `HumanStageDecision` consumer (RFC-004 §3.4)
+//! - Durable named `outcome_transition` resolution & `(run_id, change_id, stage_id)` cycle-cap checking (RFC-004 §4.1–4.2).
+
+use std::sync::Mutex;
+
+use factory_domain::*;
+use factory_store::FactoryStore;
+use uuid::Uuid;
+
+use crate::error::{EngineError, EngineResult};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum V2TransitionTarget {
+    Stage(String),
+    Completed,
+    Cancelled,
+    ChangeDone,
+    Replan,
+    NeedsIntervention { reason: String },
+}
+
+/// Open a zero-harness `kind: human` stage attempt (`node_id: None`, `persona_id: None`) and its
+/// coordinator-only `GateType::HumanStageDecision` gate (RFC-004 §3.4).
+#[allow(clippy::too_many_arguments)]
+pub fn open_human_stage_decision(
+    store: &Mutex<FactoryStore>,
+    run_id: &str,
+    change_id: Option<&str>,
+    stage: &WorkflowStageSpecV2,
+    parent_attempt_id: Option<&str>,
+    transition_reason: Option<&str>,
+    artifact_ids: Vec<String>,
+    now_ms: i64,
+) -> EngineResult<(StageAttempt, GateRecord)> {
+    if stage.kind != StageKind::Human {
+        return Err(EngineError::InvalidState(format!(
+            "stage `{}` is `{:?}`, expected `human`",
+            stage.id, stage.kind
+        )));
+    }
+    let s = store
+        .lock()
+        .map_err(|_| EngineError::InvalidState("store mutex poisoned".into()))?;
+
+    let prior = s.list_stage_attempts(Some(run_id))?;
+    let next_attempt_no = prior
+        .iter()
+        .filter(|a| a.stage_id == stage.id && a.change_id.as_deref() == change_id)
+        .map(|a| a.attempt_no)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+
+    let attempt = StageAttempt {
+        id: format!("att-{}", Uuid::new_v4().simple()),
+        run_id: run_id.to_string(),
+        change_id: change_id.map(str::to_string),
+        stage_id: stage.id.clone(),
+        stage_kind: StageKind::Human,
+        board_column: stage.board_column,
+        stage_label: stage.label.clone().or_else(|| Some(stage.id.clone())),
+        attempt_no: next_attempt_no,
+        parent_attempt_id: parent_attempt_id.map(str::to_string),
+        transition_reason: transition_reason.map(str::to_string),
+        node_id: None,
+        persona_id: None,
+        mux_handle: None,
+        last_event_offset: 0,
+        status: StageAttemptStatus::WaitingForHuman,
+        verdict: None,
+        outcome_transition: None,
+        started_at_ms: now_ms,
+        ended_at_ms: None,
+    };
+    s.upsert_stage_attempt(&attempt)?;
+
+    let transitions: Vec<String> = stage.transitions.keys().cloned().collect();
+    let gate = GateRecord {
+        id: format!("gate-hsd-{}", Uuid::new_v4().simple()),
+        run_id: run_id.to_string(),
+        attempt_id: attempt.id.clone(),
+        gate_type: GateType::HumanStageDecision,
+        status: GateStatus::Pending,
+        request: GatePayload::HumanStageDecision {
+            stage_id: stage.id.clone(),
+            stage_label: stage.label.clone(),
+            prompt: stage.prompt.clone(),
+            artifact_ids,
+            transitions,
+            allow_plan_edit: stage.allow_plan_edit,
+        },
+        response: None,
+        created_at_ms: now_ms,
+        resolved_at_ms: None,
+    };
+    s.register_gate_and_transition(&gate, now_ms)?;
+    Ok((attempt, gate))
+}
+
+/// Resolve the next v2 transition target for a completed stage attempt using its durable
+/// `stage_attempts.outcome_transition` verbatim (recovering non-default named transitions such as
+/// `verdict: Pass, transition: "re_discover"` after crashes — RFC-004 §4.1 & Acceptance Check #3!),
+/// while enforcing scoped `(run_id, change_id, stage_id)` cycle/retry caps!
+pub fn resolve_attempt_v2_transition_target(
+    store: &Mutex<FactoryStore>,
+    workflow: &WorkflowSpecV2,
+    run_id: &str,
+    attempt_id: &str,
+) -> EngineResult<V2TransitionTarget> {
+    let s = store
+        .lock()
+        .map_err(|_| EngineError::InvalidState("store mutex poisoned".into()))?;
+    let all_attempts = s.list_stage_attempts(Some(run_id))?;
+    let attempt = all_attempts
+        .iter()
+        .find(|a| a.id == attempt_id)
+        .ok_or_else(|| EngineError::NotFound {
+            entity: "stage_attempt",
+            id: attempt_id.to_string(),
+        })?;
+
+    // Look up stage spec in outer scope or inside `change_loop`
+    let stage = find_stage_v2(workflow, &attempt.stage_id, attempt.change_id.is_some())?;
+
+    // Prefer durable `outcome_transition` verbatim; fall back to legacy `verdict` ONLY when NULL!
+    let transition_key = if let Some(ref key) = attempt.outcome_transition {
+        key.clone()
+    } else if let Some(v) = attempt.verdict {
+        HarnessEvent::resolve_stage_transition(v, None)
+            .map_err(|e| EngineError::InvalidState(e.to_string()))?
+    } else {
+        return Err(EngineError::InvalidState(format!(
+            "attempt `{attempt_id}` has neither outcome_transition nor verdict"
+        )));
+    };
+
+    if transition_key == "$needs_intervention" {
+        return Ok(V2TransitionTarget::NeedsIntervention {
+            reason: "stage requested human intervention".into(),
+        });
+    }
+
+    let Some(target) = stage.transitions.get(&transition_key) else {
+        return Ok(V2TransitionTarget::NeedsIntervention {
+            reason: format!(
+                "stage `{}` emitted unrecognized transition key `{transition_key}`",
+                stage.id
+            ),
+        });
+    };
+
+    match target.as_str() {
+        "$completed" => Ok(V2TransitionTarget::Completed),
+        "$cancelled" => Ok(V2TransitionTarget::Cancelled),
+        "$change_done" => Ok(V2TransitionTarget::ChangeDone),
+        "$replan" => Ok(V2TransitionTarget::Replan),
+        "$needs_intervention" => Ok(V2TransitionTarget::NeedsIntervention {
+            reason: format!("stage `{}` transitioned to `$needs_intervention`", stage.id),
+        }),
+        next_stage_id => {
+            // Check scoped `(run_id, change_id, next_stage_id)` retry/cycle cap!
+            let next_stage = find_stage_v2(workflow, next_stage_id, attempt.change_id.is_some())?;
+            let count_in_scope = all_attempts
+                .iter()
+                .filter(|a| a.stage_id == next_stage_id && a.change_id == attempt.change_id)
+                .count() as u32;
+            let cap = match next_stage.kind {
+                StageKind::Harness => next_stage.max_retries,
+                StageKind::Human | StageKind::Wait => next_stage.max_cycles,
+                StageKind::ChangeLoop => Some(workflow.delivery.max_plan_revisions),
+            };
+            if let Some(max_allowed) = cap
+                && count_in_scope >= max_allowed
+            {
+                return Ok(V2TransitionTarget::NeedsIntervention {
+                    reason: format!(
+                        "stage `{next_stage_id}` reached its cap ({max_allowed}) in scope {:?}",
+                        attempt.change_id
+                    ),
+                });
+            }
+            Ok(V2TransitionTarget::Stage(next_stage_id.to_string()))
+        }
+    }
+}
+
+pub fn find_stage_v2<'a>(
+    workflow: &'a WorkflowSpecV2,
+    stage_id: &str,
+    in_change_loop: bool,
+) -> EngineResult<&'a WorkflowStageSpecV2> {
+    if in_change_loop
+        && let Some(loop_stage) = workflow
+            .stages
+            .iter()
+            .find(|s| s.kind == StageKind::ChangeLoop)
+        && let Some(inner) = loop_stage.stages.iter().find(|s| s.id == stage_id)
+    {
+        return Ok(inner);
+    }
+    workflow
+        .stages
+        .iter()
+        .find(|s| s.id == stage_id)
+        .ok_or_else(|| EngineError::InvalidWorkflow {
+            workflow_id: workflow.id.clone(),
+            reason: format!("stage `{stage_id}` not found in workflow"),
+        })
+}
