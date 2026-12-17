@@ -9226,6 +9226,16 @@ if (req.method === 'pr.poll') {{
       line: 1,
       ts_ms: Date.now()
     }}];
+  }} else if (mode === 'closed') {{
+    state = 'closed_without_merge';
+    events = [{{
+      type: 'pr_closed_without_merge',
+      change_id: p.change_id,
+      repo_id: p.repo_id,
+      pr_number: p.pr_number,
+      external_event_id: 'closed-remote-1',
+      ts_ms: Date.now()
+    }}];
   }} else if (mode === 'merged') {{
     state = 'merged';
     green = true;
@@ -9318,7 +9328,10 @@ if (req.method === 'pr.poll') {{
         .unwrap();
         let repo_id = created.repositories[0].id.clone();
 
-        // Start `feature-sdlc-v2` (configured `poll_interval_secs: 90` on `pr_review_wait`!)
+        // Start custom 45s-interval variant of `feature-sdlc-v2` (non-default interval proving pinned
+        // `poll_interval_secs: 45` is honored rather than the 90s fallback — P2!)
+        let wf_45s = factory_engine::FEATURE_SDLC_V2_YAML
+            .replace("poll_interval_secs: 90", "poll_interval_secs: 45");
         let started: StartRequirementResponse = serde_json::from_slice(
             &axum::body::to_bytes(
                 app.clone()
@@ -9329,11 +9342,9 @@ if (req.method === 'pr.poll') {{
                                 serde_json::to_string(&StartRequirementRequest {
                                     project_id: created.project.id.clone(),
                                     title: "Poll Interval & Remote Node".into(),
-                                    description: "Verify 90s throttling & remote node_id".into(),
+                                    description: "Verify 45s throttling & remote node_id".into(),
                                     target_repo_ids: vec![repo_id.clone()],
-                                    workflow_yaml: Some(
-                                        factory_engine::FEATURE_SDLC_V2_YAML.into(),
-                                    ),
+                                    workflow_yaml: Some(wf_45s),
                                 })
                                 .unwrap(),
                             ))
@@ -9482,8 +9493,8 @@ if (req.method === 'pr.poll') {{
                 .unwrap_or(0)
         };
 
-        // 1. P1 #1 PROVEN: Poll at t0 -> 1 call; ticks at t0+2s and t0+89.999s -> STILL 1 call;
-        //    tick at t0+90s -> 2nd call executes!
+        // 1. P1 #1 & P2 PROVEN: Non-default 45s interval — poll at t0 -> 1 call; ticks at t0+2s
+        //    and t0+44.999s -> STILL 1 call; tick at t0+45s -> 2nd call executes!
         assert_eq!(
             state
                 .engine
@@ -9500,22 +9511,22 @@ if (req.method === 'pr.poll') {{
             .unwrap();
         let _ = state
             .engine
-            .poll_external_waits_for_run(&state.store, &started.run_id, t0 + 89_999)
+            .poll_external_waits_for_run(&state.store, &started.run_id, t0 + 44_999)
             .await
             .unwrap();
         assert_eq!(
             poll_count(),
             1,
-            "P1 #1: repeated ticks before 90s poll_interval_secs MUST NOT invoke sensor plugin!"
+            "P1 #1: repeated ticks before pinned 45s poll_interval_secs MUST NOT invoke sensor plugin!"
         );
 
-        // 2. P1 #2 (Part A): At t0+90s, `review_comment` fires -> Change-scoped `implement` successor
+        // 2. P1 #2 (Part A): At t0+45s, `review_comment` fires -> Change-scoped `implement` successor
         //    MUST persist `node_id == Some("worker-eu-1")` (NOT `NodeId::local()`)!
         std::fs::write(&mode_file, "comment").unwrap();
         assert_eq!(
             state
                 .engine
-                .poll_external_waits_for_run(&state.store, &started.run_id, t0 + 90_000)
+                .poll_external_waits_for_run(&state.store, &started.run_id, t0 + 45_000)
                 .await
                 .unwrap(),
             1
@@ -9664,8 +9675,233 @@ if (req.method === 'pr.poll') {{
             .expect("merged_externally on final Change must create outer `doc` successor");
         assert_eq!(
             doc_att.node_id,
-            Some(remote_node_id),
+            Some(remote_node_id.clone()),
             "P1 #2: outer `all_merged` sensor successor MUST use configured transport node_id!"
+        );
+
+        // 5. P1 (`closed_without_merge -> $needs_intervention` atomic consumption & zero re-poll!):
+        let closed_start: StartRequirementResponse = serde_json::from_slice(
+            &axum::body::to_bytes(
+                app.clone()
+                    .oneshot(
+                        Request::post("/api/requirements/start")
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_string(&StartRequirementRequest {
+                                    project_id: created.project.id.clone(),
+                                    title: "Closed PR Atomic Consumption".into(),
+                                    description: "Verify closed_without_merge consumes wait once"
+                                        .into(),
+                                    target_repo_ids: vec![repo_id.clone()],
+                                    workflow_yaml: Some(
+                                        factory_engine::FEATURE_SDLC_V2_YAML.into(),
+                                    ),
+                                })
+                                .unwrap(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let ct = w2_ts + 1_000;
+        {
+            let s = state.store.lock().unwrap();
+            s.upsert_plan(&Plan {
+                id: "plan-cl".into(),
+                run_id: closed_start.run_id.clone(),
+                version: 1,
+                implicit: false,
+                status: PlanStatus::Active,
+                summary: "cl".into(),
+                plan_yaml: format!(
+                    "plan_version: 1\nsummary: cl\nchanges:\n  - id: cl1\n    title: CL1\n    target_repos: [\"{repo_id}\"]\n"
+                ),
+                delivery_override_json: None,
+                created_at_ms: ct,
+                approved_at_ms: Some(ct),
+            })
+            .unwrap();
+            s.upsert_change(&Change {
+                id: "ch-cl-1".into(),
+                run_id: closed_start.run_id.clone(),
+                plan_id: "plan-cl".into(),
+                slug: "cl1".into(),
+                title: "CL1".into(),
+                target_repos: vec![repo_id.clone()],
+                depends_on: vec![],
+                acceptance_criteria: vec![],
+                workspace: RequirementWorkspace::new(
+                    repo_dir.to_string_lossy(),
+                    vec![RepoWorktree {
+                        repo_id: repo_id.clone(),
+                        slug: "api".into(),
+                        path: repo_dir.to_string_lossy().into_owned(),
+                        branch: "feat/cl1".into(),
+                        base_ref: "main".into(),
+                    }],
+                )
+                .unwrap(),
+                branch_strategy: BranchStrategy::RebaseOnMain,
+                status: ChangeStatus::WaitingForExternal,
+                current_stage: Some("pr_review_wait".into()),
+                review_cycle_count: 0,
+                created_at_ms: ct,
+                updated_at_ms: ct,
+                merged_at_ms: None,
+            })
+            .unwrap();
+            s.upsert_change_repo_pr(&ChangeRepoPr {
+                id: "pr-cl-1".into(),
+                run_id: closed_start.run_id.clone(),
+                plan_id: "plan-cl".into(),
+                change_id: "ch-cl-1".into(),
+                repo_id: repo_id.clone(),
+                repo_slug: "api".into(),
+                branch: "feat/cl1".into(),
+                base_branch: "main".into(),
+                merge_order: 0,
+                pr_number: Some(43),
+                pr_url: None,
+                expected_head_sha: Some(head.clone()),
+                remote_head_sha: Some(head),
+                pre_push_remote_sha: None,
+                pending_push_head_sha: None,
+                parent_change_id: None,
+                branch_point_sha: None,
+                restack_state: RestackState::Idle,
+                merge_commit_sha: None,
+                state: ChangePrState::Open,
+                cursor_json: "{}".into(),
+                updated_at_ms: ct,
+            })
+            .unwrap();
+            s.open_wait_stage_and_external_wait_atomic(
+                &StageAttempt {
+                    id: "att-cl-wait-1".into(),
+                    run_id: closed_start.run_id.clone(),
+                    change_id: Some("ch-cl-1".into()),
+                    stage_id: "pr_review_wait".into(),
+                    stage_kind: StageKind::Wait,
+                    board_column: SemanticBoardColumn::PrAndMerge,
+                    stage_label: Some("PR Wait".into()),
+                    attempt_no: 1,
+                    parent_attempt_id: None,
+                    transition_reason: None,
+                    node_id: None,
+                    persona_id: None,
+                    mux_handle: None,
+                    last_event_offset: 0,
+                    status: StageAttemptStatus::WaitingForExternal,
+                    verdict: None,
+                    outcome_transition: None,
+                    started_at_ms: ct,
+                    ended_at_ms: None,
+                },
+                &ExternalWait {
+                    id: "wait-cl-1".into(),
+                    run_id: closed_start.run_id.clone(),
+                    attempt_id: "att-cl-wait-1".into(),
+                    plugin_id: "poll-count".into(),
+                    status: ExternalWaitStatus::Pending,
+                    sensor_config_json: r#"{"poll_interval_secs":90}"#.into(),
+                    created_at_ms: ct,
+                    resolved_at_ms: None,
+                    consumed_at_ms: None,
+                },
+                ct,
+            )
+            .unwrap();
+        }
+        std::fs::write(&mode_file, "closed").unwrap();
+        let before_closed_polls = poll_count();
+        assert_eq!(
+            state
+                .engine
+                .poll_external_waits_for_run(&state.store, &closed_start.run_id, ct + 1)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(poll_count(), before_closed_polls + 1);
+        {
+            let s = state.store.lock().unwrap();
+            assert_eq!(
+                s.list_changes(Some(&closed_start.run_id), None).unwrap()[0].status,
+                ChangeStatus::NeedsIntervention
+            );
+            assert_eq!(
+                s.list_runs()
+                    .unwrap()
+                    .into_iter()
+                    .find(|r| r.id == closed_start.run_id)
+                    .unwrap()
+                    .status,
+                RunStatus::NeedsIntervention
+            );
+            assert!(
+                s.list_external_waits(Some(&closed_start.run_id), true)
+                    .unwrap()
+                    .is_empty(),
+                "escalated wait MUST be consumed atomically (no longer pending)!"
+            );
+            assert!(
+                !s.is_attempt_current_and_unconsumed(&closed_start.run_id, "att-cl-wait-1")
+                    .unwrap(),
+                "escalated wait attempt MUST be consumed atomically!"
+            );
+            assert!(
+                s.list_unconsumed_external_events_for_pr("poll-count", &repo_id, 43)
+                    .unwrap()
+                    .is_empty(),
+                "triggering PrClosedWithoutMerge ledger entry MUST be consumed atomically!"
+            );
+        }
+        assert_eq!(
+            state
+                .engine
+                .poll_external_waits_for_run(&state.store, &closed_start.run_id, ct + 2_000)
+                .await
+                .unwrap(),
+            0
+        );
+        drop(app);
+        drop(state);
+        let state_reopened = AppState::new_with_pr_plugin(
+            FactoryStore::open(tmp.join("factory.db")).unwrap(),
+            Arc::new(LocalTransport::new(remote_node_id)),
+            Arc::new(FakeMux::new()),
+            Arc::new(PiHarnessAdapter::new()),
+            work_root.clone(),
+            false,
+            Some(Arc::new(factory_plugins::JsonRpcStdioPrPlugin::new(
+                "poll-count",
+                "node",
+                vec![plugin_script.to_string_lossy().into_owned()],
+            ))),
+        );
+        assert_eq!(
+            state_reopened
+                .engine
+                .poll_external_waits_for_run(
+                    &state_reopened.store,
+                    &closed_start.run_id,
+                    ct + 100_000
+                )
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            poll_count(),
+            before_closed_polls + 1,
+            "escalated closed_without_merge wait MUST NEVER invoke the plugin again even after engine restart!"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

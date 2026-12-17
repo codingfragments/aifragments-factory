@@ -1834,7 +1834,23 @@ impl FactoryStore {
                 let _ = self.record_external_event_if_new(entry)?;
             }
 
-            if !escalate_change_ids.is_empty() {
+            // Observation-only escalation (e.g. non-final stacked merge violation): consume the
+            // wait & attempt so the broken PR is never re-polled, and escalate Change(s) + Run!
+            if !escalate_change_ids.is_empty() && triggered_transition.is_none() {
+                tx.execute(
+                    "UPDATE external_waits
+                     SET status = 'resolved', resolved_at_ms = ?1, consumed_at_ms = ?1
+                     WHERE id = ?2 AND run_id = ?3 AND attempt_id = ?4
+                       AND status = 'pending' AND consumed_at_ms IS NULL",
+                    params![now_ms, wait_id, run_id, attempt_id],
+                )?;
+                let ni_att = encode_enum(&StageAttemptStatus::NeedsIntervention)?;
+                tx.execute(
+                    "UPDATE stage_attempts
+                     SET status = ?1, ended_at_ms = COALESCE(ended_at_ms, ?2), consumed_at_ms = ?2
+                     WHERE id = ?3 AND run_id = ?4 AND consumed_at_ms IS NULL",
+                    params![ni_att, now_ms, attempt_id, run_id],
+                )?;
                 let ni_ch = encode_enum(&ChangeStatus::NeedsIntervention)?;
                 let ni_run = encode_enum(&RunStatus::NeedsIntervention)?;
                 for cid in escalate_change_ids {
@@ -1877,12 +1893,17 @@ impl FactoryStore {
                         "external_wait `{wait_id}` already consumed or no longer pending"
                     )));
                 }
+                let final_att_status = if !escalate_change_ids.is_empty() {
+                    encode_enum(&StageAttemptStatus::NeedsIntervention)?
+                } else {
+                    encode_enum(&StageAttemptStatus::Succeeded)?
+                };
                 let att_updated = tx.execute(
                     "UPDATE stage_attempts
-                     SET status = 'succeeded', verdict = 'pass', outcome_transition = ?1,
-                         ended_at_ms = COALESCE(ended_at_ms, ?2), consumed_at_ms = ?2
-                     WHERE id = ?3 AND run_id = ?4 AND consumed_at_ms IS NULL",
-                    params![transition_key, now_ms, attempt_id, run_id],
+                     SET status = ?1, verdict = 'pass', outcome_transition = ?2,
+                         ended_at_ms = COALESCE(ended_at_ms, ?3), consumed_at_ms = ?3
+                     WHERE id = ?4 AND run_id = ?5 AND consumed_at_ms IS NULL",
+                    params![final_att_status, transition_key, now_ms, attempt_id, run_id],
                 )?;
                 if att_updated != 1 {
                     return Err(StoreError::TransitionConflict(format!(
@@ -1904,6 +1925,26 @@ impl FactoryStore {
                 }
                 if let Some(ctrl) = pending_control_entry {
                     self.upsert_task_memory_entry(ctrl)?;
+                }
+
+                // P1: Terminal escalated sensor transition (e.g. `closed_without_merge -> $needs_intervention`
+                // or cycle-cap exhaustion): wait, attempt, AND ledger entries are now atomically consumed
+                // above; finalize Change(s) + Run in `NeedsIntervention`!
+                if !escalate_change_ids.is_empty() {
+                    let ni_ch = encode_enum(&ChangeStatus::NeedsIntervention)?;
+                    let ni_run = encode_enum(&RunStatus::NeedsIntervention)?;
+                    for cid in escalate_change_ids {
+                        tx.execute(
+                            "UPDATE changes SET status = ?1, updated_at_ms = ?2
+                             WHERE id = ?3 AND run_id = ?4",
+                            params![ni_ch, now_ms, cid, run_id],
+                        )?;
+                    }
+                    tx.execute(
+                        "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                        params![ni_run, now_ms, run_id],
+                    )?;
+                    return Ok(());
                 }
 
                 // Mark Change merged when `merged_externally` fired (even when an outer `all_merged`
