@@ -1300,8 +1300,9 @@ fn is_permanent_memory_error(err: &factory_memory::MemoryError) -> bool {
 }
 
 fn is_permanent_api_error(err: &ApiError) -> bool {
-    matches!(
-        err,
-        ApiError::BadRequest(_) | ApiError::Conflict(_) | ApiError::NotFound(_)
-    )
+    match err {
+        ApiError::BadRequest(_) | ApiError::Conflict(_) | ApiError::NotFound(_) => true,
+        ApiError::Memory(mem_err) => is_permanent_memory_error(mem_err),
+        _ => false,
+    }
 }

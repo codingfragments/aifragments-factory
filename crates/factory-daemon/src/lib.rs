@@ -3463,8 +3463,9 @@ mod tests {
             .unwrap();
         assert!(fts_b.is_empty());
 
-        // P1 #4 & P2: Deterministic lock-contended concurrent Revert — hold the canonical target lock
-        // while BOTH tasks read `Indexed` and queue on the mutex, then release! Both MUST return `Reverted`!
+        // P1 #4 & P2: 100% deterministic lock-contended concurrent Revert (zero sleeps!) —
+        // pin both futures and poll each directly to `Poll::Pending` while holding `held_guard`
+        // so BOTH callers have provably read `Indexed` and queued on `_target_guard`, then release!
         let canon_mem = std::fs::canonicalize(&mem_root).unwrap();
         let target_key = state::canonical_memory_target_key(
             &canon_mem,
@@ -3474,25 +3475,24 @@ mod tests {
         );
         let held_lock = state2.memory_target_lock(&target_key).unwrap();
         let held_guard = held_lock.lock().await;
-        let s_r1 = state2.clone();
-        let id_r1 = aw_pending_id.clone();
-        let t_rev1 = tokio::spawn(async move { s_r1.revert_awareness_event_durable(&id_r1).await });
-        let s_r2 = state2.clone();
-        let id_r2 = aw_pending_id.clone();
-        let t_rev2 = tokio::spawn(async move { s_r2.revert_awareness_event_durable(&id_r2).await });
-        // Give both tasks time to load the stale `Indexed` row and block on `_target_guard`!
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        assert!(!t_rev1.is_finished() && !t_rev2.is_finished());
+        let mut fut1 = Box::pin(state2.revert_awareness_event_durable(&aw_pending_id));
+        let mut fut2 = Box::pin(state2.revert_awareness_event_durable(&aw_pending_id));
+        {
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            assert!(
+                std::future::Future::poll(fut1.as_mut(), &mut cx).is_pending(),
+                "fut1 must read Indexed and park on target_lock"
+            );
+            assert!(
+                std::future::Future::poll(fut2.as_mut(), &mut cx).is_pending(),
+                "fut2 must read Indexed and park on target_lock"
+            );
+        }
         drop(held_guard);
-        let (conc_rev1, conc_rev2) = tokio::join!(t_rev1, t_rev2);
-        assert_eq!(
-            conc_rev1.unwrap().unwrap().status,
-            MemoryAwarenessStatus::Reverted
-        );
-        assert_eq!(
-            conc_rev2.unwrap().unwrap().status,
-            MemoryAwarenessStatus::Reverted
-        );
+        let (conc_rev1, conc_rev2) = tokio::join!(fut1, fut2);
+        assert_eq!(conc_rev1.unwrap().status, MemoryAwarenessStatus::Reverted);
+        assert_eq!(conc_rev2.unwrap().status, MemoryAwarenessStatus::Reverted);
         let final_a = state2
             .store
             .lock()
@@ -3819,6 +3819,65 @@ mod tests {
             .find(|e| e.id == "aw-retryable")
             .unwrap();
         assert_eq!(after_retry.status, MemoryAwarenessStatus::Indexed);
+
+        // P1: A persisted `Reverting` event encountering a deterministic `ApiError::Memory(UnsafePath)`
+        // MUST transition durably to `MemoryAwarenessStatus::Failed` (not remain stuck in `Reverting`)!
+        let prop_bad_rev = MemoryProposal {
+            id: "mp-bad-reverting-path".into(),
+            run_id: run_id.clone(),
+            target_layer: MemoryLayer::Persona,
+            scope_id: "merge-verifier".into(),
+            target_path: "personas/merge-verifier/../escape.md".into(),
+            rationale: "unsafe revert path".into(),
+            diff_markdown: "+x".into(),
+            status: MemoryProposalStatus::Accepted,
+            created_at_ms: 630,
+        };
+        {
+            let store = state2.store.lock().unwrap();
+            store.upsert_memory_proposal(&prop_bad_rev).unwrap();
+            store
+                .upsert_memory_awareness_event(&MemoryAwarenessEvent {
+                    id: "aw-bad-reverting".into(),
+                    operation_id: "op-bad-rev".into(),
+                    revert_operation_id: Some("revop-bad-rev".into()),
+                    proposal_id: prop_bad_rev.id.clone(),
+                    run_id: run_id.clone(),
+                    change_id: None,
+                    persona_id: Some("merge-verifier".into()),
+                    target_layer: MemoryLayer::Persona,
+                    scope_id: "merge-verifier".into(),
+                    rel_path: "personas/merge-verifier/../escape.md".into(),
+                    before_file_sha256: None,
+                    after_file_sha256: None,
+                    revert_expected_file_sha256: Some("b".repeat(64)),
+                    promoted_block_sha256: "a".repeat(64),
+                    edited_block_sha256: None,
+                    commit_sha: Some("deadbeef".into()),
+                    revert_commit_sha: None,
+                    diff_markdown: "+x".into(),
+                    status: MemoryAwarenessStatus::Reverting,
+                    created_at_ms: 631,
+                    acknowledged_at_ms: None,
+                    reverted_at_ms: None,
+                })
+                .unwrap();
+        }
+        let _ = state2.reconcile_pending_awareness_events().await.unwrap();
+        let bad_rev_after = state2
+            .store
+            .lock()
+            .unwrap()
+            .list_memory_awareness_events()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == "aw-bad-reverting")
+            .unwrap();
+        assert_eq!(
+            bad_rev_after.status,
+            MemoryAwarenessStatus::Failed,
+            "permanent ApiError::Memory(UnsafePath) during Reverting recovery MUST transition to Failed"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

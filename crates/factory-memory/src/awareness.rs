@@ -769,7 +769,13 @@ fn repair_missing_index_entry_from_head(repo_root: &Path, abs_target: &Path) -> 
         .args(["ls-tree", "-z", "HEAD", "--", rel_str])
         .current_dir(repo_root)
         .output()?;
-    if !head_tree.status.success() || head_tree.stdout.is_empty() {
+    if !head_tree.status.success() {
+        return Err(MemoryError::Git(format!(
+            "git ls-tree HEAD failed: {}",
+            String::from_utf8_lossy(&head_tree.stderr).trim()
+        )));
+    }
+    if head_tree.stdout.is_empty() {
         return Ok(());
     }
     let entry_bytes = head_tree
