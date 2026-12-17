@@ -13,8 +13,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::{
-    ExecOutput, NodeTransport, StageWatchEvent, StageWatchHandle, TransportError, TransportResult,
-    validate_offset,
+    ExecOutput, ExecRawOutput, NodeTransport, StageWatchEvent, StageWatchHandle, TransportError,
+    TransportResult, validate_offset,
 };
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -103,6 +103,15 @@ impl NodeTransport for LocalTransport {
         timeout: Duration,
     ) -> TransportResult<ExecOutput> {
         self.exec_internal(cmd, cwd, None, timeout).await
+    }
+
+    async fn exec_raw(
+        &self,
+        cmd: &[String],
+        cwd: Option<&Path>,
+        timeout: Duration,
+    ) -> TransportResult<ExecRawOutput> {
+        self.exec_raw_internal(cmd, cwd, None, timeout).await
     }
 
     async fn exec_with_stdin(
@@ -381,6 +390,23 @@ impl LocalTransport {
         stdin_bytes: Option<&[u8]>,
         timeout: Duration,
     ) -> TransportResult<ExecOutput> {
+        let raw = self
+            .exec_raw_internal(cmd, cwd, stdin_bytes, timeout)
+            .await?;
+        Ok(ExecOutput {
+            exit_code: raw.exit_code,
+            stdout: String::from_utf8_lossy(&raw.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&raw.stderr).into_owned(),
+        })
+    }
+
+    async fn exec_raw_internal(
+        &self,
+        cmd: &[String],
+        cwd: Option<&Path>,
+        stdin_bytes: Option<&[u8]>,
+        timeout: Duration,
+    ) -> TransportResult<ExecRawOutput> {
         let Some((program, args)) = cmd.split_first() else {
             return Err(TransportError::EmptyCommand);
         };
@@ -432,10 +458,10 @@ impl LocalTransport {
                 timeout_ms: timeout.as_millis() as u64,
             })??;
 
-        Ok(ExecOutput {
+        Ok(ExecRawOutput {
             exit_code: output.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            stdout: output.stdout,
+            stderr: output.stderr,
         })
     }
 }

@@ -1,0 +1,1093 @@
+//! Squash-safe Stacked PR & Rebase-on-Main Restacker + Untruncated Hash-Pinned Conflict Inputs
+//! (RFC-004 §7.2 & Acceptance Check #5).
+//!
+//! Hardened guarantees:
+//! - Verifies observed remote head against recorded expected head BEFORE rebasing (never overwrites
+//!   unexpected human pushes — P0 #6).
+//! - Pushes the EXACT persisted `pending_push_head_sha` to `refs/heads/<branch>` under
+//!   `--force-with-lease=refs/heads/<branch>:<pre_push_remote_sha>` (P0 #6).
+//! - Preserves `RebasedPendingPush` & `PushedPendingRetarget` checkpoints across `PausedForTakeover`,
+//!   and re-checks takeover immediately before `git rebase`, `git push`, and `pr.retarget_base` (P1 #7).
+//! - Fails closed on git diff extraction errors, preserves raw bytes without lossy UTF-8 decoding,
+//!   pins `manifest_sha256` independently of the adjacent manifest file, and materializes `resolved.diff`
+//!   for `merge-verifier` (P1 #13).
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use factory_domain::*;
+use factory_memory::sha256_hex;
+use factory_plugins::{PrRetargetBaseRequest, PrSensorPlugin};
+use factory_store::FactoryStore;
+use factory_transport::NodeTransport;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{EngineError, EngineResult};
+use crate::v2_runtime::find_stage_v2;
+use crate::workflow_v2::{is_legacy_v1_yaml, parse_and_validate_workflow_v2};
+
+const GIT_CMD_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Per-repository conflict metadata persisted under `conflict/repo/<repo_id>` so simultaneous
+/// multi-repository conflicts on one Change NEVER overwrite each other (P0 #4 & P1 #2/#6).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConflictRepoContext {
+    pub repo_id: String,
+    pub new_base_branch: String,
+    pub new_base_ref: String,
+    pub conflict_dir: String,
+    pub manifest_sha256: String,
+    pub verify_dir: Option<String>,
+    pub verify_manifest_sha256: Option<String>,
+    pub resolved_base_sha: Option<String>,
+    /// Exact worktree HEAD commit SHA whose `resolved.diff` was verified by `merge_verify` (P1 #2).
+    #[serde(default)]
+    pub resolved_head_sha: Option<String>,
+    /// True ONLY when resolved explicitly via `conflict_human_gate` (`resolved_repush`);
+    /// harness-resolved conflicts ALWAYS require an exact verified `resolved_head_sha` (P1 #2).
+    #[serde(default)]
+    pub human_resolved: bool,
+    pub merge_verified: bool,
+    pub verified: bool,
+}
+
+/// Walk `attempt` and its `parent_attempt_id` ancestors to extract the immutable repository ID
+/// bound at conflict entry (`transition_reason = "restack_conflict:<repo_id>"` — P0 #1).
+pub fn conflict_repo_id_from_attempt_chain(
+    prior_attempts: &[StageAttempt],
+    attempt: &StageAttempt,
+) -> Option<String> {
+    let mut cur: Option<&StageAttempt> = Some(attempt);
+    let mut depth = 0usize;
+    while let Some(a) = cur {
+        if let Some(ref reason) = a.transition_reason
+            && let Some(repo_id) = reason.strip_prefix("restack_conflict:")
+            && !repo_id.is_empty()
+        {
+            return Some(repo_id.to_string());
+        }
+        depth += 1;
+        if depth > 64 {
+            break;
+        }
+        cur = a
+            .parent_attempt_id
+            .as_deref()
+            .and_then(|pid| prior_attempts.iter().find(|p| p.id == pid));
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactInputManifest {
+    pub files: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedArtifactInputs {
+    pub manifest: ArtifactInputManifest,
+    /// Independently pinned SHA-256 of the serialized `manifest.json` bytes (P1 #13).
+    pub manifest_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestackOutcome {
+    DeferredForTakeover,
+    Completed {
+        new_head_sha: String,
+    },
+    ConflictDetected {
+        conflicting_files: Vec<String>,
+        pinned_inputs: PinnedArtifactInputs,
+    },
+    EscalatedRemoteDivergence {
+        actual_remote_sha: String,
+    },
+}
+
+/// Materialize immutable, SHA-256-verified full diff artifacts under `<stage_dir>/inputs/`
+/// and return the independently pinned `manifest_sha256` (RFC-004 §4.2 & P1 #13).
+pub async fn write_verified_artifact_inputs(
+    transport: &dyn NodeTransport,
+    stage_dir: &Path,
+    files: &[(&str, &[u8])],
+) -> EngineResult<PinnedArtifactInputs> {
+    let inputs_dir = stage_dir.join("inputs");
+    transport.ensure_dir(&inputs_dir).await?;
+
+    let mut manifest = ArtifactInputManifest {
+        files: BTreeMap::new(),
+    };
+    for &(name, bytes) in files {
+        if name.is_empty()
+            || name.contains('/')
+            || name.contains('\\')
+            || name == "."
+            || name == ".."
+        {
+            return Err(EngineError::InvalidBundleResource {
+                path: name.to_string(),
+                reason: "artifact_input filename must be a single safe segment".into(),
+            });
+        }
+        let sha = sha256_hex(bytes);
+        transport
+            .write_file_atomic(&inputs_dir.join(name), bytes)
+            .await?;
+        manifest.files.insert(name.to_string(), sha);
+    }
+
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+    let manifest_sha256 = sha256_hex(&manifest_bytes);
+    transport
+        .write_file_atomic(&inputs_dir.join("manifest.json"), &manifest_bytes)
+        .await?;
+    Ok(PinnedArtifactInputs {
+        manifest,
+        manifest_sha256,
+    })
+}
+
+/// Materialize `resolved.diff` alongside existing conflict inputs (`conflict-report.md`, `original.diff`,
+/// `parent-merge.diff`) using IMMUTABLE pre-resolved `(base_oid, head_oid)` commit SHAs so a moving
+/// worktree can NEVER produce a diff for one commit and record another (P1 #2 & P1 #13).
+pub async fn materialize_resolved_diff_pinned(
+    transport: &dyn NodeTransport,
+    worktree_path: &Path,
+    new_base_ref: &str,
+    prior_conflict_stage_dir: &Path,
+    prior_manifest_sha256: &str,
+    verifier_stage_dir: &Path,
+) -> EngineResult<(PinnedArtifactInputs, String, String)> {
+    let prior = verify_required_artifact_inputs(
+        transport,
+        prior_conflict_stage_dir,
+        prior_manifest_sha256,
+        &[
+            "conflict-report.md".into(),
+            "original.diff".into(),
+            "parent-merge.diff".into(),
+        ],
+    )
+    .await?;
+    // Resolve BOTH immutable commit OIDs BEFORE generating the diff (fail closed on error)!
+    let base_oid = git_rev_parse(transport, worktree_path, new_base_ref).await?;
+    let head_oid = git_rev_parse(transport, worktree_path, "HEAD").await?;
+    if base_oid.trim().is_empty() || head_oid.trim().is_empty() {
+        return Err(EngineError::GitFailed {
+            repo: worktree_path.to_string_lossy().into_owned(),
+            message: "empty base or HEAD commit OID when materializing resolved.diff".into(),
+        });
+    }
+    let resolved_diff = run_git_raw_bytes(
+        transport,
+        worktree_path,
+        &["diff", &format!("{base_oid}..{head_oid}")],
+    )
+    .await?;
+    let pinned = write_verified_artifact_inputs(
+        transport,
+        verifier_stage_dir,
+        &[
+            ("conflict-report.md", &prior["conflict-report.md"]),
+            ("original.diff", &prior["original.diff"]),
+            ("parent-merge.diff", &prior["parent-merge.diff"]),
+            ("resolved.diff", &resolved_diff),
+        ],
+    )
+    .await?;
+    Ok((pinned, base_oid, head_oid))
+}
+
+pub async fn materialize_resolved_diff_for_merge_verifier(
+    transport: &dyn NodeTransport,
+    worktree_path: &Path,
+    new_base_ref: &str,
+    prior_conflict_stage_dir: &Path,
+    prior_manifest_sha256: &str,
+    verifier_stage_dir: &Path,
+) -> EngineResult<PinnedArtifactInputs> {
+    let (pinned, _, _) = materialize_resolved_diff_pinned(
+        transport,
+        worktree_path,
+        new_base_ref,
+        prior_conflict_stage_dir,
+        prior_manifest_sha256,
+        verifier_stage_dir,
+    )
+    .await?;
+    Ok(pinned)
+}
+
+/// Fail-closed verification that `manifest.json` matches the caller-pinned `expected_manifest_sha256`
+/// AND every required `artifact_input` exists under `<stage_dir>/inputs/` matching its digest (P1 #13).
+pub async fn verify_required_artifact_inputs(
+    transport: &dyn NodeTransport,
+    stage_dir: &Path,
+    expected_manifest_sha256: &str,
+    required_names: &[String],
+) -> EngineResult<BTreeMap<String, Vec<u8>>> {
+    let inputs_dir = stage_dir.join("inputs");
+    let (_, manifest_raw) = transport
+        .read_from_offset(&inputs_dir.join("manifest.json"), 0)
+        .await?;
+    if manifest_raw.is_empty() {
+        return Err(EngineError::BundleIntegrityConflict {
+            path: inputs_dir
+                .join("manifest.json")
+                .to_string_lossy()
+                .into_owned(),
+            reason: "missing artifact_inputs manifest.json".into(),
+        });
+    }
+    let actual_manifest_sha = sha256_hex(&manifest_raw);
+    if actual_manifest_sha != expected_manifest_sha256 {
+        return Err(EngineError::BundleIntegrityConflict {
+            path: inputs_dir
+                .join("manifest.json")
+                .to_string_lossy()
+                .into_owned(),
+            reason: format!(
+                "manifest.json digest mismatch (expected `{expected_manifest_sha256}`, actual `{actual_manifest_sha}`)"
+            ),
+        });
+    }
+    let manifest: ArtifactInputManifest = serde_json::from_slice(&manifest_raw)?;
+
+    let mut verified = BTreeMap::new();
+    for name in required_names {
+        let Some(expected_sha) = manifest.files.get(name) else {
+            return Err(EngineError::BundleIntegrityConflict {
+                path: name.clone(),
+                reason: "required artifact_input missing from manifest.json".into(),
+            });
+        };
+        let path = inputs_dir.join(name);
+        if !transport.path_exists(&path).await? {
+            return Err(EngineError::BundleIntegrityConflict {
+                path: path.to_string_lossy().into_owned(),
+                reason: "required artifact_input file missing on disk".into(),
+            });
+        }
+        let (_, bytes) = transport.read_from_offset(&path, 0).await?;
+        let actual_sha = sha256_hex(&bytes);
+        if actual_sha != *expected_sha {
+            return Err(EngineError::BundleIntegrityConflict {
+                path: path.to_string_lossy().into_owned(),
+                reason: format!(
+                    "artifact_input `{name}` digest mismatch (expected `{expected_sha}`, actual `{actual_sha}`)"
+                ),
+            });
+        }
+        verified.insert(name.clone(), bytes);
+    }
+    Ok(verified)
+}
+
+/// Execute or crash-recover a squash-safe stacked restack for one `ChangeRepoPr` (P0 #6, P1 #7, P1 #13).
+#[allow(clippy::too_many_arguments)]
+pub async fn restack_change_repo_pr(
+    store: &Mutex<FactoryStore>,
+    transport: &dyn NodeTransport,
+    pr_plugin: &dyn PrSensorPlugin,
+    run_id: &str,
+    change_id: &str,
+    repo_id: &str,
+    new_base_branch: &str,
+    new_base_ref: &str,
+    conflict_stage_dir: Option<&Path>,
+    now_ms: i64,
+) -> EngineResult<RestackOutcome> {
+    let (change, mut pr_row, worktree_path) =
+        load_restack_context(store, run_id, change_id, repo_id)?;
+    let wt = Path::new(&worktree_path);
+
+    // P1 #1 (defense-in-depth): NEVER re-enter fresh restack for a PR already in `RestackState::Conflict`
+    // (doing so would overwrite its in-progress ConflictRepoContext & verification state!).
+    if pr_row.restack_state == RestackState::Conflict {
+        return Err(EngineError::InvalidState(format!(
+            "change_repo_pr `{}` is already in RestackState::Conflict; resolve existing conflict first",
+            pr_row.id
+        )));
+    }
+
+    // P1 #7: Preserve recovery checkpoints (`RebasedPendingPush`, `PushedPendingRetarget`) while paused!
+    if is_takeover_active(store, run_id, change_id)? {
+        if pr_row.restack_state == RestackState::Idle {
+            pr_row.restack_state = RestackState::Pending;
+            pr_row.updated_at_ms = now_ms;
+            persist_pr(store, &pr_row)?;
+        }
+        return Ok(RestackOutcome::DeferredForTakeover);
+    }
+
+    // --- Recovery Path A: `RebasedPendingPush` ---
+    if pr_row.restack_state == RestackState::RebasedPendingPush {
+        let actual_remote = fetch_remote_branch_sha(transport, wt, &pr_row.branch).await?;
+        let pre_push = pr_row.pre_push_remote_sha.clone().unwrap_or_default();
+        let pending_head = pr_row.pending_push_head_sha.clone().unwrap_or_default();
+        if pending_head.is_empty() {
+            escalate_change_and_run(store, run_id, change_id, now_ms)?;
+            return Ok(RestackOutcome::EscalatedRemoteDivergence {
+                actual_remote_sha: actual_remote.unwrap_or_else(|| "<missing>".into()),
+            });
+        }
+
+        if actual_remote.as_deref() == Some(pending_head.as_str()) {
+            // Push ALREADY landed before crash -> advance directly to PushedPendingRetarget!
+            pr_row.remote_head_sha = Some(pending_head.clone());
+            pr_row.expected_head_sha = Some(pending_head);
+            pr_row.restack_state = RestackState::PushedPendingRetarget;
+            pr_row.updated_at_ms = now_ms;
+            persist_pr(store, &pr_row)?;
+        } else if (!pre_push.is_empty() && actual_remote.as_deref() == Some(pre_push.as_str()))
+            || (pre_push.is_empty() && actual_remote.is_none())
+        {
+            // Push never landed -> re-check takeover, then push the EXACT persisted `pending_head` SHA!
+            if is_takeover_active(store, run_id, change_id)? {
+                return Ok(RestackOutcome::DeferredForTakeover);
+            }
+            git_push_exact_sha_with_lease(transport, wt, &pending_head, &pr_row.branch, &pre_push)
+                .await?;
+            pr_row.remote_head_sha = Some(pending_head.clone());
+            pr_row.expected_head_sha = Some(pending_head);
+            pr_row.restack_state = RestackState::PushedPendingRetarget;
+            pr_row.updated_at_ms = now_ms;
+            persist_pr(store, &pr_row)?;
+        } else {
+            // Unexpected remote commit OR unexpectedly deleted remote branch -> escalate!
+            let actual = actual_remote.unwrap_or_else(|| "<missing>".into());
+            escalate_change_and_run(store, run_id, change_id, now_ms)?;
+            return Ok(RestackOutcome::EscalatedRemoteDivergence {
+                actual_remote_sha: actual,
+            });
+        }
+    }
+
+    // --- Recovery Path B: `PushedPendingRetarget` ---
+    if pr_row.restack_state == RestackState::PushedPendingRetarget {
+        if is_takeover_active(store, run_id, change_id)? {
+            return Ok(RestackOutcome::DeferredForTakeover);
+        }
+        if let Some(pr_num) = pr_row.pr_number {
+            pr_plugin
+                .retarget_base(&PrRetargetBaseRequest {
+                    repo_path: worktree_path.clone(),
+                    pr_number: pr_num,
+                    new_base_branch: new_base_branch.to_string(),
+                    config: serde_json::json!({}),
+                })
+                .await?;
+        }
+        let new_base_oid = git_rev_parse(transport, wt, new_base_ref).await?;
+        pr_row.base_branch = new_base_branch.to_string();
+        pr_row.branch_point_sha = Some(new_base_oid);
+        pr_row.pre_push_remote_sha = None;
+        pr_row.pending_push_head_sha = None;
+        pr_row.restack_state = RestackState::Idle;
+        pr_row.updated_at_ms = now_ms;
+        // P0 #2: Atomically mark PR `Idle` AND immediate descendants `Pending` in ONE transaction!
+        complete_pr_and_mark_children_pending(store, &pr_row, now_ms)?;
+        return Ok(RestackOutcome::Completed {
+            new_head_sha: pr_row.expected_head_sha.unwrap_or_default(),
+        });
+    }
+
+    // --- Fresh Restack Path ---
+    let old_branch_point = pr_row.branch_point_sha.clone().ok_or_else(|| {
+        EngineError::InvalidState(format!(
+            "change_repo_pr `{}` missing immutable branch_point_sha for stacked restack",
+            pr_row.id
+        ))
+    })?;
+
+    // P0 #6: Verify observed remote head strictly against our independently recorded
+    // `expected_head_sha` (NEVER promote an observed `remote_head_sha` from polling into
+    // authorization to overwrite an unexpected remote commit!).
+    let Some(expected_remote) = pr_row.expected_head_sha.clone() else {
+        escalate_change_and_run(store, run_id, change_id, now_ms)?;
+        return Ok(RestackOutcome::EscalatedRemoteDivergence {
+            actual_remote_sha: "<missing-expected-head>".into(),
+        });
+    };
+    let actual_remote = fetch_remote_branch_sha(transport, wt, &pr_row.branch).await?;
+    if actual_remote.as_deref() != Some(expected_remote.as_str()) {
+        escalate_change_and_run(store, run_id, change_id, now_ms)?;
+        return Ok(RestackOutcome::EscalatedRemoteDivergence {
+            actual_remote_sha: actual_remote.unwrap_or_else(|| "<missing>".into()),
+        });
+    }
+    let pre_push_remote = expected_remote;
+
+    // P1 #3: Fetch latest remote refs BEFORE resolving `new_base_ref` / capturing diffs / rebasing
+    // so the child worktree ALWAYS sees the newly merged `origin/<default_branch>` or parent head!
+    let fetch_out = transport
+        .exec(
+            &["git".into(), "fetch".into(), "origin".into()],
+            Some(wt),
+            GIT_CMD_TIMEOUT,
+        )
+        .await?;
+    if fetch_out.exit_code != 0 {
+        return Err(EngineError::GitFailed {
+            repo: wt.to_string_lossy().into_owned(),
+            message: format!("git fetch origin failed: {}", fetch_out.stderr.trim()),
+        });
+    }
+
+    // P1 #5 / P1 #13: Capture exact raw bytes STRICTLY through `NodeTransport::exec_raw`
+    // (fail-closed on extraction errors, never bypassing transport with local `std::process::Command`)!
+    let original_diff = run_git_raw_bytes(
+        transport,
+        wt,
+        &["diff", &format!("{old_branch_point}..HEAD")],
+    )
+    .await?;
+    let parent_merge_diff = run_git_raw_bytes(
+        transport,
+        wt,
+        &["diff", &format!("{old_branch_point}..{new_base_ref}")],
+    )
+    .await?;
+
+    // P1 #7: Re-check takeover IMMEDIATELY before mutating `git rebase`!
+    if is_takeover_active(store, run_id, change_id)? {
+        pr_row.restack_state = RestackState::Pending;
+        pr_row.updated_at_ms = now_ms;
+        persist_pr(store, &pr_row)?;
+        return Ok(RestackOutcome::DeferredForTakeover);
+    }
+
+    let rebase_out = transport
+        .exec(
+            &[
+                "git".into(),
+                "rebase".into(),
+                "--onto".into(),
+                new_base_ref.into(),
+                old_branch_point.clone(),
+                pr_row.branch.clone(),
+            ],
+            Some(wt),
+            GIT_CMD_TIMEOUT,
+        )
+        .await?;
+
+    if rebase_out.exit_code != 0 {
+        let conflicting_raw = transport
+            .exec(
+                &[
+                    "git".into(),
+                    "diff".into(),
+                    "--name-only".into(),
+                    "--diff-filter=U".into(),
+                ],
+                Some(wt),
+                GIT_CMD_TIMEOUT,
+            )
+            .await?;
+        if conflicting_raw.exit_code != 0 {
+            let _ = transport
+                .exec(
+                    &["git".into(), "rebase".into(), "--abort".into()],
+                    Some(wt),
+                    GIT_CMD_TIMEOUT,
+                )
+                .await;
+            return Err(EngineError::GitFailed {
+                repo: worktree_path,
+                message: format!(
+                    "failed extracting conflict file list: {}",
+                    conflicting_raw.stderr.trim()
+                ),
+            });
+        }
+        let conflicting_files: Vec<String> = conflicting_raw
+            .stdout
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+
+        // Fail closed on conflict diff extraction (P1 #13)
+        let conflict_markers = run_git_raw_bytes(transport, wt, &["diff"]).await;
+        let _ = transport
+            .exec(
+                &["git".into(), "rebase".into(), "--abort".into()],
+                Some(wt),
+                GIT_CMD_TIMEOUT,
+            )
+            .await;
+        let conflict_markers = conflict_markers?;
+
+        let mut report_bytes = format!(
+            "# Rebase Conflict Report\n\n- Change: `{}` (`{}`)\n- Branch: `{}`\n- Old branch point: `{old_branch_point}`\n- Target base: `{new_base_ref}` (`{new_base_branch}`)\n- Conflicting files:\n{}\n\n```diff\n",
+            change.slug,
+            change.id,
+            pr_row.branch,
+            conflicting_files
+                .iter()
+                .map(|f| format!("  - `{f}`"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .into_bytes();
+        report_bytes.extend_from_slice(&conflict_markers);
+        report_bytes.extend_from_slice(b"\n```\n");
+
+        let pinned_inputs = if let Some(stage_dir) = conflict_stage_dir {
+            write_verified_artifact_inputs(
+                transport,
+                stage_dir,
+                &[
+                    ("conflict-report.md", &report_bytes),
+                    ("original.diff", &original_diff),
+                    ("parent-merge.diff", &parent_merge_diff),
+                ],
+            )
+            .await?
+        } else {
+            PinnedArtifactInputs {
+                manifest: ArtifactInputManifest {
+                    files: BTreeMap::new(),
+                },
+                manifest_sha256: sha256_hex(b"{}"),
+            }
+        };
+
+        pr_row.restack_state = RestackState::Conflict;
+        pr_row.updated_at_ms = now_ms;
+        // P0 #3, P0 #4 & P1 #2: Atomically commit `Conflict` + supersede pending waits + per-repo
+        // `ConflictRepoContext` + immutable repo-bound resolver attempt OR `HumanGate` in ONE tx!
+        commit_conflict_entry_atomic(
+            store,
+            &pr_row,
+            new_base_branch,
+            new_base_ref,
+            conflict_stage_dir,
+            &pinned_inputs.manifest_sha256,
+            transport.node_id(),
+            now_ms,
+        )?;
+
+        return Ok(RestackOutcome::ConflictDetected {
+            conflicting_files,
+            pinned_inputs,
+        });
+    }
+
+    // Rebase succeeded! Persist BOTH `pre_push_remote_sha` AND `pending_push_head_sha` BEFORE pushing!
+    let new_local_head = git_rev_parse(transport, wt, "HEAD").await?;
+    pr_row.pre_push_remote_sha = Some(pre_push_remote.clone());
+    pr_row.pending_push_head_sha = Some(new_local_head.clone());
+    pr_row.restack_state = RestackState::RebasedPendingPush;
+    pr_row.updated_at_ms = now_ms;
+    persist_pr(store, &pr_row)?;
+
+    // Per-operation takeover check immediately before `git push`:
+    if is_takeover_active(store, run_id, change_id)? {
+        return Ok(RestackOutcome::DeferredForTakeover);
+    }
+    git_push_exact_sha_with_lease(
+        transport,
+        wt,
+        &new_local_head,
+        &pr_row.branch,
+        &pre_push_remote,
+    )
+    .await?;
+
+    pr_row.remote_head_sha = Some(new_local_head.clone());
+    pr_row.expected_head_sha = Some(new_local_head.clone());
+    pr_row.restack_state = RestackState::PushedPendingRetarget;
+    pr_row.updated_at_ms = now_ms;
+    persist_pr(store, &pr_row)?;
+
+    // Per-operation takeover check immediately before `pr.retarget_base`:
+    if is_takeover_active(store, run_id, change_id)? {
+        return Ok(RestackOutcome::DeferredForTakeover);
+    }
+    if let Some(pr_num) = pr_row.pr_number {
+        pr_plugin
+            .retarget_base(&PrRetargetBaseRequest {
+                repo_path: worktree_path.clone(),
+                pr_number: pr_num,
+                new_base_branch: new_base_branch.to_string(),
+                config: serde_json::json!({}),
+            })
+            .await?;
+    }
+
+    let new_base_oid = git_rev_parse(transport, wt, new_base_ref).await?;
+    pr_row.base_branch = new_base_branch.to_string();
+    pr_row.branch_point_sha = Some(new_base_oid);
+    pr_row.pre_push_remote_sha = None;
+    pr_row.pending_push_head_sha = None;
+    pr_row.restack_state = RestackState::Idle;
+    pr_row.updated_at_ms = now_ms;
+    // P0 #2: Atomically mark PR `Idle` AND immediate descendants `Pending` in ONE transaction!
+    complete_pr_and_mark_children_pending(store, &pr_row, now_ms)?;
+
+    Ok(RestackOutcome::Completed {
+        new_head_sha: new_local_head,
+    })
+}
+
+fn load_restack_context(
+    store: &Mutex<FactoryStore>,
+    run_id: &str,
+    change_id: &str,
+    repo_id: &str,
+) -> EngineResult<(Change, ChangeRepoPr, String)> {
+    let s = store
+        .lock()
+        .map_err(|_| EngineError::InvalidState("store mutex poisoned".into()))?;
+    let change = s
+        .list_changes(Some(run_id), None)?
+        .into_iter()
+        .find(|c| c.id == change_id)
+        .ok_or_else(|| EngineError::NotFound {
+            entity: "change",
+            id: change_id.to_string(),
+        })?;
+    let pr = s
+        .list_change_repo_prs(Some(change_id))?
+        .into_iter()
+        .find(|p| p.repo_id == repo_id)
+        .ok_or_else(|| EngineError::NotFound {
+            entity: "change_repo_pr",
+            id: format!("{change_id}:{repo_id}"),
+        })?;
+    let wt = change
+        .workspace
+        .repos
+        .iter()
+        .find(|r| r.repo_id == repo_id)
+        .map(|r| r.path.clone())
+        .ok_or_else(|| EngineError::NotFound {
+            entity: "repo_worktree",
+            id: repo_id.to_string(),
+        })?;
+    Ok((change, pr, wt))
+}
+
+fn is_takeover_active(
+    store: &Mutex<FactoryStore>,
+    run_id: &str,
+    change_id: &str,
+) -> EngineResult<bool> {
+    let s = store
+        .lock()
+        .map_err(|_| EngineError::InvalidState("store mutex poisoned".into()))?;
+    let run_paused = s
+        .list_runs()?
+        .into_iter()
+        .find(|r| r.id == run_id)
+        .is_some_and(|r| r.status == RunStatus::PausedForTakeover);
+    let ch_paused = s
+        .list_changes(Some(run_id), None)?
+        .into_iter()
+        .find(|c| c.id == change_id)
+        .is_some_and(|c| c.status == ChangeStatus::PausedForTakeover);
+    Ok(run_paused || ch_paused)
+}
+
+fn persist_pr(store: &Mutex<FactoryStore>, pr: &ChangeRepoPr) -> EngineResult<()> {
+    let s = store
+        .lock()
+        .map_err(|_| EngineError::InvalidState("store mutex poisoned".into()))?;
+    s.upsert_change_repo_pr(pr)?;
+    Ok(())
+}
+
+fn escalate_change_and_run(
+    store: &Mutex<FactoryStore>,
+    run_id: &str,
+    change_id: &str,
+    now_ms: i64,
+) -> EngineResult<()> {
+    let s = store
+        .lock()
+        .map_err(|_| EngineError::InvalidState("store mutex poisoned".into()))?;
+    if let Some(mut ch) = s
+        .list_changes(Some(run_id), None)?
+        .into_iter()
+        .find(|c| c.id == change_id)
+    {
+        ch.status = ChangeStatus::NeedsIntervention;
+        ch.updated_at_ms = now_ms;
+        s.upsert_change(&ch)?;
+    }
+    s.update_run_status(run_id, RunStatus::NeedsIntervention, None, now_ms)?;
+    Ok(())
+}
+
+fn complete_pr_and_mark_children_pending(
+    store: &Mutex<FactoryStore>,
+    pr: &ChangeRepoPr,
+    now_ms: i64,
+) -> EngineResult<()> {
+    let s = store
+        .lock()
+        .map_err(|_| EngineError::InvalidState("store mutex poisoned".into()))?;
+    let _ = s.complete_restack_and_mark_children_pending_atomic(pr, now_ms)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_conflict_entry_atomic(
+    store: &Mutex<FactoryStore>,
+    pr: &ChangeRepoPr,
+    new_base_branch: &str,
+    new_base_ref: &str,
+    conflict_stage_dir: Option<&Path>,
+    manifest_sha256: &str,
+    node_id: &NodeId,
+    now_ms: i64,
+) -> EngineResult<()> {
+    let s = store
+        .lock()
+        .map_err(|_| EngineError::InvalidState("store mutex poisoned".into()))?;
+    let ctx = ConflictRepoContext {
+        repo_id: pr.repo_id.clone(),
+        new_base_branch: new_base_branch.to_string(),
+        new_base_ref: new_base_ref.to_string(),
+        conflict_dir: conflict_stage_dir
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        manifest_sha256: manifest_sha256.to_string(),
+        verify_dir: None,
+        verify_manifest_sha256: None,
+        resolved_base_sha: None,
+        resolved_head_sha: None,
+        human_resolved: false,
+        merge_verified: false,
+        verified: false,
+    };
+    let ctx_json = serde_json::to_string(&ctx)?;
+    let ctx_entry = TaskMemoryEntry {
+        id: format!("tm-cctx-{}-{}", pr.change_id, pr.repo_id),
+        run_id: pr.run_id.clone(),
+        change_id: Some(pr.change_id.clone()),
+        scope_kind: TaskMemoryScopeKind::Change,
+        mem_key: format!("conflict/repo/{}", pr.repo_id),
+        revision: 1,
+        content_sha256: sha256_hex(ctx_json.as_bytes()),
+        content: ctx_json,
+        updated_at_ms: now_ms,
+    };
+
+    let mut next_attempt: Option<StageAttempt> = None;
+    let mut next_human_gate: Option<GateRecord> = None;
+    let mut deferred_behind_active = false;
+
+    if let Some(run) = s.list_runs()?.into_iter().find(|r| r.id == pr.run_id)
+        && !is_legacy_v1_yaml(&run.workflow_yaml)
+        && let Ok(wf) = parse_and_validate_workflow_v2(&run.workflow_yaml)
+    {
+        let prior = s.list_stage_attempts(Some(&pr.run_id))?;
+        let active_conflict_repos: std::collections::BTreeSet<String> = s
+            .list_task_memory_entries(&pr.run_id, Some(&pr.change_id))?
+            .into_iter()
+            .filter_map(|e| e.mem_key.strip_prefix("conflict/repo/").map(str::to_string))
+            .filter(|rid| rid != &pr.repo_id)
+            .collect();
+
+        // P0 #1: A conflict chain on another repository is active ONLY when:
+        //  1. That repository STILL has an outstanding `conflict/repo/<other_repo>` context (once
+        //     Repo A completes `push_pr` and deletes its context, downstream `pr_review_wait` is NOT
+        //     an active conflict chain!).
+        //  2. The attempt is NOT a `Wait` / `WaitingForExternal` stage.
+        //  3. The attempt is either actively running/queued/waiting-for-human OR a terminal harness
+        //     completion (`Succeeded` / `Failed`) that is still current & unconsumed!
+        let mut has_active_conflict_chain = false;
+        if !active_conflict_repos.is_empty() {
+            for a in &prior {
+                if a.change_id.as_deref() != Some(pr.change_id.as_str())
+                    || a.stage_kind == StageKind::Wait
+                    || a.status == StageAttemptStatus::WaitingForExternal
+                {
+                    continue;
+                }
+                let Some(bound_repo) = conflict_repo_id_from_attempt_chain(&prior, a) else {
+                    continue;
+                };
+                if !active_conflict_repos.contains(&bound_repo) {
+                    continue;
+                }
+                let still_live = matches!(
+                    a.status,
+                    StageAttemptStatus::Queued
+                        | StageAttemptStatus::Running
+                        | StageAttemptStatus::WaitingForHuman
+                ) || (matches!(
+                    a.status,
+                    StageAttemptStatus::Succeeded | StageAttemptStatus::Failed
+                ) && s
+                    .is_attempt_current_and_unconsumed(&pr.run_id, &a.id)?);
+                if still_live {
+                    has_active_conflict_chain = true;
+                    break;
+                }
+            }
+        }
+        if has_active_conflict_chain {
+            deferred_behind_active = true;
+        } else {
+            let (att, gate) = build_conflict_entry_attempt_and_gate(
+                &wf,
+                &prior,
+                &pr.run_id,
+                &pr.change_id,
+                &pr.repo_id,
+                &pr.repo_slug,
+                &pr.branch,
+                new_base_branch,
+                node_id,
+                now_ms,
+            );
+            next_attempt = att;
+            next_human_gate = gate;
+        }
+    }
+
+    s.commit_restack_conflict_atomic(
+        pr,
+        &ctx_entry,
+        next_attempt.as_ref(),
+        next_human_gate.as_ref(),
+        deferred_behind_active,
+        now_ms,
+    )?;
+    Ok(())
+}
+
+/// Shared builder for a repository-bound conflict resolution attempt (`conflict_resolve` under
+/// `HarnessResolve` OR `conflict_human_gate` + `HumanStageDecision` under `HumanGate` — P0 #2 & P1 #2).
+#[allow(clippy::too_many_arguments)]
+pub fn build_conflict_entry_attempt_and_gate(
+    wf: &WorkflowSpecV2,
+    prior: &[StageAttempt],
+    run_id: &str,
+    change_id: &str,
+    repo_id: &str,
+    repo_slug: &str,
+    branch: &str,
+    new_base_branch: &str,
+    node_id: &NodeId,
+    now_ms: i64,
+) -> (Option<StageAttempt>, Option<GateRecord>) {
+    let repo_tag = format!("restack_conflict:{repo_id}");
+    match wf.delivery.conflict_policy.mode {
+        ConflictPolicyMode::HumanGate => {
+            let stage_id = "conflict_human_gate".to_string();
+            let next_no = prior
+                .iter()
+                .filter(|a| a.stage_id == stage_id && a.change_id.as_deref() == Some(change_id))
+                .map(|a| a.attempt_no)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            let att_id = format!("att-{}", uuid::Uuid::new_v4().simple());
+            let att = StageAttempt {
+                id: att_id.clone(),
+                run_id: run_id.to_string(),
+                change_id: Some(change_id.to_string()),
+                stage_id: stage_id.clone(),
+                stage_kind: StageKind::Human,
+                board_column: SemanticBoardColumn::PrAndMerge,
+                stage_label: Some(format!("Resolve Conflict ({repo_slug})")),
+                attempt_no: next_no,
+                parent_attempt_id: None,
+                transition_reason: Some(repo_tag),
+                node_id: None,
+                persona_id: None,
+                mux_handle: None,
+                last_event_offset: 0,
+                status: StageAttemptStatus::WaitingForHuman,
+                verdict: None,
+                outcome_transition: None,
+                started_at_ms: now_ms,
+                ended_at_ms: None,
+            };
+            let gate = GateRecord {
+                id: format!("gate-{}", uuid::Uuid::new_v4().simple()),
+                run_id: run_id.to_string(),
+                attempt_id: att_id,
+                gate_type: GateType::HumanStageDecision,
+                status: GateStatus::Pending,
+                request: GatePayload::HumanStageDecision {
+                    stage_id,
+                    stage_label: Some(format!("Resolve Conflict ({repo_slug})")),
+                    prompt: Some(format!(
+                        "Rebase conflict in repo `{repo_slug}` (`{branch}`) onto `{new_base_branch}` requires human resolution."
+                    )),
+                    transitions: vec!["resolved_repush".into(), "escalate_intervention".into()],
+                    artifact_ids: vec![],
+                    allow_plan_edit: false,
+                },
+                response: None,
+                created_at_ms: now_ms,
+                resolved_at_ms: None,
+            };
+            (Some(att), Some(gate))
+        }
+        ConflictPolicyMode::HarnessResolve => {
+            if let Ok(cr_stage) = find_stage_v2(wf, "conflict_resolve", true) {
+                let next_no = prior
+                    .iter()
+                    .filter(|a| {
+                        a.stage_id == cr_stage.id && a.change_id.as_deref() == Some(change_id)
+                    })
+                    .map(|a| a.attempt_no)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                let att = StageAttempt {
+                    id: format!("att-{}", uuid::Uuid::new_v4().simple()),
+                    run_id: run_id.to_string(),
+                    change_id: Some(change_id.to_string()),
+                    stage_id: cr_stage.id.clone(),
+                    stage_kind: StageKind::Harness,
+                    board_column: cr_stage.board_column,
+                    stage_label: cr_stage.label.clone().or_else(|| Some(cr_stage.id.clone())),
+                    attempt_no: next_no,
+                    parent_attempt_id: None,
+                    transition_reason: Some(repo_tag),
+                    node_id: Some(node_id.clone()),
+                    persona_id: cr_stage.persona.clone(),
+                    mux_handle: None,
+                    last_event_offset: 0,
+                    status: StageAttemptStatus::Queued,
+                    verdict: None,
+                    outcome_transition: None,
+                    started_at_ms: now_ms,
+                    ended_at_ms: None,
+                };
+                (Some(att), None)
+            } else {
+                (None, None)
+            }
+        }
+    }
+}
+
+async fn fetch_remote_branch_sha(
+    transport: &dyn NodeTransport,
+    cwd: &Path,
+    branch: &str,
+) -> EngineResult<Option<String>> {
+    let out = transport
+        .exec(
+            &[
+                "git".into(),
+                "ls-remote".into(),
+                "--heads".into(),
+                "origin".into(),
+                branch.into(),
+            ],
+            Some(cwd),
+            GIT_CMD_TIMEOUT,
+        )
+        .await?;
+    if out.exit_code != 0 {
+        return Err(EngineError::GitFailed {
+            repo: cwd.to_string_lossy().into_owned(),
+            message: format!("git ls-remote failed: {}", out.stderr.trim()),
+        });
+    }
+    let sha = out
+        .stdout
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Ok(sha)
+}
+
+/// Push the EXACT persisted commit SHA (`exact_head_sha`) to `refs/heads/<branch>` guarded by
+/// `--force-with-lease=refs/heads/<branch>:<expected_remote_sha>` (P0 #6).
+async fn git_push_exact_sha_with_lease(
+    transport: &dyn NodeTransport,
+    cwd: &Path,
+    exact_head_sha: &str,
+    branch: &str,
+    expected_remote_sha: &str,
+) -> EngineResult<()> {
+    let lease_arg = if expected_remote_sha.is_empty() {
+        format!("--force-with-lease=refs/heads/{branch}:")
+    } else {
+        format!("--force-with-lease=refs/heads/{branch}:{expected_remote_sha}")
+    };
+    let refspec = format!("{exact_head_sha}:refs/heads/{branch}");
+    let out = transport
+        .exec(
+            &[
+                "git".into(),
+                "push".into(),
+                lease_arg,
+                "origin".into(),
+                refspec,
+            ],
+            Some(cwd),
+            GIT_CMD_TIMEOUT,
+        )
+        .await?;
+    if out.exit_code != 0 {
+        return Err(EngineError::GitFailed {
+            repo: cwd.to_string_lossy().into_owned(),
+            message: format!("git push --force-with-lease failed: {}", out.stderr.trim()),
+        });
+    }
+    Ok(())
+}
+
+async fn git_rev_parse(
+    transport: &dyn NodeTransport,
+    cwd: &Path,
+    rev: &str,
+) -> EngineResult<String> {
+    let out = transport
+        .exec(
+            &["git".into(), "rev-parse".into(), rev.into()],
+            Some(cwd),
+            GIT_CMD_TIMEOUT,
+        )
+        .await?;
+    if out.exit_code != 0 {
+        return Err(EngineError::GitFailed {
+            repo: cwd.to_string_lossy().into_owned(),
+            message: format!("git rev-parse {rev} failed: {}", out.stderr.trim()),
+        });
+    }
+    Ok(out.stdout.trim().to_string())
+}
+
+/// Execute a read-only git diff preserving exact raw bytes over `NodeTransport::exec_raw`
+/// (zero coordinator-local `std::process::Command`, failing closed on non-zero exit — P1 #5/#13).
+async fn run_git_raw_bytes(
+    transport: &dyn NodeTransport,
+    cwd: &Path,
+    args: &[&str],
+) -> EngineResult<Vec<u8>> {
+    let mut cmd = Vec::with_capacity(args.len() + 1);
+    cmd.push("git".to_string());
+    cmd.extend(args.iter().map(|a| (*a).to_string()));
+    let out = transport.exec_raw(&cmd, Some(cwd), GIT_CMD_TIMEOUT).await?;
+    if out.exit_code != 0 {
+        return Err(EngineError::GitFailed {
+            repo: cwd.to_string_lossy().into_owned(),
+            message: format!(
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        });
+    }
+    Ok(out.stdout)
+}

@@ -1,0 +1,1079 @@
+//! Vendor-neutral External PR Sensor evaluator (RFC-004 §5.2 & §6):
+//! - Single-transaction `BEGIN IMMEDIATE` compare-and-consume via `commit_external_wait_evaluation_atomic`
+//! - Deferred takeover observations remain `consumed_by_wait_id = NULL` and replay automatically after handback!
+//! - Strict PR ownership, complete `change.target_repos` coverage, fail-closed live head & approval checks
+//! - Non-final stacked merges escalate BOTH child AND same-repo parent Change + Run!
+//! - Respects stage-declared transitions (skips `approved_and_green` on workflows like `doc-sync-v2`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
+
+use factory_domain::*;
+use factory_memory::sha256_hex;
+use factory_plugins::{PrPollRequest, PrPollResponse, PrSensorPlugin};
+use factory_store::FactoryStore;
+use uuid::Uuid;
+
+use crate::error::{EngineError, EngineResult};
+use crate::v2_runtime::{
+    V2TransitionTarget, build_human_stage_and_gate, build_wait_stage_and_external_wait,
+    find_stage_v2, resolve_transition_target_from_key,
+};
+use crate::workflow_v2::{is_legacy_v1_yaml, parse_and_validate_workflow_v2};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SensorEvaluationOutcome {
+    StaleWaitRejected {
+        reason: String,
+    },
+    DeferredForTakeover {
+        observed_new_events: usize,
+    },
+    StillWaiting {
+        observed_new_events: usize,
+        merged_repo_count: usize,
+        total_repo_count: usize,
+    },
+    EscalatedIntervention {
+        reason: String,
+    },
+    TransitionTriggered {
+        transition_key: String,
+        coalesced_comments: usize,
+    },
+}
+
+/// Poll all unmerged repository PRs of a `Change` via the vendor-neutral `PrSensorPlugin`
+/// and evaluate the aggregated sensor decision atomically (RFC-004 §5.2 & §6).
+pub async fn poll_and_evaluate_external_wait(
+    store: &Mutex<FactoryStore>,
+    plugin: &dyn PrSensorPlugin,
+    run_id: &str,
+    wait_id: &str,
+    declared_transitions: Option<&BTreeMap<String, String>>,
+    now_ms: i64,
+) -> EngineResult<SensorEvaluationOutcome> {
+    poll_and_evaluate_external_wait_on_node(
+        store,
+        plugin,
+        run_id,
+        wait_id,
+        declared_transitions,
+        &NodeId::local(),
+        now_ms,
+    )
+    .await
+}
+
+/// Transport-neutral sensor polling & evaluation threading the engine's configured `target_node_id`
+/// into every generated Harness successor attempt (never hardcoding `NodeId::local()` — P1 #2).
+pub async fn poll_and_evaluate_external_wait_on_node(
+    store: &Mutex<FactoryStore>,
+    plugin: &dyn PrSensorPlugin,
+    run_id: &str,
+    wait_id: &str,
+    declared_transitions: Option<&BTreeMap<String, String>>,
+    target_node_id: &NodeId,
+    now_ms: i64,
+) -> EngineResult<SensorEvaluationOutcome> {
+    let (wait, attempt, change, repo_prs, repos_by_id) = {
+        let s = store
+            .lock()
+            .map_err(|_| EngineError::InvalidState("store mutex poisoned".into()))?;
+        let wait = s
+            .list_external_waits(Some(run_id), false)?
+            .into_iter()
+            .find(|w| w.id == wait_id)
+            .ok_or_else(|| EngineError::NotFound {
+                entity: "external_wait",
+                id: wait_id.to_string(),
+            })?;
+        if wait.status != ExternalWaitStatus::Pending || wait.consumed_at_ms.is_some() {
+            return Ok(SensorEvaluationOutcome::StaleWaitRejected {
+                reason: format!(
+                    "wait `{wait_id}` is already `{:?}` or consumed",
+                    wait.status
+                ),
+            });
+        }
+        if !s.is_attempt_current_and_unconsumed(run_id, &wait.attempt_id)? {
+            return Ok(SensorEvaluationOutcome::StaleWaitRejected {
+                reason: format!(
+                    "wait attempt `{}` is not current/unconsumed",
+                    wait.attempt_id
+                ),
+            });
+        }
+
+        let attempt = s
+            .list_stage_attempts(Some(run_id))?
+            .into_iter()
+            .find(|a| a.id == wait.attempt_id)
+            .ok_or_else(|| EngineError::NotFound {
+                entity: "stage_attempt",
+                id: wait.attempt_id.clone(),
+            })?;
+        if attempt.stage_kind != StageKind::Wait
+            || attempt.status != StageAttemptStatus::WaitingForExternal
+        {
+            return Ok(SensorEvaluationOutcome::StaleWaitRejected {
+                reason: format!(
+                    "attempt `{}` is not an active WaitingForExternal wait stage",
+                    attempt.id
+                ),
+            });
+        }
+        let Some(ref change_id) = attempt.change_id else {
+            return Ok(SensorEvaluationOutcome::StaleWaitRejected {
+                reason: "external wait attempt has no Change owner".into(),
+            });
+        };
+        let active_plan = s.get_active_plan(run_id)?;
+        let change = s
+            .list_changes(Some(run_id), None)?
+            .into_iter()
+            .find(|c| c.id == *change_id)
+            .ok_or_else(|| EngineError::NotFound {
+                entity: "change",
+                id: change_id.clone(),
+            })?;
+        if active_plan.as_ref().map(|p| p.id.as_str()) != Some(change.plan_id.as_str())
+            || matches!(
+                change.status,
+                ChangeStatus::Superseded | ChangeStatus::Cancelled | ChangeStatus::Merged
+            )
+        {
+            return Ok(SensorEvaluationOutcome::StaleWaitRejected {
+                reason: format!(
+                    "change `{}` belongs to non-active plan `{}` or terminal status `{:?}`",
+                    change.id, change.plan_id, change.status
+                ),
+            });
+        }
+
+        let repo_prs = s.list_change_repo_prs(Some(&change.id))?;
+        let repos_by_id: BTreeMap<String, Repository> = s
+            .list_repositories()?
+            .into_iter()
+            .map(|r| (r.id.clone(), r))
+            .collect();
+        (wait, attempt, change, repo_prs, repos_by_id)
+    };
+
+    if repo_prs.is_empty() {
+        return Ok(SensorEvaluationOutcome::StillWaiting {
+            observed_new_events: 0,
+            merged_repo_count: 0,
+            total_repo_count: change.target_repos.len(),
+        });
+    }
+
+    let sensor_cfg: serde_json::Value =
+        serde_json::from_str(&wait.sensor_config_json).unwrap_or_else(|_| serde_json::json!({}));
+
+    let mut poll_results: Vec<(String, PrPollResponse)> = Vec::new();
+    for pr in &repo_prs {
+        if pr.state == ChangePrState::Merged {
+            continue;
+        }
+        let Some(pr_number) = pr.pr_number else {
+            continue;
+        };
+        let repo_path = repos_by_id
+            .get(&pr.repo_id)
+            .map(|r| r.local_path.clone())
+            .unwrap_or_else(|| change.workspace.active_cwd.clone());
+
+        let resp = plugin
+            .poll_pr(&PrPollRequest {
+                change_id: change.id.clone(),
+                repo_id: pr.repo_id.clone(),
+                repo_path,
+                pr_number,
+                cursor_json: pr.cursor_json.clone(),
+                config: sensor_cfg.clone(),
+            })
+            .await?;
+        poll_results.push((pr.id.clone(), resp));
+    }
+
+    evaluate_poll_batch_in_store_on_node(
+        store,
+        plugin.plugin_id(),
+        run_id,
+        &wait.id,
+        &attempt.id,
+        &change.id,
+        &poll_results,
+        declared_transitions,
+        target_node_id,
+        now_ms,
+    )
+}
+
+/// Atomic store-backed evaluation of polled external events (P0 #2, P1 #8, P2 #3).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_poll_batch_in_store(
+    store: &Mutex<FactoryStore>,
+    provider: &str,
+    run_id: &str,
+    wait_id: &str,
+    attempt_id: &str,
+    change_id: &str,
+    poll_results: &[(String, PrPollResponse)],
+    declared_transitions: Option<&BTreeMap<String, String>>,
+    now_ms: i64,
+) -> EngineResult<SensorEvaluationOutcome> {
+    evaluate_poll_batch_in_store_on_node(
+        store,
+        provider,
+        run_id,
+        wait_id,
+        attempt_id,
+        change_id,
+        poll_results,
+        declared_transitions,
+        &NodeId::local(),
+        now_ms,
+    )
+}
+
+/// Transport-neutral atomic store-backed sensor evaluator assigning `target_node_id` to all
+/// generated Harness successors (both Change-scoped and outer `all_merged` stages — P1 #2).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_poll_batch_in_store_on_node(
+    store: &Mutex<FactoryStore>,
+    provider: &str,
+    run_id: &str,
+    wait_id: &str,
+    attempt_id: &str,
+    change_id: &str,
+    poll_results: &[(String, PrPollResponse)],
+    declared_transitions: Option<&BTreeMap<String, String>>,
+    target_node_id: &NodeId,
+    now_ms: i64,
+) -> EngineResult<SensorEvaluationOutcome> {
+    let s = store
+        .lock()
+        .map_err(|_| EngineError::InvalidState("store mutex poisoned".into()))?;
+
+    // 1. Strict current-wait + active-Plan + Wait-kind validation (P1 #8)
+    let wait = s
+        .list_external_waits(Some(run_id), false)?
+        .into_iter()
+        .find(|w| w.id == wait_id)
+        .ok_or_else(|| EngineError::NotFound {
+            entity: "external_wait",
+            id: wait_id.to_string(),
+        })?;
+    if wait.status != ExternalWaitStatus::Pending
+        || wait.consumed_at_ms.is_some()
+        || wait.attempt_id != attempt_id
+    {
+        return Ok(SensorEvaluationOutcome::StaleWaitRejected {
+            reason: format!("wait `{wait_id}` is no longer pending/current"),
+        });
+    }
+    if !s.is_attempt_current_and_unconsumed(run_id, attempt_id)? {
+        return Ok(SensorEvaluationOutcome::StaleWaitRejected {
+            reason: format!("wait attempt `{attempt_id}` is stale or consumed"),
+        });
+    }
+    let attempt = s
+        .list_stage_attempts(Some(run_id))?
+        .into_iter()
+        .find(|a| a.id == attempt_id)
+        .ok_or_else(|| EngineError::NotFound {
+            entity: "stage_attempt",
+            id: attempt_id.to_string(),
+        })?;
+    if attempt.change_id.as_deref() != Some(change_id)
+        || attempt.stage_kind != StageKind::Wait
+        || attempt.status != StageAttemptStatus::WaitingForExternal
+    {
+        return Ok(SensorEvaluationOutcome::StaleWaitRejected {
+            reason: format!(
+                "attempt `{attempt_id}` is not a WaitingForExternal wait owned by change `{change_id}`"
+            ),
+        });
+    }
+    let active_plan = s.get_active_plan(run_id)?;
+    let change = s
+        .list_changes(Some(run_id), None)?
+        .into_iter()
+        .find(|c| c.id == change_id)
+        .ok_or_else(|| EngineError::NotFound {
+            entity: "change",
+            id: change_id.to_string(),
+        })?;
+    if active_plan.as_ref().map(|p| p.id.as_str()) != Some(change.plan_id.as_str())
+        || matches!(
+            change.status,
+            ChangeStatus::Superseded | ChangeStatus::Cancelled | ChangeStatus::Merged
+        )
+    {
+        return Ok(SensorEvaluationOutcome::StaleWaitRejected {
+            reason: format!("change `{change_id}` is superseded or not in active plan"),
+        });
+    }
+    let run = s
+        .list_runs()?
+        .into_iter()
+        .find(|r| r.id == run_id)
+        .ok_or_else(|| EngineError::NotFound {
+            entity: "run",
+            id: run_id.to_string(),
+        })?;
+
+    let all_plan_prs = s.list_change_repo_prs(None)?;
+    let mut change_prs: Vec<ChangeRepoPr> = all_plan_prs
+        .iter()
+        .filter(|p| p.change_id == change_id)
+        .cloned()
+        .collect();
+    let repos_by_id: BTreeMap<String, Repository> = s
+        .list_repositories()?
+        .into_iter()
+        .map(|r| (r.id.clone(), r))
+        .collect();
+
+    // 2. Load any previously deferred unconsumed ledger rows (`consumed_by_wait_id IS NULL`) for
+    //    this Change's PRs so observations recorded during takeover replay cleanly on handback (P0 #2)!
+    let mut candidate_events: Vec<(String, ExternalEvent)> = Vec::new();
+    let mut seen_event_keys: BTreeSet<(String, u32, String)> = BTreeSet::new();
+    for pr in &change_prs {
+        if let Some(pr_num) = pr.pr_number {
+            for deferred in
+                s.list_unconsumed_external_events_for_pr(provider, &pr.repo_id, pr_num)?
+            {
+                if let Ok(ev) = serde_json::from_str::<ExternalEvent>(&deferred.payload_json) {
+                    // P1 #7: Revalidate embedded Change/Repo/PR ownership on replay!
+                    if event_change_id(&ev) != change_id
+                        || ev.repo_id() != pr.repo_id
+                        || Some(ev.pr_number()) != pr.pr_number
+                    {
+                        continue;
+                    }
+                    let key = (
+                        deferred.repo_id.clone(),
+                        deferred.pr_number,
+                        deferred.external_event_id.clone(),
+                    );
+                    if seen_event_keys.insert(key) {
+                        candidate_events.push((deferred.id, ev));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut new_ledger_entries: Vec<ExternalEventLedgerEntry> = Vec::new();
+    let mut approved_verified_by_pr_id: BTreeMap<String, bool> = BTreeMap::new();
+    let mut live_head_by_pr_id: BTreeMap<String, String> = BTreeMap::new();
+    let mut live_base_by_pr_id: BTreeMap<String, String> = BTreeMap::new();
+    let mut updated_pr_ids: BTreeSet<String> = BTreeSet::new();
+    let mut observed_new_count = 0usize;
+
+    // 3. Validate each poll result strictly against an existing ChangeRepoPr row of THIS Change (P1 #8)!
+    for (pr_row_id, resp) in poll_results {
+        let Some(pr_row) = change_prs.iter_mut().find(|p| p.id == *pr_row_id) else {
+            // Reject poll responses whose PR row ID does not belong to `change_id`!
+            continue;
+        };
+        pr_row.cursor_json = resp.next_cursor_json.clone();
+        if let Some(ref base) = resp.live_base_branch {
+            pr_row.base_branch = base.clone();
+            live_base_by_pr_id.insert(pr_row.id.clone(), base.clone());
+        }
+        if let Some(ref head) = resp.live_head_sha {
+            pr_row.remote_head_sha = Some(head.clone());
+            live_head_by_pr_id.insert(pr_row.id.clone(), head.clone());
+        }
+        if let Some(st) = resp.live_state
+            && pr_row.state != ChangePrState::Merged
+            && st != ChangePrState::Merged
+        {
+            pr_row.state = st;
+        }
+        approved_verified_by_pr_id
+            .insert(pr_row.id.clone(), resp.approved_and_green_for_head_and_base);
+        pr_row.updated_at_ms = now_ms;
+        updated_pr_ids.insert(pr_row.id.clone());
+
+        let expected_repo_id = pr_row.repo_id.clone();
+        let expected_pr_num = pr_row.pr_number;
+
+        for ev in &resp.events {
+            // Verify strict event ownership: `(change_id, repo_id, pr_number)` MUST match!
+            let ev_ch_id = event_change_id(ev);
+            if ev_ch_id != change_id
+                || ev.repo_id() != expected_repo_id
+                || expected_pr_num != Some(ev.pr_number())
+            {
+                continue;
+            }
+            let key = (
+                ev.repo_id().to_string(),
+                ev.pr_number(),
+                ev.external_event_id().to_string(),
+            );
+            if !seen_event_keys.insert(key) {
+                continue;
+            }
+            let lid = format!("eel-{}", Uuid::new_v4().simple());
+            let entry = ExternalEventLedgerEntry {
+                id: lid.clone(),
+                provider: provider.to_string(),
+                repo_id: ev.repo_id().to_string(),
+                pr_number: ev.pr_number(),
+                external_event_id: ev.external_event_id().to_string(),
+                event_type: ev.transition_key().to_string(),
+                head_sha: ev.head_sha().map(str::to_string),
+                payload_json: serde_json::to_string(ev)?,
+                observed_at_ms: now_ms,
+                // Always insert unconsumed first; ONLY marked consumed inside atomic tx when transition fires!
+                consumed_by_wait_id: None,
+            };
+            // Check read-only whether this exact `(provider, repo_id, pr_number, external_event_id)`
+            // was ALREADY recorded in ANY prior poll or wait generation; actual INSERT happens strictly
+            // inside `commit_external_wait_evaluation_atomic`!
+            if !s.has_external_event(
+                provider,
+                ev.repo_id(),
+                ev.pr_number(),
+                ev.external_event_id(),
+            )? {
+                observed_new_count += 1;
+                new_ledger_entries.push(entry);
+                candidate_events.push((lid, ev.clone()));
+            }
+        }
+    }
+
+    // 4. Human Agency Always Wins: persist PR cursors + unconsumed ledger observations, defer ALL transitions!
+    if run.status == RunStatus::PausedForTakeover
+        || change.status == ChangeStatus::PausedForTakeover
+        || attempt.status == StageAttemptStatus::PausedForTakeover
+    {
+        let updated_prs: Vec<ChangeRepoPr> = change_prs
+            .iter()
+            .filter(|p| updated_pr_ids.contains(&p.id))
+            .cloned()
+            .collect();
+        s.commit_external_wait_evaluation_atomic(
+            run_id,
+            wait_id,
+            attempt_id,
+            change_id,
+            &updated_prs,
+            &new_ledger_entries,
+            &[],
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            now_ms,
+        )?;
+        return Ok(SensorEvaluationOutcome::DeferredForTakeover {
+            observed_new_events: observed_new_count,
+        });
+    }
+
+    // 5. Evaluate `PrMerged` events strictly under the COMPLETE RFC-004 §5.2 Merge Eligibility Invariant!
+    //    Fail closed on missing live head OR missing approval evidence (NO default `true` — P1 #8)!
+    let mut non_final_merge_violation: Option<(String, Vec<String>)> = None;
+    let mut consumed_ledger_ids: Vec<String> = Vec::new();
+
+    for (lid, ev) in &candidate_events {
+        if let ExternalEvent::PrMerged {
+            repo_id,
+            merged_into_branch,
+            merge_commit_sha,
+            ..
+        } = ev
+            && let Some(pr_row) = change_prs.iter_mut().find(|p| p.repo_id == *repo_id)
+        {
+            if pr_row.state == ChangePrState::Merged {
+                consumed_ledger_ids.push(lid.clone());
+                continue;
+            }
+            let default_branch = repos_by_id
+                .get(repo_id)
+                .map(|r| r.default_branch.as_str())
+                .unwrap_or("main");
+            let parent_state = pr_row.parent_change_id.as_deref().and_then(|pid| {
+                all_plan_prs
+                    .iter()
+                    .find(|p| {
+                        p.plan_id == pr_row.plan_id && p.change_id == pid && p.repo_id == *repo_id
+                    })
+                    .map(|p| p.state)
+            });
+            // P1 #6 / P1 #8: Fail closed — require non-empty merge_commit_sha, matching LIVE base
+            // branch AND matching event destination, real live head SHA, and verified approval/green!
+            let live_head = live_head_by_pr_id
+                .get(&pr_row.id)
+                .map(String::as_str)
+                .unwrap_or("");
+            let live_base = live_base_by_pr_id
+                .get(&pr_row.id)
+                .map(String::as_str)
+                .unwrap_or("");
+            let approved_green = approved_verified_by_pr_id
+                .get(&pr_row.id)
+                .copied()
+                .unwrap_or(false);
+            let live_base_matches =
+                live_base == default_branch && merged_into_branch == default_branch;
+            let has_merge_commit = !merge_commit_sha.trim().is_empty();
+
+            if !has_merge_commit
+                || !live_base_matches
+                || !pr_row.is_final_external_merge(
+                    parent_state,
+                    default_branch,
+                    merged_into_branch,
+                    live_head,
+                    approved_green,
+                )
+            {
+                let mut esc_ids = vec![change_id.to_string()];
+                // P1 #8 (RFC-004 §5.2): Escalate BOTH child AND affected same-repo parent Change!
+                if let Some(ref pid) = pr_row.parent_change_id {
+                    esc_ids.push(pid.clone());
+                }
+                non_final_merge_violation = Some((
+                    format!(
+                        "PR #{} for repo `{}` merged into `{merged_into_branch}` (expected `{default_branch}`, parent_state={parent_state:?}, restack={:?}, live_head=`{live_head}`, approved_green={approved_green})",
+                        pr_row.pr_number.unwrap_or(0),
+                        pr_row.repo_slug,
+                        pr_row.restack_state
+                    ),
+                    esc_ids,
+                ));
+            } else {
+                pr_row.state = ChangePrState::Merged;
+                pr_row.merge_commit_sha = Some(merge_commit_sha.clone());
+                pr_row.updated_at_ms = now_ms;
+                updated_pr_ids.insert(pr_row.id.clone());
+                consumed_ledger_ids.push(lid.clone());
+            }
+        }
+    }
+
+    if let Some((reason, esc_ids)) = non_final_merge_violation {
+        let updated_prs: Vec<ChangeRepoPr> = change_prs
+            .iter()
+            .filter(|p| updated_pr_ids.contains(&p.id))
+            .cloned()
+            .collect();
+        s.commit_external_wait_evaluation_atomic(
+            run_id,
+            wait_id,
+            attempt_id,
+            change_id,
+            &updated_prs,
+            &new_ledger_entries,
+            &[],
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &esc_ids,
+            now_ms,
+        )?;
+        return Ok(SensorEvaluationOutcome::EscalatedIntervention { reason });
+    }
+
+    // 6. Deterministic precedence + COMPLETE `change.target_repos` coverage check (P1 #8 & P2 #3)!
+    let mut actionable: Vec<(&str, &ExternalEvent)> = Vec::new();
+    let mut review_comments: Vec<&ExternalEvent> = Vec::new();
+
+    for (lid, ev) in &candidate_events {
+        let pr_row = change_prs.iter().find(|p| p.repo_id == ev.repo_id());
+        match ev {
+            ExternalEvent::PrClosedWithoutMerge { .. } => {
+                if let Some(p) = pr_row
+                    && p.state != ChangePrState::Merged
+                {
+                    actionable.push((lid.as_str(), ev));
+                }
+            }
+            ExternalEvent::PrReviewComment { .. } | ExternalEvent::PrChangesRequested { .. } => {
+                if let Some(p) = pr_row
+                    && p.state != ChangePrState::Merged
+                {
+                    review_comments.push(ev);
+                    actionable.push((lid.as_str(), ev));
+                }
+            }
+            ExternalEvent::PrChecksFailed { head_sha, .. } => {
+                if let Some(p) = pr_row
+                    && p.state != ChangePrState::Merged
+                    && p.expected_head_sha.as_deref() == Some(head_sha.as_str())
+                {
+                    actionable.push((lid.as_str(), ev));
+                }
+            }
+            ExternalEvent::PrApprovedAndGreen {
+                head_sha,
+                base_branch,
+                ..
+            } => {
+                if let Some(p) = pr_row
+                    && p.expected_head_sha.as_deref() == Some(head_sha.as_str())
+                {
+                    let def_br = repos_by_id
+                        .get(&p.repo_id)
+                        .map(|r| r.default_branch.as_str())
+                        .unwrap_or("main");
+                    let parent_state = p.parent_change_id.as_deref().and_then(|pid| {
+                        all_plan_prs
+                            .iter()
+                            .find(|pp| {
+                                pp.plan_id == p.plan_id
+                                    && pp.change_id == pid
+                                    && pp.repo_id == p.repo_id
+                            })
+                            .map(|pp| pp.state)
+                    });
+                    if p.is_merge_eligible(parent_state, def_br, base_branch, head_sha, true) {
+                        actionable.push((lid.as_str(), ev));
+                    }
+                }
+            }
+            ExternalEvent::PrMerged { .. } => {}
+        }
+    }
+
+    // Required PR set MUST cover EVERY repository in `change.target_repos`!
+    let total_repo_count = change.target_repos.len();
+    let merged_repo_count = change
+        .target_repos
+        .iter()
+        .filter(|rid| {
+            change_prs
+                .iter()
+                .any(|p| p.repo_id == **rid && p.state == ChangePrState::Merged)
+        })
+        .count();
+    let all_required_prs_present = change
+        .target_repos
+        .iter()
+        .all(|rid| change_prs.iter().any(|p| p.repo_id == *rid));
+
+    let transition_declared = |key: &str| -> bool {
+        declared_transitions
+            .map(|m| m.contains_key(key))
+            .unwrap_or(true)
+    };
+
+    let selected_transition: Option<&'static str> = if actionable
+        .iter()
+        .any(|(_, e)| matches!(e, ExternalEvent::PrClosedWithoutMerge { .. }))
+    {
+        Some("closed_without_merge")
+    } else if all_required_prs_present
+        && total_repo_count > 0
+        && merged_repo_count == total_repo_count
+    {
+        Some("merged_externally")
+    } else if actionable
+        .iter()
+        .any(|(_, e)| matches!(e, ExternalEvent::PrChangesRequested { .. }))
+    {
+        Some("changes_requested")
+    } else if actionable
+        .iter()
+        .any(|(_, e)| matches!(e, ExternalEvent::PrReviewComment { .. }))
+    {
+        Some("review_comment")
+    } else if actionable
+        .iter()
+        .any(|(_, e)| matches!(e, ExternalEvent::PrChecksFailed { .. }))
+        && transition_declared("ci_failed")
+    {
+        Some("ci_failed")
+    } else if all_required_prs_present && transition_declared("approved_and_green") {
+        // P1 #7: Require authoritative LIVE base + LIVE head + verified approval/green status AND a
+        // matching fresh `PrApprovedAndGreen` event for every unmerged PR (never fall back to stored base)!
+        let unmerged_prs: Vec<&ChangeRepoPr> = change_prs
+            .iter()
+            .filter(|p| p.state != ChangePrState::Merged)
+            .collect();
+        let all_unmerged_eligible = !unmerged_prs.is_empty()
+            && unmerged_prs.iter().all(|p| {
+                let def_br = repos_by_id
+                    .get(&p.repo_id)
+                    .map(|r| r.default_branch.as_str())
+                    .unwrap_or("main");
+                let parent_state = p.parent_change_id.as_deref().and_then(|pid| {
+                    all_plan_prs
+                        .iter()
+                        .find(|pp| {
+                            pp.plan_id == p.plan_id
+                                && pp.change_id == pid
+                                && pp.repo_id == p.repo_id
+                        })
+                        .map(|pp| pp.state)
+                });
+                let Some(live_head) = live_head_by_pr_id.get(&p.id).map(String::as_str) else {
+                    return false;
+                };
+                let Some(live_base) = live_base_by_pr_id.get(&p.id).map(String::as_str) else {
+                    return false;
+                };
+                let verified = approved_verified_by_pr_id
+                    .get(&p.id)
+                    .copied()
+                    .unwrap_or(false);
+                let has_matching_event = actionable.iter().any(|(_, e)| {
+                    matches!(
+                        e,
+                        ExternalEvent::PrApprovedAndGreen {
+                            repo_id,
+                            head_sha,
+                            base_branch,
+                            ..
+                        } if *repo_id == p.repo_id && head_sha == live_head && base_branch == def_br
+                    )
+                });
+                has_matching_event
+                    && p.is_merge_eligible(parent_state, def_br, live_base, live_head, verified)
+            });
+        if all_unmerged_eligible {
+            Some("approved_and_green")
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let updated_prs: Vec<ChangeRepoPr> = change_prs
+        .iter()
+        .filter(|p| updated_pr_ids.contains(&p.id))
+        .cloned()
+        .collect();
+
+    let Some(transition_key) = selected_transition else {
+        s.commit_external_wait_evaluation_atomic(
+            run_id,
+            wait_id,
+            attempt_id,
+            change_id,
+            &updated_prs,
+            &new_ledger_entries,
+            &consumed_ledger_ids,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            now_ms,
+        )?;
+        return Ok(SensorEvaluationOutcome::StillWaiting {
+            observed_new_events: observed_new_count,
+            merged_repo_count,
+            total_repo_count,
+        });
+    };
+
+    for (lid, _) in &actionable {
+        consumed_ledger_ids.push((*lid).to_string());
+    }
+
+    let coalesced_comments = review_comments.len();
+    let review_tm = if coalesced_comments > 0 {
+        let json_body = serde_json::to_string_pretty(&review_comments)?;
+        let sha = sha256_hex(json_body.as_bytes());
+        Some(TaskMemoryEntry {
+            id: format!("tm-{}", Uuid::new_v4().simple()),
+            run_id: run_id.to_string(),
+            change_id: Some(change_id.to_string()),
+            scope_kind: TaskMemoryScopeKind::Change,
+            mem_key: "review_comments".into(),
+            revision: 1,
+            content: json_body,
+            content_sha256: sha,
+            updated_at_ms: now_ms,
+        })
+    } else {
+        None
+    };
+
+    // P0 #3: Resolve the Workflow v2 target and build the durable successor (Harness / Human / Wait
+    // OR outer `all_merged` stage like `doc`!) AND durable control-action intent so NOTHING is ever
+    // lost if the daemon crashes right after consuming the external wait!
+    let mut successor_attempt: Option<StageAttempt> = None;
+    let mut successor_gate: Option<GateRecord> = None;
+    let mut successor_wait: Option<ExternalWait> = None;
+    let mut pending_control_entry: Option<TaskMemoryEntry> = None;
+    let mut extra_escalate: Vec<String> = Vec::new();
+
+    let mk_control = |payload: serde_json::Value| -> TaskMemoryEntry {
+        let content = payload.to_string();
+        TaskMemoryEntry {
+            id: format!("tm-{}", Uuid::new_v4().simple()),
+            run_id: run_id.to_string(),
+            change_id: None,
+            scope_kind: TaskMemoryScopeKind::Initiative,
+            mem_key: format!("control/pending_action/{change_id}"),
+            revision: 1,
+            content_sha256: sha256_hex(content.as_bytes()),
+            content,
+            updated_at_ms: now_ms,
+        }
+    };
+
+    if !is_legacy_v1_yaml(&run.workflow_yaml)
+        && let Ok(wf) = parse_and_validate_workflow_v2(&run.workflow_yaml)
+    {
+        let prior_attempts = s.list_stage_attempts(Some(run_id))?;
+        if let Ok(target) = resolve_transition_target_from_key(
+            &wf,
+            &prior_attempts,
+            &attempt.stage_id,
+            Some(change_id),
+            Some(transition_key),
+            Some(StageVerdict::Pass),
+        ) {
+            match target {
+                V2TransitionTarget::Stage(next_stage_id) => {
+                    if let Ok(next_stage) = find_stage_v2(&wf, &next_stage_id, true) {
+                        match next_stage.kind {
+                            StageKind::Harness => {
+                                let next_no = prior_attempts
+                                    .iter()
+                                    .filter(|a| {
+                                        a.stage_id == next_stage.id
+                                            && a.change_id.as_deref() == Some(change_id)
+                                    })
+                                    .map(|a| a.attempt_no)
+                                    .max()
+                                    .unwrap_or(0)
+                                    .saturating_add(1);
+                                successor_attempt = Some(StageAttempt {
+                                    id: format!("att-{}", Uuid::new_v4().simple()),
+                                    run_id: run_id.to_string(),
+                                    change_id: Some(change_id.to_string()),
+                                    stage_id: next_stage.id.clone(),
+                                    stage_kind: StageKind::Harness,
+                                    board_column: next_stage.board_column,
+                                    stage_label: next_stage
+                                        .label
+                                        .clone()
+                                        .or_else(|| Some(next_stage.id.clone())),
+                                    attempt_no: next_no,
+                                    parent_attempt_id: Some(attempt_id.to_string()),
+                                    transition_reason: Some(format!("sensor:{transition_key}")),
+                                    node_id: Some(target_node_id.clone()),
+                                    persona_id: next_stage.persona.clone(),
+                                    mux_handle: None,
+                                    last_event_offset: 0,
+                                    status: StageAttemptStatus::Queued,
+                                    verdict: None,
+                                    outcome_transition: None,
+                                    started_at_ms: now_ms,
+                                    ended_at_ms: None,
+                                });
+                            }
+                            StageKind::Human => {
+                                let (att, gate) = build_human_stage_and_gate(
+                                    &prior_attempts,
+                                    run_id,
+                                    Some(change_id),
+                                    next_stage,
+                                    Some(attempt_id),
+                                    Some(&format!("sensor:{transition_key}")),
+                                    vec![],
+                                    now_ms,
+                                );
+                                successor_attempt = Some(att);
+                                successor_gate = Some(gate);
+                            }
+                            StageKind::Wait => {
+                                if let Ok((att, nw)) = build_wait_stage_and_external_wait(
+                                    &prior_attempts,
+                                    run_id,
+                                    Some(change_id),
+                                    next_stage,
+                                    Some(attempt_id),
+                                    Some(&format!("sensor:{transition_key}")),
+                                    now_ms,
+                                ) {
+                                    successor_attempt = Some(att);
+                                    successor_wait = Some(nw);
+                                }
+                            }
+                            StageKind::ChangeLoop => {}
+                        }
+                    }
+                }
+                V2TransitionTarget::NeedsIntervention { .. } => {
+                    extra_escalate.push(change_id.to_string());
+                }
+                V2TransitionTarget::ChangeDone => {
+                    if transition_key == "merged_externally" {
+                        // Check whether ALL active-Plan Changes are now Merged (including this one)!
+                        let plan_changes = match active_plan {
+                            Some(ref ap) => s.list_changes(Some(run_id), Some(&ap.id))?,
+                            None => Vec::new(),
+                        };
+                        let all_now_merged = !plan_changes.is_empty()
+                            && plan_changes.iter().all(|c| {
+                                c.id == change_id
+                                    || matches!(
+                                        c.status,
+                                        ChangeStatus::Merged
+                                            | ChangeStatus::Superseded
+                                            | ChangeStatus::Cancelled
+                                    )
+                            });
+                        if all_now_merged {
+                            let loop_target = wf
+                                .stages
+                                .iter()
+                                .find(|st| st.kind == StageKind::ChangeLoop)
+                                .and_then(|st| st.transitions.get("all_merged"))
+                                .map(String::as_str)
+                                .unwrap_or("$completed");
+                            if loop_target == "$completed" {
+                                pending_control_entry = Some(mk_control(serde_json::json!({
+                                    "kind": "complete_after_merge",
+                                    "change_id": change_id
+                                })));
+                            } else if let Ok(outer_stage) = find_stage_v2(&wf, loop_target, false) {
+                                // Atomically persist the outer `all_merged` successor (e.g. `doc`)
+                                // inside the EXACT SAME transaction!
+                                match outer_stage.kind {
+                                    StageKind::Harness => {
+                                        let next_no = prior_attempts
+                                            .iter()
+                                            .filter(|a| {
+                                                a.stage_id == outer_stage.id
+                                                    && a.change_id.is_none()
+                                            })
+                                            .map(|a| a.attempt_no)
+                                            .max()
+                                            .unwrap_or(0)
+                                            .saturating_add(1);
+                                        successor_attempt = Some(StageAttempt {
+                                            id: format!("att-{}", Uuid::new_v4().simple()),
+                                            run_id: run_id.to_string(),
+                                            change_id: None,
+                                            stage_id: outer_stage.id.clone(),
+                                            stage_kind: StageKind::Harness,
+                                            board_column: outer_stage.board_column,
+                                            stage_label: outer_stage
+                                                .label
+                                                .clone()
+                                                .or_else(|| Some(outer_stage.id.clone())),
+                                            attempt_no: next_no,
+                                            parent_attempt_id: Some(attempt_id.to_string()),
+                                            transition_reason: Some("all_changes_merged".into()),
+                                            node_id: Some(target_node_id.clone()),
+                                            persona_id: outer_stage.persona.clone(),
+                                            mux_handle: None,
+                                            last_event_offset: 0,
+                                            status: StageAttemptStatus::Queued,
+                                            verdict: None,
+                                            outcome_transition: None,
+                                            started_at_ms: now_ms,
+                                            ended_at_ms: None,
+                                        });
+                                    }
+                                    StageKind::Human => {
+                                        let (att, gate) = build_human_stage_and_gate(
+                                            &prior_attempts,
+                                            run_id,
+                                            None,
+                                            outer_stage,
+                                            Some(attempt_id),
+                                            Some("all_changes_merged"),
+                                            vec![],
+                                            now_ms,
+                                        );
+                                        successor_attempt = Some(att);
+                                        successor_gate = Some(gate);
+                                    }
+                                    StageKind::Wait | StageKind::ChangeLoop => {}
+                                }
+                            }
+                        } else {
+                            pending_control_entry = Some(mk_control(serde_json::json!({
+                                "kind": "post_merge",
+                                "change_id": change_id
+                            })));
+                        }
+                    } else if transition_key == "approved_and_green" {
+                        pending_control_entry = Some(mk_control(serde_json::json!({
+                            "kind": "execute_merge",
+                            "change_id": change_id
+                        })));
+                    }
+                }
+                V2TransitionTarget::Completed => {
+                    pending_control_entry = Some(mk_control(serde_json::json!({
+                        "kind": "complete_after_merge",
+                        "change_id": change_id
+                    })));
+                }
+                V2TransitionTarget::Cancelled => {
+                    pending_control_entry = Some(mk_control(serde_json::json!({
+                        "kind": "cancel_run",
+                        "change_id": change_id
+                    })));
+                }
+                V2TransitionTarget::Replan => {
+                    pending_control_entry = Some(mk_control(serde_json::json!({
+                        "kind": "replan",
+                        "change_id": change_id
+                    })));
+                }
+            }
+        }
+    }
+
+    // Single atomic `BEGIN IMMEDIATE` compare-and-consume + durable successor/control commit!
+    s.commit_external_wait_evaluation_atomic(
+        run_id,
+        wait_id,
+        attempt_id,
+        change_id,
+        &updated_prs,
+        &new_ledger_entries,
+        &consumed_ledger_ids,
+        review_tm.as_ref(),
+        pending_control_entry.as_ref(),
+        Some(transition_key),
+        successor_attempt.as_ref(),
+        successor_gate.as_ref(),
+        successor_wait.as_ref(),
+        &extra_escalate,
+        now_ms,
+    )?;
+
+    Ok(SensorEvaluationOutcome::TransitionTriggered {
+        transition_key: transition_key.to_string(),
+        coalesced_comments,
+    })
+}
+
+fn event_change_id(ev: &ExternalEvent) -> &str {
+    match ev {
+        ExternalEvent::PrReviewComment { change_id, .. }
+        | ExternalEvent::PrChangesRequested { change_id, .. }
+        | ExternalEvent::PrChecksFailed { change_id, .. }
+        | ExternalEvent::PrApprovedAndGreen { change_id, .. }
+        | ExternalEvent::PrMerged { change_id, .. }
+        | ExternalEvent::PrClosedWithoutMerge { change_id, .. } => change_id,
+    }
+}

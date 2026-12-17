@@ -312,6 +312,7 @@ dependencies = [
  "factory-harness",
  "factory-memory",
  "factory-mux",
+ "factory-plugins",
  "factory-store",
  "factory-transport",
  "serde",
@@ -347,6 +348,7 @@ dependencies = [
  "factory-harness",
  "factory-memory",
  "factory-mux",
+ "factory-plugins",
  "factory-store",
  "factory-transport",
  "serde",
@@ -385,6 +387,18 @@ dependencies = [
 
 [[package]]
 name = "factory-mux"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "factory-domain",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "factory-plugins"
 version = "0.1.0"
 dependencies = [
  "async-trait",

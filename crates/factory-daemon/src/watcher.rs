@@ -49,6 +49,9 @@ pub async fn run_startup_reconciliation(state: &AppState) {
     }
     let _ = reconcile_unconsumed_completions(state).await;
     let _ = reconcile_unconsumed_stage_approvals(state).await;
+    let _ = reconcile_unconsumed_human_stage_decisions(state).await;
+    let _ = reconcile_external_waits_and_restacks(state).await;
+    let _ = reconcile_queued_v2_harness_attempts(state).await;
     if let Err(err) = state.reconcile_pending_awareness_events().await {
         warn!("startup awareness journal reconciliation failed: {err}");
     }
@@ -107,6 +110,9 @@ pub fn spawn_stage_watcher(state: Arc<AppState>) -> Option<JoinHandle<()>> {
                     }
                     let _ = reconcile_unconsumed_completions(&state).await;
                     let _ = reconcile_unconsumed_stage_approvals(&state).await;
+                    let _ = reconcile_unconsumed_human_stage_decisions(&state).await;
+                    let _ = reconcile_external_waits_and_restacks(&state).await;
+                    let _ = reconcile_queued_v2_harness_attempts(&state).await;
                 }
             }
         }
@@ -129,8 +135,10 @@ fn list_active_attempt_ids(state: &AppState) -> Vec<String> {
         .collect()
 }
 
-/// Mark any interrupted launch intents (`Queued` with no `mux_handle`) on daemon startup
-/// as `NeedsIntervention` so they never remain stranded indefinitely (P1-4).
+/// Mark any interrupted legacy M1a v1 launch intents (`Queued` with no `mux_handle`) on daemon
+/// startup as `NeedsIntervention` so they never remain stranded indefinitely (P1-4).
+/// Workflow v2 `Queued` attempts are durably committed successors dispatched by
+/// `reconcile_queued_v2_harness_attempts` instead!
 pub fn reconcile_stranded_launch_intents(state: &AppState) -> Result<usize, String> {
     if state.demo_mode {
         return Ok(0);
@@ -141,9 +149,19 @@ pub fn reconcile_stranded_launch_intents(state: &AppState) -> Result<usize, Stri
             .store
             .lock()
             .map_err(|_| "store mutex poisoned".to_string())?;
+        let v2_run_ids: BTreeSet<String> = store
+            .list_runs()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|r| !factory_engine::is_legacy_v1_yaml(&r.workflow_yaml))
+            .map(|r| r.id)
+            .collect();
         let attempts = store.list_stage_attempts(None).map_err(|e| e.to_string())?;
         let mut stranded = 0usize;
         for mut att in attempts {
+            if v2_run_ids.contains(&att.run_id) {
+                continue;
+            }
             if att.status == StageAttemptStatus::Queued && att.mux_handle.is_none() {
                 att.status = StageAttemptStatus::NeedsIntervention;
                 att.ended_at_ms = Some(now_ms);
@@ -242,6 +260,218 @@ pub async fn reconcile_unconsumed_stage_approvals(state: &AppState) -> Result<us
         }
     }
     Ok(advanced)
+}
+
+/// Reconcile any coordinator-only `HumanStageDecision` gates that were resolved before a crash
+/// but not yet atomically consumed (RFC-004 §3.4).
+pub async fn reconcile_unconsumed_human_stage_decisions(state: &AppState) -> Result<usize, String> {
+    if state.demo_mode {
+        return Ok(0);
+    }
+    let pending = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| "store mutex poisoned".to_string())?;
+        store
+            .list_unconsumed_resolved_human_stage_decisions()
+            .map_err(|e| e.to_string())?
+    };
+
+    let mut consumed = 0usize;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    for (run_id, gate_id) in pending {
+        let Ok(run_lock) = state.run_lock(&run_id) else {
+            continue;
+        };
+        let _guard = run_lock.lock().await;
+        match state
+            .engine
+            .advance_after_human_stage_decision(&state.store, &run_id, &gate_id)
+            .await
+        {
+            Ok(_) => {
+                consumed += 1;
+                state.broadcast(DaemonSseEvent::StateUpdated {
+                    reason: "human_stage_decision_reconciled".into(),
+                    ts_ms: now_ms,
+                });
+            }
+            Err(err) => {
+                warn!("human stage decision reconciliation failed for {run_id}/{gate_id}: {err}");
+            }
+        }
+    }
+    Ok(consumed)
+}
+
+/// Poll pending external PR waits and recover in-flight restacks strictly serialized under each
+/// Run's per-run lock (`state.run_lock`, RFC-004 §6.3 — P0 #1 & #3).
+pub async fn reconcile_external_waits_and_restacks(state: &AppState) -> Result<usize, String> {
+    if state.demo_mode {
+        return Ok(0);
+    }
+    let run_ids: Vec<String> = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| "store mutex poisoned".to_string())?;
+        let mut ids = BTreeSet::new();
+        for w in store
+            .list_external_waits(None, true)
+            .map_err(|e| e.to_string())?
+        {
+            ids.insert(w.run_id);
+        }
+        for pr in store
+            .list_change_repo_prs(None)
+            .map_err(|e| e.to_string())?
+        {
+            if matches!(
+                pr.restack_state,
+                RestackState::Pending
+                    | RestackState::RebasedPendingPush
+                    | RestackState::PushedPendingRetarget
+            ) {
+                ids.insert(pr.run_id);
+            }
+        }
+        for rid in store
+            .list_runs_with_pending_control_actions()
+            .map_err(|e| e.to_string())?
+        {
+            ids.insert(rid);
+        }
+        ids.into_iter().collect()
+    };
+
+    let mut total = 0usize;
+    for run_id in run_ids {
+        let Ok(run_lock) = state.run_lock(&run_id) else {
+            continue;
+        };
+        let _guard = run_lock.lock().await;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if let Ok(n) = state
+            .engine
+            .reconcile_pending_restacks_for_run(&state.store, &run_id, now_ms)
+            .await
+            && n > 0
+        {
+            total += n;
+            state.broadcast(DaemonSseEvent::StateUpdated {
+                reason: "restack_reconciled".into(),
+                ts_ms: now_ms,
+            });
+        }
+        if let Ok(n) = state
+            .engine
+            .poll_external_waits_for_run(&state.store, &run_id, now_ms)
+            .await
+            && n > 0
+        {
+            total += n;
+            state.broadcast(DaemonSseEvent::StateUpdated {
+                reason: "external_wait_advanced".into(),
+                ts_ms: now_ms,
+            });
+        }
+        if let Ok(n) = state
+            .engine
+            .reconcile_pending_v2_control_actions_for_run(&state.store, &run_id, now_ms)
+            .await
+            && n > 0
+        {
+            total += n;
+            state.broadcast(DaemonSseEvent::StateUpdated {
+                reason: "control_action_reconciled".into(),
+                ts_ms: now_ms,
+            });
+        }
+    }
+    Ok(total)
+}
+
+/// Launch any durably committed `Queued` Workflow v2 Harness attempts (from sensor wait transitions,
+/// `HumanStageDecision` fan-out, or crash recovery — P0 #3) under each Run's per-run lock!
+pub async fn reconcile_queued_v2_harness_attempts(state: &AppState) -> Result<usize, String> {
+    if state.demo_mode {
+        return Ok(0);
+    }
+    let queued = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| "store mutex poisoned".to_string())?;
+        store
+            .list_queued_harness_attempts()
+            .map_err(|e| e.to_string())?
+    };
+
+    let mut launched = 0usize;
+    for att in queued {
+        let Ok(run_lock) = state.run_lock(&att.run_id) else {
+            continue;
+        };
+        let _guard = run_lock.lock().await;
+        match state
+            .engine
+            .launch_queued_v2_attempt(&state.store, &att.run_id, &att.id)
+            .await
+        {
+            Ok(true) => {
+                launched += 1;
+                state.broadcast(DaemonSseEvent::StateUpdated {
+                    reason: "queued_v2_attempt_launched".into(),
+                    ts_ms: chrono::Utc::now().timestamp_millis(),
+                });
+            }
+            Ok(false) => {}
+            Err(err) => {
+                warn!(
+                    "failed launching queued v2 attempt {}/{}: {err}",
+                    att.run_id, att.id
+                );
+                // P1 #1 / P1 #7: Durably escalate permanent launch/pinned-input integrity errors
+                // (including `BundleIntegrityConflict`!) to `NeedsIntervention` so tampered/missing
+                // `artifact_inputs` never retry indefinitely!
+                if matches!(
+                    err,
+                    factory_engine::EngineError::InvalidState(_)
+                        | factory_engine::EngineError::InvalidWorkflow { .. }
+                        | factory_engine::EngineError::NotFound { .. }
+                        | factory_engine::EngineError::BundleIntegrityConflict { .. }
+                ) {
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    if let Ok(store) = state.store.lock() {
+                        let mut failed_att = att.clone();
+                        failed_att.status = StageAttemptStatus::NeedsIntervention;
+                        failed_att.ended_at_ms = Some(now_ms);
+                        let _ = store.upsert_stage_attempt(&failed_att);
+                        if let Some(ref cid) = failed_att.change_id
+                            && let Ok(chs) = store.list_changes(Some(&att.run_id), None)
+                            && let Some(mut ch) = chs.into_iter().find(|c| c.id == *cid)
+                        {
+                            ch.status = ChangeStatus::NeedsIntervention;
+                            ch.updated_at_ms = now_ms;
+                            let _ = store.upsert_change(&ch);
+                        }
+                        let _ = store.update_run_status(
+                            &att.run_id,
+                            RunStatus::NeedsIntervention,
+                            None,
+                            now_ms,
+                        );
+                    }
+                    state.broadcast(DaemonSseEvent::StateUpdated {
+                        reason: "queued_v2_attempt_escalated".into(),
+                        ts_ms: now_ms,
+                    });
+                }
+            }
+        }
+    }
+    Ok(launched)
 }
 
 async fn advance_dag_attempt_serialized(

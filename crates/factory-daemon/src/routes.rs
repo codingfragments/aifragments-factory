@@ -25,6 +25,7 @@ pub fn api_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/health", get(get_health))
         .route("/api/state", get(get_state))
+        .route("/api/workflows", get(get_workflows))
         .route("/api/events", get(get_events_sse))
         .route("/api/runs/{run_id}/events", get(get_run_events))
         .route("/api/projects", post(post_create_project))
@@ -38,6 +39,14 @@ pub fn api_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/memory/proposals/{id}/reject",
             post(post_reject_memory_proposal),
+        )
+        .route(
+            "/api/memory/awareness/{id}/acknowledge",
+            post(post_acknowledge_memory_awareness),
+        )
+        .route(
+            "/api/memory/awareness/{id}/revert",
+            post(post_revert_memory_awareness),
         )
         .route("/api/stages/launch", post(post_launch_stage))
         .route("/api/stages/{attempt_id}/steer", post(post_steer_stage))
@@ -547,7 +556,7 @@ async fn post_resolve_gate(
     validate_safe_id(&gate_id, "gate_id")?;
     let now_ms = chrono::Utc::now().timestamp_millis();
 
-    let (run_id, attempt_id, gate_type) = {
+    let (run_id, attempt_id, gate_type, gate_request) = {
         let store = state
             .store
             .lock()
@@ -557,18 +566,116 @@ async fn post_resolve_gate(
             .into_iter()
             .find(|g| g.id == gate_id)
             .ok_or_else(|| ApiError::NotFound(format!("gate `{gate_id}`")))?;
-        (gate.run_id, gate.attempt_id, gate.gate_type)
+        (gate.run_id, gate.attempt_id, gate.gate_type, gate.request)
     };
 
     if gate_type.is_coordinator_only() {
         if gate_type == GateType::HumanStageDecision {
-            // P0 #1 (RFC-004 §3.4): Coordinator-only HumanStageDecision MUST NEVER enter the
-            // worker `.res.json` delivery path! Reject before mutation until PR 2 wires the v2 evaluator.
-            return Err(ApiError::BadRequest(
-                "HumanStageDecision gates are coordinator-only (v2 evaluator lands in M1b-Pre PR 2) and cannot be worker-delivered".into(),
-            ));
-        }
-        if !state.demo_mode {
+            // RFC-004 §3.4: Coordinator-only `HumanStageDecision` NEVER writes a worker `.res.json`!
+            let chosen = req
+                .response
+                .get("transition")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::BadRequest(
+                        "HumanStageDecision response requires non-empty string `transition` field"
+                            .into(),
+                    )
+                })?;
+            if let GatePayload::HumanStageDecision {
+                ref transitions,
+                allow_plan_edit,
+                ..
+            } = gate_request
+            {
+                if !transitions.iter().any(|t| t == chosen) {
+                    return Err(ApiError::BadRequest(format!(
+                        "transition `{chosen}` is not a declared transition for gate `{gate_id}`"
+                    )));
+                }
+                // P0 #4 & P1 #2: Enforce `allow_plan_edit`, validate `plan_yaml` syntax/DAG, AND
+                // verify every `target_repos` entry belongs to the Run's Project BEFORE resolving
+                // the gate so invalid edits NEVER leave a stranded resolved gate!
+                if let Some(plan_val) = req.response.get("plan_yaml") {
+                    if !allow_plan_edit {
+                        return Err(ApiError::BadRequest(format!(
+                            "gate `{gate_id}` does not allow plan edits (`allow_plan_edit=false`)"
+                        )));
+                    }
+                    let plan_str = plan_val.as_str().ok_or_else(|| {
+                        ApiError::BadRequest("`plan_yaml` must be a YAML string".into())
+                    })?;
+                    let parsed_plan = factory_engine::parse_and_validate_plan_yaml(plan_str)
+                        .map_err(|e| ApiError::BadRequest(format!("invalid `plan_yaml`: {e}")))?;
+                    let store = state
+                        .store
+                        .lock()
+                        .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+                    let run = store
+                        .list_runs()?
+                        .into_iter()
+                        .find(|r| r.id == run_id)
+                        .ok_or_else(|| ApiError::NotFound(format!("run `{run_id}`")))?;
+                    let req_row = store
+                        .list_requirements()?
+                        .into_iter()
+                        .find(|rq| rq.id == run.requirement_id)
+                        .ok_or_else(|| {
+                            ApiError::NotFound(format!("requirement `{}`", run.requirement_id))
+                        })?;
+                    let project_repos: Vec<Repository> = store
+                        .list_repositories()?
+                        .into_iter()
+                        .filter(|r| r.project_id == req_row.project_id)
+                        .collect();
+                    for ch in &parsed_plan.changes {
+                        for target_ref in &ch.target_repos {
+                            if !project_repos
+                                .iter()
+                                .any(|r| r.id == *target_ref || r.slug == *target_ref)
+                            {
+                                return Err(ApiError::BadRequest(format!(
+                                    "plan change `{}` references unknown repository `{target_ref}` for project `{}`",
+                                    ch.id, req_row.project_id
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+            let run_lock = state.run_lock(&run_id)?;
+            let _guard = run_lock.lock().await;
+
+            let already_consumed_same = {
+                let store = state
+                    .store
+                    .lock()
+                    .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+                store.is_human_stage_decision_consumed_with_response(&gate_id, &req.response)?
+            };
+            if already_consumed_same {
+                return Ok(Json(ResolveGateResponse {
+                    ok: true,
+                    gate_id,
+                    delivered: true,
+                }));
+            }
+            {
+                let store = state
+                    .store
+                    .lock()
+                    .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+                store.resolve_gate(&gate_id, &req.response, now_ms)?;
+            }
+            if !state.demo_mode {
+                let _ = state
+                    .engine
+                    .advance_after_human_stage_decision(&state.store, &run_id, &gate_id)
+                    .await?;
+            }
+        } else if !state.demo_mode {
             // P0 #3: Validate boolean `approved` AND acquire per-run lock BEFORE persisting!
             if req
                 .response
@@ -1058,6 +1165,55 @@ async fn post_reject_memory_proposal(
         status: MemoryProposalStatus::Rejected,
         updated_doc: None,
     }))
+}
+
+async fn get_workflows() -> Json<WorkflowCatalogResponse> {
+    Json(WorkflowCatalogResponse {
+        workflows: factory_engine::builtin_workflow_catalog(),
+    })
+}
+
+async fn post_acknowledge_memory_awareness(
+    State(state): State<Arc<AppState>>,
+    Path(event_id): Path<String>,
+) -> ApiResult<Json<MemoryAwarenessActionResponse>> {
+    validate_safe_id(&event_id, "event_id")?;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let event = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store.acknowledge_memory_awareness_event(&event_id, now_ms)?;
+        store
+            .list_memory_awareness_events()?
+            .into_iter()
+            .find(|e| e.id == event_id)
+            .ok_or_else(|| ApiError::NotFound(format!("memory_awareness_event `{event_id}`")))?
+    };
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "memory_awareness_acknowledged".into(),
+        ts_ms: now_ms,
+    });
+    Ok(Json(MemoryAwarenessActionResponse { ok: true, event }))
+}
+
+async fn post_revert_memory_awareness(
+    State(state): State<Arc<AppState>>,
+    Path(event_id): Path<String>,
+) -> ApiResult<Json<MemoryAwarenessActionResponse>> {
+    validate_safe_id(&event_id, "event_id")?;
+    if state.demo_mode {
+        return Err(ApiError::BadRequest(
+            "Reverting Git memory awareness events is disabled in --demo mode.".into(),
+        ));
+    }
+    let event = state.revert_awareness_event_durable(&event_id).await?;
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "memory_awareness_reverted".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    Ok(Json(MemoryAwarenessActionResponse { ok: true, event }))
 }
 
 /// Build a literal, injection-safe FTS5 query quoting every Unicode alphanumeric token

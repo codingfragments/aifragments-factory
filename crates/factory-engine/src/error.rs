@@ -2,6 +2,7 @@ use factory_domain::WorkspaceError;
 use factory_harness::HarnessError;
 use factory_memory::MemoryError;
 use factory_mux::MuxError;
+use factory_plugins::PluginError;
 use factory_store::StoreError;
 use factory_transport::TransportError;
 use thiserror::Error;
@@ -22,6 +23,9 @@ pub enum EngineError {
 
     #[error("harness error: {0}")]
     Harness(#[from] HarnessError),
+
+    #[error("plugin error: {0}")]
+    Plugin(#[from] PluginError),
 
     #[error("workspace error: {0}")]
     Workspace(#[from] WorkspaceError),

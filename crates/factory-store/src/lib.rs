@@ -2997,7 +2997,7 @@ fn verify_stage_approval_attempt_binding(
     Ok(())
 }
 
-fn verify_consumable_parent_attempt(
+pub(crate) fn verify_consumable_parent_attempt(
     tx: &Connection,
     run_id: &str,
     parent_attempt_id: &str,
@@ -3031,6 +3031,43 @@ fn verify_consumable_parent_attempt(
             entity: "stage_attempt",
             id: parent_attempt_id.to_string(),
         })?;
+
+    // P1 #1: If attempt belongs to a Change, reject completion from non-active/superseded Plans
+    // or Changes that are Superseded/Cancelled/PausedForTakeover!
+    if let Some(ref cid) = change_id {
+        let (c_plan_id, c_status_s): (String, String) = tx
+            .query_row(
+                "SELECT plan_id, status FROM changes WHERE id = ?1 AND run_id = ?2",
+                params![cid, run_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "change",
+                id: cid.clone(),
+            })?;
+        let c_status: ChangeStatus = decode_enum("changes.status", &c_status_s)?;
+        if matches!(
+            c_status,
+            ChangeStatus::Superseded | ChangeStatus::Cancelled | ChangeStatus::PausedForTakeover
+        ) {
+            return Err(StoreError::TransitionConflict(format!(
+                "change `{cid}` is `{c_status:?}` and cannot advance"
+            )));
+        }
+        let active_plan_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM plans WHERE run_id = ?1 AND status = 'active'",
+                params![run_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if active_plan_id.as_deref() != Some(c_plan_id.as_str()) {
+            return Err(StoreError::TransitionConflict(format!(
+                "change `{cid}` belongs to non-active plan `{c_plan_id}` (active={active_plan_id:?})"
+            )));
+        }
+    }
 
     // P1 #13: Scope latest-attempt eligibility strictly to `(run_id, change_id)` so concurrent
     // Changes independently pass consumption validation!

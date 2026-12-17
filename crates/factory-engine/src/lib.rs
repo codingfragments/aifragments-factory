@@ -3,6 +3,11 @@ pub mod checks;
 pub mod dag;
 pub mod error;
 pub mod orchestrator;
+pub mod plan_v2;
+pub mod restack;
+pub mod sensor;
+pub mod v2_runtime;
+pub mod workflow_v2;
 pub mod worktrees;
 
 pub use bundles::{BundleBuilder, BundleManifest, BundleManifestEntry, PublishedBundle};
@@ -16,6 +21,33 @@ pub use dag::{
 };
 pub use error::{EngineError, EngineResult};
 pub use orchestrator::{FactoryEngine, StageAdvanceOutcome, StartRequirementInput, StartedRun};
+pub use plan_v2::{
+    PlanChangeSpecYaml, PlanDeliveryOverrideYaml, PlanSpecYaml, ReplanOutcome,
+    build_change_workspace, order_changes_by_plan, parse_and_validate_plan_yaml,
+    select_ready_changes, supersede_active_plan_for_replan,
+    supersede_active_plan_with_optional_draft,
+};
+pub use restack::{
+    ArtifactInputManifest, ConflictRepoContext, PinnedArtifactInputs, RestackOutcome,
+    conflict_repo_id_from_attempt_chain, materialize_resolved_diff_for_merge_verifier,
+    materialize_resolved_diff_pinned, restack_change_repo_pr, verify_required_artifact_inputs,
+    write_verified_artifact_inputs,
+};
+pub use sensor::{
+    SensorEvaluationOutcome, evaluate_poll_batch_in_store, evaluate_poll_batch_in_store_on_node,
+    poll_and_evaluate_external_wait, poll_and_evaluate_external_wait_on_node,
+};
+pub use v2_runtime::{
+    V2TransitionTarget, build_human_stage_and_gate, build_wait_stage_and_external_wait,
+    find_stage_v2, open_human_stage_decision, resolve_attempt_v2_transition_target,
+    resolve_transition_target_from_key,
+};
+pub use workflow_v2::{
+    BUGFIX_FAST_V2_YAML, DOC_SYNC_V2_YAML, FEATURE_SDLC_V2_YAML, REFACTOR_STACKED_V2_YAML,
+    RESEARCH_SPIKE_V2_YAML, adapt_v1_to_v2, builtin_workflow_catalog, is_legacy_v1_yaml,
+    load_builtin_workflow_yaml, parse_and_validate_workflow_v2, validate_workflow_v2,
+    workflow_needs_implicit_singleton_change,
+};
 pub use worktrees::{
     ChangedPathEntry, ChangedPathKind, RepoDiffSnapshot, WorkspaceDiffReport, WorkspaceManifest,
     WorktreeManager,

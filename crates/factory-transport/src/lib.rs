@@ -21,6 +21,14 @@ pub struct ExecOutput {
     pub stderr: String,
 }
 
+/// Byte-exact command output for binary/non-UTF-8-safe operations (e.g. git diffs over `NodeTransport`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecRawOutput {
+    pub exit_code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StageWatchEvent {
     EventsUpdated {
@@ -59,6 +67,21 @@ pub trait NodeTransport: Send + Sync {
         cwd: Option<&Path>,
         timeout: Duration,
     ) -> TransportResult<ExecOutput>;
+
+    /// Execute a bounded command on the node preserving raw stdout/stderr bytes (no lossy UTF-8 decoding).
+    async fn exec_raw(
+        &self,
+        cmd: &[String],
+        cwd: Option<&Path>,
+        timeout: Duration,
+    ) -> TransportResult<ExecRawOutput> {
+        let out = self.exec(cmd, cwd, timeout).await?;
+        Ok(ExecRawOutput {
+            exit_code: out.exit_code,
+            stdout: out.stdout.into_bytes(),
+            stderr: out.stderr.into_bytes(),
+        })
+    }
 
     /// Execute a bounded command on the node with raw bytes piped to stdin.
     async fn exec_with_stdin(
