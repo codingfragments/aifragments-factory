@@ -648,8 +648,17 @@ mod tests {
         assert!(title_screen.contains("▶ Title:"));
         assert!(title_screen.contains("Tab:Field Enter:Save Esc:Cancel"));
 
-        // Switch to Notes and type long text ending in ZZZEND
+        // Switch to Notes: verify focused `▶ Notes` indicator, then type long text ending in ZZZEND
         app.handle_key(key(KeyCode::Tab));
+        term60.draw(|f| render(f, &app)).unwrap();
+        let notes_focus_screen: String = term60
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(notes_focus_screen.contains("▶ Notes:"));
         for ch in "Long feedback note wrapping across several rows at 60 cols ZZZEND".chars() {
             app.handle_key(key(KeyCode::Char(ch)));
         }
@@ -752,6 +761,87 @@ mod tests {
         assert!(
             brief_bottom.contains("END_ANCHOR"),
             "End of long single-chunk Brief must be reachable by visual-row scrolling"
+        );
+        app.handle_key(key(KeyCode::Esc));
+
+        // 6b. P1/P2: Brief with 2 open-ended questions (Q2 spanning 8+ wrapped rows) + purpose/details/remember
+        // makes Q2_BEGIN, Q2_MID, and Q2_END ALL reachable via scrolling at 60x16!
+        let long_q_brief = GateRecord {
+            id: "gate-long-q-brief".into(),
+            run_id: "run-m2-ssh".into(),
+            attempt_id: "att-m2-ssh-plan-1".into(),
+            gate_type: GateType::Brief,
+            status: GateStatus::Pending,
+            request: GatePayload::Brief {
+                title: "Two Open Questions".into(),
+                goal: "Verify long structured question reachability".into(),
+                tray: None,
+                chunks: vec![BriefChunk {
+                    title: "Transport".into(),
+                    main_point: "Outbound SSH".into(),
+                    purpose: Some("PURPOSE_SENTINEL".into()),
+                    key_points: vec![],
+                    details: Some("DETAILS_SENTINEL".into()),
+                    remember: vec!["REMEMBER_SENTINEL".into()],
+                    questions: vec![
+                        AskQuestion {
+                            id: "q-open-1".into(),
+                            question: "First open question?".into(),
+                            context: None,
+                            multi_select: false,
+                            options: vec![],
+                        },
+                        AskQuestion {
+                            id: "q-open-2".into(),
+                            question: format!(
+                                "Q2_BEGIN {} Q2_MID {} Q2_END",
+                                "alpha beta gamma delta ".repeat(7),
+                                "epsilon zeta eta theta ".repeat(7),
+                            ),
+                            context: None,
+                            multi_select: false,
+                            options: vec![],
+                        },
+                    ],
+                }],
+                summary_questions: vec![],
+            },
+            response: None,
+            created_at_ms: 4,
+            resolved_at_ms: None,
+        };
+        app.modal = Some(ActiveModal::Gate(crate::app::GateModalState::from_gate(
+            &long_q_brief,
+        )));
+        // Tab from Q1 custom to Q2 custom, then scroll through preview with Down arrow
+        app.handle_key(key(KeyCode::Tab));
+        let mut saw_purpose = false;
+        let mut saw_details = false;
+        let mut saw_remember = false;
+        let mut saw_q2_begin = false;
+        let mut saw_q2_mid = false;
+        let mut saw_q2_end = false;
+        for _ in 0..40 {
+            term60.draw(|f| render(f, &app)).unwrap();
+            let s: String = term60
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            saw_purpose |= s.contains("PURPOSE_SENTINEL");
+            saw_details |= s.contains("DETAILS_SENTINEL");
+            saw_remember |= s.contains("REMEMBER_SENTINEL");
+            saw_q2_begin |= s.contains("Q2_BEGIN");
+            saw_q2_mid |= s.contains("Q2_MID");
+            saw_q2_end |= s.contains("Q2_END");
+            app.handle_key(key(KeyCode::Down));
+        }
+        assert!(saw_purpose && saw_details && saw_remember);
+        assert!(
+            saw_q2_begin && saw_q2_mid && saw_q2_end,
+            "All anchors of an 8+ row structured Brief question must be reachable at 60x16"
         );
         app.handle_key(key(KeyCode::Esc));
 

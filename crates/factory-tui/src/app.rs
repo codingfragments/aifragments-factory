@@ -264,14 +264,41 @@ impl GateModalState {
                         chunk.title,
                         chunk.main_point
                     ));
+                    if let Some(ref purpose) = chunk.purpose
+                        && !purpose.trim().is_empty()
+                    {
+                        chunk_lines.push(format!("   Purpose: {}", purpose.trim()));
+                    }
                     for kp in &chunk.key_points {
                         chunk_lines.push(format!("   • {kp}"));
                     }
+                    if let Some(ref details) = chunk.details
+                        && !details.trim().is_empty()
+                    {
+                        chunk_lines.push(format!("   Details: {}", details.trim()));
+                    }
+                    for rem in &chunk.remember {
+                        chunk_lines.push(format!("   Remember: {rem}"));
+                    }
                     for q in &chunk.questions {
+                        let q_no = questions.len() + 1;
+                        chunk_lines.push(format!("   Q{q_no}: {}", q.question));
+                        if let Some(ref ctx) = q.context
+                            && !ctx.trim().is_empty()
+                        {
+                            chunk_lines.push(format!("       Context: {}", ctx.trim()));
+                        }
                         questions.push(QuestionDraft::from_question(q));
                     }
                 }
                 for q in summary_questions {
+                    let q_no = questions.len() + 1;
+                    chunk_lines.push(format!("Q{q_no} (Summary): {}", q.question));
+                    if let Some(ref ctx) = q.context
+                        && !ctx.trim().is_empty()
+                    {
+                        chunk_lines.push(format!("   Context: {}", ctx.trim()));
+                    }
                     questions.push(QuestionDraft::from_question(q));
                 }
                 let initial_focus = match questions.first() {
@@ -1466,9 +1493,22 @@ impl App {
                         };
                         None
                     }
+                    KeyCode::PageUp => {
+                        *chunk_scroll = chunk_scroll.saturating_sub(2);
+                        None
+                    }
+                    KeyCode::PageDown => {
+                        let max_scroll = self.brief_chunk_max_scroll.get();
+                        *chunk_scroll = chunk_scroll.saturating_add(2).min(max_scroll);
+                        None
+                    }
                     KeyCode::Up => {
                         match *focus {
-                            BriefFocus::Chunks => *chunk_scroll = chunk_scroll.saturating_sub(1),
+                            BriefFocus::Chunks
+                            | BriefFocus::QuestionCustom(_)
+                            | BriefFocus::Notes => {
+                                *chunk_scroll = chunk_scroll.saturating_sub(1);
+                            }
                             BriefFocus::QuestionOptions(idx) => {
                                 if let Some(q) = questions.get_mut(idx)
                                     && q.cursor > 0
@@ -1476,13 +1516,14 @@ impl App {
                                     q.cursor -= 1;
                                 }
                             }
-                            BriefFocus::QuestionCustom(_) | BriefFocus::Notes => {}
                         }
                         None
                     }
                     KeyCode::Down => {
                         match *focus {
-                            BriefFocus::Chunks => {
+                            BriefFocus::Chunks
+                            | BriefFocus::QuestionCustom(_)
+                            | BriefFocus::Notes => {
                                 let max_scroll = self.brief_chunk_max_scroll.get();
                                 *chunk_scroll = chunk_scroll.saturating_add(1).min(max_scroll);
                             }
@@ -1493,7 +1534,6 @@ impl App {
                                     q.cursor += 1;
                                 }
                             }
-                            BriefFocus::QuestionCustom(_) | BriefFocus::Notes => {}
                         }
                         None
                     }
