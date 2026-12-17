@@ -77,7 +77,7 @@ factoryd status [--pid-file <path>]
 | `POST /api/projects` | Register a Project with 1..N local Repositories & sync Orthogonal Memory into FTS5 |
 | `POST /api/requirements/start` | Prepare isolated 1..N repo git worktrees, push immutable bundle, and start a Workflow v2 (or legacy v1) DAG run |
 | `GET /api/artifacts/{id}/content` | Fetch bounded artifact content (`plan.md`, `arch-check.json`, `docs-diff.md`, `merge-verify.md`) for Gate/DAG inspection |
-| `GET /api/memory/search?q=...` | Search Git-backed 6-Dimension Orthogonal Memory via SQLite FTS5 |
+| `GET /api/memory/search?q=...` | Search durable Git-backed Orthogonal Memory (5 durable dimensions + configured in-repo docs) via SQLite FTS5 |
 | `POST /api/memory/proposals/{id}/accept\|reject` | Atomically promote accepted proposal into Git Memory & re-index FTS5 (or reject) |
 | `POST /api/memory/awareness/{id}/acknowledge\|revert` | Acknowledge or crash-safely Git-revert Tier-3 `auto_with_awareness` memory promotions |
 | `POST /api/stages/launch` | Quick single-stage interactive `pi` + `factory-bridge.ts` launch inside Rex (disabled in `--demo`) |

@@ -61,7 +61,7 @@ flowchart TB
 > - **Orchestration Engine:** `factory-engine` (Workflow v2 state machine, versioned `Plan` → 1..N `Change`s, zero-harness `human`/`wait` stages, squash-safe stacked PR restacking & `merge-verifier`, deterministic Cross-Arch & Living-Docs checks).
 > - **Composition Roots & Clients:** `factory-daemon` (`factoryd`) and `factory-tui` (native Ratatui terminal cockpit).
 
-The daemon owns all durable state, scheduling, artifact storage, 6-dimension memory indexing & Awareness Journal recovery, persona/skill bundling, and out-of-process plugin execution. Closing a browser tab or TUI never interrupts running agents.
+The daemon owns all durable state, scheduling, artifact storage, durable memory FTS5 indexing & Awareness Journal recovery (plus separate coordinator-local Task memory storage), persona/skill bundling, and out-of-process plugin execution. Closing a browser tab or TUI never interrupts running agents.
 
 ### Dual Thin Clients
 Both UIs consume the exact same Coordinator HTTP + SSE API (`GET /api/state`, `GET /api/events`, `/api/gates/*`, `/api/stages/*`, `/api/personas*`, `/api/workflows`, `/api/memory/*`, `/api/feedback*`):
@@ -69,7 +69,7 @@ Both UIs consume the exact same Coordinator HTTP + SSE API (`GET /api/state`, `G
    - **7-Column Semantic Swimlane Kanban (`/`):** Parallel status across all projects, repositories, and mixed Workflow v2 playbooks (`intake`, `discover`, `plan`, `implement`, `verify`, `pr_and_merge`, `done`), showing private per-card stage labels, `Human Gate`/`External Wait` badges, Plan/Change progress, and attention alerts.
    - **Interactive Branching Task-History DAG (`/runs/[id]`):** Renders `Requirement → Run → Outer Stages & Plans (v1..vN) → Changes (logical depends_on vs. Git stacked PR lineage) → StageAttempts` with a synchronized Node Inspector & Inline Artifact Viewer.
    - **Interactive Gate Workspace:** Native web flows for `ask`, `brief`, `grill`, `StageApproval`, and zero-harness `HumanStageDecision` (with optional validated `plan.yaml` editing), plus live steering, handback, and one-click Rex focus switching.
-   - **6-Pillar Factory Hub (`/hub`):** Full Persona CRUD (with lossless structured MCP allowlist editor), Workflow v2 Playbook Catalog, Skills/Extensions & Persona-Layer MCP audit, 6-Dimension Memory FTS5 Explorer + Awareness Feed (1-click Acknowledge/Revert), Nodes & Plugins, and Telemetry Rollup.
+   - **6-Pillar Factory Hub (`/hub`):** Full Persona CRUD (with lossless structured MCP allowlist editor), Workflow v2 Playbook Catalog, Skills/Extensions & Persona-Layer MCP audit, 6-Dimension Memory Explorer (FTS5 search over the 5 durable Git-backed dimensions & configured in-repo docs, plus demo Task entries) + Awareness Feed (1-click Acknowledge/Revert), Nodes & Plugins, and Telemetry Rollup.
 2. **Native TUI Cockpit (`crates/factory-tui`):**
    - Fast terminal overview with a 7-column semantic summary bar, selectable Runs list + **ASCII Branching Task-History DAG**, Pending Gates queue, and compact Hub summary.
    - Interactive resolution modals for all 5 gate types (requiring explicit human confirmation), **one-key Rex focus jump (`x`)** with a copyable fallback command modal, **Global Local Feedback (`f`)**, **Catppuccin Macchiato/Latte toggle (`t`)**, and standalone `--demo` mode.
@@ -112,6 +112,6 @@ To avoid lock-in to any single coding agent while still getting reliable automat
 
 ## 4. Storage & Observability Foundation
 
-- **SQLite (WAL mode + FTS5):** Embedded single-file state store on the coordinator holding projects, repositories, requirements, Workflow v2 runs, versioned Plans, Changes, per-repo PRs, stage attempts, external waits, gate decisions, FTS5 index over Git-backed 6-Dimension Orthogonal Memory + crash-safe Awareness Journal, local feedback, and raw execution telemetry.
+- **SQLite (WAL mode + FTS5):** Embedded single-file state store on the coordinator holding projects, repositories, requirements, Workflow v2 runs, versioned Plans, Changes, per-repo PRs, stage attempts, external waits, gate decisions, FTS5 index (`memory_docs`/`memory_fts`) over the 5 durable Git-backed Orthogonal Memory dimensions + configured in-repo docs, separate coordinator-local `task_memory_entries`, crash-safe Awareness Journal, local feedback, and raw execution telemetry.
 - **Artifact Store:** Content-addressed directory under the coordinator data root storing stage outputs (`discovery.md`, `plan.md`, diffs, arch-check reports, session transcripts).
 - **Retroactive Observability:** Every stage emits normalized event records (timing, model used, fallback transitions, retries, token/cost fields when available, gate wait time) from Milestone 0 onward so Session Insights, Cost Control, and AI/Agent Observability plugins work cleanly over historical runs.
