@@ -4,11 +4,11 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
 use crate::app::{
-    ActiveModal, ActiveTab, App, FEEDBACK_KINDS, FeedbackField, FeedbackModalState, GateModalKind,
-    GateModalState, ToastTone,
+    ActiveModal, ActiveTab, App, BriefFocus, FEEDBACK_KINDS, FeedbackField, FeedbackModalState,
+    GateModalKind, GateModalState, MIN_TERMINAL_COLS, MIN_TERMINAL_ROWS, ToastTone,
 };
 use crate::dag::{
     DagLineTone, active_plan_progress, focusable_attempt_for_run, resolve_run_semantic_column,
@@ -25,17 +25,46 @@ const CANONICAL_COLUMNS: [(SemanticBoardColumn, &str); 7] = [
     (SemanticBoardColumn::Done, "DONE"),
 ];
 
+/// Compute wrapped visual row count for a set of lines inside `inner_width` so scroll offsets
+/// clamp cleanly to actual rendered height (P2-3).
+fn wrapped_line_count(lines: &[Line<'_>], inner_width: u16) -> usize {
+    let w = usize::from(inner_width.max(1));
+    lines
+        .iter()
+        .map(|l| {
+            let chars = l.width();
+            chars.max(1).div_ceil(w)
+        })
+        .sum()
+}
+
+fn clamp_scroll(requested: u16, total_rows: usize, viewport_rows: u16) -> u16 {
+    let max_scroll = total_rows.saturating_sub(usize::from(viewport_rows.max(1)));
+    let max_u16 = u16::try_from(max_scroll).unwrap_or(u16::MAX);
+    requested.min(max_u16)
+}
+
+/// Compute a scroll offset that guarantees `focus_row` (0-indexed visual row) stays inside `viewport_rows` (P1-7).
+fn scroll_to_keep_visible(focus_row: usize, total_rows: usize, viewport_rows: u16) -> u16 {
+    let vp = usize::from(viewport_rows.max(1));
+    if total_rows <= vp || focus_row < vp.saturating_sub(1) {
+        return 0;
+    }
+    let desired = focus_row.saturating_sub(vp / 2);
+    let max_scroll = total_rows.saturating_sub(vp);
+    u16::try_from(desired.min(max_scroll)).unwrap_or(u16::MAX)
+}
+
 pub fn render(frame: &mut Frame, app: &App) {
     let p = app.palette();
     let area = frame.area();
 
-    // Paint clean Catppuccin crust background across entire terminal
     frame.render_widget(Block::default().style(Style::default().bg(p.crust)), area);
 
-    if area.width < 60 || area.height < 16 {
+    if area.width < MIN_TERMINAL_COLS || area.height < MIN_TERMINAL_ROWS {
         let msg = Paragraph::new(format!(
-            "Terminal too small ({}x{}). Resize to at least 60x16.",
-            area.width, area.height
+            "Terminal too small ({}x{}). Resize to at least {}x{} (interactive actions paused; press 'q' to quit).",
+            area.width, area.height, MIN_TERMINAL_COLS, MIN_TERMINAL_ROWS
         ))
         .style(Style::default().fg(p.status_yellow).bg(p.crust))
         .wrap(Wrap { trim: true });
@@ -46,7 +75,7 @@ pub fn render(frame: &mut Frame, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3), // Top header & tabs
+            Constraint::Length(3), // Top header & mode badge + tabs
             Constraint::Length(3), // 7-column semantic summary bar
             Constraint::Min(8),    // Main cockpit body
             Constraint::Length(2), // Toast + keybinding footer
@@ -74,9 +103,23 @@ pub fn render(frame: &mut Frame, app: &App) {
 }
 
 fn render_header(frame: &mut Frame, app: &App, area: Rect, p: &ThemePalette) {
-    let conn_span = if app.is_demo {
+    // P1-3: Prominent mode pill placed IMMEDIATELY after `AF` so it is NEVER clipped on 60-col terminals,
+    // clearly distinguishing Standalone Demo, Daemon --demo, Live SSE, and Live Polling.
+    let mode_span = if app.standalone_demo {
         Span::styled(
             " ● DEMO ",
+            Style::default()
+                .fg(p.accent_fg)
+                .bg(p.lavender)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if app.snapshot.demo_mode {
+        Span::styled(
+            if app.sse_connected {
+                " ● DEMO-DAEMON SSE "
+            } else {
+                " ○ DEMO-DAEMON "
+            },
             Style::default()
                 .fg(p.accent_fg)
                 .bg(p.lavender)
@@ -92,7 +135,7 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect, p: &ThemePalette) {
         )
     } else {
         Span::styled(
-            " ○ POLLING ",
+            " ○ LIVE POLL ",
             Style::default()
                 .fg(p.status_yellow)
                 .bg(p.surface0)
@@ -122,11 +165,9 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect, p: &ThemePalette) {
                 .bg(p.accent_bg)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(
-            " aifragments-factory ",
-            Style::default().fg(p.text).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("│ ", Style::default().fg(p.surface1)),
+        Span::raw(" "),
+        mode_span,
+        Span::styled(" │ ", Style::default().fg(p.surface1)),
         Span::styled(
             format!(" 1:Runs ({}) ", app.snapshot.runs.len()),
             tab_style(app.active_tab == ActiveTab::Runs),
@@ -140,7 +181,7 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect, p: &ThemePalette) {
         Span::styled(" 3:Hub ", tab_style(app.active_tab == ActiveTab::Hub)),
         Span::styled(" │ ", Style::default().fg(p.surface1)),
         Span::styled(
-            format!(" {attn} attention "),
+            format!("{attn} attention"),
             Style::default()
                 .fg(if attn > 0 {
                     p.status_yellow
@@ -149,11 +190,13 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect, p: &ThemePalette) {
                 })
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw(" "),
-        conn_span,
-        Span::raw(" "),
+        Span::raw("  "),
         Span::styled(
-            format!("[{}] {}", app.theme.label(), app.endpoint_label),
+            format!(
+                "aifragments-factory [{}] {}",
+                app.theme.label(),
+                app.endpoint_label
+            ),
             Style::default().fg(p.subtext0),
         ),
     ]);
@@ -215,9 +258,9 @@ fn render_runs_view(frame: &mut Frame, app: &App, area: Rect, p: &ThemePalette) 
         .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
         .split(area);
 
-    // Left Pane: Parallel Runs list
     let runs = app.ordered_runs();
     let selected_id = app.selected_run().map(|r| r.id.as_str());
+
     let items: Vec<ListItem> = runs
         .iter()
         .map(|run| {
@@ -304,9 +347,16 @@ fn render_runs_view(frame: &mut Frame, app: &App, area: Rect, p: &ThemePalette) 
         .border_style(Style::default().fg(p.surface1))
         .style(Style::default().bg(p.mantle));
 
-    frame.render_widget(List::new(items).block(runs_block), panes[0]);
+    // P1-6: Stateful ListState keeps selected Run scrolled into the visible viewport even at 60x16!
+    let mut list_state = ListState::default();
+    list_state.select(app.selected_run_index());
+    frame.render_stateful_widget(
+        List::new(items).block(runs_block),
+        panes[0],
+        &mut list_state,
+    );
 
-    // Right Pane: ASCII Branching Task-History DAG + Rex Handle Info
+    // Right Pane: ASCII Branching Task-History DAG
     let dag_lines = app.selected_run_dag_lines();
     let styled_lines: Vec<Line> = dag_lines
         .iter()
@@ -352,9 +402,13 @@ fn render_runs_view(frame: &mut Frame, app: &App, area: Rect, p: &ThemePalette) 
         .border_style(Style::default().fg(p.surface1))
         .style(Style::default().bg(p.base));
 
+    let dag_inner = dag_block.inner(panes[1]);
+    let total_dag_rows = wrapped_line_count(&styled_lines, dag_inner.width);
+    let clamped_dag_scroll = clamp_scroll(app.dag_scroll, total_dag_rows, dag_inner.height);
+
     let dag_widget = Paragraph::new(styled_lines)
         .block(dag_block)
-        .scroll((app.dag_scroll, 0))
+        .scroll((clamped_dag_scroll, 0))
         .wrap(Wrap { trim: false });
     frame.render_widget(dag_widget, panes[1]);
 }
@@ -430,9 +484,15 @@ fn render_gates_view(frame: &mut Frame, app: &App, area: Rect, p: &ThemePalette)
         .borders(Borders::ALL)
         .border_style(Style::default().fg(p.surface1))
         .style(Style::default().bg(p.mantle));
-    frame.render_widget(List::new(items).block(list_block), panes[0]);
+    // P1-6: Stateful ListState keeps selected Gate scrolled into view!
+    let mut gate_list_state = ListState::default();
+    gate_list_state.select(app.selected_gate_index());
+    frame.render_stateful_widget(
+        List::new(items).block(list_block),
+        panes[0],
+        &mut gate_list_state,
+    );
 
-    // Gate Preview pane
     let mut detail_lines = Vec::new();
     if let Some(gate) = app.selected_gate() {
         detail_lines.push(Line::from(Span::styled(
@@ -468,6 +528,7 @@ fn render_gates_view(frame: &mut Frame, app: &App, area: Rect, p: &ThemePalette)
                 title,
                 goal,
                 chunks,
+                summary_questions,
                 ..
             } => {
                 detail_lines.push(Line::from(Span::styled(
@@ -478,10 +539,18 @@ fn render_gates_view(frame: &mut Frame, app: &App, area: Rect, p: &ThemePalette)
                     format!("Goal: {goal}"),
                     Style::default().fg(p.subtext1),
                 )));
+                let q_count: usize = chunks.iter().map(|c| c.questions.len()).sum::<usize>()
+                    + summary_questions.len();
                 for (i, c) in chunks.iter().enumerate() {
                     detail_lines.push(Line::from(Span::styled(
                         format!("{}. {} — {}", i + 1, c.title, c.main_point),
                         Style::default().fg(p.text),
+                    )));
+                }
+                if q_count > 0 {
+                    detail_lines.push(Line::from(Span::styled(
+                        format!("Structured Brief questions: {q_count} (interactive in modal)"),
+                        Style::default().fg(p.teal),
                     )));
                 }
             }
@@ -579,7 +648,6 @@ fn render_gates_view(frame: &mut Frame, app: &App, area: Rect, p: &ThemePalette)
 fn render_hub_view(frame: &mut Frame, app: &App, area: Rect, p: &ThemePalette) {
     let mut lines: Vec<Line> = Vec::new();
 
-    // Personas
     lines.push(Line::from(Span::styled(
         format!("PERSONAS ({})", app.snapshot.personas.len()),
         Style::default().fg(p.lavender).add_modifier(Modifier::BOLD),
@@ -608,7 +676,6 @@ fn render_hub_view(frame: &mut Frame, app: &App, area: Rect, p: &ThemePalette) {
     }
     lines.push(Line::raw(""));
 
-    // 6-Dimension Memory + Awareness Feed
     let unacked = app.unacked_awareness_count();
     lines.push(Line::from(Span::styled(
         format!(
@@ -636,7 +703,6 @@ fn render_hub_view(frame: &mut Frame, app: &App, area: Rect, p: &ThemePalette) {
     }
     lines.push(Line::raw(""));
 
-    // Nodes & Plugins
     lines.push(Line::from(Span::styled(
         format!(
             "NODES ({}) & PLUGINS ({})",
@@ -698,7 +764,6 @@ fn render_hub_view(frame: &mut Frame, app: &App, area: Rect, p: &ThemePalette) {
     }
     lines.push(Line::raw(""));
 
-    // Telemetry Rollup
     let total_cost: f64 = app
         .snapshot
         .telemetry_summaries
@@ -746,10 +811,14 @@ fn render_hub_view(frame: &mut Frame, app: &App, area: Rect, p: &ThemePalette) {
         .borders(Borders::ALL)
         .border_style(Style::default().fg(p.surface1))
         .style(Style::default().bg(p.base));
+    let inner = block.inner(area);
+    let total_rows = wrapped_line_count(&lines, inner.width);
+    let clamped_scroll = clamp_scroll(app.hub_scroll, total_rows, inner.height);
+
     frame.render_widget(
         Paragraph::new(lines)
             .block(block)
-            .scroll((app.hub_scroll, 0))
+            .scroll((clamped_scroll, 0))
             .wrap(Wrap { trim: false }),
         area,
     );
@@ -871,24 +940,55 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
         .split(vert[1])[1]
 }
 
+/// P1-7: Gate modal uses a pinned header + auto-scrolled body keeping the active control visible + pinned action bar!
 fn render_gate_modal(frame: &mut Frame, gm: &GateModalState, area: Rect, p: &ThemePalette) {
-    let popup = centered_rect(76, 72, area);
+    let popup = centered_rect(80, 78, area);
     frame.render_widget(Clear, popup);
 
-    let mut lines: Vec<Line> = Vec::new();
-    lines.push(Line::from(Span::styled(
+    let outer_block = Block::default()
+        .title(Span::styled(
+            " Resolve Interactive Gate ",
+            Style::default()
+                .fg(p.status_yellow)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(p.status_yellow))
+        .style(Style::default().bg(p.mantle));
+    let inner = outer_block.inner(popup);
+    frame.render_widget(outer_block, popup);
+
+    let header_h = if gm.error.is_some() { 2 } else { 1 };
+    let modal_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(header_h),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    // Pinned Header
+    let mut header_lines = vec![Line::from(Span::styled(
         format!("Gate `{}` · Run `{}`", gm.gate_id, gm.run_id),
         Style::default().fg(p.subtext0),
-    )));
+    ))];
     if let Some(ref err) = gm.error {
-        lines.push(Line::from(Span::styled(
+        header_lines.push(Line::from(Span::styled(
             format!("Error: {err}"),
             Style::default()
                 .fg(p.status_red)
                 .add_modifier(Modifier::BOLD),
         )));
     }
-    lines.push(Line::raw(""));
+    frame.render_widget(
+        Paragraph::new(header_lines).style(Style::default().bg(p.mantle)),
+        modal_rows[0],
+    );
+
+    // Scrollable Body tracking active control line
+    let mut body: Vec<Line> = Vec::new();
+    let mut focus_line_idx: usize = 0;
 
     match &gm.kind {
         GateModalKind::StageApproval {
@@ -897,38 +997,46 @@ fn render_gate_modal(frame: &mut Frame, gm: &GateModalState, area: Rect, p: &The
             note,
             editing_note,
         } => {
-            lines.push(Line::from(Span::styled(
+            body.push(Line::from(Span::styled(
                 format!("Stage Approval: {stage_id}"),
                 Style::default().fg(p.text).add_modifier(Modifier::BOLD),
             )));
-            lines.push(Line::from(vec![
-                Span::raw("Decision (a/r/Space): "),
+            if !*editing_note {
+                focus_line_idx = body.len();
+            }
+            let approve_sel = *approved == Some(true);
+            let revise_sel = *approved == Some(false);
+            body.push(Line::from(vec![
+                Span::raw("Decision ('a' approve / 'r' revise): "),
                 Span::styled(
-                    if *approved {
-                        " [APPROVE] "
+                    if approve_sel {
+                        " [● APPROVE] "
                     } else {
-                        "  APPROVE  "
+                        "  ○ APPROVE  "
                     },
                     Style::default()
-                        .fg(if *approved { p.accent_fg } else { p.subtext0 })
-                        .bg(if *approved { p.status_green } else { p.mantle })
+                        .fg(if approve_sel { p.accent_fg } else { p.subtext0 })
+                        .bg(if approve_sel { p.status_green } else { p.base })
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw("  "),
                 Span::styled(
-                    if !*approved {
-                        " [REVISE] "
+                    if revise_sel {
+                        " [● REVISE] "
                     } else {
-                        "  REVISE  "
+                        "  ○ REVISE  "
                     },
                     Style::default()
-                        .fg(if !*approved { p.accent_fg } else { p.subtext0 })
-                        .bg(if !*approved { p.status_red } else { p.mantle })
+                        .fg(if revise_sel { p.accent_fg } else { p.subtext0 })
+                        .bg(if revise_sel { p.status_red } else { p.base })
                         .add_modifier(Modifier::BOLD),
                 ),
             ]));
-            lines.push(Line::raw(""));
-            lines.push(Line::from(Span::styled(
+            body.push(Line::raw(""));
+            if *editing_note {
+                focus_line_idx = body.len();
+            }
+            body.push(Line::from(Span::styled(
                 format!(
                     "Note{}: {}",
                     if *editing_note {
@@ -949,41 +1057,60 @@ fn render_gate_modal(frame: &mut Frame, gm: &GateModalState, area: Rect, p: &The
             stage_label,
             prompt,
             transitions,
+            cursor,
             selected_idx,
             note,
             editing_note,
             ..
         } => {
-            lines.push(Line::from(Span::styled(
+            body.push(Line::from(Span::styled(
                 stage_label.clone(),
                 Style::default().fg(p.text).add_modifier(Modifier::BOLD),
             )));
             if let Some(pr) = prompt {
-                lines.push(Line::from(Span::styled(
+                body.push(Line::from(Span::styled(
                     pr.clone(),
                     Style::default().fg(p.subtext1),
                 )));
             }
-            lines.push(Line::raw(""));
-            lines.push(Line::from(Span::styled(
-                "Select Transition (↑/↓ or ←/→):",
+            body.push(Line::raw(""));
+            body.push(Line::from(Span::styled(
+                "Select Transition (↑/↓ move · Space confirm selection):",
                 Style::default().fg(p.lavender).add_modifier(Modifier::BOLD),
             )));
             for (idx, tr) in transitions.iter().enumerate() {
-                let sel = idx == *selected_idx;
-                lines.push(Line::from(Span::styled(
-                    format!("  {} {}", if sel { "●" } else { "○" }, tr),
+                let is_cur = !*editing_note && idx == *cursor;
+                let is_sel = *selected_idx == Some(idx);
+                if is_cur {
+                    focus_line_idx = body.len();
+                }
+                body.push(Line::from(Span::styled(
+                    format!(
+                        "{} {} {}",
+                        if is_cur { "▶" } else { " " },
+                        if is_sel { "(●)" } else { "( )" },
+                        tr
+                    ),
                     Style::default()
-                        .fg(if sel { p.status_green } else { p.subtext1 })
-                        .add_modifier(if sel {
+                        .fg(if is_sel {
+                            p.status_green
+                        } else if is_cur {
+                            p.lavender
+                        } else {
+                            p.subtext1
+                        })
+                        .add_modifier(if is_sel || is_cur {
                             Modifier::BOLD
                         } else {
                             Modifier::empty()
                         }),
                 )));
             }
-            lines.push(Line::raw(""));
-            lines.push(Line::from(Span::styled(
+            body.push(Line::raw(""));
+            if *editing_note {
+                focus_line_idx = body.len();
+            }
+            body.push(Line::from(Span::styled(
                 format!(
                     "Optional Note{}: {}",
                     if *editing_note {
@@ -1006,19 +1133,22 @@ fn render_gate_modal(frame: &mut Frame, gm: &GateModalState, area: Rect, p: &The
             editing_custom,
         } => {
             if let Some(q) = questions.get(*active_q) {
-                lines.push(Line::from(Span::styled(
+                body.push(Line::from(Span::styled(
                     format!(
-                        "Question {}/{}: {}",
+                        "Question {}/{}: {}  (Space select · Tab custom/next Q)",
                         active_q + 1,
                         questions.len(),
                         q.question.question
                     ),
                     Style::default().fg(p.text).add_modifier(Modifier::BOLD),
                 )));
-                lines.push(Line::raw(""));
+                body.push(Line::raw(""));
                 for (i, opt) in q.question.options.iter().enumerate() {
                     let is_cur = !*editing_custom && i == q.cursor;
                     let is_sel = q.selected.contains(&i);
+                    if is_cur {
+                        focus_line_idx = body.len();
+                    }
                     let box_char = if q.question.multi_select {
                         if is_sel { "[x]" } else { "[ ]" }
                     } else if is_sel {
@@ -1027,7 +1157,7 @@ fn render_gate_modal(frame: &mut Frame, gm: &GateModalState, area: Rect, p: &The
                         "( )"
                     };
                     let rec = if opt.recommended { " ★" } else { "" };
-                    lines.push(Line::from(Span::styled(
+                    body.push(Line::from(Span::styled(
                         format!(
                             "{} {} {}{rec}",
                             if is_cur { "▶" } else { " " },
@@ -1035,22 +1165,31 @@ fn render_gate_modal(frame: &mut Frame, gm: &GateModalState, area: Rect, p: &The
                             opt.label
                         ),
                         Style::default()
-                            .fg(if is_cur { p.lavender } else { p.text })
-                            .add_modifier(if is_sel {
+                            .fg(if is_sel {
+                                p.status_green
+                            } else if is_cur {
+                                p.lavender
+                            } else {
+                                p.text
+                            })
+                            .add_modifier(if is_sel || is_cur {
                                 Modifier::BOLD
                             } else {
                                 Modifier::empty()
                             }),
                     )));
                 }
-                lines.push(Line::raw(""));
-                lines.push(Line::from(Span::styled(
+                body.push(Line::raw(""));
+                if *editing_custom {
+                    focus_line_idx = body.len();
+                }
+                body.push(Line::from(Span::styled(
                     format!(
                         "Custom Answer{}: {}",
                         if *editing_custom {
                             " [typing]"
                         } else {
-                            " (Tab to edit/next Q)"
+                            " (Tab to edit)"
                         },
                         q.custom
                     ),
@@ -1066,37 +1205,119 @@ fn render_gate_modal(frame: &mut Frame, gm: &GateModalState, area: Rect, p: &The
             title,
             goal,
             chunk_lines,
-            scroll,
+            chunk_scroll,
+            questions,
+            focus,
             notes,
-            editing_notes,
         } => {
-            lines.push(Line::from(Span::styled(
+            body.push(Line::from(Span::styled(
                 title.clone(),
                 Style::default().fg(p.text).add_modifier(Modifier::BOLD),
             )));
-            lines.push(Line::from(Span::styled(
+            body.push(Line::from(Span::styled(
                 format!("Goal: {goal}"),
                 Style::default().fg(p.subtext1),
             )));
-            lines.push(Line::raw(""));
-            for cl in chunk_lines.iter().skip(*scroll as usize).take(10) {
-                lines.push(Line::from(Span::styled(
+            body.push(Line::raw(""));
+            if *focus == BriefFocus::Chunks {
+                focus_line_idx = body.len();
+            }
+            let max_chunk_preview = usize::from((modal_rows[1].height / 2).max(3));
+            for cl in chunk_lines
+                .iter()
+                .skip(usize::from(*chunk_scroll))
+                .take(max_chunk_preview)
+            {
+                body.push(Line::from(Span::styled(
                     cl.clone(),
                     Style::default().fg(p.subtext1),
                 )));
             }
-            lines.push(Line::raw(""));
-            lines.push(Line::from(Span::styled(
+            // P0-2: Render ALL structured Brief chunk & summary questions interactively!
+            if !questions.is_empty() {
+                body.push(Line::raw(""));
+                body.push(Line::from(Span::styled(
+                    format!(
+                        "Structured Questions ({} — Tab cycle · Space select):",
+                        questions.len()
+                    ),
+                    Style::default().fg(p.teal).add_modifier(Modifier::BOLD),
+                )));
+                for (q_idx, q) in questions.iter().enumerate() {
+                    let opts_focused = *focus == BriefFocus::QuestionOptions(q_idx);
+                    let custom_focused = *focus == BriefFocus::QuestionCustom(q_idx);
+                    body.push(Line::from(Span::styled(
+                        format!("Q{}: {}", q_idx + 1, q.question.question),
+                        Style::default()
+                            .fg(if opts_focused || custom_focused {
+                                p.lavender
+                            } else {
+                                p.text
+                            })
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                    for (o_idx, opt) in q.question.options.iter().enumerate() {
+                        let is_cur = opts_focused && o_idx == q.cursor;
+                        let is_sel = q.selected.contains(&o_idx);
+                        if is_cur {
+                            focus_line_idx = body.len();
+                        }
+                        let box_char = if q.question.multi_select {
+                            if is_sel { "[x]" } else { "[ ]" }
+                        } else if is_sel {
+                            "(●)"
+                        } else {
+                            "( )"
+                        };
+                        let rec = if opt.recommended { " ★" } else { "" };
+                        body.push(Line::from(Span::styled(
+                            format!(
+                                "  {} {} {}{rec}",
+                                if is_cur { "▶" } else { " " },
+                                box_char,
+                                opt.label
+                            ),
+                            Style::default().fg(if is_sel {
+                                p.status_green
+                            } else if is_cur {
+                                p.lavender
+                            } else {
+                                p.subtext1
+                            }),
+                        )));
+                    }
+                    if custom_focused {
+                        focus_line_idx = body.len();
+                    }
+                    body.push(Line::from(Span::styled(
+                        format!(
+                            "  Custom{}: {}",
+                            if custom_focused { " [typing]" } else { "" },
+                            q.custom
+                        ),
+                        Style::default().fg(if custom_focused {
+                            p.lavender
+                        } else {
+                            p.subtext0
+                        }),
+                    )));
+                }
+            }
+            body.push(Line::raw(""));
+            if *focus == BriefFocus::Notes {
+                focus_line_idx = body.len();
+            }
+            body.push(Line::from(Span::styled(
                 format!(
                     "Notes{}: {}",
-                    if *editing_notes {
+                    if *focus == BriefFocus::Notes {
                         " [typing]"
                     } else {
                         " (Tab to edit)"
                     },
                     notes
                 ),
-                Style::default().fg(if *editing_notes {
+                Style::default().fg(if *focus == BriefFocus::Notes {
                     p.lavender
                 } else {
                     p.subtext1
@@ -1110,36 +1331,49 @@ fn render_gate_modal(frame: &mut Frame, gm: &GateModalState, area: Rect, p: &The
             draft,
             editing_custom,
         } => {
-            lines.push(Line::from(Span::styled(
+            body.push(Line::from(Span::styled(
                 format!("Grill Round #{round}: {topic} ({prior_count} prior decision(s))"),
                 Style::default().fg(p.peach).add_modifier(Modifier::BOLD),
             )));
-            lines.push(Line::from(Span::styled(
+            body.push(Line::from(Span::styled(
                 draft.question.question.clone(),
                 Style::default().fg(p.text).add_modifier(Modifier::BOLD),
             )));
-            lines.push(Line::raw(""));
+            body.push(Line::raw(""));
             for (i, opt) in draft.question.options.iter().enumerate() {
                 let is_cur = !*editing_custom && i == draft.cursor;
                 let is_sel = draft.selected.contains(&i);
-                lines.push(Line::from(Span::styled(
+                if is_cur {
+                    focus_line_idx = body.len();
+                }
+                let rec = if opt.recommended { " ★" } else { "" };
+                body.push(Line::from(Span::styled(
                     format!(
-                        "{} {} {}",
+                        "{} {} {}{rec}",
                         if is_cur { "▶" } else { " " },
                         if is_sel { "(●)" } else { "( )" },
                         opt.label
                     ),
                     Style::default()
-                        .fg(if is_cur { p.lavender } else { p.text })
-                        .add_modifier(if is_sel {
+                        .fg(if is_sel {
+                            p.status_green
+                        } else if is_cur {
+                            p.lavender
+                        } else {
+                            p.text
+                        })
+                        .add_modifier(if is_sel || is_cur {
                             Modifier::BOLD
                         } else {
                             Modifier::empty()
                         }),
                 )));
             }
-            lines.push(Line::raw(""));
-            lines.push(Line::from(Span::styled(
+            body.push(Line::raw(""));
+            if *editing_custom {
+                focus_line_idx = body.len();
+            }
+            body.push(Line::from(Span::styled(
                 format!(
                     "Custom Answer{}: {}",
                     if *editing_custom {
@@ -1158,34 +1392,55 @@ fn render_gate_modal(frame: &mut Frame, gm: &GateModalState, area: Rect, p: &The
         }
     }
 
-    lines.push(Line::raw(""));
-    lines.push(Line::from(Span::styled(
-        "Enter: Submit Gate Decision   ·   Tab: Switch Field   ·   Esc: Cancel",
-        Style::default().fg(p.status_yellow),
-    )));
+    let body_rows_before_focus =
+        wrapped_line_count(&body[..focus_line_idx.min(body.len())], modal_rows[1].width);
+    let total_body_rows = wrapped_line_count(&body, modal_rows[1].width);
+    let body_scroll = scroll_to_keep_visible(
+        body_rows_before_focus,
+        total_body_rows,
+        modal_rows[1].height,
+    );
 
-    let block = Block::default()
-        .title(Span::styled(
-            " Resolve Interactive Gate ",
+    frame.render_widget(
+        Paragraph::new(body)
+            .style(Style::default().bg(p.mantle))
+            .scroll((body_scroll, 0))
+            .wrap(Wrap { trim: false }),
+        modal_rows[1],
+    );
+
+    // Pinned Footer Action Bar (never clipped!)
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "Space: Select  ·  Tab: Next Field  ·  Enter: Submit  ·  Esc: Cancel",
             Style::default()
                 .fg(p.status_yellow)
                 .add_modifier(Modifier::BOLD),
-        ))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(p.status_yellow))
-        .style(Style::default().bg(p.mantle));
-
-    frame.render_widget(
-        Paragraph::new(lines)
-            .block(block)
-            .wrap(Wrap { trim: false }),
-        popup,
+        )))
+        .style(Style::default().bg(p.surface0)),
+        modal_rows[2],
     );
 }
 
 fn render_feedback_modal(frame: &mut Frame, fb: &FeedbackModalState, area: Rect, p: &ThemePalette) {
-    let popup = centered_rect(68, 56, area);
+    let popup = centered_rect(72, 60, area);
     frame.render_widget(Clear, popup);
+
+    let outer = Block::default()
+        .title(Span::styled(
+            " Global Local Feedback (SQLite feedback_items) ",
+            Style::default().fg(p.peach).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(p.peach))
+        .style(Style::default().bg(p.mantle));
+    let inner = outer.inner(popup);
+    frame.render_widget(outer, popup);
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(1)])
+        .split(inner);
 
     let kind_spans: Vec<Span> = FEEDBACK_KINDS
         .iter()
@@ -1209,9 +1464,10 @@ fn render_feedback_modal(frame: &mut Frame, fb: &FeedbackModalState, area: Rect,
 
     let mut lines = vec![Line::from(Span::styled(
         format!(
-            "Context: route={} · run={}",
+            "Context: route={} · run={} · stage={}",
             fb.route,
-            fb.run_id.as_deref().unwrap_or("none")
+            fb.run_id.as_deref().unwrap_or("none"),
+            fb.stage_id.as_deref().unwrap_or("none")
         ),
         Style::default().fg(p.subtext0),
     ))];
@@ -1274,31 +1530,25 @@ fn render_feedback_modal(frame: &mut Frame, fb: &FeedbackModalState, area: Rect,
             p.subtext1
         }),
     )));
-    lines.push(Line::raw(""));
-    lines.push(Line::from(Span::styled(
-        "Tab: Next Field   ·   Enter: Save Local Feedback   ·   Esc: Cancel",
-        Style::default().fg(p.peach),
-    )));
-
-    let block = Block::default()
-        .title(Span::styled(
-            " Global Local Feedback (SQLite feedback_items) ",
-            Style::default().fg(p.peach).add_modifier(Modifier::BOLD),
-        ))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(p.peach))
-        .style(Style::default().bg(p.mantle));
 
     frame.render_widget(
         Paragraph::new(lines)
-            .block(block)
+            .style(Style::default().bg(p.mantle))
             .wrap(Wrap { trim: false }),
-        popup,
+        rows[0],
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "Tab: Next Field  ·  Enter: Save Local Feedback  ·  Esc: Cancel",
+            Style::default().fg(p.peach).add_modifier(Modifier::BOLD),
+        )))
+        .style(Style::default().bg(p.surface0)),
+        rows[1],
     );
 }
 
 fn render_help_modal(frame: &mut Frame, area: Rect, p: &ThemePalette) {
-    let popup = centered_rect(64, 58, area);
+    let popup = centered_rect(68, 62, area);
     frame.render_widget(Clear, popup);
 
     let lines = vec![
@@ -1320,7 +1570,7 @@ fn render_help_modal(frame: &mut Frame, area: Rect, p: &ThemePalette) {
             Style::default().fg(p.subtext1),
         )),
         Line::from(Span::styled(
-            "  g / Enter        Open Interactive Gate Resolution Modal",
+            "  g / Enter        Open Interactive Gate Modal (selected run on Runs tab)",
             Style::default().fg(p.status_yellow),
         )),
         Line::from(Span::styled(
@@ -1393,8 +1643,7 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
-/// Export a rendered Ratatui `Buffer` to a crisp self-contained SVG terminal screenshot
-/// (used for deterministic visual-proof rendering without a live TTY).
+/// Export a rendered Ratatui `Buffer` to a crisp self-contained SVG terminal screenshot.
 pub fn buffer_to_svg(buf: &Buffer, palette: ThemePalette) -> String {
     let cols = buf.area.width as usize;
     let rows = buf.area.height as usize;
@@ -1419,7 +1668,6 @@ pub fn buffer_to_svg(buf: &Buffer, palette: ThemePalette) -> String {
 
     for y in 0..rows {
         let py = pad_y + y as f64 * cell_h;
-        // Background runs
         let mut x = 0;
         while x < cols {
             let cell = &buf[(x as u16, y as u16)];
@@ -1436,7 +1684,6 @@ pub fn buffer_to_svg(buf: &Buffer, palette: ThemePalette) -> String {
                 ));
             }
         }
-        // Foreground text runs
         let mut x = 0;
         while x < cols {
             let cell = &buf[(x as u16, y as u16)];

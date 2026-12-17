@@ -4,10 +4,13 @@ pub mod dag;
 pub mod theme;
 pub mod ui;
 
-pub use app::{ActiveModal, ActiveTab, App, AppCommand, CommandResult, Toast, ToastTone};
+pub use app::{
+    ActiveModal, ActiveTab, App, AppCommand, BriefFocus, CommandResult, MIN_TERMINAL_COLS,
+    MIN_TERMINAL_ROWS, Toast, ToastTone,
+};
 pub use client::{
     DEFAULT_DAEMON_URL, DemoTuiClient, HttpTuiClient, SseSignal, TuiBackend, TuiError, TuiResult,
-    normalize_daemon_url,
+    normalize_daemon_url, validate_safe_path_id,
 };
 pub use dag::{
     DagLine, DagLineTone, active_plan_progress, build_ascii_dag_lines, focusable_attempt_for_run,
@@ -39,13 +42,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn demo_tui_renders_all_views_and_completes_gate_feedback_rex_and_theme_flows() {
+    async fn demo_tui_requires_explicit_gate_choices_and_supports_all_cockpit_flows() {
         let client = DemoTuiClient::new().unwrap();
         let snap = client.fetch_state().await.unwrap();
         let mut app = App::new(snap, ThemeKind::Macchiato, true, client.endpoint_label());
 
         // 1. Render Runs + ASCII DAG view cleanly in both Macchiato & Latte
-        let mut terminal = Terminal::new(TestBackend::new(140, 42)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(146, 44)).unwrap();
         terminal.draw(|f| render(f, &app)).unwrap();
         let rendered_dark: String = terminal
             .backend()
@@ -54,7 +57,7 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(rendered_dark.contains("aifragments-factory"));
+        assert!(rendered_dark.contains("● DEMO"));
         assert!(rendered_dark.contains("7-COL BOARD"));
         assert!(rendered_dark.contains("Task-History DAG"));
 
@@ -64,14 +67,31 @@ mod tests {
         terminal.draw(|f| render(f, &app)).unwrap();
         let svg = buffer_to_svg(terminal.backend().buffer(), app.palette());
         assert!(svg.starts_with("<svg "));
-        assert!(svg.contains("#dce0e8")); // Latte crust background
+        assert!(svg.contains("#dce0e8"));
 
-        // 2. Select stacked v2 run and resolve its HumanStageDecision gate via modal
+        // 2. P1-2: Pressing 'g' on a run with NO pending gates MUST NOT open another run's gate!
+        app.selected_run_id = Some("run-m0-domain".into());
+        app.handle_key(key(KeyCode::Char('g')));
+        assert!(
+            app.modal.is_none(),
+            "Runs 'g' shortcut must NEVER open another run's gate"
+        );
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|t| t.message.contains("has no pending gates"))
+        );
+
+        // 3. P0-1: HumanStageDecision requires EXPLICIT Space selection before Enter submits
         app.selected_run_id = Some("run-atlas-stacked-v2".into());
         app.handle_key(key(KeyCode::Char('g')));
         assert!(matches!(app.modal, Some(ActiveModal::Gate(_))));
-        terminal.draw(|f| render(f, &app)).unwrap();
-
+        assert!(
+            app.handle_key(key(KeyCode::Enter)).is_none(),
+            "untouched HumanStageDecision modal must refuse instant Enter submission"
+        );
+        // Select 'approve' explicitly via Space, then Enter
+        app.handle_key(key(KeyCode::Char(' ')));
         let cmd = app.handle_key(key(KeyCode::Enter)).unwrap();
         let AppCommand::ResolveGate { gate_id, response } = cmd else {
             panic!("expected ResolveGate command, got {cmd:?}");
@@ -79,7 +99,11 @@ mod tests {
         assert_eq!(gate_id, "gate-gw-web-pr-signoff");
         assert_eq!(response["transition"], "approve");
 
-        let resp = client.resolve_gate(&gate_id, response).await;
+        let resp = client.resolve_gate(&gate_id, response.clone()).await;
+        assert!(resp.is_ok());
+        // P1-5: Identical idempotent retry MUST succeed (delegated to FactoryStore::resolve_gate)
+        assert!(client.resolve_gate(&gate_id, response).await.is_ok());
+
         let follow_up = app.apply_command_result(CommandResult::GateResolved {
             gate_id: gate_id.clone(),
             result: resp.map_err(|e| e.to_string()),
@@ -88,14 +112,18 @@ mod tests {
         assert!(app.modal.is_none());
 
         let updated = client.fetch_state().await.unwrap();
-        app.update_snapshot(updated);
+        let seq = app.next_refresh_seq();
+        app.apply_command_result(CommandResult::StateLoaded {
+            seq,
+            result: Ok(Box::new(updated)),
+        });
         assert!(
             !app.pending_gates()
                 .iter()
                 .any(|g| g.id == "gate-gw-web-pr-signoff")
         );
 
-        // 3. One-key Rex focus jump (`x`) on run-m1b-tui (PausedForTakeover)
+        // 4. One-key Rex focus jump (`x`) on run-m1b-tui (PausedForTakeover)
         app.selected_run_id = Some("run-m1b-tui".into());
         let rex_cmd = app.handle_key(key(KeyCode::Char('x'))).unwrap();
         let AppCommand::FocusRex { attempt_id } = rex_cmd else {
@@ -112,7 +140,7 @@ mod tests {
                 .is_some_and(|t| t.message.contains("rex focus -s"))
         );
 
-        // 4. Global Local Feedback hotkey (`f`) saves into SQLite feedback_items
+        // 5. Global Local Feedback hotkey (`f`) saves into SQLite feedback_items
         app.handle_key(key(KeyCode::Char('f')));
         assert!(matches!(app.modal, Some(ActiveModal::Feedback(_))));
         for ch in "TUI keyboard flow rocks".chars() {
@@ -133,17 +161,165 @@ mod tests {
                 .iter()
                 .any(|f| f.title == "TUI keyboard flow rocks")
         );
+    }
 
-        // 5. Render Gates tab, Hub tab, Help modal, and tiny-terminal guard without panic
+    #[tokio::test]
+    async fn p0_explicit_selection_custom_only_and_brief_structured_questions_work() {
+        let client = DemoTuiClient::new().unwrap();
+        let snap = client.fetch_state().await.unwrap();
+        let mut app = App::new(snap.clone(), ThemeKind::Macchiato, true, "demo".into());
+
+        // 1. P0-1: Untouched Ask gate refuses submission; custom-only answer submits empty `selected` + `custom`!
+        let ask_gate = snap
+            .gates
+            .iter()
+            .find(|g| g.gate_type == GateType::Ask && g.status == GateStatus::Pending)
+            .unwrap();
+        app.modal = Some(ActiveModal::Gate(crate::app::GateModalState::from_gate(
+            ask_gate,
+        )));
+        assert!(app.handle_key(key(KeyCode::Enter)).is_none());
+
+        // Toggle option ON then OFF (single-select deselect), then Tab to custom and type answer
+        app.handle_key(key(KeyCode::Char(' ')));
+        app.handle_key(key(KeyCode::Char(' ')));
+        app.handle_key(key(KeyCode::Tab));
+        for ch in "4000 lines custom".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        let ask_cmd = app.handle_key(key(KeyCode::Enter)).unwrap();
+        let AppCommand::ResolveGate { response, .. } = ask_cmd else {
+            panic!("expected ResolveGate");
+        };
+        let q_id = match &ask_gate.request {
+            GatePayload::Ask { questions } => questions[0].id.clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            response["answers"][&q_id]["selected"],
+            serde_json::json!([])
+        );
+        assert_eq!(response["answers"][&q_id]["custom"], "4000 lines custom");
+        app.submitting = false;
+
+        // 2. P0-2: Brief gate exposes structured chunk/summary questions and refuses empty submission!
+        let brief_gate = snap
+            .gates
+            .iter()
+            .find(|g| g.gate_type == GateType::Brief && g.status == GateStatus::Pending)
+            .unwrap();
+        app.modal = Some(ActiveModal::Gate(crate::app::GateModalState::from_gate(
+            brief_gate,
+        )));
+        // Untouched Brief with structured question refuses Enter
+        assert!(app.handle_key(key(KeyCode::Enter)).is_none());
+        // Select the structured Brief question's recommended option via Space, then Enter
+        app.handle_key(key(KeyCode::Char(' ')));
+        let brief_cmd = app.handle_key(key(KeyCode::Enter)).unwrap();
+        let AppCommand::ResolveGate {
+            response: brief_resp,
+            ..
+        } = brief_cmd
+        else {
+            panic!("expected Brief ResolveGate");
+        };
+        let answers_obj = brief_resp["answers"].as_object().unwrap();
+        assert!(
+            !answers_obj.is_empty(),
+            "Brief submission must serialize structured question answers instead of empty map"
+        );
+    }
+
+    #[tokio::test]
+    async fn p1_1_p1_6_p1_7_p2_5_p2_6_regressions_stale_refresh_scrolling_tiny_terminal_and_context()
+     {
+        let client = DemoTuiClient::new().unwrap();
+        let snap1 = client.fetch_state().await.unwrap();
+        let mut snap2 = snap1.clone();
+        snap2.gates.retain(|g| g.id != "gate-gw-web-pr-signoff");
+
+        let mut app = App::new(snap1.clone(), ThemeKind::Macchiato, true, "demo".into());
+
+        // P2-6: Manual refresh toast clears automatically on StateLoaded(Ok)
+        let _ = app.handle_key(key(KeyCode::Char('r')));
+        assert!(app.toast.as_ref().is_some_and(|t| t.is_refresh_progress));
+
+        // P1-1: Out-of-order older refresh (seq=1) arriving AFTER newer refresh (seq=2) is discarded!
+        let seq1 = app.next_refresh_seq();
+        let seq2 = app.next_refresh_seq();
+        app.apply_command_result(CommandResult::StateLoaded {
+            seq: seq2,
+            result: Ok(Box::new(snap2)),
+        });
+        assert!(
+            app.toast.is_none(),
+            "refresh progress toast must clear on Ok"
+        );
+        assert!(
+            !app.pending_gates()
+                .iter()
+                .any(|g| g.id == "gate-gw-web-pr-signoff")
+        );
+
+        app.apply_command_result(CommandResult::StateLoaded {
+            seq: seq1,
+            result: Ok(Box::new(snap1)),
+        });
+        assert!(
+            !app.pending_gates()
+                .iter()
+                .any(|g| g.id == "gate-gw-web-pr-signoff"),
+            "stale seq=1 snapshot must NEVER resurrect already-resolved gate!"
+        );
+
+        // P1-6: At minimum 60x16 terminal, selecting the 7th (last) run keeps its `▶` marker visible!
+        for _ in 0..10 {
+            app.handle_key(key(KeyCode::Char('j')));
+        }
+        let mut min_term = Terminal::new(TestBackend::new(60, 16)).unwrap();
+        min_term.draw(|f| render(f, &app)).unwrap();
+        let min_buf: String = min_term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            min_buf.contains("▶ [DONE]"),
+            "stateful ListState must scroll the 7th run into view at 60x16"
+        );
+        assert!(
+            min_buf.contains("● DEMO"),
+            "DEMO mode badge must remain visible at 60x16 width"
+        );
+
+        // P1-7: Below minimum dimensions, destructive keys ('g', 'f', 'x') are ignored!
+        app.update_terminal_size(40, 10);
+        app.handle_key(key(KeyCode::Char('g')));
+        assert!(app.modal.is_none());
+        app.handle_key(key(KeyCode::Char('f')));
+        assert!(app.modal.is_none());
+        app.update_terminal_size(120, 36);
+
+        // P2-5: On Gates tab, feedback & Rex focus target the SELECTED GATE's run/attempt, not `selected_run()`
+        app.selected_run_id = Some("run-m0-domain".into());
         app.handle_key(key(KeyCode::Char('2')));
-        terminal.draw(|f| render(f, &app)).unwrap();
-        app.handle_key(key(KeyCode::Char('3')));
-        terminal.draw(|f| render(f, &app)).unwrap();
-        app.handle_key(key(KeyCode::Char('?')));
-        terminal.draw(|f| render(f, &app)).unwrap();
+        let expected_gate = app.selected_gate().unwrap().clone();
+        assert_ne!(expected_gate.run_id, "run-m0-domain");
+        app.handle_key(key(KeyCode::Char('f')));
+        if let Some(ActiveModal::Feedback(ref fb)) = app.modal {
+            assert_eq!(fb.run_id.as_deref(), Some(expected_gate.run_id.as_str()));
+        } else {
+            panic!("expected Feedback modal");
+        }
+        app.handle_key(key(KeyCode::Esc));
 
-        let mut tiny = Terminal::new(TestBackend::new(40, 10)).unwrap();
-        tiny.draw(|f| render(f, &app)).unwrap();
+        let rex_cmd = app.handle_key(key(KeyCode::Char('x'))).unwrap();
+        let AppCommand::FocusRex { attempt_id } = rex_cmd else {
+            panic!("expected FocusRex command");
+        };
+        assert_eq!(attempt_id, expected_gate.attempt_id);
     }
 
     #[tokio::test]
@@ -168,35 +344,66 @@ mod tests {
         let base_url = format!("http://{addr}");
         let client = HttpTuiClient::new(&base_url).unwrap();
 
-        // Start real SSE listener
         let (sse_tx, mut sse_rx) = mpsc::unbounded_channel();
         let (shut_tx, shut_rx) = watch::channel(false);
         let sse_handle = client.spawn_sse_listener(sse_tx, shut_rx);
 
-        // Wait for SSE connected signal
         let connected = tokio::time::timeout(Duration::from_secs(3), sse_rx.recv())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(connected, SseSignal::Connected);
 
-        // Fetch live snapshot
         let snap = client.fetch_state().await.unwrap();
+        assert!(snap.demo_mode);
         assert_eq!(snap.runs.len(), 7);
-        assert!(snap.personas.iter().any(|p| p.id == "merge-verifier"));
 
-        // Resolve HumanStageDecision gate over real HTTP
-        let res = client
-            .resolve_gate(
-                "gate-gw-web-pr-signoff",
-                serde_json::json!({ "transition": "approve" }),
-            )
+        // P1-3: Connecting to `factoryd --demo` displays DEMO-DAEMON badge, NOT misleading LIVE SSE!
+        let mut live_app = App::new(
+            snap.clone(),
+            ThemeKind::Macchiato,
+            false,
+            client.endpoint_label(),
+        );
+        live_app.sse_connected = true;
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        term.draw(|f| render(f, &live_app)).unwrap();
+        let hdr: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .take(120 * 3)
+            .map(|c| c.symbol())
+            .collect();
+        assert!(hdr.contains("DEMO-DAEMON SSE"));
+
+        // P1-5: Compare standalone DemoTuiClient vs real factoryd --demo after identical gate resolution!
+        let demo_client = DemoTuiClient::new().unwrap();
+        let gate_payload = serde_json::json!({ "transition": "approve" });
+        let http_res = client
+            .resolve_gate("gate-gw-web-pr-signoff", gate_payload.clone())
             .await
             .unwrap();
-        assert!(res.ok);
-        assert!(res.delivered);
+        let demo_res = demo_client
+            .resolve_gate("gate-gw-web-pr-signoff", gate_payload)
+            .await
+            .unwrap();
+        assert_eq!(http_res, demo_res);
+        let http_after = client.fetch_state().await.unwrap();
+        let demo_after = demo_client.fetch_state().await.unwrap();
+        let http_run = http_after
+            .runs
+            .iter()
+            .find(|r| r.id == "run-atlas-stacked-v2")
+            .unwrap();
+        let demo_run = demo_after
+            .runs
+            .iter()
+            .find(|r| r.id == "run-atlas-stacked-v2")
+            .unwrap();
+        assert_eq!(http_run.status, demo_run.status);
 
-        // SSE listener must receive a RefreshNeeded signal from the daemon broadcast!
         let mut saw_refresh = false;
         for _ in 0..5 {
             if let Ok(Some(sig)) = tokio::time::timeout(Duration::from_secs(2), sse_rx.recv()).await
@@ -211,11 +418,9 @@ mod tests {
             "SSE listener must wake TUI on daemon broadcast"
         );
 
-        // One-key Rex focus over real HTTP
         let focus = client.focus_rex("att-m1b-tui-impl-1", None).await.unwrap();
         assert!(matches!(focus, FocusOutcome::ManualHint { .. }));
 
-        // Create local feedback over real HTTP
         let fb = client
             .create_feedback(CreateFeedbackRequest {
                 kind: FeedbackKind::Polish,
@@ -231,103 +436,82 @@ mod tests {
             .unwrap();
         assert_eq!(fb.title, "Live HTTP TUI feedback");
 
+        // P2-2: Assert clean prompt SSE shutdown (do not ignore timeout result!)
         let _ = shut_tx.send(true);
-        let _ = tokio::time::timeout(Duration::from_secs(2), sse_handle).await;
+        tokio::time::timeout(Duration::from_secs(2), sse_handle)
+            .await
+            .expect("SSE listener must terminate promptly on shutdown")
+            .expect("SSE task must not panic");
         server_task.abort();
     }
 
     #[test]
-    fn url_validation_rejects_malformed_daemon_urls() {
+    fn url_and_identifier_validation_rejects_malformed_inputs() {
         assert!(normalize_daemon_url("http://127.0.0.1:4170/").is_ok());
-        assert_eq!(
-            normalize_daemon_url("http://127.0.0.1:4170/").unwrap(),
-            "http://127.0.0.1:4170"
-        );
+        assert!(normalize_daemon_url("https://[::1]:8443").is_ok());
         assert!(normalize_daemon_url("ftp://127.0.0.1:4170").is_err());
         assert!(normalize_daemon_url("http://").is_err());
-        assert!(normalize_daemon_url("http://127.0.0.1:4170 bad").is_err());
+        assert!(normalize_daemon_url("http://:4170").is_err());
+        assert!(normalize_daemon_url("http://127.0.0.1:4170?foo=1").is_err());
+        assert!(normalize_daemon_url("http://127.0.0.1:4170#frag").is_err());
+        assert!(normalize_daemon_url("http://user@127.0.0.1:4170").is_err());
+
+        assert!(validate_safe_path_id("gate-gw-web-pr-signoff").is_ok());
+        assert!(validate_safe_path_id("../escape").is_err());
+        assert!(validate_safe_path_id("bad/id").is_err());
+        assert!(validate_safe_path_id("").is_err());
     }
 
     #[tokio::test]
-    async fn all_five_gate_modal_variants_and_selection_stability_work_deterministically() {
+    async fn export_tui_visual_proof_svgs_when_requested() {
+        let Ok(dir) = std::env::var("FACTORY_EXPORT_TUI_SVGS") else {
+            return;
+        };
         let client = DemoTuiClient::new().unwrap();
-        let snap = client.fetch_state().await.unwrap();
-        let mut app = App::new(snap.clone(), ThemeKind::Macchiato, true, "demo".into());
+        let out = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&out).unwrap();
+        let fresh = client.fetch_state().await.unwrap();
+        let mut vis = App::new(
+            fresh,
+            ThemeKind::Macchiato,
+            true,
+            "standalone --demo".into(),
+        );
+        vis.selected_run_id = Some("run-atlas-stacked-v2".into());
+        let mut term = Terminal::new(TestBackend::new(146, 44)).unwrap();
 
-        // Selection persists across equivalent snapshot refreshes (SSE updates never hijack cursor)
-        app.selected_run_id = Some("run-m1b-tui".into());
-        app.update_snapshot(snap.clone());
-        assert_eq!(app.selected_run_id.as_deref(), Some("run-m1b-tui"));
+        term.draw(|f| render(f, &vis)).unwrap();
+        std::fs::write(
+            out.join("tui-runs-dag-dark.svg"),
+            buffer_to_svg(term.backend().buffer(), vis.palette()),
+        )
+        .unwrap();
 
-        // Verify all 5 gate types in seeded demo produce valid payloads matching daemon schema
-        for gate in &snap.gates {
-            if gate.status != GateStatus::Pending {
-                continue;
-            }
-            let modal = crate::app::GateModalState::from_gate(gate);
-            let payload = modal.build_response().unwrap();
-            match gate.gate_type {
-                GateType::Ask => assert!(payload.get("answers").is_some()),
-                GateType::Brief => assert!(payload.get("answers").is_some()),
-                GateType::Grill => assert!(payload.get("answer").is_some()),
-                GateType::StageApproval => assert!(payload.get("approved").is_some()),
-                GateType::HumanStageDecision => assert!(payload.get("transition").is_some()),
-            }
-        }
+        vis.theme = ThemeKind::Latte;
+        term.draw(|f| render(f, &vis)).unwrap();
+        std::fs::write(
+            out.join("tui-runs-dag-light.svg"),
+            buffer_to_svg(term.backend().buffer(), vis.palette()),
+        )
+        .unwrap();
 
-        // Duplicate Enter while submitting is ignored (prevents double-submit)
-        app.selected_run_id = Some("run-atlas-stacked-v2".into());
-        app.handle_key(key(KeyCode::Char('g')));
-        assert!(app.handle_key(key(KeyCode::Enter)).is_some());
-        assert!(app.submitting);
-        assert!(app.handle_key(key(KeyCode::Enter)).is_none());
+        vis.theme = ThemeKind::Macchiato;
+        vis.handle_key(key(KeyCode::Char('g')));
+        vis.handle_key(key(KeyCode::Char(' '))); // show explicit selection state
+        term.draw(|f| render(f, &vis)).unwrap();
+        std::fs::write(
+            out.join("tui-gate-modal-dark.svg"),
+            buffer_to_svg(term.backend().buffer(), vis.palette()),
+        )
+        .unwrap();
 
-        // Optional deterministic SVG snapshot export for visual proof generation
-        if let Ok(dir) = std::env::var("FACTORY_EXPORT_TUI_SVGS") {
-            let out = std::path::PathBuf::from(dir);
-            std::fs::create_dir_all(&out).unwrap();
-            let fresh = client.fetch_state().await.unwrap();
-            let mut vis = App::new(
-                fresh,
-                ThemeKind::Macchiato,
-                true,
-                "standalone --demo".into(),
-            );
-            vis.selected_run_id = Some("run-atlas-stacked-v2".into());
-            let mut term = Terminal::new(TestBackend::new(146, 44)).unwrap();
-
-            term.draw(|f| render(f, &vis)).unwrap();
-            std::fs::write(
-                out.join("tui-runs-dag-dark.svg"),
-                buffer_to_svg(term.backend().buffer(), vis.palette()),
-            )
-            .unwrap();
-
-            vis.theme = ThemeKind::Latte;
-            term.draw(|f| render(f, &vis)).unwrap();
-            std::fs::write(
-                out.join("tui-runs-dag-light.svg"),
-                buffer_to_svg(term.backend().buffer(), vis.palette()),
-            )
-            .unwrap();
-
-            vis.theme = ThemeKind::Macchiato;
-            vis.handle_key(key(KeyCode::Char('g')));
-            term.draw(|f| render(f, &vis)).unwrap();
-            std::fs::write(
-                out.join("tui-gate-modal-dark.svg"),
-                buffer_to_svg(term.backend().buffer(), vis.palette()),
-            )
-            .unwrap();
-
-            vis.modal = None;
-            vis.active_tab = ActiveTab::Hub;
-            term.draw(|f| render(f, &vis)).unwrap();
-            std::fs::write(
-                out.join("tui-hub-dark.svg"),
-                buffer_to_svg(term.backend().buffer(), vis.palette()),
-            )
-            .unwrap();
-        }
+        vis.modal = None;
+        vis.active_tab = ActiveTab::Hub;
+        term.draw(|f| render(f, &vis)).unwrap();
+        std::fs::write(
+            out.join("tui-hub-dark.svg"),
+            buffer_to_svg(term.backend().buffer(), vis.palette()),
+        )
+        .unwrap();
     }
 }

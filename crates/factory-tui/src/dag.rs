@@ -286,6 +286,99 @@ fn format_attempt_line(prefix: &str, att: &StageAttempt) -> DagLine {
     )
 }
 
+/// Split outer attempts (`change_id == None`) into pre-Plan stages and post-Plan closing stages.
+///
+/// Primary rule (P1-8): an outer attempt is a closing stage if its `transition_reason` is
+/// `"all_changes_merged"` or `"all_merged"`, OR if it descends via `parent_attempt_id` from
+/// a closing stage attempt (handles arbitrary custom closing stage names, fast runs, and replans).
+///
+/// Documented legacy fallback: when no outer attempt records `all_changes_merged`/`all_merged`
+/// AND all changes in the active Plan are already `Merged`, any outer attempt whose
+/// `started_at_ms` is strictly after the latest Change attempt timestamp is attributed as closing.
+fn split_outer_attempts_by_lineage<'a>(
+    outer_attempts: Vec<&'a StageAttempt>,
+    snapshot: &FactorySnapshot,
+    run_id: &str,
+    all_plans: &[&Plan],
+) -> (Vec<&'a StageAttempt>, Vec<&'a StageAttempt>) {
+    if all_plans.is_empty() {
+        return (outer_attempts, Vec::new());
+    }
+
+    let mut closing_ids: BTreeSet<&str> = BTreeSet::new();
+    for att in &outer_attempts {
+        if att
+            .transition_reason
+            .as_deref()
+            .is_some_and(|r| r == "all_changes_merged" || r == "all_merged")
+        {
+            closing_ids.insert(att.id.as_str());
+        }
+    }
+
+    // Propagate closing classification to outer descendants (e.g. closing stage retries or follow-on closing gates)
+    if !closing_ids.is_empty() {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for att in &outer_attempts {
+                if !closing_ids.contains(att.id.as_str())
+                    && att
+                        .parent_attempt_id
+                        .as_deref()
+                        .is_some_and(|pid| closing_ids.contains(pid))
+                {
+                    closing_ids.insert(att.id.as_str());
+                    changed = true;
+                }
+            }
+        }
+    } else {
+        // Legacy fallback strictly when active plan's changes are all merged
+        if let Some(active_plan) = all_plans
+            .iter()
+            .rev()
+            .copied()
+            .find(|p| matches!(p.status, PlanStatus::Active | PlanStatus::Completed))
+        {
+            let plan_changes: Vec<&Change> = snapshot
+                .changes
+                .iter()
+                .filter(|c| c.run_id == run_id && c.plan_id == active_plan.id)
+                .collect();
+            let all_merged = !plan_changes.is_empty()
+                && plan_changes
+                    .iter()
+                    .all(|c| c.status == ChangeStatus::Merged);
+            if all_merged {
+                let latest_change_ts = snapshot
+                    .stage_attempts
+                    .iter()
+                    .filter(|a| a.run_id == run_id && a.change_id.is_some())
+                    .map(|a| a.ended_at_ms.unwrap_or(a.started_at_ms))
+                    .max()
+                    .unwrap_or(active_plan.created_at_ms);
+                for att in &outer_attempts {
+                    if att.started_at_ms > latest_change_ts {
+                        closing_ids.insert(att.id.as_str());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut pre = Vec::new();
+    let mut post = Vec::new();
+    for att in outer_attempts {
+        if closing_ids.contains(att.id.as_str()) {
+            post.push(att);
+        } else {
+            pre.push(att);
+        }
+    }
+    (pre, post)
+}
+
 /// Build the ASCII branching Task-History DAG for a Run (`Run -> Outer Stages -> Plans -> Changes -> StageAttempts`).
 /// Separates logical `depends_on` edges from actual same-repo Git stacked PR lineage (`change_repo_prs.parent_change_id`).
 pub fn build_ascii_dag_lines(
@@ -322,7 +415,6 @@ pub fn build_ascii_dag_lines(
         ),
     ));
 
-    // Separate outer attempts (change_id == None) from Change-scoped attempts.
     let mut outer_attempts: Vec<&StageAttempt> = snapshot
         .stage_attempts
         .iter()
@@ -342,31 +434,8 @@ pub fn build_ascii_dag_lines(
         .filter(|p| p.status == PlanStatus::Superseded)
         .count();
 
-    // Split outer attempts into pre-Plan (discover/plan/signoff) and post-Plan closing stages (e.g. `doc`).
-    let first_plan_ts = all_plans.first().map(|p| p.created_at_ms);
-    let (pre_plan_outer, post_plan_outer): (Vec<&StageAttempt>, Vec<&StageAttempt>) =
-        if let Some(plan_ts) = first_plan_ts {
-            let mut pre = Vec::new();
-            let mut post = Vec::new();
-            for att in outer_attempts {
-                if att.stage_id == "doc" || att.started_at_ms > plan_ts + 10_000 {
-                    // Only treat as post-plan if it actually ran after the latest plan creation or is a closing stage.
-                    let latest_plan_ts =
-                        all_plans.last().map(|p| p.created_at_ms).unwrap_or(plan_ts);
-                    if att.started_at_ms >= latest_plan_ts
-                        && att.stage_id != "plan"
-                        && att.stage_id != "plan_signoff"
-                    {
-                        post.push(att);
-                        continue;
-                    }
-                }
-                pre.push(att);
-            }
-            (pre, post)
-        } else {
-            (outer_attempts, Vec::new())
-        };
+    let (pre_plan_outer, post_plan_outer) =
+        split_outer_attempts_by_lineage(outer_attempts, snapshot, run_id, &all_plans);
 
     // Outer Stages section
     if !pre_plan_outer.is_empty() {
@@ -382,7 +451,6 @@ pub fn build_ascii_dag_lines(
         }
     }
 
-    // Map repos by id for crisp PR labels
     let repo_slug_by_id: BTreeMap<&str, &str> = snapshot
         .repositories
         .iter()
@@ -485,7 +553,6 @@ pub fn build_ascii_dag_lines(
                     ),
                 ));
 
-                // Distinct Logical `depends_on` vs. actual same-repo Git stacked PR lineage!
                 if !ch.depends_on.is_empty() {
                     let dep_labels: Vec<&str> = ch
                         .depends_on
@@ -530,7 +597,6 @@ pub fn build_ascii_dag_lines(
                     ));
                 }
 
-                // Change's StageAttempts
                 let mut ch_attempts: Vec<&StageAttempt> = snapshot
                     .stage_attempts
                     .iter()
@@ -549,7 +615,6 @@ pub fn build_ascii_dag_lines(
                     lines.push(format_attempt_line(&a_prefix, att));
                 }
 
-                // Change's Per-Repo PRs
                 for (pr_idx, pr) in ch_prs.iter().enumerate() {
                     let pr_prefix = if pr_idx + 1 == ch_prs.len() {
                         format!("{ch_indent}└─ ")
@@ -589,7 +654,6 @@ pub fn build_ascii_dag_lines(
         }
     }
 
-    // Closing post-plan outer stages (e.g. `doc`)
     if !post_plan_outer.is_empty() {
         lines.push(DagLine::new(DagLineTone::Muted, "│"));
         lines.push(DagLine::new(DagLineTone::Accent, "├─ CLOSING STAGES"));
@@ -603,7 +667,6 @@ pub fn build_ascii_dag_lines(
         }
     }
 
-    // Pending Gates & External Waits footer
     let pending_gates: Vec<&GateRecord> = snapshot
         .gates
         .iter()
@@ -677,7 +740,6 @@ mod tests {
         assert!(full_text.contains("ACTIVE BLOCKERS"));
         assert!(full_text.contains("gate-gw-web-pr-signoff"));
 
-        // Superseded toggle hides Plan v1 cleanly while preserving Plan v2
         let lines_active = build_ascii_dag_lines(&snap, "run-atlas-stacked-v2", false);
         let active_text: String = lines_active
             .iter()
@@ -687,6 +749,105 @@ mod tests {
         assert!(!active_text.contains("Plan v1 [SUPERSEDED]"));
         assert!(active_text.contains("1 superseded hidden"));
         assert!(active_text.contains("Plan v2 [ACTIVE]"));
+    }
+
+    #[test]
+    fn closing_stage_attribution_uses_transition_reason_lineage_not_wallclock_heuristics() {
+        let store = FactoryStore::open_in_memory().unwrap();
+        factory_store::demo::seed_demo(&store).unwrap();
+        let mut snap = store.load_snapshot(true).unwrap();
+
+        let first_plan_ts = snap
+            .plans
+            .iter()
+            .filter(|p| p.run_id == "run-atlas-stacked-v2")
+            .map(|p| p.created_at_ms)
+            .min()
+            .unwrap();
+
+        // 1. Late replan outer stage (30s after plan v1) MUST stay in OUTER STAGES, not CLOSING STAGES!
+        snap.stage_attempts.push(StageAttempt {
+            id: "att-replan-v2-outer".into(),
+            run_id: "run-atlas-stacked-v2".into(),
+            change_id: None,
+            stage_id: "custom_replan_review".into(),
+            stage_kind: StageKind::Human,
+            board_column: SemanticBoardColumn::Plan,
+            stage_label: Some("Custom Replan Review".into()),
+            attempt_no: 1,
+            parent_attempt_id: None,
+            transition_reason: Some("plan_invalidated".into()),
+            node_id: None,
+            persona_id: None,
+            mux_handle: None,
+            last_event_offset: 0,
+            status: StageAttemptStatus::Succeeded,
+            verdict: None,
+            outcome_transition: Some("approve".into()),
+            started_at_ms: first_plan_ts + 30_000,
+            ended_at_ms: Some(first_plan_ts + 30_500),
+        });
+
+        // 2. Fast custom closing stage (only 2ms after plan creation!) + its descendant MUST appear in CLOSING STAGES!
+        snap.stage_attempts.push(StageAttempt {
+            id: "att-fast-close-1".into(),
+            run_id: "run-atlas-stacked-v2".into(),
+            change_id: None,
+            stage_id: "publish_release".into(),
+            stage_kind: StageKind::Harness,
+            board_column: SemanticBoardColumn::Done,
+            stage_label: Some("Publish Release Notes".into()),
+            attempt_no: 1,
+            parent_attempt_id: None,
+            transition_reason: Some("all_changes_merged".into()),
+            node_id: Some(NodeId::local()),
+            persona_id: Some("docs-curator".into()),
+            mux_handle: None,
+            last_event_offset: 0,
+            status: StageAttemptStatus::Succeeded,
+            verdict: Some(StageVerdict::Pass),
+            outcome_transition: Some("pass".into()),
+            started_at_ms: first_plan_ts + 2,
+            ended_at_ms: Some(first_plan_ts + 3),
+        });
+        snap.stage_attempts.push(StageAttempt {
+            id: "att-fast-close-2".into(),
+            run_id: "run-atlas-stacked-v2".into(),
+            change_id: None,
+            stage_id: "release_signoff".into(),
+            stage_kind: StageKind::Human,
+            board_column: SemanticBoardColumn::Done,
+            stage_label: Some("Final Release Sign-Off".into()),
+            attempt_no: 1,
+            parent_attempt_id: Some("att-fast-close-1".into()),
+            transition_reason: Some("pass".into()),
+            node_id: None,
+            persona_id: None,
+            mux_handle: None,
+            last_event_offset: 0,
+            status: StageAttemptStatus::Succeeded,
+            verdict: None,
+            outcome_transition: Some("approve".into()),
+            started_at_ms: first_plan_ts + 4,
+            ended_at_ms: Some(first_plan_ts + 5),
+        });
+
+        let lines = build_ascii_dag_lines(&snap, "run-atlas-stacked-v2", true);
+        let text: String = lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let outer_pos = text.find("OUTER STAGES").unwrap();
+        let plans_pos = text.find("PLANS (2)").unwrap();
+        let closing_pos = text.find("CLOSING STAGES").unwrap();
+        let replan_pos = text.find("custom_replan_review #1").unwrap();
+        let close1_pos = text.find("publish_release #1").unwrap();
+        let close2_pos = text.find("release_signoff #1").unwrap();
+
+        assert!(outer_pos < replan_pos && replan_pos < plans_pos);
+        assert!(plans_pos < closing_pos && closing_pos < close1_pos && close1_pos < close2_pos);
     }
 
     #[test]

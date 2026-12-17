@@ -9,6 +9,9 @@ use crate::dag::{
 };
 use crate::theme::{ThemeKind, ThemePalette};
 
+pub const MIN_TERMINAL_COLS: u16 = 60;
+pub const MIN_TERMINAL_ROWS: u16 = 16;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ActiveTab {
     #[default]
@@ -55,6 +58,7 @@ pub enum ToastTone {
 pub struct Toast {
     pub tone: ToastTone,
     pub message: String,
+    pub is_refresh_progress: bool,
 }
 
 /// Pure async command emitted by `App::handle_key` for execution by the event loop.
@@ -75,7 +79,10 @@ pub enum AppCommand {
 /// Result delivered back to `App` when an async command finishes.
 #[derive(Debug, Clone)]
 pub enum CommandResult {
-    StateLoaded(Result<Box<FactorySnapshot>, String>),
+    StateLoaded {
+        seq: u64,
+        result: Result<Box<FactorySnapshot>, String>,
+    },
     GateResolved {
         gate_id: String,
         result: Result<ResolveGateResponse, String>,
@@ -96,17 +103,14 @@ pub struct QuestionDraft {
 }
 
 impl QuestionDraft {
-    fn from_question(q: &AskQuestion) -> Self {
-        let mut selected = BTreeSet::new();
-        if let Some(rec_idx) = q.options.iter().position(|o| o.recommended) {
-            selected.insert(rec_idx);
-        } else if !q.options.is_empty() && !q.multi_select {
-            selected.insert(0);
-        }
+    /// Start with ZERO pre-selected answers so pressing Enter accidentally can NEVER submit
+    /// an unreviewed decision (P0-1). Recommended options position the initial cursor only.
+    pub fn from_question(q: &AskQuestion) -> Self {
+        let initial_cursor = q.options.iter().position(|o| o.recommended).unwrap_or(0);
         Self {
             question: q.clone(),
-            cursor: 0,
-            selected,
+            cursor: initial_cursor,
+            selected: BTreeSet::new(),
             custom: String::new(),
         }
     }
@@ -115,6 +119,8 @@ impl QuestionDraft {
         !self.selected.is_empty() || !self.custom.trim().is_empty()
     }
 
+    /// Toggle the highlighted option. For single-select questions, toggling an already-selected
+    /// option deselects it so operators can submit a custom-only answer cleanly (P0-1).
     pub fn toggle_current(&mut self) {
         if self.question.options.is_empty() {
             return;
@@ -123,6 +129,8 @@ impl QuestionDraft {
             if !self.selected.remove(&self.cursor) {
                 self.selected.insert(self.cursor);
             }
+        } else if self.selected.contains(&self.cursor) {
+            self.selected.clear();
         } else {
             self.selected.clear();
             self.selected.insert(self.cursor);
@@ -147,11 +155,20 @@ impl QuestionDraft {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BriefFocus {
+    Chunks,
+    QuestionOptions(usize),
+    QuestionCustom(usize),
+    Notes,
+}
+
 #[derive(Debug, Clone)]
 pub enum GateModalKind {
     StageApproval {
         stage_id: String,
-        approved: bool,
+        /// `None` until the operator explicitly chooses Approve (`a`) or Revise (`r`).
+        approved: Option<bool>,
         note: String,
         editing_note: bool,
     },
@@ -160,7 +177,9 @@ pub enum GateModalKind {
         stage_label: String,
         prompt: Option<String>,
         transitions: Vec<String>,
-        selected_idx: usize,
+        cursor: usize,
+        /// `None` until the operator explicitly selects a transition (`Space`/`a` or navigating + selecting).
+        selected_idx: Option<usize>,
         note: String,
         editing_note: bool,
     },
@@ -173,9 +192,11 @@ pub enum GateModalKind {
         title: String,
         goal: String,
         chunk_lines: Vec<String>,
-        scroll: u16,
+        chunk_scroll: u16,
+        /// All structured questions from `BriefChunk.questions` + `summary_questions` (P0-2).
+        questions: Vec<QuestionDraft>,
+        focus: BriefFocus,
         notes: String,
-        editing_notes: bool,
     },
     Grill {
         topic: String,
@@ -199,7 +220,7 @@ impl GateModalState {
         let kind = match &gate.request {
             GatePayload::StageApproval { stage_id, .. } => GateModalKind::StageApproval {
                 stage_id: stage_id.clone(),
-                approved: true,
+                approved: None,
                 note: String::new(),
                 editing_note: false,
             },
@@ -214,7 +235,8 @@ impl GateModalState {
                 stage_label: stage_label.clone().unwrap_or_else(|| stage_id.clone()),
                 prompt: prompt.clone(),
                 transitions: transitions.clone(),
-                selected_idx: 0,
+                cursor: 0,
+                selected_idx: None,
                 note: String::new(),
                 editing_note: false,
             },
@@ -227,9 +249,11 @@ impl GateModalState {
                 title,
                 goal,
                 chunks,
+                summary_questions,
                 ..
             } => {
                 let mut chunk_lines = Vec::new();
+                let mut questions = Vec::new();
                 for (idx, chunk) in chunks.iter().enumerate() {
                     chunk_lines.push(format!(
                         "{}. {} — {}",
@@ -240,14 +264,26 @@ impl GateModalState {
                     for kp in &chunk.key_points {
                         chunk_lines.push(format!("   • {kp}"));
                     }
+                    for q in &chunk.questions {
+                        questions.push(QuestionDraft::from_question(q));
+                    }
                 }
+                for q in summary_questions {
+                    questions.push(QuestionDraft::from_question(q));
+                }
+                let initial_focus = if questions.is_empty() {
+                    BriefFocus::Chunks
+                } else {
+                    BriefFocus::QuestionOptions(0)
+                };
                 GateModalKind::Brief {
                     title: title.clone(),
                     goal: goal.clone(),
                     chunk_lines,
-                    scroll: 0,
+                    chunk_scroll: 0,
+                    questions,
+                    focus: initial_focus,
                     notes: String::new(),
-                    editing_notes: false,
                 }
             }
             GatePayload::Grill {
@@ -274,11 +310,16 @@ impl GateModalState {
     pub fn build_response(&self) -> Result<serde_json::Value, String> {
         match &self.kind {
             GateModalKind::StageApproval { approved, note, .. } => {
+                let Some(decision) = approved else {
+                    return Err(
+                        "Explicitly choose Approve ('a') or Revise ('r') before submitting.".into(),
+                    );
+                };
                 let trimmed = note.trim();
                 if trimmed.is_empty() {
-                    Ok(serde_json::json!({ "approved": *approved }))
+                    Ok(serde_json::json!({ "approved": decision }))
                 } else {
-                    Ok(serde_json::json!({ "approved": *approved, "note": trimmed }))
+                    Ok(serde_json::json!({ "approved": decision, "note": trimmed }))
                 }
             }
             GateModalKind::HumanStageDecision {
@@ -287,8 +328,13 @@ impl GateModalState {
                 note,
                 ..
             } => {
+                let Some(idx) = selected_idx else {
+                    return Err(
+                        "Explicitly select a transition with Space before submitting.".into(),
+                    );
+                };
                 let chosen = transitions
-                    .get(*selected_idx)
+                    .get(*idx)
                     .ok_or_else(|| "no transition declared".to_string())?;
                 let trimmed = note.trim();
                 if trimmed.is_empty() {
@@ -302,7 +348,7 @@ impl GateModalState {
                 for q in questions {
                     if !q.has_answer() {
                         return Err(format!(
-                            "Question `{}` requires a selection or custom answer.",
+                            "Question `{}` requires an explicit selection (Space) or custom answer.",
                             q.question.id
                         ));
                     }
@@ -310,17 +356,33 @@ impl GateModalState {
                 }
                 Ok(serde_json::json!({ "answers": answers }))
             }
-            GateModalKind::Brief { notes, .. } => {
+            GateModalKind::Brief {
+                questions, notes, ..
+            } => {
+                let mut answers = serde_json::Map::new();
+                for q in questions {
+                    if q.has_answer() {
+                        answers.insert(q.question.id.clone(), q.to_json());
+                    }
+                }
                 let trimmed = notes.trim();
+                // Require at least one explicit question answer (if structured questions exist) or explicit notes
+                if !questions.is_empty() && answers.is_empty() && trimmed.is_empty() {
+                    return Err(
+                        "Answer at least one Brief question (Space) or enter notes before submitting."
+                            .into(),
+                    );
+                }
                 Ok(serde_json::json!({
-                    "answers": {},
+                    "answers": answers,
                     "notes": if trimmed.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(trimmed.to_string()) }
                 }))
             }
             GateModalKind::Grill { draft, .. } => {
                 if !draft.has_answer() {
                     return Err(
-                        "Select an option or type a custom response before submitting.".into(),
+                        "Select an option (Space) or type a custom response before submitting."
+                            .into(),
                     );
                 }
                 Ok(serde_json::json!({ "answer": draft.to_json() }))
@@ -393,7 +455,8 @@ pub struct App {
     pub theme: ThemeKind,
     pub endpoint_label: String,
     pub sse_connected: bool,
-    pub is_demo: bool,
+    /// True strictly when running the local standalone in-memory `DemoTuiClient` (no daemon).
+    pub standalone_demo: bool,
     pub show_superseded_plans: bool,
     pub selected_run_id: Option<String>,
     pub selected_gate_id: Option<String>,
@@ -403,13 +466,18 @@ pub struct App {
     pub toast: Option<Toast>,
     pub submitting: bool,
     pub should_quit: bool,
+    /// Tracks whether the last observed terminal size is below minimum readable dimensions (P1-7).
+    pub terminal_too_small: bool,
+    /// Monotonic refresh request sequence guarding out-of-order `StateLoaded` responses (P1-1).
+    refresh_seq: u64,
+    last_applied_refresh_seq: u64,
 }
 
 impl App {
     pub fn new(
         snapshot: FactorySnapshot,
         theme: ThemeKind,
-        is_demo: bool,
+        standalone_demo: bool,
         endpoint_label: String,
     ) -> Self {
         let mut app = Self {
@@ -418,7 +486,7 @@ impl App {
             theme,
             endpoint_label,
             sse_connected: false,
-            is_demo,
+            standalone_demo,
             show_superseded_plans: true,
             selected_run_id: None,
             selected_gate_id: None,
@@ -428,9 +496,26 @@ impl App {
             toast: None,
             submitting: false,
             should_quit: false,
+            terminal_too_small: false,
+            refresh_seq: 0,
+            last_applied_refresh_seq: 0,
         };
         app.reconcile_selection();
         app
+    }
+
+    pub fn next_refresh_seq(&mut self) -> u64 {
+        self.refresh_seq = self.refresh_seq.saturating_add(1);
+        self.refresh_seq
+    }
+
+    pub fn update_terminal_size(&mut self, cols: u16, rows: u16) {
+        self.terminal_too_small = cols < MIN_TERMINAL_COLS || rows < MIN_TERMINAL_ROWS;
+    }
+
+    /// True if either standalone `--demo` OR connected to a daemon started with `--demo`.
+    pub fn is_demo_data(&self) -> bool {
+        self.standalone_demo || self.snapshot.demo_mode
     }
 
     pub fn palette(&self) -> ThemePalette {
@@ -476,6 +561,17 @@ impl App {
         runs.first().copied()
     }
 
+    pub fn selected_run_index(&self) -> Option<usize> {
+        let runs = self.ordered_runs();
+        if runs.is_empty() {
+            return None;
+        }
+        self.selected_run_id
+            .as_deref()
+            .and_then(|id| runs.iter().position(|r| r.id == id))
+            .or(Some(0))
+    }
+
     pub fn selected_gate(&self) -> Option<&GateRecord> {
         let gates = self.pending_gates();
         if let Some(ref id) = self.selected_gate_id
@@ -486,11 +582,31 @@ impl App {
         gates.first().copied()
     }
 
+    pub fn selected_gate_index(&self) -> Option<usize> {
+        let gates = self.pending_gates();
+        if gates.is_empty() {
+            return None;
+        }
+        self.selected_gate_id
+            .as_deref()
+            .and_then(|id| gates.iter().position(|g| g.id == id))
+            .or(Some(0))
+    }
+
     pub fn selected_run_dag_lines(&self) -> Vec<DagLine> {
         match self.selected_run() {
             Some(run) => build_ascii_dag_lines(&self.snapshot, &run.id, self.show_superseded_plans),
             None => vec![],
         }
+    }
+
+    pub fn hub_total_lines(&self) -> usize {
+        // Approximate line count of hub view for scroll clamping
+        6 + self.snapshot.personas.len()
+            + self.snapshot.memory_docs.len()
+            + self.snapshot.nodes.len()
+            + self.snapshot.plugins.len()
+            + 4
     }
 
     /// Count runs per canonical 7-column semantic board column in canonical display order.
@@ -534,6 +650,10 @@ impl App {
     pub fn update_snapshot(&mut self, snapshot: FactorySnapshot) {
         self.snapshot = snapshot;
         self.reconcile_selection();
+        let max_dag = self.selected_run_dag_lines().len().saturating_sub(1) as u16;
+        self.dag_scroll = self.dag_scroll.min(max_dag);
+        let max_hub = self.hub_total_lines().saturating_sub(1) as u16;
+        self.hub_scroll = self.hub_scroll.min(max_hub);
     }
 
     fn reconcile_selection(&mut self) {
@@ -561,17 +681,38 @@ impl App {
         self.toast = Some(Toast {
             tone,
             message: message.into(),
+            is_refresh_progress: false,
+        });
+    }
+
+    fn set_refresh_toast(&mut self) {
+        self.toast = Some(Toast {
+            tone: ToastTone::Info,
+            message: "Refreshing state…".into(),
+            is_refresh_progress: true,
         });
     }
 
     pub fn apply_command_result(&mut self, result: CommandResult) -> Option<AppCommand> {
         match result {
-            CommandResult::StateLoaded(Ok(snap)) => {
-                self.update_snapshot(*snap);
-                None
-            }
-            CommandResult::StateLoaded(Err(err)) => {
-                self.set_toast(ToastTone::Error, format!("Refresh failed: {err}"));
+            CommandResult::StateLoaded { seq, result } => {
+                // P1-1: Drop obsolete/out-of-order refresh responses so stale snapshots never overwrite newer state.
+                if seq < self.last_applied_refresh_seq {
+                    return None;
+                }
+                self.last_applied_refresh_seq = seq;
+                match result {
+                    Ok(snap) => {
+                        self.update_snapshot(*snap);
+                        // P2-6: Clear transient "Refreshing state…" toast on completion without disturbing other toasts.
+                        if self.toast.as_ref().is_some_and(|t| t.is_refresh_progress) {
+                            self.toast = None;
+                        }
+                    }
+                    Err(err) => {
+                        self.set_toast(ToastTone::Error, format!("Refresh failed: {err}"));
+                    }
+                }
                 None
             }
             CommandResult::GateResolved { gate_id, result } => {
@@ -643,10 +784,21 @@ impl App {
 
     /// Pure key event handler returning an optional async `AppCommand`.
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<AppCommand> {
-        // Ctrl-C always exits cleanly
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.should_quit = true;
             return Some(AppCommand::Quit);
+        }
+
+        // P1-7: When terminal is too small to render confirmation UI, allow only quit / Esc.
+        if self.terminal_too_small {
+            if key.code == KeyCode::Char('q') && self.modal.is_none() {
+                self.should_quit = true;
+                return Some(AppCommand::Quit);
+            }
+            if key.code == KeyCode::Esc && !self.submitting {
+                self.modal = None;
+            }
+            return None;
         }
 
         if self.modal.is_some() {
@@ -691,7 +843,7 @@ impl App {
                 None
             }
             KeyCode::Char('r') => {
-                self.set_toast(ToastTone::Info, "Refreshing state…");
+                self.set_refresh_toast();
                 Some(AppCommand::Refresh)
             }
             KeyCode::Char('s') => {
@@ -730,8 +882,15 @@ impl App {
             }
             KeyCode::Char('J') | KeyCode::PageDown => {
                 match self.active_tab {
-                    ActiveTab::Runs => self.dag_scroll = self.dag_scroll.saturating_add(4),
-                    ActiveTab::Hub => self.hub_scroll = self.hub_scroll.saturating_add(4),
+                    ActiveTab::Runs => {
+                        let max_scroll =
+                            self.selected_run_dag_lines().len().saturating_sub(1) as u16;
+                        self.dag_scroll = self.dag_scroll.saturating_add(4).min(max_scroll);
+                    }
+                    ActiveTab::Hub => {
+                        let max_scroll = self.hub_total_lines().saturating_sub(1) as u16;
+                        self.hub_scroll = self.hub_scroll.saturating_add(4).min(max_scroll);
+                    }
                     ActiveTab::Gates => self.move_selection(1),
                 }
                 None
@@ -788,8 +947,9 @@ impl App {
                 self.selected_gate_id = Some(ids[next].clone());
             }
             ActiveTab::Hub => {
+                let max_scroll = self.hub_total_lines().saturating_sub(1) as u16;
                 if delta > 0 {
-                    self.hub_scroll = self.hub_scroll.saturating_add(1);
+                    self.hub_scroll = self.hub_scroll.saturating_add(1).min(max_scroll);
                 } else {
                     self.hub_scroll = self.hub_scroll.saturating_sub(1);
                 }
@@ -797,26 +957,57 @@ impl App {
         }
     }
 
+    /// P2-5: On the Gates tab, prefer the selected gate's OWN attempt handle before falling back to run-level focus.
     fn trigger_rex_focus(&mut self) -> Option<AppCommand> {
         if self.submitting {
             return None;
         }
-        let target_run_id = match self.active_tab {
-            ActiveTab::Gates => self.selected_gate().map(|g| g.run_id.clone()),
-            _ => self.selected_run().map(|r| r.id.clone()),
+        let attempt_id = match self.active_tab {
+            ActiveTab::Gates => {
+                let Some(gate) = self.selected_gate() else {
+                    self.set_toast(ToastTone::Warn, "No gate selected for Rex focus jump.");
+                    return None;
+                };
+                let direct = self
+                    .snapshot
+                    .stage_attempts
+                    .iter()
+                    .find(|a| a.id == gate.attempt_id && a.mux_handle.is_some())
+                    .map(|a| a.id.clone());
+                let resolved = direct.or_else(|| {
+                    focusable_attempt_for_run(&self.snapshot, &gate.run_id).map(|a| a.id.clone())
+                });
+                let Some(aid) = resolved else {
+                    self.set_toast(
+                        ToastTone::Warn,
+                        format!(
+                            "Gate `{}` (run `{}`) has no stage attempt with an active Rex mux handle.",
+                            gate.id, gate.run_id
+                        ),
+                    );
+                    return None;
+                };
+                aid
+            }
+            _ => {
+                let Some(run) = self.selected_run() else {
+                    self.set_toast(ToastTone::Warn, "No run selected for Rex focus jump.");
+                    return None;
+                };
+                let run_id = run.id.clone();
+                let Some(att) = focusable_attempt_for_run(&self.snapshot, &run_id) else {
+                    self.set_toast(
+                        ToastTone::Warn,
+                        format!(
+                            "Run `{run_id}` has no stage attempt with an active Rex mux handle."
+                        ),
+                    );
+                    return None;
+                };
+                att.id.clone()
+            }
         };
-        let Some(run_id) = target_run_id else {
-            self.set_toast(ToastTone::Warn, "No run selected for Rex focus jump.");
-            return None;
-        };
-        let Some(att) = focusable_attempt_for_run(&self.snapshot, &run_id) else {
-            self.set_toast(
-                ToastTone::Warn,
-                format!("Run `{run_id}` has no stage attempt with an active Rex mux handle."),
-            );
-            return None;
-        };
-        let attempt_id = att.id.clone();
+
         self.submitting = true;
         self.set_toast(
             ToastTone::Info,
@@ -825,31 +1016,61 @@ impl App {
         Some(AppCommand::FocusRex { attempt_id })
     }
 
+    /// P1-2: On Runs/Hub tabs, ONLY open a pending gate belonging to the selected run (never another run's gate).
     fn open_gate_modal_for_context(&mut self) {
-        let gate_opt = match self.active_tab {
-            ActiveTab::Gates => self.selected_gate().cloned(),
-            _ => {
-                let run_id = self.selected_run().map(|r| r.id.clone());
-                run_id
-                    .and_then(|rid| {
-                        self.pending_gates()
-                            .into_iter()
-                            .find(|g| g.run_id == rid)
-                            .cloned()
-                    })
-                    .or_else(|| self.pending_gates().into_iter().next().cloned())
+        match self.active_tab {
+            ActiveTab::Gates => {
+                if let Some(gate) = self.selected_gate().cloned() {
+                    self.modal = Some(ActiveModal::Gate(GateModalState::from_gate(&gate)));
+                } else {
+                    self.set_toast(ToastTone::Info, "No pending interactive gates to resolve.");
+                }
             }
-        };
-        if let Some(gate) = gate_opt {
-            self.modal = Some(ActiveModal::Gate(GateModalState::from_gate(&gate)));
-        } else {
-            self.set_toast(ToastTone::Info, "No pending interactive gates to resolve.");
+            _ => {
+                let Some(run) = self.selected_run() else {
+                    self.set_toast(ToastTone::Info, "No run selected.");
+                    return;
+                };
+                let run_id = run.id.clone();
+                if let Some(gate) = self
+                    .pending_gates()
+                    .into_iter()
+                    .find(|g| g.run_id == run_id)
+                    .cloned()
+                {
+                    self.modal = Some(ActiveModal::Gate(GateModalState::from_gate(&gate)));
+                } else {
+                    self.set_toast(
+                        ToastTone::Info,
+                        format!(
+                            "Selected run `{run_id}` has no pending gates (press '2' for all Gates)."
+                        ),
+                    );
+                }
+            }
         }
     }
 
+    /// P2-5: On Gates tab, resolve feedback metadata from the selected gate's run/attempt rather than `selected_run()`.
     fn open_feedback_modal(&mut self) {
-        let run = self.selected_run();
-        let req = run.and_then(|r| {
+        let (run_opt, stage_override) = if self.active_tab == ActiveTab::Gates {
+            if let Some(gate) = self.selected_gate() {
+                let run = self.snapshot.runs.iter().find(|r| r.id == gate.run_id);
+                let stage = self
+                    .snapshot
+                    .stage_attempts
+                    .iter()
+                    .find(|a| a.id == gate.attempt_id)
+                    .map(|a| a.stage_id.clone());
+                (run, stage)
+            } else {
+                (None, None)
+            }
+        } else {
+            (self.selected_run(), None)
+        };
+
+        let req = run_opt.and_then(|r| {
             self.snapshot
                 .requirements
                 .iter()
@@ -862,8 +1083,8 @@ impl App {
             active_field: FeedbackField::Title,
             route: self.active_tab.route_label().to_string(),
             project_id: req.map(|rq| rq.project_id.clone()),
-            run_id: run.map(|r| r.id.clone()),
-            stage_id: run.map(|r| r.current_stage.clone()),
+            run_id: run_opt.map(|r| r.id.clone()),
+            stage_id: stage_override.or_else(|| run_opt.map(|r| r.current_stage.clone())),
             error: None,
         }));
     }
@@ -990,16 +1211,16 @@ impl App {
                     *editing_note = !*editing_note;
                     None
                 }
-                KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if !*editing_note => {
-                    *approved = !*approved;
+                KeyCode::Left | KeyCode::Char('a') if !*editing_note => {
+                    *approved = Some(true);
                     None
                 }
-                KeyCode::Char('a') if !*editing_note => {
-                    *approved = true;
+                KeyCode::Right | KeyCode::Char('r') if !*editing_note => {
+                    *approved = Some(false);
                     None
                 }
-                KeyCode::Char('r') if !*editing_note => {
-                    *approved = false;
+                KeyCode::Char(' ') if !*editing_note => {
+                    *approved = Some(!approved.unwrap_or(false));
                     None
                 }
                 KeyCode::Backspace if *editing_note => {
@@ -1019,6 +1240,7 @@ impl App {
             },
             GateModalKind::HumanStageDecision {
                 transitions,
+                cursor,
                 selected_idx,
                 note,
                 editing_note,
@@ -1029,14 +1251,22 @@ impl App {
                     None
                 }
                 KeyCode::Up | KeyCode::Left | KeyCode::Char('k') if !*editing_note => {
-                    if *selected_idx > 0 {
-                        *selected_idx -= 1;
+                    if *cursor > 0 {
+                        *cursor -= 1;
                     }
                     None
                 }
                 KeyCode::Down | KeyCode::Right | KeyCode::Char('j') if !*editing_note => {
-                    if *selected_idx + 1 < transitions.len() {
-                        *selected_idx += 1;
+                    if *cursor + 1 < transitions.len() {
+                        *cursor += 1;
+                    }
+                    None
+                }
+                KeyCode::Char(' ') if !*editing_note && !transitions.is_empty() => {
+                    if *selected_idx == Some(*cursor) {
+                        *selected_idx = None;
+                    } else {
+                        *selected_idx = Some(*cursor);
                     }
                     None
                 }
@@ -1074,8 +1304,11 @@ impl App {
                         None
                     }
                     KeyCode::BackTab => {
-                        *editing_custom = false;
-                        *active_q = (*active_q + questions.len() - 1) % questions.len();
+                        if *editing_custom {
+                            *editing_custom = false;
+                        } else {
+                            *active_q = (*active_q + questions.len() - 1) % questions.len();
+                        }
                         None
                     }
                     KeyCode::Up | KeyCode::Char('k') if !*editing_custom => {
@@ -1113,33 +1346,131 @@ impl App {
                 }
             }
             GateModalKind::Brief {
-                scroll,
+                chunk_lines,
+                chunk_scroll,
+                questions,
+                focus,
                 notes,
-                editing_notes,
                 ..
             } => match key.code {
                 KeyCode::Tab => {
-                    *editing_notes = !*editing_notes;
+                    *focus = match *focus {
+                        BriefFocus::Chunks => {
+                            if questions.is_empty() {
+                                BriefFocus::Notes
+                            } else {
+                                BriefFocus::QuestionOptions(0)
+                            }
+                        }
+                        BriefFocus::QuestionOptions(idx) => BriefFocus::QuestionCustom(idx),
+                        BriefFocus::QuestionCustom(idx) => {
+                            if idx + 1 < questions.len() {
+                                BriefFocus::QuestionOptions(idx + 1)
+                            } else {
+                                BriefFocus::Notes
+                            }
+                        }
+                        BriefFocus::Notes => BriefFocus::Chunks,
+                    };
                     None
                 }
-                KeyCode::Up | KeyCode::Char('k') if !*editing_notes => {
-                    *scroll = scroll.saturating_sub(1);
+                KeyCode::BackTab => {
+                    *focus = match *focus {
+                        BriefFocus::Chunks => BriefFocus::Notes,
+                        BriefFocus::Notes => {
+                            if questions.is_empty() {
+                                BriefFocus::Chunks
+                            } else {
+                                BriefFocus::QuestionCustom(questions.len() - 1)
+                            }
+                        }
+                        BriefFocus::QuestionCustom(idx) => BriefFocus::QuestionOptions(idx),
+                        BriefFocus::QuestionOptions(idx) => {
+                            if idx == 0 {
+                                BriefFocus::Chunks
+                            } else {
+                                BriefFocus::QuestionCustom(idx - 1)
+                            }
+                        }
+                    };
                     None
                 }
-                KeyCode::Down | KeyCode::Char('j') if !*editing_notes => {
-                    *scroll = scroll.saturating_add(1);
+                KeyCode::Up | KeyCode::Char('k') => {
+                    match *focus {
+                        BriefFocus::Chunks => *chunk_scroll = chunk_scroll.saturating_sub(1),
+                        BriefFocus::QuestionOptions(idx) => {
+                            if let Some(q) = questions.get_mut(idx)
+                                && q.cursor > 0
+                            {
+                                q.cursor -= 1;
+                            }
+                        }
+                        BriefFocus::QuestionCustom(_) | BriefFocus::Notes => {}
+                    }
                     None
                 }
-                KeyCode::Backspace if *editing_notes => {
-                    notes.pop();
+                KeyCode::Down | KeyCode::Char('j') => {
+                    match *focus {
+                        BriefFocus::Chunks => {
+                            let max_scroll = chunk_lines.len().saturating_sub(1) as u16;
+                            *chunk_scroll = chunk_scroll.saturating_add(1).min(max_scroll);
+                        }
+                        BriefFocus::QuestionOptions(idx) => {
+                            if let Some(q) = questions.get_mut(idx)
+                                && q.cursor + 1 < q.question.options.len()
+                            {
+                                q.cursor += 1;
+                            }
+                        }
+                        BriefFocus::QuestionCustom(_) | BriefFocus::Notes => {}
+                    }
+                    None
+                }
+                KeyCode::Char(' ') => {
+                    if let BriefFocus::QuestionOptions(idx) = *focus
+                        && let Some(q) = questions.get_mut(idx)
+                    {
+                        q.toggle_current();
+                    } else if matches!(*focus, BriefFocus::QuestionCustom(_) | BriefFocus::Notes) {
+                        match *focus {
+                            BriefFocus::QuestionCustom(idx) => {
+                                if let Some(q) = questions.get_mut(idx) {
+                                    q.custom.push(' ');
+                                }
+                            }
+                            BriefFocus::Notes => notes.push(' '),
+                            _ => {}
+                        }
+                    }
+                    None
+                }
+                KeyCode::Backspace => {
+                    match *focus {
+                        BriefFocus::QuestionCustom(idx) => {
+                            if let Some(q) = questions.get_mut(idx) {
+                                q.custom.pop();
+                            }
+                        }
+                        BriefFocus::Notes => {
+                            notes.pop();
+                        }
+                        _ => {}
+                    }
                     None
                 }
                 KeyCode::Char(c)
-                    if *editing_notes
-                        && !key.modifiers.contains(KeyModifiers::CONTROL)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
                         && !key.modifiers.contains(KeyModifiers::ALT) =>
                 {
-                    notes.push(c);
+                    match *focus {
+                        BriefFocus::QuestionCustom(idx) => {
+                            if let Some(q) = questions.get_mut(idx) {
+                                q.custom.push(c);
+                            }
+                        }
+                        BriefFocus::Notes => notes.push(c),
+                        _ => {}
+                    }
                     None
                 }
                 KeyCode::Enter => submit(gm, &mut self.submitting),

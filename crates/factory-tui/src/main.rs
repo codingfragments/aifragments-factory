@@ -1,8 +1,10 @@
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
+use crossterm::cursor::Show;
 use crossterm::event::{self, Event, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -15,6 +17,50 @@ use factory_tui::{
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::sync::{mpsc, watch};
+
+static RAW_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ALT_SCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Idempotent terminal restoration invoked on normal exit, partial-init rollback, AND panic hook (P1-4).
+fn restore_terminal() {
+    if ALT_SCREEN_ACTIVE.swap(false, Ordering::SeqCst) {
+        let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
+    } else {
+        let _ = execute!(io::stdout(), Show);
+    }
+    if RAW_MODE_ACTIVE.swap(false, Ordering::SeqCst) {
+        let _ = disable_raw_mode();
+    }
+}
+
+/// RAII terminal guard that arms cleanup immediately after enabling raw mode and installs a panic hook (P1-4).
+struct TerminalGuard;
+
+impl TerminalGuard {
+    fn enter() -> io::Result<Self> {
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore_terminal();
+            prev_hook(info);
+        }));
+
+        enable_raw_mode()?;
+        RAW_MODE_ACTIVE.store(true, Ordering::SeqCst);
+
+        if let Err(err) = execute!(io::stdout(), EnterAlternateScreen) {
+            restore_terminal();
+            return Err(err);
+        }
+        ALT_SCREEN_ACTIVE.store(true, Ordering::SeqCst);
+        Ok(Self)
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        restore_terminal();
+    }
+}
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliTheme {
@@ -55,38 +101,22 @@ struct Cli {
     poll_ms: u64,
 }
 
-/// RAII terminal guard guaranteeing raw mode and alternate screen are ALWAYS restored on exit or panic.
-struct TerminalGuard;
-
-impl TerminalGuard {
-    fn enter() -> io::Result<Self> {
-        enable_raw_mode()?;
-        execute!(io::stdout(), EnterAlternateScreen)?;
-        Ok(Self)
-    }
-}
-
-impl Drop for TerminalGuard {
-    fn drop(&mut self) {
-        let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
-    }
-}
-
 fn spawn_command(
     backend: Arc<dyn TuiBackend>,
     cmd: AppCommand,
+    refresh_seq: u64,
     res_tx: mpsc::UnboundedSender<CommandResult>,
 ) {
     tokio::spawn(async move {
         let result = match cmd {
-            AppCommand::Refresh => CommandResult::StateLoaded(
-                backend
+            AppCommand::Refresh => CommandResult::StateLoaded {
+                seq: refresh_seq,
+                result: backend
                     .fetch_state()
                     .await
                     .map(Box::new)
                     .map_err(|e| e.to_string()),
-            ),
+            },
             AppCommand::ResolveGate { gate_id, response } => CommandResult::GateResolved {
                 gate_id: gate_id.clone(),
                 result: backend
@@ -125,7 +155,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         (Arc::new(http.clone()), Some(http))
     };
 
-    // Fetch initial snapshot (if live daemon is unreachable, fall back cleanly to standalone --demo with a warning!)
+    // P1-3: Fall back to standalone --demo ONLY on genuine connectivity errors (connect/timeout),
+    // surfacing API errors and incompatible JSON directly so daemon bugs are never masked!
     let (backend, sse_client, initial_snapshot, fallback_msg): (
         Arc<dyn TuiBackend>,
         Option<HttpTuiClient>,
@@ -133,7 +164,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Option<String>,
     ) = match backend.fetch_state().await {
         Ok(snap) => (backend, sse_client, snap, None),
-        Err(err) if !cli.demo => {
+        Err(err) if !cli.demo && err.is_connectivity_error() => {
             let demo = Arc::new(DemoTuiClient::new()?);
             let snap = demo.fetch_state().await?;
             let msg = format!(
@@ -148,7 +179,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = App::new(
         initial_snapshot,
         cli.theme.into(),
-        backend.is_demo(),
+        backend.is_standalone_demo(),
         backend.endpoint_label(),
     );
     if let Some(msg) = fallback_msg {
@@ -161,7 +192,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let _sse_handle = sse_client.map(|c| c.spawn_sse_listener(sse_tx, shut_rx.clone()));
 
-    // Spawn dedicated blocking crossterm event reader so keyboard input never starves Tokio
     let (key_tx, mut key_rx) = mpsc::unbounded_channel::<Event>();
     let key_shut = shut_rx.clone();
     std::thread::spawn(move || {
@@ -170,9 +200,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 && let Ok(ev) = event::read()
                 && key_tx.send(ev).is_err()
             {
-                break;
-            }
-            if key_shut.has_changed().unwrap_or(false) && *key_shut.borrow() {
                 break;
             }
         }
@@ -185,7 +212,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut poll_interval = tokio::time::interval(Duration::from_millis(poll_ms));
     poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+    // P1-1: Serialize snapshot refreshes with in-flight + dirty coalescing AND monotonic sequence numbers.
+    let mut refresh_in_flight = false;
+    let mut refresh_dirty = false;
+    let request_refresh =
+        |app: &mut App,
+         in_flight: &mut bool,
+         dirty: &mut bool,
+         backend: &Arc<dyn TuiBackend>,
+         res_tx: &mpsc::UnboundedSender<CommandResult>| {
+            if *in_flight {
+                *dirty = true;
+                return;
+            }
+            *in_flight = true;
+            *dirty = false;
+            let seq = app.next_refresh_seq();
+            spawn_command(backend.clone(), AppCommand::Refresh, seq, res_tx.clone());
+        };
+
     loop {
+        if let Ok(size) = terminal.size() {
+            app.update_terminal_size(size.width, size.height);
+        }
         terminal.draw(|frame| render(frame, &app))?;
         if app.should_quit {
             break;
@@ -193,37 +242,90 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         tokio::select! {
             Some(ev) = key_rx.recv() => {
-                if let Event::Key(key) = ev
-                    && key.kind == KeyEventKind::Press
-                    && let Some(cmd) = app.handle_key(key)
-                {
-                    if matches!(cmd, AppCommand::Quit) {
-                        break;
+                match ev {
+                    Event::Resize(cols, rows) => {
+                        app.update_terminal_size(cols, rows);
                     }
-                    spawn_command(backend.clone(), cmd, res_tx.clone());
+                    Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        if let Some(cmd) = app.handle_key(key) {
+                            match cmd {
+                                AppCommand::Quit => break,
+                                AppCommand::Refresh => request_refresh(
+                                    &mut app,
+                                    &mut refresh_in_flight,
+                                    &mut refresh_dirty,
+                                    &backend,
+                                    &res_tx,
+                                ),
+                                other => spawn_command(backend.clone(), other, 0, res_tx.clone()),
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             Some(sig) = sse_rx.recv() => {
                 match sig {
                     SseSignal::Connected => {
                         app.sse_connected = true;
-                        spawn_command(backend.clone(), AppCommand::Refresh, res_tx.clone());
+                        request_refresh(
+                            &mut app,
+                            &mut refresh_in_flight,
+                            &mut refresh_dirty,
+                            &backend,
+                            &res_tx,
+                        );
                     }
                     SseSignal::Disconnected => {
                         app.sse_connected = false;
                     }
                     SseSignal::RefreshNeeded => {
-                        spawn_command(backend.clone(), AppCommand::Refresh, res_tx.clone());
+                        request_refresh(
+                            &mut app,
+                            &mut refresh_in_flight,
+                            &mut refresh_dirty,
+                            &backend,
+                            &res_tx,
+                        );
                     }
                 }
             }
             Some(res) = res_rx.recv() => {
+                let was_refresh = matches!(res, CommandResult::StateLoaded { .. });
+                if was_refresh {
+                    refresh_in_flight = false;
+                }
                 if let Some(follow_up) = app.apply_command_result(res) {
-                    spawn_command(backend.clone(), follow_up, res_tx.clone());
+                    match follow_up {
+                        AppCommand::Refresh => request_refresh(
+                            &mut app,
+                            &mut refresh_in_flight,
+                            &mut refresh_dirty,
+                            &backend,
+                            &res_tx,
+                        ),
+                        AppCommand::Quit => break,
+                        other => spawn_command(backend.clone(), other, 0, res_tx.clone()),
+                    }
+                }
+                if was_refresh && refresh_dirty {
+                    request_refresh(
+                        &mut app,
+                        &mut refresh_in_flight,
+                        &mut refresh_dirty,
+                        &backend,
+                        &res_tx,
+                    );
                 }
             }
-            _ = poll_interval.tick(), if !backend.is_demo() => {
-                spawn_command(backend.clone(), AppCommand::Refresh, res_tx.clone());
+            _ = poll_interval.tick(), if !backend.is_standalone_demo() => {
+                request_refresh(
+                    &mut app,
+                    &mut refresh_in_flight,
+                    &mut refresh_dirty,
+                    &backend,
+                    &res_tx,
+                );
             }
         }
     }

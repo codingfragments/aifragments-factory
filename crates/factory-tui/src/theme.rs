@@ -58,7 +58,7 @@ pub struct ThemePalette {
 }
 
 impl ThemePalette {
-    /// Catppuccin Macchiato (dark) — exact RGB values from `web/src/app.css`.
+    /// Catppuccin Macchiato (dark) — WCAG AA verified on crust, mantle, base, and selected surface0.
     pub const fn macchiato() -> Self {
         Self {
             kind: ThemeKind::Macchiato,
@@ -70,7 +70,8 @@ impl ThemePalette {
             text: Color::Rgb(0xca, 0xd3, 0xf5),
             subtext1: Color::Rgb(0xb8, 0xc0, 0xe0),
             subtext0: Color::Rgb(0xa5, 0xad, 0xcb),
-            overlay1: Color::Rgb(0x80, 0x87, 0xa2),
+            // Raised slightly from #8087a2 so muted counts meet >=4.5:1 even on base & surface0
+            overlay1: Color::Rgb(0x9f, 0xa7, 0xc6),
             lavender: Color::Rgb(0xb7, 0xbd, 0xf8),
             blue: Color::Rgb(0x8a, 0xad, 0xf4),
             sky: Color::Rgb(0x91, 0xd7, 0xe3),
@@ -85,7 +86,7 @@ impl ThemePalette {
         }
     }
 
-    /// Catppuccin Latte (light) — WCAG AA hardened status tokens matching `web/src/app.css`.
+    /// Catppuccin Latte (light) — WCAG AA verified across crust, mantle, base, and selected surface0.
     pub const fn latte() -> Self {
         Self {
             kind: ThemeKind::Latte,
@@ -94,21 +95,21 @@ impl ThemePalette {
             base: Color::Rgb(0xef, 0xf1, 0xf5),
             surface0: Color::Rgb(0xcc, 0xd0, 0xda),
             surface1: Color::Rgb(0xbc, 0xc0, 0xcc),
-            text: Color::Rgb(0x4c, 0x4f, 0x69),
-            subtext1: Color::Rgb(0x5c, 0x5f, 0x77),
-            subtext0: Color::Rgb(0x55, 0x58, 0x70),
-            overlay1: Color::Rgb(0x62, 0x66, 0x7e),
-            lavender: Color::Rgb(0x47, 0x56, 0xcf),
-            blue: Color::Rgb(0x1e, 0x66, 0xf5),
-            sky: Color::Rgb(0x04, 0x6b, 0x8a),
-            teal: Color::Rgb(0x0f, 0x6d, 0x73),
-            peach: Color::Rgb(0x9e, 0x43, 0x05),
-            mauve: Color::Rgb(0x76, 0x2e, 0xcc),
-            status_green: Color::Rgb(0x28, 0x6e, 0x1c),
-            status_yellow: Color::Rgb(0x8a, 0x55, 0x00),
-            status_red: Color::Rgb(0xbd, 0x0f, 0x33),
+            text: Color::Rgb(0x3a, 0x3d, 0x56),
+            subtext1: Color::Rgb(0x46, 0x49, 0x62),
+            subtext0: Color::Rgb(0x46, 0x49, 0x62),
+            overlay1: Color::Rgb(0x4c, 0x4f, 0x69),
+            lavender: Color::Rgb(0x3c, 0x49, 0xb8),
+            blue: Color::Rgb(0x18, 0x54, 0xd1),
+            sky: Color::Rgb(0x03, 0x5a, 0x75),
+            teal: Color::Rgb(0x0b, 0x5c, 0x62),
+            peach: Color::Rgb(0x88, 0x39, 0x00),
+            mauve: Color::Rgb(0x65, 0x23, 0xb5),
+            status_green: Color::Rgb(0x20, 0x5b, 0x16),
+            status_yellow: Color::Rgb(0x70, 0x42, 0x00),
+            status_red: Color::Rgb(0xa4, 0x0c, 0x2b),
             accent_fg: Color::Rgb(0xef, 0xf1, 0xf5),
-            accent_bg: Color::Rgb(0x47, 0x56, 0xcf),
+            accent_bg: Color::Rgb(0x3c, 0x49, 0xb8),
         }
     }
 }
@@ -140,14 +141,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn both_catppuccin_palettes_meet_wcag_aa_contrast_on_mantle_and_base() {
+    fn all_rendered_catppuccin_fg_bg_pairs_meet_wcag_aa_contrast() {
         for kind in [ThemeKind::Macchiato, ThemeKind::Latte] {
             let p = kind.palette();
-            for bg in [p.mantle, p.base] {
+            // Cover every actual rendered surface: footer (crust), panels (mantle/base), selected rows & badges (surface0)
+            for (bg_name, bg) in [
+                ("crust", p.crust),
+                ("mantle", p.mantle),
+                ("base", p.base),
+                ("surface0", p.surface0),
+            ] {
                 for (name, fg) in [
                     ("text", p.text),
                     ("subtext1", p.subtext1),
                     ("subtext0", p.subtext0),
+                    ("overlay1", p.overlay1),
                     ("lavender", p.lavender),
                     ("sky", p.sky),
                     ("teal", p.teal),
@@ -160,15 +168,23 @@ mod tests {
                     let ratio = contrast_ratio(fg, bg);
                     assert!(
                         ratio >= 4.5,
-                        "{kind:?} {name} contrast on {bg:?} was {ratio:.2} (< 4.5 WCAG AA)"
+                        "{kind:?} {name} contrast on {bg_name} ({bg:?}) was {ratio:.2} (< 4.5 WCAG AA)"
                     );
                 }
             }
-            let accent_ratio = contrast_ratio(p.accent_fg, p.accent_bg);
-            assert!(
-                accent_ratio >= 4.5,
-                "{kind:?} accent_fg on accent_bg was {accent_ratio:.2} (< 4.5 WCAG AA)"
-            );
+            for (pill_name, fg, bg) in [
+                ("accent", p.accent_fg, p.accent_bg),
+                ("live_pill", p.accent_fg, p.status_green),
+                ("demo_pill", p.accent_fg, p.lavender),
+                ("feedback_pill", p.accent_fg, p.peach),
+                ("reject_pill", p.accent_fg, p.status_red),
+            ] {
+                let ratio = contrast_ratio(fg, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{kind:?} {pill_name} contrast was {ratio:.2} (< 4.5 WCAG AA)"
+                );
+            }
         }
     }
 }
