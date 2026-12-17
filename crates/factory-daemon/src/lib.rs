@@ -3463,14 +3463,36 @@ mod tests {
             .unwrap();
         assert!(fts_b.is_empty());
 
-        // P1 #4: Two simultaneous Revert calls on the SAME `Indexed` event MUST both return `Reverted`
-        // (never overwriting `Reverted` with `RevertConflict`)!
-        let (conc_rev1, conc_rev2) = tokio::join!(
-            state2.revert_awareness_event_durable(&aw_pending_id),
-            state2.revert_awareness_event_durable(&aw_pending_id)
+        // P1 #4 & P2: Deterministic lock-contended concurrent Revert — hold the canonical target lock
+        // while BOTH tasks read `Indexed` and queue on the mutex, then release! Both MUST return `Reverted`!
+        let canon_mem = std::fs::canonicalize(&mem_root).unwrap();
+        let target_key = state::canonical_memory_target_key(
+            &canon_mem,
+            MemoryLayer::Persona,
+            "merge-verifier",
+            "personas/merge-verifier/rules.md",
         );
-        assert_eq!(conc_rev1.unwrap().status, MemoryAwarenessStatus::Reverted);
-        assert_eq!(conc_rev2.unwrap().status, MemoryAwarenessStatus::Reverted);
+        let held_lock = state2.memory_target_lock(&target_key).unwrap();
+        let held_guard = held_lock.lock().await;
+        let s_r1 = state2.clone();
+        let id_r1 = aw_pending_id.clone();
+        let t_rev1 = tokio::spawn(async move { s_r1.revert_awareness_event_durable(&id_r1).await });
+        let s_r2 = state2.clone();
+        let id_r2 = aw_pending_id.clone();
+        let t_rev2 = tokio::spawn(async move { s_r2.revert_awareness_event_durable(&id_r2).await });
+        // Give both tasks time to load the stale `Indexed` row and block on `_target_guard`!
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!t_rev1.is_finished() && !t_rev2.is_finished());
+        drop(held_guard);
+        let (conc_rev1, conc_rev2) = tokio::join!(t_rev1, t_rev2);
+        assert_eq!(
+            conc_rev1.unwrap().unwrap().status,
+            MemoryAwarenessStatus::Reverted
+        );
+        assert_eq!(
+            conc_rev2.unwrap().unwrap().status,
+            MemoryAwarenessStatus::Reverted
+        );
         let final_a = state2
             .store
             .lock()
@@ -3614,6 +3636,7 @@ mod tests {
             .unwrap();
         assert_eq!(rej_repo.status(), StatusCode::BAD_REQUEST);
         let rej_proj = app2
+            .clone()
             .oneshot(
                 Request::post("/api/memory/proposals/mp-foreign-proj/accept")
                     .body(Body::empty())
@@ -3634,6 +3657,168 @@ mod tests {
                 .is_err(),
             "durable awareness promotion MUST also reject foreign-project repo IDs"
         );
+        assert!(
+            state2
+                .apply_awareness_promotion_durable(
+                    &foreign_proj_prop,
+                    None,
+                    None,
+                    MemoryGovernancePolicy::AutoWithAwareness
+                )
+                .await
+                .is_err(),
+            "durable awareness promotion MUST also reject foreign-project project IDs"
+        );
+
+        // P1 #1 (Legacy repo slug colliding with a project slug on the same memory root):
+        // Register repo slug `beta` inside project `alpha` (while project `beta` exists on the SAME mem_root!).
+        // A proposal from `alpha` targeting legacy `repos/beta/beta-svc/notes.md` MUST be rejected
+        // on BOTH HTTP accept AND durable awareness promotion!
+        let alpha_proj_id = state2
+            .store
+            .lock()
+            .unwrap()
+            .list_projects()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.slug == "alpha")
+            .unwrap()
+            .id;
+        state2
+            .store
+            .lock()
+            .unwrap()
+            .upsert_repository(&Repository {
+                id: "repo-alpha-named-beta".into(),
+                project_id: alpha_proj_id,
+                slug: "beta".into(),
+                local_path: repo_dir.to_string_lossy().into_owned(),
+                default_branch: "main".into(),
+                arch_role: "collision".into(),
+                in_repo_memory_paths: vec![],
+            })
+            .unwrap();
+        let colliding_legacy_prop = MemoryProposal {
+            id: "mp-collide-proj-ns".into(),
+            run_id: run_id.clone(), // Project `alpha`
+            target_layer: MemoryLayer::Repository,
+            scope_id: "repo-alpha-named-beta".into(), // alpha's own repo named `beta`!
+            target_path: "repos/beta/beta-svc/notes.md".into(), // collides with project `beta`'s qualified namespace!
+            rationale: "legacy collision check".into(),
+            diff_markdown: "+should be rejected".into(),
+            status: MemoryProposalStatus::Pending,
+            created_at_ms: 615,
+        };
+        state2
+            .store
+            .lock()
+            .unwrap()
+            .upsert_memory_proposal(&colliding_legacy_prop)
+            .unwrap();
+        let rej_collide = app2
+            .oneshot(
+                Request::post("/api/memory/proposals/mp-collide-proj-ns/accept")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rej_collide.status(),
+            StatusCode::CONFLICT,
+            "legacy repo path colliding with another project slug MUST be rejected"
+        );
+        assert!(
+            state2
+                .apply_awareness_promotion_durable(
+                    &colliding_legacy_prop,
+                    None,
+                    None,
+                    MemoryGovernancePolicy::AutoWithAwareness
+                )
+                .await
+                .is_err(),
+            "durable awareness promotion MUST reject legacy repo path colliding with project namespace"
+        );
+
+        // P1 #3: Retryable Git error during PendingWrite recovery MUST keep status `PendingWrite`
+        // (NOT prematurely mark `Failed`), and succeed once Git is available again!
+        let prop_retryable = MemoryProposal {
+            id: "mp-retryable-git".into(),
+            run_id: run_id.clone(),
+            target_layer: MemoryLayer::Persona,
+            scope_id: "merge-verifier".into(),
+            target_path: "personas/merge-verifier/retryable.md".into(),
+            rationale: "transient git error".into(),
+            diff_markdown: "+RETRYABLE_RECOVERED_TOKEN".into(),
+            status: MemoryProposalStatus::Pending,
+            created_at_ms: 620,
+        };
+        {
+            let store = state2.store.lock().unwrap();
+            store.upsert_memory_proposal(&prop_retryable).unwrap();
+            store
+                .upsert_memory_awareness_event(&MemoryAwarenessEvent {
+                    id: "aw-retryable".into(),
+                    operation_id: "op-retryable".into(),
+                    revert_operation_id: None,
+                    proposal_id: prop_retryable.id.clone(),
+                    run_id: run_id.clone(),
+                    change_id: None,
+                    persona_id: Some("merge-verifier".into()),
+                    target_layer: MemoryLayer::Persona,
+                    scope_id: "merge-verifier".into(),
+                    rel_path: "personas/merge-verifier/retryable.md".into(),
+                    before_file_sha256: None,
+                    after_file_sha256: None,
+                    revert_expected_file_sha256: None,
+                    promoted_block_sha256: factory_memory::sha256_hex(b"RETRYABLE_RECOVERED_TOKEN"),
+                    edited_block_sha256: None,
+                    commit_sha: None,
+                    revert_commit_sha: None,
+                    diff_markdown: prop_retryable.diff_markdown.clone(),
+                    status: MemoryAwarenessStatus::PendingWrite,
+                    created_at_ms: 621,
+                    acknowledged_at_ms: None,
+                    reverted_at_ms: None,
+                })
+                .unwrap();
+        }
+        // Temporarily move `.git` aside to simulate transient Git unavailability -> stays PendingWrite!
+        let git_dir = mem_root.join(".git");
+        let git_backup = tmp.join("git-backup");
+        std::fs::rename(&git_dir, &git_backup).unwrap();
+        let _ = state2.reconcile_pending_awareness_events().await.unwrap();
+        let mid_retry = state2
+            .store
+            .lock()
+            .unwrap()
+            .list_memory_awareness_events()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == "aw-retryable")
+            .unwrap();
+        assert_eq!(
+            mid_retry.status,
+            MemoryAwarenessStatus::PendingWrite,
+            "transient Git error MUST leave PendingWrite retryable (not Failed)"
+        );
+        // Restore `.git` -> next reconciliation recovers cleanly to Indexed!
+        std::fs::rename(&git_backup, &git_dir).unwrap();
+        assert_eq!(
+            state2.reconcile_pending_awareness_events().await.unwrap(),
+            1
+        );
+        let after_retry = state2
+            .store
+            .lock()
+            .unwrap()
+            .list_memory_awareness_events()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == "aw-retryable")
+            .unwrap();
+        assert_eq!(after_retry.status, MemoryAwarenessStatus::Indexed);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

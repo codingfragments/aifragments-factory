@@ -1088,6 +1088,36 @@ repos:
             "root commit MUST NOT leave a staged deletion in normal index: {porcelain}"
         );
 
+        // P1 #2: Simulate interruption BETWEEN isolated root commit and normal-index sync
+        // (by removing ONLY `notes?.md` from `.git/index` while keeping `HEAD` + disk + staged `notes1.md`),
+        // then invoke crash recovery via `execute_awareness_write_and_commit`!
+        let rm_cached = std::process::Command::new("git")
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .args(["rm", "--cached", "--", "personas/merge-verifier/notes?.md"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(rm_cached.status.success());
+        let recovered_w = execute_awareness_write_and_commit(&mem_repo, &prep_w).unwrap();
+        assert_eq!(
+            recovered_w.commit_sha, app_w.commit_sha,
+            "recovery MUST reuse existing root commit without duplicate commit"
+        );
+        let porcelain_after_rec = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["status", "--porcelain"])
+                .current_dir(&root)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert!(porcelain_after_rec.contains("A  personas/merge-verifier/notes1.md"));
+        assert!(
+            !porcelain_after_rec.contains("D  personas/merge-verifier/notes?.md"),
+            "crash recovery MUST repair missing root-commit index entry: {porcelain_after_rec}"
+        );
+
         // 2. P1 #5: Byte-exact round-trip revert for 0, 1, 2, 3 trailing newlines AND empty file!
         for (idx, original) in [
             "",
@@ -1204,6 +1234,18 @@ repos:
         assert!(matches!(
             strict_repo.scan_all_with_owners(&alpha_owner),
             Err(MemoryError::AmbiguousProjectRepoDirectory { slug }) if slug == "alpha"
+        ));
+        // P2: Unresolved `projects/<slug>/` directory MUST return UnownedProjectScope!
+        let _ = fs::remove_dir_all(strict_root.join("repos"));
+        fs::create_dir_all(strict_root.join("projects/unknown-proj")).unwrap();
+        fs::write(
+            strict_root.join("projects/unknown-proj/adr.md"),
+            "# Unowned Project\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            strict_repo.scan_all_with_owners(&alpha_owner),
+            Err(MemoryError::UnownedProjectScope { slug }) if slug == "unknown-proj"
         ));
 
         let _ = fs::remove_dir_all(&root);

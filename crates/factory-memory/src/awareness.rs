@@ -201,6 +201,10 @@ pub fn execute_awareness_write_and_commit(
     if let Some(existing_sha) =
         find_git_commit_by_exact_trailer(repo.root(), "Factory-Op", &prepared.operation_id)?
     {
+        // P1 #2: Recover from a crash between isolated root commit and normal-index sync!
+        // If `abs_target` exists in `HEAD` (at `existing_sha`) and on disk, yet is absent from
+        // `.git/index`, restore ONLY its index entry from `HEAD` without touching unrelated staged files!
+        repair_missing_index_entry_from_head(repo.root(), &prepared.abs_target)?;
         let doc = load_doc_from_file_scoped(
             repo.root(),
             &prepared.abs_target,
@@ -709,19 +713,7 @@ fn git_commit_single_path_isolated(
             )));
         }
         // Synchronize ONLY the committed target into the normal index (preserving unrelated staged files!).
-        let sync_idx = Command::new("git")
-            .env("GIT_LITERAL_PATHSPECS", "1")
-            .arg("add")
-            .arg("--")
-            .arg(rel)
-            .current_dir(repo_root)
-            .output()?;
-        if !sync_idx.status.success() {
-            return Err(MemoryError::Git(format!(
-                "git index sync after root commit failed: {}",
-                String::from_utf8_lossy(&sync_idx.stderr).trim()
-            )));
-        }
+        repair_missing_index_entry_from_head(repo_root, abs_target)?;
     }
 
     let rev = Command::new("git")
@@ -735,4 +727,87 @@ fn git_commit_single_path_isolated(
         )));
     }
     Ok(String::from_utf8_lossy(&rev.stdout).trim().to_string())
+}
+
+/// If `abs_target` is present in `HEAD` and on disk yet missing from `.git/index` (e.g. crash
+/// right after an isolated root commit before normal-index sync), restore ONLY its exact `HEAD`
+/// cacheinfo entry into `.git/index` without touching unrelated staged entries or newer staging (P1 #2).
+fn repair_missing_index_entry_from_head(repo_root: &Path, abs_target: &Path) -> MemoryResult<()> {
+    let rel = abs_target
+        .strip_prefix(repo_root)
+        .map_err(|_| MemoryError::UnsafePath {
+            path: abs_target.to_string_lossy().into_owned(),
+            reason: "target outside memory git root".into(),
+        })?;
+    let rel_str = rel.to_str().ok_or_else(|| MemoryError::UnsafePath {
+        path: abs_target.to_string_lossy().into_owned(),
+        reason: "non-UTF-8 path in memory git root".into(),
+    })?;
+
+    // Check if `.git/index` already has an entry for `rel` (never overwrite intentional staging!).
+    let in_index = Command::new("git")
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .args(["ls-files", "--stage", "--", rel_str])
+        .current_dir(repo_root)
+        .output()?;
+    if !in_index.status.success() {
+        return Err(MemoryError::Git(format!(
+            "git ls-files --stage failed: {}",
+            String::from_utf8_lossy(&in_index.stderr).trim()
+        )));
+    }
+    if !in_index.stdout.is_empty() {
+        return Ok(());
+    }
+
+    // Look up exact `(mode, oid)` in `HEAD` tree (only repair if file is present in `HEAD` AND on disk).
+    if !abs_target.is_file() {
+        return Ok(());
+    }
+    let head_tree = Command::new("git")
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .args(["ls-tree", "-z", "HEAD", "--", rel_str])
+        .current_dir(repo_root)
+        .output()?;
+    if !head_tree.status.success() || head_tree.stdout.is_empty() {
+        return Ok(());
+    }
+    let entry_bytes = head_tree
+        .stdout
+        .split(|&b| b == 0)
+        .find(|e| !e.is_empty())
+        .unwrap_or(&[]);
+    let Ok(entry_str) = std::str::from_utf8(entry_bytes) else {
+        return Ok(());
+    };
+    let Some((meta_part, path_part)) = entry_str.split_once('\t') else {
+        return Ok(());
+    };
+    if path_part != rel_str {
+        return Ok(());
+    }
+    let mut fields = meta_part.split_whitespace();
+    let mode = fields.next().unwrap_or("");
+    let obj_type = fields.next().unwrap_or("");
+    let blob_oid = fields.next().unwrap_or("");
+    if obj_type != "blob" || mode.is_empty() || blob_oid.is_empty() {
+        return Ok(());
+    }
+
+    let upd = Command::new("git")
+        .args([
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("{mode},{blob_oid},{rel_str}"),
+        ])
+        .current_dir(repo_root)
+        .output()?;
+    if !upd.status.success() {
+        return Err(MemoryError::Git(format!(
+            "git update-index --cacheinfo failed: {}",
+            String::from_utf8_lossy(&upd.stderr).trim()
+        )));
+    }
+    Ok(())
 }

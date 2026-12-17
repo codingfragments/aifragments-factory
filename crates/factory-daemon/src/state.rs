@@ -444,9 +444,15 @@ impl AppState {
                         .iter()
                         .filter(|h| h.repo_slug == repo.slug)
                         .count();
-                    if same_slug_count != 1 {
+                    // P1 #1: Reject legacy `repos/<repo_slug>/...` whenever `<repo_slug>` ALSO
+                    // collides with ANY project slug on the same memory root (prevents writing into
+                    // another project's qualified namespace `repos/<other_project>/<other_repo>/...`)!
+                    let collides_with_project_slug = owners_on_root
+                        .iter()
+                        .any(|h| !h.project_slug.is_empty() && h.project_slug == repo.slug);
+                    if same_slug_count != 1 || collides_with_project_slug {
                         return Err(ApiError::Conflict(format!(
-                            "legacy repository memory path `{target_path}` is ambiguous under `{mem_root}`; use project-qualified `repos/{}/{}/...`",
+                            "legacy repository memory path `{target_path}` is ambiguous or collides with a project namespace under `{mem_root}`; use project-qualified `repos/{}/{}/...`",
                             orig_proj.slug, repo.slug
                         )));
                     }
@@ -746,14 +752,12 @@ impl AppState {
                     };
                     let Some(proposal) = proposal else {
                         tracing::warn!(
-                            "awareness recovery op `{}` (event `{}`) failed permanently: proposal `{}` missing",
-                            ev.operation_id,
-                            ev.id,
-                            ev.proposal_id
+                            operation_id = %ev.operation_id,
+                            event_id = %ev.id,
+                            proposal_id = %ev.proposal_id,
+                            "awareness recovery failed permanently: source proposal missing"
                         );
-                        if let Ok(store) = self.store.lock() {
-                            let _ = store.mark_awareness_failed(&ev.id);
-                        }
+                        self.mark_awareness_failed_strict(&ev.id)?;
                         continue;
                     };
                     let (mem_root, target_slug, scope_owner_id) = match self
@@ -765,13 +769,16 @@ impl AppState {
                         ) {
                         Ok(ctx) => ctx,
                         Err(err) => {
+                            let permanent = is_permanent_api_error(&err);
                             tracing::warn!(
-                                "awareness recovery op `{}` (event `{}`) failed permanently resolving target: {err}",
-                                ev.operation_id,
-                                ev.id
+                                operation_id = %ev.operation_id,
+                                event_id = %ev.id,
+                                permanent,
+                                error = %err,
+                                "awareness recovery target resolution error"
                             );
-                            if let Ok(store) = self.store.lock() {
-                                let _ = store.mark_awareness_failed(&ev.id);
+                            if permanent {
+                                self.mark_awareness_failed_strict(&ev.id)?;
                             }
                             continue;
                         }
@@ -780,19 +787,17 @@ impl AppState {
                     let mem_repo = match MemoryRepository::open(&mem_root) {
                         Ok(r) => r,
                         Err(err) => {
-                            let permanent = matches!(
-                                err,
-                                factory_memory::MemoryError::InvalidMemoryRoot(_)
-                                    | factory_memory::MemoryError::SymlinkNotAllowed(_)
-                                    | factory_memory::MemoryError::UnsafePath { .. }
-                            );
+                            let permanent = is_permanent_memory_error(&err);
                             tracing::warn!(
-                                "awareness recovery op `{}` (event `{}`) failed opening memory root `{mem_root}` (permanent={permanent}): {err}",
-                                ev.operation_id,
-                                ev.id
+                                operation_id = %ev.operation_id,
+                                event_id = %ev.id,
+                                memory_root = %mem_root,
+                                permanent,
+                                error = %err,
+                                "awareness recovery failed opening memory root"
                             );
-                            if permanent && let Ok(store) = self.store.lock() {
-                                let _ = store.mark_awareness_failed(&ev.id);
+                            if permanent {
+                                self.mark_awareness_failed_strict(&ev.id)?;
                             }
                             continue;
                         }
@@ -816,13 +821,17 @@ impl AppState {
                     ) {
                         Ok(p) => p,
                         Err(err) => {
+                            // P1 #3: Separate deterministic validation/governance errors from retryable I/O!
+                            let permanent = is_permanent_memory_error(&err);
                             tracing::warn!(
-                                "awareness recovery op `{}` (event `{}`) failed permanently preparing promotion: {err}",
-                                ev.operation_id,
-                                ev.id
+                                operation_id = %ev.operation_id,
+                                event_id = %ev.id,
+                                permanent,
+                                error = %err,
+                                "awareness recovery preparation error"
                             );
-                            if let Ok(store) = self.store.lock() {
-                                let _ = store.mark_awareness_failed(&ev.id);
+                            if permanent {
+                                self.mark_awareness_failed_strict(&ev.id)?;
                             }
                             continue;
                         }
@@ -842,20 +851,16 @@ impl AppState {
                             recovered += 1;
                         }
                         Err(err) => {
-                            let permanent = matches!(
-                                err,
-                                factory_memory::MemoryError::InvalidPromotion { .. }
-                                    | factory_memory::MemoryError::UnsafePath { .. }
-                                    | factory_memory::MemoryError::SymlinkNotAllowed(_)
-                                    | factory_memory::MemoryError::FileTooLarge { .. }
-                            );
+                            let permanent = is_permanent_memory_error(&err);
                             tracing::warn!(
-                                "awareness recovery op `{}` (event `{}`) execute error (permanent={permanent}): {err}",
-                                ev.operation_id,
-                                ev.id
+                                operation_id = %ev.operation_id,
+                                event_id = %ev.id,
+                                permanent,
+                                error = %err,
+                                "awareness recovery execute error"
                             );
-                            if permanent && let Ok(store) = self.store.lock() {
-                                let _ = store.mark_awareness_failed(&ev.id);
+                            if permanent {
+                                self.mark_awareness_failed_strict(&ev.id)?;
                             }
                         }
                     }
@@ -864,15 +869,16 @@ impl AppState {
                     match self.revert_awareness_event_durable(&ev.id).await {
                         Ok(_) => recovered += 1,
                         Err(err) => {
+                            let permanent = is_permanent_api_error(&err);
                             tracing::warn!(
-                                "awareness revert recovery op `{:?}` (event `{}`) failed: {err}",
-                                ev.revert_operation_id,
-                                ev.id
+                                operation_id = ?ev.revert_operation_id,
+                                event_id = %ev.id,
+                                permanent,
+                                error = %err,
+                                "awareness revert recovery failed"
                             );
-                            if matches!(err, ApiError::BadRequest(_))
-                                && let Ok(store) = self.store.lock()
-                            {
-                                let _ = store.mark_awareness_failed(&ev.id);
+                            if permanent {
+                                self.mark_awareness_failed_strict(&ev.id)?;
                             }
                         }
                     }
@@ -881,6 +887,15 @@ impl AppState {
             }
         }
         Ok(recovered)
+    }
+
+    fn mark_awareness_failed_strict(&self, event_id: &str) -> ApiResult<()> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store.mark_awareness_failed(event_id)?;
+        Ok(())
     }
 
     pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
@@ -1265,4 +1280,28 @@ fn default_live_personas() -> Vec<ResolvedPersona> {
             ("anthropic", "claude-sonnet-4-6", ThinkingLevel::Medium),
         ),
     ]
+}
+
+/// Classify deterministic validation/governance/ownership errors as permanent vs. retryable I/O & Git (P1 #3).
+fn is_permanent_memory_error(err: &factory_memory::MemoryError) -> bool {
+    matches!(
+        err,
+        factory_memory::MemoryError::InvalidPromotion { .. }
+            | factory_memory::MemoryError::UnsafePath { .. }
+            | factory_memory::MemoryError::SymlinkNotAllowed(_)
+            | factory_memory::MemoryError::InvalidMemoryRoot(_)
+            | factory_memory::MemoryError::FileTooLarge { .. }
+            | factory_memory::MemoryError::AmbiguousLegacyRepoScope { .. }
+            | factory_memory::MemoryError::UnownedLegacyRepoScope { .. }
+            | factory_memory::MemoryError::UnownedQualifiedRepoScope { .. }
+            | factory_memory::MemoryError::UnownedProjectScope { .. }
+            | factory_memory::MemoryError::AmbiguousProjectRepoDirectory { .. }
+    )
+}
+
+fn is_permanent_api_error(err: &ApiError) -> bool {
+    matches!(
+        err,
+        ApiError::BadRequest(_) | ApiError::Conflict(_) | ApiError::NotFound(_)
+    )
 }
