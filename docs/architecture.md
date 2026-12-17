@@ -10,12 +10,12 @@
 flowchart TB
     subgraph Coord["Coordinator Machine"]
         Web["Browser UI\n(SvelteKit + Tailwind CSS v4)"]
-        TUI["Native TUI Cockpit"]
-        API["Coordinator Daemon\n(HTTP + WebSocket/SSE API)"]
-        DAG["DAG Orchestrator\n& Gate Engine"]
+        TUI["Native TUI Cockpit\n(Ratatui)"]
+        API["Coordinator Daemon\n(HTTP + SSE API)"]
+        DAG["Workflow v2 Orchestrator\n& Gate / Sensor Engine"]
         DB[("SQLite WAL + FTS5\n& Artifact Store")]
-        Reg["Central Registry\n(Personas, Skills, Extensions, Memory)"]
-        Plugins["Out-of-Process Plugin Host\n(JSON-RPC over stdio)"]
+        Reg["Central Registry\n(Personas, Skills, Workflows, 6-Dim Memory)"]
+        Plugins["Out-of-Process Plugin Host\n(JSON-RPC 2.0 over stdio)"]
 
         Web --> API
         TUI --> API
@@ -51,23 +51,28 @@ flowchart TB
 
 ---
 
-## 2. Core Components
+## 2. Core Components & Workspace Layering
 
-### Coordinator Daemon
-> **Implementation Runtime:** **Rust** — Cargo workspace using `tokio` (async runtime), `axum` (HTTP/WebSocket/SSE API), `rusqlite` (`bundled` SQLite WAL + FTS5), `ratatui` (native TUI cockpit), and `ts-rs` (generated TypeScript contracts shared with the SvelteKit UI). Keep crates small and modular for fast incremental builds and `cargo nextest` loops.
+### Coordinator Daemon & Acyclic Cargo Workspace
+> **Implementation Runtime:** **Rust (Edition 2024)** — 10-crate acyclic Cargo workspace using `tokio`, `axum`, `rusqlite` (`bundled` SQLite WAL + FTS5), `ratatui`, and `ts-rs` (generated TypeScript contracts shared with the SvelteKit UI):
+> - **Pure Domain:** `factory-domain` (zero I/O, zero async runtime, zero DB deps; exports `web/src/lib/generated/`).
+> - **Base Adapters & Persistence (depend only on `factory-domain`):** `factory-store`, `factory-memory`, `factory-transport`, `factory-mux`, `factory-plugins`.
+> - **Harness Layer:** `factory-harness` (`PiHarnessAdapter` + PTY fallback over `NodeTransport` & `MultiplexerAdapter`).
+> - **Orchestration Engine:** `factory-engine` (Workflow v2 state machine, versioned `Plan` → 1..N `Change`s, zero-harness `human`/`wait` stages, squash-safe stacked PR restacking & `merge-verifier`, deterministic Cross-Arch & Living-Docs checks).
+> - **Composition Roots & Clients:** `factory-daemon` (`factoryd`) and `factory-tui` (native Ratatui terminal cockpit).
 
-The daemon owns all durable state, scheduling, artifact storage, memory indexing, persona/skill bundling, and plugin execution. Closing a browser tab or TUI never interrupts running agents.
+The daemon owns all durable state, scheduling, artifact storage, 6-dimension memory indexing & Awareness Journal recovery, persona/skill bundling, and out-of-process plugin execution. Closing a browser tab or TUI never interrupts running agents.
 
 ### Dual Thin Clients
-Both UIs consume the exact same Coordinator HTTP + WebSocket/SSE API:
-1. **Browser UI (SvelteKit + Tailwind CSS v4):**
-   - **Swimlane / Kanban View:** Parallel status across all projects, repositories, and requirements, highlighting runs that need human intervention or gate approval.
-   - **Graph-Based Task History View:** Single-requirement DAG showing every stage attempt, retry/backtrack loop, model failover event, diff, and artifact.
-   - **Interactive Gate Workspace:** Native web flows for structured decisions (`ask`), paced briefings (`brief`), and adversarial plan checks (`grill`), plus live output streaming, steering, and one-click Rex session switching.
-   - **Factory Hub:** Management views for Personas, Skills/Extensions, Multi-Layer Memory, Nodes, Plugins, and Run Telemetry.
-2. **Native TUI Cockpit (`Ratatui`):**
-   - Fast terminal overview of active runs, current stages, and pending interventions/approvals.
-   - Quick actions (approve, pause, steer) and **one-key Rex focus switching** straight to the target agent's pane.
+Both UIs consume the exact same Coordinator HTTP + SSE API (`GET /api/state`, `GET /api/events`, `/api/gates/*`, `/api/stages/*`, `/api/personas*`, `/api/workflows`, `/api/memory/*`, `/api/feedback*`):
+1. **Browser UI (SvelteKit 2 / Svelte 5 + Tailwind CSS v4):**
+   - **7-Column Semantic Swimlane Kanban (`/`):** Parallel status across all projects, repositories, and mixed Workflow v2 playbooks (`intake`, `discover`, `plan`, `implement`, `verify`, `pr_and_merge`, `done`), showing private per-card stage labels, `Human Gate`/`External Wait` badges, Plan/Change progress, and attention alerts.
+   - **Interactive Branching Task-History DAG (`/runs/[id]`):** Renders `Requirement → Run → Outer Stages & Plans (v1..vN) → Changes (logical depends_on vs. Git stacked PR lineage) → StageAttempts` with a synchronized Node Inspector & Inline Artifact Viewer.
+   - **Interactive Gate Workspace:** Native web flows for `ask`, `brief`, `grill`, `StageApproval`, and zero-harness `HumanStageDecision` (with optional validated `plan.yaml` editing), plus live steering, handback, and one-click Rex focus switching.
+   - **6-Pillar Factory Hub (`/hub`):** Full Persona CRUD (with lossless structured MCP allowlist editor), Workflow v2 Playbook Catalog, Skills/Extensions & Persona-Layer MCP audit, 6-Dimension Memory FTS5 Explorer + Awareness Feed (1-click Acknowledge/Revert), Nodes & Plugins, and Telemetry Rollup.
+2. **Native TUI Cockpit (`crates/factory-tui`):**
+   - Fast terminal overview with a 7-column semantic summary bar, selectable Runs list + **ASCII Branching Task-History DAG**, Pending Gates queue, and compact Hub summary.
+   - Interactive resolution modals for all 5 gate types (requiring explicit human confirmation), **one-key Rex focus jump (`x`)** with a copyable fallback command modal, **Global Local Feedback (`f`)**, **Catppuccin Macchiato/Latte toggle (`t`)**, and standalone `--demo` mode.
 
 ---
 
@@ -82,8 +87,8 @@ Keeping local single-node runs and remote multi-node runs behind identical trait
 
 #### Stateless Worker Synchronization (Push-Bundle / Pull-Artifacts)
 Because workers cannot dial back to the coordinator:
-1. **Pre-Stage Push:** Before launching a stage, the coordinator builds an immutable, content-addressed **Execution Bundle** containing the resolved Persona, required Skills/Extensions, and relevant Memory Layers 0–2 slice, and pushes it to the node via local copy or SSH / `rex cp`.
-2. **During Execution:** Coordinator tails structured harness/multiplexer events over the outbound channel.
+1. **Pre-Stage Push:** Before launching a stage, the coordinator builds an immutable, content-addressed **Execution Bundle** containing the resolved Persona, required Skills/Extensions, and relevant 6-Dimension Orthogonal Memory slice (respecting `task_max_bytes`), and pushes it to the node via local copy or SSH / `rex cp`.
+2. **During Execution:** Coordinator tails structured harness/multiplexer events over the outbound channel (and captures byte-exact git diffs via `NodeTransport::exec_raw` during conflict verification).
 3. **Checkpoint Pull:** On stage completion, pause, or failure, the coordinator pulls back structured artifacts, git diffs, session transcripts, and usage metrics into SQLite and the local artifact store.
 
 ### Seam 2: `MultiplexerAdapter` (`Rex` Primary, `Herder` Fallback)
@@ -107,6 +112,6 @@ To avoid lock-in to any single coding agent while still getting reliable automat
 
 ## 4. Storage & Observability Foundation
 
-- **SQLite (WAL mode + FTS5):** Embedded single-file state store on the coordinator holding projects, requirements, DAG runs, stage attempts, gate decisions, FTS index over Git-backed Memory Layers 0–2, and raw execution telemetry.
+- **SQLite (WAL mode + FTS5):** Embedded single-file state store on the coordinator holding projects, repositories, requirements, Workflow v2 runs, versioned Plans, Changes, per-repo PRs, stage attempts, external waits, gate decisions, FTS5 index over Git-backed 6-Dimension Orthogonal Memory + crash-safe Awareness Journal, local feedback, and raw execution telemetry.
 - **Artifact Store:** Content-addressed directory under the coordinator data root storing stage outputs (`discovery.md`, `plan.md`, diffs, arch-check reports, session transcripts).
 - **Retroactive Observability:** Every stage emits normalized event records (timing, model used, fallback transitions, retries, token/cost fields when available, gate wait time) from Milestone 0 onward so Session Insights, Cost Control, and AI/Agent Observability plugins work cleanly over historical runs.
