@@ -33,6 +33,15 @@
 	const projectRepos = $derived(
 		missionStore.snapshot.repositories.filter((r) => r.project_id === selectedProjectId)
 	);
+	const selectedWorkflowSpec = $derived(
+		missionStore.workflows.find((w) => w.id === selectedWorkflowId)
+	);
+	// P1 #1: Never silently fall back to default-sdlc-v1 when a v2 playbook is selected!
+	const selectedWorkflowReady = $derived(
+		selectedWorkflowId === 'default-sdlc-v1' ||
+			missionStore.staticMode ||
+			Boolean(selectedWorkflowSpec && selectedWorkflowSpec.stages.length > 0)
+	);
 
 	function openNewRequirementModal() {
 		const firstProj = missionStore.snapshot.projects[0];
@@ -60,12 +69,22 @@
 	async function handleStartRequirement(e: SubmitEvent) {
 		e.preventDefault();
 		if (!selectedProjectId || selectedRepoIds.length === 0) return;
+		if (!selectedWorkflowReady) {
+			newReqError =
+				missionStore.workflowsError ??
+				`Workflow specification for "${selectedWorkflowId}" has not finished loading yet.`;
+			return;
+		}
 		startingReq = true;
 		newReqError = null;
 		try {
-			const chosenWf = missionStore.workflows.find((w) => w.id === selectedWorkflowId);
+			// Reserve `workflow_yaml: null` strictly for explicit `default-sdlc-v1` (or Static Demo Mode)!
 			const workflowYaml =
-				chosenWf && chosenWf.stages.length > 0 ? JSON.stringify(chosenWf) : null;
+				selectedWorkflowId === 'default-sdlc-v1'
+					? null
+					: selectedWorkflowSpec && selectedWorkflowSpec.stages.length > 0
+						? JSON.stringify(selectedWorkflowSpec)
+						: null;
 			const runId = await missionStore.startRequirement({
 				project_id: selectedProjectId,
 				title: newReqTitle,
@@ -194,10 +213,15 @@
 									</a>
 								</div>
 
-								<!-- RFC-004 §3.2: Private per-card stage label + semantic kind + workflow playbook -->
+								<!-- RFC-004 §3.2: Private per-card stage label + semantic column badge + semantic kind -->
 								<div class="flex flex-wrap items-center gap-1 text-[10px]">
-									<span class="font-mono text-ctp-subtext1 font-medium truncate max-w-[140px]">
+									<span class="font-mono text-ctp-subtext1 font-medium truncate max-w-[130px]">
 										{card.stageLabel}
+									</span>
+									<span
+										class="rounded border border-ctp-surface1 bg-ctp-mantle px-1 py-0.2 font-mono text-[9px] uppercase text-ctp-overlay1"
+									>
+										{card.columnId}
 									</span>
 									{#if card.stageKind && card.stageKind !== 'harness'}
 										<span
@@ -377,6 +401,27 @@
 					></textarea>
 				</label>
 
+				{#if !selectedWorkflowReady}
+					<div
+						class="rounded-md border border-ctp-yellow/50 bg-ctp-yellow/15 px-3 py-2 text-xs text-ctp-status-yellow flex items-center justify-between gap-2"
+					>
+						<span>
+							{#if missionStore.workflowsError}
+								Failed to load live Workflow v2 catalog: {missionStore.workflowsError}
+							{:else}
+								Loading live Workflow v2 specification for <code>{selectedWorkflowId}</code>…
+							{/if}
+						</span>
+						<button
+							type="button"
+							onclick={() => void missionStore.loadWorkflowCatalog()}
+							class="rounded border border-ctp-yellow/50 px-2 py-0.5 text-[11px] font-semibold hover:bg-ctp-yellow/20 cursor-pointer"
+						>
+							Retry
+						</button>
+					</div>
+				{/if}
+
 				<div class="flex justify-end gap-2 pt-2">
 					<button
 						type="button"
@@ -387,10 +432,10 @@
 					</button>
 					<button
 						type="submit"
-						disabled={startingReq || selectedRepoIds.length === 0}
+						disabled={startingReq || selectedRepoIds.length === 0 || !selectedWorkflowReady}
 						class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover disabled:opacity-40 px-4 py-1.5 font-semibold text-ctp-action-primary-text cursor-pointer"
 					>
-						{startingReq ? 'Preparing Worktrees...' : 'Start 6-Stage Pipeline'}
+						{startingReq ? 'Preparing Worktrees...' : 'Start Pipeline'}
 					</button>
 				</div>
 			</form>

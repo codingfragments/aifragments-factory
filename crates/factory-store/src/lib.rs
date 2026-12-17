@@ -3197,10 +3197,30 @@ mod tests {
         assert_eq!(snap1.nodes.len(), 2);
         assert_eq!(snap1.requirements.len(), 7);
         assert_eq!(snap1.runs.len(), 7);
+        // P1 #5: Strict Rust `--demo` <-> Static Demo Mode parity on `run-atlas-stacked-v2`!
         assert_eq!(snap1.plans.len(), 2);
-        assert_eq!(snap1.changes.len(), 3);
-        assert_eq!(snap1.change_repo_prs.len(), 2);
+        assert_eq!(snap1.changes.len(), 5);
+        assert_eq!(snap1.change_repo_prs.len(), 3);
         assert_eq!(snap1.external_waits.len(), 1);
+        assert_eq!(
+            snap1
+                .stage_attempts
+                .iter()
+                .filter(|a| a.run_id == "run-atlas-stacked-v2")
+                .count(),
+            11
+        );
+        assert!(
+            snap1.change_repo_prs.iter().any(|p| p.id == "pr-gw-web-sdk"
+                && p.parent_change_id.as_deref() == Some("ch-gw-v2-sdk"))
+        );
+        assert!(
+            snap1
+                .artifacts
+                .iter()
+                .any(|a| a.id == "art-gw-merge-verify")
+        );
+        assert!(snap1.artifacts.iter().any(|a| a.id == "art-gw-web-review"));
 
         // Every seeded run's workflow_yaml must deserialize into WorkflowSpec (v1) or WorkflowSpecV2 (v2)
         for run in &snap1.runs {

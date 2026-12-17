@@ -14,7 +14,7 @@ import type {
 } from './generated';
 
 export type DagNodeKind = 'requirement' | 'plan' | 'change' | 'attempt';
-export type DagEdgeKind = 'forward' | 'backtrack' | 'replan' | 'stack_dep' | 'contains';
+export type DagEdgeKind = 'forward' | 'backtrack' | 'replan' | 'stack_dep' | 'depends_on' | 'contains';
 
 export interface DagNode {
 	id: string;
@@ -138,11 +138,12 @@ function makeEdgePath(from: DagNode, to: DagNode, kind: DagEdgeKind): {
 		};
 	}
 
-	if (kind === 'stack_dep') {
-		// Vertical/diagonal stacked dependency connector from parent Change bottom to child Change top/left
-		const sx = from.x + from.width * 0.25;
+	if (kind === 'stack_dep' || kind === 'depends_on') {
+		// Vertical/diagonal dependency connector from parent Change bottom to child Change top
+		const offsetFrac = kind === 'stack_dep' ? 0.25 : 0.65;
+		const sx = from.x + from.width * offsetFrac;
 		const sy = from.y + from.height;
-		const tx = to.x + to.width * 0.25;
+		const tx = to.x + to.width * offsetFrac;
 		const ty = to.y;
 		const midY = (sy + ty) / 2;
 		return {
@@ -215,6 +216,7 @@ export function buildRunTaskDag(
 	const nodes: DagNode[] = [];
 	const nodeById = new Map<string, DagNode>();
 	const edges: DagEdge[] = [];
+	const seenEdgeKeys = new Set<string>();
 	let backtrackCount = 0;
 
 	const pushNode = (node: DagNode) => {
@@ -226,10 +228,13 @@ export function buildRunTaskDag(
 		const from = nodeById.get(fromId);
 		const to = nodeById.get(toId);
 		if (!from || !to) return;
+		const dedupKey = `${fromId}->${toId}:${kind}:${label ?? ''}`;
+		if (seenEdgeKeys.has(dedupKey)) return;
+		seenEdgeKeys.add(dedupKey);
 		if (kind === 'backtrack') backtrackCount += 1;
 		const geom = makeEdgePath(from, to, kind);
 		edges.push({
-			id: `edge:${fromId}->${toId}:${kind}`,
+			id: `edge:${dedupKey}`,
 			fromId,
 			toId,
 			kind,
@@ -278,17 +283,34 @@ export function buildRunTaskDag(
 		waits: []
 	});
 
-	// Partition outer attempts (`change_id === null`) into pre-ChangeLoop vs post-ChangeLoop (closing `doc` etc.)
+	// P1 #4: Partition outer attempts (`change_id === null`) by chronology & lineage (NOT hardcoded
+	// stage ID `'doc'`!) so arbitrary `all_merged` outer targets (e.g. `release_signoff`, `doc`,
+	// `post_merge_qa`) and their retries/backtracks are placed after the Change loop!
 	const changeAttempts = allAttempts.filter((a) => a.change_id !== null);
 	const firstChangeStart =
 		changeAttempts.length > 0 ? changeAttempts[0].started_at_ms : Number.POSITIVE_INFINITY;
+	const lastChangeEnd =
+		changeAttempts.length > 0
+			? Math.max(...changeAttempts.map((a) => a.ended_at_ms ?? a.started_at_ms))
+			: Number.POSITIVE_INFINITY;
 	const outerAttempts = allAttempts.filter((a) => a.change_id === null);
-	const preOuter = outerAttempts.filter(
-		(a) => a.started_at_ms <= firstChangeStart || a.stage_id !== 'doc'
-	);
-	const postOuter = outerAttempts.filter(
-		(a) => a.started_at_ms > firstChangeStart && a.stage_id === 'doc'
-	);
+	const postOuterIds = new Set<string>();
+	for (const att of outerAttempts) {
+		const isPostByLineage =
+			att.transition_reason === 'all_changes_merged' ||
+			(att.parent_attempt_id !== null && postOuterIds.has(att.parent_attempt_id));
+		const isPostByChronology =
+			changeAttempts.length > 0 &&
+			att.started_at_ms > firstChangeStart &&
+			att.started_at_ms >= lastChangeEnd &&
+			att.stage_id !== 'plan' &&
+			att.stage_id !== 'plan_signoff';
+		if (isPostByLineage || isPostByChronology) {
+			postOuterIds.add(att.id);
+		}
+	}
+	const preOuter = outerAttempts.filter((a) => !postOuterIds.has(a.id));
+	const postOuter = outerAttempts.filter((a) => postOuterIds.has(a.id));
 
 	let outerCol = 1;
 	let prevOuterNodeId = rootId;
@@ -389,7 +411,10 @@ export function buildRunTaskDag(
 		}
 		prevPlanNodeId = planNodeId;
 
+		// P1 #3: Pass 1 — materialize ALL Change nodes & their attempts first so forward/reversed
+		// declaration order NEVER drops a valid dependency edge!
 		const changeNodeBySlug = new Map<string, string>();
+		const changeNodeById = new Map<string, string>();
 		for (const ch of planChanges) {
 			const chLaneId = `lane:change:${ch.id}`;
 			const chLaneY = nextLaneY;
@@ -433,20 +458,8 @@ export function buildRunTaskDag(
 			});
 			changeNodeBySlug.set(ch.slug, chNodeId);
 			changeNodeBySlug.set(ch.id, chNodeId);
+			changeNodeById.set(ch.id, chNodeId);
 			pushEdge(planNodeId, chNodeId, 'contains', null);
-
-			// Stacked / dependency edges from parent Changes within the same Plan
-			for (const dep of ch.depends_on) {
-				const depNodeId = changeNodeBySlug.get(dep);
-				if (depNodeId) {
-					pushEdge(
-						depNodeId,
-						chNodeId,
-						'stack_dep',
-						ch.branch_strategy === 'stacked' ? 'stacked on' : 'depends on'
-					);
-				}
-			}
 
 			// Change-scoped StageAttempts laid out left-to-right inside this Change's swimlane
 			const chAttempts = allAttempts.filter((a) => a.change_id === ch.id);
@@ -505,9 +518,37 @@ export function buildRunTaskDag(
 				activeChangeLastNodeIds.push(prevChNodeId);
 			}
 		}
+
+		// P1 #2 & P1 #3: Pass 2 — resolve deduplicated logical `depends_on` edges AND actual
+		// same-repository Git stacked lineage strictly from `change_repo_prs.parent_change_id`!
+		for (const ch of planChanges) {
+			const chNodeId = changeNodeById.get(ch.id);
+			if (!chNodeId) continue;
+
+			// 1. Actual same-repo Git branch stack lineage from `change_repo_prs.parent_change_id`
+			const chPrs = allPrs.filter((p) => p.change_id === ch.id && p.plan_id === plan.id);
+			const stackedParentIds = new Set<string>();
+			for (const pr of chPrs) {
+				if (pr.parent_change_id) {
+					const parentNodeId = changeNodeById.get(pr.parent_change_id);
+					if (parentNodeId && parentNodeId !== chNodeId) {
+						stackedParentIds.add(parentNodeId);
+						pushEdge(parentNodeId, chNodeId, 'stack_dep', `stacked (${pr.repo_slug})`);
+					}
+				}
+			}
+
+			// 2. Logical `depends_on` edges (distinct from Git branch stacking, deduplicated!)
+			for (const dep of new Set(ch.depends_on)) {
+				const depNodeId = changeNodeBySlug.get(dep);
+				if (depNodeId && depNodeId !== chNodeId) {
+					pushEdge(depNodeId, chNodeId, 'depends_on', 'depends on');
+				}
+			}
+		}
 	}
 
-	// Closing outer stage attempts (e.g. `all_merged -> doc`) placed to the right of all Changes!
+	// Closing outer stage attempts (arbitrary `all_merged` targets + retries/backtracks — P1 #4!)
 	let postCol = Math.max(outerCol, maxChangeRightCol);
 	let prevPostId: string | null = null;
 	for (const att of postOuter) {
@@ -515,6 +556,8 @@ export function buildRunTaskDag(
 		const attGates = gatesByAttempt.get(att.id) ?? [];
 		const attWaits = waitsByAttempt.get(att.id) ?? [];
 		const attArts = artifactsByAttempt.get(att.id) ?? [];
+		const parent = att.parent_attempt_id ? attemptById.get(att.parent_attempt_id) : undefined;
+		const bt = isBacktrackAttempt(att, parent);
 		pushNode({
 			id: nid,
 			kind: 'attempt',
@@ -540,8 +583,11 @@ export function buildRunTaskDag(
 			gates: attGates,
 			waits: attWaits
 		});
-		if (prevPostId) {
-			pushEdge(prevPostId, nid, 'forward', att.transition_reason ?? 'pass');
+		if (att.parent_attempt_id && nodeById.has(`att:${att.parent_attempt_id}`)) {
+			const edgeLabel = att.transition_reason ?? parent?.outcome_transition ?? 'pass';
+			pushEdge(`att:${att.parent_attempt_id}`, nid, bt ? 'backtrack' : 'forward', edgeLabel);
+		} else if (prevPostId) {
+			pushEdge(prevPostId, nid, bt ? 'backtrack' : 'forward', att.transition_reason ?? 'pass');
 		} else if (activeChangeLastNodeIds.length > 0) {
 			for (const src of activeChangeLastNodeIds) {
 				pushEdge(src, nid, 'forward', 'all_merged');

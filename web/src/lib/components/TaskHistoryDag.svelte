@@ -76,7 +76,18 @@
 
 	function nodeBadgeText(node: DagNode): string {
 		if (node.kind === 'requirement') return 'RUN';
-		if (node.kind === 'plan') return node.superseded ? 'SUPERSEDED' : 'ACTIVE PLAN';
+		if (node.kind === 'plan') {
+			switch (node.plan?.status) {
+				case 'draft':
+					return 'DRAFT PLAN';
+				case 'superseded':
+					return 'SUPERSEDED';
+				case 'completed':
+					return 'COMPLETED PLAN';
+				default:
+					return 'ACTIVE PLAN';
+			}
+		}
 		if (node.kind === 'change') {
 			return node.change?.branch_strategy === 'stacked' ? 'STACKED' : 'CHANGE';
 		}
@@ -93,6 +104,8 @@
 				return 'var(--ctp-lavender)';
 			case 'stack_dep':
 				return 'var(--ctp-teal)';
+			case 'depends_on':
+				return 'var(--ctp-sky)';
 			case 'contains':
 				return 'var(--ctp-overlay1)';
 			default:
@@ -104,6 +117,7 @@
 		if (edge.kind === 'backtrack') return '5 4';
 		if (edge.kind === 'replan') return '7 3';
 		if (edge.kind === 'stack_dep') return '3 3';
+		if (edge.kind === 'depends_on') return '2 4';
 		return undefined;
 	}
 
@@ -187,7 +201,10 @@
 						<span class="h-2 w-2 rounded-full bg-ctp-peach"></span> Backtrack / Conflict
 					</span>
 					<span class="inline-flex items-center gap-1">
-						<span class="h-2 w-2 rounded-full bg-ctp-teal"></span> Stacked PR Dep
+						<span class="h-2 w-2 rounded-full bg-ctp-teal"></span> Stacked PR (Git)
+					</span>
+					<span class="inline-flex items-center gap-1">
+						<span class="h-2 w-2 rounded-full bg-ctp-sky"></span> Logical Depends On
 					</span>
 					<span class="inline-flex items-center gap-1">
 						<span class="h-2 w-2 rounded-full bg-ctp-yellow"></span> Human Gate
@@ -216,7 +233,7 @@
 				width={dag.width}
 				height={dag.height}
 				viewBox="0 0 {dag.width} {dag.height}"
-				role="img"
+				role="group"
 				aria-label="Interactive Task-History DAG for run {runId}"
 				class="block"
 			>
@@ -264,6 +281,17 @@
 						orient="auto-start-reverse"
 					>
 						<path d="M 0 1 L 10 5 L 0 9 z" fill="var(--ctp-teal)" />
+					</marker>
+					<marker
+						id="dag-arrow-depends_on"
+						viewBox="0 0 10 10"
+						refX="9"
+						refY="5"
+						markerWidth="6"
+						markerHeight="6"
+						orient="auto-start-reverse"
+					>
+						<path d="M 0 1 L 10 5 L 0 9 z" fill="var(--ctp-sky)" />
 					</marker>
 					<marker
 						id="dag-arrow-contains"
@@ -353,7 +381,7 @@
 						onclick={() => selectNode(node)}
 						onkeydown={(e) => handleNodeKeydown(e, node)}
 						opacity={node.superseded ? 0.65 : 1}
-						class="cursor-pointer outline-none"
+						class="cursor-pointer focus-visible:outline-2 focus-visible:outline-ctp-lavender focus-visible:outline-offset-2"
 					>
 						{#if isSelected}
 							<rect

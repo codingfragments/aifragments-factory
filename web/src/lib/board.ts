@@ -114,6 +114,18 @@ export function isAttentionStatus(status: RunStatus): boolean {
 	);
 }
 
+export function runNeedsAttention(
+	run: Run,
+	pendingGates: GateRecord[],
+	prs: ChangeRepoPr[]
+): boolean {
+	return (
+		isAttentionStatus(run.status) ||
+		pendingGates.length > 0 ||
+		prs.some((p) => p.restack_state === 'conflict')
+	);
+}
+
 export function buildProjectSwimlanes(snapshot: FactorySnapshot): ProjectSwimlane[] {
 	const reqById = new Map(snapshot.requirements.map((r) => [r.id, r]));
 	const projById = new Map(snapshot.projects.map((p) => [p.id, p]));
@@ -161,7 +173,7 @@ export function buildProjectSwimlanes(snapshot: FactorySnapshot): ProjectSwimlan
 			stageLabel: latestAttempt?.stage_label ?? latestAttempt?.stage_id ?? run.current_stage,
 			stageKind: latestAttempt?.stage_kind ?? null,
 			columnId: resolveRunColumn(run, latestAttempt),
-			needsAttention: isAttentionStatus(run.status) || pendingGates.length > 0 || hasConflict
+			needsAttention: runNeedsAttention(run, pendingGates, prs)
 		};
 		const pid = project?.id ?? 'unassigned';
 		const list = cardsByProject.get(pid) ?? [];
@@ -201,11 +213,19 @@ export function buildProjectSwimlanes(snapshot: FactorySnapshot): ProjectSwimlan
 }
 
 export function countTotalAttention(snapshot: FactorySnapshot): number {
-	return snapshot.runs.filter(
-		(run) =>
-			isAttentionStatus(run.status) ||
-			snapshot.gates.some((g) => g.run_id === run.id && g.status === 'pending')
-	).length;
+	return snapshot.runs.filter((run) => {
+		const pendingGates = snapshot.gates.filter(
+			(g) => g.run_id === run.id && g.status === 'pending'
+		);
+		const runPlans = snapshot.plans
+			.filter((p) => p.run_id === run.id)
+			.sort((a, b) => b.version - a.version);
+		const activePlan = runPlans.find((p) => p.status === 'active') ?? runPlans[0];
+		const prs = activePlan
+			? snapshot.change_repo_prs.filter((p) => p.run_id === run.id && p.plan_id === activePlan.id)
+			: snapshot.change_repo_prs.filter((p) => p.run_id === run.id);
+		return runNeedsAttention(run, pendingGates, prs);
+	}).length;
 }
 
 export function statusBadgeClasses(status: RunStatus): string {

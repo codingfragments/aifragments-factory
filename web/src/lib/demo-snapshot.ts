@@ -568,8 +568,8 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				run_id: 'run-atlas-stacked-v2',
 				plan_id: 'plan-atlas-gw-v2',
 				slug: 'ch-03-gateway-web',
-				title: 'Checkout UI Gateway v2 wiring & fallback banner',
-				target_repos: ['repo-atlas-web'],
+				title: 'Checkout UI Gateway v2 wiring & SDK export hook',
+				target_repos: ['repo-atlas-sdk', 'repo-atlas-web'],
 				depends_on: ['ch-02-gateway-sdk'],
 				acceptance_criteria: ['Playwright checkout happy path', 'Accessible error banner'],
 				workspace: {
@@ -577,11 +577,18 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 					active_cwd: '/work/atlas/ch-gw-v2-web/repos/web',
 					repos: [
 						{
+							repo_id: 'repo-atlas-sdk',
+							slug: 'sdk',
+							path: '/work/atlas/ch-gw-v2-web/repos/sdk',
+							branch: 'factory/gw-ch03-web-7a8b9c',
+							base_ref: 'factory/gw-ch02-sdk-d4e5f6'
+						},
+						{
 							repo_id: 'repo-atlas-web',
 							slug: 'web',
 							path: '/work/atlas/ch-gw-v2-web/repos/web',
 							branch: 'factory/gw-ch03-web-7a8b9c',
-							base_ref: 'factory/gw-ch02-sdk-d4e5f6'
+							base_ref: 'main'
 						}
 					]
 				},
@@ -642,6 +649,30 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				state: 'open',
 				cursor_json: '{"poll_interval_secs":90}',
 				updated_at_ms: BASE + 58_000
+			},
+			{
+				id: 'pr-gw-web-sdk',
+				run_id: 'run-atlas-stacked-v2',
+				plan_id: 'plan-atlas-gw-v2',
+				change_id: 'ch-gw-v2-web',
+				repo_id: 'repo-atlas-sdk',
+				repo_slug: 'sdk',
+				branch: 'factory/gw-ch03-web-7a8b9c',
+				base_branch: 'factory/gw-ch02-sdk-d4e5f6',
+				merge_order: 1,
+				pr_number: null,
+				pr_url: null,
+				expected_head_sha: null,
+				remote_head_sha: null,
+				pre_push_remote_sha: null,
+				pending_push_head_sha: null,
+				parent_change_id: 'ch-gw-v2-sdk',
+				branch_point_sha: '4c3b2a109f8e7d6c5b4a32109f8e7d6c5b4a3210',
+				restack_state: 'idle',
+				merge_commit_sha: null,
+				state: 'draft',
+				cursor_json: '{}',
+				updated_at_ms: BASE + 61_500
 			}
 		],
 		stage_attempts: [

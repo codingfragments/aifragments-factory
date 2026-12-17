@@ -34,6 +34,8 @@ export interface ToastNotice {
 export class FactoryMissionStore {
 	snapshot = $state<FactorySnapshot>(createStaticDemoSnapshot());
 	workflows = $state<WorkflowSpecV2[]>(STATIC_DEMO_WORKFLOWS);
+	workflowsLoaded = $state<boolean>(false);
+	workflowsError = $state<string | null>(null);
 	staticMode = $state<boolean>(false);
 	connected = $state<boolean>(false);
 	loading = $state<boolean>(false);
@@ -99,6 +101,8 @@ export class FactoryMissionStore {
 		this.lastError = null;
 		this.snapshot = createStaticDemoSnapshot();
 		this.workflows = STATIC_DEMO_WORKFLOWS;
+		this.workflowsLoaded = true;
+		this.workflowsError = null;
 		this.runEvents = structuredClone(STATIC_DEMO_EVENTS);
 		this.artifactContents = {};
 		this.showNotice(
@@ -116,6 +120,8 @@ export class FactoryMissionStore {
 		// P1-7: Clear static fixture telemetry immediately so demo events never contaminate live backend history.
 		this.runEvents = {};
 		this.artifactContents = {};
+		this.workflowsLoaded = false;
+		this.workflowsError = null;
 		try {
 			const snap = await factoryApi.getState(DEFAULT_API_BASE, signal);
 			if (gen !== this.modeGeneration) {
@@ -519,18 +525,23 @@ export class FactoryMissionStore {
 	async loadWorkflowCatalog(): Promise<void> {
 		if (this.staticMode) {
 			this.workflows = STATIC_DEMO_WORKFLOWS;
+			this.workflowsLoaded = true;
+			this.workflowsError = null;
 			return;
 		}
 		const gen = this.modeGeneration;
 		const signal = this.modeAbortController?.signal;
+		this.workflowsLoaded = false;
+		this.workflowsError = null;
 		try {
 			const resp = await factoryApi.getWorkflows(DEFAULT_API_BASE, signal);
 			if (gen !== this.modeGeneration) return;
-			if (resp.workflows.length > 0) {
-				this.workflows = resp.workflows;
-			}
-		} catch {
-			// Keep fallback built-in catalog metadata when older daemon or offline
+			this.workflows = resp.workflows;
+			this.workflowsLoaded = true;
+		} catch (err) {
+			if (gen !== this.modeGeneration) return;
+			this.workflowsLoaded = false;
+			this.workflowsError = String(err);
 		}
 	}
 
