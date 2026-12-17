@@ -3,7 +3,8 @@ import { formatFeedbackMarkdown } from './board';
 import {
 	createStaticDemoSnapshot,
 	STATIC_DEMO_ARTIFACTS,
-	STATIC_DEMO_EVENTS
+	STATIC_DEMO_EVENTS,
+	STATIC_DEMO_WORKFLOWS
 } from './demo-snapshot';
 import type {
 	ArtifactContentResponse,
@@ -18,7 +19,8 @@ import type {
 	LaunchStageRequest,
 	MemoryDoc,
 	StartRequirementRequest,
-	SteerMode
+	SteerMode,
+	WorkflowSpecV2
 } from './generated';
 
 export interface ToastNotice {
@@ -31,6 +33,9 @@ export interface ToastNotice {
 
 export class FactoryMissionStore {
 	snapshot = $state<FactorySnapshot>(createStaticDemoSnapshot());
+	workflows = $state<WorkflowSpecV2[]>(STATIC_DEMO_WORKFLOWS);
+	workflowsLoaded = $state<boolean>(false);
+	workflowsError = $state<string | null>(null);
 	staticMode = $state<boolean>(false);
 	connected = $state<boolean>(false);
 	loading = $state<boolean>(false);
@@ -45,6 +50,8 @@ export class FactoryMissionStore {
 	private modeGeneration = 0;
 	/** Monotonic token guarding out-of-order refreshState() completions (P1-9). */
 	private refreshGeneration = 0;
+	/** Monotonic token guarding overlapping loadWorkflowCatalog() requests (P1 #1). */
+	private catalogGeneration = 0;
 	private modeAbortController: AbortController | null = null;
 	private activeRunId: string | null = null;
 
@@ -95,6 +102,9 @@ export class FactoryMissionStore {
 		this.loading = false;
 		this.lastError = null;
 		this.snapshot = createStaticDemoSnapshot();
+		this.workflows = STATIC_DEMO_WORKFLOWS;
+		this.workflowsLoaded = true;
+		this.workflowsError = null;
 		this.runEvents = structuredClone(STATIC_DEMO_EVENTS);
 		this.artifactContents = {};
 		this.showNotice(
@@ -112,6 +122,9 @@ export class FactoryMissionStore {
 		// P1-7: Clear static fixture telemetry immediately so demo events never contaminate live backend history.
 		this.runEvents = {};
 		this.artifactContents = {};
+		this.workflows = [];
+		this.workflowsLoaded = false;
+		this.workflowsError = null;
 		try {
 			const snap = await factoryApi.getState(DEFAULT_API_BASE, signal);
 			if (gen !== this.modeGeneration) {
@@ -119,6 +132,7 @@ export class FactoryMissionStore {
 			}
 			this.snapshot = snap;
 			this.connected = true;
+			void this.loadWorkflowCatalog();
 			this.subscribeSse(gen);
 			if (this.activeRunId) {
 				void this.loadRunEvents(this.activeRunId);
@@ -194,7 +208,7 @@ export class FactoryMissionStore {
 		this.disconnectSse();
 		if (typeof EventSource === 'undefined') return;
 		const es = new EventSource(`${DEFAULT_API_BASE}/api/events`);
-		// P1-9: Always resynchronize snapshot + active run events on initial open AND reconnect!
+		// P1-9 & P1 #1: Always resynchronize snapshot, workflow catalog & active run events on reconnect!
 		es.onopen = () => {
 			if (gen !== this.modeGeneration) {
 				es.close();
@@ -202,6 +216,7 @@ export class FactoryMissionStore {
 			}
 			this.connected = true;
 			void this.refreshState();
+			void this.loadWorkflowCatalog();
 			if (this.activeRunId) {
 				void this.loadRunEvents(this.activeRunId);
 			}
@@ -235,6 +250,11 @@ export class FactoryMissionStore {
 		es.onerror = () => {
 			if (gen !== this.modeGeneration) return;
 			this.connected = false;
+			// P1: Advance `catalogGeneration` AND clear cached specs on SSE disconnect so any
+			// in-flight `/api/workflows` response that settles after disconnect is discarded!
+			this.catalogGeneration += 1;
+			this.workflows = [];
+			this.workflowsLoaded = false;
 		};
 		this.sse = es;
 	}
@@ -508,6 +528,32 @@ export class FactoryMissionStore {
 			if (gen !== this.modeGeneration) return null;
 			this.showNotice('error', `Failed to load artifact ${artifactId}`, String(err));
 			return null;
+		}
+	}
+
+	async loadWorkflowCatalog(): Promise<void> {
+		if (this.staticMode) {
+			this.workflows = STATIC_DEMO_WORKFLOWS;
+			this.workflowsLoaded = true;
+			this.workflowsError = null;
+			return;
+		}
+		const gen = this.modeGeneration;
+		const catGen = ++this.catalogGeneration;
+		const signal = this.modeAbortController?.signal;
+		this.workflows = [];
+		this.workflowsLoaded = false;
+		this.workflowsError = null;
+		try {
+			const resp = await factoryApi.getWorkflows(DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration || catGen !== this.catalogGeneration) return;
+			this.workflows = resp.workflows;
+			this.workflowsLoaded = true;
+		} catch (err) {
+			if (gen !== this.modeGeneration || catGen !== this.catalogGeneration) return;
+			this.workflows = [];
+			this.workflowsLoaded = false;
+			this.workflowsError = String(err);
 		}
 	}
 

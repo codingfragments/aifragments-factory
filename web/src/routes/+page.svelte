@@ -3,7 +3,9 @@
 	import {
 		buildProjectSwimlanes,
 		formatRunStatus,
+		formatStageKind,
 		KANBAN_COLUMNS,
+		stageKindBadgeClasses,
 		statusBadgeClasses
 	} from '$lib/board';
 	import { missionStore } from '$lib/store.svelte';
@@ -18,10 +20,11 @@
 	let prompt = $state('');
 	let launching = $state(false);
 
-	// M1a: Full 6-stage isolated-worktree Requirement launcher
+	// M1a/v2: Full Requirement launcher with Workflow v2 playbook selector
 	let newReqOpen = $state(false);
 	let selectedProjectId = $state('');
 	let selectedRepoIds = $state<string[]>([]);
+	let selectedWorkflowId = $state('feature-sdlc-v2');
 	let newReqTitle = $state('');
 	let newReqDescription = $state('');
 	let newReqError = $state<string | null>(null);
@@ -29,6 +32,19 @@
 
 	const projectRepos = $derived(
 		missionStore.snapshot.repositories.filter((r) => r.project_id === selectedProjectId)
+	);
+	const selectedWorkflowSpec = $derived(
+		missionStore.workflows.find((w) => w.id === selectedWorkflowId)
+	);
+	// P1 #1: Require connected live session + fresh, error-free catalog load before submitting
+	// any v2 playbook so disconnect/reconnect races can never send a stale specification!
+	const selectedWorkflowReady = $derived(
+		selectedWorkflowId === 'default-sdlc-v1' ||
+			missionStore.staticMode ||
+			(missionStore.connected &&
+				missionStore.workflowsLoaded &&
+				!missionStore.workflowsError &&
+				Boolean(selectedWorkflowSpec && selectedWorkflowSpec.stages.length > 0))
 	);
 
 	function openNewRequirementModal() {
@@ -57,15 +73,28 @@
 	async function handleStartRequirement(e: SubmitEvent) {
 		e.preventDefault();
 		if (!selectedProjectId || selectedRepoIds.length === 0) return;
+		if (!selectedWorkflowReady) {
+			newReqError =
+				missionStore.workflowsError ??
+				`Workflow specification for "${selectedWorkflowId}" has not finished loading yet.`;
+			return;
+		}
 		startingReq = true;
 		newReqError = null;
 		try {
+			// Reserve `workflow_yaml: null` strictly for explicit `default-sdlc-v1` (or Static Demo Mode)!
+			const workflowYaml =
+				selectedWorkflowId === 'default-sdlc-v1'
+					? null
+					: selectedWorkflowSpec && selectedWorkflowSpec.stages.length > 0
+						? JSON.stringify(selectedWorkflowSpec)
+						: null;
 			const runId = await missionStore.startRequirement({
 				project_id: selectedProjectId,
 				title: newReqTitle,
 				description: newReqDescription,
 				target_repo_ids: selectedRepoIds,
-				workflow_yaml: null
+				workflow_yaml: workflowYaml
 			});
 			if (runId) {
 				newReqOpen = false;
@@ -188,6 +217,27 @@
 									</a>
 								</div>
 
+								<!-- RFC-004 §3.2: Private per-card stage label + semantic column badge + semantic kind -->
+								<div class="flex flex-wrap items-center gap-1 text-[10px]">
+									<span class="font-mono text-ctp-subtext1 font-medium truncate max-w-[130px]">
+										{card.stageLabel}
+									</span>
+									<span
+										class="rounded border border-ctp-surface1 bg-ctp-mantle px-1 py-0.2 font-mono text-[9px] uppercase text-ctp-overlay1"
+									>
+										{card.columnId}
+									</span>
+									{#if card.stageKind && card.stageKind !== 'harness'}
+										<span
+											class="rounded border px-1 py-0.2 font-medium {stageKindBadgeClasses(
+												card.stageKind
+											)}"
+										>
+											{formatStageKind(card.stageKind)}
+										</span>
+									{/if}
+								</div>
+
 								<div class="flex flex-wrap items-center gap-1.5">
 									<span
 										class="inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-medium {statusBadgeClasses(
@@ -197,11 +247,25 @@
 										{formatRunStatus(card.run.status)}
 									</span>
 
-									{#if card.run.workspace.repos.length > 1}
+									{#if card.activePlan && card.changes.length > 0}
+										<span
+											class="rounded bg-ctp-teal/15 border border-ctp-teal/40 px-1.5 py-0.5 text-[10px] font-mono text-ctp-teal"
+										>
+											Plan v{card.activePlan.version} · {card.mergedChangeCount}/{card.changes.length}
+										</span>
+									{:else if card.run.workspace.repos.length > 1}
 										<span
 											class="rounded bg-ctp-surface0 px-1.5 py-0.5 text-[10px] font-mono text-ctp-subtext1"
 										>
 											{card.run.workspace.repos.length} repos
+										</span>
+									{/if}
+
+									{#if card.hasConflict}
+										<span
+											class="rounded bg-ctp-red/18 border border-ctp-red/50 px-1.5 py-0.5 text-[10px] font-semibold text-ctp-status-red"
+										>
+											CONFLICT
 										</span>
 									{/if}
 
@@ -210,7 +274,7 @@
 											href="/runs/{card.run.id}"
 											class="rounded bg-ctp-yellow/18 border border-ctp-yellow/50 px-1.5 py-0.5 text-[10px] uppercase font-semibold text-ctp-status-yellow hover:bg-ctp-yellow/28"
 										>
-											{gate.gate_type}
+											{gate.gate_type === 'human_stage_decision' ? 'signoff' : gate.gate_type}
 										</a>
 									{/each}
 								</div>
@@ -283,6 +347,23 @@
 					</select>
 				</label>
 
+				<label class="space-y-1 block">
+					<span class="text-ctp-subtext0">Workflow Playbook</span>
+					<select
+						bind:value={selectedWorkflowId}
+						class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-ctp-text"
+					>
+						{#each missionStore.workflows as wf (wf.id)}
+							<option value={wf.id}>
+								{wf.id} ({wf.delivery.branch_strategy}) — {wf.description ?? wf.workflow_family}
+							</option>
+						{/each}
+						<option value="default-sdlc-v1">
+							default-sdlc-v1 (legacy M1a 6-stage loop)
+						</option>
+					</select>
+				</label>
+
 				<div class="space-y-1.5">
 					<span class="text-ctp-subtext0 block">Target Repositories (1..N isolated worktrees)</span>
 					<div class="grid sm:grid-cols-2 gap-1.5">
@@ -324,6 +405,27 @@
 					></textarea>
 				</label>
 
+				{#if !selectedWorkflowReady}
+					<div
+						class="rounded-md border border-ctp-yellow/50 bg-ctp-yellow/15 px-3 py-2 text-xs text-ctp-status-yellow flex items-center justify-between gap-2"
+					>
+						<span>
+							{#if missionStore.workflowsError}
+								Failed to load live Workflow v2 catalog: {missionStore.workflowsError}
+							{:else}
+								Loading live Workflow v2 specification for <code>{selectedWorkflowId}</code>…
+							{/if}
+						</span>
+						<button
+							type="button"
+							onclick={() => void missionStore.loadWorkflowCatalog()}
+							class="rounded border border-ctp-yellow/50 px-2 py-0.5 text-[11px] font-semibold hover:bg-ctp-yellow/20 cursor-pointer"
+						>
+							Retry
+						</button>
+					</div>
+				{/if}
+
 				<div class="flex justify-end gap-2 pt-2">
 					<button
 						type="button"
@@ -334,10 +436,10 @@
 					</button>
 					<button
 						type="submit"
-						disabled={startingReq || selectedRepoIds.length === 0}
+						disabled={startingReq || selectedRepoIds.length === 0 || !selectedWorkflowReady}
 						class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover disabled:opacity-40 px-4 py-1.5 font-semibold text-ctp-action-primary-text cursor-pointer"
 					>
-						{startingReq ? 'Preparing Worktrees...' : 'Start 6-Stage Pipeline'}
+						{startingReq ? 'Preparing Worktrees...' : 'Start Pipeline'}
 					</button>
 				</div>
 			</form>

@@ -1,4 +1,4 @@
-import type { FactorySnapshot, HarnessEvent } from './generated';
+import type { FactorySnapshot, HarnessEvent, WorkflowSpecV2 } from './generated';
 
 const BASE = 1_760_000_000_000;
 
@@ -163,6 +163,18 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				workflow_family: 'feature-sdlc',
 				status: 'active',
 				created_at_ms: BASE + 25_000
+			},
+			{
+				id: 'req-atlas-stacked-v2',
+				project_id: 'proj-atlas',
+				slug: 'stacked-gateway-v2',
+				title: 'Migrate Payment Gateway to v2 across API → SDK → Web (Stacked PRs)',
+				description:
+					'Demonstrates Workflow v2 Plan v1→v2 replanning, 3 stacked Changes, conflict resolution with merge-verifier, external PR sensor wait, and HumanStageDecision signoff.',
+				target_repo_ids: ['repo-atlas-api', 'repo-atlas-sdk', 'repo-atlas-web'],
+				workflow_family: 'refactor-stacked',
+				status: 'waiting_for_human',
+				created_at_ms: BASE + 30_000
 			},
 			{
 				id: 'req-m0-domain',
@@ -362,11 +374,307 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				pr_set: [],
 				created_at_ms: BASE + 5_000,
 				updated_at_ms: BASE + 10_000
+			},
+			{
+				id: 'run-atlas-stacked-v2',
+				requirement_id: 'req-atlas-stacked-v2',
+				workflow_id: 'refactor-stacked-v2',
+				workflow_yaml: 'id: refactor-stacked-v2\nversion: 2\nworkflow_family: refactor-stacked\n',
+				status: 'waiting_for_human',
+				current_stage: 'pr_signoff',
+				workspace: {
+					root: '/work/atlas/req-atlas-stacked-v2',
+					active_cwd: '/work/atlas/req-atlas-stacked-v2',
+					repos: [
+						{
+							repo_id: 'repo-atlas-api',
+							slug: 'api',
+							path: '/work/atlas/req-atlas-stacked-v2/repos/api',
+							branch: 'factory/stacked-gw-api',
+							base_ref: 'main'
+						},
+						{
+							repo_id: 'repo-atlas-sdk',
+							slug: 'sdk',
+							path: '/work/atlas/req-atlas-stacked-v2/repos/sdk',
+							branch: 'factory/stacked-gw-sdk',
+							base_ref: 'main'
+						},
+						{
+							repo_id: 'repo-atlas-web',
+							slug: 'web',
+							path: '/work/atlas/req-atlas-stacked-v2/repos/web',
+							branch: 'factory/stacked-gw-web',
+							base_ref: 'main'
+						}
+					]
+				},
+				pr_set: [],
+				created_at_ms: BASE + 30_100,
+				updated_at_ms: BASE + 62_000
 			}
 		],
-		plans: [],
-		changes: [],
-		change_repo_prs: [],
+		plans: [
+			{
+				id: 'plan-atlas-gw-v1',
+				run_id: 'run-atlas-stacked-v2',
+				version: 1,
+				implicit: false,
+				status: 'superseded',
+				summary: 'Initial 2-change payment gateway migration (superseded after SDK contract split)',
+				plan_yaml:
+					'plan_version: 1\nsummary: Initial 2-change payment gateway migration\nchanges:\n  - id: ch-01-gateway-api\n    title: Payment Gateway v2 API endpoints\n    target_repos: [repo-atlas-api]\n    depends_on: []\n  - id: ch-02-gateway-client\n    title: Combined SDK & Web migration\n    target_repos: [repo-atlas-sdk, repo-atlas-web]\n    depends_on: [ch-01-gateway-api]\n',
+				delivery_override_json: null,
+				created_at_ms: BASE + 34_000,
+				approved_at_ms: BASE + 35_000
+			},
+			{
+				id: 'plan-atlas-gw-v2',
+				run_id: 'run-atlas-stacked-v2',
+				version: 2,
+				implicit: false,
+				status: 'active',
+				summary: '3-change stacked gateway migration freezing merged API change',
+				plan_yaml:
+					'plan_version: 2\nsummary: 3-change stacked gateway migration freezing merged API change\nchanges:\n  - id: ch-01-gateway-api\n    title: Payment Gateway v2 API endpoints (merged)\n    target_repos: [repo-atlas-api]\n    depends_on: []\n  - id: ch-02-gateway-sdk\n    title: Typed Gateway v2 SDK client & retry adapter\n    target_repos: [repo-atlas-sdk]\n    depends_on: [ch-01-gateway-api]\n  - id: ch-03-gateway-web\n    title: Checkout UI Gateway v2 wiring & SDK export hook\n    target_repos: [repo-atlas-sdk, repo-atlas-web]\n    depends_on: [ch-02-gateway-sdk]\n',
+				delivery_override_json: null,
+				created_at_ms: BASE + 41_000,
+				approved_at_ms: BASE + 42_000
+			}
+		],
+		changes: [
+			{
+				id: 'ch-gw-v1-api',
+				run_id: 'run-atlas-stacked-v2',
+				plan_id: 'plan-atlas-gw-v1',
+				slug: 'ch-01-gateway-api',
+				title: 'Payment Gateway v2 API endpoints',
+				target_repos: ['repo-atlas-api'],
+				depends_on: [],
+				acceptance_criteria: ['POST /v2/payments idempotent', 'OpenAPI schema updated'],
+				workspace: {
+					root: '/work/atlas/ch-gw-v1-api',
+					active_cwd: '/work/atlas/ch-gw-v1-api/repos/api',
+					repos: [
+						{
+							repo_id: 'repo-atlas-api',
+							slug: 'api',
+							path: '/work/atlas/ch-gw-v1-api/repos/api',
+							branch: 'factory/gw-ch01-a1b2c3',
+							base_ref: 'main'
+						}
+					]
+				},
+				branch_strategy: 'stacked',
+				status: 'merged',
+				current_stage: 'merge',
+				review_cycle_count: 1,
+				created_at_ms: BASE + 35_100,
+				updated_at_ms: BASE + 40_000,
+				merged_at_ms: BASE + 40_000
+			},
+			{
+				id: 'ch-gw-v1-client',
+				run_id: 'run-atlas-stacked-v2',
+				plan_id: 'plan-atlas-gw-v1',
+				slug: 'ch-02-gateway-client',
+				title: 'Combined SDK & Web migration',
+				target_repos: ['repo-atlas-sdk', 'repo-atlas-web'],
+				depends_on: ['ch-01-gateway-api'],
+				acceptance_criteria: [],
+				workspace: {
+					root: '/work/atlas/ch-gw-v1-client',
+					active_cwd: '/work/atlas/ch-gw-v1-client',
+					repos: [
+						{
+							repo_id: 'repo-atlas-sdk',
+							slug: 'sdk',
+							path: '/work/atlas/ch-gw-v1-client/repos/sdk',
+							branch: 'factory/gw-ch02-old',
+							base_ref: 'main'
+						}
+					]
+				},
+				branch_strategy: 'stacked',
+				status: 'superseded',
+				current_stage: 'implement',
+				review_cycle_count: 0,
+				created_at_ms: BASE + 35_200,
+				updated_at_ms: BASE + 41_000,
+				merged_at_ms: null
+			},
+			{
+				id: 'ch-gw-v2-api',
+				run_id: 'run-atlas-stacked-v2',
+				plan_id: 'plan-atlas-gw-v2',
+				slug: 'ch-01-gateway-api',
+				title: 'Payment Gateway v2 API endpoints (merged)',
+				target_repos: ['repo-atlas-api'],
+				depends_on: [],
+				acceptance_criteria: ['POST /v2/payments idempotent', 'OpenAPI schema updated'],
+				workspace: {
+					root: '/work/atlas/ch-gw-v1-api',
+					active_cwd: '/work/atlas/ch-gw-v1-api/repos/api',
+					repos: [
+						{
+							repo_id: 'repo-atlas-api',
+							slug: 'api',
+							path: '/work/atlas/ch-gw-v1-api/repos/api',
+							branch: 'factory/gw-ch01-a1b2c3',
+							base_ref: 'main'
+						}
+					]
+				},
+				branch_strategy: 'stacked',
+				status: 'merged',
+				current_stage: 'merge',
+				review_cycle_count: 1,
+				created_at_ms: BASE + 42_000,
+				updated_at_ms: BASE + 42_000,
+				merged_at_ms: BASE + 40_000
+			},
+			{
+				id: 'ch-gw-v2-sdk',
+				run_id: 'run-atlas-stacked-v2',
+				plan_id: 'plan-atlas-gw-v2',
+				slug: 'ch-02-gateway-sdk',
+				title: 'Typed Gateway v2 SDK client & retry adapter',
+				target_repos: ['repo-atlas-sdk'],
+				depends_on: ['ch-01-gateway-api'],
+				acceptance_criteria: ['Zero breaking v1 exports', 'Retry backoff tests green'],
+				workspace: {
+					root: '/work/atlas/ch-gw-v2-sdk',
+					active_cwd: '/work/atlas/ch-gw-v2-sdk/repos/sdk',
+					repos: [
+						{
+							repo_id: 'repo-atlas-sdk',
+							slug: 'sdk',
+							path: '/work/atlas/ch-gw-v2-sdk/repos/sdk',
+							branch: 'factory/gw-ch02-sdk-d4e5f6',
+							base_ref: 'main'
+						}
+					]
+				},
+				branch_strategy: 'stacked',
+				status: 'waiting_for_external',
+				current_stage: 'pr_review_wait',
+				review_cycle_count: 2,
+				created_at_ms: BASE + 42_100,
+				updated_at_ms: BASE + 58_000,
+				merged_at_ms: null
+			},
+			{
+				id: 'ch-gw-v2-web',
+				run_id: 'run-atlas-stacked-v2',
+				plan_id: 'plan-atlas-gw-v2',
+				slug: 'ch-03-gateway-web',
+				title: 'Checkout UI Gateway v2 wiring & SDK export hook',
+				target_repos: ['repo-atlas-sdk', 'repo-atlas-web'],
+				depends_on: ['ch-02-gateway-sdk'],
+				acceptance_criteria: ['Playwright checkout happy path', 'Accessible error banner'],
+				workspace: {
+					root: '/work/atlas/ch-gw-v2-web',
+					active_cwd: '/work/atlas/ch-gw-v2-web/repos/web',
+					repos: [
+						{
+							repo_id: 'repo-atlas-sdk',
+							slug: 'sdk',
+							path: '/work/atlas/ch-gw-v2-web/repos/sdk',
+							branch: 'factory/gw-ch03-web-7a8b9c',
+							base_ref: 'factory/gw-ch02-sdk-d4e5f6'
+						},
+						{
+							repo_id: 'repo-atlas-web',
+							slug: 'web',
+							path: '/work/atlas/ch-gw-v2-web/repos/web',
+							branch: 'factory/gw-ch03-web-7a8b9c',
+							base_ref: 'main'
+						}
+					]
+				},
+				branch_strategy: 'stacked',
+				status: 'waiting_for_human',
+				current_stage: 'pr_signoff',
+				review_cycle_count: 1,
+				created_at_ms: BASE + 42_200,
+				updated_at_ms: BASE + 62_000,
+				merged_at_ms: null
+			}
+		],
+		change_repo_prs: [
+			{
+				id: 'pr-gw-api',
+				run_id: 'run-atlas-stacked-v2',
+				plan_id: 'plan-atlas-gw-v2',
+				change_id: 'ch-gw-v2-api',
+				repo_id: 'repo-atlas-api',
+				repo_slug: 'api',
+				branch: 'factory/gw-ch01-a1b2c3',
+				base_branch: 'main',
+				merge_order: 0,
+				pr_number: 101,
+				pr_url: 'https://github.com/atlas-commerce/api/pull/101',
+				expected_head_sha: '9f8e7d6c5b4a32109f8e7d6c5b4a32109f8e7d6c',
+				remote_head_sha: '9f8e7d6c5b4a32109f8e7d6c5b4a32109f8e7d6c',
+				pre_push_remote_sha: null,
+				pending_push_head_sha: null,
+				parent_change_id: null,
+				branch_point_sha: null,
+				restack_state: 'idle',
+				merge_commit_sha: 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678',
+				state: 'merged',
+				cursor_json: '{}',
+				updated_at_ms: BASE + 40_000
+			},
+			{
+				id: 'pr-gw-sdk',
+				run_id: 'run-atlas-stacked-v2',
+				plan_id: 'plan-atlas-gw-v2',
+				change_id: 'ch-gw-v2-sdk',
+				repo_id: 'repo-atlas-sdk',
+				repo_slug: 'sdk',
+				branch: 'factory/gw-ch02-sdk-d4e5f6',
+				base_branch: 'main',
+				merge_order: 1,
+				pr_number: 102,
+				pr_url: 'https://github.com/atlas-commerce/sdk/pull/102',
+				expected_head_sha: '4c3b2a109f8e7d6c5b4a32109f8e7d6c5b4a3210',
+				remote_head_sha: '4c3b2a109f8e7d6c5b4a32109f8e7d6c5b4a3210',
+				pre_push_remote_sha: null,
+				pending_push_head_sha: null,
+				parent_change_id: null,
+				branch_point_sha: 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678',
+				restack_state: 'idle',
+				merge_commit_sha: null,
+				state: 'open',
+				cursor_json: '{"poll_interval_secs":90}',
+				updated_at_ms: BASE + 58_000
+			},
+			{
+				id: 'pr-gw-web-sdk',
+				run_id: 'run-atlas-stacked-v2',
+				plan_id: 'plan-atlas-gw-v2',
+				change_id: 'ch-gw-v2-web',
+				repo_id: 'repo-atlas-sdk',
+				repo_slug: 'sdk',
+				branch: 'factory/gw-ch03-web-7a8b9c',
+				base_branch: 'factory/gw-ch02-sdk-d4e5f6',
+				merge_order: 1,
+				pr_number: null,
+				pr_url: null,
+				expected_head_sha: null,
+				remote_head_sha: null,
+				pre_push_remote_sha: null,
+				pending_push_head_sha: null,
+				parent_change_id: 'ch-gw-v2-sdk',
+				branch_point_sha: '4c3b2a109f8e7d6c5b4a32109f8e7d6c5b4a3210',
+				restack_state: 'idle',
+				merge_commit_sha: null,
+				state: 'draft',
+				cursor_json: '{}',
+				updated_at_ms: BASE + 61_500
+			}
+		],
 		stage_attempts: [
 			{
 				id: 'att-atlas-impl-1',
@@ -395,7 +703,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				change_id: null,
 				stage_id: 'test',
 				stage_kind: 'harness',
-				board_column: 'implement',
+				board_column: 'verify',
 				stage_label: 'test',
 				attempt_no: 1,
 				parent_attempt_id: 'att-atlas-impl-1',
@@ -437,8 +745,8 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				change_id: null,
 				stage_id: 'review',
 				stage_kind: 'harness',
-				board_column: 'implement',
-				stage_label: 'review',
+				board_column: 'verify',
+				stage_label: 'Review / Arch / Docs',
 				attempt_no: 1,
 				parent_attempt_id: 'att-atlas-impl-2',
 				transition_reason: 'tests_green',
@@ -465,8 +773,8 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				change_id: null,
 				stage_id: 'plan',
 				stage_kind: 'harness',
-				board_column: 'implement',
-				stage_label: 'plan',
+				board_column: 'plan',
+				stage_label: 'Architecture Plan',
 				attempt_no: 1,
 				parent_attempt_id: null,
 				transition_reason: 'initial',
@@ -493,8 +801,8 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				change_id: null,
 				stage_id: 'discover',
 				stage_kind: 'harness',
-				board_column: 'implement',
-				stage_label: 'discover',
+				board_column: 'discover',
+				stage_label: 'Discovery',
 				attempt_no: 1,
 				parent_attempt_id: null,
 				transition_reason: 'initial',
@@ -521,8 +829,8 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				change_id: null,
 				stage_id: 'plan',
 				stage_kind: 'harness',
-				board_column: 'implement',
-				stage_label: 'plan',
+				board_column: 'plan',
+				stage_label: 'Architecture Plan',
 				attempt_no: 1,
 				parent_attempt_id: null,
 				transition_reason: 'initial',
@@ -577,8 +885,8 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				change_id: null,
 				stage_id: 'pr_deploy',
 				stage_kind: 'harness',
-				board_column: 'implement',
-				stage_label: 'pr_deploy',
+				board_column: 'pr_and_merge',
+				stage_label: 'PR / Deploy',
 				attempt_no: 1,
 				parent_attempt_id: null,
 				transition_reason: 'initial',
@@ -591,9 +899,258 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				outcome_transition: null,
 				started_at_ms: BASE + 5_100,
 				ended_at_ms: BASE + 9_500
+			},
+			{
+				id: 'att-gw-disc-1',
+				run_id: 'run-atlas-stacked-v2',
+				change_id: null,
+				stage_id: 'discover',
+				stage_kind: 'harness',
+				board_column: 'discover',
+				stage_label: 'Refactor Discovery',
+				attempt_no: 1,
+				parent_attempt_id: null,
+				transition_reason: 'initial_v2',
+				node_id: 'local',
+				persona_id: 'staff-explorer',
+				mux_handle: null,
+				last_event_offset: 800,
+				status: 'succeeded',
+				verdict: 'pass',
+				outcome_transition: 'pass',
+				started_at_ms: BASE + 30_200,
+				ended_at_ms: BASE + 32_000
+			},
+			{
+				id: 'att-gw-plan-1',
+				run_id: 'run-atlas-stacked-v2',
+				change_id: null,
+				stage_id: 'plan',
+				stage_kind: 'harness',
+				board_column: 'plan',
+				stage_label: 'Stacked Refactor Plan',
+				attempt_no: 1,
+				parent_attempt_id: 'att-gw-disc-1',
+				transition_reason: 'pass',
+				node_id: 'local',
+				persona_id: 'staff-architect',
+				mux_handle: null,
+				last_event_offset: 1200,
+				status: 'succeeded',
+				verdict: 'pass',
+				outcome_transition: 'pass',
+				started_at_ms: BASE + 32_100,
+				ended_at_ms: BASE + 34_000
+			},
+			{
+				id: 'att-gw-signoff-1',
+				run_id: 'run-atlas-stacked-v2',
+				change_id: null,
+				stage_id: 'plan_signoff',
+				stage_kind: 'human',
+				board_column: 'plan',
+				stage_label: 'Plan Sign-Off',
+				attempt_no: 1,
+				parent_attempt_id: 'att-gw-plan-1',
+				transition_reason: 'pass',
+				node_id: null,
+				persona_id: null,
+				mux_handle: null,
+				last_event_offset: 0,
+				status: 'succeeded',
+				verdict: 'pass',
+				outcome_transition: 'approve',
+				started_at_ms: BASE + 34_100,
+				ended_at_ms: BASE + 35_000
+			},
+			{
+				id: 'att-gw-sdk-impl-1',
+				run_id: 'run-atlas-stacked-v2',
+				change_id: 'ch-gw-v2-sdk',
+				stage_id: 'implement',
+				stage_kind: 'harness',
+				board_column: 'implement',
+				stage_label: 'Implement Stacked Change',
+				attempt_no: 1,
+				parent_attempt_id: null,
+				transition_reason: 'change_loop_start',
+				node_id: 'local',
+				persona_id: 'careful-implementer',
+				mux_handle: null,
+				last_event_offset: 2400,
+				status: 'succeeded',
+				verdict: 'pass',
+				outcome_transition: 'pass',
+				started_at_ms: BASE + 43_000,
+				ended_at_ms: BASE + 46_000
+			},
+			{
+				id: 'att-gw-sdk-cr-1',
+				run_id: 'run-atlas-stacked-v2',
+				change_id: 'ch-gw-v2-sdk',
+				stage_id: 'conflict_resolve',
+				stage_kind: 'harness',
+				board_column: 'implement',
+				stage_label: 'Resolve Restack Conflict',
+				attempt_no: 1,
+				parent_attempt_id: 'att-gw-sdk-impl-1',
+				transition_reason: 'restack_conflict:repo-atlas-sdk',
+				node_id: 'local',
+				persona_id: 'careful-implementer',
+				mux_handle: null,
+				last_event_offset: 1800,
+				status: 'succeeded',
+				verdict: 'pass',
+				outcome_transition: 'pass',
+				started_at_ms: BASE + 47_000,
+				ended_at_ms: BASE + 50_000
+			},
+			{
+				id: 'att-gw-sdk-mv-1',
+				run_id: 'run-atlas-stacked-v2',
+				change_id: 'ch-gw-v2-sdk',
+				stage_id: 'merge_verify',
+				stage_kind: 'harness',
+				board_column: 'verify',
+				stage_label: 'Verify Conflict Resolution',
+				attempt_no: 1,
+				parent_attempt_id: 'att-gw-sdk-cr-1',
+				transition_reason: 'pass',
+				node_id: 'local',
+				persona_id: 'merge-verifier',
+				mux_handle: null,
+				last_event_offset: 1400,
+				status: 'succeeded',
+				verdict: 'pass',
+				outcome_transition: 'pass',
+				started_at_ms: BASE + 50_200,
+				ended_at_ms: BASE + 53_000
+			},
+			{
+				id: 'att-gw-sdk-push-1',
+				run_id: 'run-atlas-stacked-v2',
+				change_id: 'ch-gw-v2-sdk',
+				stage_id: 'push_pr',
+				stage_kind: 'harness',
+				board_column: 'pr_and_merge',
+				stage_label: 'Push Stacked PR',
+				attempt_no: 1,
+				parent_attempt_id: 'att-gw-sdk-mv-1',
+				transition_reason: 'human:approve',
+				node_id: 'local',
+				persona_id: 'release-operator',
+				mux_handle: null,
+				last_event_offset: 600,
+				status: 'succeeded',
+				verdict: 'pass',
+				outcome_transition: 'pass',
+				started_at_ms: BASE + 54_000,
+				ended_at_ms: BASE + 56_000
+			},
+			{
+				id: 'att-gw-sdk-wait-1',
+				run_id: 'run-atlas-stacked-v2',
+				change_id: 'ch-gw-v2-sdk',
+				stage_id: 'pr_review_wait',
+				stage_kind: 'wait',
+				board_column: 'pr_and_merge',
+				stage_label: 'PR Awaiting Review',
+				attempt_no: 1,
+				parent_attempt_id: 'att-gw-sdk-push-1',
+				transition_reason: 'pass',
+				node_id: null,
+				persona_id: null,
+				mux_handle: null,
+				last_event_offset: 0,
+				status: 'waiting_for_external',
+				verdict: null,
+				outcome_transition: null,
+				started_at_ms: BASE + 56_100,
+				ended_at_ms: null
+			},
+			{
+				id: 'att-gw-web-impl-1',
+				run_id: 'run-atlas-stacked-v2',
+				change_id: 'ch-gw-v2-web',
+				stage_id: 'implement',
+				stage_kind: 'harness',
+				board_column: 'implement',
+				stage_label: 'Implement Stacked Change',
+				attempt_no: 1,
+				parent_attempt_id: null,
+				transition_reason: 'change_loop_start',
+				node_id: 'local',
+				persona_id: 'careful-implementer',
+				mux_handle: null,
+				last_event_offset: 2100,
+				status: 'succeeded',
+				verdict: 'pass',
+				outcome_transition: 'pass',
+				started_at_ms: BASE + 57_000,
+				ended_at_ms: BASE + 59_500
+			},
+			{
+				id: 'att-gw-web-tr-1',
+				run_id: 'run-atlas-stacked-v2',
+				change_id: 'ch-gw-v2-web',
+				stage_id: 'test_review',
+				stage_kind: 'harness',
+				board_column: 'verify',
+				stage_label: 'Verify & Strict Cross-Arch',
+				attempt_no: 1,
+				parent_attempt_id: 'att-gw-web-impl-1',
+				transition_reason: 'pass',
+				node_id: 'local',
+				persona_id: 'adversarial-reviewer',
+				mux_handle: null,
+				last_event_offset: 1600,
+				status: 'succeeded',
+				verdict: 'pass',
+				outcome_transition: 'pass',
+				started_at_ms: BASE + 59_600,
+				ended_at_ms: BASE + 61_500
+			},
+			{
+				id: 'att-gw-web-signoff-1',
+				run_id: 'run-atlas-stacked-v2',
+				change_id: 'ch-gw-v2-web',
+				stage_id: 'pr_signoff',
+				stage_kind: 'human',
+				board_column: 'pr_and_merge',
+				stage_label: 'Pre-PR Sign-Off',
+				attempt_no: 1,
+				parent_attempt_id: 'att-gw-web-tr-1',
+				transition_reason: 'pass',
+				node_id: null,
+				persona_id: null,
+				mux_handle: null,
+				last_event_offset: 0,
+				status: 'waiting_for_human',
+				verdict: null,
+				outcome_transition: null,
+				started_at_ms: BASE + 61_600,
+				ended_at_ms: null
 			}
 		],
 		artifacts: [
+			{
+				id: 'art-gw-merge-verify',
+				attempt_id: 'att-gw-sdk-mv-1',
+				name: 'merge-verify.md',
+				sha256: '4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a',
+				rel_path: 'artifacts/merge-verify.md',
+				mime_type: 'text/markdown',
+				created_at_ms: BASE + 52_800
+			},
+			{
+				id: 'art-gw-web-review',
+				attempt_id: 'att-gw-web-tr-1',
+				name: 'review.md',
+				sha256: 'ef2d127de37b942baad06145e54b0c619a1f22327b2ebbcfbec78f5564afe39d',
+				rel_path: 'artifacts/review.md',
+				mime_type: 'text/markdown',
+				created_at_ms: BASE + 61_200
+			},
 			{
 				id: 'art-atlas-arch',
 				attempt_id: 'att-atlas-rev-1',
@@ -757,9 +1314,41 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				response: null,
 				created_at_ms: BASE + 45_500,
 				resolved_at_ms: null
+			},
+			{
+				id: 'gate-gw-web-pr-signoff',
+				run_id: 'run-atlas-stacked-v2',
+				attempt_id: 'att-gw-web-signoff-1',
+				gate_type: 'human_stage_decision',
+				status: 'pending',
+				request: {
+					type: 'human_stage_decision',
+					stage_id: 'pr_signoff',
+					stage_label: 'Pre-PR Sign-Off (ch-03-gateway-web)',
+					prompt:
+						'Review Checkout UI Gateway v2 diff stacked on PR #102 before pushing the stacked PR.',
+					artifact_ids: ['art-gw-web-review'],
+					transitions: ['approve', 'revise'],
+					allow_plan_edit: false
+				},
+				response: null,
+				created_at_ms: BASE + 61_700,
+				resolved_at_ms: null
 			}
 		],
-		external_waits: [],
+		external_waits: [
+			{
+				id: 'wait-gw-sdk-102',
+				run_id: 'run-atlas-stacked-v2',
+				attempt_id: 'att-gw-sdk-wait-1',
+				plugin_id: 'github',
+				status: 'pending',
+				sensor_config_json: '{"poll_interval_secs":90}',
+				created_at_ms: BASE + 56_100,
+				resolved_at_ms: null,
+				consumed_at_ms: null
+			}
+		],
 		telemetry_summaries: [
 			{
 				run_id: 'run-atlas-checkout',
@@ -969,5 +1558,154 @@ export const STATIC_DEMO_ARTIFACTS: Record<string, string> = {
 		2
 	),
 	'art-atlas-docs':
-		'# Living Documentation Diff\n\n- Updated `api/docs/checkout.md` with `Idempotency-Key` header specification.\n- Updated `sdk/readme.md` with automatic retry behavior.\n'
+		'# Living Documentation Diff\n\n- Updated `api/docs/checkout.md` with `Idempotency-Key` header specification.\n- Updated `sdk/readme.md` with automatic retry behavior.\n',
+	'art-gw-merge-verify':
+		'# Merge Verifier Report (`ch-02-gateway-sdk`)\n\n- **Verdict:** `PASS` — zero semantic regressions vs `original.diff` + `parent-merge.diff`\n- **Verified Inputs (SHA-256 pinned):** `conflict-report.md`, `original.diff`, `parent-merge.diff`, `resolved.diff`\n- **Checks:** Preserved `IdempotencyKey` export, kept v2 retry jitter, and retained parent squash-merge error enum.\n',
+	'art-gw-web-review':
+		'# Review Summary (`ch-03-gateway-web`)\n\n- Stacked cleanly on `factory/gw-ch02-sdk-d4e5f6` (PR #102).\n- Playwright checkout happy path and accessible fallback banner verified.\n- Cross-Architecture check: `PASS` (zero boundary violations).\n'
 };
+
+export const STATIC_DEMO_WORKFLOWS: WorkflowSpecV2[] = [
+	{
+		id: 'feature-sdlc-v2',
+		version: 2,
+		workflow_family: 'feature-sdlc',
+		description:
+			'Full multi-Change feature SDLC with human sign-offs, PR sensor wait, and closing docs.',
+		delivery: {
+			branch_strategy: 'rebase_on_main',
+			on_plan_invalidated: 'escalate_human',
+			max_plan_revisions: 3,
+			stacked: {
+				start_next_after: 'push_pr',
+				restack_timing: 'on_parent_merge',
+				retarget_base: true,
+				push_mode: 'force_with_lease'
+			},
+			rebase_on_main: { auto_rebase_before_pr: true, auto_rebase_on_main_drift: 'on_merge' },
+			conflict_policy: {
+				mode: 'harness_resolve',
+				resolver_persona: 'careful-implementer',
+				verifier_persona: 'merge-verifier',
+				require_test_review: true
+			},
+			merge_mode: 'squash'
+		},
+		memory_defaults: { task_max_bytes: 24576 },
+		task_memory: { initiative: [], change: [] },
+		stages: []
+	},
+	{
+		id: 'refactor-stacked-v2',
+		version: 2,
+		workflow_family: 'refactor-stacked',
+		description:
+			'Stacked multi-PR refactor with squash-safe restacking, auto_replan_v2, and merge-verifier.',
+		delivery: {
+			branch_strategy: 'stacked',
+			on_plan_invalidated: 'auto_replan_v2',
+			max_plan_revisions: 3,
+			stacked: {
+				start_next_after: 'push_pr',
+				restack_timing: 'on_parent_merge',
+				retarget_base: true,
+				push_mode: 'force_with_lease'
+			},
+			rebase_on_main: { auto_rebase_before_pr: true, auto_rebase_on_main_drift: 'on_merge' },
+			conflict_policy: {
+				mode: 'harness_resolve',
+				resolver_persona: 'careful-implementer',
+				verifier_persona: 'merge-verifier',
+				require_test_review: true
+			},
+			merge_mode: 'squash'
+		},
+		memory_defaults: { task_max_bytes: 24576 },
+		task_memory: { initiative: [], change: [] },
+		stages: []
+	},
+	{
+		id: 'bugfix-fast-v2',
+		version: 2,
+		workflow_family: 'bugfix-fast',
+		description: 'Fast singleton bugfix playbook with targeted test review and PR sensor wait.',
+		delivery: {
+			branch_strategy: 'rebase_on_main',
+			on_plan_invalidated: 'escalate_human',
+			max_plan_revisions: 2,
+			stacked: {
+				start_next_after: 'push_pr',
+				restack_timing: 'on_parent_merge',
+				retarget_base: true,
+				push_mode: 'force_with_lease'
+			},
+			rebase_on_main: { auto_rebase_before_pr: true, auto_rebase_on_main_drift: 'on_merge' },
+			conflict_policy: {
+				mode: 'harness_resolve',
+				resolver_persona: 'careful-implementer',
+				verifier_persona: 'merge-verifier',
+				require_test_review: true
+			},
+			merge_mode: 'squash'
+		},
+		memory_defaults: { task_max_bytes: 24576 },
+		task_memory: { initiative: [], change: [] },
+		stages: []
+	},
+	{
+		id: 'research-spike-v2',
+		version: 2,
+		workflow_family: 'research-spike',
+		description: 'Zero-PR discovery & architecture spike producing a brief and ADR recommendation.',
+		delivery: {
+			branch_strategy: 'rebase_on_main',
+			on_plan_invalidated: 'escalate_human',
+			max_plan_revisions: 2,
+			stacked: {
+				start_next_after: 'push_pr',
+				restack_timing: 'on_parent_merge',
+				retarget_base: true,
+				push_mode: 'force_with_lease'
+			},
+			rebase_on_main: { auto_rebase_before_pr: true, auto_rebase_on_main_drift: 'on_merge' },
+			conflict_policy: {
+				mode: 'human_gate',
+				resolver_persona: 'careful-implementer',
+				verifier_persona: 'merge-verifier',
+				require_test_review: false
+			},
+			merge_mode: 'squash'
+		},
+		memory_defaults: { task_max_bytes: 24576 },
+		task_memory: { initiative: [], change: [] },
+		stages: []
+	},
+	{
+		id: 'doc-sync-v2',
+		version: 2,
+		workflow_family: 'doc-sync',
+		description: 'Docs curator playbook syncing evergreen docs and memory layers via PR.',
+		delivery: {
+			branch_strategy: 'rebase_on_main',
+			on_plan_invalidated: 'escalate_human',
+			max_plan_revisions: 2,
+			stacked: {
+				start_next_after: 'push_pr',
+				restack_timing: 'on_parent_merge',
+				retarget_base: true,
+				push_mode: 'force_with_lease'
+			},
+			rebase_on_main: { auto_rebase_before_pr: true, auto_rebase_on_main_drift: 'on_merge' },
+			conflict_policy: {
+				mode: 'human_gate',
+				resolver_persona: 'careful-implementer',
+				verifier_persona: 'merge-verifier',
+				require_test_review: false
+			},
+			merge_mode: 'squash'
+		},
+		memory_defaults: { task_max_bytes: 24576 },
+		task_memory: { initiative: [], change: [] },
+		stages: []
+	}
+];

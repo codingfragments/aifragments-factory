@@ -23,7 +23,8 @@ import type {
 	SteerMode,
 	SteerStageRequest,
 	UpdateFeedbackStatusRequest,
-	UpdateFeedbackStatusResponse
+	UpdateFeedbackStatusResponse,
+	WorkflowCatalogResponse
 } from './generated';
 
 export const DEFAULT_API_BASE =
@@ -60,6 +61,13 @@ export const factoryApi = {
 
 	async getState(base = DEFAULT_API_BASE, signal?: AbortSignal): Promise<FactorySnapshot> {
 		return fetchJson<FactorySnapshot>(`${base}/api/state`, { signal });
+	},
+
+	async getWorkflows(
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<WorkflowCatalogResponse> {
+		return fetchJson<WorkflowCatalogResponse>(`${base}/api/workflows`, { signal });
 	},
 
 	async getRunEvents(

@@ -249,4 +249,187 @@ describe('FactoryMissionStore mode isolation, SSE reconnect resync & static gate
 			store.snapshot.memory_proposals.find((p) => p.id === 'mp-atlas-idempotency')?.status
 		).toBe('accepted');
 	});
+
+	it('P1 #1: reconnect clears previously loaded workflow catalog and exposes failure when /api/workflows fails', async () => {
+		const liveSnap = createStaticDemoSnapshot();
+		liveSnap.demo_mode = false;
+		let failCatalog = false;
+		vi.stubGlobal('EventSource', FakeEventSource);
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(async (input: string) => {
+				if (input.endsWith('/api/state')) {
+					return new Response(JSON.stringify(liveSnap), {
+						status: 200,
+						headers: { 'content-type': 'application/json' }
+					});
+				}
+				if (input.endsWith('/api/workflows')) {
+					if (failCatalog) {
+						return new Response(JSON.stringify({ error: 'catalog unavailable' }), {
+							status: 503,
+							headers: { 'content-type': 'application/json' }
+						});
+					}
+					return new Response(
+						JSON.stringify({
+							workflows: [
+								{
+									id: 'feature-sdlc-v2',
+									version: 2,
+									workflow_family: 'feature-sdlc',
+									description: 'Live v2',
+									delivery: {
+										branch_strategy: 'rebase_on_main',
+										on_plan_invalidated: 'escalate_human',
+										max_plan_revisions: 3,
+										stacked: {
+											start_next_after: 'push_pr',
+											restack_timing: 'on_parent_merge',
+											retarget_base: true,
+											push_mode: 'force_with_lease'
+										},
+										rebase_on_main: {
+											auto_rebase_before_pr: true,
+											auto_rebase_on_main_drift: 'on_merge'
+										},
+										conflict_policy: {
+											mode: 'harness_resolve',
+											resolver_persona: 'careful-implementer',
+											verifier_persona: 'merge-verifier',
+											require_test_review: true
+										},
+										merge_mode: 'squash'
+									},
+									memory_defaults: { task_max_bytes: 24576 },
+									task_memory: { initiative: [], change: [] },
+									stages: [{ id: 'discover', kind: 'harness', board_column: 'discover', transitions: {} }]
+								}
+							]
+						}),
+						{ status: 200, headers: { 'content-type': 'application/json' } }
+					);
+				}
+				return new Response('not found', { status: 404 });
+			})
+		);
+
+		const store = new FactoryMissionStore();
+		await store.connectLive();
+		// Allow async loadWorkflowCatalog() to settle
+		await new Promise((r) => setTimeout(r, 15));
+		expect(store.workflowsLoaded).toBe(true);
+		expect(store.workflowsError).toBeNull();
+		expect(store.workflows).toHaveLength(1);
+
+		// Automatic SSE disconnect invalidates readiness, and SSE reconnect reloads /api/workflows!
+		const es = FakeEventSource.instances[FakeEventSource.instances.length - 1]!;
+		failCatalog = true;
+		es.onerror?.();
+		expect(store.workflowsLoaded).toBe(false);
+		es.onopen?.();
+		await new Promise((r) => setTimeout(r, 15));
+		expect(store.workflowsLoaded).toBe(false);
+		expect(store.workflowsError).toContain('catalog unavailable');
+		expect(store.workflows).toHaveLength(0);
+
+		// Explicit reconnect when /api/workflows recovers restores live catalog cleanly!
+		failCatalog = false;
+		await store.connectLive();
+		await new Promise((r) => setTimeout(r, 15));
+		expect(store.workflowsLoaded).toBe(true);
+		expect(store.workflowsError).toBeNull();
+		expect(store.workflows).toHaveLength(1);
+	});
+
+	it('P1: an in-flight /api/workflows response settling AFTER SSE disconnect MUST NOT restore readiness', async () => {
+		const liveSnap = createStaticDemoSnapshot();
+		liveSnap.demo_mode = false;
+		let resolveCatalog!: (resp: Response) => void;
+		let deferNextCatalog = true;
+		vi.stubGlobal('EventSource', FakeEventSource);
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(async (input: string) => {
+				if (input.endsWith('/api/state')) {
+					return new Response(JSON.stringify(liveSnap), {
+						status: 200,
+						headers: { 'content-type': 'application/json' }
+					});
+				}
+				if (input.endsWith('/api/workflows')) {
+					if (deferNextCatalog) {
+						deferNextCatalog = false;
+						return new Promise<Response>((resolve) => {
+							resolveCatalog = resolve;
+						});
+					}
+					return new Response(JSON.stringify({ workflows: [] }), {
+						status: 200,
+						headers: { 'content-type': 'application/json' }
+					});
+				}
+				return new Response('not found', { status: 404 });
+			})
+		);
+
+		const store = new FactoryMissionStore();
+		await store.connectLive();
+		// Catalog request #1 is still in flight; now SSE disconnects BEFORE #1 settles!
+		const es = FakeEventSource.instances[FakeEventSource.instances.length - 1]!;
+		es.onerror?.();
+		expect(store.connected).toBe(false);
+		expect(store.workflowsLoaded).toBe(false);
+
+		// Stale catalog response #1 now resolves after disconnect -> MUST be ignored!
+		resolveCatalog(
+			new Response(
+				JSON.stringify({
+					workflows: [
+						{
+							id: 'stale-v2',
+							version: 2,
+							workflow_family: 'feature-sdlc',
+							description: 'Stale',
+							delivery: {
+								branch_strategy: 'rebase_on_main',
+								on_plan_invalidated: 'escalate_human',
+								max_plan_revisions: 3,
+								stacked: {
+									start_next_after: 'push_pr',
+									restack_timing: 'on_parent_merge',
+									retarget_base: true,
+									push_mode: 'force_with_lease'
+								},
+								rebase_on_main: {
+									auto_rebase_before_pr: true,
+									auto_rebase_on_main_drift: 'on_merge'
+								},
+								conflict_policy: {
+									mode: 'harness_resolve',
+									resolver_persona: 'careful-implementer',
+									verifier_persona: 'merge-verifier',
+									require_test_review: true
+								},
+								merge_mode: 'squash'
+							},
+							memory_defaults: { task_max_bytes: 24576 },
+							task_memory: { initiative: [], change: [] },
+							stages: [{ id: 'discover', kind: 'harness', board_column: 'discover', transitions: {} }]
+						}
+					]
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			)
+		);
+		await new Promise((r) => setTimeout(r, 15));
+		expect(store.workflowsLoaded).toBe(false);
+		expect(store.workflows).toHaveLength(0);
+
+		// Fresh SSE reconnect loads fresh catalog and restores readiness!
+		es.onopen?.();
+		await new Promise((r) => setTimeout(r, 15));
+		expect(store.connected).toBe(true);
+		expect(store.workflowsLoaded).toBe(true);
+	});
 });

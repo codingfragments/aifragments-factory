@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { page } from '$app/state';
 	import { formatRunStatus, statusBadgeClasses } from '$lib/board';
+	import TaskHistoryDag from '$lib/components/TaskHistoryDag.svelte';
 	import type {
 		ArchCheckReport,
 		AskQuestion,
@@ -42,15 +43,17 @@
 	let selectedMulti = $state<Record<string, string[]>>({});
 	let customText = $state<Record<string, string>>({});
 	let briefNotes = $state<Record<string, string>>({});
+	let editedPlanYaml = $state<Record<string, string>>({});
+	let historyView = $state<'dag' | 'list'>('dag');
 
 	$effect(() => {
 		missionStore.setActiveRunId(runId || null);
 		if (runId && !missionStore.staticMode) {
 			void missionStore.loadRunEvents(runId);
 		}
-		// Pre-load artifacts linked to any pending StageApproval gate on this run
+		// Pre-load artifacts linked to any pending StageApproval or HumanStageDecision gate
 		for (const g of pendingGates) {
-			if (g.request.type === 'stage_approval') {
+			if (g.request.type === 'stage_approval' || g.request.type === 'human_stage_decision') {
 				for (const artId of g.request.artifact_ids) {
 					void missionStore.loadArtifactContent(artId);
 				}
@@ -588,40 +591,150 @@
 									</button>
 								</div>
 							</div>
+						{:else if gate.request.type === 'human_stage_decision'}
+							{@const hsd = gate.request}
+							{@const linkedArts = missionStore.snapshot.artifacts.filter((a) =>
+								hsd.artifact_ids.includes(a.id)
+							)}
+							<div class="space-y-3">
+								<div class="space-y-1">
+									<div class="text-xs font-semibold text-ctp-text">
+										{hsd.stage_label ?? hsd.stage_id}
+									</div>
+									{#if hsd.prompt}
+										<p class="text-xs text-ctp-subtext1">{hsd.prompt}</p>
+									{/if}
+								</div>
+
+								{#if linkedArts.length > 0}
+									<div class="space-y-2">
+										{#each linkedArts as art (art.id)}
+											{@const loaded = missionStore.artifactContents[art.id]}
+											{@const arch = tryParseArchReport(loaded?.content)}
+											<div class="rounded border border-ctp-surface0 bg-ctp-base p-2.5 space-y-1.5">
+												<div class="flex items-center justify-between text-[11px] font-mono">
+													<span class="text-ctp-lavender font-semibold">{art.name}</span>
+													<span class="text-ctp-overlay1">sha256:{art.sha256.slice(0, 12)}…</span>
+												</div>
+												{#if arch}
+													<div class="text-xs font-mono text-ctp-text">
+														Cross-Arch Verdict: <span class="uppercase">{arch.verdict}</span>
+													</div>
+												{:else if loaded}
+													<pre
+														class="max-h-52 overflow-auto rounded bg-ctp-mantle p-2 font-mono text-[11px] text-ctp-subtext1 whitespace-pre-wrap">{loaded.content}</pre>
+												{:else}
+													<div class="text-[11px] text-ctp-overlay1">Loading artifact…</div>
+												{/if}
+											</div>
+										{/each}
+									</div>
+								{/if}
+
+								{#if hsd.allow_plan_edit}
+									<label class="block space-y-1 text-xs">
+										<span class="text-[11px] font-semibold text-ctp-subtext0">
+											Optional `plan.yaml` Override (validated before resolution):
+										</span>
+										<textarea
+											rows="5"
+											bind:value={editedPlanYaml[gate.id]}
+											placeholder="Leave blank to approve the drafted plan.yaml as-is..."
+											class="w-full rounded border border-ctp-surface1 bg-ctp-base p-2.5 font-mono text-[11px] text-ctp-text placeholder:text-ctp-overlay0"
+										></textarea>
+									</label>
+								{/if}
+
+								<div class="flex flex-wrap gap-2">
+									{#each hsd.transitions as tr, idx (tr)}
+										<button
+											type="button"
+											onclick={() => {
+												const yaml = (editedPlanYaml[gate.id] ?? '').trim();
+												const payload: Record<string, JsonValue> = { transition: tr };
+												if (hsd.allow_plan_edit && yaml.length > 0) {
+													payload.plan_yaml = yaml;
+												}
+												void missionStore.resolveGate(gate.id, payload);
+											}}
+											class="rounded-md px-3.5 py-1.5 text-xs font-semibold cursor-pointer transition {idx ===
+											0
+												? 'bg-ctp-action-success hover:bg-ctp-action-success-hover text-ctp-action-success-text'
+												: tr.includes('cancel')
+													? 'border border-ctp-red/50 bg-ctp-red/12 hover:bg-ctp-red/22 text-ctp-status-red'
+													: 'border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 text-ctp-subtext1'}"
+										>
+											{tr.replace(/_/g, ' ')}
+										</button>
+									{/each}
+								</div>
+							</div>
 						{/if}
 					</div>
 				{/each}
 			</section>
 		{/if}
 
-		<div class="grid lg:grid-cols-3 gap-5">
-			<section class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-4 space-y-3">
-				<h2 class="text-xs font-semibold uppercase tracking-wider text-ctp-subtext0">
-					Stage History ({attempts.length} attempts)
-				</h2>
-				<div class="space-y-2">
-					{#each attempts as att (att.id)}
-						<div class="rounded-lg border border-ctp-surface0 bg-ctp-base p-2.5 text-xs space-y-1">
-							<div class="flex items-center justify-between">
-								<span class="font-semibold text-ctp-text">
-									{att.stage_id} #{att.attempt_no}
-								</span>
-								<span class="font-mono text-[10px] text-ctp-subtext0">{att.status}</span>
-							</div>
-							<div class="text-[11px] text-ctp-subtext0">
-								persona: {att.persona_id ?? att.stage_kind}
-							</div>
-							{#if att.transition_reason}
-								<div class="text-[11px] font-mono text-ctp-yellow">
-									↳ {att.transition_reason}
-								</div>
-							{/if}
-						</div>
-					{/each}
-				</div>
-			</section>
+		<!-- M1b PR 1: Interactive Branching Task-History DAG Graph & Synchronized Node/Artifact Inspector -->
+		<div class="space-y-3">
+			<div class="flex items-center justify-end gap-1.5 text-xs">
+				<button
+					type="button"
+					onclick={() => (historyView = 'dag')}
+					class="rounded-md border px-2.5 py-1 font-medium cursor-pointer transition {historyView ===
+					'dag'
+						? 'border-ctp-lavender bg-ctp-lavender/20 text-ctp-lavender'
+						: 'border-ctp-surface1 bg-ctp-mantle text-ctp-subtext1 hover:text-ctp-text'}"
+				>
+					DAG Graph View
+				</button>
+				<button
+					type="button"
+					onclick={() => (historyView = 'list')}
+					class="rounded-md border px-2.5 py-1 font-medium cursor-pointer transition {historyView ===
+					'list'
+						? 'border-ctp-lavender bg-ctp-lavender/20 text-ctp-lavender'
+						: 'border-ctp-surface1 bg-ctp-mantle text-ctp-subtext1 hover:text-ctp-text'}"
+				>
+					Compact List ({attempts.length})
+				</button>
+			</div>
 
-			<section class="lg:col-span-2 rounded-xl border border-ctp-surface0 bg-ctp-mantle p-4 space-y-4">
+			{#if historyView === 'dag'}
+				<TaskHistoryDag snapshot={missionStore.snapshot} {runId} />
+			{/if}
+		</div>
+
+		<div class="grid {historyView === 'list' ? 'lg:grid-cols-3' : 'lg:grid-cols-1'} gap-5">
+			{#if historyView === 'list'}
+				<section class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-4 space-y-3">
+					<h2 class="text-xs font-semibold uppercase tracking-wider text-ctp-subtext0">
+						Stage History ({attempts.length} attempts)
+					</h2>
+					<div class="space-y-2">
+						{#each attempts as att (att.id)}
+							<div class="rounded-lg border border-ctp-surface0 bg-ctp-base p-2.5 text-xs space-y-1">
+								<div class="flex items-center justify-between">
+									<span class="font-semibold text-ctp-text">
+										{att.stage_label ?? att.stage_id} #{att.attempt_no}
+									</span>
+									<span class="font-mono text-[10px] text-ctp-subtext0">{att.status}</span>
+								</div>
+								<div class="text-[11px] text-ctp-subtext0">
+									{att.stage_kind} · {att.persona_id ?? 'coordinator'}
+								</div>
+								{#if att.transition_reason}
+									<div class="text-[11px] font-mono text-ctp-yellow">
+										↳ {att.transition_reason}
+									</div>
+								{/if}
+							</div>
+						{/each}
+					</div>
+				</section>
+			{/if}
+
+			<section class="{historyView === 'list' ? 'lg:col-span-2' : ''} rounded-xl border border-ctp-surface0 bg-ctp-mantle p-4 space-y-4">
 				<div class="flex items-center justify-between">
 					<h2 class="text-xs font-semibold uppercase tracking-wider text-ctp-subtext0">
 						Live Steering & Event Stream ({events.length})
