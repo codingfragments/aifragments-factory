@@ -963,7 +963,7 @@ impl FactoryStore {
              SET status = ?1,
                  revert_operation_id = COALESCE(revert_operation_id, ?2),
                  revert_expected_file_sha256 = ?3
-             WHERE id = ?4",
+             WHERE id = ?4 AND status NOT IN ('reverted')",
             params![
                 reverting_s,
                 revert_operation_id,
@@ -972,10 +972,9 @@ impl FactoryStore {
             ],
         )?;
         if updated != 1 {
-            return Err(StoreError::NotFound {
-                entity: "memory_awareness_event",
-                id: event_id.to_string(),
-            });
+            return Err(StoreError::TransitionConflict(format!(
+                "memory_awareness_event `{event_id}` cannot enter reverting (missing or already reverted)"
+            )));
         }
         Ok(())
     }
@@ -1010,19 +1009,28 @@ impl FactoryStore {
         })
     }
 
-    pub fn mark_awareness_revert_conflict(&self, event_id: &str) -> StoreResult<()> {
+    /// Guarded transition to `revert_conflict`: NEVER overwrites an already-`reverted` row (P1 #4)!
+    pub fn mark_awareness_revert_conflict(&self, event_id: &str) -> StoreResult<bool> {
         let conflict_s = encode_enum(&MemoryAwarenessStatus::RevertConflict)?;
         let updated = self.conn.execute(
-            "UPDATE memory_awareness_events SET status = ?1 WHERE id = ?2",
+            "UPDATE memory_awareness_events
+             SET status = ?1
+             WHERE id = ?2 AND status NOT IN ('reverted')",
             params![conflict_s, event_id],
         )?;
-        if updated != 1 {
-            return Err(StoreError::NotFound {
-                entity: "memory_awareness_event",
-                id: event_id.to_string(),
-            });
-        }
-        Ok(())
+        Ok(updated == 1)
+    }
+
+    /// Mark an unrecoverable `pending_write` / `reverting` awareness row as `failed` (RFC-004 §8.3 & P1 #4).
+    pub fn mark_awareness_failed(&self, event_id: &str) -> StoreResult<bool> {
+        let failed_s = encode_enum(&MemoryAwarenessStatus::Failed)?;
+        let updated = self.conn.execute(
+            "UPDATE memory_awareness_events
+             SET status = ?1
+             WHERE id = ?2 AND status IN ('pending_write', 'reverting')",
+            params![failed_s, event_id],
+        )?;
+        Ok(updated == 1)
     }
 }
 

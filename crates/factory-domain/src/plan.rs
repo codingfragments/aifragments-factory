@@ -158,16 +158,16 @@ fn default_empty_json_object() -> String {
 }
 
 impl ChangeRepoPr {
-    /// Enforce the COMPLETE RFC-004 §5.2 Per-Repository Merge Eligibility Invariant:
+    /// Shared core eligibility check (RFC-004 §5.2):
     /// 1. `restack_state == Idle` AND (`parent_change_id.is_none()` OR `parent_pr_state == Some(Merged)`).
-    /// 2. Live `live_base_branch` equals final `repo_default_branch` (never a stacked parent feature branch).
-    /// 3. Live `live_head_sha` matches `expected_head_sha`.
-    /// 4. Verified approval & green checks specifically for `(live_head_sha, repo_default_branch)` AND `state == Approved`.
-    pub fn is_merge_eligible(
+    /// 2. Target base branch equals final `repo_default_branch`.
+    /// 3. Recorded `expected_head_sha` is present (`Some`) AND equals `live_head_sha`.
+    /// 4. Checks & approval are verified for `(live_head_sha, repo_default_branch)`.
+    fn satisfies_core_merge_invariants(
         &self,
         parent_pr_state: Option<ChangePrState>,
         repo_default_branch: &str,
-        live_base_branch: &str,
+        target_base_branch: &str,
         live_head_sha: &str,
         approved_and_green_for_head_and_base: bool,
     ) -> bool {
@@ -177,39 +177,57 @@ impl ChangeRepoPr {
         if self.parent_change_id.is_some() && parent_pr_state != Some(ChangePrState::Merged) {
             return false;
         }
-        if live_base_branch != repo_default_branch {
+        if target_base_branch != repo_default_branch {
             return false;
         }
         if self.expected_head_sha.as_deref() != Some(live_head_sha) {
             return false;
         }
-        approved_and_green_for_head_and_base && self.state == ChangePrState::Approved
+        approved_and_green_for_head_and_base
     }
 
-    /// Enforce the COMPLETE RFC-004 §5.2 invariant for external merge completion:
-    /// requires `restack_state == Idle`, parent integrated, destination equals `repo_default_branch`,
-    /// and (when expected head is recorded) matching `merged_head_sha`.
+    /// Enforce the COMPLETE RFC-004 §5.2 Per-Repository Merge Eligibility Invariant for automated merge.
+    pub fn is_merge_eligible(
+        &self,
+        parent_pr_state: Option<ChangePrState>,
+        repo_default_branch: &str,
+        live_base_branch: &str,
+        live_head_sha: &str,
+        approved_and_green_for_head_and_base: bool,
+    ) -> bool {
+        self.satisfies_core_merge_invariants(
+            parent_pr_state,
+            repo_default_branch,
+            live_base_branch,
+            live_head_sha,
+            approved_and_green_for_head_and_base,
+        ) && self.state == ChangePrState::Approved
+    }
+
+    /// Enforce the COMPLETE RFC-004 §5.2 Per-Repository Merge Eligibility Invariant for external
+    /// merge integration: requires idle restack, parent integrated, final `repo_default_branch`,
+    /// known matching `expected_head_sha` (absent expected SHA is rejected!), verified checks/approval,
+    /// and non-failing PR state.
     pub fn is_final_external_merge(
         &self,
         parent_pr_state: Option<ChangePrState>,
         repo_default_branch: &str,
         merged_into_branch: &str,
-        merged_head_sha: Option<&str>,
+        merged_head_sha: &str,
+        approved_and_green_for_head_and_base: bool,
     ) -> bool {
-        if self.restack_state != RestackState::Idle {
-            return false;
-        }
-        if self.parent_change_id.is_some() && parent_pr_state != Some(ChangePrState::Merged) {
-            return false;
-        }
-        if merged_into_branch != repo_default_branch {
-            return false;
-        }
-        if let Some(expected) = self.expected_head_sha.as_deref() {
-            merged_head_sha == Some(expected)
-        } else {
-            true
-        }
+        self.satisfies_core_merge_invariants(
+            parent_pr_state,
+            repo_default_branch,
+            merged_into_branch,
+            merged_head_sha,
+            approved_and_green_for_head_and_base,
+        ) && !matches!(
+            self.state,
+            ChangePrState::ChecksFailed
+                | ChangePrState::ChangesRequested
+                | ChangePrState::ClosedWithoutMerge
+        )
     }
 }
 

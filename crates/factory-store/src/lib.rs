@@ -2045,15 +2045,15 @@ impl FactoryStore {
     }
 
     /// Return all gate IDs for `run_id` that are either still `pending` or `resolved`
-    /// awaiting `.res.json` delivery (worker gates only — coordinator-only gates never have `.res.json` — RFC-004 §3.4).
+    /// List worker-delivered gates (`Ask`/`Brief`/`Grill`) that are pending or awaiting `.res.json`
+    /// delivery — explicitly excludes ALL coordinator-only gates (`StageApproval`, `HumanStageDecision`)
+    /// so pending coordinator gates never contaminate worker lifecycle projection (RFC-004 §3.4 & P1 #1).
     pub fn list_outstanding_gate_ids(&self, run_id: &str) -> StoreResult<Vec<String>> {
         let mut stmt = self.conn.prepare(
             "SELECT id FROM gates
              WHERE run_id = ?1
-               AND (status = 'pending'
-                    OR (status = 'resolved'
-                        AND gate_type NOT IN ('stage_approval', 'human_stage_decision')
-                        AND delivered_at_ms IS NULL))
+               AND gate_type NOT IN ('stage_approval', 'human_stage_decision')
+               AND (status = 'pending' OR (status = 'resolved' AND delivered_at_ms IS NULL))
              ORDER BY created_at_ms ASC, id ASC",
         )?;
         let rows = stmt.query_map(params![run_id], |row| row.get(0))?;
@@ -3020,30 +3020,43 @@ fn verify_consumable_parent_attempt(
         ));
     }
 
-    let latest_att_id: Option<String> = tx
+    let (change_id, att_status_s, consumed): (Option<String>, String, Option<i64>) = tx
         .query_row(
-            "SELECT id FROM stage_attempts WHERE run_id = ?1 ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
-            params![run_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if latest_att_id.as_deref() != Some(parent_attempt_id) {
-        return Err(StoreError::TransitionConflict(format!(
-            "attempt `{parent_attempt_id}` is not the current latest attempt for run `{run_id}`"
-        )));
-    }
-
-    let (att_status_s, consumed): (String, Option<i64>) = tx
-        .query_row(
-            "SELECT status, consumed_at_ms FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
+            "SELECT change_id, status, consumed_at_ms FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
             params![parent_attempt_id, run_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?
         .ok_or_else(|| StoreError::NotFound {
             entity: "stage_attempt",
             id: parent_attempt_id.to_string(),
         })?;
+
+    // P1 #13: Scope latest-attempt eligibility strictly to `(run_id, change_id)` so concurrent
+    // Changes independently pass consumption validation!
+    let latest_att_id: Option<String> = match change_id.as_deref() {
+        None => tx
+            .query_row(
+                "SELECT id FROM stage_attempts WHERE run_id = ?1 AND change_id IS NULL
+                 ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
+                params![run_id],
+                |r| r.get(0),
+            )
+            .optional()?,
+        Some(cid) => tx
+            .query_row(
+                "SELECT id FROM stage_attempts WHERE run_id = ?1 AND change_id = ?2
+                 ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
+                params![run_id, cid],
+                |r| r.get(0),
+            )
+            .optional()?,
+    };
+    if latest_att_id.as_deref() != Some(parent_attempt_id) {
+        return Err(StoreError::TransitionConflict(format!(
+            "attempt `{parent_attempt_id}` is not the current latest attempt for run `{run_id}` (change={change_id:?})"
+        )));
+    }
     let att_status: StageAttemptStatus = decode_enum("stage_attempts.status", &att_status_s)?;
     if att_status == StageAttemptStatus::PausedForTakeover {
         return Err(StoreError::TransitionConflict(
@@ -3056,16 +3069,27 @@ fn verify_consumable_parent_attempt(
         )));
     }
 
-    let outstanding_gates: i64 = tx.query_row(
+    // P1 #1: Check outstanding worker-delivered gates on this attempt (excluding coordinator-only gates
+    // from worker pending/delivery counts), plus any pending coordinator gate bound to THIS attempt!
+    let outstanding_worker_gates: i64 = tx.query_row(
         "SELECT COUNT(*) FROM gates
          WHERE run_id = ?1
-           AND (status = 'pending'
-                OR (status = 'resolved'
-                    AND gate_type NOT IN ('stage_approval', 'human_stage_decision')
-                    AND delivered_at_ms IS NULL))",
-        params![run_id],
+           AND attempt_id = ?2
+           AND gate_type NOT IN ('stage_approval', 'human_stage_decision')
+           AND (status = 'pending' OR (status = 'resolved' AND delivered_at_ms IS NULL))",
+        params![run_id, parent_attempt_id],
         |r| r.get(0),
     )?;
+    let pending_self_coord_gates: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM gates
+         WHERE run_id = ?1
+           AND attempt_id = ?2
+           AND gate_type IN ('stage_approval', 'human_stage_decision')
+           AND status = 'pending'",
+        params![run_id, parent_attempt_id],
+        |r| r.get(0),
+    )?;
+    let outstanding_gates = outstanding_worker_gates + pending_self_coord_gates;
     if outstanding_gates > 0 {
         return Err(StoreError::TransitionConflict(format!(
             "run `{run_id}` still has {outstanding_gates} outstanding gate(s)"
@@ -4034,7 +4058,38 @@ mod tests {
             Some("custom_review")
         );
 
-        // P0 #1: mark_gate_delivered MUST reject coordinator-only HumanStageDecision gates!
+        // P1 #13: BOTH concurrent completed Change attempts MUST independently pass consumption check!
+        store
+            .ingest_stage_events_with_transition(
+                "run-atlas-checkout",
+                "att-ch2-impl-1",
+                0,
+                42,
+                &[HarnessEvent::StageCompleted {
+                    verdict: StageVerdict::Pass,
+                    transition: None,
+                    summary: "ch-2 implemented".into(),
+                    ts_ms: 252,
+                }],
+                Some(EventLifecycleTransition {
+                    attempt_status: StageAttemptStatus::Succeeded,
+                    verdict: Some(StageVerdict::Pass),
+                    outcome_transition: Some("pass".into()),
+                    ended_at_ms: Some(252),
+                    run_status: RunStatus::Running,
+                    updated_at_ms: 252,
+                }),
+            )
+            .unwrap();
+        store
+            .check_attempt_consumable("run-atlas-checkout", "att-ch1-impl-1")
+            .expect("earlier concurrent Change attempt MUST pass consumption validation");
+        store
+            .check_attempt_consumable("run-atlas-checkout", "att-ch2-impl-1")
+            .expect("later concurrent Change attempt MUST pass consumption validation");
+
+        // P0 #1 & P1 #1: Pending coordinator-only HumanStageDecision MUST NOT appear in
+        // worker-facing `list_outstanding_gate_ids`, while a worker Ask gate DOES appear!
         store
             .register_gate_request(&GateRecord {
                 id: "gate-hsd-1".into(),
@@ -4055,6 +4110,52 @@ mod tests {
                 resolved_at_ms: None,
             })
             .unwrap();
+        store
+            .register_gate_request(&GateRecord {
+                id: "gate-worker-ask-1".into(),
+                run_id: "run-atlas-checkout".into(),
+                attempt_id: "att-ch1-impl-1".into(),
+                gate_type: GateType::Ask,
+                status: GateStatus::Pending,
+                request: GatePayload::Ask {
+                    questions: vec![AskQuestion {
+                        id: "q1".into(),
+                        question: "Use UUIDv7?".into(),
+                        context: None,
+                        multi_select: false,
+                        options: vec![
+                            AskOption {
+                                label: "Yes".into(),
+                                description: None,
+                                recommended: true,
+                                tradeoffs: vec![],
+                            },
+                            AskOption {
+                                label: "No".into(),
+                                description: None,
+                                recommended: false,
+                                tradeoffs: vec![],
+                            },
+                        ],
+                    }],
+                },
+                response: None,
+                created_at_ms: 261,
+                resolved_at_ms: None,
+            })
+            .unwrap();
+        let worker_outstanding = store
+            .list_outstanding_gate_ids("run-atlas-checkout")
+            .unwrap();
+        assert!(worker_outstanding.contains(&"gate-worker-ask-1".to_string()));
+        assert!(
+            !worker_outstanding.contains(&"gate-hsd-1".to_string()),
+            "pending HumanStageDecision MUST NOT contaminate worker pending counts"
+        );
+        assert!(
+            !worker_outstanding.contains(&"gate-atlas-pr".to_string()),
+            "pending StageApproval MUST NOT contaminate worker pending counts"
+        );
         store
             .resolve_gate(
                 "gate-hsd-1",

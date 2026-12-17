@@ -773,13 +773,15 @@ mod tests {
             Some(ChangePrState::Open),
             "main",
             "feat/ch-1",
-            Some("aaa111")
+            "aaa111",
+            true
         ));
         assert!(!pr.is_final_external_merge(
             Some(ChangePrState::Open),
             "main",
             "main",
-            Some("aaa111")
+            "aaa111",
+            true
         ));
         pr.restack_state = RestackState::Pending;
         assert!(!pr.is_merge_eligible(Some(ChangePrState::Merged), "main", "main", "aaa111", true));
@@ -793,10 +795,42 @@ mod tests {
             !pr.is_merge_eligible(Some(ChangePrState::Merged), "main", "main", "aaa111", true),
             "ChecksFailed PR MUST NOT be merge-eligible"
         );
+        assert!(
+            !pr.is_final_external_merge(
+                Some(ChangePrState::Merged),
+                "main",
+                "main",
+                "aaa111",
+                true
+            ),
+            "ChecksFailed PR MUST NOT satisfy external merge eligibility"
+        );
         pr.state = ChangePrState::Approved;
         assert!(
             !pr.is_merge_eligible(Some(ChangePrState::Merged), "main", "main", "aaa111", false),
             "unverified checks/approval on final head+base MUST NOT be merge-eligible"
+        );
+        assert!(
+            !pr.is_final_external_merge(
+                Some(ChangePrState::Merged),
+                "main",
+                "main",
+                "aaa111",
+                false
+            ),
+            "unverified checks/approval MUST NOT satisfy external merge eligibility"
+        );
+        let mut no_expected = pr.clone();
+        no_expected.expected_head_sha = None;
+        assert!(
+            !no_expected.is_final_external_merge(
+                Some(ChangePrState::Merged),
+                "main",
+                "main",
+                "aaa111",
+                true
+            ),
+            "absent expected_head_sha MUST NOT satisfy external merge eligibility"
         );
         assert!(pr.is_merge_eligible(Some(ChangePrState::Merged), "main", "main", "aaa111", true));
         assert!(!pr.is_merge_eligible(
@@ -810,13 +844,15 @@ mod tests {
             Some(ChangePrState::Merged),
             "main",
             "main",
-            Some("aaa111")
+            "aaa111",
+            true
         ));
         assert!(!pr.is_final_external_merge(
             Some(ChangePrState::Merged),
             "main",
             "main",
-            Some("wrong-head")
+            "wrong-head",
+            true
         ));
 
         let closed = ExternalEvent::PrClosedWithoutMerge {

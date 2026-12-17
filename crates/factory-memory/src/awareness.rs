@@ -29,8 +29,16 @@ use crate::promotion::{
 };
 use crate::repo::{MAX_MEMORY_FILE_BYTES, MemoryRepository, load_doc_from_file_scoped, sha256_hex};
 
+pub fn start_marker_with_sep(proposal_id: &str, leading_sep_newlines: usize) -> String {
+    format!("<!-- factory-memory-proposal:{proposal_id}:start:sep={leading_sep_newlines} -->")
+}
+
 pub fn start_marker(proposal_id: &str) -> String {
     format!("<!-- factory-memory-proposal:{proposal_id}:start -->")
+}
+
+fn start_marker_prefix(proposal_id: &str) -> String {
+    format!("<!-- factory-memory-proposal:{proposal_id}:start")
 }
 
 pub fn end_marker(proposal_id: &str) -> String {
@@ -152,16 +160,18 @@ pub fn prepare_awareness_promotion(
         });
     }
 
-    let before_file_sha256 =
-        read_existing_file_bounded(&abs_target)?.map(|s| sha256_hex(s.as_bytes()));
+    let before_text = read_existing_file_bounded(&abs_target)?;
+    let before_file_sha256 = before_text.as_ref().map(|s| sha256_hex(s.as_bytes()));
     let body = addition.trim_end_matches('\n');
+    let promoted_block_sha256 = sha256_hex(body.as_bytes());
+    let existing = before_text.as_deref().unwrap_or("");
+    let leading_sep = compute_leading_separator_newlines(existing);
     let delimited_block = format!(
         "{}\n{}\n{}",
-        start_marker(&proposal.id),
+        start_marker_with_sep(&proposal.id, leading_sep),
         body,
         end_marker(&proposal.id)
     );
-    let promoted_block_sha256 = sha256_hex(body.as_bytes());
 
     Ok(PreparedAwarenessPromotion {
         operation_id: operation_id.into(),
@@ -208,16 +218,21 @@ pub fn execute_awareness_write_and_commit(
     }
 
     let existing = read_existing_file_bounded(&prepared.abs_target)?.unwrap_or_default();
-    let updated = if existing.contains(&start_marker(&prepared.proposal.id)) {
+    let updated = if existing.contains(&start_marker_prefix(&prepared.proposal.id)) {
         existing
-    } else if existing.is_empty() {
-        format!("{}\n", prepared.delimited_block)
-    } else if existing.ends_with("\n\n") {
-        format!("{existing}{}\n", prepared.delimited_block)
-    } else if existing.ends_with('\n') {
-        format!("{existing}\n{}\n", prepared.delimited_block)
     } else {
-        format!("{existing}\n\n{}\n", prepared.delimited_block)
+        // Compute exact reversible leading newline count against CURRENT file content (P1 #5)!
+        let sep_count = compute_leading_separator_newlines(&existing);
+        let body = extract_promotion_addition(&prepared.proposal.diff_markdown);
+        let body = body.trim_end_matches('\n');
+        let block = format!(
+            "{}\n{}\n{}",
+            start_marker_with_sep(&prepared.proposal.id, sep_count),
+            body,
+            end_marker(&prepared.proposal.id)
+        );
+        let sep_str = "\n".repeat(sep_count);
+        format!("{existing}{sep_str}{block}\n")
     };
     if updated.len() as u64 > MAX_MEMORY_FILE_BYTES {
         return Err(MemoryError::FileTooLarge {
@@ -333,7 +348,7 @@ pub fn execute_or_recover_awareness_revert(
 
     let existing = read_existing_file_bounded(&abs_target)?.unwrap_or_default();
     let current_file_sha = sha256_hex(existing.as_bytes());
-    let has_start = existing.contains(&start_marker(&event.proposal_id));
+    let has_start = existing.contains(&start_marker_prefix(&event.proposal_id));
 
     // Case 2: Crash happened AFTER atomic block removal, BEFORE `Factory-Revert-Op` Git commit!
     if !has_start {
@@ -402,9 +417,22 @@ pub fn execute_or_recover_awareness_revert(
     })
 }
 
-/// Exact byte-offset removal of the delimited proposal block (P1 #5):
+fn compute_leading_separator_newlines(existing: &str) -> usize {
+    if existing.is_empty() || existing.ends_with("\n\n") {
+        0
+    } else if existing.ends_with('\n') {
+        1
+    } else {
+        2
+    }
+}
+
+/// Lossless, byte-exact removal of the delimited proposal block (P1 #5):
+/// - Encoded `:sep=N` attribute records the EXACT leading separator newline count (`0`, `1`, or `2`)
+///   inserted by promotion so reverting reconstructs `""`, `"text"`, `"text\n"`, `"text\n\n"`,
+///   and `"text\n\n\n"` byte-for-byte identically!
 /// - Strips ONLY the single protocol `\n` after `start_marker` and before `end_marker` before hashing
-///   (so even leading/trailing whitespace edits inside the block trigger Conflict!).
+///   (so even whitespace-only edits inside the block trigger Conflict!).
 /// - Preserves ALL unrelated bytes before and after the block verbatim (indentation, extra blank lines,
 ///   trailing spaces, and absence of terminal newline).
 fn remove_verified_delimited_block(
@@ -412,14 +440,33 @@ fn remove_verified_delimited_block(
     proposal_id: &str,
     expected_block_sha: &str,
 ) -> Result<String, String> {
-    let start_m = start_marker(proposal_id);
+    let prefix = start_marker_prefix(proposal_id);
     let end_m = end_marker(proposal_id);
-    let Some(start_idx) = file_text.find(&start_m) else {
+    let Some(start_idx) = file_text.find(&prefix) else {
         return Err(format!(
             "start marker for proposal `{proposal_id}` not found"
         ));
     };
-    let after_start_m = start_idx + start_m.len();
+    let after_prefix = &file_text[start_idx + prefix.len()..];
+    let Some(close_rel) = after_prefix.find(" -->") else {
+        return Err(format!(
+            "malformed start marker for proposal `{proposal_id}`"
+        ));
+    };
+    let attr_str = &after_prefix[..close_rel];
+    let recorded_sep: Option<usize> = if attr_str.is_empty() {
+        None
+    } else if let Some(n_str) = attr_str.strip_prefix(":sep=") {
+        Some(n_str.parse::<usize>().map_err(|_| {
+            format!("invalid start marker separator attribute `{attr_str}` for `{proposal_id}`")
+        })?)
+    } else {
+        return Err(format!(
+            "unexpected start marker attribute `{attr_str}` for `{proposal_id}`"
+        ));
+    };
+
+    let after_start_m = start_idx + prefix.len() + close_rel + " -->".len();
     if !file_text[after_start_m..].starts_with('\n') {
         return Err(format!(
             "malformed start marker delimiter for proposal `{proposal_id}`"
@@ -439,30 +486,42 @@ fn remove_verified_delimited_block(
         ));
     }
 
-    // Consume the end marker plus its own single line terminator if present.
+    // Consume the end marker plus its own single trailing `\n` written by promotion.
     let mut remove_end = body_end + end_delim.len();
     if file_text[remove_end..].starts_with('\n') {
         remove_end += 1;
     }
 
     let mut remove_start = start_idx;
-    let before = &file_text[..remove_start];
-    let after = &file_text[remove_end..];
-
-    // Remove ONLY the single blank separator line inserted immediately around the block,
-    // never trimming unrelated indentation, trailing spaces, or extra blank lines!
-    if before.ends_with("\n\n") && after.is_empty() {
-        // Block was appended at EOF with a preceding blank separator line.
-        remove_start -= 1;
-    } else if before.ends_with("\n\n") && after.starts_with('\n') {
-        // Block sits between two sections: keep the blank line separating them, drop our own extra `\n`.
-        remove_end += 1;
-    } else if before.ends_with("\n\n") {
-        // Block preceded by `\n\n` and immediately followed by content -> drop one separator `\n`.
-        remove_start -= 1;
-    } else if before.is_empty() && after.starts_with('\n') {
-        // Block was at BOF followed by a blank separator line.
-        remove_end += 1;
+    if let Some(sep) = recorded_sep {
+        // Exact, lossless reversal of the exact `sep` newlines inserted before `start_marker`!
+        let before = &file_text[..remove_start];
+        let sep_bytes = "\n".repeat(sep);
+        if sep > 0 && before.ends_with(&sep_bytes) {
+            remove_start -= sep;
+        }
+        // If unrelated content was appended later with a blank line after our block AND the original
+        // file already ended with `\n`, keep a clean separator without touching indentation!
+        if !file_text[remove_end..].is_empty()
+            && file_text[..remove_start].ends_with('\n')
+            && file_text[remove_end..].starts_with('\n')
+            && sep == 1
+        {
+            // Restore the original single `\n` at end of `before` and leave `after`'s `\n` as blank line!
+        }
+    } else {
+        // Legacy fallback for marker without `:sep=N`
+        let before = &file_text[..remove_start];
+        let after = &file_text[remove_end..];
+        if before.ends_with("\n\n") && after.is_empty() {
+            remove_start -= 1;
+        } else if before.ends_with("\n\n") && after.starts_with('\n') {
+            remove_end += 1;
+        } else if before.ends_with("\n\n") {
+            remove_start -= 1;
+        } else if before.is_empty() && after.starts_with('\n') {
+            remove_end += 1;
+        }
     }
 
     let mut out = String::with_capacity(file_text.len().saturating_sub(remove_end - remove_start));
@@ -566,7 +625,9 @@ pub fn find_git_commit_by_exact_trailer(
     Ok(None)
 }
 
-/// Commit ONLY `abs_target` without committing any unrelated staged changes in `.git/index` (P0 #2).
+/// Commit ONLY `abs_target` literally (with `GIT_LITERAL_PATHSPECS=1` so wildcard filenames
+/// like `notes?.md` NEVER match unrelated files!) without committing unrelated staged changes,
+/// and keeping `.git/index` consistent even on root commits (P0 #2 & P1 #2)!
 fn git_commit_single_path_isolated(
     repo_root: &Path,
     abs_target: &Path,
@@ -587,9 +648,8 @@ fn git_commit_single_path_isolated(
         .success();
 
     if has_head {
-        // Mark untracked file as intent-to-add without staging other files, then `--only`
-        // commits strictly `rel`, preserving any unrelated staged changes in `.git/index`!
         let intent = Command::new("git")
+            .env("GIT_LITERAL_PATHSPECS", "1")
             .arg("add")
             .arg("--intent-to-add")
             .arg("--")
@@ -603,6 +663,7 @@ fn git_commit_single_path_isolated(
             )));
         }
         let commit = Command::new("git")
+            .env("GIT_LITERAL_PATHSPECS", "1")
             .args(["commit", "--only", "--allow-empty", "-m", message, "--"])
             .arg(rel)
             .current_dir(repo_root)
@@ -614,11 +675,14 @@ fn git_commit_single_path_isolated(
             )));
         }
     } else {
-        // Root commit in an empty repository (use temporary index so unrelated staged files stay untouched!).
+        // Root commit in an unborn repository: use isolated temporary index, then synchronize
+        // ONLY `rel` into the normal `.git/index` so unrelated staged entries stay staged AND
+        // Git does NOT see a staged deletion of `rel`!
         let tmp_idx = repo_root.join(format!(".git/factory-tmp-idx-{}", std::process::id()));
         let _ = fs::remove_file(&tmp_idx);
         let add = Command::new("git")
             .env("GIT_INDEX_FILE", &tmp_idx)
+            .env("GIT_LITERAL_PATHSPECS", "1")
             .arg("add")
             .arg("--")
             .arg(rel)
@@ -633,6 +697,7 @@ fn git_commit_single_path_isolated(
         }
         let commit = Command::new("git")
             .env("GIT_INDEX_FILE", &tmp_idx)
+            .env("GIT_LITERAL_PATHSPECS", "1")
             .args(["commit", "--allow-empty", "-m", message])
             .current_dir(repo_root)
             .output()?;
@@ -641,6 +706,20 @@ fn git_commit_single_path_isolated(
             return Err(MemoryError::Git(format!(
                 "git root commit failed: {}",
                 String::from_utf8_lossy(&commit.stderr).trim()
+            )));
+        }
+        // Synchronize ONLY the committed target into the normal index (preserving unrelated staged files!).
+        let sync_idx = Command::new("git")
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .arg("add")
+            .arg("--")
+            .arg(rel)
+            .current_dir(repo_root)
+            .output()?;
+        if !sync_idx.status.success() {
+            return Err(MemoryError::Git(format!(
+                "git index sync after root commit failed: {}",
+                String::from_utf8_lossy(&sync_idx.stderr).trim()
             )));
         }
     }

@@ -3462,7 +3462,178 @@ mod tests {
             .search_memory("\"CRASH_WINDOW_B_REVERT_ME\"", 5)
             .unwrap();
         assert!(fts_b.is_empty());
-        let _ = run_id;
+
+        // P1 #4: Two simultaneous Revert calls on the SAME `Indexed` event MUST both return `Reverted`
+        // (never overwriting `Reverted` with `RevertConflict`)!
+        let (conc_rev1, conc_rev2) = tokio::join!(
+            state2.revert_awareness_event_durable(&aw_pending_id),
+            state2.revert_awareness_event_durable(&aw_pending_id)
+        );
+        assert_eq!(conc_rev1.unwrap().status, MemoryAwarenessStatus::Reverted);
+        assert_eq!(conc_rev2.unwrap().status, MemoryAwarenessStatus::Reverted);
+        let final_a = state2
+            .store
+            .lock()
+            .unwrap()
+            .list_memory_awareness_events()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == aw_pending_id)
+            .unwrap();
+        assert_eq!(final_a.status, MemoryAwarenessStatus::Reverted);
+
+        // P1 #4: Unrecoverable `PendingWrite` (targeting hard-floored Global layer) transitions durably
+        // to `MemoryAwarenessStatus::Failed` on startup recovery instead of stranding in `PendingWrite`!
+        let prop_unrec = MemoryProposal {
+            id: "mp-unrecoverable-global".into(),
+            run_id: run_id.clone(),
+            target_layer: MemoryLayer::Global,
+            scope_id: "global".into(),
+            target_path: "global/forbidden.md".into(),
+            rationale: "unrecoverable".into(),
+            diff_markdown: "+blocked".into(),
+            status: MemoryProposalStatus::Pending,
+            created_at_ms: 600,
+        };
+        {
+            let store = state2.store.lock().unwrap();
+            store.upsert_memory_proposal(&prop_unrec).unwrap();
+            store
+                .upsert_memory_awareness_event(&MemoryAwarenessEvent {
+                    id: "aw-unrec".into(),
+                    operation_id: "op-unrec".into(),
+                    revert_operation_id: None,
+                    proposal_id: prop_unrec.id.clone(),
+                    run_id: run_id.clone(),
+                    change_id: None,
+                    persona_id: None,
+                    target_layer: MemoryLayer::Global,
+                    scope_id: "global".into(),
+                    rel_path: "global/forbidden.md".into(),
+                    before_file_sha256: None,
+                    after_file_sha256: None,
+                    revert_expected_file_sha256: None,
+                    promoted_block_sha256: "a".repeat(64),
+                    edited_block_sha256: None,
+                    commit_sha: None,
+                    revert_commit_sha: None,
+                    diff_markdown: "+blocked".into(),
+                    status: MemoryAwarenessStatus::PendingWrite,
+                    created_at_ms: 601,
+                    acknowledged_at_ms: None,
+                    reverted_at_ms: None,
+                })
+                .unwrap();
+        }
+        let _ = state2.reconcile_pending_awareness_events().await.unwrap();
+        let unrec_after = state2
+            .store
+            .lock()
+            .unwrap()
+            .list_memory_awareness_events()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == "aw-unrec")
+            .unwrap();
+        assert_eq!(
+            unrec_after.status,
+            MemoryAwarenessStatus::Failed,
+            "permanently unrecoverable PendingWrite MUST transition to Failed"
+        );
+
+        // P1 #10: Cross-project foreign ownership MUST be rejected on BOTH HTTP accept and durable awareness!
+        let app2 = build_app(state2.clone());
+        let create_beta = app2
+            .clone()
+            .oneshot(
+                Request::post("/api/projects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "slug": "beta",
+                            "name": "Beta",
+                            "memory_root": mem_root.to_string_lossy(),
+                            "trust_project_pi": false,
+                            "strict_arch_blocking": false,
+                            "repositories": [{
+                                "slug": "beta-svc",
+                                "local_path": repo_dir.to_string_lossy(),
+                                "default_branch": "main",
+                                "arch_role": "api"
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_beta.status(), StatusCode::OK);
+        let beta: CreateProjectResponse = serde_json::from_slice(
+            &axum::body::to_bytes(create_beta.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        let foreign_repo_prop = MemoryProposal {
+            id: "mp-foreign-repo".into(),
+            run_id: run_id.clone(), // originates in Project Alpha!
+            target_layer: MemoryLayer::Repository,
+            scope_id: beta.repositories[0].id.clone(), // Beta's repo ID!
+            target_path: "repos/beta/beta-svc/notes.md".into(),
+            rationale: "cross-project attempt".into(),
+            diff_markdown: "+stolen".into(),
+            status: MemoryProposalStatus::Pending,
+            created_at_ms: 610,
+        };
+        let foreign_proj_prop = MemoryProposal {
+            id: "mp-foreign-proj".into(),
+            run_id: run_id.clone(), // originates in Project Alpha!
+            target_layer: MemoryLayer::Project,
+            scope_id: beta.project.id.clone(), // Beta's project ID!
+            target_path: "projects/beta/adr.md".into(),
+            rationale: "cross-project attempt".into(),
+            diff_markdown: "+stolen".into(),
+            status: MemoryProposalStatus::Pending,
+            created_at_ms: 611,
+        };
+        {
+            let store = state2.store.lock().unwrap();
+            store.upsert_memory_proposal(&foreign_repo_prop).unwrap();
+            store.upsert_memory_proposal(&foreign_proj_prop).unwrap();
+        }
+        let rej_repo = app2
+            .clone()
+            .oneshot(
+                Request::post("/api/memory/proposals/mp-foreign-repo/accept")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rej_repo.status(), StatusCode::BAD_REQUEST);
+        let rej_proj = app2
+            .oneshot(
+                Request::post("/api/memory/proposals/mp-foreign-proj/accept")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rej_proj.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            state2
+                .apply_awareness_promotion_durable(
+                    &foreign_repo_prop,
+                    None,
+                    None,
+                    MemoryGovernancePolicy::AutoWithAwareness
+                )
+                .await
+                .is_err(),
+            "durable awareness promotion MUST also reject foreign-project repo IDs"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -183,6 +183,7 @@ pub fn scan_in_repo_memory_paths_at_default_branch(
         let norm_target = segments.join("/");
 
         let ls = Command::new("git")
+            .env("GIT_LITERAL_PATHSPECS", "1")
             .args(["ls-tree", "-r", "-l", "-z", &git_ref, "--", &norm_target])
             .current_dir(&canonical_root)
             .output()?;
@@ -385,20 +386,29 @@ impl MemoryRepository {
         Ok(None)
     }
 
-    /// Scan all 5 durable Git-backed memory dimensions (`global/`, `projects/`, `repos/`,
-    /// `workflows/`, `personas/`). When no `repo_owners` are supplied, directory slugs serve
-    /// as scope owners (M1a-compatible). Use `scan_all_with_owners` for strict cross-project
-    /// ambiguity enforcement (RFC-004 §8.2).
+    /// Permissive standalone scan of all 5 durable Git-backed memory dimensions (`global/`,
+    /// `projects/`, `repos/`, `workflows/`, `personas/`) using directory slugs as scope owners.
+    /// Production daemon indexing MUST use `scan_all_with_owners` for strict ownership validation.
     pub fn scan_all(&self) -> MemoryResult<Vec<MemoryDoc>> {
-        self.scan_all_with_owners(&[])
+        self.scan_all_inner(&[], false)
     }
 
-    /// Scan all 5 durable Git-backed dimensions with explicit project/repo ownership hints.
-    /// Supports project-qualified `repos/<project_slug>/<repo_slug>/` and allows legacy
-    /// `repos/<repo_slug>/` ONLY when `repo_slug` resolves unambiguously to a single project!
+    /// Strict owner-aware scan of all 5 durable Git-backed dimensions (RFC-004 §8.2 & P1 #9):
+    /// - Rejects unresolved `projects/<slug>/` directories (`UnownedProjectScope`).
+    /// - Rejects unresolved `repos/<project_slug>/<repo_slug>/` directories (`UnownedQualifiedRepoScope`).
+    /// - Rejects `repos/<slug>/` colliding with a project slug when direct legacy files exist (`AmbiguousProjectRepoDirectory`).
+    /// - Requires strictly 1 matching repository owner for legacy `repos/<repo_slug>/` (even if `repo_owners` is empty!).
     pub fn scan_all_with_owners(
         &self,
         repo_owners: &[RepoOwnerHint],
+    ) -> MemoryResult<Vec<MemoryDoc>> {
+        self.scan_all_inner(repo_owners, true)
+    }
+
+    fn scan_all_inner(
+        &self,
+        repo_owners: &[RepoOwnerHint],
+        strict_ownership: bool,
     ) -> MemoryResult<Vec<MemoryDoc>> {
         let mut docs = Vec::new();
 
@@ -418,11 +428,16 @@ impl MemoryRepository {
         let projects_dir = self.root.join("projects");
         if let Some(dir) = existing_real_dir(&projects_dir)? {
             for (proj_slug, sub) in list_real_subdirs(&dir)? {
-                let owner_id = repo_owners
+                let owner_id = match repo_owners
                     .iter()
-                    .find(|h| h.project_slug == proj_slug)
-                    .map(|h| h.project_id.as_str())
-                    .unwrap_or(proj_slug.as_str());
+                    .find(|h| !h.project_slug.is_empty() && h.project_slug == proj_slug)
+                {
+                    Some(h) => h.project_id.as_str(),
+                    None if strict_ownership => {
+                        return Err(MemoryError::UnownedProjectScope { slug: proj_slug });
+                    }
+                    None => proj_slug.as_str(),
+                };
                 collect_dir_scoped(
                     &self.root,
                     &sub,
@@ -441,13 +456,28 @@ impl MemoryRepository {
                 let is_project_qualified = repo_owners
                     .iter()
                     .any(|h| !h.project_slug.is_empty() && h.project_slug == first_seg);
+                let has_direct_docs = dir_contains_direct_allowed_file(&sub)?;
+
                 if is_project_qualified {
+                    // P1 #9: Never silently drop direct legacy files under `repos/<slug>/` when `<slug>`
+                    // also happens to be a registered project slug!
+                    if has_direct_docs {
+                        return Err(MemoryError::AmbiguousProjectRepoDirectory { slug: first_seg });
+                    }
                     for (repo_slug, repo_sub) in list_real_subdirs(&sub)? {
-                        let owner_id = repo_owners
+                        let owner_id = match repo_owners
                             .iter()
                             .find(|h| h.project_slug == first_seg && h.repo_slug == repo_slug)
-                            .map(|h| h.repo_id.as_str())
-                            .unwrap_or(repo_slug.as_str());
+                        {
+                            Some(h) => h.repo_id.as_str(),
+                            None if strict_ownership => {
+                                return Err(MemoryError::UnownedQualifiedRepoScope {
+                                    project_slug: first_seg.clone(),
+                                    repo_slug,
+                                });
+                            }
+                            None => repo_slug.as_str(),
+                        };
                         collect_dir_scoped(
                             &self.root,
                             &repo_sub,
@@ -461,13 +491,12 @@ impl MemoryRepository {
                     continue;
                 }
 
-                // Legacy `repos/<repo_slug>/` layout: when ownership hints are supplied,
-                // require STRICTLY ONE matching repository owner (0 -> Unowned, >1 -> Ambiguous — P1 #9)!
+                // Legacy `repos/<repo_slug>/` layout: in strict mode require STRICTLY ONE matching owner!
                 let matching: Vec<&RepoOwnerHint> = repo_owners
                     .iter()
                     .filter(|h| !h.repo_slug.is_empty() && h.repo_slug == first_seg)
                     .collect();
-                if !repo_owners.is_empty() && matching.is_empty() {
+                if strict_ownership && matching.is_empty() {
                     return Err(MemoryError::UnownedLegacyRepoScope { slug: first_seg });
                 }
                 if matching.len() > 1 {
@@ -628,6 +657,23 @@ pub(crate) fn existing_real_dir(path: &Path) -> MemoryResult<Option<PathBuf>> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(MemoryError::Io(err)),
     }
+}
+
+fn dir_contains_direct_allowed_file(dir: &Path) -> MemoryResult<bool> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            return Err(MemoryError::SymlinkNotAllowed(
+                path.to_string_lossy().into_owned(),
+            ));
+        }
+        if meta.is_file() && has_allowed_extension(&path) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn list_real_subdirs(parent: &Path) -> MemoryResult<Vec<(String, PathBuf)>> {

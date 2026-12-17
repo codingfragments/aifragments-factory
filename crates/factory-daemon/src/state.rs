@@ -403,42 +403,40 @@ impl AppState {
         let (slug, owner_id) = match target_layer {
             MemoryLayer::Global => ("global".to_string(), "global".to_string()),
             MemoryLayer::Project => {
-                let matched = project
-                    .as_ref()
-                    .filter(|p| p.id == scope_id || p.slug == scope_id)
-                    .or_else(|| {
-                        projects
-                            .iter()
-                            .find(|p| p.id == scope_id || p.slug == scope_id)
-                    });
-                matched
-                    .map(|p| (p.slug.clone(), p.id.clone()))
-                    .unwrap_or_else(|| (scope_id.to_string(), scope_id.to_string()))
-            }
-            MemoryLayer::Repository => {
-                let proj_id = project.as_ref().map(|p| p.id.as_str());
-                let matched_repo = repos
-                    .iter()
-                    .find(|r| {
-                        proj_id.is_none_or(|pid| r.project_id == pid)
-                            && (r.id == scope_id || r.slug == scope_id)
-                    })
-                    .or_else(|| repos.iter().find(|r| r.id == scope_id));
-
-                let Some(repo) = matched_repo else {
+                // P1 #10: Strictly require originating project and refuse foreign project IDs/slugs!
+                let Some(ref orig_proj) = project else {
                     return Err(ApiError::BadRequest(format!(
-                        "repository `{scope_id}` not found in project scope"
+                        "cannot resolve originating project for run `{run_id}`"
                     )));
                 };
-                let repo_project = projects.iter().find(|p| p.id == repo.project_id);
+                if orig_proj.id != scope_id && orig_proj.slug != scope_id {
+                    return Err(ApiError::BadRequest(format!(
+                        "project memory target `{scope_id}` does not match originating project `{}`",
+                        orig_proj.id
+                    )));
+                }
+                (orig_proj.slug.clone(), orig_proj.id.clone())
+            }
+            MemoryLayer::Repository => {
+                // P1 #10: Require originating project and resolve Repository EXCLUSIVELY within it!
+                let Some(ref orig_proj) = project else {
+                    return Err(ApiError::BadRequest(format!(
+                        "cannot resolve originating project for run `{run_id}`"
+                    )));
+                };
+                let matched_repo = repos.iter().find(|r| {
+                    r.project_id == orig_proj.id && (r.id == scope_id || r.slug == scope_id)
+                });
+                let Some(repo) = matched_repo else {
+                    return Err(ApiError::BadRequest(format!(
+                        "repository `{scope_id}` does not belong to originating project `{}`",
+                        orig_proj.id
+                    )));
+                };
                 let norm_path = target_path.replace('\\', "/");
-                let qualified_prefix =
-                    repo_project.map(|p| format!("repos/{}/{}/", p.slug, repo.slug));
-                if let Some(ref qp) = qualified_prefix
-                    && norm_path.starts_with(qp)
-                {
-                    let p_slug = repo_project.unwrap().slug.as_str();
-                    (format!("{p_slug}/{}", repo.slug), repo.id.clone())
+                let qualified_prefix = format!("repos/{}/{}/", orig_proj.slug, repo.slug);
+                if norm_path.starts_with(&qualified_prefix) {
+                    (format!("{}/{}", orig_proj.slug, repo.slug), repo.id.clone())
                 } else {
                     let owners_on_root =
                         Self::collect_owner_hints_for_root(&projects, &repos, Path::new(&mem_root));
@@ -446,10 +444,10 @@ impl AppState {
                         .iter()
                         .filter(|h| h.repo_slug == repo.slug)
                         .count();
-                    if same_slug_count > 1 {
+                    if same_slug_count != 1 {
                         return Err(ApiError::Conflict(format!(
-                            "legacy repository memory path `{target_path}` is ambiguous under `{mem_root}`; use project-qualified `repos/<project_slug>/{}/...`",
-                            repo.slug
+                            "legacy repository memory path `{target_path}` is ambiguous under `{mem_root}`; use project-qualified `repos/{}/{}/...`",
+                            orig_proj.slug, repo.slug
                         )));
                     }
                     (repo.slug.clone(), repo.id.clone())
@@ -566,6 +564,40 @@ impl AppState {
         &self,
         event_id: &str,
     ) -> ApiResult<MemoryAwarenessEvent> {
+        let initial_ev = {
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+            store
+                .list_memory_awareness_events()?
+                .into_iter()
+                .find(|e| e.id == event_id)
+                .ok_or_else(|| ApiError::NotFound(format!("memory_awareness_event `{event_id}`")))?
+        };
+        if initial_ev.status == MemoryAwarenessStatus::Reverted {
+            return Ok(initial_ev);
+        }
+
+        let (mem_root, target_slug, scope_owner_id) = self.resolve_memory_target_context(
+            &initial_ev.run_id,
+            initial_ev.target_layer,
+            &initial_ev.scope_id,
+            &initial_ev.rel_path,
+        )?;
+        let _sync_read = self.memory_sync_lock.read().await;
+        let mem_repo = MemoryRepository::open(&mem_root)?;
+        let canonical_root = mem_repo.root().to_path_buf();
+        let target_key = canonical_memory_target_key(
+            &canonical_root,
+            initial_ev.target_layer,
+            &target_slug,
+            &initial_ev.rel_path,
+        );
+        let target_lock = self.memory_target_lock(&target_key)?;
+        let _target_guard = target_lock.lock().await;
+
+        // P1 #4: Reload freshly AFTER acquiring target lock so concurrent Reverts return idempotent Reverted!
         let mut ev = {
             let store = self
                 .store
@@ -580,24 +612,6 @@ impl AppState {
         if ev.status == MemoryAwarenessStatus::Reverted {
             return Ok(ev);
         }
-
-        let (mem_root, target_slug, scope_owner_id) = self.resolve_memory_target_context(
-            &ev.run_id,
-            ev.target_layer,
-            &ev.scope_id,
-            &ev.rel_path,
-        )?;
-        let _sync_read = self.memory_sync_lock.read().await;
-        let mem_repo = MemoryRepository::open(&mem_root)?;
-        let canonical_root = mem_repo.root().to_path_buf();
-        let target_key = canonical_memory_target_key(
-            &canonical_root,
-            ev.target_layer,
-            &target_slug,
-            &ev.rel_path,
-        );
-        let target_lock = self.memory_target_lock(&target_key)?;
-        let _target_guard = target_lock.lock().await;
 
         if ev.status != MemoryAwarenessStatus::Reverting || ev.revert_operation_id.is_none() {
             let rev_op_id = ev
@@ -626,8 +640,16 @@ impl AppState {
                         .store
                         .lock()
                         .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-                    store.mark_awareness_revert_conflict(&ev.id)?;
-                    ev.status = MemoryAwarenessStatus::RevertConflict;
+                    let changed = store.mark_awareness_revert_conflict(&ev.id)?;
+                    if changed {
+                        ev.status = MemoryAwarenessStatus::RevertConflict;
+                    } else if let Some(fresh) = store
+                        .list_memory_awareness_events()?
+                        .into_iter()
+                        .find(|e| e.id == event_id)
+                    {
+                        return Ok(fresh);
+                    }
                     return Ok(ev);
                 }
             }
@@ -723,21 +745,57 @@ impl AppState {
                             .find(|p| p.id == ev.proposal_id)
                     };
                     let Some(proposal) = proposal else {
+                        tracing::warn!(
+                            "awareness recovery op `{}` (event `{}`) failed permanently: proposal `{}` missing",
+                            ev.operation_id,
+                            ev.id,
+                            ev.proposal_id
+                        );
+                        if let Ok(store) = self.store.lock() {
+                            let _ = store.mark_awareness_failed(&ev.id);
+                        }
                         continue;
                     };
-                    let Ok((mem_root, target_slug, scope_owner_id)) = self
+                    let (mem_root, target_slug, scope_owner_id) = match self
                         .resolve_memory_target_context(
                             &ev.run_id,
                             ev.target_layer,
                             &ev.scope_id,
                             &ev.rel_path,
-                        )
-                    else {
-                        continue;
+                        ) {
+                        Ok(ctx) => ctx,
+                        Err(err) => {
+                            tracing::warn!(
+                                "awareness recovery op `{}` (event `{}`) failed permanently resolving target: {err}",
+                                ev.operation_id,
+                                ev.id
+                            );
+                            if let Ok(store) = self.store.lock() {
+                                let _ = store.mark_awareness_failed(&ev.id);
+                            }
+                            continue;
+                        }
                     };
                     let _sync_read = self.memory_sync_lock.read().await;
-                    let Ok(mem_repo) = MemoryRepository::open(&mem_root) else {
-                        continue;
+                    let mem_repo = match MemoryRepository::open(&mem_root) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            let permanent = matches!(
+                                err,
+                                factory_memory::MemoryError::InvalidMemoryRoot(_)
+                                    | factory_memory::MemoryError::SymlinkNotAllowed(_)
+                                    | factory_memory::MemoryError::UnsafePath { .. }
+                            );
+                            tracing::warn!(
+                                "awareness recovery op `{}` (event `{}`) failed opening memory root `{mem_root}` (permanent={permanent}): {err}",
+                                ev.operation_id,
+                                ev.id
+                            );
+                            if permanent && let Ok(store) = self.store.lock() {
+                                let _ = store.mark_awareness_failed(&ev.id);
+                            }
+                            continue;
+                        }
                     };
                     let canonical_root = mem_repo.root().to_path_buf();
                     let target_key = canonical_memory_target_key(
@@ -746,38 +804,78 @@ impl AppState {
                         &target_slug,
                         &ev.rel_path,
                     );
-                    let Ok(target_lock) = self.memory_target_lock(&target_key) else {
-                        continue;
-                    };
+                    let target_lock = self.memory_target_lock(&target_key)?;
                     let _target_guard = target_lock.lock().await;
-                    let Ok(prepared) = prepare_awareness_promotion(
+                    let prepared = match prepare_awareness_promotion(
                         &mem_repo,
                         &proposal,
                         &target_slug,
                         &scope_owner_id,
                         ev.operation_id.clone(),
                         MemoryGovernancePolicy::AutoWithAwareness,
-                    ) else {
-                        continue;
+                    ) {
+                        Ok(p) => p,
+                        Err(err) => {
+                            tracing::warn!(
+                                "awareness recovery op `{}` (event `{}`) failed permanently preparing promotion: {err}",
+                                ev.operation_id,
+                                ev.id
+                            );
+                            if let Ok(store) = self.store.lock() {
+                                let _ = store.mark_awareness_failed(&ev.id);
+                            }
+                            continue;
+                        }
                     };
-                    if let Ok(applied) = execute_awareness_write_and_commit(&mem_repo, &prepared) {
-                        let store = self
-                            .store
-                            .lock()
-                            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-                        store.finalize_awareness_promotion_and_upsert_doc(
-                            &ev.id,
-                            &applied.commit_sha,
-                            &applied.after_file_sha256,
-                            &applied.doc,
-                        )?;
-                        recovered += 1;
+                    match execute_awareness_write_and_commit(&mem_repo, &prepared) {
+                        Ok(applied) => {
+                            let store = self
+                                .store
+                                .lock()
+                                .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+                            store.finalize_awareness_promotion_and_upsert_doc(
+                                &ev.id,
+                                &applied.commit_sha,
+                                &applied.after_file_sha256,
+                                &applied.doc,
+                            )?;
+                            recovered += 1;
+                        }
+                        Err(err) => {
+                            let permanent = matches!(
+                                err,
+                                factory_memory::MemoryError::InvalidPromotion { .. }
+                                    | factory_memory::MemoryError::UnsafePath { .. }
+                                    | factory_memory::MemoryError::SymlinkNotAllowed(_)
+                                    | factory_memory::MemoryError::FileTooLarge { .. }
+                            );
+                            tracing::warn!(
+                                "awareness recovery op `{}` (event `{}`) execute error (permanent={permanent}): {err}",
+                                ev.operation_id,
+                                ev.id
+                            );
+                            if permanent && let Ok(store) = self.store.lock() {
+                                let _ = store.mark_awareness_failed(&ev.id);
+                            }
+                        }
                     }
                 }
-                MemoryAwarenessStatus::Reverting
-                    if self.revert_awareness_event_durable(&ev.id).await.is_ok() =>
-                {
-                    recovered += 1;
+                MemoryAwarenessStatus::Reverting => {
+                    match self.revert_awareness_event_durable(&ev.id).await {
+                        Ok(_) => recovered += 1,
+                        Err(err) => {
+                            tracing::warn!(
+                                "awareness revert recovery op `{:?}` (event `{}`) failed: {err}",
+                                ev.revert_operation_id,
+                                ev.id
+                            );
+                            if matches!(err, ApiError::BadRequest(_))
+                                && let Ok(store) = self.store.lock()
+                            {
+                                let _ = store.mark_awareness_failed(&ev.id);
+                            }
+                        }
+                    }
                 }
                 _ => {}
             }

@@ -41,6 +41,22 @@ pub enum MemoryError {
     )]
     UnownedLegacyRepoScope { slug: String },
 
+    #[error(
+        "unowned project-qualified repository memory directory `repos/{project_slug}/{repo_slug}/` matches zero registered repositories"
+    )]
+    UnownedQualifiedRepoScope {
+        project_slug: String,
+        repo_slug: String,
+    },
+
+    #[error("unowned project memory directory `projects/{slug}/` matches zero registered projects")]
+    UnownedProjectScope { slug: String },
+
+    #[error(
+        "ambiguous repository memory directory `repos/{slug}/` contains both direct legacy files and matches a registered project slug; migrate legacy files to `repos/<project_slug>/<repo_slug>/`"
+    )]
+    AmbiguousProjectRepoDirectory { slug: String },
+
     #[error("git memory operation failed: {0}")]
     Git(String),
 }

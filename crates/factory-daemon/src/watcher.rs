@@ -49,7 +49,9 @@ pub async fn run_startup_reconciliation(state: &AppState) {
     }
     let _ = reconcile_unconsumed_completions(state).await;
     let _ = reconcile_unconsumed_stage_approvals(state).await;
-    let _ = state.reconcile_pending_awareness_events().await;
+    if let Err(err) = state.reconcile_pending_awareness_events().await {
+        warn!("startup awareness journal reconciliation failed: {err}");
+    }
 }
 
 /// On startup, immediately reconciles active attempts, undelivered resolved gates,

@@ -1019,4 +1019,194 @@ repos:
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn rfc004_literal_pathspec_unborn_root_index_exact_newlines_and_strict_ownership() {
+        // 1. P0 #2 (Literal pathspec): wildcard filename `notes?.md` MUST NOT commit `notes1.md`!
+        let root = make_tmp_root("literal-pathspec");
+        init_git_memory_repo(&root);
+        fs::create_dir_all(root.join("personas/merge-verifier")).unwrap();
+        fs::write(
+            root.join("personas/merge-verifier/notes1.md"),
+            "# Unrelated staged\n",
+        )
+        .unwrap();
+        let out = std::process::Command::new("git")
+            .args(["add", "personas/merge-verifier/notes1.md"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+
+        // Also exercises P1 #2: UNBORN repository (zero seed commits!) with unrelated staged `notes1.md`!
+        let mem_repo = MemoryRepository::open(&root).unwrap();
+        let wild_prop = MemoryProposal {
+            id: "mp-wild-1".into(),
+            run_id: "run-w".into(),
+            target_layer: MemoryLayer::Persona,
+            scope_id: "merge-verifier".into(),
+            target_path: "personas/merge-verifier/notes?.md".into(),
+            rationale: "Wildcard filename test".into(),
+            diff_markdown: "+Literal wildcard file.".into(),
+            status: MemoryProposalStatus::Accepted,
+            created_at_ms: 10,
+        };
+        let prep_w = prepare_awareness_promotion(
+            &mem_repo,
+            &wild_prop,
+            "merge-verifier",
+            "merge-verifier",
+            "op-wild-1",
+            MemoryGovernancePolicy::AutoWithAwareness,
+        )
+        .unwrap();
+        let app_w = execute_awareness_write_and_commit(&mem_repo, &prep_w).unwrap();
+        let committed = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["show", "--name-only", "--format=", &app_w.commit_sha])
+                .current_dir(&root)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert_eq!(committed.trim(), "personas/merge-verifier/notes?.md");
+        // Unborn root commit MUST sync committed target into normal index (NO staged deletion!)
+        // while keeping `notes1.md` staged!
+        let porcelain = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["status", "--porcelain"])
+                .current_dir(&root)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert!(porcelain.contains("A  personas/merge-verifier/notes1.md"));
+        assert!(
+            !porcelain.contains("D  personas/merge-verifier/notes?.md"),
+            "root commit MUST NOT leave a staged deletion in normal index: {porcelain}"
+        );
+
+        // 2. P1 #5: Byte-exact round-trip revert for 0, 1, 2, 3 trailing newlines AND empty file!
+        for (idx, original) in [
+            "",
+            "Existing text",
+            "Existing text\n",
+            "Existing text\n\n",
+            "Existing text\n\n\n",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let fname = format!("personas/merge-verifier/nl-{idx}.md");
+            let abs = root.join(&fname);
+            fs::write(&abs, original).unwrap();
+            let p = MemoryProposal {
+                id: format!("mp-nl-{idx}"),
+                run_id: "run-nl".into(),
+                target_layer: MemoryLayer::Persona,
+                scope_id: "merge-verifier".into(),
+                target_path: fname.clone(),
+                rationale: "newline check".into(),
+                diff_markdown: "+Promoted block.".into(),
+                status: MemoryProposalStatus::Accepted,
+                created_at_ms: 20 + idx as i64,
+            };
+            let pr = prepare_awareness_promotion(
+                &mem_repo,
+                &p,
+                "merge-verifier",
+                "merge-verifier",
+                format!("op-nl-{idx}"),
+                MemoryGovernancePolicy::AutoWithAwareness,
+            )
+            .unwrap();
+            let ap = execute_awareness_write_and_commit(&mem_repo, &pr).unwrap();
+            let mut ev = MemoryAwarenessEvent {
+                id: format!("aw-nl-{idx}"),
+                operation_id: format!("op-nl-{idx}"),
+                revert_operation_id: None,
+                proposal_id: p.id.clone(),
+                run_id: "run-nl".into(),
+                change_id: None,
+                persona_id: Some("merge-verifier".into()),
+                target_layer: MemoryLayer::Persona,
+                scope_id: "merge-verifier".into(),
+                rel_path: fname,
+                before_file_sha256: pr.before_file_sha256,
+                after_file_sha256: Some(ap.after_file_sha256),
+                revert_expected_file_sha256: None,
+                promoted_block_sha256: pr.promoted_block_sha256,
+                edited_block_sha256: None,
+                commit_sha: Some(ap.commit_sha),
+                revert_commit_sha: None,
+                diff_markdown: p.diff_markdown,
+                status: MemoryAwarenessStatus::Indexed,
+                created_at_ms: 20,
+                acknowledged_at_ms: None,
+                reverted_at_ms: None,
+            };
+            let prev =
+                prepare_awareness_revert(&mem_repo, &ev, "merge-verifier", format!("rev-nl-{idx}"))
+                    .unwrap()
+                    .unwrap();
+            ev.status = MemoryAwarenessStatus::Reverting;
+            ev.revert_operation_id = Some(prev.revert_operation_id);
+            ev.revert_expected_file_sha256 = Some(prev.revert_expected_file_sha256);
+            match execute_or_recover_awareness_revert(
+                &mem_repo,
+                &ev,
+                "merge-verifier",
+                "merge-verifier",
+            )
+            .unwrap()
+            {
+                RevertOutcome::Reverted { doc, .. } => {
+                    assert_eq!(
+                        doc.body, *original,
+                        "case {idx}: revert MUST reconstruct original bytes identically"
+                    );
+                }
+                other => panic!("expected Reverted for case {idx}, got {other:?}"),
+            }
+        }
+
+        // 3. P1 #9: Strict ownership rejects unknown qualified repo, empty-owner legacy dir,
+        //    and conflicting project/repo directory with direct legacy files!
+        let strict_root = make_tmp_root("strict-own");
+        fs::create_dir_all(strict_root.join("repos/alpha/unknown-repo")).unwrap();
+        fs::write(
+            strict_root.join("repos/alpha/unknown-repo/notes.md"),
+            "# Unknown\n",
+        )
+        .unwrap();
+        let strict_repo = MemoryRepository::open(&strict_root).unwrap();
+        let alpha_owner = vec![RepoOwnerHint {
+            project_id: "proj-alpha".into(),
+            project_slug: "alpha".into(),
+            repo_id: "repo-alpha-api".into(),
+            repo_slug: "api".into(),
+        }];
+        assert!(matches!(
+            strict_repo.scan_all_with_owners(&alpha_owner),
+            Err(MemoryError::UnownedQualifiedRepoScope { project_slug, repo_slug })
+                if project_slug == "alpha" && repo_slug == "unknown-repo"
+        ));
+        // Empty owners MUST STILL reject legacy repo directories in strict mode!
+        assert!(matches!(
+            strict_repo.scan_all_with_owners(&[]),
+            Err(MemoryError::UnownedLegacyRepoScope { slug }) if slug == "alpha"
+        ));
+        // Direct legacy file inside `repos/alpha/` where `alpha` is also a project slug -> AmbiguousProjectRepoDirectory!
+        let _ = fs::remove_dir_all(strict_root.join("repos/alpha/unknown-repo"));
+        fs::write(strict_root.join("repos/alpha/conventions.md"), "# Direct\n").unwrap();
+        assert!(matches!(
+            strict_repo.scan_all_with_owners(&alpha_owner),
+            Err(MemoryError::AmbiguousProjectRepoDirectory { slug }) if slug == "alpha"
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&strict_root);
+    }
 }
