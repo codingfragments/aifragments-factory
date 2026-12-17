@@ -1034,6 +1034,50 @@ impl FactoryStore {
         Ok(updated == 1)
     }
 
+    /// Simulated in-memory SQLite revert used strictly in `--demo` mode (no Git memory repo).
+    pub fn mark_awareness_demo_reverted(
+        &self,
+        event_id: &str,
+        now_ms: i64,
+    ) -> StoreResult<MemoryAwarenessEvent> {
+        self.with_write_tx(|tx| {
+            let status_s: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM memory_awareness_events WHERE id = ?1",
+                    params![event_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(status_s) = status_s else {
+                return Err(StoreError::NotFound {
+                    entity: "memory_awareness_event",
+                    id: event_id.to_string(),
+                });
+            };
+            let current: MemoryAwarenessStatus =
+                decode_enum("memory_awareness_events.status", &status_s)?;
+            if current != MemoryAwarenessStatus::Indexed {
+                return Err(StoreError::TransitionConflict(format!(
+                    "memory_awareness_event `{event_id}` cannot be reverted from status `{status_s}`"
+                )));
+            }
+            let reverted_s = encode_enum(&MemoryAwarenessStatus::Reverted)?;
+            tx.execute(
+                "UPDATE memory_awareness_events
+                 SET status = ?1, revert_commit_sha = 'rev0demo1234', reverted_at_ms = ?2
+                 WHERE id = ?3",
+                params![reverted_s, now_ms, event_id],
+            )?;
+            self.list_memory_awareness_events()?
+                .into_iter()
+                .find(|e| e.id == event_id)
+                .ok_or_else(|| StoreError::NotFound {
+                    entity: "memory_awareness_event",
+                    id: event_id.to_string(),
+                })
+        })
+    }
+
     /// Atomically persist a zero-harness `kind: human` StageAttempt AND register its coordinator-only
     /// `HumanStageDecision` gate + set Run/Change status to `WaitingForHuman` in ONE tx (P0 #3).
     pub fn open_human_stage_and_gate_atomic(

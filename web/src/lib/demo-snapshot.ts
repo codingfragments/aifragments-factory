@@ -1,9 +1,5 @@
-import type {
-	FactorySnapshot,
-	HarnessEvent,
-	WorkflowSpecV2,
-	WorkflowStageSpecV2
-} from './generated';
+import builtinWorkflowsJson from './generated/builtin-workflows.json';
+import type { FactorySnapshot, HarnessEvent, WorkflowSpecV2 } from './generated';
 
 const BASE = 1_760_000_000_000;
 
@@ -1364,6 +1360,66 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				model_failover_count: 1,
 				retry_count: 1,
 				duration_ms: 31_800
+			},
+			{
+				run_id: 'run-atlas-stacked-v2',
+				total_input_tokens: 0,
+				total_output_tokens: 0,
+				total_cache_read_tokens: 0,
+				total_cost_usd: 0,
+				model_failover_count: 0,
+				retry_count: 0,
+				duration_ms: 31_700
+			},
+			{
+				run_id: 'run-m0-done',
+				total_input_tokens: 0,
+				total_output_tokens: 0,
+				total_cache_read_tokens: 0,
+				total_cost_usd: 0,
+				model_failover_count: 0,
+				retry_count: 0,
+				duration_ms: 5_000
+			},
+			{
+				run_id: 'run-m1b-tui',
+				total_input_tokens: 0,
+				total_output_tokens: 0,
+				total_cache_read_tokens: 0,
+				total_cost_usd: 0,
+				model_failover_count: 0,
+				retry_count: 0,
+				duration_ms: 5_000
+			},
+			{
+				run_id: 'run-m2-herder',
+				total_input_tokens: 0,
+				total_output_tokens: 0,
+				total_cache_read_tokens: 0,
+				total_cost_usd: 0,
+				model_failover_count: 0,
+				retry_count: 0,
+				duration_ms: 5_000
+			},
+			{
+				run_id: 'run-m2-plugins',
+				total_input_tokens: 0,
+				total_output_tokens: 0,
+				total_cache_read_tokens: 0,
+				total_cost_usd: 0,
+				model_failover_count: 0,
+				retry_count: 0,
+				duration_ms: 5_000
+			},
+			{
+				run_id: 'run-m2-ssh',
+				total_input_tokens: 0,
+				total_output_tokens: 0,
+				total_cache_read_tokens: 0,
+				total_cost_usd: 0,
+				model_failover_count: 0,
+				retry_count: 0,
+				duration_ms: 5_000
 			}
 		],
 		personas: [
@@ -1766,484 +1822,8 @@ export const STATIC_DEMO_ARTIFACTS: Record<string, string> = {
 		'# Review Summary (`ch-03-gateway-web`)\n\n- Stacked cleanly on `factory/gw-ch02-sdk-d4e5f6` (PR #102).\n- Playwright checkout happy path and accessible fallback banner verified.\n- Cross-Architecture check: `PASS` (zero boundary violations).\n'
 };
 
-function demoStage(
-	partial: Pick<WorkflowStageSpecV2, 'id' | 'kind' | 'board_column'> &
-		Partial<WorkflowStageSpecV2>
-): WorkflowStageSpecV2 {
-	return {
-		label: null,
-		persona: null,
-		prompt: null,
-		max_retries: null,
-		max_cycles: null,
-		interactive_tools: [],
-		checks: [],
-		outputs: [],
-		artifact_inputs: [],
-		review_artifacts: [],
-		allow_plan_edit: false,
-		require_human_confirm: false,
-		memory: null,
-		sensor: null,
-		source: null,
-		execution: null,
-		stages: [],
-		transitions: {},
-		...partial
-	};
-}
-
-const DEMO_CHANGE_LOOP_STAGES = (stacked: boolean): WorkflowStageSpecV2[] => [
-	demoStage({
-		id: 'implement',
-		label: stacked ? 'Implement Stacked Change' : 'Implement Change',
-		kind: 'harness',
-		board_column: 'implement',
-		persona: 'careful-implementer',
-		max_retries: 3,
-		transitions: { pass: 'test_review' }
-	}),
-	demoStage({
-		id: 'test_review',
-		label: stacked ? 'Verify & Strict Cross-Arch' : 'Test, Review & Arch Check',
-		kind: 'harness',
-		board_column: 'verify',
-		persona: 'adversarial-reviewer',
-		max_retries: 3,
-		checks: ['cross_arch', 'living_docs'],
-		transitions: { pass: 'pr_signoff', backtrack_implement: 'implement' }
-	}),
-	demoStage({
-		id: 'pr_signoff',
-		label: 'Pre-PR Sign-Off',
-		kind: 'human',
-		board_column: 'pr_and_merge',
-		max_cycles: 3,
-		transitions: { approve: 'push_pr', revise: 'implement' }
-	}),
-	demoStage({
-		id: 'push_pr',
-		label: stacked ? 'Push Stacked PR' : 'Push & Open/Update PR',
-		kind: 'harness',
-		board_column: 'pr_and_merge',
-		persona: 'release-operator',
-		max_retries: 2,
-		transitions: { pass: 'pr_review_wait' }
-	}),
-	demoStage({
-		id: 'pr_review_wait',
-		label: 'PR Awaiting Review',
-		kind: 'wait',
-		board_column: 'pr_and_merge',
-		transitions: {
-			approved_and_green: 'merge',
-			changes_requested: 'implement',
-			merged_externally: '$change_done'
-		}
-	}),
-	demoStage({
-		id: 'merge',
-		label: stacked ? 'Merge Eligible PR' : 'Automated Merge',
-		kind: 'harness',
-		board_column: 'pr_and_merge',
-		persona: 'release-operator',
-		require_human_confirm: true,
-		transitions: { pass: '$change_done' }
-	}),
-	demoStage({
-		id: 'conflict_resolve',
-		label: stacked ? 'Resolve Restack Conflict' : 'Resolve Rebase Conflict',
-		kind: 'harness',
-		board_column: 'implement',
-		persona: 'careful-implementer',
-		max_retries: 2,
-		transitions: { pass: 'merge_verify' }
-	}),
-	demoStage({
-		id: 'merge_verify',
-		label: 'Verify Conflict Resolution',
-		kind: 'harness',
-		board_column: 'verify',
-		persona: 'merge-verifier',
-		max_retries: 2,
-		transitions: { pass: 'test_review', fail: 'conflict_resolve' }
-	})
-];
-
-export const STATIC_DEMO_WORKFLOWS: WorkflowSpecV2[] = [
-	{
-		id: 'feature-sdlc-v2',
-		version: 2,
-		workflow_family: 'feature-sdlc',
-		description:
-			'Full multi-Change feature SDLC with human sign-offs, PR sensor wait, and closing docs.',
-		delivery: {
-			branch_strategy: 'rebase_on_main',
-			on_plan_invalidated: 'escalate_human',
-			max_plan_revisions: 3,
-			stacked: {
-				start_next_after: 'push_pr',
-				restack_timing: 'on_parent_merge',
-				retarget_base: true,
-				push_mode: 'force_with_lease'
-			},
-			rebase_on_main: { auto_rebase_before_pr: true, auto_rebase_on_main_drift: 'on_merge' },
-			conflict_policy: {
-				mode: 'harness_resolve',
-				resolver_persona: 'careful-implementer',
-				verifier_persona: 'merge-verifier',
-				require_test_review: true
-			},
-			merge_mode: 'squash'
-		},
-		memory_defaults: { task_max_bytes: 24576 },
-		task_memory: { initiative: [], change: [] },
-		stages: [
-			demoStage({
-				id: 'enqueue',
-				label: 'Triage & Enqueue',
-				kind: 'human',
-				board_column: 'intake',
-				transitions: { start: 'discover' }
-			}),
-			demoStage({
-				id: 'discover',
-				label: 'Codebase Discovery',
-				kind: 'harness',
-				board_column: 'discover',
-				persona: 'staff-explorer',
-				max_retries: 2,
-				transitions: { pass: 'discuss' }
-			}),
-			demoStage({
-				id: 'discuss',
-				label: 'Architecture Discussion',
-				kind: 'harness',
-				board_column: 'discover',
-				persona: 'staff-architect',
-				max_retries: 2,
-				transitions: { pass: 'plan' }
-			}),
-			demoStage({
-				id: 'plan',
-				label: 'Multi-Change Planning',
-				kind: 'harness',
-				board_column: 'plan',
-				persona: 'staff-architect',
-				max_retries: 3,
-				transitions: { pass: 'plan_signoff' }
-			}),
-			demoStage({
-				id: 'plan_signoff',
-				label: 'Plan Sign-Off',
-				kind: 'human',
-				board_column: 'plan',
-				allow_plan_edit: true,
-				max_cycles: 3,
-				transitions: { approve: 'execute_changes', revise: 'plan' }
-			}),
-			demoStage({
-				id: 'execute_changes',
-				label: 'Change Delivery Loop',
-				kind: 'change_loop',
-				board_column: 'implement',
-				source: 'plan.yaml#changes',
-				execution: 'sequential',
-				stages: DEMO_CHANGE_LOOP_STAGES(false),
-				transitions: { all_merged: 'doc' }
-			}),
-			demoStage({
-				id: 'doc',
-				label: 'Closing Docs & Memory',
-				kind: 'harness',
-				board_column: 'done',
-				persona: 'docs-curator',
-				max_retries: 2,
-				transitions: { pass: '$completed' }
-			})
-		]
-	},
-	{
-		id: 'refactor-stacked-v2',
-		version: 2,
-		workflow_family: 'refactor-stacked',
-		description:
-			'Stacked multi-PR refactor with squash-safe restacking, auto_replan_v2, and merge-verifier.',
-		delivery: {
-			branch_strategy: 'stacked',
-			on_plan_invalidated: 'auto_replan_v2',
-			max_plan_revisions: 3,
-			stacked: {
-				start_next_after: 'push_pr',
-				restack_timing: 'on_parent_merge',
-				retarget_base: true,
-				push_mode: 'force_with_lease'
-			},
-			rebase_on_main: { auto_rebase_before_pr: true, auto_rebase_on_main_drift: 'on_merge' },
-			conflict_policy: {
-				mode: 'harness_resolve',
-				resolver_persona: 'careful-implementer',
-				verifier_persona: 'merge-verifier',
-				require_test_review: true
-			},
-			merge_mode: 'squash'
-		},
-		memory_defaults: { task_max_bytes: 24576 },
-		task_memory: { initiative: [], change: [] },
-		stages: [
-			demoStage({
-				id: 'discover',
-				label: 'Refactor Discovery',
-				kind: 'harness',
-				board_column: 'discover',
-				persona: 'staff-explorer',
-				max_retries: 2,
-				transitions: { pass: 'plan' }
-			}),
-			demoStage({
-				id: 'plan',
-				label: 'Stacked Refactor Plan',
-				kind: 'harness',
-				board_column: 'plan',
-				persona: 'staff-architect',
-				max_retries: 3,
-				transitions: { pass: 'plan_signoff' }
-			}),
-			demoStage({
-				id: 'plan_signoff',
-				label: 'Plan Sign-Off',
-				kind: 'human',
-				board_column: 'plan',
-				allow_plan_edit: true,
-				max_cycles: 3,
-				transitions: { approve: 'execute_changes', revise: 'plan' }
-			}),
-			demoStage({
-				id: 'execute_changes',
-				label: 'Stacked Changes',
-				kind: 'change_loop',
-				board_column: 'implement',
-				source: 'plan.yaml#changes',
-				execution: 'sequential',
-				stages: DEMO_CHANGE_LOOP_STAGES(true),
-				transitions: { all_merged: 'doc' }
-			}),
-			demoStage({
-				id: 'doc',
-				label: 'Closing Docs & Memory',
-				kind: 'harness',
-				board_column: 'done',
-				persona: 'docs-curator',
-				max_retries: 2,
-				transitions: { pass: '$completed' }
-			})
-		]
-	},
-	{
-		id: 'bugfix-fast-v2',
-		version: 2,
-		workflow_family: 'bugfix-fast',
-		description: 'Fast singleton bugfix playbook with targeted test review and PR sensor wait.',
-		delivery: {
-			branch_strategy: 'rebase_on_main',
-			on_plan_invalidated: 'escalate_human',
-			max_plan_revisions: 2,
-			stacked: {
-				start_next_after: 'push_pr',
-				restack_timing: 'on_parent_merge',
-				retarget_base: true,
-				push_mode: 'force_with_lease'
-			},
-			rebase_on_main: { auto_rebase_before_pr: true, auto_rebase_on_main_drift: 'on_merge' },
-			conflict_policy: {
-				mode: 'harness_resolve',
-				resolver_persona: 'careful-implementer',
-				verifier_persona: 'merge-verifier',
-				require_test_review: true
-			},
-			merge_mode: 'squash'
-		},
-		memory_defaults: { task_max_bytes: 24576 },
-		task_memory: { initiative: [], change: [] },
-		stages: [
-			demoStage({
-				id: 'reproduce',
-				label: 'Reproduce Bug',
-				kind: 'harness',
-				board_column: 'discover',
-				persona: 'staff-explorer',
-				max_retries: 2,
-				transitions: { pass: 'implement' }
-			}),
-			demoStage({
-				id: 'implement',
-				label: 'Fix & Regression Test',
-				kind: 'harness',
-				board_column: 'implement',
-				persona: 'careful-implementer',
-				max_retries: 3,
-				transitions: { pass: 'test_review' }
-			}),
-			demoStage({
-				id: 'test_review',
-				label: 'Verify Fix',
-				kind: 'harness',
-				board_column: 'verify',
-				persona: 'adversarial-reviewer',
-				max_retries: 2,
-				transitions: { pass: 'push_pr', backtrack_implement: 'implement' }
-			}),
-			demoStage({
-				id: 'push_pr',
-				label: 'Push & Open PR',
-				kind: 'harness',
-				board_column: 'pr_and_merge',
-				persona: 'release-operator',
-				transitions: { pass: 'pr_review_wait' }
-			}),
-			demoStage({
-				id: 'pr_review_wait',
-				label: 'PR Awaiting Review',
-				kind: 'wait',
-				board_column: 'pr_and_merge',
-				transitions: { approved_and_green: 'merge', changes_requested: 'implement' }
-			}),
-			demoStage({
-				id: 'merge',
-				label: 'Merge PR',
-				kind: 'harness',
-				board_column: 'pr_and_merge',
-				persona: 'release-operator',
-				require_human_confirm: true,
-				transitions: { pass: '$completed' }
-			})
-		]
-	},
-	{
-		id: 'research-spike-v2',
-		version: 2,
-		workflow_family: 'research-spike',
-		description: 'Zero-PR discovery & architecture spike producing a brief and ADR recommendation.',
-		delivery: {
-			branch_strategy: 'rebase_on_main',
-			on_plan_invalidated: 'escalate_human',
-			max_plan_revisions: 2,
-			stacked: {
-				start_next_after: 'push_pr',
-				restack_timing: 'on_parent_merge',
-				retarget_base: true,
-				push_mode: 'force_with_lease'
-			},
-			rebase_on_main: { auto_rebase_before_pr: true, auto_rebase_on_main_drift: 'on_merge' },
-			conflict_policy: {
-				mode: 'human_gate',
-				resolver_persona: 'careful-implementer',
-				verifier_persona: 'merge-verifier',
-				require_test_review: false
-			},
-			merge_mode: 'squash'
-		},
-		memory_defaults: { task_max_bytes: 24576 },
-		task_memory: { initiative: [], change: [] },
-		stages: [
-			demoStage({
-				id: 'discover',
-				label: 'Explore & Prototype',
-				kind: 'harness',
-				board_column: 'discover',
-				persona: 'staff-explorer',
-				transitions: { pass: 'discuss' }
-			}),
-			demoStage({
-				id: 'discuss',
-				label: 'Interactive Briefing & Grill',
-				kind: 'harness',
-				board_column: 'discover',
-				persona: 'staff-architect',
-				transitions: { pass: 'brief_signoff' }
-			}),
-			demoStage({
-				id: 'brief_signoff',
-				label: 'Spike Sign-Off',
-				kind: 'human',
-				board_column: 'plan',
-				transitions: { approve: 'doc', revise: 'discuss' }
-			}),
-			demoStage({
-				id: 'doc',
-				label: 'Distill ADR & Memory',
-				kind: 'harness',
-				board_column: 'done',
-				persona: 'docs-curator',
-				transitions: { pass: '$completed' }
-			})
-		]
-	},
-	{
-		id: 'doc-sync-v2',
-		version: 2,
-		workflow_family: 'doc-sync',
-		description: 'Docs curator playbook syncing evergreen docs and memory layers via PR.',
-		delivery: {
-			branch_strategy: 'rebase_on_main',
-			on_plan_invalidated: 'escalate_human',
-			max_plan_revisions: 2,
-			stacked: {
-				start_next_after: 'push_pr',
-				restack_timing: 'on_parent_merge',
-				retarget_base: true,
-				push_mode: 'force_with_lease'
-			},
-			rebase_on_main: { auto_rebase_before_pr: true, auto_rebase_on_main_drift: 'on_merge' },
-			conflict_policy: {
-				mode: 'human_gate',
-				resolver_persona: 'careful-implementer',
-				verifier_persona: 'merge-verifier',
-				require_test_review: false
-			},
-			merge_mode: 'squash'
-		},
-		memory_defaults: { task_max_bytes: 24576 },
-		task_memory: { initiative: [], change: [] },
-		stages: [
-			demoStage({
-				id: 'discover',
-				label: 'Audit Stale Docs',
-				kind: 'harness',
-				board_column: 'discover',
-				persona: 'staff-explorer',
-				transitions: { pass: 'doc' }
-			}),
-			demoStage({
-				id: 'doc',
-				label: 'Draft Documentation Updates',
-				kind: 'harness',
-				board_column: 'implement',
-				persona: 'docs-curator',
-				transitions: { pass: 'pr_signoff' }
-			}),
-			demoStage({
-				id: 'pr_signoff',
-				label: 'Docs Sign-Off',
-				kind: 'human',
-				board_column: 'pr_and_merge',
-				transitions: { approve: 'push_pr', revise: 'doc' }
-			}),
-			demoStage({
-				id: 'push_pr',
-				label: 'Open Docs PR',
-				kind: 'harness',
-				board_column: 'pr_and_merge',
-				persona: 'release-operator',
-				transitions: { pass: 'pr_review_wait' }
-			}),
-			demoStage({
-				id: 'pr_review_wait',
-				label: 'Docs PR Awaiting Review',
-				kind: 'wait',
-				board_column: 'pr_and_merge',
-				transitions: { approved_and_green: '$completed', changes_requested: 'doc' }
-			})
-		]
-	}
-];
+/**
+ * Exact Rust `factory_engine::builtin_workflow_catalog()` snapshot exported directly
+ * into `web/src/lib/generated/builtin-workflows.json` and verified by cargo test.
+ */
+export const STATIC_DEMO_WORKFLOWS: WorkflowSpecV2[] = builtinWorkflowsJson as WorkflowSpecV2[];

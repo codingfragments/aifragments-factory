@@ -484,7 +484,9 @@ describe('FactoryMissionStore mode isolation, SSE reconnect resync & static gate
 			'Principal Security Auditor'
 		);
 
-		// Deleting a referenced persona (`merge-verifier`) must be blocked
+		// Deleting a built-in unreferenced persona (`docs-curator`) OR referenced (`merge-verifier`) must be blocked
+		const blockedBuiltin = await store.deletePersona('docs-curator');
+		expect(blockedBuiltin.ok).toBe(false);
 		const blocked = await store.deletePersona('merge-verifier');
 		expect(blocked.ok).toBe(false);
 
@@ -493,18 +495,86 @@ describe('FactoryMissionStore mode isolation, SSE reconnect resync & static gate
 		expect(deleted.ok).toBe(true);
 		expect(store.snapshot.personas).toHaveLength(initialCount);
 
-		// Awareness feed acknowledge & revert
+		// Awareness feed acknowledge (idempotent timestamp) & revert
 		expect(
 			store.snapshot.memory_awareness_events.find((e) => e.id === 'aware-mv-01')?.acknowledged_at_ms
 		).toBeNull();
 		expect(await store.acknowledgeMemoryAwareness('aware-mv-01')).toBe(true);
+		const firstAckTs = store.snapshot.memory_awareness_events.find(
+			(e) => e.id === 'aware-mv-01'
+		)?.acknowledged_at_ms;
+		expect(firstAckTs).not.toBeNull();
+
+		// Re-acknowledging preserves original timestamp (COALESCE parity)
+		await new Promise((r) => setTimeout(r, 5));
+		expect(await store.acknowledgeMemoryAwareness('aware-mv-01')).toBe(true);
 		expect(
 			store.snapshot.memory_awareness_events.find((e) => e.id === 'aware-mv-01')?.acknowledged_at_ms
-		).not.toBeNull();
+		).toBe(firstAckTs);
 
 		expect(await store.revertMemoryAwareness('aware-mv-01')).toBe(true);
 		const reverted = store.snapshot.memory_awareness_events.find((e) => e.id === 'aware-mv-01')!;
 		expect(reverted.status).toBe('reverted');
 		expect(reverted.revert_commit_sha).toBeTruthy();
+	});
+
+	it('P1-3 & P1-8: reports revert_conflict truthfully and restores workflow catalog on automatic static fallback', async () => {
+		// 1. Automatic fallback on unreachable daemon restores STATIC_DEMO_WORKFLOWS (P1-8)
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(() => Promise.reject(new Error('ECONNREFUSED')))
+		);
+		const fallbackStore = new FactoryMissionStore();
+		await fallbackStore.connectLive();
+		expect(fallbackStore.staticMode).toBe(true);
+		expect(fallbackStore.workflowsLoaded).toBe(true);
+		expect(fallbackStore.workflows.length).toBe(5);
+
+		// 2. Live revert_conflict returns false and surfaces warn notice instead of success (P1-3)
+		const liveSnap = createStaticDemoSnapshot();
+		liveSnap.demo_mode = false;
+		const conflictEvent = {
+			...liveSnap.memory_awareness_events[0],
+			status: 'revert_conflict' as const
+		};
+
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((input: string) => {
+				if (input.endsWith('/api/state')) {
+					return Promise.resolve(
+						new Response(JSON.stringify(liveSnap), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				if (input.endsWith('/api/workflows')) {
+					return Promise.resolve(
+						new Response(JSON.stringify({ workflows: [] }), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				if (input.endsWith('/api/memory/awareness/aware-mv-01/revert')) {
+					return Promise.resolve(
+						new Response(JSON.stringify({ ok: true, event: conflictEvent }), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				return Promise.resolve(new Response('not found', { status: 404 }));
+			})
+		);
+		vi.stubGlobal('EventSource', FakeEventSource);
+
+		const liveStore = new FactoryMissionStore();
+		await liveStore.connectLive();
+		const ok = await liveStore.revertMemoryAwareness('aware-mv-01');
+		expect(ok).toBe(false);
+		expect(liveStore.notice?.tone).toBe('warn');
+		expect(liveStore.notice?.title).toContain('Revert conflict');
 	});
 });

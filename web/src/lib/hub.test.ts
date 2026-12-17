@@ -7,10 +7,13 @@ import {
 	dimensionMetaFor,
 	emptyPersonaFormDraft,
 	filterMemoryDocs,
+	isBuiltinPersonaId,
+	isValidHttpUrl,
 	MEMORY_DIMENSIONS,
 	parsePersonaFormDraft,
 	personaToFormDraft,
-	summarizeWorkflowStages
+	summarizeWorkflowStages,
+	utf8ByteLength
 } from './hub';
 
 describe('Factory Hub view-model helpers (M1b PR 2)', () => {
@@ -57,10 +60,12 @@ describe('Factory Hub view-model helpers (M1b PR 2)', () => {
 		expect(awarenessAttentionCount(reverted)).toBe(0);
 	});
 
-	it('aggregates skills, extensions, and MCP opt-in allowlists across personas', () => {
+	it('aggregates skills, extensions, and persona-layer MCP additions across personas', () => {
 		const snap = createStaticDemoSnapshot();
 		expect(snap.personas.some((p) => p.id === 'merge-verifier')).toBe(true);
 		expect(snap.personas.some((p) => p.id === 'docs-curator')).toBe(true);
+		expect(isBuiltinPersonaId('docs-curator')).toBe(true);
+		expect(isBuiltinPersonaId('custom-auditor')).toBe(false);
 
 		const catalog = buildSkillsExtensionsCatalog(snap.personas);
 		expect(catalog.extensions[0].name).toBe('factory-bridge.ts');
@@ -71,14 +76,20 @@ describe('Factory Hub view-model helpers (M1b PR 2)', () => {
 		expect(archCheck?.personaIds).toContain('adversarial-reviewer');
 
 		const releaseAudit = catalog.mcpAudit.find((r) => r.personaId === 'release-operator');
-		expect(releaseAudit?.defaultDisabled).toBe(false);
+		expect(releaseAudit?.hasPersonaAdditions).toBe(true);
 		expect(releaseAudit?.servers[0].name).toBe('github-ro');
 
 		const verifierAudit = catalog.mcpAudit.find((r) => r.personaId === 'merge-verifier');
-		expect(verifierAudit?.defaultDisabled).toBe(true);
+		expect(verifierAudit?.hasPersonaAdditions).toBe(false);
 	});
 
-	it('computes telemetry rollup totals accurately', () => {
+	it('computes telemetry rollup across all 7 seeded demo runs (P2-7 parity)', () => {
+		const snap = createStaticDemoSnapshot();
+		expect(snap.telemetry_summaries).toHaveLength(snap.runs.length);
+		const demoRollup = computeTelemetryRollup(snap.telemetry_summaries);
+		expect(demoRollup.totalRuns).toBe(7);
+		expect(demoRollup.totalCostUsd).toBeCloseTo(0.41, 6);
+
 		const rollup = computeTelemetryRollup([
 			{
 				run_id: 'r1',
@@ -110,7 +121,7 @@ describe('Factory Hub view-model helpers (M1b PR 2)', () => {
 		expect(rollup.totalRetries).toBe(3);
 	});
 
-	it('round-trips PersonaFormDraft <-> ResolvedPersona and rejects malformed entries', () => {
+	it('matches backend validation rules (P0-2 numeric coercion, P1-5 UTF-8/ID bounds, P1-6 lossless MCP, P2-1/P2-2)', () => {
 		const snap = createStaticDemoSnapshot();
 		const rel = snap.personas.find((p) => p.id === 'release-operator')!;
 		const roundTrip = parsePersonaFormDraft(personaToFormDraft(rel));
@@ -119,44 +130,127 @@ describe('Factory Hub view-model helpers (M1b PR 2)', () => {
 			expect(roundTrip.persona).toEqual(rel);
 		}
 
-		const badModel = parsePersonaFormDraft({
+		// P0-2: Numeric failover threshold value must never throw `.trim is not a function`
+		const numericThreshold = parsePersonaFormDraft({
 			...emptyPersonaFormDraft(),
-			id: 'custom-reviewer',
-			name: 'Custom Reviewer',
-			role: 'Reviews things',
-			modelsText: 'openai/gpt-6.3-astra:super-ultra'
+			id: '_leading_underscore_81_chars_' + 'a'.repeat(55),
+			name: 'Numeric Binding Test',
+			role: 'Verifies numeric binding safety',
+			max_transient_errors_before_failover: 3
 		});
-		expect(badModel.ok).toBe(false);
-
-		const badSkill = parsePersonaFormDraft({
-			...emptyPersonaFormDraft(),
-			id: 'custom-reviewer',
-			name: 'Custom Reviewer',
-			role: 'Reviews things',
-			skillsText: '../escape'
-		});
-		expect(badSkill.ok).toBe(false);
-
-		const urlMcp = parsePersonaFormDraft({
-			...emptyPersonaFormDraft(),
-			id: 'sec-auditor',
-			name: 'Security Auditor',
-			role: 'Audits auth boundaries',
-			mcpServersText: 'sec-ro|https://mcp.local/sec|SEC_TOKEN'
-		});
-		expect(urlMcp.ok).toBe(true);
-		if (urlMcp.ok) {
-			expect(urlMcp.persona.mcp_allowlist.servers[0]).toEqual({
-				name: 'sec-ro',
-				command: null,
-				args: [],
-				url: 'https://mcp.local/sec',
-				env_passthrough: ['SEC_TOKEN']
-			});
+		expect(numericThreshold.ok).toBe(true);
+		if (numericThreshold.ok) {
+			expect(numericThreshold.persona.max_transient_errors_before_failover).toBe(3);
 		}
+
+		// P1-5: Dotted ID rejected (backend validate_safe_id forbids '.'); 129-char rejected; 128-char accepted
+		expect(
+			parsePersonaFormDraft({
+				...emptyPersonaFormDraft(),
+				id: 'reviewer.v2',
+				name: 'Dotted',
+				role: 'Should fail'
+			}).ok
+		).toBe(false);
+		expect(
+			parsePersonaFormDraft({
+				...emptyPersonaFormDraft(),
+				id: 'a'.repeat(128),
+				name: 'Max ID',
+				role: 'Valid 128'
+			}).ok
+		).toBe(true);
+		expect(
+			parsePersonaFormDraft({
+				...emptyPersonaFormDraft(),
+				id: 'a'.repeat(129),
+				name: 'Too Long',
+				role: 'Invalid 129'
+			}).ok
+		).toBe(false);
+
+		// P1-5: UTF-8 multi-byte length enforcement (40 four-byte emoji = 160 UTF-8 bytes > 120)
+		const multiByteName = '🚀'.repeat(31);
+		expect(utf8ByteLength(multiByteName)).toBe(124);
+		expect(
+			parsePersonaFormDraft({
+				...emptyPersonaFormDraft(),
+				id: 'utf8-name-test',
+				name: multiByteName,
+				role: 'Valid role'
+			}).ok
+		).toBe(false);
+
+		// P2-2: Reject single-dot '.' and traversal in skills/extensions
+		expect(
+			parsePersonaFormDraft({
+				...emptyPersonaFormDraft(),
+				id: 'dot-skill',
+				name: 'Dot Skill',
+				role: 'Invalid',
+				skillsText: '.'
+			}).ok
+		).toBe(false);
+		expect(
+			parsePersonaFormDraft({
+				...emptyPersonaFormDraft(),
+				id: 'escape-skill',
+				name: 'Escape Skill',
+				role: 'Invalid',
+				skillsText: '../escape'
+			}).ok
+		).toBe(false);
+
+		// P1-6: Lossless MCP round-trip preserving spaces, pipes, and empty string arguments!
+		const complexPersona = {
+			...rel,
+			id: 'complex-mcp',
+			mcp_allowlist: {
+				servers: [
+					{
+						name: 'local-tool',
+						command: 'node',
+						args: ['--flag', 'value with spaces', '', 'pipe|arg'],
+						url: null,
+						env_passthrough: ['API_TOKEN_A', 'API_TOKEN_B']
+					},
+					{
+						name: 'remote-ro',
+						command: null,
+						args: [],
+						url: 'https://mcp.internal.local:8443/v1/readonly',
+						env_passthrough: ['REMOTE_TOKEN']
+					}
+				]
+			}
+		};
+		const complexRoundTrip = parsePersonaFormDraft(personaToFormDraft(complexPersona));
+		expect(complexRoundTrip.ok).toBe(true);
+		if (complexRoundTrip.ok) {
+			expect(complexRoundTrip.persona).toEqual(complexPersona);
+		}
+
+		// P2-1: Strict HTTP(S) URL host validation
+		expect(isValidHttpUrl('https://mcp.internal.local/v1')).toBe(true);
+		expect(isValidHttpUrl('http://127.0.0.1:8080/mcp')).toBe(true);
+		expect(isValidHttpUrl('https://')).toBe(false);
+		expect(isValidHttpUrl('https:///no-host')).toBe(false);
+		expect(isValidHttpUrl('https://user@host.local')).toBe(false);
+		expect(isValidHttpUrl('javascript:alert(1)')).toBe(false);
 	});
 
-	it('summarizes Workflow v2 outer and nested change_loop stages accurately', () => {
+	it('uses exact Rust-exported Workflow v2 catalog fixture (P1-9 parity)', () => {
+		const feature = STATIC_DEMO_WORKFLOWS.find((w) => w.id === 'feature-sdlc-v2')!;
+		expect(feature.memory_defaults.task_max_bytes).toBe(8192);
+		expect(feature.stages.find((s) => s.id === 'plan')?.max_retries).toBe(4);
+		expect(feature.stages.find((s) => s.id === 'plan_signoff')?.max_cycles).toBe(4);
+
+		const docSync = STATIC_DEMO_WORKFLOWS.find((w) => w.id === 'doc-sync-v2')!;
+		const docWait = docSync.stages.find((s) => s.id === 'pr_review_wait')!;
+		expect(docWait.sensor?.plugin).toBe('pr-sensor');
+		expect(docWait.transitions.merged_externally).toBe('$completed');
+		expect(docWait.transitions.approved_and_green).toBeUndefined();
+
 		const stacked = STATIC_DEMO_WORKFLOWS.find((w) => w.id === 'refactor-stacked-v2')!;
 		const summary = summarizeWorkflowStages(stacked);
 		expect(summary.outerCount).toBe(5);

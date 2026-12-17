@@ -1,5 +1,6 @@
 import { DEFAULT_API_BASE, factoryApi } from './api';
 import { formatFeedbackMarkdown } from './board';
+import { isBuiltinPersonaId } from './hub';
 import {
 	createStaticDemoSnapshot,
 	STATIC_DEMO_ARTIFACTS,
@@ -40,7 +41,14 @@ export class FactoryMissionStore {
 	staticMode = $state<boolean>(false);
 	connected = $state<boolean>(false);
 	loading = $state<boolean>(false);
+	/** Incremented on every mode switch / live snapshot load so page-local mutation state resets cleanly. */
+	snapshotGeneration = $state<number>(0);
 	lastError = $state<string | null>(null);
+
+	/** True only when the displayed snapshot belongs to an active static or live session. */
+	get canMutate(): boolean {
+		return this.staticMode || this.connected;
+	}
 	runEvents = $state<Record<string, HarnessEvent[]>>({ ...STATIC_DEMO_EVENTS });
 	artifactContents = $state<Record<string, ArtifactContentResponse>>({});
 	notice = $state<ToastNotice | null>(null);
@@ -108,6 +116,7 @@ export class FactoryMissionStore {
 		this.workflowsError = null;
 		this.runEvents = structuredClone(STATIC_DEMO_EVENTS);
 		this.artifactContents = {};
+		this.snapshotGeneration += 1;
 		this.showNotice(
 			'info',
 			'Static Demo Mode active',
@@ -118,6 +127,7 @@ export class FactoryMissionStore {
 	async connectLive(): Promise<void> {
 		const { gen, signal } = this.resetGeneration();
 		this.staticMode = false;
+		this.connected = false;
 		this.loading = true;
 		this.lastError = null;
 		// P1-7: Clear static fixture telemetry immediately so demo events never contaminate live backend history.
@@ -126,6 +136,7 @@ export class FactoryMissionStore {
 		this.workflows = [];
 		this.workflowsLoaded = false;
 		this.workflowsError = null;
+		this.snapshotGeneration += 1;
 		try {
 			const snap = await factoryApi.getState(DEFAULT_API_BASE, signal);
 			if (gen !== this.modeGeneration) {
@@ -133,6 +144,7 @@ export class FactoryMissionStore {
 			}
 			this.snapshot = snap;
 			this.connected = true;
+			this.snapshotGeneration += 1;
 			void this.loadWorkflowCatalog();
 			this.subscribeSse(gen);
 			if (this.activeRunId) {
@@ -145,8 +157,12 @@ export class FactoryMissionStore {
 			this.connected = false;
 			this.staticMode = true;
 			this.snapshot = createStaticDemoSnapshot();
+			this.workflows = STATIC_DEMO_WORKFLOWS;
+			this.workflowsLoaded = true;
+			this.workflowsError = null;
 			this.runEvents = structuredClone(STATIC_DEMO_EVENTS);
 			this.lastError = String(err);
+			this.snapshotGeneration += 1;
 			this.showNotice(
 				'warn',
 				'factoryd unreachable — switched to Static Demo Mode',
@@ -650,6 +666,7 @@ export class FactoryMissionStore {
 	}
 
 	async acknowledgeMemoryAwareness(eventId: string): Promise<boolean> {
+		if (!this.canMutate) return false;
 		if (this.staticMode) {
 			const ev = this.snapshot.memory_awareness_events.find((e) => e.id === eventId);
 			if (!ev) return false;
@@ -657,7 +674,10 @@ export class FactoryMissionStore {
 				this.showNotice('warn', `Cannot acknowledge awareness event in status ${ev.status} (Demo)`);
 				return false;
 			}
-			ev.acknowledged_at_ms = Date.now();
+			// Match SQLite COALESCE idempotency: preserve original acknowledged_at_ms if already set.
+			if (ev.acknowledged_at_ms === null) {
+				ev.acknowledged_at_ms = Date.now();
+			}
 			this.showNotice('success', `Acknowledged memory update ${ev.rel_path} (Demo)`);
 			return true;
 		}
@@ -678,6 +698,7 @@ export class FactoryMissionStore {
 	}
 
 	async revertMemoryAwareness(eventId: string): Promise<boolean> {
+		if (!this.canMutate) return false;
 		if (this.staticMode) {
 			const ev = this.snapshot.memory_awareness_events.find((e) => e.id === eventId);
 			if (!ev) return false;
@@ -694,12 +715,28 @@ export class FactoryMissionStore {
 		const gen = this.modeGeneration;
 		const signal = this.modeAbortController?.signal;
 		try {
-			await factoryApi.revertMemoryAwareness(eventId, DEFAULT_API_BASE, signal);
+			const resp = await factoryApi.revertMemoryAwareness(eventId, DEFAULT_API_BASE, signal);
 			if (gen !== this.modeGeneration) return false;
 			await this.refreshState();
 			if (gen !== this.modeGeneration) return false;
-			this.showNotice('info', `Reverted awareness event ${eventId}`);
-			return true;
+			if (resp.event.status === 'reverted') {
+				this.showNotice('info', `Reverted awareness event ${eventId}`);
+				return true;
+			}
+			if (resp.event.status === 'revert_conflict') {
+				this.showNotice(
+					'warn',
+					`Revert conflict on ${resp.event.rel_path}`,
+					'The target memory block changed since promotion and requires manual resolution.'
+				);
+				return false;
+			}
+			this.showNotice(
+				'warn',
+				`Awareness revert did not complete (${resp.event.status})`,
+				`Event ${eventId} is currently in status ${resp.event.status}.`
+			);
+			return false;
 		} catch (err) {
 			if (gen !== this.modeGeneration) return false;
 			this.showNotice('error', 'Failed to revert awareness event', String(err));
@@ -708,6 +745,9 @@ export class FactoryMissionStore {
 	}
 
 	async createPersona(persona: ResolvedPersona): Promise<{ ok: boolean; error?: string }> {
+		if (!this.canMutate) {
+			return { ok: false, error: 'Wait for daemon connection before creating personas.' };
+		}
 		if (this.staticMode) {
 			if (this.snapshot.personas.some((p) => p.id === persona.id)) {
 				const error = `persona \`${persona.id}\` already exists`;
@@ -741,6 +781,9 @@ export class FactoryMissionStore {
 		personaId: string,
 		persona: ResolvedPersona
 	): Promise<{ ok: boolean; error?: string }> {
+		if (!this.canMutate) {
+			return { ok: false, error: 'Wait for daemon connection before updating personas.' };
+		}
 		if (this.staticMode) {
 			const idx = this.snapshot.personas.findIndex((p) => p.id === personaId);
 			if (idx === -1) {
@@ -772,7 +815,15 @@ export class FactoryMissionStore {
 	}
 
 	async deletePersona(personaId: string): Promise<{ ok: boolean; error?: string }> {
+		if (!this.canMutate) {
+			return { ok: false, error: 'Wait for daemon connection before deleting personas.' };
+		}
 		if (this.staticMode) {
+			if (isBuiltinPersonaId(personaId)) {
+				const error = `built-in persona \`${personaId}\` is required by core workflows and cannot be deleted`;
+				this.showNotice('warn', 'Cannot delete built-in persona', error);
+				return { ok: false, error };
+			}
 			const refs = this.snapshot.stage_attempts.filter((a) => a.persona_id === personaId).length;
 			if (refs > 0) {
 				const error = `persona \`${personaId}\` is referenced by ${refs} stage attempt(s) and cannot be deleted`;

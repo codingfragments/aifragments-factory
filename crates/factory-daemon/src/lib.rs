@@ -27,7 +27,14 @@ pub fn build_app(state: Arc<AppState>) -> Router {
 
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::list(allowed_origins))
-        .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::OPTIONS])
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
         .allow_headers([header::CONTENT_TYPE, header::ACCEPT]);
 
     routes::api_router(state)
@@ -870,6 +877,24 @@ mod tests {
         };
 
         // P1-8 & P2-14: Existing project policy is preserved and `pr_deploy` stage ID stays exact!
+        store
+            .upsert_persona(&ResolvedPersona {
+                id: "release-operator".into(),
+                name: "Release Operator".into(),
+                role: "Release".into(),
+                system_instructions: String::new(),
+                models: vec![ModelSpec {
+                    provider: "anthropic".into(),
+                    id: "claude-sonnet-4-6".into(),
+                    thinking: ThinkingLevel::Medium,
+                }],
+                max_transient_errors_before_failover: 2,
+                stage_budget_cap_usd: None,
+                skills: vec![],
+                extensions: vec![],
+                mcp_allowlist: McpAllowlist::default(),
+            })
+            .unwrap();
         let resolved = store
             .persist_launch_intent(&default_proj, &repo, &req, &run, &att)
             .unwrap();
@@ -5490,7 +5515,7 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                 parent_attempt_id: None,
                 transition_reason: None,
                 node_id: Some(NodeId::local()),
-                persona_id: Some("pr-steward".into()),
+                persona_id: Some("release-operator".into()),
                 mux_handle: None,
                 last_event_offset: 0,
                 status: StageAttemptStatus::Succeeded,
@@ -7462,7 +7487,7 @@ stages:
                 parent_attempt_id: None,
                 transition_reason: None,
                 node_id: Some(NodeId::local()),
-                persona_id: Some("pr-steward".into()),
+                persona_id: Some("release-operator".into()),
                 mux_handle: None,
                 last_event_offset: 0,
                 status: StageAttemptStatus::Succeeded,
@@ -9920,7 +9945,35 @@ if (req.method === 'pr.poll') {{
             std::env::temp_dir().join("factory-persona-crud-test"),
             true,
         );
-        let app = routes::api_router(state);
+        let app = build_app(state.clone());
+
+        // 0. P0-1: Browser CORS preflight must allow PUT & DELETE from supported Vite origins
+        for method in ["PUT", "DELETE"] {
+            let preflight = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("OPTIONS")
+                        .uri("/api/personas/security-auditor")
+                        .header("origin", "http://localhost:5173")
+                        .header("access-control-request-method", method)
+                        .header("access-control-request-headers", "content-type")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(preflight.status(), StatusCode::OK);
+            let allowed = preflight
+                .headers()
+                .get("access-control-allow-methods")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(
+                allowed.contains(method),
+                "CORS preflight must allow {method}, got `{allowed}`"
+            );
+        }
 
         // 1. Seeded demo includes merge-verifier, docs-curator, all 6 memory dims, and 2 awareness events
         let snap_resp = app
@@ -10083,7 +10136,21 @@ if (req.method === 'pr.poll') {{
             .unwrap();
         assert_eq!(not_found_put.status(), StatusCode::NOT_FOUND);
 
-        // 6. DELETE referenced persona (`merge-verifier`, used by att-gw-sdk-mv-1) returns 409 Conflict
+        // 6. P1-1: Built-in personas (even unreferenced `docs-curator`) are protected with 409 Conflict
+        let builtin_del = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/personas/docs-curator")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(builtin_del.status(), StatusCode::CONFLICT);
+
+        // Referenced persona (`merge-verifier`, used by att-gw-sdk-mv-1) also returns 409 Conflict
         let in_use_del = app
             .clone()
             .oneshot(
@@ -10096,6 +10163,87 @@ if (req.method === 'pr.poll') {{
             .await
             .unwrap();
         assert_eq!(in_use_del.status(), StatusCode::CONFLICT);
+
+        // P2-1 & P2-2: Reject single-dot skill, both command+url, invalid URL host, and url+args
+        let mut dot_skill = custom.clone();
+        dot_skill.id = "dot-skill-p".into();
+        dot_skill.skills = vec![".".into()];
+        let dot_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/personas")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&dot_skill).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dot_resp.status(), StatusCode::BAD_REQUEST);
+
+        let mut both_transport = custom.clone();
+        both_transport.id = "both-transport-p".into();
+        both_transport.mcp_allowlist.servers[0].command = Some("npx".into());
+        let both_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/personas")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&both_transport).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(both_resp.status(), StatusCode::BAD_REQUEST);
+
+        let mut empty_host_url = custom.clone();
+        empty_host_url.id = "empty-host-p".into();
+        empty_host_url.mcp_allowlist.servers[0].url = Some("https://".into());
+        let empty_host_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/personas")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&empty_host_url).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_host_resp.status(), StatusCode::BAD_REQUEST);
+
+        // P2-8: Structurally invalid JSON returns 400 with structured `{ error, code: "bad_request" }`
+        let bad_json_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/personas")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"id":"x","name":"X","role":"R","system_instructions":"","models":[{"provider":"openai","id":"m","thinking":"ultra_invalid"}],"max_transient_errors_before_failover":-1,"stage_budget_cap_usd":null,"skills":[],"extensions":[],"mcp_allowlist":{"servers":[]}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_json_resp.status(), StatusCode::BAD_REQUEST);
+        let bad_json_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(bad_json_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bad_json_body["code"], "bad_request");
+        assert!(
+            bad_json_body["error"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
 
         // 7. DELETE unreferenced custom persona succeeds; second DELETE returns 404 Not Found
         let del_ok = app
@@ -10118,6 +10266,99 @@ if (req.method === 'pr.poll') {{
         .unwrap();
         assert_eq!(del_body.id, "security-auditor");
 
+        // P1-2: Interleaved launch referencing a just-deleted persona fails atomically inside persist_launch_intent
+        {
+            let store = state.store.lock().unwrap();
+            let race_proj = Project {
+                id: "proj-race".into(),
+                slug: "race".into(),
+                name: "Race".into(),
+                workflow_id: "default-sdlc-v1".into(),
+                memory_root: "/tmp/race-mem".into(),
+                trust_project_pi: false,
+                trust_project_workflows: false,
+                strict_arch_blocking: false,
+                created_at_ms: 1,
+            };
+            let race_repo = Repository {
+                id: "repo-race".into(),
+                project_id: "proj-race".into(),
+                slug: "race".into(),
+                local_path: "/tmp/race-repo".into(),
+                default_branch: "main".into(),
+                arch_role: "service".into(),
+                in_repo_memory_paths: vec![],
+            };
+            let race_ws = RequirementWorkspace::new(
+                "/tmp/race-repo",
+                vec![RepoWorktree {
+                    repo_id: "repo-race".into(),
+                    slug: "race".into(),
+                    path: "/tmp/race-repo".into(),
+                    branch: "main".into(),
+                    base_ref: "main".into(),
+                }],
+            )
+            .unwrap();
+            let race_req = Requirement {
+                id: "req-race".into(),
+                project_id: "proj-race".into(),
+                slug: "race".into(),
+                title: "Race".into(),
+                description: "Race".into(),
+                target_repo_ids: vec!["repo-race".into()],
+                workflow_family: "feature-sdlc".into(),
+                status: RequirementStatus::Active,
+                created_at_ms: 1,
+            };
+            let race_run = Run {
+                id: "run-race".into(),
+                requirement_id: "req-race".into(),
+                workflow_id: "default-sdlc-v1".into(),
+                workflow_yaml: DEFAULT_WORKFLOW_YAML.into(),
+                status: RunStatus::Running,
+                current_stage: "implement".into(),
+                workspace: race_ws,
+                pr_set: vec![],
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            };
+            let race_att = StageAttempt {
+                id: "att-race-dangling".into(),
+                run_id: "run-race".into(),
+                change_id: None,
+                stage_id: "implement".into(),
+                stage_kind: StageKind::Harness,
+                board_column: SemanticBoardColumn::Implement,
+                stage_label: None,
+                attempt_no: 1,
+                parent_attempt_id: None,
+                transition_reason: None,
+                node_id: Some(NodeId::local()),
+                persona_id: Some("security-auditor".into()),
+                mux_handle: None,
+                last_event_offset: 0,
+                status: StageAttemptStatus::Running,
+                verdict: None,
+                outcome_transition: None,
+                started_at_ms: 1,
+                ended_at_ms: None,
+            };
+            let err = store
+                .persist_launch_intent(&race_proj, &race_repo, &race_req, &race_run, &race_att)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    factory_store::StoreError::NotFound {
+                        entity: "persona",
+                        ..
+                    }
+                ),
+                "expected persona NotFound error on interleaved delete, got {err:?}"
+            );
+        }
+
         let del_again = app
             .clone()
             .oneshot(
@@ -10130,5 +10371,40 @@ if (req.method === 'pr.poll') {{
             .await
             .unwrap();
         assert_eq!(del_again.status(), StatusCode::NOT_FOUND);
+
+        // P2-4: --demo awareness revert transitions Indexed -> Reverted, second revert returns 409 Conflict
+        let rev_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/memory/awareness/aware-mv-01/revert")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rev_ok.status(), StatusCode::OK);
+        let rev_body: MemoryAwarenessActionResponse = serde_json::from_slice(
+            &axum::body::to_bytes(rev_ok.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rev_body.event.status, MemoryAwarenessStatus::Reverted);
+        assert!(rev_body.event.revert_commit_sha.is_some());
+
+        let rev_again = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/memory/awareness/aware-mv-01/revert")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rev_again.status(), StatusCode::CONFLICT);
     }
 }

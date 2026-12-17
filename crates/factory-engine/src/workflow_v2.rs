@@ -1061,3 +1061,34 @@ fn validate_stage_scope(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_workflows_web_fixture_matches_rust_catalog_exactly() {
+        let out_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../web/src/lib/generated/builtin-workflows.json");
+        let catalog = builtin_workflow_catalog();
+        let serialized = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&catalog).expect("serialize builtin_workflow_catalog")
+        );
+        if std::env::var_os("FACTORY_EXPORT_WORKFLOWS").is_some() {
+            std::fs::write(&out_path, &serialized).expect("write builtin-workflows.json");
+        }
+        let existing = std::fs::read_to_string(&out_path).unwrap_or_else(|e| {
+            panic!(
+                "missing generated web workflow fixture at {} ({e}); run with FACTORY_EXPORT_WORKFLOWS=1",
+                out_path.display()
+            )
+        });
+        let parsed: Vec<WorkflowSpecV2> =
+            serde_json::from_str(&existing).expect("parse builtin-workflows.json");
+        assert_eq!(
+            parsed, catalog,
+            "web/src/lib/generated/builtin-workflows.json drifted from factory_engine::builtin_workflow_catalog()"
+        );
+    }
+}

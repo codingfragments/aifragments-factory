@@ -13,9 +13,11 @@
 		buildSkillsExtensionsCatalog,
 		computeTelemetryRollup,
 		dimensionMetaFor,
+		emptyMcpServerDraft,
 		emptyPersonaFormDraft,
 		filterMemoryDocs,
 		isAwarenessUnacknowledged,
+		isBuiltinPersonaId,
 		MEMORY_DIMENSIONS,
 		parsePersonaFormDraft,
 		personaToFormDraft,
@@ -44,22 +46,67 @@
 
 	let activeTab = $state<HubTab>(initialTabFromUrl());
 
-	// ---- Persona CRUD state ----
+	// ---- Persona CRUD state (native <dialog> + instance token) ----
+	let personaDialogEl = $state<HTMLDialogElement | null>(null);
 	let personaModalMode = $state<'create' | 'edit' | null>(null);
+	let modalInstanceId = $state(0);
 	let personaDraft = $state<PersonaFormDraft>(emptyPersonaFormDraft());
 	let personaFormError = $state<string | null>(null);
 	let personaSaving = $state(false);
-	let deletingPersonaId = $state<string | null>(null);
+	let deletingPersonaIds = $state<Set<string>>(new Set());
 
-	// ---- Memory & Awareness state ----
+	// ---- Memory & Awareness state (query-bound + generation-checked) ----
 	let memoryQuery = $state('');
+	let submittedMemoryQuery = $state('');
 	let memoryResults = $state<MemoryDoc[] | null>(null);
+	let memoryResultsSnapshotGen = $state(-1);
+	let memorySearchSeq = 0;
 	let activeMemoryLayer = $state<MemoryLayer | 'all'>('all');
 	let activeSourceKind = $state<MemorySourceKind | 'all'>('all');
-	let busyAwarenessId = $state<string | null>(null);
+	let busyAwarenessIds = $state<Set<string>>(new Set());
 
 	// ---- Workflow Catalog state ----
 	let selectedWorkflowId = $state<string | null>(null);
+
+	// P1-4 & P2-3: Reset page-local modal and search state whenever mode/connection generation changes.
+	let lastObservedSnapshotGen = -1;
+	$effect(() => {
+		const gen = missionStore.snapshotGeneration;
+		if (gen !== lastObservedSnapshotGen) {
+			lastObservedSnapshotGen = gen;
+			modalInstanceId += 1;
+			personaModalMode = null;
+			personaFormError = null;
+			personaSaving = false;
+			if (personaDialogEl?.open) {
+				personaDialogEl.close();
+			}
+			memoryResults = null;
+			submittedMemoryQuery = '';
+			memoryResultsSnapshotGen = -1;
+			memorySearchSeq += 1;
+		}
+	});
+
+	// Invalidate cached memory search results whenever the underlying snapshot memory docs change.
+	$effect(() => {
+		void missionStore.snapshot.memory_docs;
+		if (memoryResults !== null) {
+			memoryResults = null;
+			submittedMemoryQuery = '';
+		}
+	});
+
+	// Sync native modal <dialog> open state with `personaModalMode` for browser focus trap & Escape handling.
+	$effect(() => {
+		const dialog = personaDialogEl;
+		if (!dialog) return;
+		if (personaModalMode !== null && !dialog.open) {
+			dialog.showModal();
+		} else if (personaModalMode === null && dialog.open) {
+			dialog.close();
+		}
+	});
 
 	const effectiveWorkflows = $derived(missionStore.workflows);
 	const selectedWorkflow = $derived(
@@ -77,8 +124,16 @@
 		computeTelemetryRollup(missionStore.snapshot.telemetry_summaries)
 	);
 
+	const hasFreshSearchResults = $derived(
+		memoryResults !== null &&
+			memoryQuery.trim() !== '' &&
+			memoryQuery.trim() === submittedMemoryQuery &&
+			memoryResultsSnapshotGen === missionStore.snapshotGeneration
+	);
 	const baseMemoryDocs = $derived(
-		memoryQuery.trim() && memoryResults !== null ? memoryResults : missionStore.snapshot.memory_docs
+		hasFreshSearchResults && memoryResults !== null
+			? memoryResults
+			: missionStore.snapshot.memory_docs
 	);
 	const displayedMemoryDocs = $derived(
 		filterMemoryDocs(baseMemoryDocs, activeMemoryLayer, activeSourceKind)
@@ -96,81 +151,156 @@
 	});
 
 	function openCreatePersona() {
+		if (!missionStore.canMutate) return;
+		modalInstanceId += 1;
 		personaDraft = emptyPersonaFormDraft();
 		personaFormError = null;
 		personaModalMode = 'create';
 	}
 
 	function openEditPersona(persona: ResolvedPersona) {
+		if (!missionStore.canMutate) return;
+		modalInstanceId += 1;
 		personaDraft = personaToFormDraft(persona);
 		personaFormError = null;
 		personaModalMode = 'edit';
 	}
 
 	function closePersonaModal() {
+		if (personaSaving) return;
+		modalInstanceId += 1;
 		personaModalMode = null;
 		personaFormError = null;
 	}
 
+	function handleDialogCancel(e: Event) {
+		if (personaSaving) {
+			e.preventDefault();
+			return;
+		}
+		e.preventDefault();
+		closePersonaModal();
+	}
+
+	function addMcpServerRow() {
+		personaDraft.mcpServers = [...personaDraft.mcpServers, emptyMcpServerDraft()];
+	}
+
+	function removeMcpServerRow(idx: number) {
+		personaDraft.mcpServers = personaDraft.mcpServers.filter((_, i) => i !== idx);
+	}
+
+	function addMcpArg(srvIdx: number) {
+		const next = [...personaDraft.mcpServers];
+		next[srvIdx] = { ...next[srvIdx], args: [...next[srvIdx].args, ''] };
+		personaDraft.mcpServers = next;
+	}
+
+	function removeMcpArg(srvIdx: number, argIdx: number) {
+		const next = [...personaDraft.mcpServers];
+		next[srvIdx] = {
+			...next[srvIdx],
+			args: next[srvIdx].args.filter((_, i) => i !== argIdx)
+		};
+		personaDraft.mcpServers = next;
+	}
+
 	async function handleSavePersona(e: SubmitEvent) {
 		e.preventDefault();
+		if (!missionStore.canMutate || personaSaving) return;
 		const parsed = parsePersonaFormDraft(personaDraft);
 		if (!parsed.ok) {
 			personaFormError = parsed.error;
 			return;
 		}
+		const instanceToken = modalInstanceId;
+		const mode = personaModalMode;
 		personaSaving = true;
 		personaFormError = null;
 		try {
 			const res =
-				personaModalMode === 'edit'
+				mode === 'edit'
 					? await missionStore.updatePersona(parsed.persona.id, parsed.persona)
 					: await missionStore.createPersona(parsed.persona);
+			if (instanceToken !== modalInstanceId) return;
 			if (res.ok) {
 				personaModalMode = null;
 			} else if (res.error) {
 				personaFormError = res.error;
 			}
 		} finally {
-			personaSaving = false;
+			if (instanceToken === modalInstanceId) {
+				personaSaving = false;
+			}
 		}
 	}
 
 	async function handleDeletePersona(id: string) {
-		deletingPersonaId = id;
+		if (!missionStore.canMutate || deletingPersonaIds.has(id)) return;
+		const nextStart = new Set(deletingPersonaIds);
+		nextStart.add(id);
+		deletingPersonaIds = nextStart;
 		try {
 			await missionStore.deletePersona(id);
 		} finally {
-			deletingPersonaId = null;
+			const nextEnd = new Set(deletingPersonaIds);
+			nextEnd.delete(id);
+			deletingPersonaIds = nextEnd;
 		}
 	}
 
 	async function handleMemorySearch(e: SubmitEvent) {
 		e.preventDefault();
-		memoryResults = await missionStore.searchMemory(memoryQuery);
+		const q = memoryQuery.trim();
+		if (!q) {
+			memoryResults = null;
+			submittedMemoryQuery = '';
+			memoryResultsSnapshotGen = -1;
+			return;
+		}
+		const seq = ++memorySearchSeq;
+		const gen = missionStore.snapshotGeneration;
+		const results = await missionStore.searchMemory(q);
+		if (seq !== memorySearchSeq || gen !== missionStore.snapshotGeneration) return;
+		submittedMemoryQuery = q;
+		memoryResultsSnapshotGen = gen;
+		memoryResults = results;
 	}
 
 	async function handleAcknowledgeAwareness(ev: MemoryAwarenessEvent) {
-		busyAwarenessId = ev.id;
+		if (!missionStore.canMutate || busyAwarenessIds.has(ev.id)) return;
+		const nextStart = new Set(busyAwarenessIds);
+		nextStart.add(ev.id);
+		busyAwarenessIds = nextStart;
 		try {
 			await missionStore.acknowledgeMemoryAwareness(ev.id);
 		} finally {
-			busyAwarenessId = null;
+			const nextEnd = new Set(busyAwarenessIds);
+			nextEnd.delete(ev.id);
+			busyAwarenessIds = nextEnd;
 		}
 	}
 
 	async function handleRevertAwareness(ev: MemoryAwarenessEvent) {
-		busyAwarenessId = ev.id;
+		if (!missionStore.canMutate || busyAwarenessIds.has(ev.id)) return;
+		const nextStart = new Set(busyAwarenessIds);
+		nextStart.add(ev.id);
+		busyAwarenessIds = nextStart;
 		try {
 			await missionStore.revertMemoryAwareness(ev.id);
 		} finally {
-			busyAwarenessId = null;
+			const nextEnd = new Set(busyAwarenessIds);
+			nextEnd.delete(ev.id);
+			busyAwarenessIds = nextEnd;
 		}
 	}
 
-	function governanceBadgeClass(tier: 'strict_pr' | 'approval_gate' | 'auto_with_awareness'): string {
+	function governanceBadgeClass(
+		tier: 'strict_pr' | 'approval_gate' | 'auto_with_awareness'
+	): string {
 		if (tier === 'strict_pr') return 'border-ctp-red/40 bg-ctp-red/15 text-ctp-status-red';
-		if (tier === 'approval_gate') return 'border-ctp-yellow/40 bg-ctp-yellow/15 text-ctp-status-yellow';
+		if (tier === 'approval_gate')
+			return 'border-ctp-yellow/40 bg-ctp-yellow/15 text-ctp-status-yellow';
 		return 'border-ctp-teal/40 bg-ctp-teal/15 text-ctp-teal';
 	}
 
@@ -209,8 +339,12 @@
 		};
 	}
 
-	function formatTransitions(transitions: Record<string, string | undefined>): Array<[string, string]> {
-		return Object.entries(transitions).filter((entry): entry is [string, string] => Boolean(entry[1]));
+	function formatTransitions(
+		transitions: Record<string, string | undefined>
+	): Array<[string, string]> {
+		return Object.entries(transitions).filter((entry): entry is [string, string] =>
+			Boolean(entry[1])
+		);
 	}
 </script>
 
@@ -221,14 +355,15 @@
 				Factory Hub — 6-Pillar Control Plane
 			</h1>
 			<p class="text-xs text-ctp-subtext0">
-				Personas, Workflow v2 Playbooks, Skills &amp; MCP Allowlists, 6-Dimension Memory &amp; Awareness Feed, Worker Nodes &amp; Plugins, and Run Telemetry.
+				Personas, Workflow v2 Playbooks, Skills &amp; MCP Declarations, 6-Dimension Memory &amp; Awareness Feed, Worker Nodes &amp; Plugins, and Run Telemetry.
 			</p>
 		</div>
 		{#if activeTab === 'personas'}
 			<button
 				type="button"
+				disabled={!missionStore.canMutate}
 				onclick={openCreatePersona}
-				class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3.5 py-2 text-xs font-semibold text-ctp-action-primary-text transition cursor-pointer"
+				class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3.5 py-2 text-xs font-semibold text-ctp-action-primary-text transition disabled:opacity-50 cursor-pointer"
 			>
 				+ New Persona
 			</button>
@@ -284,28 +419,41 @@
 	{#if activeTab === 'personas'}
 		<div class="grid md:grid-cols-2 gap-4">
 			{#each missionStore.snapshot.personas as p (p.id)}
+				{@const builtin = isBuiltinPersonaId(p.id)}
+				{@const deleting = deletingPersonaIds.has(p.id)}
 				<div class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-4 space-y-3 text-xs flex flex-col justify-between">
 					<div class="space-y-2.5">
 						<div class="flex items-start justify-between gap-2">
 							<div>
-								<div class="text-sm font-semibold text-ctp-text">{p.name}</div>
+								<div class="flex items-center gap-1.5">
+									<span class="text-sm font-semibold text-ctp-text">{p.name}</span>
+									{#if builtin}
+										<span class="rounded border border-ctp-surface1 bg-ctp-base px-1.5 py-0.2 font-mono text-[9px] uppercase text-ctp-subtext0">
+											built-in
+										</span>
+									{/if}
+								</div>
 								<div class="font-mono text-[11px] text-ctp-overlay1">{p.id}</div>
 							</div>
 							<div class="flex items-center gap-1.5">
 								<button
 									type="button"
+									disabled={!missionStore.canMutate}
 									onclick={() => openEditPersona(p)}
-									class="rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1 text-[11px] font-medium text-ctp-subtext1 hover:text-ctp-text hover:border-ctp-lavender/50 cursor-pointer"
+									class="rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1 text-[11px] font-medium text-ctp-subtext1 hover:text-ctp-text hover:border-ctp-lavender/50 disabled:opacity-50 cursor-pointer"
 								>
 									Edit
 								</button>
 								<button
 									type="button"
-									disabled={deletingPersonaId === p.id}
+									disabled={!missionStore.canMutate || builtin || deleting}
+									title={builtin
+										? 'Built-in workflow persona cannot be deleted'
+										: 'Delete custom persona'}
 									onclick={() => void handleDeletePersona(p.id)}
-									class="rounded border border-ctp-red/35 bg-ctp-red/10 px-2.5 py-1 text-[11px] font-medium text-ctp-status-red hover:bg-ctp-red/20 disabled:opacity-50 cursor-pointer"
+									class="rounded border border-ctp-red/35 bg-ctp-red/10 px-2.5 py-1 text-[11px] font-medium text-ctp-status-red hover:bg-ctp-red/20 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
 								>
-									{deletingPersonaId === p.id ? 'Deleting…' : 'Delete'}
+									{deleting ? 'Deleting…' : 'Delete'}
 								</button>
 							</div>
 						</div>
@@ -342,7 +490,7 @@
 							{/each}
 							{#if p.mcp_allowlist.servers.length === 0}
 								<span class="rounded border border-ctp-surface1 bg-ctp-base px-1.5 py-0.5 font-mono text-[10px] text-ctp-overlay1">
-									--no-mcp
+									mcp:none
 								</span>
 							{:else}
 								{#each p.mcp_allowlist.servers as srv}
@@ -385,7 +533,6 @@
 			{/if}
 
 			<div class="grid lg:grid-cols-[290px_1fr] gap-4 items-start">
-				<!-- Playbook selector list -->
 				<div class="space-y-2">
 					{#each effectiveWorkflows as wf (wf.id)}
 						{@const summary = summarizeWorkflowStages(wf)}
@@ -420,7 +567,6 @@
 					{/each}
 				</div>
 
-				<!-- Selected Playbook Detail & Stage Pipeline -->
 				{#if selectedWorkflow}
 					<div class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-5 space-y-4 text-xs">
 						<div class="flex flex-wrap items-start justify-between gap-3 border-b border-ctp-surface0 pb-3">
@@ -439,7 +585,6 @@
 							</div>
 						</div>
 
-						<!-- Delivery & Memory Governance Policy Strip -->
 						<div class="grid sm:grid-cols-2 xl:grid-cols-4 gap-2.5">
 							<div class="rounded-lg border border-ctp-surface0 bg-ctp-base p-2.5">
 								<div class="text-[10px] uppercase tracking-wider text-ctp-subtext0">Branch Strategy</div>
@@ -474,12 +619,11 @@
 									{Math.round(selectedWorkflow.memory_defaults.task_max_bytes / 1024)} KiB
 								</div>
 								<div class="text-[10px] text-ctp-subtext0 mt-0.5">
-									bounded per stage slice
+									{selectedWorkflow.memory_defaults.task_max_bytes.toLocaleString()} bytes per slice
 								</div>
 							</div>
 						</div>
 
-						<!-- Stage Pipeline -->
 						<div class="space-y-2.5">
 							<h3 class="text-[11px] font-semibold uppercase tracking-wider text-ctp-subtext0">
 								Declarative Stage Pipeline ({selectedWorkflow.stages.length} outer stages)
@@ -505,6 +649,11 @@
 												{#if stage.persona}
 													<span class="text-ctp-lavender">@{stage.persona}</span>
 												{/if}
+												{#if stage.sensor}
+													<span class="text-ctp-teal">
+														sensor:{stage.sensor.plugin} ({stage.sensor.poll_interval_secs}s)
+													</span>
+												{/if}
 												{#if stage.allow_plan_edit}
 													<span class="rounded border border-ctp-yellow/40 bg-ctp-yellow/10 px-1.5 py-0.5 text-ctp-status-yellow">
 														plan-edit
@@ -528,7 +677,6 @@
 											</div>
 										{/if}
 
-										<!-- Nested Change Loop Stages -->
 										{#if stage.stages.length > 0}
 											<div class="mt-2 pt-2 border-t border-ctp-surface0 space-y-1.5">
 												<div class="text-[10px] font-semibold uppercase tracking-wider text-ctp-teal">
@@ -547,6 +695,10 @@
 																<span>{child.id} · col:{child.board_column}</span>
 																{#if child.persona}
 																	<span class="text-ctp-lavender">@{child.persona}</span>
+																{:else if child.sensor}
+																	<span class="text-ctp-teal">
+																		{child.sensor.plugin} ({child.sensor.poll_interval_secs}s)
+																	</span>
 																{/if}
 															</div>
 														</div>
@@ -567,10 +719,9 @@
 			</div>
 		</div>
 
-	<!-- PILLAR 3: SKILLS, EXTENSIONS & 3-LAYER MCP ALLOWLIST -->
+	<!-- PILLAR 3: SKILLS, EXTENSIONS & PERSONA-LAYER MCP DECLARATIONS -->
 	{:else if activeTab === 'skills'}
 		<div class="space-y-5 text-xs">
-			<!-- Summary Strip -->
 			<div class="grid sm:grid-cols-3 gap-3">
 				<div class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-4">
 					<div class="text-[11px] uppercase tracking-wider text-ctp-subtext0">Registered Skills</div>
@@ -583,18 +734,17 @@
 					<div class="text-[11px] text-ctp-subtext0 mt-0.5">Structured bridge &amp; takeover hooks</div>
 				</div>
 				<div class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-4">
-					<div class="text-[11px] uppercase tracking-wider text-ctp-subtext0">Opt-In MCP Personas</div>
+					<div class="text-[11px] uppercase tracking-wider text-ctp-subtext0">Personas With MCP Additions</div>
 					<div class="text-2xl font-semibold text-ctp-text mt-1">
-						{skillsCatalog.mcpAudit.filter((r) => !r.defaultDisabled).length} / {skillsCatalog.mcpAudit.length}
+						{skillsCatalog.mcpAudit.filter((r) => r.hasPersonaAdditions).length} / {skillsCatalog.mcpAudit.length}
 					</div>
 					<div class="text-[11px] text-ctp-subtext0 mt-0.5">
-						Default <span class="font-mono">--no-mcp</span>; host mcp.json never inherited
+						Merged at launch with Global &amp; Project opt-in allowlists
 					</div>
 				</div>
 			</div>
 
 			<div class="grid md:grid-cols-2 gap-4">
-				<!-- Skills Inventory -->
 				<div class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-4 space-y-3">
 					<h2 class="text-xs font-semibold uppercase tracking-wider text-ctp-teal">
 						Skills Catalog ({skillsCatalog.skills.length})
@@ -624,7 +774,6 @@
 					{/if}
 				</div>
 
-				<!-- Extensions Inventory -->
 				<div class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-4 space-y-3">
 					<h2 class="text-xs font-semibold uppercase tracking-wider text-ctp-lavender">
 						Extensions Catalog ({skillsCatalog.extensions.length})
@@ -655,15 +804,15 @@
 				</div>
 			</div>
 
-			<!-- 3-Layer MCP Allowlist Audit Matrix -->
+			<!-- Persona-Layer MCP Declaration Audit -->
 			<div class="rounded-xl border border-ctp-surface0 bg-ctp-mantle overflow-hidden">
 				<div class="px-4 py-3 border-b border-ctp-surface0 flex flex-wrap items-center justify-between gap-2">
 					<div>
 						<h2 class="text-xs font-semibold uppercase tracking-wider text-ctp-text">
-							3-Layer MCP Opt-In Allowlist Audit (Global → Project → Persona)
+							Persona-Layer MCP Opt-In Declarations
 						</h2>
 						<p class="text-[11px] text-ctp-subtext0">
-							Personal <span class="font-mono">~/.pi/agent/mcp.json</span> is never inherited silently; secret env vars pass by name only.
+							Shows persona-level MCP additions only; effective launch policy merges Global → Project → Persona (personal <span class="font-mono">~/.pi/agent/mcp.json</span> is never inherited, and env vars pass by name only).
 						</p>
 					</div>
 				</div>
@@ -671,8 +820,8 @@
 					<thead class="border-b border-ctp-surface0 text-[11px] uppercase tracking-wider text-ctp-subtext0">
 						<tr>
 							<th class="px-4 py-2.5">Persona</th>
-							<th class="px-4 py-2.5">Policy</th>
-							<th class="px-4 py-2.5">Allowed Servers &amp; Env Passthrough</th>
+							<th class="px-4 py-2.5">Persona Additions</th>
+							<th class="px-4 py-2.5">Declared Servers &amp; Env Passthrough</th>
 						</tr>
 					</thead>
 					<tbody class="divide-y divide-ctp-surface0">
@@ -683,19 +832,19 @@
 									<div class="font-mono text-[10px] text-ctp-overlay1">{row.personaId}</div>
 								</td>
 								<td class="px-4 py-2.5">
-									{#if row.defaultDisabled}
+									{#if !row.hasPersonaAdditions}
 										<span class="rounded border border-ctp-surface1 bg-ctp-base px-2 py-0.5 font-mono text-[10px] text-ctp-subtext0">
-											--no-mcp (isolated)
+											no persona additions
 										</span>
 									{:else}
 										<span class="rounded border border-ctp-yellow/45 bg-ctp-yellow/15 px-2 py-0.5 font-mono text-[10px] text-ctp-status-yellow">
-											explicit opt-in ({row.servers.length})
+											+{row.servers.length} persona server{row.servers.length === 1 ? '' : 's'}
 										</span>
 									{/if}
 								</td>
 								<td class="px-4 py-2.5 font-mono text-[11px]">
 									{#if row.servers.length === 0}
-										<span class="text-ctp-overlay1">none</span>
+										<span class="text-ctp-overlay1">inherits global/project allowlist (or --no-mcp if empty)</span>
 									{:else}
 										<div class="space-y-1">
 											{#each row.servers as srv}
@@ -724,7 +873,7 @@
 	<!-- PILLAR 4: 6-DIMENSION ORTHOGONAL MEMORY & AWARENESS FEED -->
 	{:else if activeTab === 'memory'}
 		<div class="space-y-5">
-			<!-- Awareness Feed (Tier-3 Auto + Crash-Safe Git Journal) -->
+			<!-- Awareness Feed -->
 			<div class="space-y-2.5">
 				<div class="flex flex-wrap items-center justify-between gap-2">
 					<div class="flex items-center gap-2">
@@ -751,6 +900,7 @@
 						{#each missionStore.snapshot.memory_awareness_events as ev (ev.id)}
 							{@const pill = awarenessStatusPill(ev)}
 							{@const needsReview = isAwarenessUnacknowledged(ev)}
+							{@const busy = busyAwarenessIds.has(ev.id)}
 							<div
 								class="rounded-xl border p-4 text-xs space-y-2.5 {needsReview
 									? 'border-ctp-yellow/45 bg-ctp-mantle'
@@ -792,7 +942,7 @@
 										{#if ev.acknowledged_at_ms === null}
 											<button
 												type="button"
-												disabled={busyAwarenessId === ev.id}
+												disabled={!missionStore.canMutate || busy}
 												onclick={() => void handleAcknowledgeAwareness(ev)}
 												class="rounded bg-ctp-action-success hover:bg-ctp-action-success-hover px-3 py-1 text-xs font-semibold text-ctp-action-success-text disabled:opacity-50 cursor-pointer"
 											>
@@ -801,7 +951,7 @@
 										{/if}
 										<button
 											type="button"
-											disabled={busyAwarenessId === ev.id}
+											disabled={!missionStore.canMutate || busy}
 											onclick={() => void handleRevertAwareness(ev)}
 											class="rounded border border-ctp-red/40 bg-ctp-red/10 px-3 py-1 text-xs font-medium text-ctp-status-red hover:bg-ctp-red/20 disabled:opacity-50 cursor-pointer"
 										>
@@ -833,15 +983,17 @@
 								<div class="flex gap-2">
 									<button
 										type="button"
+										disabled={!missionStore.canMutate}
 										onclick={() => void missionStore.acceptMemoryProposal(mp.id)}
-										class="rounded bg-ctp-action-success hover:bg-ctp-action-success-hover px-3 py-1 text-xs font-semibold text-ctp-action-success-text cursor-pointer"
+										class="rounded bg-ctp-action-success hover:bg-ctp-action-success-hover px-3 py-1 text-xs font-semibold text-ctp-action-success-text disabled:opacity-50 cursor-pointer"
 									>
 										Accept &amp; Promote
 									</button>
 									<button
 										type="button"
+										disabled={!missionStore.canMutate}
 										onclick={() => void missionStore.rejectMemoryProposal(mp.id)}
-										class="rounded border border-ctp-surface1 px-3 py-1 text-xs text-ctp-subtext1 hover:bg-ctp-surface0 cursor-pointer"
+										class="rounded border border-ctp-surface1 px-3 py-1 text-xs text-ctp-subtext1 hover:bg-ctp-surface0 disabled:opacity-50 cursor-pointer"
 									>
 										Reject
 									</button>
@@ -877,7 +1029,6 @@
 					</div>
 				</div>
 
-				<!-- 6-Dimension Filter Pills -->
 				<div class="flex flex-wrap gap-1.5 text-[11px]">
 					<button
 						type="button"
@@ -911,7 +1062,10 @@
 						type="search"
 						bind:value={memoryQuery}
 						oninput={() => {
-							if (!memoryQuery.trim()) memoryResults = null;
+							if (memoryQuery.trim() !== submittedMemoryQuery) {
+								memoryResults = null;
+								submittedMemoryQuery = '';
+							}
 						}}
 						placeholder="Search all 6 Memory Dimensions (SQLite FTS5)..."
 						class="flex-1 rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-xs text-ctp-text placeholder:text-ctp-overlay0"
@@ -1043,7 +1197,6 @@
 	<!-- PILLAR 6: RUN TELEMETRY & COST ROLLUP -->
 	{:else}
 		<div class="space-y-4">
-			<!-- Aggregate KPI Strip -->
 			<div class="grid grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
 				<div class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-3.5">
 					<div class="text-[10px] uppercase tracking-wider text-ctp-subtext0">Total Cost</div>
@@ -1130,17 +1283,17 @@
 	{/if}
 </div>
 
-<!-- PERSONA CREATE / EDIT MODAL -->
-{#if personaModalMode !== null}
-	<div
-		class="fixed inset-0 z-50 bg-ctp-crust/80 backdrop-blur-xs flex items-center justify-center p-4"
-		role="dialog"
-		aria-modal="true"
-		aria-label={personaModalMode === 'edit' ? 'Edit Persona' : 'New Persona'}
-	>
+<!-- NATIVE MODAL <dialog> FOR PERSONA CREATE / EDIT (focus-trapped, Escape-safe, lossless MCP editor) -->
+<dialog
+	bind:this={personaDialogEl}
+	oncancel={handleDialogCancel}
+	aria-label={personaModalMode === 'edit' ? 'Edit Persona' : 'Create Persona'}
+	class="m-auto w-full max-w-2xl max-h-[90vh] rounded-xl border border-ctp-surface1 bg-ctp-mantle p-0 text-ctp-text shadow-xl backdrop:bg-ctp-crust/80 backdrop:backdrop-blur-xs"
+>
+	{#if personaModalMode !== null}
 		<form
 			onsubmit={handleSavePersona}
-			class="w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-xl border border-ctp-surface1 bg-ctp-mantle p-5 space-y-3.5 text-xs shadow-xl"
+			class="max-h-[90vh] overflow-y-auto p-5 space-y-3.5 text-xs"
 		>
 			<div class="flex items-center justify-between border-b border-ctp-surface0 pb-2.5">
 				<h2 class="text-sm font-semibold text-ctp-text">
@@ -1148,8 +1301,10 @@
 				</h2>
 				<button
 					type="button"
+					disabled={personaSaving}
 					onclick={closePersonaModal}
-					class="text-ctp-subtext0 hover:text-ctp-text cursor-pointer"
+					aria-label="Close modal"
+					class="text-ctp-subtext0 hover:text-ctp-text disabled:opacity-40 cursor-pointer"
 				>
 					✕
 				</button>
@@ -1163,11 +1318,11 @@
 
 			<div class="grid sm:grid-cols-2 gap-3">
 				<label class="space-y-1 block">
-					<span class="text-[11px] text-ctp-subtext0">Persona ID (slug)</span>
+					<span class="text-[11px] text-ctp-subtext0">Persona ID (letters, digits, _, -)</span>
 					<input
 						type="text"
 						required
-						disabled={personaModalMode === 'edit'}
+						disabled={personaModalMode === 'edit' || personaSaving}
 						bind:value={personaDraft.id}
 						placeholder="security-auditor"
 						class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-ctp-text disabled:opacity-60"
@@ -1178,6 +1333,7 @@
 					<input
 						type="text"
 						required
+						disabled={personaSaving}
 						bind:value={personaDraft.name}
 						placeholder="Security Auditor"
 						class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 text-ctp-text"
@@ -1190,6 +1346,7 @@
 				<input
 					type="text"
 					required
+					disabled={personaSaving}
 					bind:value={personaDraft.role}
 					placeholder="Audit auth boundaries, SSRF guards, and least-privilege policies"
 					class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 text-ctp-text"
@@ -1200,6 +1357,7 @@
 				<span class="text-[11px] text-ctp-subtext0">System Instructions</span>
 				<textarea
 					rows="3"
+					disabled={personaSaving}
 					bind:value={personaDraft.system_instructions}
 					placeholder="Concise instructions appended to the immutable stage bundle..."
 					class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 text-ctp-text"
@@ -1213,6 +1371,7 @@
 				<textarea
 					rows="3"
 					required
+					disabled={personaSaving}
 					bind:value={personaDraft.modelsText}
 					class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-ctp-text"
 				></textarea>
@@ -1222,10 +1381,11 @@
 				<label class="space-y-1 block">
 					<span class="text-[11px] text-ctp-subtext0">Transient Errors Before Failover (1–20)</span>
 					<input
-						type="number"
-						min="1"
-						max="20"
+						type="text"
+						inputmode="numeric"
+						pattern="[0-9]*"
 						required
+						disabled={personaSaving}
 						bind:value={personaDraft.max_transient_errors_before_failover}
 						class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-ctp-text"
 					/>
@@ -1234,6 +1394,8 @@
 					<span class="text-[11px] text-ctp-subtext0">Stage Budget Cap USD (blank = unlimited)</span>
 					<input
 						type="text"
+						inputmode="decimal"
+						disabled={personaSaving}
 						bind:value={personaDraft.stage_budget_cap_usd}
 						placeholder="2.50"
 						class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-ctp-text"
@@ -1246,6 +1408,7 @@
 					<span class="text-[11px] text-ctp-subtext0">Skills (comma-separated)</span>
 					<input
 						type="text"
+						disabled={personaSaving}
 						bind:value={personaDraft.skillsText}
 						placeholder="cross-arch-check, living-docs"
 						class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-ctp-text"
@@ -1255,6 +1418,7 @@
 					<span class="text-[11px] text-ctp-subtext0">Extensions (comma-separated)</span>
 					<input
 						type="text"
+						disabled={personaSaving}
 						bind:value={personaDraft.extensionsText}
 						placeholder="factory-bridge.ts"
 						class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-ctp-text"
@@ -1262,35 +1426,160 @@
 				</label>
 			</div>
 
-			<label class="space-y-1 block">
-				<span class="text-[11px] text-ctp-subtext0">
-					Opt-In MCP Allowlist (blank = <span class="font-mono">--no-mcp</span>; one per line:
-					<span class="font-mono">name|cmd|args|ENV1,ENV2</span> or <span class="font-mono">name|https://url|ENV1</span>)
-				</span>
-				<textarea
-					rows="2"
-					bind:value={personaDraft.mcpServersText}
-					placeholder="github-ro|npx|-y @factory/mcp-github-readonly|GITHUB_READONLY_TOKEN"
-					class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-ctp-text"
-				></textarea>
-			</label>
+			<!-- Lossless Structured MCP Server Editor -->
+			<div class="space-y-2 rounded-lg border border-ctp-surface0 bg-ctp-base p-3">
+				<div class="flex items-center justify-between gap-2">
+					<div>
+						<div class="text-[11px] font-semibold text-ctp-text">
+							Persona MCP Allowlist Additions ({personaDraft.mcpServers.length})
+						</div>
+						<div class="text-[10px] text-ctp-subtext0">
+							Each server uses either stdio command + exact arg list or an HTTP(S) URL.
+						</div>
+					</div>
+					<button
+						type="button"
+						disabled={personaSaving}
+						onclick={addMcpServerRow}
+						class="rounded border border-ctp-lavender/45 bg-ctp-lavender/12 px-2.5 py-1 text-[11px] font-medium text-ctp-lavender hover:bg-ctp-lavender/20 disabled:opacity-50 cursor-pointer"
+					>
+						+ Add MCP Server
+					</button>
+				</div>
+
+				{#each personaDraft.mcpServers as srv, srvIdx}
+					<div class="rounded-md border border-ctp-surface1 bg-ctp-mantle p-2.5 space-y-2">
+						<div class="grid sm:grid-cols-[1fr_140px_auto] gap-2 items-end">
+							<label class="space-y-1 block">
+								<span class="text-[10px] text-ctp-subtext0">Server Name</span>
+								<input
+									type="text"
+									required
+									disabled={personaSaving}
+									bind:value={srv.name}
+									placeholder="github-ro"
+									class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2 py-1 font-mono text-[11px] text-ctp-text"
+								/>
+							</label>
+							<label class="space-y-1 block">
+								<span class="text-[10px] text-ctp-subtext0">Transport</span>
+								<select
+									disabled={personaSaving}
+									bind:value={srv.transport}
+									class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2 py-1 font-mono text-[11px] text-ctp-text"
+								>
+									<option value="command">Command (stdio)</option>
+									<option value="url">HTTP(S) URL</option>
+								</select>
+							</label>
+							<button
+								type="button"
+								disabled={personaSaving}
+								onclick={() => removeMcpServerRow(srvIdx)}
+								class="rounded border border-ctp-red/35 bg-ctp-red/10 px-2 py-1 text-[11px] text-ctp-status-red hover:bg-ctp-red/20 cursor-pointer"
+							>
+								Remove
+							</button>
+						</div>
+
+						{#if srv.transport === 'command'}
+							<label class="space-y-1 block">
+								<span class="text-[10px] text-ctp-subtext0">Command</span>
+								<input
+									type="text"
+									required
+									disabled={personaSaving}
+									bind:value={srv.command}
+									placeholder="npx"
+									class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2 py-1 font-mono text-[11px] text-ctp-text"
+								/>
+							</label>
+							<div class="space-y-1">
+								<div class="flex items-center justify-between">
+									<span class="text-[10px] text-ctp-subtext0">
+										Arguments ({srv.args.length} — exact strings, spaces preserved)
+									</span>
+									<button
+										type="button"
+										disabled={personaSaving}
+										onclick={() => addMcpArg(srvIdx)}
+										class="rounded border border-ctp-surface1 bg-ctp-base px-2 py-0.5 text-[10px] text-ctp-subtext1 hover:text-ctp-text cursor-pointer"
+									>
+										+ Add Arg
+									</button>
+								</div>
+								{#each srv.args as _, argIdx}
+									<div class="flex gap-1.5">
+										<input
+											type="text"
+											disabled={personaSaving}
+											bind:value={srv.args[argIdx]}
+											placeholder="arg {argIdx + 1}"
+											class="flex-1 rounded border border-ctp-surface1 bg-ctp-base px-2 py-1 font-mono text-[11px] text-ctp-text"
+										/>
+										<button
+											type="button"
+											disabled={personaSaving}
+											onclick={() => removeMcpArg(srvIdx, argIdx)}
+											aria-label="Remove argument"
+											class="rounded border border-ctp-surface1 px-2 py-1 text-[10px] text-ctp-subtext0 hover:text-ctp-status-red cursor-pointer"
+										>
+											✕
+										</button>
+									</div>
+								{/each}
+							</div>
+						{:else}
+							<label class="space-y-1 block">
+								<span class="text-[10px] text-ctp-subtext0">HTTP(S) Endpoint URL</span>
+								<input
+									type="text"
+									required
+									disabled={personaSaving}
+									bind:value={srv.url}
+									placeholder="https://mcp.internal.local/readonly"
+									class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2 py-1 font-mono text-[11px] text-ctp-text"
+								/>
+							</label>
+						{/if}
+
+						<label class="space-y-1 block">
+							<span class="text-[10px] text-ctp-subtext0">
+								Env Var Names to Pass Through (comma-separated, names only)
+							</span>
+							<input
+								type="text"
+								disabled={personaSaving}
+								bind:value={srv.envPassthroughText}
+								placeholder="GITHUB_READONLY_TOKEN"
+								class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2 py-1 font-mono text-[11px] text-ctp-text"
+							/>
+						</label>
+					</div>
+				{/each}
+			</div>
 
 			<div class="flex justify-end gap-2 pt-2 border-t border-ctp-surface0">
 				<button
 					type="button"
+					disabled={personaSaving}
 					onclick={closePersonaModal}
-					class="rounded-md border border-ctp-surface1 px-3 py-1.5 text-ctp-subtext1 hover:bg-ctp-surface0 cursor-pointer"
+					class="rounded-md border border-ctp-surface1 px-3 py-1.5 text-ctp-subtext1 hover:bg-ctp-surface0 disabled:opacity-40 cursor-pointer"
 				>
 					Cancel
 				</button>
 				<button
 					type="submit"
-					disabled={personaSaving}
+					disabled={personaSaving || !missionStore.canMutate}
 					class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-4 py-1.5 font-semibold text-ctp-action-primary-text disabled:opacity-50 cursor-pointer"
 				>
-					{personaSaving ? 'Saving…' : personaModalMode === 'edit' ? 'Save Changes' : 'Create Persona'}
+					{personaSaving
+						? 'Saving…'
+						: personaModalMode === 'edit'
+							? 'Save Changes'
+							: 'Create Persona'}
 				</button>
 			</div>
 		</form>
-	</div>
-{/if}
+	{/if}
+</dialog>

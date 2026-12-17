@@ -28,6 +28,7 @@ pub struct EventLifecycleTransition {
 pub enum PersonaDeleteOutcome {
     Deleted,
     NotFound,
+    BuiltInProtected,
     InUse { attempt_count: usize },
 }
 
@@ -467,8 +468,12 @@ impl FactoryStore {
             .transpose()
     }
 
-    /// Atomically delete a persona only if it exists and is not referenced by any `stage_attempts`.
+    /// Atomically delete a persona only if it exists, is not a required built-in persona,
+    /// and is not referenced by any `stage_attempts`.
     pub fn delete_persona_if_unreferenced(&self, id: &str) -> StoreResult<PersonaDeleteOutcome> {
+        if is_builtin_persona_id(id) {
+            return Ok(PersonaDeleteOutcome::BuiltInProtected);
+        }
         let tx = self.begin_tx(TransactionBehavior::Immediate)?;
         let exists: i64 = tx.query_row(
             "SELECT COUNT(*) FROM personas WHERE id = ?1",
@@ -493,6 +498,36 @@ impl FactoryStore {
         tx.execute("DELETE FROM personas WHERE id = ?1", params![id])?;
         tx.commit()?;
         Ok(PersonaDeleteOutcome::Deleted)
+    }
+
+    fn verify_persona_exists_for_new_attempt(
+        &self,
+        attempt_id: &str,
+        persona_id: Option<&str>,
+    ) -> StoreResult<()> {
+        let Some(pid) = persona_id else {
+            return Ok(());
+        };
+        let attempt_exists: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM stage_attempts WHERE id = ?1",
+            params![attempt_id],
+            |row| row.get(0),
+        )?;
+        if attempt_exists > 0 {
+            return Ok(());
+        }
+        let persona_exists: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM personas WHERE id = ?1",
+            params![pid],
+            |row| row.get(0),
+        )?;
+        if persona_exists == 0 {
+            return Err(StoreError::NotFound {
+                entity: "persona",
+                id: pid.to_string(),
+            });
+        }
+        Ok(())
     }
 
     pub fn list_personas(&self) -> StoreResult<Vec<ResolvedPersona>> {
@@ -657,6 +692,7 @@ impl FactoryStore {
     /// Note: on conflict, `last_event_offset` is intentionally preserved — event checkpoints
     /// MUST only advance atomically alongside event persistence via `ingest_stage_events`.
     pub fn upsert_stage_attempt(&self, attempt: &StageAttempt) -> StoreResult<()> {
+        self.verify_persona_exists_for_new_attempt(&attempt.id, attempt.persona_id.as_deref())?;
         let offset = validate_safe_offset(attempt.last_event_offset)?;
         let mux_handle_json = attempt
             .mux_handle
@@ -1532,6 +1568,10 @@ impl FactoryStore {
                     run.updated_at_ms,
                 ],
             )?;
+            self.verify_persona_exists_for_new_attempt(
+                &initial_attempt.id,
+                initial_attempt.persona_id.as_deref(),
+            )?;
             let stage_kind = encode_enum(&initial_attempt.stage_kind)?;
             let board_column = encode_enum(&initial_attempt.board_column)?;
             tx.execute(
@@ -1706,6 +1746,10 @@ impl FactoryStore {
             )?;
             let stage_kind = encode_enum(&next_attempt.stage_kind)?;
             let board_column = encode_enum(&next_attempt.board_column)?;
+            self.verify_persona_exists_for_new_attempt(
+                &next_attempt.id,
+                next_attempt.persona_id.as_deref(),
+            )?;
             tx.execute(
                 "INSERT INTO stage_attempts (
                     id, run_id, change_id, stage_id, stage_kind, board_column, stage_label,
@@ -2026,6 +2070,7 @@ impl FactoryStore {
                 let queued_run = encode_enum(&RunStatus::Queued)?;
                 let active_req = encode_enum(&RequirementStatus::Active)?;
                 let stage_kind = encode_enum(&att.stage_kind)?;
+                self.verify_persona_exists_for_new_attempt(&att.id, att.persona_id.as_deref())?;
                 let board_column = encode_enum(&att.board_column)?;
                 tx.execute(
                     "INSERT INTO stage_attempts (
@@ -3923,6 +3968,24 @@ mod tests {
             started_at_ms: 31,
             ended_at_ms: None,
         };
+        reopened
+            .upsert_persona(&ResolvedPersona {
+                id: "careful-implementer".into(),
+                name: "Careful Implementer".into(),
+                role: "Implement".into(),
+                system_instructions: String::new(),
+                models: vec![ModelSpec {
+                    provider: "anthropic".into(),
+                    id: "claude-sonnet-4-6".into(),
+                    thinking: ThinkingLevel::High,
+                }],
+                max_transient_errors_before_failover: 2,
+                stage_budget_cap_usd: None,
+                skills: vec![],
+                extensions: vec![],
+                mcp_allowlist: McpAllowlist::default(),
+            })
+            .unwrap();
         reopened
             .consume_stage_gate_and_transition("run-leg", "gate-leg-1", Some(&next_impl), 31)
             .expect("preserved M1a StageApproval gate must advance workflow cleanly after Migration 0004");

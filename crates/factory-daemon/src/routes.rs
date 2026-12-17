@@ -1,6 +1,7 @@
 use std::path::Path as StdPath;
 use std::sync::Arc;
 
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::header;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -1179,6 +1180,58 @@ async fn get_workflows() -> Json<WorkflowCatalogResponse> {
     })
 }
 
+fn is_valid_http_url(raw: &str) -> bool {
+    if raw.len() > 400 || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let rest = if let Some(r) = raw.strip_prefix("https://") {
+        r
+    } else if let Some(r) = raw.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let (host, port_opt) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some(end) = bracketed.find(']') else {
+            return false;
+        };
+        let ipv6_host = &bracketed[..end];
+        let after = &bracketed[end + 1..];
+        let port = if after.is_empty() {
+            None
+        } else if let Some(p) = after.strip_prefix(':') {
+            Some(p)
+        } else {
+            return false;
+        };
+        (ipv6_host, port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+    if host.is_empty()
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+    {
+        return false;
+    }
+    if host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return false;
+    }
+    if let Some(p) = port_opt
+        && (p.is_empty() || p.parse::<u16>().ok().filter(|&n| n > 0).is_none())
+    {
+        return false;
+    }
+    true
+}
+
 fn validate_and_normalize_persona(mut persona: ResolvedPersona) -> ApiResult<ResolvedPersona> {
     persona.id = persona.id.trim().to_string();
     validate_safe_id(&persona.id, "persona.id")?;
@@ -1262,9 +1315,11 @@ fn validate_and_normalize_persona(mut persona: ResolvedPersona) -> ApiResult<Res
                         "{field} entries must be 1..=120 non-control characters"
                     )));
                 }
-                if forbid_paths && (v.contains('/') || v.contains('\\') || v.contains("..")) {
+                if forbid_paths
+                    && (v == "." || v.contains('/') || v.contains('\\') || v.contains(".."))
+                {
                     return Err(ApiError::BadRequest(format!(
-                        "{field} entry `{v}` must not contain path separators or `..`"
+                        "{field} entry `{v}` must not be `.` or contain path separators or `..`"
                     )));
                 }
                 if !normalized.iter().any(|existing| existing == v) {
@@ -1309,29 +1364,41 @@ fn validate_and_normalize_persona(mut persona: ResolvedPersona) -> ApiResult<Res
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
-        if srv.command.is_none() && srv.url.is_none() {
-            return Err(ApiError::BadRequest(format!(
-                "MCP server `{}` must specify either `command` or `url`",
-                srv.name
-            )));
-        }
-        if let Some(cmd) = &srv.command
-            && (cmd.len() > 240 || cmd.chars().any(|c| c.is_control()))
-        {
-            return Err(ApiError::BadRequest(format!(
-                "MCP server `{}` command is invalid",
-                srv.name
-            )));
-        }
-        if let Some(url) = &srv.url
-            && (url.len() > 400
-                || url.chars().any(|c| c.is_control())
-                || !(url.starts_with("https://") || url.starts_with("http://")))
-        {
-            return Err(ApiError::BadRequest(format!(
-                "MCP server `{}` url must start with http:// or https://",
-                srv.name
-            )));
+        match (&srv.command, &srv.url) {
+            (None, None) => {
+                return Err(ApiError::BadRequest(format!(
+                    "MCP server `{}` must specify either `command` or `url`",
+                    srv.name
+                )));
+            }
+            (Some(_), Some(_)) => {
+                return Err(ApiError::BadRequest(format!(
+                    "MCP server `{}` cannot specify both `command` and `url`",
+                    srv.name
+                )));
+            }
+            (Some(cmd), None) => {
+                if cmd.len() > 240 || cmd.chars().any(|c| c.is_control()) {
+                    return Err(ApiError::BadRequest(format!(
+                        "MCP server `{}` command is invalid",
+                        srv.name
+                    )));
+                }
+            }
+            (None, Some(url)) => {
+                if !is_valid_http_url(url) {
+                    return Err(ApiError::BadRequest(format!(
+                        "MCP server `{}` url must be a valid http:// or https:// URL with a host",
+                        srv.name
+                    )));
+                }
+                if !srv.args.is_empty() {
+                    return Err(ApiError::BadRequest(format!(
+                        "MCP server `{}` cannot include command `args` when using `url` transport",
+                        srv.name
+                    )));
+                }
+            }
         }
         for arg in &mut srv.args {
             if arg.len() > 400 || arg.chars().any(|c| c.is_control()) {
@@ -1364,8 +1431,9 @@ fn validate_and_normalize_persona(mut persona: ResolvedPersona) -> ApiResult<Res
 
 async fn post_create_persona(
     State(state): State<Arc<AppState>>,
-    Json(payload): Json<ResolvedPersona>,
+    payload: Result<Json<ResolvedPersona>, JsonRejection>,
 ) -> ApiResult<Json<PersonaActionResponse>> {
+    let Json(payload) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
     let persona = validate_and_normalize_persona(payload)?;
     let inserted = {
         let store = state
@@ -1390,9 +1458,10 @@ async fn post_create_persona(
 async fn put_update_persona(
     State(state): State<Arc<AppState>>,
     Path(persona_id): Path<String>,
-    Json(payload): Json<ResolvedPersona>,
+    payload: Result<Json<ResolvedPersona>, JsonRejection>,
 ) -> ApiResult<Json<PersonaActionResponse>> {
     validate_safe_id(&persona_id, "persona_id")?;
+    let Json(payload) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
     let persona = validate_and_normalize_persona(payload)?;
     if persona.id != persona_id {
         return Err(ApiError::BadRequest(format!(
@@ -1443,6 +1512,9 @@ async fn delete_persona(
         PersonaDeleteOutcome::NotFound => {
             Err(ApiError::NotFound(format!("persona `{persona_id}`")))
         }
+        PersonaDeleteOutcome::BuiltInProtected => Err(ApiError::Conflict(format!(
+            "built-in persona `{persona_id}` is required by core workflows and cannot be deleted"
+        ))),
         PersonaDeleteOutcome::InUse { attempt_count } => Err(ApiError::Conflict(format!(
             "persona `{persona_id}` is referenced by {attempt_count} stage attempt(s) and cannot be deleted"
         ))),
@@ -1479,12 +1551,16 @@ async fn post_revert_memory_awareness(
     Path(event_id): Path<String>,
 ) -> ApiResult<Json<MemoryAwarenessActionResponse>> {
     validate_safe_id(&event_id, "event_id")?;
-    if state.demo_mode {
-        return Err(ApiError::BadRequest(
-            "Reverting Git memory awareness events is disabled in --demo mode.".into(),
-        ));
-    }
-    let event = state.revert_awareness_event_durable(&event_id).await?;
+    let event = if state.demo_mode {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store.mark_awareness_demo_reverted(&event_id, now_ms)?
+    } else {
+        state.revert_awareness_event_durable(&event_id).await?
+    };
     state.broadcast(DaemonSseEvent::StateUpdated {
         reason: "memory_awareness_reverted".into(),
         ts_ms: chrono::Utc::now().timestamp_millis(),

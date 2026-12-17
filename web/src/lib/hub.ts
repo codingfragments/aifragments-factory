@@ -1,10 +1,10 @@
 import type {
+	McpServerSpec,
 	MemoryAwarenessEvent,
 	MemoryDoc,
 	MemoryLayer,
 	MemorySourceKind,
 	ModelSpec,
-	McpServerSpec,
 	ResolvedPersona,
 	RunTelemetrySummary,
 	ThinkingLevel,
@@ -13,6 +13,25 @@ import type {
 } from './generated';
 
 export type GovernanceTier = 'strict_pr' | 'approval_gate' | 'auto_with_awareness';
+
+/**
+ * Mirrors `factory_domain::persona::BUILTIN_PERSONA_IDS`.
+ * Built-in personas are required by built-in workflows and cannot be deleted.
+ */
+export const BUILTIN_PERSONA_IDS: readonly string[] = [
+	'staff-explorer',
+	'staff-architect',
+	'careful-implementer',
+	'adversarial-reviewer',
+	'test-verifier',
+	'release-operator',
+	'merge-verifier',
+	'docs-curator'
+];
+
+export function isBuiltinPersonaId(id: string): boolean {
+	return BUILTIN_PERSONA_IDS.includes(id);
+}
 
 export interface MemoryDimensionMeta {
 	layer: MemoryLayer;
@@ -111,7 +130,7 @@ export interface CatalogCapabilityItem {
 export interface PersonaMcpAuditRow {
 	personaId: string;
 	personaName: string;
-	defaultDisabled: boolean;
+	hasPersonaAdditions: boolean;
 	servers: McpServerSpec[];
 }
 
@@ -160,7 +179,7 @@ export function buildSkillsExtensionsCatalog(
 		mcpAudit.push({
 			personaId: persona.id,
 			personaName: persona.name,
-			defaultDisabled: persona.mcp_allowlist.servers.length === 0,
+			hasPersonaAdditions: persona.mcp_allowlist.servers.length > 0,
 			servers: persona.mcp_allowlist.servers
 		});
 	}
@@ -245,6 +264,18 @@ export function summarizeWorkflowStages(spec: WorkflowSpecV2): WorkflowStageSumm
 	return { outerCount, changeLoopCount, humanGateCount, waitSensorCount };
 }
 
+/**
+ * Lossless structured MCP server draft preserving whitespace, pipes, and empty string arguments.
+ */
+export interface McpServerDraft {
+	name: string;
+	transport: 'command' | 'url';
+	command: string;
+	args: string[];
+	url: string;
+	envPassthroughText: string;
+}
+
 export interface PersonaFormDraft {
 	id: string;
 	name: string;
@@ -252,12 +283,12 @@ export interface PersonaFormDraft {
 	system_instructions: string;
 	/** One model per line in `provider/model-id:thinking` format (thinking optional, defaults to `medium`). */
 	modelsText: string;
-	max_transient_errors_before_failover: string;
+	/** String or numeric value (coerced safely so numeric input bindings can never throw). */
+	max_transient_errors_before_failover: string | number;
 	stage_budget_cap_usd: string;
 	skillsText: string;
 	extensionsText: string;
-	/** Optional MCP server specs, one per line: `name|command|arg1 arg2|ENV1,ENV2` or `name|https://url|ENV1,ENV2`. */
-	mcpServersText: string;
+	mcpServers: McpServerDraft[];
 }
 
 const VALID_THINKING: readonly ThinkingLevel[] = [
@@ -269,6 +300,83 @@ const VALID_THINKING: readonly ThinkingLevel[] = [
 	'xhigh',
 	'max'
 ];
+
+const utf8Encoder = new TextEncoder();
+
+export function utf8ByteLength(value: string): number {
+	return utf8Encoder.encode(value).length;
+}
+
+function hasControlChars(value: string): boolean {
+	for (let i = 0; i < value.length; i += 1) {
+		const code = value.charCodeAt(i);
+		if (code < 0x20 || code === 0x7f) return true;
+	}
+	return false;
+}
+
+/**
+ * Mirrors backend `is_valid_http_url`: strict http(s) URL with non-empty host, no userinfo,
+ * no whitespace/control chars, valid optional port, and <= 400 UTF-8 bytes.
+ */
+export function isValidHttpUrl(raw: string): boolean {
+	if (utf8ByteLength(raw) > 400 || /\s/.test(raw) || hasControlChars(raw)) {
+		return false;
+	}
+	let rest: string;
+	if (raw.startsWith('https://')) {
+		rest = raw.slice('https://'.length);
+	} else if (raw.startsWith('http://')) {
+		rest = raw.slice('http://'.length);
+	} else {
+		return false;
+	}
+	const authority = rest.split(/[/?#]/, 1)[0] ?? '';
+	if (!authority || authority.includes('@')) {
+		return false;
+	}
+	let host = authority;
+	let portStr: string | null = null;
+	if (authority.startsWith('[')) {
+		const end = authority.indexOf(']');
+		if (end === -1) return false;
+		host = authority.slice(1, end);
+		const after = authority.slice(end + 1);
+		if (after.length > 0) {
+			if (!after.startsWith(':')) return false;
+			portStr = after.slice(1);
+		}
+	} else {
+		const colonIdx = authority.lastIndexOf(':');
+		if (colonIdx !== -1) {
+			host = authority.slice(0, colonIdx);
+			portStr = authority.slice(colonIdx + 1);
+		}
+	}
+	if (!host || !/^[A-Za-z0-9.:-]+$/.test(host)) {
+		return false;
+	}
+	if (host.startsWith('.') || host.endsWith('.') || host.includes('..')) {
+		return false;
+	}
+	if (portStr !== null) {
+		if (!/^\d+$/.test(portStr)) return false;
+		const port = Number(portStr);
+		if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+	}
+	return true;
+}
+
+export function emptyMcpServerDraft(): McpServerDraft {
+	return {
+		name: '',
+		transport: 'command',
+		command: '',
+		args: [],
+		url: '',
+		envPassthroughText: ''
+	};
+}
 
 export function personaToFormDraft(persona: ResolvedPersona): PersonaFormDraft {
 	return {
@@ -282,15 +390,14 @@ export function personaToFormDraft(persona: ResolvedPersona): PersonaFormDraft {
 			persona.stage_budget_cap_usd !== null ? String(persona.stage_budget_cap_usd) : '',
 		skillsText: persona.skills.join(', '),
 		extensionsText: persona.extensions.join(', '),
-		mcpServersText: persona.mcp_allowlist.servers
-			.map((s) => {
-				const envs = s.env_passthrough.join(',');
-				if (s.url) {
-					return `${s.name}|${s.url}|${envs}`;
-				}
-				return `${s.name}|${s.command ?? ''}|${s.args.join(' ')}|${envs}`;
-			})
-			.join('\n')
+		mcpServers: persona.mcp_allowlist.servers.map((s) => ({
+			name: s.name,
+			transport: s.url && !s.command ? 'url' : 'command',
+			command: s.command ?? '',
+			args: [...s.args],
+			url: s.url ?? '',
+			envPassthroughText: s.env_passthrough.join(', ')
+		}))
 	};
 }
 
@@ -305,32 +412,38 @@ export function emptyPersonaFormDraft(): PersonaFormDraft {
 		stage_budget_cap_usd: '2.50',
 		skillsText: '',
 		extensionsText: 'factory-bridge.ts',
-		mcpServersText: ''
+		mcpServers: []
 	};
 }
 
 export function parsePersonaFormDraft(
 	draft: PersonaFormDraft
 ): { ok: true; persona: ResolvedPersona } | { ok: false; error: string } {
-	const id = draft.id.trim();
-	if (!id || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(id)) {
+	// Matches backend `validate_safe_id`: `[A-Za-z0-9_-]{1,128}` (no dots).
+	const id = String(draft.id ?? '').trim();
+	if (!id || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) {
 		return {
 			ok: false,
-			error: 'Persona ID must be 1–80 slug characters (letters, digits, ., _, -).'
+			error: 'Persona ID must be 1–128 characters using only letters, digits, `_`, or `-`.'
 		};
 	}
 
-	const name = draft.name.trim();
-	if (!name || name.length > 120) {
-		return { ok: false, error: 'Display name is required (1–120 characters).' };
+	const name = String(draft.name ?? '').trim();
+	if (!name || utf8ByteLength(name) > 120) {
+		return { ok: false, error: 'Display name is required (1–120 UTF-8 bytes).' };
 	}
 
-	const role = draft.role.trim();
-	if (!role || role.length > 400) {
-		return { ok: false, error: 'Role summary is required (1–400 characters).' };
+	const role = String(draft.role ?? '').trim();
+	if (!role || utf8ByteLength(role) > 400) {
+		return { ok: false, error: 'Role summary is required (1–400 UTF-8 bytes).' };
 	}
 
-	const modelLines = draft.modelsText
+	const systemInstructions = String(draft.system_instructions ?? '').trim();
+	if (utf8ByteLength(systemInstructions) > 16_000) {
+		return { ok: false, error: 'System instructions exceed 16,000 UTF-8 bytes.' };
+	}
+
+	const modelLines = String(draft.modelsText ?? '')
 		.split('\n')
 		.map((l) => l.trim())
 		.filter(Boolean);
@@ -356,7 +469,10 @@ export function parsePersonaFormDraft(
 		let modelId = rest;
 		let thinking: ThinkingLevel = 'medium';
 		if (colonIdx > 0) {
-			const candidate = rest.slice(colonIdx + 1).trim().toLowerCase() as ThinkingLevel;
+			const candidate = rest
+				.slice(colonIdx + 1)
+				.trim()
+				.toLowerCase() as ThinkingLevel;
 			if (!VALID_THINKING.includes(candidate)) {
 				return {
 					ok: false,
@@ -366,37 +482,67 @@ export function parsePersonaFormDraft(
 			modelId = rest.slice(0, colonIdx).trim();
 			thinking = candidate;
 		}
-		if (!provider || !modelId || /\s/.test(provider) || /\s/.test(modelId)) {
+		if (
+			!provider ||
+			utf8ByteLength(provider) > 80 ||
+			/\s/.test(provider) ||
+			hasControlChars(provider)
+		) {
 			return {
 				ok: false,
-				error: `Model entry "${line}" cannot contain whitespace in provider or model id.`
+				error: `Model provider "${provider}" must be 1–80 UTF-8 bytes without whitespace or control chars.`
+			};
+		}
+		if (
+			!modelId ||
+			utf8ByteLength(modelId) > 120 ||
+			/\s/.test(modelId) ||
+			hasControlChars(modelId)
+		) {
+			return {
+				ok: false,
+				error: `Model ID "${modelId}" must be 1–120 UTF-8 bytes without whitespace or control chars.`
 			};
 		}
 		models.push({ provider, id: modelId, thinking });
 	}
 
-	const failoverNum = Number(draft.max_transient_errors_before_failover.trim());
+	const failoverRaw = String(draft.max_transient_errors_before_failover ?? '').trim();
+	const failoverNum = /^\d+$/.test(failoverRaw) ? Number(failoverRaw) : NaN;
 	if (!Number.isInteger(failoverNum) || failoverNum < 1 || failoverNum > 20) {
 		return { ok: false, error: 'Failover threshold must be an integer between 1 and 20.' };
 	}
 
 	let budgetCap: number | null = null;
-	if (draft.stage_budget_cap_usd.trim() !== '') {
-		const parsed = Number(draft.stage_budget_cap_usd.trim());
+	const budgetRaw = String(draft.stage_budget_cap_usd ?? '').trim();
+	if (budgetRaw !== '') {
+		const parsed = Number(budgetRaw);
 		if (!Number.isFinite(parsed) || parsed < 0) {
 			return { ok: false, error: 'Stage budget cap must be a non-negative number (or blank).' };
 		}
 		budgetCap = parsed;
 	}
 
-	const parseCsvTokens = (raw: string, label: string): { ok: true; values: string[] } | { ok: false; error: string } => {
+	const parseCsvTokens = (
+		raw: string,
+		label: string
+	): { ok: true; values: string[] } | { ok: false; error: string } => {
 		const seen = new Set<string>();
 		const out: string[] = [];
-		for (const part of raw.split(',')) {
+		for (const part of String(raw ?? '').split(',')) {
 			const v = part.trim();
 			if (!v) continue;
-			if (v.includes('/') || v.includes('\\') || v.includes('..')) {
-				return { ok: false, error: `${label} entry "${v}" cannot contain path separators or "..".` };
+			if (utf8ByteLength(v) > 120 || hasControlChars(v)) {
+				return {
+					ok: false,
+					error: `${label} entry "${v}" must be 1–120 UTF-8 bytes without control characters.`
+				};
+			}
+			if (v === '.' || v.includes('/') || v.includes('\\') || v.includes('..')) {
+				return {
+					ok: false,
+					error: `${label} entry "${v}" cannot be "." or contain path separators or "..".`
+				};
 			}
 			if (!seen.has(v)) {
 				seen.add(v);
@@ -413,47 +559,79 @@ export function parsePersonaFormDraft(
 
 	const servers: McpServerSpec[] = [];
 	const seenServerNames = new Set<string>();
-	const mcpLines = draft.mcpServersText
-		.split('\n')
-		.map((l) => l.trim())
-		.filter(Boolean);
-	for (const line of mcpLines) {
-		const parts = line.split('|').map((p) => p.trim());
-		const srvName = parts[0] ?? '';
-		const target = parts[1] ?? '';
-		if (!srvName || /\s/.test(srvName)) {
-			return { ok: false, error: `Invalid MCP server name in "${line}".` };
+	for (const srv of draft.mcpServers) {
+		const srvName = String(srv.name ?? '').trim();
+		if (
+			!srvName ||
+			utf8ByteLength(srvName) > 80 ||
+			/\s/.test(srvName) ||
+			hasControlChars(srvName)
+		) {
+			return {
+				ok: false,
+				error: `MCP server name "${srvName}" must be 1–80 UTF-8 bytes without whitespace or control chars.`
+			};
 		}
 		if (seenServerNames.has(srvName)) {
 			return { ok: false, error: `Duplicate MCP server name "${srvName}".` };
 		}
 		seenServerNames.add(srvName);
-		if (!target) {
-			return {
-				ok: false,
-				error: `MCP server "${srvName}" requires a command or http(s) URL after "|".`
-			};
-		}
-		const isUrl = target.startsWith('https://') || target.startsWith('http://');
-		const args = isUrl ? [] : (parts[2] ?? '').split(/\s+/).filter(Boolean);
-		const envField = isUrl ? (parts[2] ?? '') : (parts[3] ?? '');
-		const envPassthrough = envField
-			.split(',')
-			.map((e) => e.trim())
-			.filter(Boolean);
-		for (const envVar of envPassthrough) {
-			if (!/^[A-Za-z0-9_]+$/.test(envVar)) {
+
+		let command: string | null = null;
+		let url: string | null = null;
+		let args: string[] = [];
+
+		if (srv.transport === 'url') {
+			const u = String(srv.url ?? '').trim();
+			if (!isValidHttpUrl(u)) {
 				return {
 					ok: false,
-					error: `MCP server "${srvName}" env_passthrough "${envVar}" must be an env var name (A-Z, 0-9, _).`
+					error: `MCP server "${srvName}" URL must be a valid http:// or https:// URL with a host.`
 				};
 			}
+			url = u;
+		} else {
+			const cmd = String(srv.command ?? '').trim();
+			if (!cmd || utf8ByteLength(cmd) > 240 || hasControlChars(cmd)) {
+				return {
+					ok: false,
+					error: `MCP server "${srvName}" command must be 1–240 UTF-8 bytes without control chars.`
+				};
+			}
+			for (const arg of srv.args) {
+				if (utf8ByteLength(arg) > 400 || hasControlChars(arg)) {
+					return {
+						ok: false,
+						error: `MCP server "${srvName}" contains an arg exceeding 400 UTF-8 bytes or containing control chars.`
+					};
+				}
+			}
+			command = cmd;
+			args = [...srv.args];
 		}
+
+		const envPassthrough: string[] = [];
+		const seenEnvs = new Set<string>();
+		for (const rawEnv of String(srv.envPassthroughText ?? '').split(',')) {
+			const envVar = rawEnv.trim();
+			if (!envVar) continue;
+			if (utf8ByteLength(envVar) > 120 || !/^[A-Za-z0-9_]+$/.test(envVar)) {
+				return {
+					ok: false,
+					error: `MCP server "${srvName}" env_passthrough "${envVar}" must be 1–120 ASCII alphanumeric/_ characters.`
+				};
+			}
+			if (!seenEnvs.has(envVar)) {
+				seenEnvs.add(envVar);
+				envPassthrough.push(envVar);
+			}
+		}
+
 		servers.push({
 			name: srvName,
-			command: isUrl ? null : target,
+			command,
 			args,
-			url: isUrl ? target : null,
+			url,
 			env_passthrough: envPassthrough
 		});
 	}
@@ -464,7 +642,7 @@ export function parsePersonaFormDraft(
 			id,
 			name,
 			role,
-			system_instructions: draft.system_instructions.trim(),
+			system_instructions: systemInstructions,
 			models,
 			max_transient_errors_before_failover: failoverNum,
 			stage_budget_cap_usd: budgetCap,
