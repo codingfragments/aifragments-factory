@@ -139,12 +139,14 @@ function makeEdgePath(from: DagNode, to: DagNode, kind: DagEdgeKind): {
 	}
 
 	if (kind === 'stack_dep' || kind === 'depends_on') {
-		// Vertical/diagonal dependency connector from parent Change bottom to child Change top
+		// P1 #2: Direction-aware vertical attachment so BOTH downward AND upward (reversed declaration
+		// order) dependency paths stay strictly outside node rectangles with visible arrowheads!
 		const offsetFrac = kind === 'stack_dep' ? 0.25 : 0.65;
 		const sx = from.x + from.width * offsetFrac;
-		const sy = from.y + from.height;
 		const tx = to.x + to.width * offsetFrac;
-		const ty = to.y;
+		const upward = from.y > to.y;
+		const sy = upward ? from.y : from.y + from.height;
+		const ty = upward ? to.y + to.height : to.y;
 		const midY = (sy + ty) / 2;
 		return {
 			path: `M ${sx} ${sy} C ${sx} ${midY}, ${tx} ${midY}, ${tx} ${ty}`,
@@ -359,9 +361,25 @@ export function buildRunTaskDag(
 	}
 
 	// --- Plans & Change Swimlanes (RFC-004 §3.1) ---
+	// P1 #3: Associate each Plan with the chronologically preceding outer attempt (`started_at_ms <=
+	// plan.approved_at_ms ?? plan.created_at_ms`) so a later v2 replan sign-off NEVER activates Plan v1!
 	let maxChangeRightCol = outerCol;
 	let prevPlanNodeId: string | null = null;
+	let prevPlanCutoffMs = Number.NEGATIVE_INFINITY;
 	const activeChangeLastNodeIds: string[] = [];
+
+	const findPlanActivator = (plan: Plan, minAfterMs: number): string | null => {
+		const cutoff = plan.approved_at_ms ?? plan.created_at_ms;
+		let best: StageAttempt | null = null;
+		for (const att of preOuter) {
+			if (att.started_at_ms > minAfterMs && att.started_at_ms <= cutoff) {
+				if (!best || att.started_at_ms >= best.started_at_ms) {
+					best = att;
+				}
+			}
+		}
+		return best ? `att:${best.id}` : null;
+	};
 
 	for (const plan of visiblePlans) {
 		const isSuperseded = plan.status === 'superseded';
@@ -380,7 +398,11 @@ export function buildRunTaskDag(
 		nextLaneY += LANE_H + LANE_GAP;
 
 		const planNodeId = `plan:${plan.id}`;
-		const planCol = Math.max(1, outerCol - 1);
+		const activatorId = findPlanActivator(plan, prevPlanCutoffMs);
+		const activatorNode = activatorId ? nodeById.get(activatorId) : undefined;
+		const planCol = activatorNode
+			? Math.max(1, Math.round((activatorNode.x - PAD_LEFT) / COL_STEP))
+			: Math.max(1, outerCol - 1);
 		pushNode({
 			id: planNodeId,
 			kind: 'plan',
@@ -406,10 +428,14 @@ export function buildRunTaskDag(
 
 		if (prevPlanNodeId) {
 			pushEdge(prevPlanNodeId, planNodeId, 'replan', `replan v${plan.version}`);
+			if (activatorId) {
+				pushEdge(activatorId, planNodeId, 'contains', 'activates');
+			}
 		} else {
-			pushEdge(prevOuterNodeId, planNodeId, 'contains', 'activates');
+			pushEdge(activatorId ?? rootId, planNodeId, 'contains', 'activates');
 		}
 		prevPlanNodeId = planNodeId;
+		prevPlanCutoffMs = plan.approved_at_ms ?? plan.created_at_ms;
 
 		// P1 #3: Pass 1 — materialize ALL Change nodes & their attempts first so forward/reversed
 		// declaration order NEVER drops a valid dependency edge!

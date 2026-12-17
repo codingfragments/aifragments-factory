@@ -120,6 +120,7 @@ export class FactoryMissionStore {
 		// P1-7: Clear static fixture telemetry immediately so demo events never contaminate live backend history.
 		this.runEvents = {};
 		this.artifactContents = {};
+		this.workflows = [];
 		this.workflowsLoaded = false;
 		this.workflowsError = null;
 		try {

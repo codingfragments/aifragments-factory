@@ -36,11 +36,14 @@
 	const selectedWorkflowSpec = $derived(
 		missionStore.workflows.find((w) => w.id === selectedWorkflowId)
 	);
-	// P1 #1: Never silently fall back to default-sdlc-v1 when a v2 playbook is selected!
+	// P1 #1: Require fresh, error-free live catalog load (`workflowsLoaded && !workflowsError`)
+	// before submitting any v2 playbook so reconnect failures never send a stale specification!
 	const selectedWorkflowReady = $derived(
 		selectedWorkflowId === 'default-sdlc-v1' ||
 			missionStore.staticMode ||
-			Boolean(selectedWorkflowSpec && selectedWorkflowSpec.stages.length > 0)
+			(missionStore.workflowsLoaded &&
+				!missionStore.workflowsError &&
+				Boolean(selectedWorkflowSpec && selectedWorkflowSpec.stages.length > 0))
 	);
 
 	function openNewRequirementModal() {

@@ -1245,6 +1245,12 @@ fn demo_artifact_content(artifact_id: &str, name: &str) -> String {
         "art-atlas-docs" => {
             "# Living Documentation Diff\n\n- Updated `api/docs/checkout.md` with `Idempotency-Key` header specification.\n- Updated `sdk/readme.md` with automatic retry behavior.\n".into()
         }
+        "art-gw-merge-verify" => {
+            "# Merge Verifier Report (`ch-02-gateway-sdk`)\n\n- **Verdict:** `PASS` — zero semantic regressions vs `original.diff` + `parent-merge.diff`\n- **Verified Inputs (SHA-256 pinned):** `conflict-report.md`, `original.diff`, `parent-merge.diff`, `resolved.diff`\n- **Checks:** Preserved `IdempotencyKey` export, kept v2 retry jitter, and retained parent squash-merge error enum.\n".into()
+        }
+        "art-gw-web-review" => {
+            "# Review Summary (`ch-03-gateway-web`)\n\n- Stacked cleanly on `factory/gw-ch02-sdk-d4e5f6` (PR #102).\n- Playwright checkout happy path and accessible fallback banner verified.\n- Cross-Architecture check: `PASS` (zero boundary violations).\n".into()
+        }
         _ => format!("# Demo Artifact: {name}\n\nStatic preview content for `{artifact_id}`.\n"),
     }
 }

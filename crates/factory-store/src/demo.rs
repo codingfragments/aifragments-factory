@@ -1116,7 +1116,7 @@ stages:
         implicit: false,
         status: PlanStatus::Active,
         summary: "3-change stacked gateway migration freezing merged API change".into(),
-        plan_yaml: "plan_version: 2\nsummary: 3-change stacked migration\nchanges:\n  - id: ch-01-gateway-api\n    title: API endpoints (merged)\n    target_repos: [repo-atlas-api]\n  - id: ch-02-gateway-sdk\n    title: Typed Gateway v2 SDK client\n    target_repos: [repo-atlas-sdk]\n    depends_on: [ch-01-gateway-api]\n  - id: ch-03-gateway-web\n    title: Checkout UI Gateway v2 wiring\n    target_repos: [repo-atlas-web]\n    depends_on: [ch-02-gateway-sdk]\n".into(),
+        plan_yaml: "plan_version: 2\nsummary: 3-change stacked migration\nchanges:\n  - id: ch-01-gateway-api\n    title: API endpoints (merged)\n    target_repos: [repo-atlas-api]\n  - id: ch-02-gateway-sdk\n    title: Typed Gateway v2 SDK client\n    target_repos: [repo-atlas-sdk]\n    depends_on: [ch-01-gateway-api]\n  - id: ch-03-gateway-web\n    title: Checkout UI Gateway v2 wiring & SDK export hook\n    target_repos: [repo-atlas-sdk, repo-atlas-web]\n    depends_on: [ch-02-gateway-sdk]\n".into(),
         delivery_override_json: None,
         created_at_ms: BASE_TS + 41_000,
         approved_at_ms: Some(BASE_TS + 42_000),

@@ -56,7 +56,7 @@ describe('Interactive Task-History DAG engine (M1b PR 1)', () => {
 		}
 	});
 
-	it('resolves reversed declaration order and deduplicates repeated dependencies (P1 #3)', () => {
+	it('resolves reversed declaration order with visible upward attachment geometry and deduplicates repeated dependencies (P1 #2 & P1 #3)', () => {
 		const snapshot = createStaticDemoSnapshot();
 		const planV2Changes = snapshot.changes.filter((c) => c.plan_id === 'plan-atlas-gw-v2');
 		// Declare dependent (`ch-03-gateway-web`) BEFORE prerequisite (`ch-02-gateway-sdk`) with duplicate deps!
@@ -72,6 +72,100 @@ describe('Interactive Task-History DAG engine (M1b PR 1)', () => {
 		expect(webDeps).toHaveLength(1);
 		expect(webDeps[0].fromId).toBe('change:ch-gw-v2-sdk');
 		expect(new Set(dag.edges.map((e) => e.id)).size).toBe(dag.edges.length);
+
+		// Upward dependency geometry: source is BELOW target, so path MUST start at source TOP (`from.y`)
+		// and terminate at target BOTTOM (`to.y + to.height`) so the arrowhead is never occluded!
+		const fromNode = dag.nodes.find((n) => n.id === 'change:ch-gw-v2-sdk')!;
+		const toNode = dag.nodes.find((n) => n.id === 'change:ch-gw-v2-web')!;
+		expect(fromNode.y).toBeGreaterThan(toNode.y);
+		expect(webDeps[0].path.startsWith(`M ${fromNode.x + fromNode.width * 0.65} ${fromNode.y} `)).toBe(true);
+		expect(webDeps[0].path.endsWith(` ${toNode.x + toNode.width * 0.65} ${toNode.y + toNode.height}`)).toBe(true);
+
+		// Downward dependency geometry: api (`ch-01`) -> sdk (`ch-02`) connects source BOTTOM to target TOP!
+		const apiNode = dag.nodes.find((n) => n.id === 'change:ch-gw-v2-api')!;
+		const apiToSdk = dag.edges.find(
+			(e) => e.kind === 'depends_on' && e.fromId === 'change:ch-gw-v2-api' && e.toId === 'change:ch-gw-v2-sdk'
+		)!;
+		expect(apiNode.y).toBeLessThan(fromNode.y);
+		expect(
+			apiToSdk.path.startsWith(`M ${apiNode.x + apiNode.width * 0.65} ${apiNode.y + apiNode.height} `)
+		).toBe(true);
+		expect(apiToSdk.path.endsWith(` ${fromNode.x + fromNode.width * 0.65} ${fromNode.y}`)).toBe(true);
+	});
+
+	it('associates each Plan activation edge with its chronologically preceding sign-off during replanning (P1 #3)', () => {
+		const snapshot = createStaticDemoSnapshot();
+		const base = 1_760_000_000_000;
+		// Add a second outer `plan` + `plan_signoff` cycle between Plan v1 (approved at BASE+35_000)
+		// and Plan v2 (approved at BASE+42_000)!
+		snapshot.stage_attempts.push(
+			{
+				id: 'att-gw-plan-2',
+				run_id: 'run-atlas-stacked-v2',
+				change_id: null,
+				stage_id: 'plan',
+				stage_kind: 'harness',
+				board_column: 'plan',
+				stage_label: 'Stacked Refactor Plan',
+				attempt_no: 2,
+				parent_attempt_id: 'att-gw-signoff-1',
+				transition_reason: 'auto_replan_v2',
+				node_id: 'local',
+				persona_id: 'staff-architect',
+				mux_handle: null,
+				last_event_offset: 900,
+				status: 'succeeded',
+				verdict: 'pass',
+				outcome_transition: 'pass',
+				started_at_ms: base + 40_500,
+				ended_at_ms: base + 41_000
+			},
+			{
+				id: 'att-gw-signoff-2',
+				run_id: 'run-atlas-stacked-v2',
+				change_id: null,
+				stage_id: 'plan_signoff',
+				stage_kind: 'human',
+				board_column: 'plan',
+				stage_label: 'Plan Sign-Off',
+				attempt_no: 2,
+				parent_attempt_id: 'att-gw-plan-2',
+				transition_reason: 'pass',
+				node_id: null,
+				persona_id: null,
+				mux_handle: null,
+				last_event_offset: 0,
+				status: 'succeeded',
+				verdict: 'pass',
+				outcome_transition: 'approve',
+				started_at_ms: base + 41_500,
+				ended_at_ms: base + 42_000
+			}
+		);
+
+		const dag = buildRunTaskDag(snapshot, 'run-atlas-stacked-v2', { showSupersededPlans: true })!;
+		// Plan v1 MUST be activated by signoff #1, NEVER by signoff #2!
+		expect(
+			dag.edges.some(
+				(e) => e.fromId === 'att:att-gw-signoff-1' && e.toId === 'plan:plan-atlas-gw-v1' && e.label === 'activates'
+			)
+		).toBe(true);
+		expect(
+			dag.edges.some(
+				(e) => e.fromId === 'att:att-gw-signoff-2' && e.toId === 'plan:plan-atlas-gw-v1'
+			)
+		).toBe(false);
+		// Plan v2 MUST be activated by signoff #2 AND linked from Plan v1 by `replan`!
+		expect(
+			dag.edges.some(
+				(e) => e.fromId === 'att:att-gw-signoff-2' && e.toId === 'plan:plan-atlas-gw-v2' && e.label === 'activates'
+			)
+		).toBe(true);
+		expect(
+			dag.edges.some(
+				(e) => e.fromId === 'plan:plan-atlas-gw-v1' && e.toId === 'plan:plan-atlas-gw-v2' && e.kind === 'replan'
+			)
+		).toBe(true);
 	});
 
 	it('places arbitrary declarative `all_merged` closing stages (e.g. `release_signoff`) after Changes with retry arcs (P1 #4)', () => {

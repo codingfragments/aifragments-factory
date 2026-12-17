@@ -436,7 +436,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				status: 'active',
 				summary: '3-change stacked gateway migration freezing merged API change',
 				plan_yaml:
-					'plan_version: 2\nsummary: 3-change stacked gateway migration freezing merged API change\nchanges:\n  - id: ch-01-gateway-api\n    title: Payment Gateway v2 API endpoints (merged)\n    target_repos: [repo-atlas-api]\n    depends_on: []\n  - id: ch-02-gateway-sdk\n    title: Typed Gateway v2 SDK client & retry adapter\n    target_repos: [repo-atlas-sdk]\n    depends_on: [ch-01-gateway-api]\n  - id: ch-03-gateway-web\n    title: Checkout UI Gateway v2 wiring & fallback banner\n    target_repos: [repo-atlas-web]\n    depends_on: [ch-02-gateway-sdk]\n',
+					'plan_version: 2\nsummary: 3-change stacked gateway migration freezing merged API change\nchanges:\n  - id: ch-01-gateway-api\n    title: Payment Gateway v2 API endpoints (merged)\n    target_repos: [repo-atlas-api]\n    depends_on: []\n  - id: ch-02-gateway-sdk\n    title: Typed Gateway v2 SDK client & retry adapter\n    target_repos: [repo-atlas-sdk]\n    depends_on: [ch-01-gateway-api]\n  - id: ch-03-gateway-web\n    title: Checkout UI Gateway v2 wiring & SDK export hook\n    target_repos: [repo-atlas-sdk, repo-atlas-web]\n    depends_on: [ch-02-gateway-sdk]\n',
 				delivery_override_json: null,
 				created_at_ms: BASE + 41_000,
 				approved_at_ms: BASE + 42_000
