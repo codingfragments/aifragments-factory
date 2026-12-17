@@ -6,13 +6,14 @@
 
 ## 1. Milestone Overview
 
-| Milestone | Objective | Strictly IN Scope | Explicitly Deferred |
-|---|---|---|---|
-| **M0: Walking Skeleton** | Prove the riskiest Rex + Pi + Coordinator seam end-to-end | Cargo workspace (`domain`, `store`, `transport[local+notify]`, `mux[rex]`, `harness[pi]`, `daemon`), `ts-rs` typegen, `factory-bridge.ts` v0 (events, steering, takeover lease, 1-strike settlement guard), single-stage run in local Rex pane, Rex focus switch, minimal SvelteKit shell with live SSE + **Static Demo Mode** + **Local Feedback Button** | Full 6-stage DAG, multi-repo worktrees, remote SSH, Herder, TUI |
-| **M1a: Single-Node Factory Loop** | Parallel multi-worktree SDLC runs with interactive gates | `factory-engine` configurable 6-stage DAG + `RequirementWorkspace` (1..N repo worktrees + PR sets), `factory-memory` Layers 0–2 + FTS5, live web `ask` / `brief` / `grill` gate UX, deterministic + advisory Cross-Arch & Living-Docs checks, Persona ordered model failover & budget cap + global/project/persona MCP allowlists, SvelteKit **Swimlane Kanban** + PR Gate UI | Task-History Graph, Ratatui TUI, full Hub editors, remote SSH |
-| **M1b: Full Dogfooding Cockpit** | Daily driver ready to build M2 in parallel | **Graph-Based Single-Task History View**, **Ratatui Native TUI Cockpit** (status, approvals, feedback hotkey, one-key Rex jump, demo mode), all 6 **Meaningful-Hint Hub Views** (Config/Personas, Skills/Extensions, Memory Promotion, Nodes, Plugins, Run Telemetry) | Multi-node SSH scheduling, cost/observability charts, multi-user auth/RBAC |
-| **M2: Zero-Inbound Multi-Node Fleet & Plugin SDK** | Scale across remote boxes & integrate external ecosystems | One-way SSH `NodeTransport` (OpenSSH ControlMaster + multiplexed per-host SSH watcher + `tar \| ssh` sync + `rex -S ssh://HOST`); `HerderAdapter` fallback; out-of-process JSON-RPC Plugin SDK; first optional plugins (GitHub/Linear + external Datadog Workspaces / `pup` CLI plugins outside core) | Multi-tenant hosted SaaS, enterprise SSO |
-| **M3: Multi-Harness, Cost Control & AI Observability** | Harden governance & multi-harness portability | Second harness adapter (Claude Code / Codex) + PTY fallback verification; advanced progress control & intervention playbooks; Session Insights (retroactive over M0+ SQLite event history); hard cost budgets & alerts; OTel + optional Datadog LLM Observability & Cost plugin | — |
+| Milestone | Status | Objective | Strictly IN Scope | Explicitly Deferred |
+|---|---|---|---|---|
+| **M0: Walking Skeleton** | **Done** (`e9c20ff`, `37680b4`) | Prove the riskiest Rex + Pi + Coordinator seam end-to-end | Cargo workspace (`domain`, `store`, `transport[local+notify]`, `mux[rex]`, `harness[pi]`, `daemon`), `ts-rs` typegen, `factory-bridge.ts` (events, steering, takeover lease, settlement guard), Catppuccin Macchiato/Latte SvelteKit shell + SSE + **Static Demo Mode** + **Local Feedback Button** + `factoryd` lifecycle CLI | Full DAG, multi-repo worktrees, remote SSH, Herder, TUI |
+| **M1a: Single-Node Factory Loop** | **Done** (`c5e8e19`) | Parallel multi-worktree SDLC runs with interactive gates | `factory-engine` 6-stage DAG + `RequirementWorkspace` (1..N repo worktrees + PR sets), `factory-memory` Layers 0–2 + FTS5, live web `ask`/`brief`/`grill` & `StageApproval` gates, deterministic + advisory Cross-Arch & Living-Docs checks, crash-safe reconciliation, SvelteKit **Swimlane Kanban** + Artifact/Cross-Arch viewer + 1-click Memory Promotion | Multi-Change Plans, zero-harness wait stages, DAG Graph, Ratatui TUI, full Hub editors |
+| **M1b-Pre: Workflow v2, Plans/Changes, PR Sensors & Orthogonal Memory** | **Next** ([RFC-004](rfcs/RFC-004-workflow-v2-plans-stacked-prs-orthogonal-memory.md)) | Land the generalized domain/engine/memory foundation **before** building M1b's UI/TUI so the cockpit is built once on the real model | First-class versioned `Plan` → 1..N `Change` entities (`sequential` + opt-in `dependency_dag`), `StageKind` (`harness` / `human` / `wait` / `change_loop`), semantic `board_column` + private stage labels, `ExternalEvent` API + zero-inbound scheduled `github_pr` poller, optional `release-operator` merge stage, `rebase_on_main` + opt-in squash-safe `stacked` PRs + `merge-verifier` Persona, 6-dimension Orthogonal Hybrid Memory (`in_repo_memory_paths` in Change PR) + 3-tier Governance & Awareness Feed | Multi-node SSH, Herder, outbound plugin SDK, multi-harness |
+| **M1b: Full Dogfooding Cockpit** | **Planned** (immediately after M1b-Pre) | Daily driver ready to build M2 in parallel | **Interactive Branching DAG Task-History Graph** (`Requirement -> Plan -> Changes -> StageAttempts`), **Full 6-Pillar Factory Hub** (Personas incl. `merge-verifier`, Workflow Catalog, Skills/Extensions, 6-Dimension Memory + Awareness Feed with 1-click Acknowledge/Edit/Revert, Nodes, Plugins, Run Telemetry), **Ratatui Native TUI Cockpit** (`crates/factory-tui`: status, approvals, feedback hotkey, one-key Rex jump, `--demo`) | Multi-node SSH scheduling, cost/observability charts, multi-user auth/RBAC |
+| **M2: Zero-Inbound Multi-Node Fleet & Plugin SDK** | Planned | Scale across remote boxes & integrate external ecosystems | One-way SSH `NodeTransport` (OpenSSH ControlMaster + multiplexed per-host SSH watcher + `tar \| ssh` sync + `rex -S ssh://HOST`); `HerderAdapter` fallback; out-of-process JSON-RPC Plugin SDK; optional GitHub Action / webhook push bridge + Linear + external Datadog Workspaces / `pup` CLI plugins outside core | Multi-tenant hosted SaaS, enterprise SSO |
+| **M3: Multi-Harness, Cost Control & AI Observability** | Planned | Harden governance & multi-harness portability | Second harness adapter (Claude Code / Codex) + PTY fallback verification; advanced progress control & intervention playbooks; Session Insights (retroactive over M0+ SQLite event history); hard cost budgets & alerts; OTel + optional Datadog LLM Observability & Cost plugin | — |
 
 ---
 
@@ -20,13 +21,13 @@
 
 Every future platform pillar must appear in M1 as a **real, working slice** backed by live schemas and data (no fake placeholders):
 
-- [ ] **Centralized Config & Personas:** Real YAML-backed Persona list/editor showing primary model, ordered fallback chain, budget cap, and stage assignment.
-- [ ] **Skills & Extensions Registry:** Real view of central `pi.dev` skills/extensions included in each stage's Execution Bundle.
-- [ ] **Multi-Layer Memory:** Live inspector for Layers 0–2 (Git Markdown indexed in SQLite FTS5) and Layer 3 (run artifacts) with a working promotion accept/reject action at the PR gate.
-- [ ] **Node & Multiplexer View:** First-class `local` node card displaying health, active worktrees, and live Rex session/window/block IDs — structurally identical to M2 remote SSH nodes.
-- [ ] **Plugin Registry:** Live list showing core built-in adapters (`local`, `rex`, `pi.dev`, `sqlite-ledger`) and their declared capabilities, ready for external M2 plugins.
-- [ ] **Telemetry & Cost Summary:** Per-run and per-stage duration, model failover log, retry count, and token/cost summary bar populated from real SQLite event records.
-- [ ] **Global Local Feedback & Static Demo Mode:** Persistent local feedback button across all Web/TUI views (stored in SQLite `feedback_items`) plus deterministic static/demo fixture mode (`factoryd --demo` / frontend fixtures) for learning, demos, and unit/E2E tests.
+- [x] **Global Local Feedback & Static Demo Mode (M0):** Persistent local feedback button across all Web views (stored in SQLite `feedback_items`) plus deterministic static/demo fixture mode (`factoryd --demo` / `?demo=1`). *(TUI hotkey arrives in M1b PR 3.)*
+- [x] **Multi-Layer Memory & FTS5 Promotions (M1a → expanded in M1b-Pre):** Live FTS5 search over Git-backed Markdown and atomic 1-click promotion at Gate 2 — expanding to the 6-dimension Orthogonal Hybrid Matrix + Awareness Feed in M1b-Pre & M1b PR 2.
+- [ ] **Centralized Config, Personas & Workflow Catalog (M1b PR 2):** Live Persona editor (primary model, ordered fallback chain, budget cap, opt-in MCP allowlist, `merge-verifier`) + Workflow Catalog viewer/selector.
+- [ ] **Skills & Extensions Registry (M1b PR 2):** Live inventory of central `pi.dev` skills/extensions included in each stage's Execution Bundle.
+- [ ] **Node & Multiplexer View (M1a read-only → M1b PR 2 full):** First-class `local` node card displaying health, active worktrees, and live Rex session/window/block IDs — structurally identical to M2 remote SSH nodes.
+- [ ] **Plugin Registry (M1a read-only → M1b PR 2 full):** Live list showing core built-in adapters (`local`, `rex`, `pi.dev`, `sqlite-ledger`, `github-pr-poller`) and their declared capabilities, ready for external M2 plugins.
+- [ ] **Telemetry & Cost Summary (M1a read-only → M1b PR 2 full):** Per-run and per-stage duration, model failover log, retry count, and token/cost summary bar populated from real SQLite event records.
 
 ---
 
@@ -35,16 +36,17 @@ Every future platform pillar must appear in M1 as a **real, working slice** back
 M1 is **done** when we can execute the following end-to-end on a single machine:
 
 1. File **two real M2 requirements simultaneously** (e.g., *"Implement `SshTransport` over one-way SSH"* and *"Implement `HerderAdapter` fallback"*) on `aifragments-factory`.
-2. Both run concurrently in isolated git worktrees via `rex` + `pi.dev`.
-3. Complete **Discover -> Plan** and approve both plans using the embedded web `ask` / `brief` / `grill` gate workspace.
-4. Watch both progress on the **Swimlane Kanban**, inspect one's **DAG Task History**, intervene or jump straight into its live **Rex pane** from the Web UI or TUI, and let **Implement -> Test -> Review / Cross-Arch / Docs** run autonomously.
-5. Review diffs, arch/docs verdicts, and memory promotions at the **PR Gate**, approve, and merge real PRs into the repository.
+2. Both run concurrently in isolated git worktrees via `rex` + `pi.dev`, decomposing into structured **Plans** with 1..N **Changes**.
+3. Complete **Discover -> Discuss -> Plan** and approve both plans via zero-harness **`plan_signoff`** + embedded web `ask` / `brief` / `grill` gates.
+4. Watch both progress on the **Swimlane Kanban** (unified semantic columns with per-card private stage labels), inspect a Run's branching **DAG Task History**, intervene or jump straight into its live **Rex pane** from the Web UI or Ratatui TUI, and let **`implement -> test_review -> push_pr -> pr_review_wait -> merge`** iterate autonomously (including PR review comment loops and optional stacked PR restacking).
+5. Review diffs, Cross-Arch/Living-Docs verdicts, and Memory Proposals / Awareness Feed updates, and merge real PRs into the repository.
 
 ---
 
-## 4. Next Step — M0 Technical RFCs (Rust Workspace)
+## 4. Technical RFCs & Decision Records
 
-Before writing implementation code for M0, produce three short **M0 Technical RFCs** (under `docs/planning/rfcs/`) covering the highest-risk seams:
-1. **RFC-001:** `RexAdapter` & One-Way SSH Bundle Sync Contract (including Rex client focus switching & `Herder` fallback interface).
-2. **RFC-002:** `PiHarnessAdapter` Protocol (structured RPC/JSON mode + event normalization + PTY fallback).
-3. **RFC-003:** DAG State Machine, Interactive Gate Schema (`ask`/`brief`/`grill`), and Hybrid Layered Memory Storage.
+All major architectural seams are locked under `docs/planning/rfcs/` and `docs/planning/decisions/`:
+1. **[RFC-001](rfcs/RFC-001-transport-multiplexer-sync.md):** `RexAdapter` & One-Way SSH Bundle Sync Contract (including Rex client focus switching & `Herder` fallback interface).
+2. **[RFC-002](rfcs/RFC-002-pi-harness-adapter.md):** `PiHarnessAdapter` Protocol (`factory-bridge.ts`, takeover lease, failover, budget caps, PTY fallback).
+3. **[RFC-003](rfcs/RFC-003-dag-gates-layered-memory.md):** M0/M1a Rust Workspace, DAG State Machine, Interactive Gate Schema (`ask`/`brief`/`grill`), and Initial 4-Layer Memory Storage.
+4. **[RFC-004](rfcs/RFC-004-workflow-v2-plans-stacked-prs-orthogonal-memory.md):** Workflow v2 (`harness`/`human`/`wait`/`change_loop`), First-Class `Plan` & `Change` Entities, External PR Review/Merge Sensors, Stacked PRs + `merge-verifier`, and Orthogonal 6-Dimension Hybrid Memory + Awareness Feed *(backed by [Briefing & Decision Record](decisions/2026-workflow-v2-plans-memory-briefing.md))*.
