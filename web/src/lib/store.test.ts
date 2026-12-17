@@ -322,12 +322,23 @@ describe('FactoryMissionStore mode isolation, SSE reconnect resync & static gate
 		expect(store.workflowsError).toBeNull();
 		expect(store.workflows).toHaveLength(1);
 
-		// Reconnect when /api/workflows now fails -> stale specs MUST be cleared & error exposed!
+		// Automatic SSE disconnect invalidates readiness, and SSE reconnect reloads /api/workflows!
+		const es = FakeEventSource.instances[FakeEventSource.instances.length - 1]!;
 		failCatalog = true;
-		await store.connectLive();
+		es.onerror?.();
+		expect(store.workflowsLoaded).toBe(false);
+		es.onopen?.();
 		await new Promise((r) => setTimeout(r, 15));
 		expect(store.workflowsLoaded).toBe(false);
 		expect(store.workflowsError).toContain('catalog unavailable');
 		expect(store.workflows).toHaveLength(0);
+
+		// Explicit reconnect when /api/workflows recovers restores live catalog cleanly!
+		failCatalog = false;
+		await store.connectLive();
+		await new Promise((r) => setTimeout(r, 15));
+		expect(store.workflowsLoaded).toBe(true);
+		expect(store.workflowsError).toBeNull();
+		expect(store.workflows).toHaveLength(1);
 	});
 });

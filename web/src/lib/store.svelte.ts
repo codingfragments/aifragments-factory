@@ -50,6 +50,8 @@ export class FactoryMissionStore {
 	private modeGeneration = 0;
 	/** Monotonic token guarding out-of-order refreshState() completions (P1-9). */
 	private refreshGeneration = 0;
+	/** Monotonic token guarding overlapping loadWorkflowCatalog() requests (P1 #1). */
+	private catalogGeneration = 0;
 	private modeAbortController: AbortController | null = null;
 	private activeRunId: string | null = null;
 
@@ -206,7 +208,7 @@ export class FactoryMissionStore {
 		this.disconnectSse();
 		if (typeof EventSource === 'undefined') return;
 		const es = new EventSource(`${DEFAULT_API_BASE}/api/events`);
-		// P1-9: Always resynchronize snapshot + active run events on initial open AND reconnect!
+		// P1-9 & P1 #1: Always resynchronize snapshot, workflow catalog & active run events on reconnect!
 		es.onopen = () => {
 			if (gen !== this.modeGeneration) {
 				es.close();
@@ -214,6 +216,7 @@ export class FactoryMissionStore {
 			}
 			this.connected = true;
 			void this.refreshState();
+			void this.loadWorkflowCatalog();
 			if (this.activeRunId) {
 				void this.loadRunEvents(this.activeRunId);
 			}
@@ -247,6 +250,9 @@ export class FactoryMissionStore {
 		es.onerror = () => {
 			if (gen !== this.modeGeneration) return;
 			this.connected = false;
+			// P1 #1: Invalidate workflow catalog readiness on SSE disconnect so a restarted daemon
+			// must supply a fresh catalog before v2 playbooks can be submitted!
+			this.workflowsLoaded = false;
 		};
 		this.sse = es;
 	}
@@ -531,16 +537,19 @@ export class FactoryMissionStore {
 			return;
 		}
 		const gen = this.modeGeneration;
+		const catGen = ++this.catalogGeneration;
 		const signal = this.modeAbortController?.signal;
+		this.workflows = [];
 		this.workflowsLoaded = false;
 		this.workflowsError = null;
 		try {
 			const resp = await factoryApi.getWorkflows(DEFAULT_API_BASE, signal);
-			if (gen !== this.modeGeneration) return;
+			if (gen !== this.modeGeneration || catGen !== this.catalogGeneration) return;
 			this.workflows = resp.workflows;
 			this.workflowsLoaded = true;
 		} catch (err) {
-			if (gen !== this.modeGeneration) return;
+			if (gen !== this.modeGeneration || catGen !== this.catalogGeneration) return;
+			this.workflows = [];
 			this.workflowsLoaded = false;
 			this.workflowsError = String(err);
 		}

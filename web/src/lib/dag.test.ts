@@ -73,16 +73,19 @@ describe('Interactive Task-History DAG engine (M1b PR 1)', () => {
 		expect(webDeps[0].fromId).toBe('change:ch-gw-v2-sdk');
 		expect(new Set(dag.edges.map((e) => e.id)).size).toBe(dag.edges.length);
 
-		// Upward dependency geometry: source is BELOW target, so path MUST start at source TOP (`from.y`)
-		// and terminate at target BOTTOM (`to.y + to.height`) so the arrowhead is never occluded!
+		// Non-adjacent upward dependency (`ch-02` -> `ch-03` skipping intervening `ch-01` API lane!):
+		// MUST route through the external left gutter (`gutterX < apiNode.x`) so BOTH the path AND
+		// its label clear the intervening `API` rectangle cleanly!
 		const fromNode = dag.nodes.find((n) => n.id === 'change:ch-gw-v2-sdk')!;
 		const toNode = dag.nodes.find((n) => n.id === 'change:ch-gw-v2-web')!;
-		expect(fromNode.y).toBeGreaterThan(toNode.y);
-		expect(webDeps[0].path.startsWith(`M ${fromNode.x + fromNode.width * 0.65} ${fromNode.y} `)).toBe(true);
-		expect(webDeps[0].path.endsWith(` ${toNode.x + toNode.width * 0.65} ${toNode.y + toNode.height}`)).toBe(true);
-
-		// Downward dependency geometry: api (`ch-01`) -> sdk (`ch-02`) connects source BOTTOM to target TOP!
 		const apiNode = dag.nodes.find((n) => n.id === 'change:ch-gw-v2-api')!;
+		expect(fromNode.y).toBeGreaterThan(apiNode.y);
+		expect(apiNode.y).toBeGreaterThan(toNode.y);
+		expect(webDeps[0].labelX).toBeLessThan(apiNode.x);
+		expect(webDeps[0].path.startsWith(`M ${fromNode.x} `)).toBe(true);
+		expect(webDeps[0].path.includes(` ${toNode.x} `)).toBe(true);
+
+		// Adjacent downward dependency geometry: api (`ch-01`) -> sdk (`ch-02`) connects source BOTTOM to target TOP!
 		const apiToSdk = dag.edges.find(
 			(e) => e.kind === 'depends_on' && e.fromId === 'change:ch-gw-v2-api' && e.toId === 'change:ch-gw-v2-sdk'
 		)!;
@@ -236,7 +239,7 @@ describe('Interactive Task-History DAG engine (M1b PR 1)', () => {
 		).toBe(true);
 	});
 
-	it('hides superseded Plan lanes and nodes when showSupersededPlans=false', () => {
+	it('hides superseded Plan lanes without reassigning Plan v1 sign-off to Plan v2 (P1 #3)', () => {
 		const snapshot = createStaticDemoSnapshot();
 		const fullDag = buildRunTaskDag(snapshot, 'run-atlas-stacked-v2', {
 			showSupersededPlans: true
@@ -248,6 +251,11 @@ describe('Interactive Task-History DAG engine (M1b PR 1)', () => {
 		expect(activeOnlyDag.nodes.some((n) => n.id === 'plan:plan-atlas-gw-v1')).toBe(false);
 		expect(activeOnlyDag.nodes.some((n) => n.id === 'plan:plan-atlas-gw-v2')).toBe(true);
 		expect(activeOnlyDag.lanes.length).toBeLessThan(fullDag.lanes.length);
+		expect(
+			activeOnlyDag.edges.some(
+				(e) => e.fromId === 'att:att-gw-signoff-1' && e.toId === 'plan:plan-atlas-gw-v2'
+			)
+		).toBe(false);
 	});
 
 	it('renders legacy M1a v1 runs cleanly with branching backtrack arcs and linked artifacts', () => {

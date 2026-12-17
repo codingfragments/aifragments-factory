@@ -139,8 +139,25 @@ function makeEdgePath(from: DagNode, to: DagNode, kind: DagEdgeKind): {
 	}
 
 	if (kind === 'stack_dep' || kind === 'depends_on') {
-		// P1 #2: Direction-aware vertical attachment so BOTH downward AND upward (reversed declaration
-		// order) dependency paths stay strictly outside node rectangles with visible arrowheads!
+		const verticalSpan = Math.abs(to.y - from.y);
+		const isNonAdjacent = verticalSpan > LANE_H + LANE_GAP + 4;
+		if (isNonAdjacent) {
+			// P1 #2: Route non-adjacent dependency/stack edges strictly through the external left
+			// gutter outside all Change rectangles so intermediate nodes NEVER obscure the path or label!
+			const gutterOffset = kind === 'stack_dep' ? 18 : 34;
+			const gutterX = Math.max(12, Math.min(from.x, to.x) - gutterOffset);
+			const yFrac = kind === 'stack_dep' ? 0.35 : 0.65;
+			const sx = from.x;
+			const sy = from.y + from.height * yFrac;
+			const tx = to.x;
+			const ty = to.y + to.height * yFrac;
+			return {
+				path: `M ${sx} ${sy} C ${gutterX} ${sy}, ${gutterX} ${ty}, ${tx} ${ty}`,
+				labelX: gutterX - 4,
+				labelY: (sy + ty) / 2
+			};
+		}
+		// Adjacent Changes: direction-aware vertical attachment outside both node rectangles!
 		const offsetFrac = kind === 'stack_dep' ? 0.25 : 0.65;
 		const sx = from.x + from.width * offsetFrac;
 		const tx = to.x + to.width * offsetFrac;
@@ -361,25 +378,29 @@ export function buildRunTaskDag(
 	}
 
 	// --- Plans & Change Swimlanes (RFC-004 §3.1) ---
-	// P1 #3: Associate each Plan with the chronologically preceding outer attempt (`started_at_ms <=
-	// plan.approved_at_ms ?? plan.created_at_ms`) so a later v2 replan sign-off NEVER activates Plan v1!
-	let maxChangeRightCol = outerCol;
-	let prevPlanNodeId: string | null = null;
-	let prevPlanCutoffMs = Number.NEGATIVE_INFINITY;
-	const activeChangeLastNodeIds: string[] = [];
-
-	const findPlanActivator = (plan: Plan, minAfterMs: number): string | null => {
-		const cutoff = plan.approved_at_ms ?? plan.created_at_ms;
-		let best: StageAttempt | null = null;
-		for (const att of preOuter) {
-			if (att.started_at_ms > minAfterMs && att.started_at_ms <= cutoff) {
-				if (!best || att.started_at_ms >= best.started_at_ms) {
-					best = att;
+	// P1 #3: Compute chronological Plan activation attribution over `allPlans` BEFORE applying the
+	// visibility filter so hiding superseded Plans NEVER reassigns Plan v1's sign-off to Plan v2!
+	const activatorByPlanId = new Map<string, string | null>();
+	{
+		let cutoffFloor = Number.NEGATIVE_INFINITY;
+		for (const plan of allPlans) {
+			const cutoff = plan.approved_at_ms ?? plan.created_at_ms;
+			let best: StageAttempt | null = null;
+			for (const att of preOuter) {
+				if (att.started_at_ms > cutoffFloor && att.started_at_ms <= cutoff) {
+					if (!best || att.started_at_ms >= best.started_at_ms) {
+						best = att;
+					}
 				}
 			}
+			activatorByPlanId.set(plan.id, best ? `att:${best.id}` : null);
+			cutoffFloor = cutoff;
 		}
-		return best ? `att:${best.id}` : null;
-	};
+	}
+
+	let maxChangeRightCol = outerCol;
+	let prevPlanNodeId: string | null = null;
+	const activeChangeLastNodeIds: string[] = [];
 
 	for (const plan of visiblePlans) {
 		const isSuperseded = plan.status === 'superseded';
@@ -398,7 +419,7 @@ export function buildRunTaskDag(
 		nextLaneY += LANE_H + LANE_GAP;
 
 		const planNodeId = `plan:${plan.id}`;
-		const activatorId = findPlanActivator(plan, prevPlanCutoffMs);
+		const activatorId = activatorByPlanId.get(plan.id) ?? null;
 		const activatorNode = activatorId ? nodeById.get(activatorId) : undefined;
 		const planCol = activatorNode
 			? Math.max(1, Math.round((activatorNode.x - PAD_LEFT) / COL_STEP))
@@ -431,11 +452,17 @@ export function buildRunTaskDag(
 			if (activatorId) {
 				pushEdge(activatorId, planNodeId, 'contains', 'activates');
 			}
+		} else if (activatorId) {
+			pushEdge(activatorId, planNodeId, 'contains', 'activates');
 		} else {
-			pushEdge(activatorId ?? rootId, planNodeId, 'contains', 'activates');
+			pushEdge(
+				rootId,
+				planNodeId,
+				plan.version > 1 ? 'replan' : 'contains',
+				plan.version > 1 ? `replan v${plan.version}` : 'activates'
+			);
 		}
 		prevPlanNodeId = planNodeId;
-		prevPlanCutoffMs = plan.approved_at_ms ?? plan.created_at_ms;
 
 		// P1 #3: Pass 1 — materialize ALL Change nodes & their attempts first so forward/reversed
 		// declaration order NEVER drops a valid dependency edge!
