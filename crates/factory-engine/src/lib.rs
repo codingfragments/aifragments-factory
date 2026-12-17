@@ -34,7 +34,8 @@ pub use restack::{
     write_verified_artifact_inputs,
 };
 pub use sensor::{
-    SensorEvaluationOutcome, evaluate_poll_batch_in_store, poll_and_evaluate_external_wait,
+    SensorEvaluationOutcome, evaluate_poll_batch_in_store, evaluate_poll_batch_in_store_on_node,
+    poll_and_evaluate_external_wait, poll_and_evaluate_external_wait_on_node,
 };
 pub use v2_runtime::{
     V2TransitionTarget, build_human_stage_and_gate, build_wait_stage_and_external_wait,

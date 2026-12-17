@@ -162,10 +162,14 @@ pub fn build_wait_stage_and_external_wait(
     };
 
     let (plugin_id, cfg_json) = match &stage.sensor {
-        Some(sensor) => (
-            sensor.plugin.clone(),
-            serde_json::to_string(&sensor.config)?,
-        ),
+        Some(sensor) => {
+            let mut val = sensor.config.clone();
+            if let Some(obj) = val.as_object_mut() {
+                obj.entry("poll_interval_secs".to_string())
+                    .or_insert_with(|| serde_json::json!(sensor.poll_interval_secs));
+            }
+            (sensor.plugin.clone(), serde_json::to_string(&val)?)
+        }
         None => ("pr-sensor".into(), "{}".into()),
     };
     let wait = ExternalWait {

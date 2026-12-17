@@ -9153,4 +9153,521 @@ stages:
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn rfc004_pr2_poll_interval_non_local_node_and_non_passing_push_pr() {
+        use std::process::Command;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "factory-e2e-v2-poll-node-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let work_root = tmp.join("work");
+        let bare = tmp.join("origin.git");
+        let repo_dir = tmp.join("repo-api");
+        let mem_root = tmp.join("mem");
+        std::fs::create_dir_all(&work_root).unwrap();
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&mem_root).unwrap();
+
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&bare, &["init", "--bare", "-b", "main"]);
+        git(&tmp, &["clone", bare.to_str().unwrap(), "repo-api"]);
+        git(&repo_dir, &["config", "user.email", "p@local"]);
+        git(&repo_dir, &["config", "user.name", "Poll"]);
+        std::fs::write(repo_dir.join("a.txt"), "a\n").unwrap();
+        git(&repo_dir, &["add", "."]);
+        git(&repo_dir, &["commit", "-m", "init"]);
+        git(&repo_dir, &["push", "-u", "origin", "main"]);
+        let head = git(&repo_dir, &["rev-parse", "HEAD"]);
+
+        git(&mem_root, &["init", "-b", "main"]);
+        git(&mem_root, &["config", "user.email", "p@local"]);
+        git(&mem_root, &["config", "user.name", "Poll"]);
+        std::fs::write(mem_root.join("README.md"), "# M\n").unwrap();
+        git(&mem_root, &["add", "."]);
+        git(&mem_root, &["commit", "-m", "m"]);
+
+        let poll_count_file = tmp.join("polls.log");
+        let mode_file = tmp.join("mode.txt");
+        std::fs::write(&mode_file, "quiet").unwrap();
+        let plugin_script = tmp.join("poll-count-plugin.mjs");
+        std::fs::write(
+            &plugin_script,
+            format!(
+                r#"import {{ appendFileSync, readFileSync }} from 'node:fs';
+const req = JSON.parse(readFileSync(0, 'utf8').trim());
+const mode = readFileSync({mf:?}, 'utf8').trim();
+if (req.method === 'pr.poll') {{
+  appendFileSync({pf:?}, '1\n');
+  const p = req.params;
+  let events = [];
+  let state = 'open';
+  let green = false;
+  if (mode === 'comment') {{
+    events = [{{
+      type: 'pr_review_comment',
+      change_id: p.change_id,
+      repo_id: p.repo_id,
+      pr_number: p.pr_number,
+      external_event_id: 'c-remote-1',
+      head_sha: {h:?},
+      author: 'rev',
+      body: 'fix',
+      path: 'a.txt',
+      line: 1,
+      ts_ms: Date.now()
+    }}];
+  }} else if (mode === 'merged') {{
+    state = 'merged';
+    green = true;
+    events = [{{
+      type: 'pr_merged',
+      change_id: p.change_id,
+      repo_id: p.repo_id,
+      pr_number: p.pr_number,
+      external_event_id: 'm-remote-1',
+      merged_into_branch: 'main',
+      merge_commit_sha: 'mc-remote-1',
+      merged_by: 'alice',
+      ts_ms: Date.now()
+    }}];
+  }}
+  process.stdout.write(JSON.stringify({{
+    jsonrpc: '2.0',
+    id: req.id,
+    result: {{
+      events,
+      next_cursor_json: '{{}}',
+      live_head_sha: {h:?},
+      live_base_branch: 'main',
+      live_state: state,
+      approved_and_green_for_head_and_base: green
+    }}
+  }}) + '\n');
+}}
+"#,
+                mf = mode_file.to_string_lossy(),
+                pf = poll_count_file.to_string_lossy(),
+                h = head
+            ),
+        )
+        .unwrap();
+
+        // Non-local transport NodeId (`worker-eu-1`) to prove zero hardcoded `NodeId::local()`!
+        let remote_node_id = NodeId("worker-eu-1".into());
+        let store = FactoryStore::open(tmp.join("factory.db")).unwrap();
+        let plugin: Arc<dyn factory_plugins::PrSensorPlugin> =
+            Arc::new(factory_plugins::JsonRpcStdioPrPlugin::new(
+                "poll-count",
+                "node",
+                vec![plugin_script.to_string_lossy().into_owned()],
+            ));
+        let state = AppState::new_with_pr_plugin(
+            store,
+            Arc::new(LocalTransport::new(remote_node_id.clone())),
+            Arc::new(FakeMux::new()),
+            Arc::new(PiHarnessAdapter::new()),
+            work_root.clone(),
+            false,
+            Some(plugin),
+        );
+        state.ensure_live_defaults().unwrap();
+        let app = routes::api_router(state.clone());
+
+        let created: CreateProjectResponse = serde_json::from_slice(
+            &axum::body::to_bytes(
+                app.clone()
+                    .oneshot(
+                        Request::post("/api/projects")
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::json!({
+                                    "slug": "poll-p",
+                                    "name": "Poll P",
+                                    "memory_root": mem_root.to_string_lossy(),
+                                    "trust_project_pi": false,
+                                    "strict_arch_blocking": false,
+                                    "repositories": [{
+                                        "slug": "api",
+                                        "local_path": repo_dir.to_string_lossy(),
+                                        "default_branch": "main",
+                                        "arch_role": "api"
+                                    }]
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let repo_id = created.repositories[0].id.clone();
+
+        // Start `feature-sdlc-v2` (configured `poll_interval_secs: 90` on `pr_review_wait`!)
+        let started: StartRequirementResponse = serde_json::from_slice(
+            &axum::body::to_bytes(
+                app.clone()
+                    .oneshot(
+                        Request::post("/api/requirements/start")
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_string(&StartRequirementRequest {
+                                    project_id: created.project.id.clone(),
+                                    title: "Poll Interval & Remote Node".into(),
+                                    description: "Verify 90s throttling & remote node_id".into(),
+                                    target_repo_ids: vec![repo_id.clone()],
+                                    workflow_yaml: Some(
+                                        factory_engine::FEATURE_SDLC_V2_YAML.into(),
+                                    ),
+                                })
+                                .unwrap(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+
+        let t0 = chrono::Utc::now().timestamp_millis() + 1_000;
+        {
+            let s = state.store.lock().unwrap();
+            s.upsert_node(&Node {
+                id: remote_node_id.clone(),
+                label: "EU Worker 1".into(),
+                transport_kind: TransportKind::Ssh,
+                mux_kind: MuxKind::Rex,
+                ssh_host: Some("worker-eu-1.internal".into()),
+                work_root: work_root.to_string_lossy().into_owned(),
+                health: NodeHealth {
+                    status: NodeStatus::Online,
+                    message: None,
+                    git_available: true,
+                    mux_available: true,
+                    harness_available: true,
+                    checked_at_ms: t0,
+                },
+            })
+            .unwrap();
+            s.upsert_plan(&Plan {
+                id: "plan-pn".into(),
+                run_id: started.run_id.clone(),
+                version: 1,
+                implicit: false,
+                status: PlanStatus::Active,
+                summary: "pn".into(),
+                plan_yaml: format!(
+                    "plan_version: 1\nsummary: pn\nchanges:\n  - id: c1\n    title: C1\n    target_repos: [\"{repo_id}\"]\n"
+                ),
+                delivery_override_json: None,
+                created_at_ms: t0,
+                approved_at_ms: Some(t0),
+            })
+            .unwrap();
+            s.upsert_change(&Change {
+                id: "ch-pn-1".into(),
+                run_id: started.run_id.clone(),
+                plan_id: "plan-pn".into(),
+                slug: "c1".into(),
+                title: "C1".into(),
+                target_repos: vec![repo_id.clone()],
+                depends_on: vec![],
+                acceptance_criteria: vec![],
+                workspace: RequirementWorkspace::new(
+                    repo_dir.to_string_lossy(),
+                    vec![RepoWorktree {
+                        repo_id: repo_id.clone(),
+                        slug: "api".into(),
+                        path: repo_dir.to_string_lossy().into_owned(),
+                        branch: "feat/c1".into(),
+                        base_ref: "main".into(),
+                    }],
+                )
+                .unwrap(),
+                branch_strategy: BranchStrategy::RebaseOnMain,
+                status: ChangeStatus::WaitingForExternal,
+                current_stage: Some("pr_review_wait".into()),
+                review_cycle_count: 0,
+                created_at_ms: t0,
+                updated_at_ms: t0,
+                merged_at_ms: None,
+            })
+            .unwrap();
+            s.upsert_change_repo_pr(&ChangeRepoPr {
+                id: "pr-pn-1".into(),
+                run_id: started.run_id.clone(),
+                plan_id: "plan-pn".into(),
+                change_id: "ch-pn-1".into(),
+                repo_id: repo_id.clone(),
+                repo_slug: "api".into(),
+                branch: "feat/c1".into(),
+                base_branch: "main".into(),
+                merge_order: 0,
+                pr_number: Some(42),
+                pr_url: None,
+                expected_head_sha: Some(head.clone()),
+                remote_head_sha: Some(head.clone()),
+                pre_push_remote_sha: None,
+                pending_push_head_sha: None,
+                parent_change_id: None,
+                branch_point_sha: None,
+                restack_state: RestackState::Idle,
+                merge_commit_sha: None,
+                state: ChangePrState::Open,
+                cursor_json: "{}".into(),
+                updated_at_ms: t0,
+            })
+            .unwrap();
+            s.open_wait_stage_and_external_wait_atomic(
+                &StageAttempt {
+                    id: "att-pn-wait-1".into(),
+                    run_id: started.run_id.clone(),
+                    change_id: Some("ch-pn-1".into()),
+                    stage_id: "pr_review_wait".into(),
+                    stage_kind: StageKind::Wait,
+                    board_column: SemanticBoardColumn::PrAndMerge,
+                    stage_label: Some("PR Wait".into()),
+                    attempt_no: 1,
+                    parent_attempt_id: None,
+                    transition_reason: None,
+                    node_id: None,
+                    persona_id: None,
+                    mux_handle: None,
+                    last_event_offset: 0,
+                    status: StageAttemptStatus::WaitingForExternal,
+                    verdict: None,
+                    outcome_transition: None,
+                    started_at_ms: t0,
+                    ended_at_ms: None,
+                },
+                &ExternalWait {
+                    id: "wait-pn-1".into(),
+                    run_id: started.run_id.clone(),
+                    attempt_id: "att-pn-wait-1".into(),
+                    plugin_id: "poll-count".into(),
+                    status: ExternalWaitStatus::Pending,
+                    sensor_config_json: r#"{"poll_interval_secs":90}"#.into(),
+                    created_at_ms: t0,
+                    resolved_at_ms: None,
+                    consumed_at_ms: None,
+                },
+                t0,
+            )
+            .unwrap();
+        }
+
+        let poll_count = || {
+            std::fs::read_to_string(&poll_count_file)
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+        };
+
+        // 1. P1 #1 PROVEN: Poll at t0 -> 1 call; ticks at t0+2s and t0+89.999s -> STILL 1 call;
+        //    tick at t0+90s -> 2nd call executes!
+        assert_eq!(
+            state
+                .engine
+                .poll_external_waits_for_run(&state.store, &started.run_id, t0)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(poll_count(), 1);
+        let _ = state
+            .engine
+            .poll_external_waits_for_run(&state.store, &started.run_id, t0 + 2_000)
+            .await
+            .unwrap();
+        let _ = state
+            .engine
+            .poll_external_waits_for_run(&state.store, &started.run_id, t0 + 89_999)
+            .await
+            .unwrap();
+        assert_eq!(
+            poll_count(),
+            1,
+            "P1 #1: repeated ticks before 90s poll_interval_secs MUST NOT invoke sensor plugin!"
+        );
+
+        // 2. P1 #2 (Part A): At t0+90s, `review_comment` fires -> Change-scoped `implement` successor
+        //    MUST persist `node_id == Some("worker-eu-1")` (NOT `NodeId::local()`)!
+        std::fs::write(&mode_file, "comment").unwrap();
+        assert_eq!(
+            state
+                .engine
+                .poll_external_waits_for_run(&state.store, &started.run_id, t0 + 90_000)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(poll_count(), 2);
+        let imp_att = state
+            .store
+            .lock()
+            .unwrap()
+            .list_stage_attempts(Some(&started.run_id))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.stage_id == "implement")
+            .expect("sensor review_comment must create implement successor");
+        assert_eq!(
+            imp_att.node_id,
+            Some(remote_node_id.clone()),
+            "P1 #2: Change-scoped sensor successor MUST use configured transport node_id!"
+        );
+
+        // 3. P2: Non-passing `push_pr` (`NeedsHuman`) emitting `pr-result.json` with a rogue head
+        //    MUST NOT overwrite `pr-pn-1`'s `expected_head_sha`!
+        let bad_push_ts = t0 + 100_000;
+        {
+            let s = state.store.lock().unwrap();
+            s.upsert_stage_attempt(&StageAttempt {
+                id: "att-pn-bad-push".into(),
+                run_id: started.run_id.clone(),
+                change_id: Some("ch-pn-1".into()),
+                stage_id: "push_pr".into(),
+                stage_kind: StageKind::Harness,
+                board_column: SemanticBoardColumn::PrAndMerge,
+                stage_label: Some("Push PR".into()),
+                attempt_no: 1,
+                parent_attempt_id: Some(imp_att.id),
+                transition_reason: None,
+                node_id: Some(remote_node_id.clone()),
+                persona_id: Some("release-operator".into()),
+                mux_handle: None,
+                last_event_offset: 0,
+                status: StageAttemptStatus::WaitingForHuman,
+                verdict: Some(StageVerdict::NeedsHuman),
+                outcome_transition: Some("needs_human".into()),
+                started_at_ms: bad_push_ts,
+                ended_at_ms: Some(bad_push_ts + 1),
+            })
+            .unwrap();
+        }
+        let bad_arts = work_root.join("stages/att-pn-bad-push/artifacts");
+        std::fs::create_dir_all(&bad_arts).unwrap();
+        std::fs::write(
+            bad_arts.join("pr-result.json"),
+            serde_json::json!([{
+                "repo_id": repo_id,
+                "branch": "feat/c1",
+                "base_branch": "main",
+                "pr_number": 42,
+                "head_sha": "rogue-head-from-non-passing-push"
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let _ = state
+            .engine
+            .advance_after_stage_completion(
+                &state.store,
+                &started.run_id,
+                "att-pn-bad-push",
+                None,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .list_change_repo_prs(Some("ch-pn-1"))
+                .unwrap()[0]
+                .expected_head_sha
+                .as_deref(),
+            Some(head.as_str()),
+            "P2: non-passing push_pr MUST NOT mutate coordinator-owned PR head!"
+        );
+
+        // 4. P1 #2 (Part B): Outer `all_merged -> doc` successor from `merged_externally` MUST ALSO
+        //    persist `node_id == Some("worker-eu-1")`!
+        let w2_ts = bad_push_ts + 10;
+        {
+            let s = state.store.lock().unwrap();
+            s.open_wait_stage_and_external_wait_atomic(
+                &StageAttempt {
+                    id: "att-pn-wait-2".into(),
+                    run_id: started.run_id.clone(),
+                    change_id: Some("ch-pn-1".into()),
+                    stage_id: "pr_review_wait".into(),
+                    stage_kind: StageKind::Wait,
+                    board_column: SemanticBoardColumn::PrAndMerge,
+                    stage_label: Some("PR Wait".into()),
+                    attempt_no: 2,
+                    parent_attempt_id: None,
+                    transition_reason: None,
+                    node_id: None,
+                    persona_id: None,
+                    mux_handle: None,
+                    last_event_offset: 0,
+                    status: StageAttemptStatus::WaitingForExternal,
+                    verdict: None,
+                    outcome_transition: None,
+                    started_at_ms: w2_ts,
+                    ended_at_ms: None,
+                },
+                &ExternalWait {
+                    id: "wait-pn-2".into(),
+                    run_id: started.run_id.clone(),
+                    attempt_id: "att-pn-wait-2".into(),
+                    plugin_id: "poll-count".into(),
+                    status: ExternalWaitStatus::Pending,
+                    sensor_config_json: r#"{"poll_interval_secs":90}"#.into(),
+                    created_at_ms: w2_ts,
+                    resolved_at_ms: None,
+                    consumed_at_ms: None,
+                },
+                w2_ts,
+            )
+            .unwrap();
+        }
+        std::fs::write(&mode_file, "merged").unwrap();
+        assert_eq!(
+            state
+                .engine
+                .poll_external_waits_for_run(&state.store, &started.run_id, w2_ts + 1)
+                .await
+                .unwrap(),
+            1
+        );
+        let doc_att = state
+            .store
+            .lock()
+            .unwrap()
+            .list_stage_attempts(Some(&started.run_id))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.stage_id == "doc")
+            .expect("merged_externally on final Change must create outer `doc` successor");
+        assert_eq!(
+            doc_att.node_id,
+            Some(remote_node_id),
+            "P1 #2: outer `all_merged` sensor successor MUST use configured transport node_id!"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

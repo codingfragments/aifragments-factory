@@ -53,6 +53,29 @@ pub async fn poll_and_evaluate_external_wait(
     declared_transitions: Option<&BTreeMap<String, String>>,
     now_ms: i64,
 ) -> EngineResult<SensorEvaluationOutcome> {
+    poll_and_evaluate_external_wait_on_node(
+        store,
+        plugin,
+        run_id,
+        wait_id,
+        declared_transitions,
+        &NodeId::local(),
+        now_ms,
+    )
+    .await
+}
+
+/// Transport-neutral sensor polling & evaluation threading the engine's configured `target_node_id`
+/// into every generated Harness successor attempt (never hardcoding `NodeId::local()` — P1 #2).
+pub async fn poll_and_evaluate_external_wait_on_node(
+    store: &Mutex<FactoryStore>,
+    plugin: &dyn PrSensorPlugin,
+    run_id: &str,
+    wait_id: &str,
+    declared_transitions: Option<&BTreeMap<String, String>>,
+    target_node_id: &NodeId,
+    now_ms: i64,
+) -> EngineResult<SensorEvaluationOutcome> {
     let (wait, attempt, change, repo_prs, repos_by_id) = {
         let s = store
             .lock()
@@ -174,7 +197,7 @@ pub async fn poll_and_evaluate_external_wait(
         poll_results.push((pr.id.clone(), resp));
     }
 
-    evaluate_poll_batch_in_store(
+    evaluate_poll_batch_in_store_on_node(
         store,
         plugin.plugin_id(),
         run_id,
@@ -183,15 +206,12 @@ pub async fn poll_and_evaluate_external_wait(
         &change.id,
         &poll_results,
         declared_transitions,
+        target_node_id,
         now_ms,
     )
 }
 
-/// Atomic store-backed evaluation of polled external events (P0 #2, P1 #8, P2 #3):
-/// - Validates wait, current Wait attempt, active Plan, PR row ownership, and `(change_id, repo_id, pr_number)`.
-/// - Replays any previously deferred (`consumed_by_wait_id IS NULL`) ledger events after takeover handback!
-/// - Commits all PR updates, ledger rows, coalesced review comments, wait/attempt consumption, and
-///   Change/Parent/Run escalations inside ONE `BEGIN IMMEDIATE` transaction!
+/// Atomic store-backed evaluation of polled external events (P0 #2, P1 #8, P2 #3).
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_poll_batch_in_store(
     store: &Mutex<FactoryStore>,
@@ -202,6 +222,35 @@ pub fn evaluate_poll_batch_in_store(
     change_id: &str,
     poll_results: &[(String, PrPollResponse)],
     declared_transitions: Option<&BTreeMap<String, String>>,
+    now_ms: i64,
+) -> EngineResult<SensorEvaluationOutcome> {
+    evaluate_poll_batch_in_store_on_node(
+        store,
+        provider,
+        run_id,
+        wait_id,
+        attempt_id,
+        change_id,
+        poll_results,
+        declared_transitions,
+        &NodeId::local(),
+        now_ms,
+    )
+}
+
+/// Transport-neutral atomic store-backed sensor evaluator assigning `target_node_id` to all
+/// generated Harness successors (both Change-scoped and outer `all_merged` stages — P1 #2).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_poll_batch_in_store_on_node(
+    store: &Mutex<FactoryStore>,
+    provider: &str,
+    run_id: &str,
+    wait_id: &str,
+    attempt_id: &str,
+    change_id: &str,
+    poll_results: &[(String, PrPollResponse)],
+    declared_transitions: Option<&BTreeMap<String, String>>,
+    target_node_id: &NodeId,
     now_ms: i64,
 ) -> EngineResult<SensorEvaluationOutcome> {
     let s = store
@@ -825,7 +874,7 @@ pub fn evaluate_poll_batch_in_store(
                                     attempt_no: next_no,
                                     parent_attempt_id: Some(attempt_id.to_string()),
                                     transition_reason: Some(format!("sensor:{transition_key}")),
-                                    node_id: Some(NodeId::local()),
+                                    node_id: Some(target_node_id.clone()),
                                     persona_id: next_stage.persona.clone(),
                                     mux_handle: None,
                                     last_event_offset: 0,
@@ -930,7 +979,7 @@ pub fn evaluate_poll_batch_in_store(
                                             attempt_no: next_no,
                                             parent_attempt_id: Some(attempt_id.to_string()),
                                             transition_reason: Some("all_changes_merged".into()),
-                                            node_id: Some(NodeId::local()),
+                                            node_id: Some(target_node_id.clone()),
                                             persona_id: outer_stage.persona.clone(),
                                             mux_handle: None,
                                             last_event_offset: 0,

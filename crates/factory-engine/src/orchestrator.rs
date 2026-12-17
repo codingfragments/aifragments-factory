@@ -31,7 +31,7 @@ use crate::restack::{
     conflict_repo_id_from_attempt_chain, materialize_resolved_diff_pinned, restack_change_repo_pr,
     verify_required_artifact_inputs, write_verified_artifact_inputs,
 };
-use crate::sensor::{SensorEvaluationOutcome, poll_and_evaluate_external_wait};
+use crate::sensor::{SensorEvaluationOutcome, poll_and_evaluate_external_wait_on_node};
 use crate::v2_runtime::{
     V2TransitionTarget, build_human_stage_and_gate, build_wait_stage_and_external_wait,
     find_stage_v2, resolve_attempt_v2_transition_target, resolve_transition_target_from_key,
@@ -77,6 +77,8 @@ pub struct FactoryEngine {
     work_root: PathBuf,
     local_registry_root: Option<PathBuf>,
     pr_plugin: Option<Arc<dyn PrSensorPlugin>>,
+    /// Per-`ExternalWait` last poll timestamp (ms) enforcing configured `poll_interval_secs` (P1 #1).
+    wait_last_polled_ms: Mutex<std::collections::BTreeMap<String, i64>>,
 }
 
 fn with_store<T>(
@@ -104,6 +106,7 @@ impl FactoryEngine {
             work_root,
             local_registry_root,
             pr_plugin: None,
+            wait_last_polled_ms: Mutex::new(std::collections::BTreeMap::new()),
         }
     }
 
@@ -3003,7 +3006,7 @@ impl FactoryEngine {
         let pending_waits = with_store(store, |s| Ok(s.list_external_waits(Some(run_id), true)?))?;
         let mut triggered = 0usize;
         for w in pending_waits {
-            let (declared_transitions, change_id_opt, workflow_opt) = with_store(store, |s| {
+            let (declared_transitions, poll_interval_ms) = with_store(store, |s| {
                 let run = s.list_runs()?.into_iter().find(|r| r.id == w.run_id);
                 let att = s
                     .list_stage_attempts(Some(&w.run_id))?
@@ -3013,22 +3016,48 @@ impl FactoryEngine {
                     && let Ok(wf) = parse_and_validate_workflow_v2(&r.workflow_yaml)
                     && let Ok(st) = find_stage_v2(&wf, &a.stage_id, a.change_id.is_some())
                 {
-                    return Ok((Some(st.transitions.clone()), a.change_id, Some(wf)));
+                    let interval_ms = st
+                        .sensor
+                        .as_ref()
+                        .map(|sc| (sc.poll_interval_secs as i64).saturating_mul(1000))
+                        .unwrap_or(90_000);
+                    return Ok((Some(st.transitions.clone()), interval_ms));
                 }
-                Ok((None, None, None))
+                Ok((None, 90_000))
             })?;
 
-            if let Ok(SensorEvaluationOutcome::TransitionTriggered { transition_key, .. }) =
-                poll_and_evaluate_external_wait(
+            // P1 #1: Enforce the pinned stage's `poll_interval_secs` BEFORE invoking the external
+            // plugin (recording `now_ms` before the call so unsuccessful polls also back off cleanly!).
+            if poll_interval_ms > 0 {
+                let mut guard = self
+                    .wait_last_polled_ms
+                    .lock()
+                    .map_err(|_| EngineError::InvalidState("poll tracker mutex poisoned".into()))?;
+                if let Some(&last_ms) = guard.get(&w.id)
+                    && now_ms.saturating_sub(last_ms) < poll_interval_ms
+                {
+                    continue;
+                }
+                guard.insert(w.id.clone(), now_ms);
+            }
+
+            // P1 #2: Thread `self.transport.node_id()` into sensor evaluation so generated Harness
+            // successors never hardcode `NodeId::local()` on remote/non-local transports!
+            if let Ok(SensorEvaluationOutcome::TransitionTriggered { .. }) =
+                poll_and_evaluate_external_wait_on_node(
                     store,
                     plugin.as_ref(),
                     &w.run_id,
                     &w.id,
                     declared_transitions.as_ref(),
+                    self.transport.node_id(),
                     now_ms,
                 )
                 .await
             {
+                if let Ok(mut guard) = self.wait_last_polled_ms.lock() {
+                    guard.remove(&w.id);
+                }
                 triggered += 1;
 
                 // 1. Launch any durably committed `Queued` Harness successor attempt immediately!
@@ -3046,8 +3075,6 @@ impl FactoryEngine {
                 let _ = self
                     .reconcile_pending_v2_control_actions_for_run(store, run_id, now_ms)
                     .await;
-                // Keep unused variable quiet when transition was fully handled by successor/control action
-                let _ = (transition_key, change_id_opt, workflow_opt);
             }
         }
         Ok(triggered)
