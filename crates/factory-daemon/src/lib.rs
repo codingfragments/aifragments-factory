@@ -10199,22 +10199,68 @@ if (req.method === 'pr.poll') {{
             .unwrap();
         assert_eq!(both_resp.status(), StatusCode::BAD_REQUEST);
 
-        let mut empty_host_url = custom.clone();
-        empty_host_url.id = "empty-host-p".into();
-        empty_host_url.mcp_allowlist.servers[0].url = Some("https://".into());
-        let empty_host_resp = app
+        for bad_url in [
+            "https://",
+            "https://[not-an-ip]/",
+            "https://example.com:80:90/",
+            "https://example.com:+80/",
+        ] {
+            let mut bad_url_p = custom.clone();
+            bad_url_p.id = "bad-url-p".into();
+            bad_url_p.mcp_allowlist.servers[0].url = Some(bad_url.into());
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/personas")
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&bad_url_p).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for malformed MCP URL `{bad_url}`"
+            );
+        }
+
+        // P2-6: Reject comma in skill identifier and slash in model.provider
+        let mut comma_skill = custom.clone();
+        comma_skill.id = "comma-skill-p".into();
+        comma_skill.skills = vec!["audit,review".into()];
+        let comma_resp = app
             .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
                     .uri("/api/personas")
                     .header("content-type", "application/json")
-                    .body(Body::from(serde_json::to_vec(&empty_host_url).unwrap()))
+                    .body(Body::from(serde_json::to_vec(&comma_skill).unwrap()))
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(empty_host_resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(comma_resp.status(), StatusCode::BAD_REQUEST);
+
+        let mut slash_provider = custom.clone();
+        slash_provider.id = "slash-provider-p".into();
+        slash_provider.models[0].provider = "org/openai".into();
+        let slash_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/personas")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&slash_provider).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(slash_resp.status(), StatusCode::BAD_REQUEST);
 
         // P2-8: Structurally invalid JSON returns 400 with structured `{ error, code: "bad_request" }`
         let bad_json_resp = app
@@ -10356,6 +10402,87 @@ if (req.method === 'pr.poll') {{
                     }
                 ),
                 "expected persona NotFound error on interleaved delete, got {err:?}"
+            );
+
+            // P1-2 (v2 path): persist_requirement_start_v2_atomic rolls back Requirement, Run, Plan & Change!
+            store.upsert_project(&race_proj).unwrap();
+            let v2_plan = Plan {
+                id: "plan-race-v2".into(),
+                run_id: "run-race".into(),
+                version: 1,
+                implicit: true,
+                status: PlanStatus::Active,
+                summary: "Race".into(),
+                plan_yaml: "plan_version: 1\nsummary: Race\nchanges: []\n".into(),
+                delivery_override_json: None,
+                created_at_ms: 1,
+                approved_at_ms: Some(1),
+            };
+            let v2_change = Change {
+                id: "ch-race-v2".into(),
+                run_id: "run-race".into(),
+                plan_id: "plan-race-v2".into(),
+                slug: "default".into(),
+                title: "Race".into(),
+                target_repos: vec!["repo-race".into()],
+                depends_on: vec![],
+                acceptance_criteria: vec![],
+                workspace: race_run.workspace.clone(),
+                branch_strategy: BranchStrategy::RebaseOnMain,
+                status: ChangeStatus::Running,
+                current_stage: Some("implement".into()),
+                review_cycle_count: 0,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                merged_at_ms: None,
+            };
+            let v2_err = store
+                .persist_requirement_start_v2_atomic(
+                    &race_req,
+                    &race_run,
+                    Some((&v2_plan, &v2_change)),
+                    &race_att,
+                    None,
+                    None,
+                    1,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(
+                    v2_err,
+                    factory_store::StoreError::NotFound {
+                        entity: "persona",
+                        ..
+                    }
+                ),
+                "expected persona NotFound on v2 atomic start, got {v2_err:?}"
+            );
+            assert!(
+                !store
+                    .list_requirements()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r.id == "req-race"),
+                "rolled-back v2 start must leave zero partial Requirement rows"
+            );
+            assert!(
+                !store
+                    .list_runs()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r.id == "run-race"),
+                "rolled-back v2 start must leave zero partial Run rows"
+            );
+            assert!(
+                store.list_plans(Some("run-race")).unwrap().is_empty(),
+                "rolled-back v2 start must leave zero partial Plan rows"
+            );
+            assert!(
+                store
+                    .list_changes(Some("run-race"), None)
+                    .unwrap()
+                    .is_empty(),
+                "rolled-back v2 start must leave zero partial Change rows"
             );
         }
 

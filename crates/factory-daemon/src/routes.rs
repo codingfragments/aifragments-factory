@@ -1195,37 +1195,48 @@ fn is_valid_http_url(raw: &str) -> bool {
     if authority.is_empty() || authority.contains('@') {
         return false;
     }
-    let (host, port_opt) = if let Some(bracketed) = authority.strip_prefix('[') {
+    let port_opt = if let Some(bracketed) = authority.strip_prefix('[') {
         let Some(end) = bracketed.find(']') else {
             return false;
         };
         let ipv6_host = &bracketed[..end];
+        if ipv6_host.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
         let after = &bracketed[end + 1..];
-        let port = if after.is_empty() {
+        if after.is_empty() {
             None
         } else if let Some(p) = after.strip_prefix(':') {
             Some(p)
         } else {
             return false;
-        };
-        (ipv6_host, port)
-    } else if let Some((h, p)) = authority.rsplit_once(':') {
-        (h, Some(p))
+        }
     } else {
-        (authority, None)
+        let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
+            (h, Some(p))
+        } else {
+            (authority, None)
+        };
+        if host.is_empty()
+            || host.contains(':')
+            || !host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+            || host.starts_with('.')
+            || host.ends_with('.')
+            || host.contains("..")
+            || host
+                .split('.')
+                .any(|label| label.is_empty() || label.starts_with('-') || label.ends_with('-'))
+        {
+            return false;
+        }
+        port
     };
-    if host.is_empty()
-        || !host
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
-    {
-        return false;
-    }
-    if host.starts_with('.') || host.ends_with('.') || host.contains("..") {
-        return false;
-    }
     if let Some(p) = port_opt
-        && (p.is_empty() || p.parse::<u16>().ok().filter(|&n| n > 0).is_none())
+        && (p.is_empty()
+            || !p.bytes().all(|b| b.is_ascii_digit())
+            || p.parse::<u16>().ok().filter(|&n| n > 0).is_none())
     {
         return false;
     }
@@ -1270,10 +1281,10 @@ fn validate_and_normalize_persona(mut persona: ResolvedPersona) -> ApiResult<Res
             || model
                 .provider
                 .chars()
-                .any(|c| c.is_whitespace() || c.is_control())
+                .any(|c| c.is_whitespace() || c.is_control() || c == '/')
         {
             return Err(ApiError::BadRequest(format!(
-                "persona.models[{idx}].provider must be a non-empty identifier without whitespace"
+                "persona.models[{idx}].provider must be a non-empty identifier without whitespace or `/`"
             )));
         }
         if model.id.is_empty()
@@ -1305,30 +1316,36 @@ fn validate_and_normalize_persona(mut persona: ResolvedPersona) -> ApiResult<Res
         ));
     }
 
-    let validate_token_list =
-        |items: &mut Vec<String>, field: &str, forbid_paths: bool| -> ApiResult<()> {
-            let mut normalized = Vec::with_capacity(items.len());
-            for raw in items.iter() {
-                let v = raw.trim();
-                if v.is_empty() || v.len() > 120 || v.chars().any(|c| c.is_control()) {
-                    return Err(ApiError::BadRequest(format!(
-                        "{field} entries must be 1..=120 non-control characters"
-                    )));
-                }
-                if forbid_paths
-                    && (v == "." || v.contains('/') || v.contains('\\') || v.contains(".."))
-                {
-                    return Err(ApiError::BadRequest(format!(
-                        "{field} entry `{v}` must not be `.` or contain path separators or `..`"
-                    )));
-                }
-                if !normalized.iter().any(|existing| existing == v) {
-                    normalized.push(v.to_string());
-                }
+    let validate_token_list = |items: &mut Vec<String>,
+                               field: &str,
+                               forbid_paths: bool|
+     -> ApiResult<()> {
+        let mut normalized = Vec::with_capacity(items.len());
+        for raw in items.iter() {
+            let v = raw.trim();
+            if v.is_empty() || v.len() > 120 || v.chars().any(|c| c.is_control()) {
+                return Err(ApiError::BadRequest(format!(
+                    "{field} entries must be 1..=120 non-control characters"
+                )));
             }
-            *items = normalized;
-            Ok(())
-        };
+            if forbid_paths
+                && (v == "."
+                    || v.contains('/')
+                    || v.contains('\\')
+                    || v.contains("..")
+                    || v.contains(','))
+            {
+                return Err(ApiError::BadRequest(format!(
+                    "{field} entry `{v}` must not be `.` or contain `,`, path separators, or `..`"
+                )));
+            }
+            if !normalized.iter().any(|existing| existing == v) {
+                normalized.push(v.to_string());
+            }
+        }
+        *items = normalized;
+        Ok(())
+    };
 
     validate_token_list(&mut persona.skills, "persona.skills", true)?;
     validate_token_list(&mut persona.extensions, "persona.extensions", true)?;

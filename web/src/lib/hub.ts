@@ -308,61 +308,74 @@ export function utf8ByteLength(value: string): number {
 }
 
 function hasControlChars(value: string): boolean {
-	for (let i = 0; i < value.length; i += 1) {
-		const code = value.charCodeAt(i);
-		if (code < 0x20 || code === 0x7f) return true;
-	}
-	return false;
+	// Matches Rust `char::is_control()` (Unicode General Category Cc: U+0000..U+001F & U+007F..U+009F).
+	return /\p{Cc}/u.test(value);
 }
 
 /**
- * Mirrors backend `is_valid_http_url`: strict http(s) URL with non-empty host, no userinfo,
- * no whitespace/control chars, valid optional port, and <= 400 UTF-8 bytes.
+ * Mirrors backend `is_valid_http_url`: strict RFC-3986 http(s) URL with valid host/IPv6,
+ * no userinfo, no whitespace/control chars, ASCII-digit-only port 1..=65535, and <= 400 UTF-8 bytes.
  */
 export function isValidHttpUrl(raw: string): boolean {
 	if (utf8ByteLength(raw) > 400 || /\s/.test(raw) || hasControlChars(raw)) {
 		return false;
 	}
-	let rest: string;
-	if (raw.startsWith('https://')) {
-		rest = raw.slice('https://'.length);
-	} else if (raw.startsWith('http://')) {
-		rest = raw.slice('http://'.length);
-	} else {
+	if (!raw.startsWith('https://') && !raw.startsWith('http://')) {
 		return false;
 	}
+	let parsed: URL;
+	try {
+		parsed = new URL(raw);
+	} catch {
+		return false;
+	}
+	if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+		return false;
+	}
+	if (parsed.username || parsed.password || !parsed.hostname) {
+		return false;
+	}
+	// Reject explicit authority edge cases like leading '+' in port or userinfo '@' before host
+	const rest = raw.slice(parsed.protocol.length + 2);
 	const authority = rest.split(/[/?#]/, 1)[0] ?? '';
 	if (!authority || authority.includes('@')) {
 		return false;
 	}
-	let host = authority;
-	let portStr: string | null = null;
 	if (authority.startsWith('[')) {
 		const end = authority.indexOf(']');
 		if (end === -1) return false;
-		host = authority.slice(1, end);
 		const after = authority.slice(end + 1);
 		if (after.length > 0) {
 			if (!after.startsWith(':')) return false;
-			portStr = after.slice(1);
+			const portStr = after.slice(1);
+			if (!/^\d+$/.test(portStr) || Number(portStr) < 1 || Number(portStr) > 65535) return false;
 		}
 	} else {
 		const colonIdx = authority.lastIndexOf(':');
 		if (colonIdx !== -1) {
-			host = authority.slice(0, colonIdx);
-			portStr = authority.slice(colonIdx + 1);
+			const host = authority.slice(0, colonIdx);
+			const portStr = authority.slice(colonIdx + 1);
+			if (
+				!host ||
+				host.includes(':') ||
+				!/^\d+$/.test(portStr) ||
+				Number(portStr) < 1 ||
+				Number(portStr) > 65535
+			) {
+				return false;
+			}
 		}
-	}
-	if (!host || !/^[A-Za-z0-9.:-]+$/.test(host)) {
-		return false;
-	}
-	if (host.startsWith('.') || host.endsWith('.') || host.includes('..')) {
-		return false;
-	}
-	if (portStr !== null) {
-		if (!/^\d+$/.test(portStr)) return false;
-		const port = Number(portStr);
-		if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+		const bareHost = colonIdx !== -1 ? authority.slice(0, colonIdx) : authority;
+		if (
+			!bareHost ||
+			!/^[A-Za-z0-9.-]+$/.test(bareHost) ||
+			bareHost.startsWith('.') ||
+			bareHost.endsWith('.') ||
+			bareHost.includes('..') ||
+			bareHost.split('.').some((l) => !l || l.startsWith('-') || l.endsWith('-'))
+		) {
+			return false;
+		}
 	}
 	return true;
 }
@@ -486,11 +499,12 @@ export function parsePersonaFormDraft(
 			!provider ||
 			utf8ByteLength(provider) > 80 ||
 			/\s/.test(provider) ||
+			provider.includes('/') ||
 			hasControlChars(provider)
 		) {
 			return {
 				ok: false,
-				error: `Model provider "${provider}" must be 1–80 UTF-8 bytes without whitespace or control chars.`
+				error: `Model provider "${provider}" must be 1–80 UTF-8 bytes without whitespace, "/", or control chars.`
 			};
 		}
 		if (

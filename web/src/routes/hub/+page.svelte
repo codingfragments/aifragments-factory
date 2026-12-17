@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import type {
 		MemoryAwarenessEvent,
@@ -88,13 +89,18 @@
 		}
 	});
 
-	// Invalidate cached memory search results whenever the underlying snapshot memory docs change.
+	// Invalidate cached & in-flight memory search results ONLY when the underlying snapshot memory_docs change.
+	// Using `untrack` ensures assigning fresh `memoryResults` never self-triggers invalidation (P1-1).
 	$effect(() => {
 		void missionStore.snapshot.memory_docs;
-		if (memoryResults !== null) {
-			memoryResults = null;
-			submittedMemoryQuery = '';
-		}
+		untrack(() => {
+			memorySearchSeq += 1;
+			if (memoryResults !== null) {
+				memoryResults = null;
+				submittedMemoryQuery = '';
+				memoryResultsSnapshotGen = -1;
+			}
+		});
 	});
 
 	// Sync native modal <dialog> open state with `personaModalMode` for browser focus trap & Escape handling.

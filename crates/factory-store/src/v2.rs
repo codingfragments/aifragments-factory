@@ -1078,6 +1078,39 @@ impl FactoryStore {
         })
     }
 
+    /// Atomically persist a Workflow v2 requirement start (`Requirement`, `Run`, optional implicit
+    /// singleton `Plan` + `Change`, initial `StageAttempt`, and optional initial `GateRecord` or
+    /// `ExternalWait`) in ONE `BEGIN IMMEDIATE` transaction so a concurrently deleted persona rolls
+    /// back all rows cleanly (P1-2).
+    #[allow(clippy::too_many_arguments)]
+    pub fn persist_requirement_start_v2_atomic(
+        &self,
+        requirement: &Requirement,
+        run: &Run,
+        singleton_plan_and_change: Option<(&Plan, &Change)>,
+        attempt: &StageAttempt,
+        maybe_gate: Option<&GateRecord>,
+        maybe_wait: Option<&ExternalWait>,
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        self.with_write_tx(|_tx| {
+            self.upsert_requirement(requirement)?;
+            self.upsert_run(run)?;
+            if let Some((plan, change)) = singleton_plan_and_change {
+                self.upsert_plan(plan)?;
+                self.upsert_change(change)?;
+            }
+            if let Some(gate) = maybe_gate {
+                self.open_human_stage_and_gate_atomic(attempt, gate, now_ms)?;
+            } else if let Some(wait) = maybe_wait {
+                self.open_wait_stage_and_external_wait_atomic(attempt, wait, now_ms)?;
+            } else {
+                self.upsert_stage_attempt(attempt)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Atomically persist a zero-harness `kind: human` StageAttempt AND register its coordinator-only
     /// `HumanStageDecision` gate + set Run/Change status to `WaitingForHuman` in ONE tx (P0 #3).
     pub fn open_human_stage_and_gate_atomic(

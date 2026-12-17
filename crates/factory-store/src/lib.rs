@@ -692,7 +692,6 @@ impl FactoryStore {
     /// Note: on conflict, `last_event_offset` is intentionally preserved — event checkpoints
     /// MUST only advance atomically alongside event persistence via `ingest_stage_events`.
     pub fn upsert_stage_attempt(&self, attempt: &StageAttempt) -> StoreResult<()> {
-        self.verify_persona_exists_for_new_attempt(&attempt.id, attempt.persona_id.as_deref())?;
         let offset = validate_safe_offset(attempt.last_event_offset)?;
         let mux_handle_json = attempt
             .mux_handle
@@ -704,42 +703,48 @@ impl FactoryStore {
         let status = encode_enum(&attempt.status)?;
         let verdict = attempt.verdict.as_ref().map(encode_enum).transpose()?;
 
-        self.conn.execute(
-            "INSERT INTO stage_attempts (
-                id, run_id, change_id, stage_id, stage_kind, board_column, stage_label,
-                attempt_no, parent_attempt_id, transition_reason,
-                node_id, persona_id, mux_handle_json, last_event_offset, status, verdict,
-                outcome_transition, started_at_ms, ended_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
-             ON CONFLICT(id) DO UPDATE SET
-               mux_handle_json = excluded.mux_handle_json,
-               status = excluded.status,
-               verdict = excluded.verdict,
-               outcome_transition = COALESCE(excluded.outcome_transition, stage_attempts.outcome_transition),
-               ended_at_ms = excluded.ended_at_ms",
-            params![
-                attempt.id,
-                attempt.run_id,
-                attempt.change_id,
-                attempt.stage_id,
-                stage_kind,
-                board_column,
-                attempt.stage_label,
-                attempt.attempt_no,
-                attempt.parent_attempt_id,
-                attempt.transition_reason,
-                attempt.node_id.as_ref().map(NodeId::as_str),
-                attempt.persona_id,
-                mux_handle_json,
-                offset,
-                status,
-                verdict,
-                attempt.outcome_transition,
-                attempt.started_at_ms,
-                attempt.ended_at_ms,
-            ],
-        )?;
-        Ok(())
+        self.with_write_tx(|tx| {
+            self.verify_persona_exists_for_new_attempt(
+                &attempt.id,
+                attempt.persona_id.as_deref(),
+            )?;
+            tx.execute(
+                "INSERT INTO stage_attempts (
+                    id, run_id, change_id, stage_id, stage_kind, board_column, stage_label,
+                    attempt_no, parent_attempt_id, transition_reason,
+                    node_id, persona_id, mux_handle_json, last_event_offset, status, verdict,
+                    outcome_transition, started_at_ms, ended_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                 ON CONFLICT(id) DO UPDATE SET
+                   mux_handle_json = excluded.mux_handle_json,
+                   status = excluded.status,
+                   verdict = excluded.verdict,
+                   outcome_transition = COALESCE(excluded.outcome_transition, stage_attempts.outcome_transition),
+                   ended_at_ms = excluded.ended_at_ms",
+                params![
+                    attempt.id,
+                    attempt.run_id,
+                    attempt.change_id,
+                    attempt.stage_id,
+                    stage_kind,
+                    board_column,
+                    attempt.stage_label,
+                    attempt.attempt_no,
+                    attempt.parent_attempt_id,
+                    attempt.transition_reason,
+                    attempt.node_id.as_ref().map(NodeId::as_str),
+                    attempt.persona_id,
+                    mux_handle_json,
+                    offset,
+                    status,
+                    verdict,
+                    attempt.outcome_transition,
+                    attempt.started_at_ms,
+                    attempt.ended_at_ms,
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     /// Atomically persist a batch of decoded `events.jsonl` events and advance `last_event_offset`

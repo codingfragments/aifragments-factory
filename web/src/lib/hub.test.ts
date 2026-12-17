@@ -83,9 +83,11 @@ describe('Factory Hub view-model helpers (M1b PR 2)', () => {
 		expect(verifierAudit?.hasPersonaAdditions).toBe(false);
 	});
 
-	it('computes telemetry rollup across all 7 seeded demo runs (P2-7 parity)', () => {
+	it('computes telemetry rollup across all 7 seeded demo runs with exact run_id parity (P2-7)', () => {
 		const snap = createStaticDemoSnapshot();
-		expect(snap.telemetry_summaries).toHaveLength(snap.runs.length);
+		expect(snap.telemetry_summaries.map((t) => t.run_id).sort()).toEqual(
+			snap.runs.map((r) => r.id).sort()
+		);
 		const demoRollup = computeTelemetryRollup(snap.telemetry_summaries);
 		expect(demoRollup.totalRuns).toBe(7);
 		expect(demoRollup.totalCostUsd).toBeCloseTo(0.41, 6);
@@ -230,13 +232,50 @@ describe('Factory Hub view-model helpers (M1b PR 2)', () => {
 			expect(complexRoundTrip.persona).toEqual(complexPersona);
 		}
 
-		// P2-1: Strict HTTP(S) URL host validation
+		// P2-1 & P2-4: Strict RFC-3986 HTTP(S) URL authority validation (including IPv6 & port rules)
 		expect(isValidHttpUrl('https://mcp.internal.local/v1')).toBe(true);
 		expect(isValidHttpUrl('http://127.0.0.1:8080/mcp')).toBe(true);
+		expect(isValidHttpUrl('http://[::1]:8080/mcp')).toBe(true);
 		expect(isValidHttpUrl('https://')).toBe(false);
 		expect(isValidHttpUrl('https:///no-host')).toBe(false);
+		expect(isValidHttpUrl('https://[not-an-ip]/')).toBe(false);
+		expect(isValidHttpUrl('https://example.com:80:90/')).toBe(false);
+		expect(isValidHttpUrl('https://example.com:+80/')).toBe(false);
 		expect(isValidHttpUrl('https://user@host.local')).toBe(false);
 		expect(isValidHttpUrl('javascript:alert(1)')).toBe(false);
+
+		// P2-5: C1 control character (U+0081) rejected matching Rust `char::is_control()`
+		expect(
+			parsePersonaFormDraft({
+				...emptyPersonaFormDraft(),
+				id: 'c1-ctrl-test',
+				name: 'C1 Control',
+				role: 'Valid',
+				mcpServers: [
+					{
+						name: 'ctrl-srv',
+						transport: 'command',
+						command: 'node',
+						args: ['ok', 'bad\u0081arg'],
+						url: '',
+						envPassthroughText: ''
+					}
+				]
+			}).ok
+		).toBe(false);
+
+		// P2-6: Model IDs containing ':' (e.g. ollama/llama3:8b:medium) round-trip losslessly
+		const colonModelPersona = {
+			...rel,
+			id: 'local-ollama',
+			models: [{ provider: 'ollama', id: 'llama3:8b', thinking: 'medium' as const }],
+			mcp_allowlist: { servers: [] }
+		};
+		const colonRoundTrip = parsePersonaFormDraft(personaToFormDraft(colonModelPersona));
+		expect(colonRoundTrip.ok).toBe(true);
+		if (colonRoundTrip.ok) {
+			expect(colonRoundTrip.persona).toEqual(colonModelPersona);
+		}
 	});
 
 	it('uses exact Rust-exported Workflow v2 catalog fixture (P1-9 parity)', () => {

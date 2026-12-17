@@ -1372,7 +1372,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				duration_ms: 31_700
 			},
 			{
-				run_id: 'run-m0-done',
+				run_id: 'run-m0-domain',
 				total_input_tokens: 0,
 				total_output_tokens: 0,
 				total_cache_read_tokens: 0,
