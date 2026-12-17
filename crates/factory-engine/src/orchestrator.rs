@@ -935,17 +935,44 @@ impl FactoryEngine {
                     attempt.stage_id
                 ))
             })?;
-            let (sha_key, dir_key) = if stage_spec
+            let wants_resolved = stage_spec
                 .artifact_inputs
                 .iter()
-                .any(|n| n == "resolved.diff")
-            {
-                ("merge_verify/manifest-sha256", "merge_verify/stage-dir")
-            } else {
-                ("conflict/manifest-sha256", "conflict/stage-dir")
-            };
+                .any(|n| n == "resolved.diff");
+            // P1 #6: Resolve repository-scoped `conflict/repo/<repo_id>` context (falling back to
+            // legacy Change-scoped keys if present) so multi-repo conflicts never overwrite each other!
             let (pinned_sha, src_dir) = with_store(store, |s| {
                 let entries = s.list_task_memory_entries(&run.id, Some(cid))?;
+                if let Some(active_repo) = entries
+                    .iter()
+                    .find(|e| e.mem_key == "conflict/active_repo")
+                    .map(|e| e.content.as_str())
+                    && let Some(ctx_entry) = entries
+                        .iter()
+                        .find(|e| e.mem_key == format!("conflict/repo/{active_repo}"))
+                    && let Ok(ctx) = serde_json::from_str::<ConflictRepoContext>(&ctx_entry.content)
+                {
+                    if wants_resolved {
+                        let sha = ctx.verify_manifest_sha256.ok_or_else(|| {
+                            EngineError::InvalidState(format!(
+                                "missing `verify_manifest_sha256` for repo `{active_repo}`"
+                            ))
+                        })?;
+                        let dir = ctx.verify_dir.ok_or_else(|| {
+                            EngineError::InvalidState(format!(
+                                "missing `verify_dir` for repo `{active_repo}`"
+                            ))
+                        })?;
+                        return Ok((sha, dir));
+                    } else {
+                        return Ok((ctx.manifest_sha256, ctx.conflict_dir));
+                    }
+                }
+                let (sha_key, dir_key) = if wants_resolved {
+                    ("merge_verify/manifest-sha256", "merge_verify/stage-dir")
+                } else {
+                    ("conflict/manifest-sha256", "conflict/stage-dir")
+                };
                 let sha = entries
                     .iter()
                     .find(|e| e.mem_key == sha_key)
@@ -1317,6 +1344,21 @@ impl FactoryEngine {
             .ingest_v2_stage_artifacts(store, project, run, completed_attempt, now_ms)
             .await?;
 
+        // P0 #1: Track verified conflict-resolution milestones (`merge_verify` & `test_review`)
+        // so `push_pr` can safely clear `RestackState::Conflict -> Idle` ONLY after required verification passes!
+        if completed_attempt.verdict == Some(StageVerdict::Pass)
+            && let Some(ref cid) = completed_attempt.change_id
+        {
+            self.record_conflict_verification_progress(
+                store,
+                &workflow,
+                &run.id,
+                cid,
+                &completed_attempt.stage_id,
+                now_ms,
+            )?;
+        }
+
         let completed_stage_spec = find_stage_v2(
             &workflow,
             &completed_attempt.stage_id,
@@ -1368,6 +1410,15 @@ impl FactoryEngine {
                                 &summary,
                                 now_ms,
                             );
+                        }
+                        MergeCompletionCheck::DeferredForTakeover => {
+                            return Ok(StageAdvanceOutcome {
+                                decision: DagDecision::HoldForTakeover,
+                                launched_attempt: None,
+                                opened_gate: None,
+                                arch_report: None,
+                                docs_summary: None,
+                            });
                         }
                         MergeCompletionCheck::Failed { reason } => {
                             with_store(store, |s| {
@@ -1477,6 +1528,7 @@ impl FactoryEngine {
                             &run.id,
                             new_plan_yaml,
                             Some(draft_id.as_str()),
+                            workflow.delivery.branch_strategy,
                             workflow.delivery.max_plan_revisions,
                             now_ms,
                         )? {
@@ -1490,7 +1542,7 @@ impl FactoryEngine {
                                 });
                             }
                             ReplanOutcome::SupersededToNewPlan { .. } => {
-                                return self
+                                let out = self
                                     .schedule_ready_changes_in_loop(
                                         store,
                                         project,
@@ -1499,7 +1551,16 @@ impl FactoryEngine {
                                         &workflow,
                                         now_ms,
                                     )
-                                    .await;
+                                    .await?;
+                                let _ = with_store(store, |s| {
+                                    s.delete_task_memory_entry_by_key(
+                                        &run.id,
+                                        None,
+                                        "control/pending_action/schedule_loop",
+                                    )?;
+                                    Ok(())
+                                });
+                                return Ok(out);
                             }
                         }
                     }
@@ -1586,6 +1647,15 @@ impl FactoryEngine {
                                 &summary,
                                 now_ms,
                             );
+                        }
+                        MergeCompletionCheck::DeferredForTakeover => {
+                            return Ok(StageAdvanceOutcome {
+                                decision: DagDecision::HoldForTakeover,
+                                launched_attempt: None,
+                                opened_gate: None,
+                                arch_report: None,
+                                docs_summary: None,
+                            });
                         }
                         MergeCompletionCheck::Failed { reason } => {
                             with_store(store, |s| {
@@ -1796,6 +1866,7 @@ impl FactoryEngine {
                         Some(RunStatus::NeedsIntervention),
                         None,
                         None,
+                        None,
                         &[],
                         &[],
                         now_ms,
@@ -1849,6 +1920,15 @@ impl FactoryEngine {
                         )
                         .await;
                 }
+                MergeCompletionCheck::DeferredForTakeover => {
+                    return Ok(StageAdvanceOutcome {
+                        decision: DagDecision::HoldForTakeover,
+                        launched_attempt: None,
+                        opened_gate: None,
+                        arch_report: None,
+                        docs_summary: None,
+                    });
+                }
                 MergeCompletionCheck::NeedsHumanConfirm { .. }
                 | MergeCompletionCheck::Failed { .. } => {
                     with_store(store, |s| {
@@ -1859,6 +1939,7 @@ impl FactoryEngine {
                             None,
                             None,
                             Some(RunStatus::NeedsIntervention),
+                            None,
                             None,
                             None,
                             &[],
@@ -1890,8 +1971,113 @@ impl FactoryEngine {
             Some(StageVerdict::Pass),
         )?;
 
+        let gated_stage_spec = find_stage_v2(
+            &workflow,
+            &gated_attempt.stage_id,
+            gated_attempt.change_id.is_some(),
+        )
+        .ok();
+        let gated_requires_confirm = gated_stage_spec
+            .map(|s| s.require_human_confirm)
+            .unwrap_or(false);
+
         match target {
             V2TransitionTarget::Completed => {
+                // P0 #6: Enforce the EXACT SAME verified PR merge & confirmation invariant on
+                // human-stage `$completed` transitions (including implicit singleton PR workflows)!
+                let maybe_cid = match gated_attempt.change_id.clone() {
+                    Some(cid) => Some(cid),
+                    None if workflow_has_pr_delivery(&workflow) => with_store(store, |s| {
+                        let active_plan = s.get_active_plan(run_id)?;
+                        if let Some(p) = active_plan
+                            && p.implicit
+                        {
+                            return Ok(s
+                                .list_changes(Some(run_id), Some(&p.id))?
+                                .into_iter()
+                                .next()
+                                .map(|c| c.id));
+                        }
+                        Ok(None)
+                    })?,
+                    None => None,
+                };
+                if let Some(ref cid) = maybe_cid {
+                    match self
+                        .verify_or_execute_change_merge_for_completion(
+                            store,
+                            &workflow,
+                            run_id,
+                            cid,
+                            gated_requires_confirm,
+                            None,
+                            now_ms,
+                        )
+                        .await?
+                    {
+                        MergeCompletionCheck::VerifiedMerged => {
+                            let _ = self
+                                .restack_dependent_changes_after_parent_merge(
+                                    store, run_id, cid, now_ms,
+                                )
+                                .await?;
+                        }
+                        MergeCompletionCheck::NeedsHumanConfirm {
+                            fingerprint,
+                            summary,
+                        } => {
+                            return self.open_merge_confirm_gate_from_human_gate(
+                                store,
+                                run_id,
+                                cid,
+                                &gated_attempt,
+                                &prior_attempts,
+                                gate_id,
+                                &fingerprint,
+                                &summary,
+                                now_ms,
+                            );
+                        }
+                        MergeCompletionCheck::DeferredForTakeover => {
+                            return Ok(StageAdvanceOutcome {
+                                decision: DagDecision::HoldForTakeover,
+                                launched_attempt: None,
+                                opened_gate: None,
+                                arch_report: None,
+                                docs_summary: None,
+                            });
+                        }
+                        MergeCompletionCheck::Failed { reason } => {
+                            with_store(store, |s| {
+                                s.consume_human_stage_decision_and_transition_atomic(
+                                    run_id,
+                                    gate_id,
+                                    None,
+                                    None,
+                                    None,
+                                    Some(RunStatus::NeedsIntervention),
+                                    edited_plan_yaml.as_deref(),
+                                    None,
+                                    None,
+                                    &[],
+                                    &[],
+                                    now_ms,
+                                )?;
+                                Ok(())
+                            })?;
+                            return Ok(StageAdvanceOutcome {
+                                decision: DagDecision::EscalateUnroutableBlocker {
+                                    stage_id: gated_attempt.stage_id,
+                                    reason,
+                                },
+                                launched_attempt: None,
+                                opened_gate: None,
+                                arch_report: None,
+                                docs_summary: None,
+                            });
+                        }
+                    }
+                }
                 with_store(store, |s| {
                     s.consume_human_stage_decision_and_transition_atomic(
                         run_id,
@@ -1901,6 +2087,7 @@ impl FactoryEngine {
                         None,
                         Some(RunStatus::Completed),
                         edited_plan_yaml.as_deref(),
+                        None,
                         None,
                         &[],
                         &[],
@@ -1926,6 +2113,7 @@ impl FactoryEngine {
                         None,
                         Some(RunStatus::Cancelled),
                         edited_plan_yaml.as_deref(),
+                        None,
                         None,
                         &[],
                         &[],
@@ -1954,6 +2142,7 @@ impl FactoryEngine {
                         None,
                         Some(RunStatus::NeedsIntervention),
                         edited_plan_yaml.as_deref(),
+                        None,
                         None,
                         &[],
                         &[],
@@ -2025,6 +2214,7 @@ impl FactoryEngine {
                                 None,
                                 edited_plan_yaml.as_deref(),
                                 None,
+                                None,
                                 &[],
                                 &[],
                                 now_ms,
@@ -2081,6 +2271,7 @@ impl FactoryEngine {
                                 None,
                                 edited_plan_yaml.as_deref(),
                                 None,
+                                None,
                                 &[],
                                 &[],
                                 now_ms,
@@ -2118,6 +2309,7 @@ impl FactoryEngine {
                                 Some(&next_wait),
                                 None,
                                 edited_plan_yaml.as_deref(),
+                                None,
                                 None,
                                 &[],
                                 &[],
@@ -2164,6 +2356,7 @@ impl FactoryEngine {
                                 None,
                                 None,
                                 Some(&plan_to_activate),
+                                Some(workflow.delivery.max_plan_revisions),
                                 &materialized_changes,
                                 &fanout_attempts,
                                 now_ms,
@@ -2204,12 +2397,18 @@ impl FactoryEngine {
                 }
             }
             V2TransitionTarget::ChangeDone => {
-                // P0 #4 & #5 & P1 #1: Verify PR merge invariant, then route through the SAME
-                // atomic `all_merged` evaluator (launching `doc` if declared, never skipping it!).
+                // P0 #4 & #5 & #6 & P1 #1: Verify PR merge invariant (honoring `require_human_confirm`!),
+                // then route through the SAME atomic `all_merged` evaluator!
                 if let Some(ref cid) = gated_attempt.change_id {
                     match self
                         .verify_or_execute_change_merge_for_completion(
-                            store, &workflow, run_id, cid, false, None, now_ms,
+                            store,
+                            &workflow,
+                            run_id,
+                            cid,
+                            gated_requires_confirm,
+                            None,
+                            now_ms,
                         )
                         .await?
                     {
@@ -2220,8 +2419,32 @@ impl FactoryEngine {
                                 )
                                 .await?;
                         }
-                        MergeCompletionCheck::NeedsHumanConfirm { .. }
-                        | MergeCompletionCheck::Failed { .. } => {
+                        MergeCompletionCheck::NeedsHumanConfirm {
+                            fingerprint,
+                            summary,
+                        } => {
+                            return self.open_merge_confirm_gate_from_human_gate(
+                                store,
+                                run_id,
+                                cid,
+                                &gated_attempt,
+                                &prior_attempts,
+                                gate_id,
+                                &fingerprint,
+                                &summary,
+                                now_ms,
+                            );
+                        }
+                        MergeCompletionCheck::DeferredForTakeover => {
+                            return Ok(StageAdvanceOutcome {
+                                decision: DagDecision::HoldForTakeover,
+                                launched_attempt: None,
+                                opened_gate: None,
+                                arch_report: None,
+                                docs_summary: None,
+                            });
+                        }
+                        MergeCompletionCheck::Failed { reason } => {
                             with_store(store, |s| {
                                 s.consume_human_stage_decision_and_transition_atomic(
                                     run_id,
@@ -2232,6 +2455,7 @@ impl FactoryEngine {
                                     Some(RunStatus::NeedsIntervention),
                                     edited_plan_yaml.as_deref(),
                                     None,
+                                    None,
                                     &[],
                                     &[],
                                     now_ms,
@@ -2241,9 +2465,7 @@ impl FactoryEngine {
                             return Ok(StageAdvanceOutcome {
                                 decision: DagDecision::EscalateUnroutableBlocker {
                                     stage_id: gated_attempt.stage_id,
-                                    reason: format!(
-                                        "change `{cid}` lacks verified merged PRs for all target_repos"
-                                    ),
+                                    reason,
                                 },
                                 launched_attempt: None,
                                 opened_gate: None,
@@ -2300,6 +2522,7 @@ impl FactoryEngine {
                             None,
                             None,
                             Some(&plan_to_activate),
+                            Some(workflow.delivery.max_plan_revisions),
                             &materialized_changes,
                             &fanout_attempts,
                             now_ms,
@@ -2343,6 +2566,7 @@ impl FactoryEngine {
                         None,
                         None,
                         Some(RunStatus::NeedsIntervention),
+                        None,
                         None,
                         None,
                         &[],
@@ -2470,6 +2694,35 @@ impl FactoryEngine {
                 live_head,
                 live.approved_and_green_for_head_and_base,
             ) {
+                return Ok(false);
+            }
+
+            // P0 #5 (RFC-004 §7.2 hard guarantee 4): Reload active Plan, Change ownership, and
+            // takeover status IMMEDIATELY BEFORE each individual `pr.merge` mutation!
+            let merge_blocked = with_store(store, |s| {
+                let run_now = s.list_runs()?.into_iter().find(|r| r.id == run_id);
+                let active_plan_id = s.get_active_plan(run_id)?.map(|p| p.id);
+                let ch_now = s
+                    .list_changes(Some(run_id), None)?
+                    .into_iter()
+                    .find(|c| c.id == change_id);
+                let any_att_paused = s.list_stage_attempts(Some(run_id))?.into_iter().any(|a| {
+                    a.change_id.as_deref() == Some(change_id)
+                        && a.status == StageAttemptStatus::PausedForTakeover
+                });
+                let paused = run_now
+                    .as_ref()
+                    .is_some_and(|r| r.status == RunStatus::PausedForTakeover)
+                    || ch_now
+                        .as_ref()
+                        .is_some_and(|c| c.status == ChangeStatus::PausedForTakeover)
+                    || any_att_paused;
+                let plan_mismatch = ch_now
+                    .as_ref()
+                    .is_none_or(|c| active_plan_id.as_deref() != Some(c.plan_id.as_str()));
+                Ok((paused, plan_mismatch))
+            })?;
+            if merge_blocked.0 || merge_blocked.1 {
                 return Ok(false);
             }
 
@@ -2621,9 +2874,63 @@ impl FactoryEngine {
             let mut clear_intent = false;
 
             match kind {
+                "schedule_loop" => {
+                    // P0 #3: Recover ready-Change fan-out after direct supersession or non-final Change!
+                    let ctx_opt = with_store(store, |s| {
+                        let run = s.list_runs()?.into_iter().find(|r| r.id == run_id);
+                        let req = run.as_ref().and_then(|r| {
+                            s.list_requirements()
+                                .ok()?
+                                .into_iter()
+                                .find(|rq| rq.id == r.requirement_id)
+                        });
+                        let proj = req.as_ref().and_then(|rq| {
+                            s.list_projects()
+                                .ok()?
+                                .into_iter()
+                                .find(|p| p.id == rq.project_id)
+                        });
+                        Ok(proj.zip(req).zip(run))
+                    })?;
+                    if let Some(((project, requirement), run)) = ctx_opt {
+                        if run.status != RunStatus::PausedForTakeover {
+                            let _ = self
+                                .schedule_ready_changes_in_loop(
+                                    store,
+                                    &project,
+                                    &requirement,
+                                    &run,
+                                    &workflow,
+                                    now_ms,
+                                )
+                                .await?;
+                            clear_intent = true;
+                        }
+                    } else {
+                        clear_intent = true;
+                    }
+                }
+                "restack_change" => {
+                    let _ = self
+                        .reconcile_pending_restacks_for_run(store, run_id, now_ms)
+                        .await?;
+                    // Clear ONLY once no PR of `cid` remains in `Pending`/`RebasedPendingPush`/`PushedPendingRetarget`
+                    let still_pending = with_store(store, |s| {
+                        Ok(s.list_change_repo_prs(Some(cid))?.iter().any(|p| {
+                            matches!(
+                                p.restack_state,
+                                RestackState::Pending
+                                    | RestackState::RebasedPendingPush
+                                    | RestackState::PushedPendingRetarget
+                            )
+                        }))
+                    })?;
+                    if !still_pending {
+                        clear_intent = true;
+                    }
+                }
                 "execute_merge" => {
                     if !cid.is_empty() && self.pr_plugin.is_some() {
-                        // Respect `require_human_confirm` if a merge stage exists with that flag!
                         let req_confirm = workflow
                             .stages
                             .iter()
@@ -2668,8 +2975,9 @@ impl FactoryEngine {
                                 )?;
                                 clear_intent = true;
                             }
-                            MergeCompletionCheck::Failed { .. } => {
-                                // Keep durable intent for retry unless PRs closed/escalated!
+                            MergeCompletionCheck::DeferredForTakeover
+                            | MergeCompletionCheck::Failed { .. } => {
+                                // P0 #5: Leave intent pending while PausedForTakeover or transient failure!
                             }
                         }
                     }
@@ -2694,10 +3002,66 @@ impl FactoryEngine {
                     clear_intent = true;
                 }
                 "replan" => {
-                    with_store(store, |s| {
-                        s.update_run_status(run_id, RunStatus::NeedsIntervention, None, now_ms)?;
-                        Ok(())
-                    })?;
+                    // P1 #4: Honor `workflow.delivery.on_plan_invalidated` (AutoReplanV2 -> launch `plan`!)
+                    if workflow.delivery.on_plan_invalidated == PlanInvalidationPolicy::AutoReplanV2
+                        && let Ok(plan_stage) = find_stage_v2(&workflow, "plan", false)
+                    {
+                        let plan_att_id = with_store(store, |s| {
+                            let prior = s.list_stage_attempts(Some(run_id))?;
+                            let next_no = prior
+                                .iter()
+                                .filter(|a| a.stage_id == plan_stage.id && a.change_id.is_none())
+                                .map(|a| a.attempt_no)
+                                .max()
+                                .unwrap_or(0)
+                                .saturating_add(1);
+                            let aid = format!("att-{}", Uuid::new_v4().simple());
+                            s.upsert_stage_attempt(&StageAttempt {
+                                id: aid.clone(),
+                                run_id: run_id.to_string(),
+                                change_id: None,
+                                stage_id: plan_stage.id.clone(),
+                                stage_kind: StageKind::Harness,
+                                board_column: plan_stage.board_column,
+                                stage_label: plan_stage
+                                    .label
+                                    .clone()
+                                    .or_else(|| Some(plan_stage.id.clone())),
+                                attempt_no: next_no,
+                                parent_attempt_id: None,
+                                transition_reason: Some("sensor:auto_replan_v2".into()),
+                                node_id: Some(self.transport.node_id().clone()),
+                                persona_id: plan_stage.persona.clone(),
+                                mux_handle: None,
+                                last_event_offset: 0,
+                                status: StageAttemptStatus::Queued,
+                                verdict: None,
+                                outcome_transition: None,
+                                started_at_ms: now_ms,
+                                ended_at_ms: None,
+                            })?;
+                            s.update_run_status(
+                                run_id,
+                                RunStatus::Running,
+                                Some(&plan_stage.id),
+                                now_ms,
+                            )?;
+                            Ok(aid)
+                        })?;
+                        let _ = self
+                            .launch_queued_v2_attempt(store, run_id, &plan_att_id)
+                            .await;
+                    } else {
+                        with_store(store, |s| {
+                            s.update_run_status(
+                                run_id,
+                                RunStatus::NeedsIntervention,
+                                None,
+                                now_ms,
+                            )?;
+                            Ok(())
+                        })?;
+                    }
                     clear_intent = true;
                 }
                 _ => {
@@ -2817,7 +3181,10 @@ impl FactoryEngine {
             {
                 Ok(RestackOutcome::Completed { new_head_sha }) => {
                     recovered += 1;
-                    // Cascade grandchildren onto this newly rebased parent head!
+                    // P0 #4: Durably mark immediate grandchildren `Pending` BEFORE cascading so
+                    // a crash between child and grandchild ALWAYS recovers on restart!
+                    let _ =
+                        mark_child_prs_pending(store, run_id, &pr.change_id, &pr.repo_id, now_ms);
                     recovered += self
                         .cascade_restack_descendants(
                             store,
@@ -2835,6 +3202,8 @@ impl FactoryEngine {
                         store,
                         run_id,
                         &pr.change_id,
+                        &pr.repo_id,
+                        &target_branch,
                         &conflict_dir,
                         &pinned_inputs.manifest_sha256,
                         &new_base_ref,
@@ -2842,17 +3211,21 @@ impl FactoryEngine {
                     )?;
                     recovered += 1;
                 }
-                _ => {}
+                Ok(RestackOutcome::DeferredForTakeover)
+                | Ok(RestackOutcome::EscalatedRemoteDivergence { .. }) => {}
+                Err(_err) => {
+                    // P0 #4: Preserve `Pending` / recovery checkpoint so next tick retries cleanly!
+                }
             }
         }
         Ok(recovered)
     }
 
     /// Topologically cascade stacked PR restacks through ALL descendants (`ch-1 -> ch-2 -> ch-3 -> ...`)
-    /// after `merged_change_id` squash-merged (RFC-004 §7.2, P1 #3):
-    /// - Direct children restack onto `origin/<default_branch>`.
-    /// - Grandchildren (and deeper descendants) immediately restack onto their parent's newly rebased
-    ///   `new_head_sha` using each descendant's preserved immutable `branch_point_sha`!
+    /// after `merged_change_id` squash-merged (RFC-004 §7.2, P0 #4 & P1 #3):
+    /// - Persists `RestackState::Pending` on EVERY direct child BEFORE dispatch (crash-safe!).
+    /// - After each child succeeds, durably marks its grandchildren `Pending` BEFORE continuing!
+    /// - Never discards restack errors (`Pending` remains persisted for watcher recovery!).
     pub async fn restack_dependent_changes_after_parent_merge(
         &self,
         store: &Mutex<FactoryStore>,
@@ -2860,9 +3233,6 @@ impl FactoryEngine {
         merged_change_id: &str,
         now_ms: i64,
     ) -> EngineResult<usize> {
-        let Some(ref plugin) = self.pr_plugin else {
-            return Ok(0);
-        };
         let direct_children: Vec<(ChangeRepoPr, String)> = with_store(store, |s| {
             let Some(active_plan) = s.get_active_plan(run_id)? else {
                 return Ok(Vec::new());
@@ -2873,12 +3243,18 @@ impl FactoryEngine {
                 .map(|r| (r.id.clone(), r))
                 .collect();
             let mut out = Vec::new();
-            for pr in s.list_change_repo_prs(None)? {
+            for mut pr in s.list_change_repo_prs(None)? {
                 if pr.run_id == run_id
                     && pr.plan_id == active_plan.id
                     && pr.parent_change_id.as_deref() == Some(merged_change_id)
                     && pr.state != ChangePrState::Merged
                 {
+                    // P0 #4: Persist restack obligation BEFORE attempting Git/plugin I/O!
+                    if pr.restack_state == RestackState::Idle {
+                        pr.restack_state = RestackState::Pending;
+                        pr.updated_at_ms = now_ms;
+                        s.upsert_change_repo_pr(&pr)?;
+                    }
                     let def_br = repos_map
                         .get(&pr.repo_id)
                         .map(|r| r.default_branch.clone())
@@ -2889,13 +3265,17 @@ impl FactoryEngine {
             Ok(out)
         })?;
 
+        let Some(ref plugin) = self.pr_plugin else {
+            return Ok(0);
+        };
+
         let mut restacked = 0usize;
         for (child_pr, default_branch) in direct_children {
             let new_base_ref = format!("origin/{default_branch}");
-            let conflict_dir = self
-                .work_root
-                .join("stages")
-                .join(format!("conflict-{}-{}", child_pr.change_id, now_ms));
+            let conflict_dir = self.work_root.join("stages").join(format!(
+                "conflict-{}-{}-{}",
+                child_pr.change_id, child_pr.repo_slug, now_ms
+            ));
             match restack_change_repo_pr(
                 store,
                 self.transport.as_ref(),
@@ -2912,7 +3292,15 @@ impl FactoryEngine {
             {
                 Ok(RestackOutcome::Completed { new_head_sha }) => {
                     restacked += 1;
-                    // Cascade to grandchildren (depth 3+) onto child's newly rebased head!
+                    // P0 #4: Mark grandchildren `Pending` durably BEFORE cascading so a crash
+                    // between child and grandchild NEVER loses the cascade!
+                    let _ = mark_child_prs_pending(
+                        store,
+                        run_id,
+                        &child_pr.change_id,
+                        &child_pr.repo_id,
+                        now_ms,
+                    );
                     restacked += self
                         .cascade_restack_descendants(
                             store,
@@ -2930,6 +3318,8 @@ impl FactoryEngine {
                         store,
                         run_id,
                         &child_pr.change_id,
+                        &child_pr.repo_id,
+                        &default_branch,
                         &conflict_dir,
                         &pinned_inputs.manifest_sha256,
                         &new_base_ref,
@@ -2937,7 +3327,11 @@ impl FactoryEngine {
                     )?;
                     restacked += 1;
                 }
-                _ => {}
+                Ok(RestackOutcome::DeferredForTakeover)
+                | Ok(RestackOutcome::EscalatedRemoteDivergence { .. }) => {}
+                Err(_err) => {
+                    // P0 #4: `RestackState::Pending` (or checkpoint) stays persisted for watcher recovery!
+                }
             }
         }
         Ok(restacked)
@@ -2972,26 +3366,33 @@ impl FactoryEngine {
                 let Some(active_plan) = s.get_active_plan(run_id)? else {
                     return Ok(Vec::new());
                 };
-                Ok(s.list_change_repo_prs(None)?
-                    .into_iter()
-                    .filter(|p| {
-                        p.run_id == run_id
-                            && p.plan_id == active_plan.id
-                            && p.repo_id == repo_id
-                            && p.parent_change_id.as_deref() == Some(parent_cid.as_str())
-                            && p.state != ChangePrState::Merged
-                    })
-                    .collect())
+                let mut list = Vec::new();
+                for mut p in s.list_change_repo_prs(None)? {
+                    if p.run_id == run_id
+                        && p.plan_id == active_plan.id
+                        && p.repo_id == repo_id
+                        && p.parent_change_id.as_deref() == Some(parent_cid.as_str())
+                        && p.state != ChangePrState::Merged
+                    {
+                        if p.restack_state == RestackState::Idle {
+                            p.restack_state = RestackState::Pending;
+                            p.updated_at_ms = now_ms;
+                            s.upsert_change_repo_pr(&p)?;
+                        }
+                        list.push(p);
+                    }
+                }
+                Ok(list)
             })?;
 
             for child in children {
                 if !visited.insert(child.change_id.clone()) {
                     continue;
                 }
-                let conflict_dir = self
-                    .work_root
-                    .join("stages")
-                    .join(format!("conflict-{}-{}", child.change_id, now_ms));
+                let conflict_dir = self.work_root.join("stages").join(format!(
+                    "conflict-{}-{}-{}",
+                    child.change_id, child.repo_slug, now_ms
+                ));
                 match restack_change_repo_pr(
                     store,
                     self.transport.as_ref(),
@@ -3008,6 +3409,13 @@ impl FactoryEngine {
                 {
                     Ok(RestackOutcome::Completed { new_head_sha }) => {
                         cascaded += 1;
+                        let _ = mark_child_prs_pending(
+                            store,
+                            run_id,
+                            &child.change_id,
+                            &child.repo_id,
+                            now_ms,
+                        );
                         queue.push_back((child.change_id, child.branch, new_head_sha));
                     }
                     Ok(RestackOutcome::ConflictDetected { pinned_inputs, .. }) => {
@@ -3015,6 +3423,8 @@ impl FactoryEngine {
                             store,
                             run_id,
                             &child.change_id,
+                            &child.repo_id,
+                            &parent_branch,
                             &conflict_dir,
                             &pinned_inputs.manifest_sha256,
                             &parent_head,
@@ -3022,7 +3432,11 @@ impl FactoryEngine {
                         )?;
                         cascaded += 1;
                     }
-                    _ => {}
+                    Ok(RestackOutcome::DeferredForTakeover)
+                    | Ok(RestackOutcome::EscalatedRemoteDivergence { .. }) => {}
+                    Err(_err) => {
+                        // Preserve `Pending` / checkpoint for watcher recovery!
+                    }
                 }
             }
         }
@@ -4027,6 +4441,7 @@ impl FactoryEngine {
                         Some(RunStatus::Completed),
                         edited_plan_yaml,
                         None,
+                        None,
                         &[],
                         &[],
                         now_ms,
@@ -4041,48 +4456,89 @@ impl FactoryEngine {
                     docs_summary: None,
                 });
             }
-            // P1 #1: Atomically consume human gate AND create the outer `all_merged` successor (`doc`)!
+            // P1 #1 & P1 #8: Atomically consume human gate AND create the outer `all_merged`
+            // successor using the stage-kind-specific builder (`Harness`, `Human`, OR `Wait`!)
             let outer_stage = find_stage_v2(workflow, loop_target, false)?;
-            let next_no = prior_attempts
-                .iter()
-                .filter(|a| a.stage_id == outer_stage.id && a.change_id.is_none())
-                .map(|a| a.attempt_no)
-                .max()
-                .unwrap_or(0)
-                .saturating_add(1);
-            let outer_att = StageAttempt {
-                id: format!("att-{}", Uuid::new_v4().simple()),
-                run_id: run.id.clone(),
-                change_id: None,
-                stage_id: outer_stage.id.clone(),
-                stage_kind: outer_stage.kind,
-                board_column: outer_stage.board_column,
-                stage_label: outer_stage
-                    .label
-                    .clone()
-                    .or_else(|| Some(outer_stage.id.clone())),
-                attempt_no: next_no,
-                parent_attempt_id: Some(gated_attempt.id.clone()),
-                transition_reason: Some("all_changes_merged".into()),
-                node_id: Some(self.transport.node_id().clone()),
-                persona_id: outer_stage.persona.clone(),
-                mux_handle: None,
-                last_event_offset: 0,
-                status: StageAttemptStatus::Queued,
-                verdict: None,
-                outcome_transition: None,
-                started_at_ms: now_ms,
-                ended_at_ms: None,
+            let (outer_att, outer_gate, outer_wait) = match outer_stage.kind {
+                StageKind::Harness => {
+                    let next_no = prior_attempts
+                        .iter()
+                        .filter(|a| a.stage_id == outer_stage.id && a.change_id.is_none())
+                        .map(|a| a.attempt_no)
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    (
+                        StageAttempt {
+                            id: format!("att-{}", Uuid::new_v4().simple()),
+                            run_id: run.id.clone(),
+                            change_id: None,
+                            stage_id: outer_stage.id.clone(),
+                            stage_kind: StageKind::Harness,
+                            board_column: outer_stage.board_column,
+                            stage_label: outer_stage
+                                .label
+                                .clone()
+                                .or_else(|| Some(outer_stage.id.clone())),
+                            attempt_no: next_no,
+                            parent_attempt_id: Some(gated_attempt.id.clone()),
+                            transition_reason: Some("all_changes_merged".into()),
+                            node_id: Some(self.transport.node_id().clone()),
+                            persona_id: outer_stage.persona.clone(),
+                            mux_handle: None,
+                            last_event_offset: 0,
+                            status: StageAttemptStatus::Queued,
+                            verdict: None,
+                            outcome_transition: None,
+                            started_at_ms: now_ms,
+                            ended_at_ms: None,
+                        },
+                        None,
+                        None,
+                    )
+                }
+                StageKind::Human => {
+                    let (att, g) = build_human_stage_and_gate(
+                        prior_attempts,
+                        &run.id,
+                        None,
+                        outer_stage,
+                        Some(&gated_attempt.id),
+                        Some("all_changes_merged"),
+                        vec![],
+                        now_ms,
+                    );
+                    (att, Some(g), None)
+                }
+                StageKind::Wait => {
+                    let (att, w) = build_wait_stage_and_external_wait(
+                        prior_attempts,
+                        &run.id,
+                        None,
+                        outer_stage,
+                        Some(&gated_attempt.id),
+                        Some("all_changes_merged"),
+                        now_ms,
+                    )?;
+                    (att, None, Some(w))
+                }
+                StageKind::ChangeLoop => {
+                    return Err(EngineError::InvalidWorkflow {
+                        workflow_id: workflow.id.clone(),
+                        reason: "all_merged cannot target a change_loop stage".into(),
+                    });
+                }
             };
             with_store(store, |s| {
                 s.consume_human_stage_decision_and_transition_atomic(
                     &run.id,
                     gate_id,
                     Some(&outer_att),
-                    None,
-                    None,
+                    outer_gate.as_ref(),
+                    outer_wait.as_ref(),
                     None,
                     edited_plan_yaml,
+                    None,
                     None,
                     &[],
                     &[],
@@ -4090,9 +4546,11 @@ impl FactoryEngine {
                 )?;
                 Ok(())
             })?;
-            let _ = self
-                .launch_queued_v2_attempt(store, &run.id, &outer_att.id)
-                .await?;
+            if outer_att.stage_kind == StageKind::Harness {
+                let _ = self
+                    .launch_queued_v2_attempt(store, &run.id, &outer_att.id)
+                    .await?;
+            }
             return Ok(StageAdvanceOutcome {
                 decision: DagDecision::AdvanceStage {
                     next_stage_id: outer_stage.id.clone(),
@@ -4100,7 +4558,7 @@ impl FactoryEngine {
                     reason: "all_changes_merged".into(),
                 },
                 launched_attempt: Some(outer_att),
-                opened_gate: None,
+                opened_gate: outer_gate,
                 arch_report: None,
                 docs_summary: None,
             });
@@ -4120,6 +4578,7 @@ impl FactoryEngine {
                 None,
                 edited_plan_yaml,
                 Some(&plan_to_activate),
+                Some(workflow.delivery.max_plan_revisions),
                 &materialized_changes,
                 &fanout_attempts,
                 now_ms,
@@ -4222,6 +4681,97 @@ impl FactoryEngine {
                 &parent_attempt.id,
                 &next_att,
                 &gate,
+                now_ms,
+            )?;
+            Ok(())
+        })?;
+        Ok(StageAdvanceOutcome {
+            decision: DagDecision::AdvanceStage {
+                next_stage_id: confirm_stage_id,
+                next_attempt_no: next_no,
+                reason: "require_human_confirm".into(),
+            },
+            launched_attempt: Some(next_att),
+            opened_gate: Some(gate),
+            arch_report: None,
+            docs_summary: None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_merge_confirm_gate_from_human_gate(
+        &self,
+        store: &Mutex<FactoryStore>,
+        run_id: &str,
+        change_id: &str,
+        parent_attempt: &StageAttempt,
+        prior_attempts: &[StageAttempt],
+        parent_gate_id: &str,
+        fingerprint: &str,
+        summary: &str,
+        now_ms: i64,
+    ) -> EngineResult<StageAdvanceOutcome> {
+        let confirm_stage_id = format!("{}_confirm", parent_attempt.stage_id);
+        let next_no = prior_attempts
+            .iter()
+            .filter(|a| a.stage_id == confirm_stage_id && a.change_id.as_deref() == Some(change_id))
+            .map(|a| a.attempt_no)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let att_id = format!("att-{}", Uuid::new_v4().simple());
+        let next_att = StageAttempt {
+            id: att_id.clone(),
+            run_id: run_id.to_string(),
+            change_id: Some(change_id.to_string()),
+            stage_id: confirm_stage_id.clone(),
+            stage_kind: StageKind::Human,
+            board_column: SemanticBoardColumn::PrAndMerge,
+            stage_label: Some("Confirm PR Merge".into()),
+            attempt_no: next_no,
+            parent_attempt_id: Some(parent_attempt.id.clone()),
+            transition_reason: Some("require_human_confirm".into()),
+            node_id: None,
+            persona_id: None,
+            mux_handle: None,
+            last_event_offset: 0,
+            status: StageAttemptStatus::WaitingForHuman,
+            verdict: None,
+            outcome_transition: None,
+            started_at_ms: now_ms,
+            ended_at_ms: None,
+        };
+        let gate = GateRecord {
+            id: format!("gate-{}", Uuid::new_v4().simple()),
+            run_id: run_id.to_string(),
+            attempt_id: att_id,
+            gate_type: GateType::HumanStageDecision,
+            status: GateStatus::Pending,
+            request: GatePayload::HumanStageDecision {
+                stage_id: confirm_stage_id.clone(),
+                stage_label: Some("Confirm PR Merge".into()),
+                prompt: Some(format!("{summary} [heads:{fingerprint}]")),
+                transitions: vec!["confirm_merge".into(), "cancel_merge".into()],
+                artifact_ids: vec![],
+                allow_plan_edit: false,
+            },
+            response: None,
+            created_at_ms: now_ms,
+            resolved_at_ms: None,
+        };
+        with_store(store, |s| {
+            s.consume_human_stage_decision_and_transition_atomic(
+                run_id,
+                parent_gate_id,
+                Some(&next_att),
+                Some(&gate),
+                None,
+                None,
+                None,
+                None,
+                None,
+                &[],
+                &[],
                 now_ms,
             )?;
             Ok(())
@@ -4377,9 +4927,31 @@ impl FactoryEngine {
             return Ok(MergeCompletionCheck::VerifiedMerged);
         }
 
-        let mut head_parts: Vec<String> = change_prs
+        // P0 #5: Check takeover BEFORE attempting any merge or confirmation consumption!
+        let is_paused = with_store(store, |s| {
+            let run_paused = s
+                .list_runs()?
+                .into_iter()
+                .find(|r| r.id == run_id)
+                .is_some_and(|r| r.status == RunStatus::PausedForTakeover);
+            let ch_paused = change.status == ChangeStatus::PausedForTakeover;
+            let att_paused = s.list_stage_attempts(Some(run_id))?.into_iter().any(|a| {
+                a.change_id.as_deref() == Some(change_id)
+                    && a.status == StageAttemptStatus::PausedForTakeover
+            });
+            Ok(run_paused || ch_paused || att_paused)
+        })?;
+        if is_paused {
+            return Ok(MergeCompletionCheck::DeferredForTakeover);
+        }
+
+        // P1 #1: Compute head-binding fingerprint across ALL `change.target_repos` PRs (both Open AND
+        // already-Merged!) so a crash after Repo A merges and before Repo B merges replays with the
+        // EXACT SAME confirmation fingerprint!
+        let mut head_parts: Vec<String> = change
+            .target_repos
             .iter()
-            .filter(|p| p.state != ChangePrState::Merged)
+            .filter_map(|rid| change_prs.iter().find(|p| p.repo_id == *rid))
             .map(|p| {
                 format!(
                     "{}={}",
@@ -4433,6 +5005,22 @@ impl FactoryEngine {
             {
                 return Ok(MergeCompletionCheck::VerifiedMerged);
             }
+            let paused_after = with_store(store, |s| {
+                let rp = s
+                    .list_runs()?
+                    .into_iter()
+                    .find(|r| r.id == run_id)
+                    .is_some_and(|r| r.status == RunStatus::PausedForTakeover);
+                let cp = s
+                    .list_changes(Some(run_id), None)?
+                    .into_iter()
+                    .find(|c| c.id == change_id)
+                    .is_some_and(|c| c.status == ChangeStatus::PausedForTakeover);
+                Ok(rp || cp)
+            })?;
+            if paused_after {
+                return Ok(MergeCompletionCheck::DeferredForTakeover);
+            }
             return Ok(MergeCompletionCheck::Failed {
                 reason: format!(
                     "live-verified ordered merge did not confirm integration for change `{change_id}`"
@@ -4464,7 +5052,7 @@ impl FactoryEngine {
             .join("artifacts");
         let mut ingested_draft_plan: Option<(String, String)> = None;
 
-        // 1. Ingest `plan.yaml` (if emitted by planning stage) -> persist ONE validated Draft Plan!
+        // 1. P1 #3: Replay-idempotent `plan.yaml` ingestion (deterministic Draft ID per attempt!)
         if self
             .transport
             .path_exists(&artifacts_root.join("plan.yaml"))
@@ -4478,17 +5066,26 @@ impl FactoryEngine {
             && let Ok(yaml_str) = String::from_utf8(bytes)
         {
             let parsed = parse_and_validate_plan_yaml(&yaml_str)?;
+            let stable_draft_id = format!("plan-from-{}", completed_attempt.id);
             let draft_id = with_store(store, |s| {
-                let next_ver = s
-                    .list_plans(Some(&run.id))?
+                let existing_plans = s.list_plans(Some(&run.id))?;
+                if let Some(existing) = existing_plans.iter().find(|p| p.id == stable_draft_id) {
+                    if existing.status == PlanStatus::Draft {
+                        let mut updated = existing.clone();
+                        updated.summary = parsed.summary;
+                        updated.plan_yaml = yaml_str.clone();
+                        s.upsert_plan(&updated)?;
+                    }
+                    return Ok(existing.id.clone());
+                }
+                let next_ver = existing_plans
                     .iter()
                     .map(|p| p.version)
                     .max()
                     .unwrap_or(0)
                     .saturating_add(1);
-                let draft_id = format!("plan-{}", Uuid::new_v4().simple());
                 let draft = Plan {
-                    id: draft_id.clone(),
+                    id: stable_draft_id.clone(),
                     run_id: run.id.clone(),
                     version: next_ver,
                     implicit: false,
@@ -4500,7 +5097,7 @@ impl FactoryEngine {
                     approved_at_ms: None,
                 };
                 s.upsert_plan(&draft)?;
-                Ok(draft_id)
+                Ok(stable_draft_id)
             })?;
             ingested_draft_plan = Some((draft_id, yaml_str));
         }
@@ -4603,7 +5200,7 @@ impl FactoryEngine {
                     let preserved_cursor = existing_pr
                         .map(|p| p.cursor_json.clone())
                         .unwrap_or_else(|| "{}".into());
-                    let preserved_restack = existing_pr
+                    let mut next_restack = existing_pr
                         .map(|p| p.restack_state)
                         .unwrap_or(RestackState::Idle);
                     // P1 #7: Authoritative merge_order from coordinator `topology.yaml`!
@@ -4611,15 +5208,82 @@ impl FactoryEngine {
                         .as_ref()
                         .map(|t| t.merge_order_for(&repo.slug))
                         .unwrap_or(entry.merge_order);
+
+                    // P1 #5: Coordinator-owned lineage takes STRICT PRIORITY; reject conflicting
+                    // artifact-supplied `parent_change_id` or `branch_point_sha`!
                     let seeded = seeded_links.get(&repo.id);
-                    let parent_change_id = entry
-                        .parent_change_id
-                        .or_else(|| existing_pr.and_then(|p| p.parent_change_id.clone()))
+                    let coord_parent = existing_pr
+                        .and_then(|p| p.parent_change_id.clone())
                         .or_else(|| seeded.map(|(pid, _)| pid.clone()));
-                    let branch_point_sha = entry
-                        .branch_point_sha
-                        .or_else(|| existing_pr.and_then(|p| p.branch_point_sha.clone()))
+                    let coord_branch_point = existing_pr
+                        .and_then(|p| p.branch_point_sha.clone())
                         .or_else(|| seeded.map(|(_, sha)| sha.clone()));
+
+                    if let (Some(cp), Some(ep)) = (&coord_parent, &entry.parent_change_id)
+                        && cp != ep
+                    {
+                        return Err(EngineError::InvalidState(format!(
+                            "pr-result.json parent_change_id `{ep}` conflicts with coordinator lineage `{cp}`"
+                        )));
+                    }
+                    if let (Some(cb), Some(eb)) = (&coord_branch_point, &entry.branch_point_sha)
+                        && cb != eb
+                    {
+                        return Err(EngineError::InvalidState(format!(
+                            "pr-result.json branch_point_sha `{eb}` conflicts with immutable coordinator branch point `{cb}`"
+                        )));
+                    }
+
+                    let mut parent_change_id = coord_parent.or(entry.parent_change_id);
+                    let mut branch_point_sha = coord_branch_point.or(entry.branch_point_sha);
+                    let mut effective_base_branch = entry.base_branch;
+
+                    // P0 #1: Explicit verified conflict-completion transition! ONLY when `merge_verify`
+                    // (and `test_review` if required) passed on THIS repo's `ConflictRepoContext` may
+                    // `RestackState::Conflict` clear back to `RestackState::Idle`!
+                    let conflict_key = format!("conflict/repo/{}", repo.id);
+                    let conflict_ctx_opt = s
+                        .list_task_memory_entries(&run.id, Some(cid))?
+                        .into_iter()
+                        .find(|e| e.mem_key == conflict_key)
+                        .and_then(|e| serde_json::from_str::<ConflictRepoContext>(&e.content).ok());
+                    if next_restack == RestackState::Conflict
+                        && let Some(ref cctx) = conflict_ctx_opt
+                        && cctx.verified
+                    {
+                        next_restack = RestackState::Idle;
+                        effective_base_branch = cctx.new_base_branch.clone();
+                        if let Some(ref new_bp) = cctx.resolved_base_sha {
+                            branch_point_sha = Some(new_bp.clone());
+                        }
+                        if effective_base_branch == repo.default_branch {
+                            parent_change_id = None;
+                        }
+                        let _ =
+                            s.delete_task_memory_entry_by_key(&run.id, Some(cid), &conflict_key);
+                    }
+
+                    // P0 #4: Parent-merged-before-child-PR reconciliation! If this newly published
+                    // stacked child has a parent Change that ALREADY merged while the child was
+                    // still implementing, persist `RestackState::Pending` + durable restack intent!
+                    let mut needs_immediate_restack = false;
+                    if next_restack == RestackState::Idle
+                        && let Some(ref pid) = parent_change_id
+                    {
+                        let parent_already_merged = s
+                            .list_changes(Some(&run.id), Some(&change.plan_id))?
+                            .into_iter()
+                            .find(|c| c.id == *pid)
+                            .is_some_and(|c| c.status == ChangeStatus::Merged)
+                            || s.list_change_repo_prs(Some(pid))?
+                                .into_iter()
+                                .find(|p| p.repo_id == repo.id)
+                                .is_some_and(|p| p.state == ChangePrState::Merged);
+                        if parent_already_merged && effective_base_branch != repo.default_branch {
+                            next_restack = RestackState::Pending;
+                            needs_immediate_restack = true;
+                        }
+                    }
 
                     s.upsert_change_repo_pr(&ChangeRepoPr {
                         id: existing_id,
@@ -4629,7 +5293,7 @@ impl FactoryEngine {
                         repo_id: repo.id.clone(),
                         repo_slug: repo.slug.clone(),
                         branch: entry.branch,
-                        base_branch: entry.base_branch,
+                        base_branch: effective_base_branch,
                         merge_order: auth_merge_order,
                         pr_number: Some(entry.pr_number),
                         pr_url: entry.pr_url,
@@ -4641,77 +5305,113 @@ impl FactoryEngine {
                             .and_then(|p| p.pending_push_head_sha.clone()),
                         parent_change_id,
                         branch_point_sha,
-                        restack_state: preserved_restack,
+                        restack_state: next_restack,
                         merge_commit_sha: None,
                         state: ChangePrState::Open,
                         cursor_json: preserved_cursor,
                         updated_at_ms: now_ms,
                     })?;
+
+                    if needs_immediate_restack {
+                        let payload = serde_json::json!({
+                            "kind": "restack_change",
+                            "change_id": cid
+                        })
+                        .to_string();
+                        s.upsert_task_memory_entry(&TaskMemoryEntry {
+                            id: format!("tm-restack-{cid}"),
+                            run_id: run.id.clone(),
+                            change_id: None,
+                            scope_kind: TaskMemoryScopeKind::Initiative,
+                            mem_key: format!("control/pending_action/restack_{cid}"),
+                            revision: 1,
+                            content_sha256: factory_memory::sha256_hex(payload.as_bytes()),
+                            content: payload,
+                            updated_at_ms: now_ms,
+                        })?;
+                    }
                 }
                 Ok(())
             })?;
         }
 
-        // 3. P1 #5: When `conflict_resolve` finishes, materialize `resolved.diff` and independently
-        //    persist the 4-file `merge_verify/manifest-sha256` pin in coordinator SQLite!
+        // 3. P1 #5 & P1 #6: When `conflict_resolve` finishes, materialize `resolved.diff` from the
+        //    EXACT conflicted repository's worktree (`change.workspace.repos` matching `ctx.repo_id`,
+        //    NEVER `workspace.active_cwd`!) and store `verify_manifest_sha256` per-repo!
         if completed_attempt.stage_id == "conflict_resolve"
             && let Some(ref cid) = completed_attempt.change_id
         {
-            let maybe_pin = with_store(store, |s| {
+            let maybe_ctx = with_store(store, |s| {
                 let entries = s.list_task_memory_entries(&run.id, Some(cid))?;
-                let sha = entries
+                let active_repo = entries
                     .iter()
-                    .find(|e| e.mem_key == "conflict/manifest-sha256")
+                    .find(|e| e.mem_key == "conflict/active_repo")
                     .map(|e| e.content.clone());
-                let dir = entries
+                let Some(repo_id) = active_repo else {
+                    return Ok(None);
+                };
+                let ctx_key = format!("conflict/repo/{repo_id}");
+                let Some(ctx) = entries
                     .iter()
-                    .find(|e| e.mem_key == "conflict/stage-dir")
-                    .map(|e| e.content.clone());
-                let base = entries
-                    .iter()
-                    .find(|e| e.mem_key == "conflict/new-base-ref")
-                    .map(|e| e.content.clone());
-                let wt = s
+                    .find(|e| e.mem_key == ctx_key)
+                    .and_then(|e| serde_json::from_str::<ConflictRepoContext>(&e.content).ok())
+                else {
+                    return Ok(None);
+                };
+                let repo_wt = s
                     .list_changes(Some(&run.id), None)?
                     .into_iter()
                     .find(|c| c.id == *cid)
-                    .map(|c| c.workspace.active_cwd);
-                Ok(sha.zip(dir).zip(base).zip(wt))
+                    .and_then(|c| {
+                        c.workspace
+                            .repos
+                            .into_iter()
+                            .find(|w| w.repo_id == repo_id)
+                            .map(|w| w.path)
+                    });
+                Ok(repo_wt.map(|wt| (ctx_key, ctx, wt)))
             })?;
-            if let Some((((prior_sha, prior_dir), new_base_ref), wt_path)) = maybe_pin {
+            if let Some((ctx_key, mut ctx, repo_wt_path)) = maybe_ctx {
                 let verifier_dir = self
                     .work_root
                     .join("stages")
-                    .join(format!("verify-{cid}-{now_ms}"));
+                    .join(format!("verify-{cid}-{}-{now_ms}", ctx.repo_id));
                 let pinned = materialize_resolved_diff_for_merge_verifier(
                     self.transport.as_ref(),
-                    Path::new(&wt_path),
-                    &new_base_ref,
-                    Path::new(&prior_dir),
-                    &prior_sha,
+                    Path::new(&repo_wt_path),
+                    &ctx.new_base_ref,
+                    Path::new(&ctx.conflict_dir),
+                    &ctx.manifest_sha256,
                     &verifier_dir,
                 )
                 .await?;
+                let resolved_base_oid = self
+                    .transport
+                    .exec(
+                        &["git".into(), "rev-parse".into(), ctx.new_base_ref.clone()],
+                        Some(Path::new(&repo_wt_path)),
+                        std::time::Duration::from_secs(15),
+                    )
+                    .await
+                    .ok()
+                    .filter(|o| o.exit_code == 0)
+                    .map(|o| o.stdout.trim().to_string());
+                ctx.verify_dir = Some(verifier_dir.to_string_lossy().into_owned());
+                ctx.verify_manifest_sha256 = Some(pinned.manifest_sha256);
+                ctx.resolved_base_sha = resolved_base_oid;
+                let updated_json = serde_json::to_string(&ctx)?;
                 with_store(store, |s| {
-                    for (k, v) in [
-                        ("merge_verify/manifest-sha256", pinned.manifest_sha256),
-                        (
-                            "merge_verify/stage-dir",
-                            verifier_dir.to_string_lossy().into_owned(),
-                        ),
-                    ] {
-                        s.upsert_task_memory_entry(&TaskMemoryEntry {
-                            id: format!("tm-{}", Uuid::new_v4().simple()),
-                            run_id: run.id.clone(),
-                            change_id: Some(cid.clone()),
-                            scope_kind: TaskMemoryScopeKind::Change,
-                            mem_key: k.into(),
-                            revision: 1,
-                            content_sha256: factory_memory::sha256_hex(v.as_bytes()),
-                            content: v,
-                            updated_at_ms: now_ms,
-                        })?;
-                    }
+                    s.upsert_task_memory_entry(&TaskMemoryEntry {
+                        id: format!("tm-{}", Uuid::new_v4().simple()),
+                        run_id: run.id.clone(),
+                        change_id: Some(cid.clone()),
+                        scope_kind: TaskMemoryScopeKind::Change,
+                        mem_key: ctx_key,
+                        revision: 2,
+                        content_sha256: factory_memory::sha256_hex(updated_json.as_bytes()),
+                        content: updated_json,
+                        updated_at_ms: now_ms,
+                    })?;
                     Ok(())
                 })?;
             }
@@ -4720,32 +5420,102 @@ impl FactoryEngine {
         Ok(ingested_draft_plan)
     }
 
+    fn record_conflict_verification_progress(
+        &self,
+        store: &Mutex<FactoryStore>,
+        workflow: &WorkflowSpecV2,
+        run_id: &str,
+        change_id: &str,
+        stage_id: &str,
+        now_ms: i64,
+    ) -> EngineResult<()> {
+        if stage_id != "merge_verify" && stage_id != "test_review" {
+            return Ok(());
+        }
+        with_store(store, |s| {
+            let entries = s.list_task_memory_entries(run_id, Some(change_id))?;
+            let Some(active_repo) = entries
+                .iter()
+                .find(|e| e.mem_key == "conflict/active_repo")
+                .map(|e| e.content.clone())
+            else {
+                return Ok(());
+            };
+            let ctx_key = format!("conflict/repo/{active_repo}");
+            let Some(mut ctx) = entries
+                .iter()
+                .find(|e| e.mem_key == ctx_key)
+                .and_then(|e| serde_json::from_str::<ConflictRepoContext>(&e.content).ok())
+            else {
+                return Ok(());
+            };
+            let mut changed = false;
+            if stage_id == "merge_verify" {
+                ctx.merge_verified = true;
+                if !workflow.delivery.conflict_policy.require_test_review {
+                    ctx.verified = true;
+                }
+                changed = true;
+            } else if stage_id == "test_review" && ctx.merge_verified {
+                ctx.verified = true;
+                changed = true;
+            }
+            if changed {
+                let json = serde_json::to_string(&ctx)?;
+                s.upsert_task_memory_entry(&TaskMemoryEntry {
+                    id: format!("tm-{}", Uuid::new_v4().simple()),
+                    run_id: run_id.to_string(),
+                    change_id: Some(change_id.to_string()),
+                    scope_kind: TaskMemoryScopeKind::Change,
+                    mem_key: ctx_key,
+                    revision: 3,
+                    content_sha256: factory_memory::sha256_hex(json.as_bytes()),
+                    content: json,
+                    updated_at_ms: now_ms,
+                })?;
+            }
+            Ok(())
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn record_conflict_and_queue_resolver(
         &self,
         store: &Mutex<FactoryStore>,
         run_id: &str,
         change_id: &str,
+        repo_id: &str,
+        new_base_branch: &str,
         conflict_dir: &Path,
         manifest_sha256: &str,
         new_base_ref: &str,
         now_ms: i64,
     ) -> EngineResult<()> {
         with_store(store, |s| {
+            // P1 #6: Store repository-scoped conflict context so multi-repo conflicts never clobber!
+            let ctx = ConflictRepoContext {
+                repo_id: repo_id.to_string(),
+                new_base_branch: new_base_branch.to_string(),
+                new_base_ref: new_base_ref.to_string(),
+                conflict_dir: conflict_dir.to_string_lossy().into_owned(),
+                manifest_sha256: manifest_sha256.to_string(),
+                verify_dir: None,
+                verify_manifest_sha256: None,
+                resolved_base_sha: None,
+                merge_verified: false,
+                verified: false,
+            };
+            let ctx_json = serde_json::to_string(&ctx)?;
             for (k, v) in [
-                ("conflict/manifest-sha256", manifest_sha256.to_string()),
-                (
-                    "conflict/stage-dir",
-                    conflict_dir.to_string_lossy().into_owned(),
-                ),
-                ("conflict/new-base-ref", new_base_ref.to_string()),
+                (format!("conflict/repo/{repo_id}"), ctx_json),
+                ("conflict/active_repo".to_string(), repo_id.to_string()),
             ] {
                 s.upsert_task_memory_entry(&TaskMemoryEntry {
                     id: format!("tm-{}", Uuid::new_v4().simple()),
                     run_id: run_id.to_string(),
                     change_id: Some(change_id.to_string()),
                     scope_kind: TaskMemoryScopeKind::Change,
-                    mem_key: k.into(),
+                    mem_key: k,
                     revision: 1,
                     content_sha256: factory_memory::sha256_hex(v.as_bytes()),
                     content: v,
@@ -4754,44 +5524,102 @@ impl FactoryEngine {
             }
             if let Some(run) = s.list_runs()?.into_iter().find(|r| r.id == run_id)
                 && let Ok(wf) = parse_and_validate_workflow_v2(&run.workflow_yaml)
-                && let Ok(cr_stage) = find_stage_v2(&wf, "conflict_resolve", true)
             {
-                let prior = s.list_stage_attempts(Some(run_id))?;
-                let next_no = prior
-                    .iter()
-                    .filter(|a| {
-                        a.stage_id == "conflict_resolve"
-                            && a.change_id.as_deref() == Some(change_id)
-                    })
-                    .map(|a| a.attempt_no)
-                    .max()
-                    .unwrap_or(0)
-                    .saturating_add(1);
-                s.upsert_stage_attempt(&StageAttempt {
-                    id: format!("att-{}", Uuid::new_v4().simple()),
-                    run_id: run_id.to_string(),
-                    change_id: Some(change_id.to_string()),
-                    stage_id: cr_stage.id.clone(),
-                    stage_kind: StageKind::Harness,
-                    board_column: cr_stage.board_column,
-                    stage_label: cr_stage.label.clone().or_else(|| Some(cr_stage.id.clone())),
-                    attempt_no: next_no,
-                    parent_attempt_id: None,
-                    transition_reason: Some("restack_conflict".into()),
-                    node_id: Some(self.transport.node_id().clone()),
-                    persona_id: cr_stage.persona.clone(),
-                    mux_handle: None,
-                    last_event_offset: 0,
-                    status: StageAttemptStatus::Queued,
-                    verdict: None,
-                    outcome_transition: None,
-                    started_at_ms: now_ms,
-                    ended_at_ms: None,
-                })?;
+                // P1 #7: Honor `workflow.delivery.conflict_policy.mode` (`HumanGate` escalates
+                // to `NeedsIntervention` instead of auto-queuing `conflict_resolve`!)
+                if wf.delivery.conflict_policy.mode == ConflictPolicyMode::HumanGate {
+                    if let Some(mut ch) = s
+                        .list_changes(Some(run_id), None)?
+                        .into_iter()
+                        .find(|c| c.id == change_id)
+                    {
+                        ch.status = ChangeStatus::NeedsIntervention;
+                        ch.updated_at_ms = now_ms;
+                        s.upsert_change(&ch)?;
+                    }
+                    s.update_run_status(run_id, RunStatus::NeedsIntervention, None, now_ms)?;
+                    return Ok(());
+                }
+                if let Ok(cr_stage) = find_stage_v2(&wf, "conflict_resolve", true) {
+                    let prior = s.list_stage_attempts(Some(run_id))?;
+                    let next_no = prior
+                        .iter()
+                        .filter(|a| {
+                            a.stage_id == "conflict_resolve"
+                                && a.change_id.as_deref() == Some(change_id)
+                        })
+                        .map(|a| a.attempt_no)
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    s.upsert_stage_attempt(&StageAttempt {
+                        id: format!("att-{}", Uuid::new_v4().simple()),
+                        run_id: run_id.to_string(),
+                        change_id: Some(change_id.to_string()),
+                        stage_id: cr_stage.id.clone(),
+                        stage_kind: StageKind::Harness,
+                        board_column: cr_stage.board_column,
+                        stage_label: cr_stage.label.clone().or_else(|| Some(cr_stage.id.clone())),
+                        attempt_no: next_no,
+                        parent_attempt_id: None,
+                        transition_reason: Some("restack_conflict".into()),
+                        node_id: Some(self.transport.node_id().clone()),
+                        persona_id: cr_stage.persona.clone(),
+                        mux_handle: None,
+                        last_event_offset: 0,
+                        status: StageAttemptStatus::Queued,
+                        verdict: None,
+                        outcome_transition: None,
+                        started_at_ms: now_ms,
+                        ended_at_ms: None,
+                    })?;
+                }
             }
             Ok(())
         })
     }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct ConflictRepoContext {
+    repo_id: String,
+    new_base_branch: String,
+    new_base_ref: String,
+    conflict_dir: String,
+    manifest_sha256: String,
+    verify_dir: Option<String>,
+    verify_manifest_sha256: Option<String>,
+    resolved_base_sha: Option<String>,
+    merge_verified: bool,
+    verified: bool,
+}
+
+fn mark_child_prs_pending(
+    store: &Mutex<FactoryStore>,
+    run_id: &str,
+    parent_change_id: &str,
+    repo_id: &str,
+    now_ms: i64,
+) -> EngineResult<()> {
+    with_store(store, |s| {
+        let Some(active_plan) = s.get_active_plan(run_id)? else {
+            return Ok(());
+        };
+        for mut pr in s.list_change_repo_prs(None)? {
+            if pr.run_id == run_id
+                && pr.plan_id == active_plan.id
+                && pr.repo_id == repo_id
+                && pr.parent_change_id.as_deref() == Some(parent_change_id)
+                && pr.state != ChangePrState::Merged
+                && pr.restack_state == RestackState::Idle
+            {
+                pr.restack_state = RestackState::Pending;
+                pr.updated_at_ms = now_ms;
+                s.upsert_change_repo_pr(&pr)?;
+            }
+        }
+        Ok(())
+    })
 }
 
 enum MergeCompletionCheck {
@@ -4800,6 +5628,7 @@ enum MergeCompletionCheck {
         fingerprint: String,
         summary: String,
     },
+    DeferredForTakeover,
     Failed {
         reason: String,
     },

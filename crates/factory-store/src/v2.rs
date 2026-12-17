@@ -1229,8 +1229,28 @@ impl FactoryStore {
             for att in initial_attempts {
                 self.upsert_stage_attempt(att)?;
             }
+            // P0 #3: When consuming a non-final Change with no inline fan-out attempts yet, persist
+            // a durable `control/pending_action/schedule_loop` intent in the EXACT SAME transaction!
+            if initial_attempts.is_empty() {
+                let payload = serde_json::json!({ "kind": "schedule_loop" }).to_string();
+                self.upsert_task_memory_entry(&TaskMemoryEntry {
+                    id: format!("tm-sched-{}", run_id),
+                    run_id: run_id.to_string(),
+                    change_id: None,
+                    scope_kind: TaskMemoryScopeKind::Initiative,
+                    mem_key: "control/pending_action/schedule_loop".into(),
+                    revision: 1,
+                    content_sha256: format!("{:064x}", now_ms as u64),
+                    content: payload,
+                    updated_at_ms: now_ms,
+                })?;
+            }
             let changes = self.list_changes(Some(run_id), None)?;
-            let agg_s = encode_enum(&aggregate_run_status_from_changes(&changes))?;
+            let mut agg = aggregate_run_status_from_changes(&changes);
+            if agg == RunStatus::Completed {
+                agg = RunStatus::Running;
+            }
+            let agg_s = encode_enum(&agg)?;
             let stage_name = initial_attempts
                 .first()
                 .map(|a| a.stage_id.as_str())
@@ -1306,6 +1326,7 @@ impl FactoryStore {
         terminal_run_status: Option<RunStatus>,
         updated_plan_yaml: Option<&str>,
         plan_to_activate: Option<&Plan>,
+        max_plan_revisions: Option<u32>,
         fanout_changes: &[Change],
         fanout_attempts: &[StageAttempt],
         now_ms: i64,
@@ -1517,12 +1538,27 @@ impl FactoryStore {
             )?;
 
             if let Some(plan) = plan_to_activate {
-                // P0 #6 / P1 #1: If activating a DIFFERENT replacement Plan while an older Active Plan
-                // exists, atomically supersede the older Plan's non-merged Changes/PRs/waits/gates/attempts!
+                // P0 #6 / P1 #1 / P1 #2: Enforce `max_plan_revisions` inside the shared activation
+                // transaction AND atomically supersede the older Active Plan if different!
+                if let Some(cap) = max_plan_revisions
+                    && plan.version > cap
+                {
+                    return Err(StoreError::TransitionConflict(format!(
+                        "plan revision cap ({cap}) exceeded (plan version={})",
+                        plan.version
+                    )));
+                }
                 let prev_active = self.get_active_plan(run_id)?;
                 if let Some(old_plan) = prev_active
                     && old_plan.id != plan.id
                 {
+                    if let Some(cap) = max_plan_revisions
+                        && old_plan.version >= cap
+                    {
+                        return Err(StoreError::TransitionConflict(format!(
+                            "plan revision cap ({cap}) already reached for run `{run_id}`"
+                        )));
+                    }
                     let existing_changes = self.list_changes(Some(run_id), Some(&old_plan.id))?;
                     if existing_changes
                         .iter()
@@ -1689,6 +1725,7 @@ impl FactoryStore {
         self.consume_human_stage_decision_and_transition_atomic(
             run_id,
             gate_id,
+            None,
             None,
             None,
             None,
@@ -2064,6 +2101,23 @@ impl FactoryStore {
             }
             for ch in new_changes {
                 self.upsert_change(ch)?;
+            }
+            // P0 #3: Atomically persist a durable `schedule_loop` control intent inside the SAME
+            // supersession transaction so a crash immediately after supersession STILL schedules
+            // replacement Changes on restart!
+            if !new_changes.is_empty() {
+                let payload = serde_json::json!({ "kind": "schedule_loop" }).to_string();
+                self.upsert_task_memory_entry(&TaskMemoryEntry {
+                    id: format!("tm-sched-{}", run_id),
+                    run_id: run_id.to_string(),
+                    change_id: None,
+                    scope_kind: TaskMemoryScopeKind::Initiative,
+                    mem_key: "control/pending_action/schedule_loop".into(),
+                    revision: 1,
+                    content_sha256: format!("{:064x}", now_ms as u64),
+                    content: payload,
+                    updated_at_ms: now_ms,
+                })?;
             }
             tx.execute(
                 "UPDATE runs SET updated_at_ms = ?1 WHERE id = ?2",

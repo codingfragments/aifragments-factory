@@ -432,6 +432,40 @@ pub async fn reconcile_queued_v2_harness_attempts(state: &AppState) -> Result<us
                     "failed launching queued v2 attempt {}/{}: {err}",
                     att.run_id, att.id
                 );
+                // P1 #7: Durably escalate permanent launch/pinned-input verification errors to
+                // `NeedsIntervention` so tampered/missing `artifact_inputs` never retry indefinitely!
+                if matches!(
+                    err,
+                    factory_engine::EngineError::InvalidState(_)
+                        | factory_engine::EngineError::InvalidWorkflow { .. }
+                        | factory_engine::EngineError::NotFound { .. }
+                ) {
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    if let Ok(store) = state.store.lock() {
+                        let mut failed_att = att.clone();
+                        failed_att.status = StageAttemptStatus::NeedsIntervention;
+                        failed_att.ended_at_ms = Some(now_ms);
+                        let _ = store.upsert_stage_attempt(&failed_att);
+                        if let Some(ref cid) = failed_att.change_id
+                            && let Ok(chs) = store.list_changes(Some(&att.run_id), None)
+                            && let Some(mut ch) = chs.into_iter().find(|c| c.id == *cid)
+                        {
+                            ch.status = ChangeStatus::NeedsIntervention;
+                            ch.updated_at_ms = now_ms;
+                            let _ = store.upsert_change(&ch);
+                        }
+                        let _ = store.update_run_status(
+                            &att.run_id,
+                            RunStatus::NeedsIntervention,
+                            None,
+                            now_ms,
+                        );
+                    }
+                    state.broadcast(DaemonSseEvent::StateUpdated {
+                        reason: "queued_v2_attempt_escalated".into(),
+                        ts_ms: now_ms,
+                    });
+                }
             }
         }
     }

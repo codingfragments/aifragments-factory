@@ -5529,4 +5529,964 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn rfc004_pr2_conflict_to_merge_replan_partial_merge_takeover_and_human_parity() {
+        use std::process::Command;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "factory-e2e-v2-reg8-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let work_root = tmp.join("work");
+        let bare_a = tmp.join("origin-a.git");
+        let bare_b = tmp.join("origin-b.git");
+        let repo_a = tmp.join("repo-a");
+        let repo_b = tmp.join("repo-b");
+        let repo_other = tmp.join("repo-other");
+        let mem_root = tmp.join("mem");
+        let db_path = tmp.join("factory.db");
+        std::fs::create_dir_all(&work_root).unwrap();
+        std::fs::create_dir_all(&bare_a).unwrap();
+        std::fs::create_dir_all(&bare_b).unwrap();
+        std::fs::create_dir_all(&repo_other).unwrap();
+        std::fs::create_dir_all(&mem_root).unwrap();
+
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let init_pair = |bare: &std::path::Path, dir: &std::path::Path, name: &str| {
+            git(bare, &["init", "--bare", "-b", "main"]);
+            git(&tmp, &["clone", bare.to_str().unwrap(), name]);
+            git(dir, &["config", "user.email", "r@local"]);
+            git(dir, &["config", "user.name", "Reg"]);
+            std::fs::write(dir.join("shared.txt"), "base\n").unwrap();
+            git(dir, &["add", "."]);
+            git(dir, &["commit", "-m", "base"]);
+            git(dir, &["push", "-u", "origin", "main"]);
+            git(dir, &["rev-parse", "HEAD"])
+        };
+        let head_a = init_pair(&bare_a, &repo_a, "repo-a");
+        let head_b = init_pair(&bare_b, &repo_b, "repo-b");
+        git(&repo_other, &["init", "-b", "main"]);
+        git(&repo_other, &["config", "user.email", "r@local"]);
+        git(&repo_other, &["config", "user.name", "Reg"]);
+        std::fs::write(repo_other.join("x.txt"), "x\n").unwrap();
+        git(&repo_other, &["add", "."]);
+        git(&repo_other, &["commit", "-m", "init"]);
+
+        git(&mem_root, &["init", "-b", "main"]);
+        git(&mem_root, &["config", "user.email", "r@local"]);
+        git(&mem_root, &["config", "user.name", "Reg"]);
+        std::fs::write(mem_root.join("README.md"), "# Mem\n").unwrap();
+        git(&mem_root, &["add", "."]);
+        git(&mem_root, &["commit", "-m", "init"]);
+
+        // Stub PR plugin that logs every `pr.merge` call!
+        let merge_log = tmp.join("merges.log");
+        let stub_script = tmp.join("stub-reg.mjs");
+        std::fs::write(
+            &stub_script,
+            format!(
+                r#"import {{ appendFileSync, readFileSync }} from 'node:fs';
+const req = JSON.parse(readFileSync(0, 'utf8').trim());
+let result = {{ ok: true }};
+if (req.method === 'pr.poll') {{
+  const p = req.params;
+  const h = p.pr_number === 601 ? {ha:?} : {hb:?};
+  result = {{
+    events: [],
+    next_cursor_json: '{{}}',
+    live_head_sha: h,
+    live_base_branch: 'main',
+    live_state: 'approved',
+    approved_and_green_for_head_and_base: true
+  }};
+}} else if (req.method === 'pr.merge') {{
+  appendFileSync({ml:?}, String(req.params.pr_number) + '\n');
+  result = {{
+    merged: true,
+    already_merged_externally: false,
+    pending: false,
+    merge_commit_sha: 'mc-' + req.params.pr_number,
+    merged_into_branch: 'main',
+    head_sha: req.params.expected_head_sha
+  }};
+}}
+process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + '\n');
+"#,
+                ha = head_a,
+                hb = head_b,
+                ml = merge_log.to_string_lossy()
+            ),
+        )
+        .unwrap();
+
+        let mk_state = || {
+            let store = FactoryStore::open(&db_path).unwrap();
+            let plugin: Arc<dyn factory_plugins::PrSensorPlugin> =
+                Arc::new(factory_plugins::JsonRpcStdioPrPlugin::new(
+                    "stub-reg",
+                    "node",
+                    vec![stub_script.to_string_lossy().into_owned()],
+                ));
+            let s = AppState::new_with_pr_plugin(
+                store,
+                Arc::new(LocalTransport::local()),
+                Arc::new(FakeMux::new()),
+                Arc::new(PiHarnessAdapter::new()),
+                work_root.clone(),
+                false,
+                Some(plugin),
+            );
+            s.ensure_live_defaults().unwrap();
+            s
+        };
+
+        let state = mk_state();
+        let app = routes::api_router(state.clone());
+
+        // Create Project A (repo-a, repo-b) and Project B (repo-other) for cross-project isolation test!
+        let create_a: CreateProjectResponse = serde_json::from_slice(
+            &axum::body::to_bytes(
+                app.clone()
+                    .oneshot(
+                        Request::post("/api/projects")
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::json!({
+                                    "slug": "proj-a",
+                                    "name": "Proj A",
+                                    "memory_root": mem_root.to_string_lossy(),
+                                    "trust_project_pi": false,
+                                    "strict_arch_blocking": false,
+                                    "repositories": [
+                                        { "slug": "svc-a", "local_path": repo_a.to_string_lossy(), "default_branch": "main", "arch_role": "api" },
+                                        { "slug": "svc-b", "local_path": repo_b.to_string_lossy(), "default_branch": "main", "arch_role": "web" }
+                                    ]
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let create_b: CreateProjectResponse = serde_json::from_slice(
+            &axum::body::to_bytes(
+                app.clone()
+                    .oneshot(
+                        Request::post("/api/projects")
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::json!({
+                                    "slug": "proj-b",
+                                    "name": "Proj B",
+                                    "memory_root": mem_root.to_string_lossy(),
+                                    "trust_project_pi": false,
+                                    "strict_arch_blocking": false,
+                                    "repositories": [
+                                        { "slug": "other-repo", "local_path": repo_other.to_string_lossy(), "default_branch": "main", "arch_role": "api" }
+                                    ]
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let repo_a_id = create_a.repositories[0].id.clone();
+        let repo_b_id = create_a.repositories[1].id.clone();
+        let other_repo_id = create_b.repositories[0].id.clone();
+
+        // Start a `refactor-stacked-v2` Run on Project A
+        let started: StartRequirementResponse = serde_json::from_slice(
+            &axum::body::to_bytes(
+                app.clone()
+                    .oneshot(
+                        Request::post("/api/requirements/start")
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_string(&StartRequirementRequest {
+                                    project_id: create_a.project.id.clone(),
+                                    title: "Reg8 Stacked Replan & Conflict".into(),
+                                    description: "Verify all 8 regression scenarios".into(),
+                                    target_repo_ids: vec![repo_a_id.clone(), repo_b_id.clone()],
+                                    workflow_yaml: Some(
+                                        factory_engine::REFACTOR_STACKED_V2_YAML.into(),
+                                    ),
+                                })
+                                .unwrap(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+
+        let now = chrono::Utc::now().timestamp_millis();
+        // Seed Active Plan v1 so we can test direct replan + crash recovery + revision cap!
+        {
+            let s = state.store.lock().unwrap();
+            s.upsert_plan(&Plan {
+                id: "plan-reg-v1".into(),
+                run_id: started.run_id.clone(),
+                version: 1,
+                implicit: false,
+                status: PlanStatus::Active,
+                summary: "v1".into(),
+                plan_yaml: format!(
+                    "plan_version: 1\nsummary: v1\nchanges:\n  - id: c0\n    title: C0\n    target_repos: [\"{repo_a_id}\"]\n"
+                ),
+                delivery_override_json: None,
+                created_at_ms: now,
+                approved_at_ms: Some(now),
+            })
+            .unwrap();
+        }
+
+        // --- Regression #3 (P0 #2): Direct automatic replanning with repository SLUGS, two stacked
+        //     replacement Changes inheriting `BranchStrategy::Stacked`, AND out-of-project repo rejection! ---
+        let bad_cross_project = format!(
+            "plan_version: 2\nsummary: bad\nchanges:\n  - id: x1\n    title: X1\n    target_repos: [\"{other_repo_id}\"]\n"
+        );
+        assert!(
+            factory_engine::supersede_active_plan_with_optional_draft(
+                &state.store,
+                &started.run_id,
+                &bad_cross_project,
+                None,
+                BranchStrategy::Stacked,
+                3,
+                now + 1,
+            )
+            .is_err(),
+            "direct replan MUST reject repositories outside the Run's Project!"
+        );
+
+        let slug_stacked_plan = r#"plan_version: 2
+summary: "Two stacked changes using repo slugs"
+changes:
+  - id: ch-s1
+    title: "Stacked 1"
+    target_repos: ["svc-a"]
+    depends_on: []
+  - id: ch-s2
+    title: "Stacked 2"
+    target_repos: ["svc-a"]
+    depends_on: ["ch-s1"]
+"#;
+        let rep = factory_engine::supersede_active_plan_with_optional_draft(
+            &state.store,
+            &started.run_id,
+            slug_stacked_plan,
+            None,
+            BranchStrategy::Stacked,
+            3,
+            now + 2,
+        )
+        .unwrap();
+        let (v2_plan_id, ch_s1_id, ch_s2_id) = match rep {
+            factory_engine::ReplanOutcome::SupersededToNewPlan {
+                new_plan,
+                new_changes,
+                ..
+            } => {
+                assert_eq!(new_plan.version, 2);
+                assert_eq!(new_changes.len(), 2);
+                assert_eq!(
+                    new_changes[0].target_repos,
+                    vec![repo_a_id.clone()],
+                    "repo slug `svc-a` MUST be normalized to canonical repo_id!"
+                );
+                assert_eq!(
+                    new_changes[0].branch_strategy,
+                    BranchStrategy::Stacked,
+                    "direct replan MUST inherit workflow's BranchStrategy::Stacked!"
+                );
+                assert_eq!(new_changes[1].branch_strategy, BranchStrategy::Stacked);
+                (
+                    new_plan.id,
+                    new_changes[0].id.clone(),
+                    new_changes[1].id.clone(),
+                )
+            }
+            other => panic!("expected SupersededToNewPlan, got {other:?}"),
+        };
+
+        // --- Regression #4 (P0 #3): Crash/restart IMMEDIATELY after supersession (BEFORE scheduling)! ---
+        drop(app);
+        drop(state);
+        let state2 = mk_state();
+        watcher::run_startup_reconciliation(&state2).await;
+        assert!(
+            state2
+                .store
+                .lock()
+                .unwrap()
+                .list_stage_attempts(Some(&started.run_id))
+                .unwrap()
+                .iter()
+                .any(|a| a.change_id.as_deref() == Some(ch_s1_id.as_str())
+                    && a.stage_id == "implement"
+                    && a.status == StageAttemptStatus::Running),
+            "restart immediately after direct supersession MUST automatically schedule & launch ch-s1!"
+        );
+
+        // --- Regression #1 (P0 #4): Parent `ch-s1` merges BEFORE child `ch-s2` publishes its first PR! ---
+        {
+            let s = state2.store.lock().unwrap();
+            let mut c1 = s
+                .list_changes(Some(&started.run_id), Some(&v2_plan_id))
+                .unwrap()
+                .into_iter()
+                .find(|c| c.id == ch_s1_id)
+                .unwrap();
+            c1.status = ChangeStatus::Merged;
+            c1.merged_at_ms = Some(now + 10);
+            s.upsert_change(&c1).unwrap();
+            s.upsert_change_repo_pr(&ChangeRepoPr {
+                id: "pr-s1-a".into(),
+                run_id: started.run_id.clone(),
+                plan_id: v2_plan_id.clone(),
+                change_id: ch_s1_id.clone(),
+                repo_id: repo_a_id.clone(),
+                repo_slug: "svc-a".into(),
+                branch: "factory/ch-s1".into(),
+                base_branch: "main".into(),
+                merge_order: 0,
+                pr_number: Some(600),
+                pr_url: None,
+                expected_head_sha: Some(head_a.clone()),
+                remote_head_sha: Some(head_a.clone()),
+                pre_push_remote_sha: None,
+                pending_push_head_sha: None,
+                parent_change_id: None,
+                branch_point_sha: None,
+                restack_state: RestackState::Idle,
+                merge_commit_sha: Some("mc-600".into()),
+                state: ChangePrState::Merged,
+                cursor_json: "{}".into(),
+                updated_at_ms: now + 10,
+            })
+            .unwrap();
+            // Seed coordinator `stack/parent_links` on `ch-s2` as if branched from `ch-s1` before `ch-s1` merged
+            let links =
+                serde_json::json!({ repo_a_id.clone(): [ch_s1_id.clone(), head_a.clone()] })
+                    .to_string();
+            s.upsert_task_memory_entry(&TaskMemoryEntry {
+                id: "tm-s2-links".into(),
+                run_id: started.run_id.clone(),
+                change_id: Some(ch_s2_id.clone()),
+                scope_kind: TaskMemoryScopeKind::Change,
+                mem_key: "stack/parent_links".into(),
+                revision: 1,
+                content_sha256: "a".repeat(64),
+                content: links,
+                updated_at_ms: now + 11,
+            })
+            .unwrap();
+            s.upsert_stage_attempt(&StageAttempt {
+                id: "att-s2-push-1".into(),
+                run_id: started.run_id.clone(),
+                change_id: Some(ch_s2_id.clone()),
+                stage_id: "push_pr".into(),
+                stage_kind: StageKind::Harness,
+                board_column: SemanticBoardColumn::PrAndMerge,
+                stage_label: Some("Push PR".into()),
+                attempt_no: 1,
+                parent_attempt_id: None,
+                transition_reason: None,
+                node_id: Some(NodeId::local()),
+                persona_id: Some("release-operator".into()),
+                mux_handle: None,
+                last_event_offset: 0,
+                status: StageAttemptStatus::Succeeded,
+                verdict: Some(StageVerdict::Pass),
+                outcome_transition: Some("pass".into()),
+                started_at_ms: now + 12,
+                ended_at_ms: Some(now + 13),
+            })
+            .unwrap();
+        }
+        let s2_arts = work_root.join("stages/att-s2-push-1/artifacts");
+        std::fs::create_dir_all(&s2_arts).unwrap();
+        std::fs::write(
+            s2_arts.join("pr-result.json"),
+            serde_json::json!([{
+                "repo_id": repo_a_id,
+                "branch": "factory/ch-s2",
+                "base_branch": "factory/ch-s1",
+                "pr_number": 602,
+                "head_sha": head_a
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        state2
+            .engine
+            .advance_after_stage_completion(
+                &state2.store,
+                &started.run_id,
+                "att-s2-push-1",
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let s2_pr = state2
+            .store
+            .lock()
+            .unwrap()
+            .list_change_repo_prs(Some(&ch_s2_id))
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(
+            s2_pr.restack_state,
+            RestackState::Pending,
+            "child PR published AFTER parent already merged MUST be initialized as RestackState::Pending!"
+        );
+
+        // --- Regression #2 (P0 #1): Genuine Conflict -> verified conflict-completion clears Conflict -> Idle! ---
+        let t2 = chrono::Utc::now().timestamp_millis() + 200;
+        {
+            let s = state2.store.lock().unwrap();
+            let mut pr = s2_pr.clone();
+            pr.restack_state = RestackState::Conflict;
+            s.upsert_change_repo_pr(&pr).unwrap();
+            let ctx = serde_json::json!({
+                "repo_id": repo_a_id,
+                "new_base_branch": "main",
+                "new_base_ref": "origin/main",
+                "conflict_dir": tmp.join("cdir").to_string_lossy(),
+                "manifest_sha256": "b".repeat(64),
+                "verify_dir": null,
+                "verify_manifest_sha256": null,
+                "resolved_base_sha": head_a,
+                "merge_verified": true,
+                "verified": true
+            })
+            .to_string();
+            s.upsert_task_memory_entry(&TaskMemoryEntry {
+                id: "tm-s2-cctx".into(),
+                run_id: started.run_id.clone(),
+                change_id: Some(ch_s2_id.clone()),
+                scope_kind: TaskMemoryScopeKind::Change,
+                mem_key: format!("conflict/repo/{repo_a_id}"),
+                revision: 3,
+                content_sha256: "c".repeat(64),
+                content: ctx,
+                updated_at_ms: t2,
+            })
+            .unwrap();
+            s.upsert_stage_attempt(&StageAttempt {
+                id: "att-s2-push-2".into(),
+                run_id: started.run_id.clone(),
+                change_id: Some(ch_s2_id.clone()),
+                stage_id: "push_pr".into(),
+                stage_kind: StageKind::Harness,
+                board_column: SemanticBoardColumn::PrAndMerge,
+                stage_label: Some("Push PR".into()),
+                attempt_no: 2,
+                parent_attempt_id: None,
+                transition_reason: Some("after_conflict_verify".into()),
+                node_id: Some(NodeId::local()),
+                persona_id: Some("release-operator".into()),
+                mux_handle: None,
+                last_event_offset: 0,
+                status: StageAttemptStatus::Succeeded,
+                verdict: Some(StageVerdict::Pass),
+                outcome_transition: Some("pass".into()),
+                started_at_ms: t2 + 1,
+                ended_at_ms: Some(t2 + 2),
+            })
+            .unwrap();
+        }
+        let s2_arts2 = work_root.join("stages/att-s2-push-2/artifacts");
+        std::fs::create_dir_all(&s2_arts2).unwrap();
+        std::fs::write(
+            s2_arts2.join("pr-result.json"),
+            serde_json::json!([{
+                "repo_id": repo_a_id,
+                "branch": "factory/ch-s2",
+                "base_branch": "main",
+                "pr_number": 602,
+                "head_sha": head_a
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        state2
+            .engine
+            .advance_after_stage_completion(
+                &state2.store,
+                &started.run_id,
+                "att-s2-push-2",
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let cleared_pr = state2
+            .store
+            .lock()
+            .unwrap()
+            .list_change_repo_prs(Some(&ch_s2_id))
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(
+            cleared_pr.restack_state,
+            RestackState::Idle,
+            "verified conflict-resolution repush MUST clear RestackState::Conflict -> Idle!"
+        );
+        assert_eq!(cleared_pr.base_branch, "main");
+        let mut approved_after_conflict = cleared_pr.clone();
+        approved_after_conflict.state = ChangePrState::Approved;
+        assert!(approved_after_conflict.is_merge_eligible(
+            Some(ChangePrState::Merged),
+            "main",
+            "main",
+            &head_a,
+            true
+        ));
+
+        // --- Regression #5 (P1 #1) & #6 (P0 #5): Two-repo ordered merge surviving partial-merge restart
+        //     with unchanged full-set confirmation fingerprint, AND blocked during active Takeover! ---
+        let ch_multi_id = "ch-multi-ab";
+        {
+            let s = state2.store.lock().unwrap();
+            let ws_ab = RequirementWorkspace::new(
+                tmp.to_string_lossy(),
+                vec![
+                    RepoWorktree {
+                        repo_id: repo_a_id.clone(),
+                        slug: "svc-a".into(),
+                        path: repo_a.to_string_lossy().into_owned(),
+                        branch: "feat/ab-a".into(),
+                        base_ref: "main".into(),
+                    },
+                    RepoWorktree {
+                        repo_id: repo_b_id.clone(),
+                        slug: "svc-b".into(),
+                        path: repo_b.to_string_lossy().into_owned(),
+                        branch: "feat/ab-b".into(),
+                        base_ref: "main".into(),
+                    },
+                ],
+            )
+            .unwrap();
+            s.upsert_change(&Change {
+                id: ch_multi_id.into(),
+                run_id: started.run_id.clone(),
+                plan_id: v2_plan_id.clone(),
+                slug: "ch-multi-ab".into(),
+                title: "Multi AB".into(),
+                target_repos: vec![repo_a_id.clone(), repo_b_id.clone()],
+                depends_on: vec![],
+                acceptance_criteria: vec![],
+                workspace: ws_ab,
+                branch_strategy: BranchStrategy::RebaseOnMain,
+                status: ChangeStatus::PausedForTakeover, // Test P0 #5 takeover block FIRST!
+                current_stage: Some("merge".into()),
+                review_cycle_count: 0,
+                created_at_ms: now + 30,
+                updated_at_ms: now + 30,
+                merged_at_ms: None,
+            })
+            .unwrap();
+            // Repo A ALREADY merged before crash, Repo B still Open!
+            s.upsert_change_repo_pr(&ChangeRepoPr {
+                id: "pr-ab-a".into(),
+                run_id: started.run_id.clone(),
+                plan_id: v2_plan_id.clone(),
+                change_id: ch_multi_id.into(),
+                repo_id: repo_a_id.clone(),
+                repo_slug: "svc-a".into(),
+                branch: "feat/ab-a".into(),
+                base_branch: "main".into(),
+                merge_order: 0,
+                pr_number: Some(601),
+                pr_url: None,
+                expected_head_sha: Some(head_a.clone()),
+                remote_head_sha: Some(head_a.clone()),
+                pre_push_remote_sha: None,
+                pending_push_head_sha: None,
+                parent_change_id: None,
+                branch_point_sha: None,
+                restack_state: RestackState::Idle,
+                merge_commit_sha: Some("mc-601".into()),
+                state: ChangePrState::Merged,
+                cursor_json: "{}".into(),
+                updated_at_ms: now + 30,
+            })
+            .unwrap();
+            s.upsert_change_repo_pr(&ChangeRepoPr {
+                id: "pr-ab-b".into(),
+                run_id: started.run_id.clone(),
+                plan_id: v2_plan_id.clone(),
+                change_id: ch_multi_id.into(),
+                repo_id: repo_b_id.clone(),
+                repo_slug: "svc-b".into(),
+                branch: "feat/ab-b".into(),
+                base_branch: "main".into(),
+                merge_order: 1,
+                pr_number: Some(602),
+                pr_url: None,
+                expected_head_sha: Some(head_b.clone()),
+                remote_head_sha: Some(head_b.clone()),
+                pre_push_remote_sha: None,
+                pending_push_head_sha: None,
+                parent_change_id: None,
+                branch_point_sha: None,
+                restack_state: RestackState::Idle,
+                merge_commit_sha: None,
+                state: ChangePrState::Approved,
+                cursor_json: "{}".into(),
+                updated_at_ms: now + 30,
+            })
+            .unwrap();
+        }
+
+        // P0 #5: Active Takeover MUST block `execute_ordered_change_merge` with ZERO `pr.merge` call!
+        assert!(
+            !state2
+                .engine
+                .execute_ordered_change_merge(&state2.store, &started.run_id, ch_multi_id, now + 31)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !merge_log.exists(),
+            "takeover MUST block pr.merge immediately before mutation!"
+        );
+
+        // Release takeover & confirm using full-set fingerprint computed BEFORE Repo A merged -> succeeds!
+        let mut fp_parts = [
+            format!("{repo_a_id}={head_a}"),
+            format!("{repo_b_id}={head_b}"),
+        ];
+        fp_parts.sort();
+        let full_fp = factory_memory::sha256_hex(fp_parts.join(";").as_bytes());
+        {
+            let s = state2.store.lock().unwrap();
+            let mut ch = s
+                .list_changes(Some(&started.run_id), Some(&v2_plan_id))
+                .unwrap()
+                .into_iter()
+                .find(|c| c.id == ch_multi_id)
+                .unwrap();
+            ch.status = ChangeStatus::WaitingForHuman;
+            s.upsert_change(&ch).unwrap();
+            s.open_human_stage_and_gate_atomic(
+                &StageAttempt {
+                    id: "att-ab-confirm".into(),
+                    run_id: started.run_id.clone(),
+                    change_id: Some(ch_multi_id.into()),
+                    stage_id: "merge_confirm".into(),
+                    stage_kind: StageKind::Human,
+                    board_column: SemanticBoardColumn::PrAndMerge,
+                    stage_label: Some("Confirm".into()),
+                    attempt_no: 1,
+                    parent_attempt_id: None,
+                    transition_reason: None,
+                    node_id: None,
+                    persona_id: None,
+                    mux_handle: None,
+                    last_event_offset: 0,
+                    status: StageAttemptStatus::WaitingForHuman,
+                    verdict: None,
+                    outcome_transition: None,
+                    started_at_ms: now + 35,
+                    ended_at_ms: None,
+                },
+                &GateRecord {
+                    id: "gate-ab-confirm".into(),
+                    run_id: started.run_id.clone(),
+                    attempt_id: "att-ab-confirm".into(),
+                    gate_type: GateType::HumanStageDecision,
+                    status: GateStatus::Pending,
+                    request: GatePayload::HumanStageDecision {
+                        stage_id: "merge_confirm".into(),
+                        stage_label: Some("Confirm".into()),
+                        prompt: Some(format!("Confirm AB [heads:{full_fp}]")),
+                        transitions: vec!["confirm_merge".into(), "cancel_merge".into()],
+                        artifact_ids: vec![],
+                        allow_plan_edit: false,
+                    },
+                    response: None,
+                    created_at_ms: now + 35,
+                    resolved_at_ms: None,
+                },
+                now + 35,
+            )
+            .unwrap();
+            s.resolve_gate(
+                "gate-ab-confirm",
+                &serde_json::json!({"transition": "confirm_merge"}),
+                now + 36,
+            )
+            .unwrap();
+        }
+        state2
+            .engine
+            .advance_after_human_stage_decision(&state2.store, &started.run_id, "gate-ab-confirm")
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&merge_log).unwrap().trim(),
+            "602",
+            "partial ordered merge recovery MUST preserve full-set confirmation fingerprint and merge PR #602!"
+        );
+
+        // --- Regression #7 (P0 #6 & P1 #8): Human singleton `$completed` with unmerged PR blocked,
+        //     AND `all_merged -> human` opens a HumanStageDecision gate cleanly! ---
+        let human_wf_yaml = r#"id: human-parity-v2
+version: 2
+workflow_family: test
+stages:
+  - id: push_pr
+    kind: harness
+    persona: release-operator
+    max_retries: 2
+    transitions:
+      pass: pr_wait
+  - id: pr_wait
+    kind: wait
+    sensor:
+      plugin: pr-sensor
+      event_types: [pr_merged]
+      poll_interval_secs: 60
+      config: {}
+    transitions:
+      merged_externally: final_signoff
+  - id: final_signoff
+    kind: human
+    transitions:
+      done: $completed
+"#;
+        let app2 = routes::api_router(state2.clone());
+        let h_start: StartRequirementResponse = serde_json::from_slice(
+            &axum::body::to_bytes(
+                app2.clone()
+                    .oneshot(
+                        Request::post("/api/requirements/start")
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_string(&StartRequirementRequest {
+                                    project_id: create_a.project.id.clone(),
+                                    title: "Human Singleton PR".into(),
+                                    description: "Human $completed must verify PR integration"
+                                        .into(),
+                                    target_repo_ids: vec![repo_a_id.clone()],
+                                    workflow_yaml: Some(human_wf_yaml.into()),
+                                })
+                                .unwrap(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let h_now = chrono::Utc::now().timestamp_millis() + 500;
+        let h_ch_id = state2
+            .store
+            .lock()
+            .unwrap()
+            .list_changes(Some(&h_start.run_id), None)
+            .unwrap()[0]
+            .id
+            .clone();
+        {
+            let s = state2.store.lock().unwrap();
+            s.open_human_stage_and_gate_atomic(
+                &StageAttempt {
+                    id: "att-hs-final".into(),
+                    run_id: h_start.run_id.clone(),
+                    change_id: Some(h_ch_id),
+                    stage_id: "final_signoff".into(),
+                    stage_kind: StageKind::Human,
+                    board_column: SemanticBoardColumn::PrAndMerge,
+                    stage_label: Some("Final".into()),
+                    attempt_no: 1,
+                    parent_attempt_id: None,
+                    transition_reason: None,
+                    node_id: None,
+                    persona_id: None,
+                    mux_handle: None,
+                    last_event_offset: 0,
+                    status: StageAttemptStatus::WaitingForHuman,
+                    verdict: None,
+                    outcome_transition: None,
+                    started_at_ms: h_now,
+                    ended_at_ms: None,
+                },
+                &GateRecord {
+                    id: "gate-hs-final".into(),
+                    run_id: h_start.run_id.clone(),
+                    attempt_id: "att-hs-final".into(),
+                    gate_type: GateType::HumanStageDecision,
+                    status: GateStatus::Pending,
+                    request: GatePayload::HumanStageDecision {
+                        stage_id: "final_signoff".into(),
+                        stage_label: Some("Final".into()),
+                        prompt: Some("Finish?".into()),
+                        transitions: vec!["done".into()],
+                        artifact_ids: vec![],
+                        allow_plan_edit: false,
+                    },
+                    response: None,
+                    created_at_ms: h_now,
+                    resolved_at_ms: None,
+                },
+                h_now,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            app2.clone()
+                .oneshot(
+                    Request::post("/api/gates/gate-hs-final/resolve")
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"response":{"transition":"done"}}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            state2
+                .store
+                .lock()
+                .unwrap()
+                .list_runs()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == h_start.run_id)
+                .unwrap()
+                .status,
+            RunStatus::NeedsIntervention,
+            "human singleton `$completed` MUST NOT complete Run without verified merged PRs!"
+        );
+
+        // --- Regression #8 (P1 #2): Ordinary `plan_signoff` enforces `max_plan_revisions` cap! ---
+        {
+            let s = state2.store.lock().unwrap();
+            let draft_v4 = Plan {
+                id: "plan-reg-v4".into(),
+                run_id: started.run_id.clone(),
+                version: 4, // Exceeds `refactor-stacked-v2` `max_plan_revisions: 3`!
+                implicit: false,
+                status: PlanStatus::Draft,
+                summary: "v4 over cap".into(),
+                plan_yaml: slug_stacked_plan.into(),
+                delivery_override_json: None,
+                created_at_ms: h_now + 10,
+                approved_at_ms: None,
+            };
+            s.upsert_plan(&draft_v4).unwrap();
+            s.open_human_stage_and_gate_atomic(
+                &StageAttempt {
+                    id: "att-ps-cap".into(),
+                    run_id: started.run_id.clone(),
+                    change_id: None,
+                    stage_id: "plan_signoff".into(),
+                    stage_kind: StageKind::Human,
+                    board_column: SemanticBoardColumn::Plan,
+                    stage_label: Some("Plan Sign-Off".into()),
+                    attempt_no: 2,
+                    parent_attempt_id: None,
+                    transition_reason: None,
+                    node_id: None,
+                    persona_id: None,
+                    mux_handle: None,
+                    last_event_offset: 0,
+                    status: StageAttemptStatus::WaitingForHuman,
+                    verdict: None,
+                    outcome_transition: None,
+                    started_at_ms: h_now + 11,
+                    ended_at_ms: None,
+                },
+                &GateRecord {
+                    id: "gate-ps-cap".into(),
+                    run_id: started.run_id.clone(),
+                    attempt_id: "att-ps-cap".into(),
+                    gate_type: GateType::HumanStageDecision,
+                    status: GateStatus::Pending,
+                    request: GatePayload::HumanStageDecision {
+                        stage_id: "plan_signoff".into(),
+                        stage_label: Some("Plan Sign-Off".into()),
+                        prompt: Some("Approve v4?".into()),
+                        transitions: vec!["approve".into(), "revise".into(), "cancel".into()],
+                        artifact_ids: vec![],
+                        allow_plan_edit: true,
+                    },
+                    response: None,
+                    created_at_ms: h_now + 11,
+                    resolved_at_ms: None,
+                },
+                h_now + 11,
+            )
+            .unwrap();
+            s.resolve_gate(
+                "gate-ps-cap",
+                &serde_json::json!({"transition": "approve"}),
+                h_now + 12,
+            )
+            .unwrap();
+        }
+        assert!(
+            state2
+                .engine
+                .advance_after_human_stage_decision(&state2.store, &started.run_id, "gate-ps-cap")
+                .await
+                .is_err(),
+            "ordinary `plan_signoff` activation MUST reject Plan v4 exceeding `max_plan_revisions: 3`!"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

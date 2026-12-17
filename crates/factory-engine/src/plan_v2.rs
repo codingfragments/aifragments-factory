@@ -358,18 +358,22 @@ pub fn supersede_active_plan_for_replan(
         run_id,
         new_plan_yaml,
         None,
+        BranchStrategy::default(),
         max_plan_revisions,
         now_ms,
     )
 }
 
 /// Supersede the active Plan into either a freshly created `Plan v(N+1)` OR an already-persisted
-/// Draft Plan (preserving its existing ID & version so `UNIQUE(run_id, version)` never collides — P0 #6).
+/// Draft Plan (preserving its existing ID & version so `UNIQUE(run_id, version)` never collides — P0 #6),
+/// strictly resolving repository references against the Run's Project to canonical `repo.id`s and
+/// inheriting `workflow_branch_strategy` when `delivery_override` omits `branch_strategy` (P0 #2).
 pub fn supersede_active_plan_with_optional_draft(
     store: &Mutex<FactoryStore>,
     run_id: &str,
     new_plan_yaml: &str,
     existing_draft_id: Option<&str>,
+    workflow_branch_strategy: BranchStrategy,
     max_plan_revisions: u32,
     now_ms: i64,
 ) -> EngineResult<ReplanOutcome> {
@@ -391,6 +395,14 @@ pub fn supersede_active_plan_with_optional_draft(
         .ok_or_else(|| EngineError::NotFound {
             entity: "run",
             id: run_id.to_string(),
+        })?;
+    let requirement = s
+        .list_requirements()?
+        .into_iter()
+        .find(|rq| rq.id == run.requirement_id)
+        .ok_or_else(|| EngineError::NotFound {
+            entity: "requirement",
+            id: run.requirement_id.clone(),
         })?;
     let existing_changes = s.list_changes(Some(run_id), Some(&active_plan.id))?;
 
@@ -433,11 +445,12 @@ pub fn supersede_active_plan_with_optional_draft(
         .as_ref()
         .map(serde_json::to_string)
         .transpose()?;
-    let default_branch_strategy = parsed
+    // P0 #2: Inherit the workflow's configured BranchStrategy when no override is specified!
+    let effective_branch_strategy = parsed
         .delivery_override
         .as_ref()
         .and_then(|d| d.branch_strategy)
-        .unwrap_or_default();
+        .unwrap_or(workflow_branch_strategy);
 
     let new_plan = Plan {
         id: new_plan_id.clone(),
@@ -459,7 +472,12 @@ pub fn supersede_active_plan_with_optional_draft(
         .filter(|c| c.status == ChangeStatus::Merged)
         .map(|c| (c.slug.as_str(), c))
         .collect();
-    let all_repos = s.list_repositories()?;
+    // P0 #2: Restrict repository resolution strictly to the Run's Project and normalize to canonical IDs!
+    let project_repos: Vec<Repository> = s
+        .list_repositories()?
+        .into_iter()
+        .filter(|r| r.project_id == requirement.project_id)
+        .collect();
 
     let mut carried_merged_changes = Vec::new();
     let mut new_changes = Vec::new();
@@ -477,12 +495,27 @@ pub fn supersede_active_plan_with_optional_draft(
             carried_slugs.insert(spec_ch.id.clone());
             continue;
         }
+        let canonical_repo_ids: Vec<String> = spec_ch
+            .target_repos
+            .iter()
+            .map(|target_ref| {
+                project_repos
+                    .iter()
+                    .find(|r| r.id == *target_ref || r.slug == *target_ref)
+                    .map(|r| r.id.clone())
+                    .ok_or_else(|| EngineError::NotFound {
+                        entity: "repository",
+                        id: target_ref.clone(),
+                    })
+            })
+            .collect::<EngineResult<Vec<_>>>()?;
+
         let change_id = format!("ch-{}", Uuid::new_v4().simple());
         let ws = build_change_workspace(
             &run.workspace,
-            &all_repos,
+            &project_repos,
             &spec_ch.id,
-            &spec_ch.target_repos,
+            &canonical_repo_ids,
         )?;
         new_changes.push(Change {
             id: change_id,
@@ -490,11 +523,11 @@ pub fn supersede_active_plan_with_optional_draft(
             plan_id: new_plan_id.clone(),
             slug: spec_ch.id.clone(),
             title: spec_ch.title.clone(),
-            target_repos: spec_ch.target_repos.clone(),
+            target_repos: canonical_repo_ids,
             depends_on: spec_ch.depends_on.clone(),
             acceptance_criteria: spec_ch.acceptance_criteria.clone(),
             workspace: ws,
-            branch_strategy: default_branch_strategy,
+            branch_strategy: effective_branch_strategy,
             status: ChangeStatus::Queued,
             current_stage: None,
             review_cycle_count: 0,
