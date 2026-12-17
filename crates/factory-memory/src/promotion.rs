@@ -42,11 +42,11 @@ pub fn apply_memory_promotion(
             ),
         });
     }
-    if proposal.target_layer == MemoryLayer::Run {
+    if !proposal.target_layer.is_durable() {
         return Err(MemoryError::InvalidPromotion {
             proposal_id: proposal.id.clone(),
             layer: proposal.target_layer,
-            reason: "Layer 3 (Run) memory lives in SQLite and cannot be promoted to Git Layers 0-2"
+            reason: "Ephemeral Task memory lives in coordinator SQLite and cannot be promoted to durable Git memory"
                 .into(),
         });
     }
@@ -123,7 +123,7 @@ pub fn apply_memory_promotion(
     )
 }
 
-struct TargetFileLock {
+pub(crate) struct TargetFileLock {
     file: File,
 }
 
@@ -133,7 +133,7 @@ impl Drop for TargetFileLock {
     }
 }
 
-fn acquire_target_lock(target: &Path) -> MemoryResult<TargetFileLock> {
+pub(crate) fn acquire_target_lock(target: &Path) -> MemoryResult<TargetFileLock> {
     let name = target
         .file_name()
         .and_then(|s| s.to_str())
@@ -167,7 +167,7 @@ fn acquire_target_lock(target: &Path) -> MemoryResult<TargetFileLock> {
     Ok(TargetFileLock { file })
 }
 
-fn resolve_safe_promotion_target(
+pub(crate) fn resolve_safe_promotion_target(
     canonical_root: &Path,
     layer: MemoryLayer,
     target_slug: &str,
@@ -198,17 +198,54 @@ fn resolve_safe_promotion_target(
         });
     }
 
-    validate_clean_segment(target_slug)?;
+    // Support both single-segment slugs (`atlas-commerce`, `api`, `feature-sdlc`, `merge-verifier`)
+    // and project-qualified repo slugs (`atlas-commerce/api`) for RFC-004 §8.2!
+    let slug_parts: Vec<&str> = target_slug.split('/').collect();
+    if slug_parts.is_empty() || slug_parts.len() > 2 {
+        return Err(MemoryError::UnsafePath {
+            path: target_slug.to_string(),
+            reason: "target_slug must have 1 or 2 clean path segments".into(),
+        });
+    }
+    for part in &slug_parts {
+        validate_clean_segment(part)?;
+    }
 
     let prefix_ok = match layer {
-        MemoryLayer::Global => segments.len() >= 2 && segments[0] == "global",
+        MemoryLayer::Global => {
+            slug_parts.len() == 1 && segments.len() >= 2 && segments[0] == "global"
+        }
         MemoryLayer::Project => {
-            segments.len() >= 3 && segments[0] == "projects" && segments[1] == target_slug
+            slug_parts.len() == 1
+                && segments.len() >= 3
+                && segments[0] == "projects"
+                && segments[1] == slug_parts[0]
         }
-        MemoryLayer::Repository => {
-            segments.len() >= 3 && segments[0] == "repos" && segments[1] == target_slug
+        MemoryLayer::Repository => match slug_parts.as_slice() {
+            [repo_slug] => {
+                segments.len() >= 3 && segments[0] == "repos" && segments[1] == *repo_slug
+            }
+            [proj_slug, repo_slug] => {
+                segments.len() >= 4
+                    && segments[0] == "repos"
+                    && segments[1] == *proj_slug
+                    && segments[2] == *repo_slug
+            }
+            _ => false,
+        },
+        MemoryLayer::WorkflowType => {
+            slug_parts.len() == 1
+                && segments.len() >= 3
+                && segments[0] == "workflows"
+                && segments[1] == slug_parts[0]
         }
-        MemoryLayer::Run => false,
+        MemoryLayer::Persona => {
+            slug_parts.len() == 1
+                && segments.len() >= 3
+                && segments[0] == "personas"
+                && segments[1] == slug_parts[0]
+        }
+        MemoryLayer::Task => false,
     };
     if !prefix_ok {
         return Err(MemoryError::UnsafePath {
@@ -363,7 +400,7 @@ fn merge_markdown_addition(existing: &str, addition: &str) -> String {
     format!("{trimmed_existing}\n\n{norm_addition}\n")
 }
 
-fn write_file_atomic(target: &Path, bytes: &[u8]) -> MemoryResult<()> {
+pub(crate) fn write_file_atomic(target: &Path, bytes: &[u8]) -> MemoryResult<()> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }

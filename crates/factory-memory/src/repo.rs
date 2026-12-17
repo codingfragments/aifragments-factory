@@ -1,7 +1,8 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use factory_domain::{MemoryDoc, MemoryLayer};
+use factory_domain::{MemoryDoc, MemoryLayer, MemorySourceKind};
 use sha2::{Digest, Sha256};
 
 use crate::error::{MemoryError, MemoryResult};
@@ -10,6 +11,135 @@ use crate::error::{MemoryError, MemoryResult};
 pub const MAX_MEMORY_FILE_BYTES: u64 = 512 * 1024;
 
 const ALLOWED_EXTENSIONS: &[&str] = &["md", "markdown", "yaml", "yml"];
+
+/// Stable entity-ownership hint used during Factory Memory scans so `scope_owner_id`
+/// prevents cross-project `repos/<slug>/` collisions (RFC-004 §8.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoOwnerHint {
+    pub project_id: String,
+    pub project_slug: String,
+    pub repo_id: String,
+    pub repo_slug: String,
+}
+
+/// Canonical collision-free `MemoryDoc.id` derived strictly from
+/// `(source_kind, scope_owner_id, layer, normalized_rel_path)` (RFC-004 §8.2).
+pub fn canonical_memory_doc_id(
+    source_kind: MemorySourceKind,
+    canonical_root: &Path,
+    scope_owner_id: &str,
+    layer: MemoryLayer,
+    rel_path: &str,
+) -> String {
+    let norm_rel = rel_path.replace('\\', "/");
+    let seed = match source_kind {
+        MemorySourceKind::FactoryRepo => format!(
+            "factory_repo:{}:{scope_owner_id}:{layer:?}:{norm_rel}",
+            canonical_root.to_string_lossy()
+        ),
+        MemorySourceKind::InRepo => {
+            format!("in_repo:{scope_owner_id}:{layer:?}:{norm_rel}")
+        }
+        MemorySourceKind::CoordinatorTask => {
+            format!("coordinator_task:{scope_owner_id}:{layer:?}:{norm_rel}")
+        }
+    };
+    format!("mem-{}", &sha256_hex(seed.as_bytes())[..16])
+}
+
+/// Symlink-safe scanner for optional target-repository `in_repo_memory_paths`
+/// (e.g. `AGENTS.md`, `docs/adr/`, `.factory/memory/`) producing collision-free `InRepo` docs
+/// scoped strictly to `repository_id` (RFC-004 §8.2).
+pub fn scan_in_repo_memory_paths(
+    repo_root: &Path,
+    repository_id: &str,
+    rel_paths: &[String],
+) -> MemoryResult<Vec<MemoryDoc>> {
+    if rel_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let root_meta = fs::symlink_metadata(repo_root)?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(MemoryError::InvalidMemoryRoot(
+            repo_root.to_string_lossy().into_owned(),
+        ));
+    }
+    let canonical_root = fs::canonicalize(repo_root)?;
+    let mut docs_by_id: BTreeMap<String, MemoryDoc> = BTreeMap::new();
+
+    for raw_rel in rel_paths {
+        let trimmed = raw_rel.trim().trim_end_matches('/');
+        if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.starts_with('\\') {
+            return Err(MemoryError::UnsafePath {
+                path: raw_rel.clone(),
+                reason: "in_repo_memory_paths must be non-empty repo-relative paths".into(),
+            });
+        }
+        let segments: Vec<&str> = trimmed.split(['/', '\\']).collect();
+        let mut cur = canonical_root.clone();
+        let mut exists = true;
+        for seg in &segments {
+            validate_clean_segment(seg)?;
+            cur.push(seg);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(MemoryError::SymlinkNotAllowed(
+                            cur.to_string_lossy().into_owned(),
+                        ));
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    exists = false;
+                    break;
+                }
+                Err(err) => return Err(MemoryError::Io(err)),
+            }
+        }
+        if !exists {
+            continue;
+        }
+        let canonical_target = fs::canonicalize(&cur)?;
+        if !canonical_target.starts_with(&canonical_root) {
+            return Err(MemoryError::UnsafePath {
+                path: raw_rel.clone(),
+                reason: "in-repo memory path resolved outside repository root".into(),
+            });
+        }
+        let meta = fs::symlink_metadata(&canonical_target)?;
+        if meta.is_file() {
+            if has_allowed_extension(&canonical_target) {
+                let doc = load_doc_from_file_scoped(
+                    &canonical_root,
+                    &canonical_target,
+                    MemoryLayer::Repository,
+                    MemorySourceKind::InRepo,
+                    repository_id,
+                    repository_id,
+                )?;
+                docs_by_id.insert(doc.id.clone(), doc);
+            }
+        } else if meta.is_dir() {
+            let mut found = Vec::new();
+            collect_dir_scoped(
+                &canonical_root,
+                &canonical_target,
+                MemoryLayer::Repository,
+                MemorySourceKind::InRepo,
+                repository_id,
+                repository_id,
+                &mut found,
+            )?;
+            for doc in found {
+                docs_by_id.insert(doc.id.clone(), doc);
+            }
+        }
+    }
+
+    let mut out: Vec<MemoryDoc> = docs_by_id.into_values().collect();
+    out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Ok(out)
+}
 
 /// Read/write accessor over the Git-backed 4-layer memory root (Layers 0–2 on disk).
 ///
@@ -103,86 +233,211 @@ impl MemoryRepository {
         Ok(None)
     }
 
-    /// Scan all Git-backed Memory Layers 0–2 cleanly (rejecting symlinks, non-UTF-8 paths,
-    /// and files exceeding `MAX_MEMORY_FILE_BYTES`; computing real 64-hex SHA-256 digests).
-    ///
-    /// Note: scanned documents record their directory slug in `scope_id` (`"global"`,
-    /// `<project-slug>`, or `<repo-slug>`). Callers indexing against database entity IDs
-    /// may resolve either by `scope_id` or by path prefix via `compile_memory_slice`.
+    /// Scan all 5 durable Git-backed memory dimensions (`global/`, `projects/`, `repos/`,
+    /// `workflows/`, `personas/`). When no `repo_owners` are supplied, directory slugs serve
+    /// as scope owners (M1a-compatible). Use `scan_all_with_owners` for strict cross-project
+    /// ambiguity enforcement (RFC-004 §8.2).
     pub fn scan_all(&self) -> MemoryResult<Vec<MemoryDoc>> {
+        self.scan_all_with_owners(&[])
+    }
+
+    /// Scan all 5 durable Git-backed dimensions with explicit project/repo ownership hints.
+    /// Supports project-qualified `repos/<project_slug>/<repo_slug>/` and allows legacy
+    /// `repos/<repo_slug>/` ONLY when `repo_slug` resolves unambiguously to a single project!
+    pub fn scan_all_with_owners(
+        &self,
+        repo_owners: &[RepoOwnerHint],
+    ) -> MemoryResult<Vec<MemoryDoc>> {
         let mut docs = Vec::new();
 
         let global_dir = self.root.join("global");
         if let Some(dir) = existing_real_dir(&global_dir)? {
-            self.collect_dir(&dir, MemoryLayer::Global, "global", &mut docs)?;
+            collect_dir_scoped(
+                &self.root,
+                &dir,
+                MemoryLayer::Global,
+                MemorySourceKind::FactoryRepo,
+                "global",
+                "global",
+                &mut docs,
+            )?;
         }
 
         let projects_dir = self.root.join("projects");
         if let Some(dir) = existing_real_dir(&projects_dir)? {
-            for (scope, sub) in list_real_subdirs(&dir)? {
-                self.collect_dir(&sub, MemoryLayer::Project, &scope, &mut docs)?;
+            for (proj_slug, sub) in list_real_subdirs(&dir)? {
+                let owner_id = repo_owners
+                    .iter()
+                    .find(|h| h.project_slug == proj_slug)
+                    .map(|h| h.project_id.as_str())
+                    .unwrap_or(proj_slug.as_str());
+                collect_dir_scoped(
+                    &self.root,
+                    &sub,
+                    MemoryLayer::Project,
+                    MemorySourceKind::FactoryRepo,
+                    &proj_slug,
+                    owner_id,
+                    &mut docs,
+                )?;
             }
         }
 
         let repos_dir = self.root.join("repos");
         if let Some(dir) = existing_real_dir(&repos_dir)? {
-            for (scope, sub) in list_real_subdirs(&dir)? {
-                self.collect_dir(&sub, MemoryLayer::Repository, &scope, &mut docs)?;
+            for (first_seg, sub) in list_real_subdirs(&dir)? {
+                // Check if `first_seg` matches a known project slug with nested `<repo_slug>/` subdirs!
+                let is_project_qualified = repo_owners.iter().any(|h| h.project_slug == first_seg);
+                if is_project_qualified {
+                    for (repo_slug, repo_sub) in list_real_subdirs(&sub)? {
+                        let owner_id = repo_owners
+                            .iter()
+                            .find(|h| h.project_slug == first_seg && h.repo_slug == repo_slug)
+                            .map(|h| h.repo_id.as_str())
+                            .unwrap_or(repo_slug.as_str());
+                        collect_dir_scoped(
+                            &self.root,
+                            &repo_sub,
+                            MemoryLayer::Repository,
+                            MemorySourceKind::FactoryRepo,
+                            &repo_slug,
+                            owner_id,
+                            &mut docs,
+                        )?;
+                    }
+                    // Also reject stray direct files under a project-qualified dir only if ambiguous;
+                    // direct files under `repos/<first_seg>/` that aren't subdirs fall through cleanly if empty.
+                    continue;
+                }
+
+                // Legacy `repos/<repo_slug>/` layout: allowed ONLY when unambiguous across `repo_owners`!
+                let matching: Vec<&RepoOwnerHint> = repo_owners
+                    .iter()
+                    .filter(|h| h.repo_slug == first_seg)
+                    .collect();
+                if matching.len() > 1 {
+                    let mut projects: Vec<String> =
+                        matching.iter().map(|h| h.project_slug.clone()).collect();
+                    projects.sort();
+                    projects.dedup();
+                    return Err(MemoryError::AmbiguousLegacyRepoScope {
+                        slug: first_seg,
+                        projects,
+                    });
+                }
+                let owner_id = matching
+                    .first()
+                    .map(|h| h.repo_id.as_str())
+                    .unwrap_or(first_seg.as_str());
+                collect_dir_scoped(
+                    &self.root,
+                    &sub,
+                    MemoryLayer::Repository,
+                    MemorySourceKind::FactoryRepo,
+                    &first_seg,
+                    owner_id,
+                    &mut docs,
+                )?;
+            }
+        }
+
+        let workflows_dir = self.root.join("workflows");
+        if let Some(dir) = existing_real_dir(&workflows_dir)? {
+            for (family, sub) in list_real_subdirs(&dir)? {
+                collect_dir_scoped(
+                    &self.root,
+                    &sub,
+                    MemoryLayer::WorkflowType,
+                    MemorySourceKind::FactoryRepo,
+                    &family,
+                    &family,
+                    &mut docs,
+                )?;
+            }
+        }
+
+        let personas_dir = self.root.join("personas");
+        if let Some(dir) = existing_real_dir(&personas_dir)? {
+            for (persona_id, sub) in list_real_subdirs(&dir)? {
+                collect_dir_scoped(
+                    &self.root,
+                    &sub,
+                    MemoryLayer::Persona,
+                    MemorySourceKind::FactoryRepo,
+                    &persona_id,
+                    &persona_id,
+                    &mut docs,
+                )?;
             }
         }
 
         docs.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
         Ok(docs)
     }
+}
 
-    fn collect_dir(
-        &self,
-        dir: &Path,
-        layer: MemoryLayer,
-        scope_id: &str,
-        out: &mut Vec<MemoryDoc>,
-    ) -> MemoryResult<()> {
-        let mut entries: Vec<PathBuf> = fs::read_dir(dir)?
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .map(|e| e.path())
-            .collect();
-        entries.sort();
+fn collect_dir_scoped(
+    canonical_root: &Path,
+    dir: &Path,
+    layer: MemoryLayer,
+    source_kind: MemorySourceKind,
+    scope_id: &str,
+    scope_owner_id: &str,
+    out: &mut Vec<MemoryDoc>,
+) -> MemoryResult<()> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)?
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
 
-        for path in entries {
-            // Reject non-UTF-8 filenames strictly instead of lossy conversion (P2).
-            let Some(name_str) = path.file_name().and_then(|s| s.to_str()) else {
-                return Err(MemoryError::UnsafePath {
-                    path: path.to_string_lossy().into_owned(),
-                    reason: "non-UTF-8 filename is not supported in memory repository".into(),
-                });
-            };
-            let meta = fs::symlink_metadata(&path)?;
-            if meta.file_type().is_symlink() {
-                return Err(MemoryError::SymlinkNotAllowed(
-                    path.to_string_lossy().into_owned(),
-                ));
-            }
-            // Only skip regular internal promotion lock/temp dotfiles AFTER symlink rejection (P1).
-            if meta.is_file()
-                && name_str.starts_with('.')
-                && (name_str.ends_with(".lock") || name_str.contains(".tmp."))
-            {
-                continue;
-            }
-            if meta.is_dir() {
-                self.collect_dir(&path, layer, scope_id, out)?;
-                continue;
-            }
-            if !meta.is_file() || !has_allowed_extension(&path) {
-                continue;
-            }
-
-            let doc = load_doc_from_file(&self.root, &path, layer, scope_id)?;
-            out.push(doc);
+    for path in entries {
+        let Some(name_str) = path.file_name().and_then(|s| s.to_str()) else {
+            return Err(MemoryError::UnsafePath {
+                path: path.to_string_lossy().into_owned(),
+                reason: "non-UTF-8 filename is not supported in memory repository".into(),
+            });
+        };
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            return Err(MemoryError::SymlinkNotAllowed(
+                path.to_string_lossy().into_owned(),
+            ));
         }
-        Ok(())
+        if meta.is_file()
+            && name_str.starts_with('.')
+            && (name_str.ends_with(".lock") || name_str.contains(".tmp."))
+        {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_dir_scoped(
+                canonical_root,
+                &path,
+                layer,
+                source_kind,
+                scope_id,
+                scope_owner_id,
+                out,
+            )?;
+            continue;
+        }
+        if !meta.is_file() || !has_allowed_extension(&path) {
+            continue;
+        }
+
+        let doc = load_doc_from_file_scoped(
+            canonical_root,
+            &path,
+            layer,
+            source_kind,
+            scope_id,
+            scope_owner_id,
+        )?;
+        out.push(doc);
     }
+    Ok(())
 }
 
 pub(crate) fn validate_clean_segment(seg: &str) -> MemoryResult<()> {
@@ -271,6 +526,24 @@ pub(crate) fn load_doc_from_file(
     layer: MemoryLayer,
     scope_id: &str,
 ) -> MemoryResult<MemoryDoc> {
+    load_doc_from_file_scoped(
+        canonical_root,
+        abs_file,
+        layer,
+        MemorySourceKind::FactoryRepo,
+        scope_id,
+        scope_id,
+    )
+}
+
+pub(crate) fn load_doc_from_file_scoped(
+    canonical_root: &Path,
+    abs_file: &Path,
+    layer: MemoryLayer,
+    source_kind: MemorySourceKind,
+    scope_id: &str,
+    scope_owner_id: &str,
+) -> MemoryResult<MemoryDoc> {
     let meta = fs::symlink_metadata(abs_file)?;
     if meta.file_type().is_symlink() {
         return Err(MemoryError::SymlinkNotAllowed(
@@ -315,16 +588,18 @@ pub(crate) fn load_doc_from_file(
         .map(|d| d.as_millis() as i64)
         .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
 
-    // Canonical doc ID derived purely from `(layer, rel_path)` so scanned and promoted docs
-    // always produce the exact same ID regardless of DB entity ID vs directory slug.
-    let id = format!(
-        "mem-{}",
-        &sha256_hex(format!("{layer:?}:{rel_path}").as_bytes())[..16]
+    let id = canonical_memory_doc_id(
+        source_kind,
+        canonical_root,
+        scope_owner_id,
+        layer,
+        &rel_path,
     );
 
     Ok(MemoryDoc {
         id,
         layer,
+        source_kind,
         scope_id: scope_id.to_string(),
         rel_path,
         title,

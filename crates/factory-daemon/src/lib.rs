@@ -494,16 +494,21 @@ mod tests {
             s.upsert_stage_attempt(&StageAttempt {
                 id: attempt_id.into(),
                 run_id: "run-m2-ssh".into(),
+                change_id: None,
                 stage_id: "implement".into(),
+                stage_kind: StageKind::Harness,
+                board_column: SemanticBoardColumn::Implement,
+                stage_label: None,
                 attempt_no: 1,
                 parent_attempt_id: None,
                 transition_reason: Some("test".into()),
-                node_id: NodeId::local(),
-                persona_id: "careful-implementer".into(),
+                node_id: Some(NodeId::local()),
+                persona_id: Some("careful-implementer".into()),
                 mux_handle: None,
                 last_event_offset: 0,
                 status: StageAttemptStatus::Running,
                 verdict: None,
+                outcome_transition: None,
                 started_at_ms: chrono::Utc::now().timestamp_millis(),
                 ended_at_ms: None,
             })
@@ -518,6 +523,7 @@ mod tests {
         };
         let e2 = HarnessEvent::StageCompleted {
             verdict: StageVerdict::Pass,
+            transition: None,
             summary: "blocked by takeover".into(),
             ts_ms: 510,
         };
@@ -626,16 +632,21 @@ mod tests {
         let base_attempt = StageAttempt {
             id: "a1".into(),
             run_id: "r1".into(),
+            change_id: None,
             stage_id: "plan".into(),
+            stage_kind: StageKind::Harness,
+            board_column: SemanticBoardColumn::Implement,
+            stage_label: None,
             attempt_no: 1,
             parent_attempt_id: None,
             transition_reason: None,
-            node_id: NodeId::local(),
-            persona_id: "p".into(),
+            node_id: Some(NodeId::local()),
+            persona_id: Some("p".into()),
             mux_handle: None,
             last_event_offset: 0,
             status: StageAttemptStatus::Running,
             verdict: None,
+            outcome_transition: None,
             started_at_ms: 1,
             ended_at_ms: None,
         };
@@ -750,6 +761,7 @@ mod tests {
             workflow_id: "strict-wf-v2".into(),
             memory_root: "/custom/mem".into(),
             trust_project_pi: true,
+            trust_project_workflows: false,
             strict_arch_blocking: true,
             created_at_ms: 1,
         };
@@ -780,6 +792,7 @@ mod tests {
             workflow_id: "default-sdlc-v1".into(),
             memory_root: "/tmp/mem".into(),
             trust_project_pi: false,
+            trust_project_workflows: false,
             strict_arch_blocking: false,
             created_at_ms: 2,
         };
@@ -790,6 +803,7 @@ mod tests {
             local_path: "/repos/app".into(),
             default_branch: "main".into(),
             arch_role: "workspace".into(),
+            in_repo_memory_paths: vec![],
         };
         let ws = RequirementWorkspace::new(
             "/work/custom/req-1",
@@ -809,6 +823,7 @@ mod tests {
             title: "Deploy".into(),
             description: "Run pr_deploy".into(),
             target_repo_ids: vec![repo.id.clone()],
+            workflow_family: "feature-sdlc".into(),
             status: RequirementStatus::Active,
             created_at_ms: 2,
         };
@@ -827,12 +842,16 @@ mod tests {
         let att = StageAttempt {
             id: "att-pr-deploy-1".into(),
             run_id: "run-1".into(),
+            change_id: None,
             stage_id: "pr_deploy".into(),
+            stage_kind: StageKind::Harness,
+            board_column: SemanticBoardColumn::Implement,
+            stage_label: None,
             attempt_no: 1,
             parent_attempt_id: None,
             transition_reason: None,
-            node_id: NodeId::local(),
-            persona_id: "release-operator".into(),
+            node_id: Some(NodeId::local()),
+            persona_id: Some("release-operator".into()),
             mux_handle: Some(MuxHandle {
                 node_id: NodeId::local(),
                 mux_kind: MuxKind::Rex,
@@ -844,6 +863,7 @@ mod tests {
             last_event_offset: 0,
             status: StageAttemptStatus::Running,
             verdict: None,
+            outcome_transition: None,
             started_at_ms: 2,
             ended_at_ms: None,
         };
@@ -1060,6 +1080,7 @@ mod tests {
                 workflow_id: "default-sdlc-v1".into(),
                 memory_root: mem_root.to_string_lossy().into_owned(),
                 trust_project_pi: false,
+                trust_project_workflows: false,
                 strict_arch_blocking: false,
                 created_at_ms: 1,
             })
@@ -1361,6 +1382,7 @@ mod tests {
             &[
                 HarnessEvent::StageCompleted {
                     verdict: StageVerdict::Pass,
+                    transition: None,
                     summary: "done".into(),
                     ts_ms: 10,
                 },
@@ -1382,6 +1404,7 @@ mod tests {
             &active_att,
             &[HarnessEvent::StageCompleted {
                 verdict: StageVerdict::Pass,
+                transition: None,
                 summary: "discover complete".into(),
                 ts_ms: 12,
             }],
@@ -1399,6 +1422,7 @@ mod tests {
             &m0_att,
             &[HarnessEvent::StageCompleted {
                 verdict: StageVerdict::Pass,
+                transition: None,
                 summary: "m0 done".into(),
                 ts_ms: 13,
             }],
@@ -1730,7 +1754,8 @@ mod tests {
                 .find(|a| a.id == ql_body.attempt_id)
                 .unwrap();
             assert_eq!(
-                att.persona_id, "staff-explorer",
+                att.persona_id.as_deref(),
+                Some("staff-explorer"),
                 "upgraded DB with legacy staff-engineer MUST still default to staff-explorer"
             );
             let run = store
@@ -1785,6 +1810,7 @@ mod tests {
             "{}\n{}\n",
             serde_json::to_string(&HarnessEvent::StageCompleted {
                 verdict: StageVerdict::Pass,
+                transition: None,
                 summary: "discover ok".into(),
                 ts_ms: 100,
             })
@@ -1877,6 +1903,7 @@ mod tests {
             .join("events.jsonl");
         let plan_done = serde_json::to_string(&HarnessEvent::StageCompleted {
             verdict: StageVerdict::Pass,
+            transition: None,
             summary: "plan ready".into(),
             ts_ms: 110,
         })
@@ -1954,6 +1981,7 @@ mod tests {
             .join("events.jsonl");
         let impl_done = serde_json::to_string(&HarnessEvent::StageCompleted {
             verdict: StageVerdict::Pass,
+            transition: None,
             summary: "implemented".into(),
             ts_ms: 118,
         })
@@ -1983,6 +2011,7 @@ mod tests {
             let store = state.store.lock().unwrap();
             let bt_impl_evt = HarnessEvent::StageCompleted {
                 verdict: StageVerdict::BacktrackImplement,
+                transition: None,
                 summary: "unit tests failed".into(),
                 ts_ms: 119,
             };
@@ -2008,6 +2037,7 @@ mod tests {
                     Some(factory_store::EventLifecycleTransition {
                         attempt_status: proj.attempt_status,
                         verdict: proj.verdict,
+                        outcome_transition: None,
                         ended_at_ms: proj.ended_at_ms,
                         run_status: proj.run_status,
                         updated_at_ms: 119,
@@ -2037,6 +2067,7 @@ mod tests {
             let ev_path = state.stages_root().join(&stage_att_id).join("events.jsonl");
             let line = serde_json::to_string(&HarnessEvent::StageCompleted {
                 verdict: StageVerdict::Pass,
+                transition: None,
                 summary: "fixed".into(),
                 ts_ms: ts,
             })
@@ -2058,6 +2089,7 @@ mod tests {
         let test2_ev = state.stages_root().join(&test_att2.id).join("events.jsonl");
         let test2_done = serde_json::to_string(&HarnessEvent::StageCompleted {
             verdict: StageVerdict::Pass,
+            transition: None,
             summary: "tests pass".into(),
             ts_ms: 121,
         })
@@ -2085,6 +2117,7 @@ mod tests {
             let store = state.store.lock().unwrap();
             let bt_evt = HarnessEvent::StageCompleted {
                 verdict: StageVerdict::BacktrackPlan,
+                transition: None,
                 summary: "need schema update".into(),
                 ts_ms: 122,
             };
@@ -2110,6 +2143,7 @@ mod tests {
                     Some(factory_store::EventLifecycleTransition {
                         attempt_status: proj.attempt_status,
                         verdict: proj.verdict,
+                        outcome_transition: None,
                         ended_at_ms: proj.ended_at_ms,
                         run_status: proj.run_status,
                         updated_at_ms: 122,
@@ -2267,6 +2301,7 @@ mod tests {
             .join("events.jsonl");
         let clean_done = serde_json::to_string(&HarnessEvent::StageCompleted {
             verdict: StageVerdict::Pass,
+            transition: None,
             summary: "done".into(),
             ts_ms: 140,
         })
@@ -2523,6 +2558,7 @@ mod tests {
                 .join("events.jsonl");
             let comp_evt = HarnessEvent::StageCompleted {
                 verdict: StageVerdict::Pass,
+                transition: None,
                 summary: "discover done".into(),
                 ts_ms: 200,
             };
@@ -2540,6 +2576,7 @@ mod tests {
                         Some(factory_store::EventLifecycleTransition {
                             attempt_status: StageAttemptStatus::Succeeded,
                             verdict: Some(StageVerdict::Pass),
+                            outcome_transition: None,
                             ended_at_ms: Some(200),
                             run_status: RunStatus::Running,
                             updated_at_ms: 200,
@@ -2779,6 +2816,7 @@ mod tests {
         // Batch 4: clean StageCompleted(Pass) arrives -> MUST remain NeedsIntervention with NO gate/successor!
         let clean_comp_line = serde_json::to_string(&HarnessEvent::StageCompleted {
             verdict: StageVerdict::Pass,
+            transition: None,
             summary: "trying to advance past invalid artifact".into(),
             ts_ms: 235,
         })

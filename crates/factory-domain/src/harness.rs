@@ -172,6 +172,10 @@ pub enum HarnessEvent {
     },
     StageCompleted {
         verdict: StageVerdict,
+        /// Optional explicit v2 transition key (e.g. "pass", "re_discover", "plan_broken", "conflict", "fail").
+        /// When omitted (legacy v1 bridge), mapped deterministically from `verdict` (RFC-004 §4.1).
+        #[serde(default)]
+        transition: Option<String>,
         summary: String,
         #[ts(type = "number")]
         ts_ms: i64,
@@ -190,6 +194,19 @@ pub enum HarnessEvent {
 }
 
 impl HarnessEvent {
+    /// Resolve the durable v2 transition key for a `StageCompleted` verdict + optional explicit key.
+    pub fn resolve_stage_transition(verdict: StageVerdict, explicit: Option<&str>) -> String {
+        if let Some(key) = explicit.map(str::trim).filter(|k| !k.is_empty()) {
+            return key.to_string();
+        }
+        match verdict {
+            StageVerdict::Pass => "pass".to_string(),
+            StageVerdict::BacktrackImplement => "backtrack_implement".to_string(),
+            StageVerdict::BacktrackPlan => "backtrack_plan".to_string(),
+            StageVerdict::NeedsHuman => "$needs_intervention".to_string(),
+        }
+    }
+
     pub fn ts_ms(&self) -> i64 {
         match self {
             Self::SessionStarted { ts_ms, .. }

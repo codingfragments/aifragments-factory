@@ -19,6 +19,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				workflow_id: 'default-sdlc-v1',
 				memory_root: '~/.aifragments-factory/memory',
 				trust_project_pi: false,
+				trust_project_workflows: false,
 				strict_arch_blocking: false,
 				created_at_ms: BASE
 			},
@@ -29,6 +30,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				workflow_id: 'default-sdlc-v1',
 				memory_root: '~/.aifragments-factory/memory',
 				trust_project_pi: false,
+				trust_project_workflows: false,
 				strict_arch_blocking: false,
 				created_at_ms: BASE + 1_000
 			}
@@ -40,7 +42,8 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				slug: 'aifragments-factory',
 				local_path: '/workspace/aifragments-factory',
 				default_branch: 'main',
-				arch_role: 'monorepo-core'
+				arch_role: 'monorepo-core',
+				in_repo_memory_paths: []
 			},
 			{
 				id: 'repo-atlas-api',
@@ -48,7 +51,8 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				slug: 'api',
 				local_path: '/workspace/atlas/api',
 				default_branch: 'main',
-				arch_role: 'backend-api'
+				arch_role: 'backend-api',
+				in_repo_memory_paths: []
 			},
 			{
 				id: 'repo-atlas-sdk',
@@ -56,7 +60,8 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				slug: 'sdk',
 				local_path: '/workspace/atlas/sdk',
 				default_branch: 'main',
-				arch_role: 'client-sdk'
+				arch_role: 'client-sdk',
+				in_repo_memory_paths: []
 			},
 			{
 				id: 'repo-atlas-web',
@@ -64,7 +69,8 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				slug: 'web',
 				local_path: '/workspace/atlas/web',
 				default_branch: 'main',
-				arch_role: 'frontend-web'
+				arch_role: 'frontend-web',
+				in_repo_memory_paths: []
 			}
 		],
 		nodes: [
@@ -110,6 +116,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				description:
 					'Introduce Idempotency-Key header validation in API, typed retries in SDK, and checkout button guard in Web.',
 				target_repo_ids: ['repo-atlas-api', 'repo-atlas-sdk', 'repo-atlas-web'],
+				workflow_family: 'feature-sdlc',
 				status: 'waiting_for_human',
 				created_at_ms: BASE + 2_000
 			},
@@ -120,6 +127,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				title: 'Implement one-way SshTransport with multiplexed host watcher',
 				description: 'Coordinator-initiated ControlMaster SSH transport with zero inbound ports.',
 				target_repo_ids: ['repo-factory'],
+				workflow_family: 'feature-sdlc',
 				status: 'waiting_for_human',
 				created_at_ms: BASE + 12_000
 			},
@@ -130,6 +138,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				title: 'Add HerderAdapter fallback behind MultiplexerAdapter',
 				description: 'Implement the 7-primitive fallback contract for non-Rex worker nodes.',
 				target_repo_ids: ['repo-factory'],
+				workflow_family: 'feature-sdlc',
 				status: 'waiting_for_human',
 				created_at_ms: BASE + 20_000
 			},
@@ -140,6 +149,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				title: 'Design JSON-RPC 2.0 stdio Plugin Host & capability sandbox',
 				description: 'Out-of-process vendor-neutral plugin boundary for Compute, VCS, CLI & Telemetry.',
 				target_repo_ids: ['repo-factory'],
+				workflow_family: 'feature-sdlc',
 				status: 'waiting_for_human',
 				created_at_ms: BASE + 22_000
 			},
@@ -150,6 +160,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				title: 'Build Ratatui status cockpit with one-key Rex focus jump',
 				description: 'Fast terminal board for active runs, approvals, and instant Rex takeover.',
 				target_repo_ids: ['repo-factory'],
+				workflow_family: 'feature-sdlc',
 				status: 'active',
 				created_at_ms: BASE + 25_000
 			},
@@ -160,6 +171,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				title: 'Scaffold Rust workspace, factory-domain ts-rs contracts & SQLite store',
 				description: 'M0 PR 1 foundation crates and generated TypeScript contracts.',
 				target_repo_ids: ['repo-factory'],
+				workflow_family: 'feature-sdlc',
 				status: 'completed',
 				created_at_ms: BASE + 5_000
 			}
@@ -352,11 +364,18 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				updated_at_ms: BASE + 10_000
 			}
 		],
+		plans: [],
+		changes: [],
+		change_repo_prs: [],
 		stage_attempts: [
 			{
 				id: 'att-atlas-impl-1',
 				run_id: 'run-atlas-checkout',
+				change_id: null,
 				stage_id: 'implement',
+				stage_kind: 'harness',
+				board_column: 'implement',
+				stage_label: 'implement',
 				attempt_no: 1,
 				parent_attempt_id: null,
 				transition_reason: 'plan_approved',
@@ -366,13 +385,18 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				last_event_offset: 4800,
 				status: 'succeeded',
 				verdict: 'pass',
+				outcome_transition: null,
 				started_at_ms: BASE + 16_200,
 				ended_at_ms: BASE + 26_000
 			},
 			{
 				id: 'att-atlas-test-1',
 				run_id: 'run-atlas-checkout',
+				change_id: null,
 				stage_id: 'test',
+				stage_kind: 'harness',
+				board_column: 'implement',
+				stage_label: 'test',
 				attempt_no: 1,
 				parent_attempt_id: 'att-atlas-impl-1',
 				transition_reason: 'pass',
@@ -382,13 +406,18 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				last_event_offset: 1800,
 				status: 'failed',
 				verdict: 'backtrack_implement',
+				outcome_transition: null,
 				started_at_ms: BASE + 26_100,
 				ended_at_ms: BASE + 30_000
 			},
 			{
 				id: 'att-atlas-impl-2',
 				run_id: 'run-atlas-checkout',
+				change_id: null,
 				stage_id: 'implement',
+				stage_kind: 'harness',
+				board_column: 'implement',
+				stage_label: 'implement',
 				attempt_no: 2,
 				parent_attempt_id: 'att-atlas-test-1',
 				transition_reason: 'test_fail: sdk retry header test',
@@ -398,13 +427,18 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				last_event_offset: 3600,
 				status: 'succeeded',
 				verdict: 'pass',
+				outcome_transition: null,
 				started_at_ms: BASE + 30_200,
 				ended_at_ms: BASE + 38_000
 			},
 			{
 				id: 'att-atlas-rev-1',
 				run_id: 'run-atlas-checkout',
+				change_id: null,
 				stage_id: 'review',
+				stage_kind: 'harness',
+				board_column: 'implement',
+				stage_label: 'review',
 				attempt_no: 1,
 				parent_attempt_id: 'att-atlas-impl-2',
 				transition_reason: 'tests_green',
@@ -421,13 +455,18 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				last_event_offset: 512,
 				status: 'waiting_for_human',
 				verdict: 'pass',
+				outcome_transition: null,
 				started_at_ms: BASE + 42_200,
 				ended_at_ms: null
 			},
 			{
 				id: 'att-m2-ssh-plan-1',
 				run_id: 'run-m2-ssh',
+				change_id: null,
 				stage_id: 'plan',
+				stage_kind: 'harness',
+				board_column: 'implement',
+				stage_label: 'plan',
 				attempt_no: 1,
 				parent_attempt_id: null,
 				transition_reason: 'initial',
@@ -444,13 +483,18 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				last_event_offset: 256,
 				status: 'waiting_for_human',
 				verdict: null,
+				outcome_transition: null,
 				started_at_ms: BASE + 12_100,
 				ended_at_ms: null
 			},
 			{
 				id: 'att-m2-herder-disc-1',
 				run_id: 'run-m2-herder',
+				change_id: null,
 				stage_id: 'discover',
+				stage_kind: 'harness',
+				board_column: 'implement',
+				stage_label: 'discover',
 				attempt_no: 1,
 				parent_attempt_id: null,
 				transition_reason: 'initial',
@@ -467,13 +511,18 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				last_event_offset: 256,
 				status: 'waiting_for_human',
 				verdict: null,
+				outcome_transition: null,
 				started_at_ms: BASE + 20_100,
 				ended_at_ms: null
 			},
 			{
 				id: 'att-m2-plugins-plan-1',
 				run_id: 'run-m2-plugins',
+				change_id: null,
 				stage_id: 'plan',
+				stage_kind: 'harness',
+				board_column: 'implement',
+				stage_label: 'plan',
 				attempt_no: 1,
 				parent_attempt_id: null,
 				transition_reason: 'initial',
@@ -490,13 +539,18 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				last_event_offset: 256,
 				status: 'waiting_for_human',
 				verdict: null,
+				outcome_transition: null,
 				started_at_ms: BASE + 22_100,
 				ended_at_ms: null
 			},
 			{
 				id: 'att-m1b-tui-impl-1',
 				run_id: 'run-m1b-tui',
+				change_id: null,
 				stage_id: 'implement',
+				stage_kind: 'harness',
+				board_column: 'implement',
+				stage_label: 'implement',
 				attempt_no: 1,
 				parent_attempt_id: null,
 				transition_reason: 'initial',
@@ -513,13 +567,18 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				last_event_offset: 384,
 				status: 'paused_for_takeover',
 				verdict: null,
+				outcome_transition: null,
 				started_at_ms: BASE + 25_100,
 				ended_at_ms: null
 			},
 			{
 				id: 'att-m0-domain-pr-1',
 				run_id: 'run-m0-domain',
+				change_id: null,
 				stage_id: 'pr_deploy',
+				stage_kind: 'harness',
+				board_column: 'implement',
+				stage_label: 'pr_deploy',
 				attempt_no: 1,
 				parent_attempt_id: null,
 				transition_reason: 'initial',
@@ -529,6 +588,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				last_event_offset: 256,
 				status: 'succeeded',
 				verdict: 'pass',
+				outcome_transition: null,
 				started_at_ms: BASE + 5_100,
 				ended_at_ms: BASE + 9_500
 			}
@@ -699,6 +759,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				resolved_at_ms: null
 			}
 		],
+		external_waits: [],
 		telemetry_summaries: [
 			{
 				run_id: 'run-atlas-checkout',
@@ -762,6 +823,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 			{
 				id: 'mem-global-standards',
 				layer: 'global',
+				source_kind: 'factory_repo',
 				scope_id: 'global',
 				rel_path: 'global/standards.md',
 				title: 'Global Engineering Standards',
@@ -772,6 +834,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 			{
 				id: 'mem-proj-factory-arch',
 				layer: 'project',
+				source_kind: 'factory_repo',
 				scope_id: 'proj-factory',
 				rel_path: 'projects/aifragments-factory/topology.yaml',
 				title: 'Factory Vendor-Neutral Core Topology',
@@ -794,6 +857,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				created_at_ms: BASE + 47_400
 			}
 		],
+		memory_awareness_events: [],
 		plugins: [
 			{
 				id: 'core-transport-local',

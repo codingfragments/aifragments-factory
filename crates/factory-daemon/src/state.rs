@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use factory_domain::*;
 use factory_engine::FactoryEngine;
 use factory_harness::{HarnessAdapter, PiHarnessAdapter};
-use factory_memory::MemoryRepository;
+use factory_memory::{MemoryRepository, RepoOwnerHint, scan_in_repo_memory_paths};
 use factory_mux::MultiplexerAdapter;
 use factory_store::FactoryStore;
 use factory_transport::NodeTransport;
@@ -14,21 +14,19 @@ use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult};
 
-/// Canonical root-scoped MemoryDoc ID shared by full scans AND promotions (P1 #4).
+/// Canonical collision-free MemoryDoc ID shared by full scans AND promotions (RFC-004 §8.2).
 pub fn canonical_memory_doc_id(
     canonical_root: &Path,
+    scope_owner_id: &str,
     layer: MemoryLayer,
     rel_path: &str,
 ) -> String {
-    let norm_rel = rel_path.replace('\\', "/");
-    let scoped_seed = format!(
-        "{}:{:?}:{norm_rel}",
-        canonical_root.to_string_lossy(),
-        layer
-    );
-    format!(
-        "mem-{}",
-        &factory_memory::sha256_hex(scoped_seed.as_bytes())[..16]
+    factory_memory::canonical_memory_doc_id(
+        MemorySourceKind::FactoryRepo,
+        canonical_root,
+        scope_owner_id,
+        layer,
+        rel_path,
     )
 }
 
@@ -238,28 +236,68 @@ impl AppState {
     }
 
     /// Strictly open, validate (rejecting symlinks, regular files, and invalid parents like
-    /// `<regular-file>/memory`), and scan a memory root before committing project creation (P1).
-    pub fn validate_and_scan_memory_root_strict(root: &Path) -> ApiResult<Vec<MemoryDoc>> {
+    /// `<regular-file>/memory`), and scan a memory root with explicit ownership hints (RFC-004 §8.2).
+    pub fn validate_and_scan_memory_root_strict(
+        root: &Path,
+        owners: &[RepoOwnerHint],
+    ) -> ApiResult<Vec<MemoryDoc>> {
         let repo = MemoryRepository::open(root)?;
-        let canonical_root = repo.root().to_path_buf();
-        let mut docs = repo.scan_all()?;
-        for doc in &mut docs {
-            doc.id = canonical_memory_doc_id(&canonical_root, doc.layer, &doc.rel_path);
-        }
-        Ok(docs)
+        Ok(repo.scan_all_with_owners(owners)?)
     }
 
-    /// Scan one memory root if present and produce canonical root-scoped `MemoryDoc`s (P1 #4 & #8).
-    pub fn scan_memory_root_scoped(root: &Path) -> ApiResult<Vec<MemoryDoc>> {
+    /// Scan one memory root if present and produce canonical owner-scoped `MemoryDoc`s.
+    pub fn scan_memory_root_scoped(
+        root: &Path,
+        owners: &[RepoOwnerHint],
+    ) -> ApiResult<Vec<MemoryDoc>> {
         if !root.exists() {
             return Ok(Vec::new());
         }
-        Self::validate_and_scan_memory_root_strict(root)
+        Self::validate_and_scan_memory_root_strict(root, owners)
+    }
+
+    /// Collect stable `(project_id, project_slug, repo_id, repo_slug)` ownership hints for a memory root.
+    pub fn collect_owner_hints_for_root(
+        projects: &[Project],
+        repositories: &[Repository],
+        root: &Path,
+    ) -> Vec<RepoOwnerHint> {
+        let canonical_target = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let mut hints = Vec::new();
+        for proj in projects {
+            let proj_root = PathBuf::from(&proj.memory_root);
+            let canonical_proj = std::fs::canonicalize(&proj_root).unwrap_or(proj_root);
+            if canonical_proj != canonical_target {
+                continue;
+            }
+            let proj_repos: Vec<&Repository> = repositories
+                .iter()
+                .filter(|r| r.project_id == proj.id)
+                .collect();
+            if proj_repos.is_empty() {
+                hints.push(RepoOwnerHint {
+                    project_id: proj.id.clone(),
+                    project_slug: proj.slug.clone(),
+                    repo_id: String::new(),
+                    repo_slug: String::new(),
+                });
+            } else {
+                for r in proj_repos {
+                    hints.push(RepoOwnerHint {
+                        project_id: proj.id.clone(),
+                        project_slug: proj.slug.clone(),
+                        repo_id: r.id.clone(),
+                        repo_slug: r.slug.clone(),
+                    });
+                }
+            }
+        }
+        hints
     }
 
     /// Scan the canonical memory root AND all distinct configured project memory roots under the
     /// exclusive memory sync write lock, reconciling additions/updates AND pruning deleted files
-    /// without racing concurrent accepted promotions (P1 #4, #5, #9).
+    /// without racing concurrent accepted promotions (P1 #4, #5, #9 & RFC-004 §8.2).
     pub async fn sync_all_memory_roots_locked(&self) -> ApiResult<usize> {
         let _write_guard = self.memory_sync_lock.write().await;
         self.sync_all_memory_roots_inner()
@@ -275,25 +313,42 @@ impl AppState {
     }
 
     fn sync_all_memory_roots_inner(&self) -> ApiResult<usize> {
-        let mut roots = std::collections::BTreeSet::new();
-        roots.insert(self.work_root.join("memory"));
-        {
+        let (projects, repositories) = {
             let store = self
                 .store
                 .lock()
                 .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-            for proj in store.list_projects()? {
-                let p = PathBuf::from(&proj.memory_root);
-                if p.is_absolute() {
-                    roots.insert(p);
-                }
+            (store.list_projects()?, store.list_repositories()?)
+        };
+
+        let mut roots = std::collections::BTreeSet::new();
+        roots.insert(self.work_root.join("memory"));
+        for proj in &projects {
+            let p = PathBuf::from(&proj.memory_root);
+            if p.is_absolute() {
+                roots.insert(p);
             }
         }
 
         let mut all_docs: BTreeMap<String, MemoryDoc> = BTreeMap::new();
         for root in roots {
-            for doc in Self::scan_memory_root_scoped(&root)? {
+            let owners = Self::collect_owner_hints_for_root(&projects, &repositories, &root);
+            for doc in Self::scan_memory_root_scoped(&root, &owners)? {
                 all_docs.insert(doc.id.clone(), doc);
+            }
+        }
+        // Index optional `in_repo_memory_paths` (read-only from default checkout, collision-free by repo.id).
+        for repo in &repositories {
+            if repo.in_repo_memory_paths.is_empty() {
+                continue;
+            }
+            let repo_path = Path::new(&repo.local_path);
+            if repo_path.is_dir() {
+                for doc in
+                    scan_in_repo_memory_paths(repo_path, &repo.id, &repo.in_repo_memory_paths)?
+                {
+                    all_docs.insert(doc.id.clone(), doc);
+                }
             }
         }
 

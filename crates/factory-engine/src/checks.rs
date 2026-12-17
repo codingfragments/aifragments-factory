@@ -172,9 +172,9 @@ pub fn parse_memory_proposals(
     let mut out = Vec::with_capacity(items.len());
 
     for raw in items {
-        if raw.target_layer == MemoryLayer::Run {
+        if !raw.target_layer.is_durable() {
             return Err(EngineError::InvalidState(
-                "memory proposals cannot target Layer 3 (Run)".into(),
+                "memory proposals cannot target ephemeral Task memory".into(),
             ));
         }
         if raw.target_path.trim().is_empty() || raw.diff_markdown.trim().is_empty() {

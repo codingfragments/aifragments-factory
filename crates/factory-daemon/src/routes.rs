@@ -251,6 +251,7 @@ async fn post_launch_stage(
             .to_string_lossy()
             .into_owned(),
         trust_project_pi: req.trust_project_pi.unwrap_or(false),
+        trust_project_workflows: false,
         strict_arch_blocking: false,
         created_at_ms: now_ms,
     };
@@ -261,6 +262,7 @@ async fn post_launch_stage(
         local_path: req.repo_path.clone(),
         default_branch: "main".into(),
         arch_role: "workspace".into(),
+        in_repo_memory_paths: vec![],
     };
     let req_record = Requirement {
         id: req_id.clone(),
@@ -269,6 +271,7 @@ async fn post_launch_stage(
         title: req.title,
         description: req.prompt.clone(),
         target_repo_ids: vec![repo_id],
+        workflow_family: "feature-sdlc".into(),
         status: RequirementStatus::Active,
         created_at_ms: now_ms,
     };
@@ -287,16 +290,21 @@ async fn post_launch_stage(
     let mut attempt_record = StageAttempt {
         id: attempt_id.clone(),
         run_id: run_id.clone(),
+        change_id: None,
         stage_id: stage_id.clone(),
+        stage_kind: StageKind::Harness,
+        board_column: SemanticBoardColumn::from_legacy_stage_id(&stage_id),
+        stage_label: Some(stage_id.clone()),
         attempt_no: 1,
         parent_attempt_id: None,
         transition_reason: Some("manual_m0_launch".into()),
-        node_id: NodeId::local(),
-        persona_id: persona.id.clone(),
+        node_id: Some(NodeId::local()),
+        persona_id: Some(persona.id.clone()),
         mux_handle: None,
         last_event_offset: 0,
         status: StageAttemptStatus::Queued,
         verdict: None,
+        outcome_transition: None,
         started_at_ms: now_ms,
         ended_at_ms: None,
     };
@@ -698,20 +706,14 @@ async fn post_create_project(
     // sharing the same memory root can never be overwritten by a stale scan!
     let _sync_write = state.memory_sync_lock.write().await;
 
-    // P1: Strictly open & validate `memory_root` (rejecting symlinks, regular files, and
-    // unusable paths like `<regular-file>/memory`) BEFORE committing the project to SQLite!
-    let scanned_docs = AppState::validate_and_scan_memory_root_strict(StdPath::new(&memory_root))
-        .map_err(|e| {
-        ApiError::BadRequest(format!("invalid memory_root `{memory_root}`: {e}"))
-    })?;
-
     let project = Project {
         id: project_id.clone(),
         slug: req.slug.clone(),
         name: req.name.trim().to_string(),
         workflow_id: "default-sdlc-v1".into(),
-        memory_root,
+        memory_root: memory_root.clone(),
         trust_project_pi: req.trust_project_pi,
+        trust_project_workflows: false,
         strict_arch_blocking: req.strict_arch_blocking,
         created_at_ms: now_ms,
     };
@@ -729,8 +731,33 @@ async fn post_create_project(
             } else {
                 repo.arch_role.trim().to_string()
             },
+            in_repo_memory_paths: vec![],
         });
     }
+
+    let owner_hints = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let mut all_projects = store.list_projects()?;
+        let mut all_repos = store.list_repositories()?;
+        all_projects.push(project.clone());
+        all_repos.extend(repositories.clone());
+        AppState::collect_owner_hints_for_root(
+            &all_projects,
+            &all_repos,
+            StdPath::new(&memory_root),
+        )
+    };
+
+    // P1: Strictly open & validate `memory_root` (rejecting symlinks, regular files, ambiguous legacy
+    // repo dirs, and unusable paths like `<regular-file>/memory`) BEFORE committing to SQLite!
+    let scanned_docs =
+        AppState::validate_and_scan_memory_root_strict(StdPath::new(&memory_root), &owner_hints)
+            .map_err(|e| {
+                ApiError::BadRequest(format!("invalid memory_root `{memory_root}`: {e}"))
+            })?;
 
     {
         let store = state
@@ -876,7 +903,7 @@ async fn post_accept_memory_proposal(
     let prop_lock = state.proposal_lock(&proposal_id)?;
     let _prop_guard = prop_lock.lock().await;
 
-    let (proposal, project_memory_root, target_slug) = {
+    let (proposal, project_memory_root, target_slug, scope_owner_id) = {
         let store = state
             .store
             .lock()
@@ -915,26 +942,30 @@ async fn post_accept_memory_proposal(
                     .into_owned()
             });
 
-        let slug = match proposal.target_layer {
-            MemoryLayer::Global => "global".to_string(),
+        let (slug, owner_id) = match proposal.target_layer {
+            MemoryLayer::Global => ("global".to_string(), "global".to_string()),
             MemoryLayer::Project => projects
                 .iter()
                 .find(|p| p.id == proposal.scope_id || p.slug == proposal.scope_id)
-                .map(|p| p.slug.clone())
-                .unwrap_or_else(|| proposal.scope_id.clone()),
+                .map(|p| (p.slug.clone(), p.id.clone()))
+                .unwrap_or_else(|| (proposal.scope_id.clone(), proposal.scope_id.clone())),
             MemoryLayer::Repository => repos
                 .iter()
                 .find(|r| r.id == proposal.scope_id || r.slug == proposal.scope_id)
-                .map(|r| r.slug.clone())
-                .unwrap_or_else(|| proposal.scope_id.clone()),
-            MemoryLayer::Run => {
+                .map(|r| (r.slug.clone(), r.id.clone()))
+                .unwrap_or_else(|| (proposal.scope_id.clone(), proposal.scope_id.clone())),
+            MemoryLayer::WorkflowType | MemoryLayer::Persona => {
+                (proposal.scope_id.clone(), proposal.scope_id.clone())
+            }
+            MemoryLayer::Task => {
                 return Err(ApiError::BadRequest(
-                    "Layer 3 (Run) memory cannot be promoted to Git Layers 0-2".into(),
+                    "Ephemeral Task memory cannot be promoted directly as a durable target layer"
+                        .into(),
                 ));
             }
         };
 
-        (proposal, mem_root, slug)
+        (proposal, mem_root, slug, owner_id)
     };
 
     let mut accepted = proposal.clone();
@@ -948,6 +979,7 @@ async fn post_accept_memory_proposal(
         let doc = MemoryDoc {
             id: format!("mem-demo-{}", accepted.id),
             layer: accepted.target_layer,
+            source_kind: MemorySourceKind::FactoryRepo,
             scope_id: accepted.scope_id.clone(),
             rel_path: accepted.target_path.clone(),
             title: accepted.target_path.clone(),
@@ -977,7 +1009,8 @@ async fn post_accept_memory_proposal(
         let _target_guard = target_lock.lock().await;
 
         let mut doc = apply_memory_promotion(&mem_repo, &accepted, &target_slug)?;
-        doc.id = canonical_memory_doc_id(&canonical_root, doc.layer, &doc.rel_path);
+        doc.id =
+            canonical_memory_doc_id(&canonical_root, &scope_owner_id, doc.layer, &doc.rel_path);
         let store = state
             .store
             .lock()

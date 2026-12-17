@@ -30,6 +30,14 @@ pub enum MemoryError {
         layer: MemoryLayer,
         reason: String,
     },
+
+    #[error(
+        "ambiguous legacy repository memory directory `repos/{slug}/` shared by multiple projects ({projects:?}); migrate to `repos/<project_slug>/{slug}/`"
+    )]
+    AmbiguousLegacyRepoScope { slug: String, projects: Vec<String> },
+
+    #[error("git memory operation failed: {0}")]
+    Git(String),
 }
 
 pub type MemoryResult<T> = Result<T, MemoryError>;

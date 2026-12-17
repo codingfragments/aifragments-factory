@@ -41,6 +41,8 @@ pub struct Project {
     #[serde(default)]
     pub trust_project_pi: bool,
     #[serde(default)]
+    pub trust_project_workflows: bool,
+    #[serde(default)]
     pub strict_arch_blocking: bool,
     #[ts(type = "number")]
     pub created_at_ms: i64,
@@ -55,6 +57,10 @@ pub struct Repository {
     pub local_path: String,
     pub default_branch: String,
     pub arch_role: String,
+    /// Optional repo-relative paths (e.g. `AGENTS.md`, `docs/adr/`, `.factory/memory/`) indexed
+    /// read-only into FTS5 and editable strictly inside an open Change PR worktree (RFC-004 §8.2).
+    #[serde(default)]
+    pub in_repo_memory_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -102,6 +108,10 @@ pub enum RequirementStatus {
     Archived,
 }
 
+fn default_workflow_family() -> String {
+    "feature-sdlc".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct Requirement {
@@ -111,6 +121,10 @@ pub struct Requirement {
     pub title: String,
     pub description: String,
     pub target_repo_ids: Vec<String>,
+    /// Stable workflow playbook family (e.g. `feature-sdlc`, `bugfix-fast`, `refactor-stacked`,
+    /// `research-spike`, `doc-sync`) used for UI filtering and `WorkflowType` memory scoping (RFC-004 §2).
+    #[serde(default = "default_workflow_family")]
+    pub workflow_family: String,
     #[serde(default)]
     pub status: RequirementStatus,
     #[ts(type = "number")]

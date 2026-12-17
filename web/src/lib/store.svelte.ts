@@ -546,6 +546,7 @@ export class FactoryMissionStore {
 					{
 						id: `mem-demo-${prop.id}`,
 						layer: prop.target_layer,
+						source_kind: 'factory_repo',
 						scope_id: prop.scope_id,
 						rel_path: prop.target_path,
 						title: prop.target_path,

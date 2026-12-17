@@ -1,5 +1,6 @@
 pub mod demo;
 pub mod error;
+pub mod v2;
 
 use std::path::Path;
 
@@ -11,20 +12,54 @@ use rusqlite::{
 pub use error::{StoreError, StoreResult};
 
 /// Atomic attempt + run lifecycle transition persisted inside `ingest_stage_events_with_transition`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventLifecycleTransition {
     pub attempt_status: StageAttemptStatus,
     pub verdict: Option<StageVerdict>,
+    /// Durable v2 transition key persisted atomically on StageCompleted (RFC-004 §4.1).
+    pub outcome_transition: Option<String>,
     pub ended_at_ms: Option<i64>,
     pub run_status: RunStatus,
     pub updated_at_ms: i64,
 }
 
-const MIGRATIONS: &[(i64, &str)] = &[
-    (1, include_str!("../migrations/0001_initial.sql")),
-    (2, include_str!("../migrations/0002_gate_delivery.sql")),
-    (3, include_str!("../migrations/0003_engine_transitions.sql")),
+struct MigrationSpec {
+    version: i64,
+    sql: &'static str,
+    requires_fk_rebuild: bool,
+}
+
+const MIGRATIONS: &[MigrationSpec] = &[
+    MigrationSpec {
+        version: 1,
+        sql: include_str!("../migrations/0001_initial.sql"),
+        requires_fk_rebuild: false,
+    },
+    MigrationSpec {
+        version: 2,
+        sql: include_str!("../migrations/0002_gate_delivery.sql"),
+        requires_fk_rebuild: false,
+    },
+    MigrationSpec {
+        version: 3,
+        sql: include_str!("../migrations/0003_engine_transitions.sql"),
+        requires_fk_rebuild: false,
+    },
+    MigrationSpec {
+        version: 4,
+        sql: include_str!("../migrations/0004_workflow_v2_plans_memory.sql"),
+        requires_fk_rebuild: true,
+    },
 ];
+
+/// RAII guard restoring `PRAGMA foreign_keys = ON` after an outside-transaction table-rebuild migration.
+struct ForeignKeyGuard<'a>(&'a Connection);
+
+impl Drop for ForeignKeyGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.pragma_update(None, "foreign_keys", "ON");
+    }
+}
 
 /// Maximum result count accepted by `search_memory` (prevents signed `i64` overflow to `-1`).
 pub const MAX_MEMORY_SEARCH_LIMIT: usize = 200;
@@ -114,48 +149,122 @@ impl FactoryStore {
     }
 
     fn run_migrations(&self) -> StoreResult<()> {
-        let tx = self.begin_tx(TransactionBehavior::Immediate)?;
-        tx.execute_batch(
+        self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS schema_migrations (
                 version INTEGER PRIMARY KEY,
                 applied_at_ms INTEGER NOT NULL
             );",
         )?;
 
-        for &(version, sql) in MIGRATIONS {
-            let applied: Option<i64> = tx
+        for spec in MIGRATIONS {
+            let applied: Option<i64> = self
+                .conn
                 .query_row(
                     "SELECT version FROM schema_migrations WHERE version = ?1",
-                    params![version],
+                    params![spec.version],
                     |row| row.get(0),
                 )
                 .optional()?;
+            if applied.is_some() {
+                continue;
+            }
 
-            if applied.is_none() {
-                tx.execute_batch(sql)?;
-                let now_ms = chrono::Utc::now().timestamp_millis();
-                tx.execute(
-                    "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
-                    params![version, now_ms],
-                )?;
+            if spec.requires_fk_rebuild {
+                // RFC-004 §9.1: Safe outside-transaction FK-off table rebuild protocol!
+                let pre_counts = self.dependent_attempt_row_counts()?;
+                self.conn.pragma_update(None, "foreign_keys", "OFF")?;
+                let fk_guard = ForeignKeyGuard(&self.conn);
+
+                let tx = self.begin_tx(TransactionBehavior::Immediate)?;
+                let still_unapplied: Option<i64> = tx
+                    .query_row(
+                        "SELECT version FROM schema_migrations WHERE version = ?1",
+                        params![spec.version],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if still_unapplied.is_none() {
+                    tx.execute_batch(spec.sql)?;
+
+                    // Verify zero foreign-key violations BEFORE commit!
+                    let mut fk_stmt = tx.prepare("PRAGMA foreign_key_check")?;
+                    let has_fk_violation = fk_stmt.exists([])?;
+                    drop(fk_stmt);
+                    if has_fk_violation {
+                        return Err(StoreError::TransitionConflict(format!(
+                            "migration {} failed PRAGMA foreign_key_check",
+                            spec.version
+                        )));
+                    }
+
+                    // Assert zero cascade-deleted dependent records BEFORE commit!
+                    let post_counts = Self::dependent_attempt_row_counts_on(&tx)?;
+                    if post_counts != pre_counts {
+                        return Err(StoreError::TransitionConflict(format!(
+                            "migration {} altered dependent row counts: before={pre_counts:?}, after={post_counts:?}",
+                            spec.version
+                        )));
+                    }
+
+                    // Record migration version ATOMICALLY inside this transaction before COMMIT!
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    tx.execute(
+                        "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+                        params![spec.version, now_ms],
+                    )?;
+                }
+                tx.commit()?;
+                drop(fk_guard);
+            } else {
+                let tx = self.begin_tx(TransactionBehavior::Immediate)?;
+                let still_unapplied: Option<i64> = tx
+                    .query_row(
+                        "SELECT version FROM schema_migrations WHERE version = ?1",
+                        params![spec.version],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if still_unapplied.is_none() {
+                    tx.execute_batch(spec.sql)?;
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    tx.execute(
+                        "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+                        params![spec.version, now_ms],
+                    )?;
+                }
+                tx.commit()?;
             }
         }
-        tx.commit()?;
         Ok(())
+    }
+
+    fn dependent_attempt_row_counts(&self) -> StoreResult<(i64, i64, i64, i64)> {
+        Self::dependent_attempt_row_counts_on(&self.conn)
+    }
+
+    fn dependent_attempt_row_counts_on(conn: &Connection) -> StoreResult<(i64, i64, i64, i64)> {
+        let attempts: i64 =
+            conn.query_row("SELECT COUNT(*) FROM stage_attempts", [], |r| r.get(0))?;
+        let artifacts: i64 = conn.query_row("SELECT COUNT(*) FROM artifacts", [], |r| r.get(0))?;
+        let gates: i64 = conn.query_row("SELECT COUNT(*) FROM gates", [], |r| r.get(0))?;
+        let telemetry: i64 =
+            conn.query_row("SELECT COUNT(*) FROM telemetry_events", [], |r| r.get(0))?;
+        Ok((attempts, artifacts, gates, telemetry))
     }
 
     // ---- Projects & Repositories ----
 
     pub fn upsert_project(&self, project: &Project) -> StoreResult<()> {
         self.conn.execute(
-            "INSERT INTO projects (id, slug, name, workflow_id, memory_root, trust_project_pi, strict_arch_blocking, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO projects (id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(id) DO UPDATE SET
                slug = excluded.slug,
                name = excluded.name,
                workflow_id = excluded.workflow_id,
                memory_root = excluded.memory_root,
                trust_project_pi = excluded.trust_project_pi,
+               trust_project_workflows = excluded.trust_project_workflows,
                strict_arch_blocking = excluded.strict_arch_blocking",
             params![
                 project.id,
@@ -164,6 +273,7 @@ impl FactoryStore {
                 project.workflow_id,
                 project.memory_root,
                 bool_to_i64(project.trust_project_pi),
+                bool_to_i64(project.trust_project_workflows),
                 bool_to_i64(project.strict_arch_blocking),
                 project.created_at_ms,
             ],
@@ -173,7 +283,7 @@ impl FactoryStore {
 
     pub fn list_projects(&self) -> StoreResult<Vec<Project>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, slug, name, workflow_id, memory_root, trust_project_pi, strict_arch_blocking, created_at_ms
+            "SELECT id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, created_at_ms
              FROM projects ORDER BY created_at_ms ASC, id ASC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -184,23 +294,26 @@ impl FactoryStore {
                 workflow_id: row.get(3)?,
                 memory_root: row.get(4)?,
                 trust_project_pi: row.get::<_, i64>(5)? != 0,
-                strict_arch_blocking: row.get::<_, i64>(6)? != 0,
-                created_at_ms: row.get(7)?,
+                trust_project_workflows: row.get::<_, i64>(6)? != 0,
+                strict_arch_blocking: row.get::<_, i64>(7)? != 0,
+                created_at_ms: row.get(8)?,
             })
         })?;
         collect_rows(rows)
     }
 
     pub fn upsert_repository(&self, repo: &Repository) -> StoreResult<()> {
+        let in_repo_json = serde_json::to_string(&repo.in_repo_memory_paths)?;
         self.conn.execute(
-            "INSERT INTO repositories (id, project_id, slug, local_path, default_branch, arch_role)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO repositories (id, project_id, slug, local_path, default_branch, arch_role, in_repo_memory_paths_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(id) DO UPDATE SET
                project_id = excluded.project_id,
                slug = excluded.slug,
                local_path = excluded.local_path,
                default_branch = excluded.default_branch,
-               arch_role = excluded.arch_role",
+               arch_role = excluded.arch_role,
+               in_repo_memory_paths_json = excluded.in_repo_memory_paths_json",
             params![
                 repo.id,
                 repo.project_id,
@@ -208,6 +321,7 @@ impl FactoryStore {
                 repo.local_path,
                 repo.default_branch,
                 repo.arch_role,
+                in_repo_json,
             ],
         )?;
         Ok(())
@@ -215,20 +329,33 @@ impl FactoryStore {
 
     pub fn list_repositories(&self) -> StoreResult<Vec<Repository>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, project_id, slug, local_path, default_branch, arch_role
+            "SELECT id, project_id, slug, local_path, default_branch, arch_role, in_repo_memory_paths_json
              FROM repositories ORDER BY project_id ASC, slug ASC",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(Repository {
-                id: row.get(0)?,
-                project_id: row.get(1)?,
-                slug: row.get(2)?,
-                local_path: row.get(3)?,
-                default_branch: row.get(4)?,
-                arch_role: row.get(5)?,
-            })
-        })?;
-        collect_rows(rows)
+        let raw = collect_rows(stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+            ))
+        })?)?;
+        let mut out = Vec::with_capacity(raw.len());
+        for (id, project_id, slug, local_path, default_branch, arch_role, paths_s) in raw {
+            out.push(Repository {
+                id,
+                project_id,
+                slug,
+                local_path,
+                default_branch,
+                arch_role,
+                in_repo_memory_paths: serde_json::from_str(&paths_s)?,
+            });
+        }
+        Ok(out)
     }
 
     // ---- Nodes & Personas ----
@@ -317,14 +444,15 @@ impl FactoryStore {
         let repos_json = serde_json::to_string(&req.target_repo_ids)?;
         let status = encode_enum(&req.status)?;
         self.conn.execute(
-            "INSERT INTO requirements (id, project_id, slug, title, description, target_repos_json, status, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO requirements (id, project_id, slug, title, description, target_repos_json, workflow_family, status, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(id) DO UPDATE SET
                project_id = excluded.project_id,
                slug = excluded.slug,
                title = excluded.title,
                description = excluded.description,
                target_repos_json = excluded.target_repos_json,
+               workflow_family = excluded.workflow_family,
                status = excluded.status",
             params![
                 req.id,
@@ -333,6 +461,7 @@ impl FactoryStore {
                 req.title,
                 req.description,
                 repos_json,
+                req.workflow_family,
                 status,
                 req.created_at_ms,
             ],
@@ -342,14 +471,15 @@ impl FactoryStore {
 
     pub fn list_requirements(&self) -> StoreResult<Vec<Requirement>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, project_id, slug, title, description, target_repos_json, status, created_at_ms
+            "SELECT id, project_id, slug, title, description, target_repos_json, workflow_family, status, created_at_ms
              FROM requirements ORDER BY created_at_ms DESC, id ASC",
         )?;
         let mut rows = stmt.query([])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
             let repos_s: String = row.get(5)?;
-            let status_s: String = row.get(6)?;
+            let workflow_family: String = row.get(6)?;
+            let status_s: String = row.get(7)?;
             out.push(Requirement {
                 id: row.get(0)?,
                 project_id: row.get(1)?,
@@ -357,8 +487,9 @@ impl FactoryStore {
                 title: row.get(3)?,
                 description: row.get(4)?,
                 target_repo_ids: serde_json::from_str(&repos_s)?,
+                workflow_family,
                 status: decode_enum("requirements.status", &status_s)?,
-                created_at_ms: row.get(7)?,
+                created_at_ms: row.get(8)?,
             });
         }
         Ok(out)
@@ -462,33 +593,42 @@ impl FactoryStore {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
+        let stage_kind = encode_enum(&attempt.stage_kind)?;
+        let board_column = encode_enum(&attempt.board_column)?;
         let status = encode_enum(&attempt.status)?;
         let verdict = attempt.verdict.as_ref().map(encode_enum).transpose()?;
 
         self.conn.execute(
             "INSERT INTO stage_attempts (
-                id, run_id, stage_id, attempt_no, parent_attempt_id, transition_reason,
+                id, run_id, change_id, stage_id, stage_kind, board_column, stage_label,
+                attempt_no, parent_attempt_id, transition_reason,
                 node_id, persona_id, mux_handle_json, last_event_offset, status, verdict,
-                started_at_ms, ended_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                outcome_transition, started_at_ms, ended_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
              ON CONFLICT(id) DO UPDATE SET
                mux_handle_json = excluded.mux_handle_json,
                status = excluded.status,
                verdict = excluded.verdict,
+               outcome_transition = COALESCE(excluded.outcome_transition, stage_attempts.outcome_transition),
                ended_at_ms = excluded.ended_at_ms",
             params![
                 attempt.id,
                 attempt.run_id,
+                attempt.change_id,
                 attempt.stage_id,
+                stage_kind,
+                board_column,
+                attempt.stage_label,
                 attempt.attempt_no,
                 attempt.parent_attempt_id,
                 attempt.transition_reason,
-                attempt.node_id.as_str(),
+                attempt.node_id.as_ref().map(NodeId::as_str),
                 attempt.persona_id,
                 mux_handle_json,
                 offset,
                 status,
                 verdict,
+                attempt.outcome_transition,
                 attempt.started_at_ms,
                 attempt.ended_at_ms,
             ],
@@ -687,9 +827,19 @@ impl FactoryStore {
                     let run_status_s = encode_enum(&effective_run_status)?;
                     tx.execute(
                         "UPDATE stage_attempts
-                         SET status = ?1, verdict = COALESCE(?2, verdict), ended_at_ms = COALESCE(?3, ended_at_ms)
-                         WHERE id = ?4 AND run_id = ?5",
-                        params![att_status_s, verdict_s, tr.ended_at_ms, attempt_id, run_id],
+                         SET status = ?1,
+                             verdict = COALESCE(?2, verdict),
+                             outcome_transition = COALESCE(?3, outcome_transition),
+                             ended_at_ms = COALESCE(?4, ended_at_ms)
+                         WHERE id = ?5 AND run_id = ?6",
+                        params![
+                            att_status_s,
+                            verdict_s,
+                            tr.outcome_transition,
+                            tr.ended_at_ms,
+                            attempt_id,
+                            run_id
+                        ],
                     )?;
                     tx.execute(
                         "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
@@ -816,7 +966,7 @@ impl FactoryStore {
             let remaining: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM gates
                  WHERE run_id = ?1
-                   AND gate_type != 'stage_approval'
+                   AND gate_type NOT IN ('stage_approval', 'human_stage_decision')
                    AND (status = 'pending' OR (status = 'resolved' AND delivered_at_ms IS NULL))",
                 params![run_id],
                 |r| r.get(0),
@@ -853,7 +1003,8 @@ impl FactoryStore {
         let mut stmt = self.conn.prepare(
             "SELECT id, run_id, attempt_id, gate_type, status, request_json, response_json, created_at_ms, resolved_at_ms
              FROM gates
-             WHERE status = 'resolved' AND delivered_at_ms IS NULL AND gate_type != 'stage_approval'
+             WHERE status = 'resolved' AND delivered_at_ms IS NULL
+               AND gate_type NOT IN ('stage_approval', 'human_stage_decision')
              ORDER BY resolved_at_ms ASC, id ASC",
         )?;
         let mut rows = stmt.query([])?;
@@ -1036,8 +1187,8 @@ impl FactoryStore {
                 )));
             }
             tx.execute(
-                "INSERT INTO projects (id, slug, name, workflow_id, memory_root, trust_project_pi, strict_arch_blocking, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO projects (id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     project.id,
                     project.slug,
@@ -1045,14 +1196,16 @@ impl FactoryStore {
                     project.workflow_id,
                     project.memory_root,
                     bool_to_i64(project.trust_project_pi),
+                    bool_to_i64(project.trust_project_workflows),
                     bool_to_i64(project.strict_arch_blocking),
                     project.created_at_ms,
                 ],
             )?;
             for repo in repositories {
+                let paths_json = serde_json::to_string(&repo.in_repo_memory_paths)?;
                 tx.execute(
-                    "INSERT INTO repositories (id, project_id, slug, local_path, default_branch, arch_role)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    "INSERT INTO repositories (id, project_id, slug, local_path, default_branch, arch_role, in_repo_memory_paths_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                     params![
                         repo.id,
                         repo.project_id,
@@ -1060,6 +1213,7 @@ impl FactoryStore {
                         repo.local_path,
                         repo.default_branch,
                         repo.arch_role,
+                        paths_json,
                     ],
                 )?;
             }
@@ -1214,25 +1368,33 @@ impl FactoryStore {
                     run.updated_at_ms,
                 ],
             )?;
+            let stage_kind = encode_enum(&initial_attempt.stage_kind)?;
+            let board_column = encode_enum(&initial_attempt.board_column)?;
             tx.execute(
                 "INSERT INTO stage_attempts (
-                    id, run_id, stage_id, attempt_no, parent_attempt_id, transition_reason,
+                    id, run_id, change_id, stage_id, stage_kind, board_column, stage_label,
+                    attempt_no, parent_attempt_id, transition_reason,
                     node_id, persona_id, mux_handle_json, last_event_offset, status, verdict,
-                    started_at_ms, ended_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                    outcome_transition, started_at_ms, ended_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                 params![
                     initial_attempt.id,
                     initial_attempt.run_id,
+                    initial_attempt.change_id,
                     initial_attempt.stage_id,
+                    stage_kind,
+                    board_column,
+                    initial_attempt.stage_label,
                     initial_attempt.attempt_no,
                     initial_attempt.parent_attempt_id,
                     initial_attempt.transition_reason,
-                    initial_attempt.node_id.as_str(),
+                    initial_attempt.node_id.as_ref().map(NodeId::as_str),
                     initial_attempt.persona_id,
                     mux_json,
                     offset,
                     att_status,
                     verdict,
+                    initial_attempt.outcome_transition,
                     initial_attempt.started_at_ms,
                     initial_attempt.ended_at_ms,
                 ],
@@ -1378,20 +1540,27 @@ impl FactoryStore {
                 "UPDATE stage_attempts SET consumed_at_ms = ?1 WHERE id = ?2 AND run_id = ?3",
                 params![now_ms, parent_attempt_id, run_id],
             )?;
+            let stage_kind = encode_enum(&next_attempt.stage_kind)?;
+            let board_column = encode_enum(&next_attempt.board_column)?;
             tx.execute(
                 "INSERT INTO stage_attempts (
-                    id, run_id, stage_id, attempt_no, parent_attempt_id, transition_reason,
+                    id, run_id, change_id, stage_id, stage_kind, board_column, stage_label,
+                    attempt_no, parent_attempt_id, transition_reason,
                     node_id, persona_id, mux_handle_json, last_event_offset, status, verdict,
-                    started_at_ms, ended_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, NULL, ?11, NULL)",
+                    outcome_transition, started_at_ms, ended_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, ?13, ?14, NULL, NULL, ?15, NULL)",
                 params![
                     next_attempt.id,
                     next_attempt.run_id,
+                    next_attempt.change_id,
                     next_attempt.stage_id,
+                    stage_kind,
+                    board_column,
+                    next_attempt.stage_label,
                     next_attempt.attempt_no,
                     next_attempt.parent_attempt_id,
                     next_attempt.transition_reason,
-                    next_attempt.node_id.as_str(),
+                    next_attempt.node_id.as_ref().map(NodeId::as_str),
                     next_attempt.persona_id,
                     offset,
                     att_status,
@@ -1692,20 +1861,27 @@ impl FactoryStore {
                 let att_status = encode_enum(&att.status)?;
                 let queued_run = encode_enum(&RunStatus::Queued)?;
                 let active_req = encode_enum(&RequirementStatus::Active)?;
+                let stage_kind = encode_enum(&att.stage_kind)?;
+                let board_column = encode_enum(&att.board_column)?;
                 tx.execute(
                     "INSERT INTO stage_attempts (
-                        id, run_id, stage_id, attempt_no, parent_attempt_id, transition_reason,
+                        id, run_id, change_id, stage_id, stage_kind, board_column, stage_label,
+                        attempt_no, parent_attempt_id, transition_reason,
                         node_id, persona_id, mux_handle_json, last_event_offset, status, verdict,
-                        started_at_ms, ended_at_ms
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, NULL, ?11, NULL)",
+                        outcome_transition, started_at_ms, ended_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, ?13, ?14, NULL, NULL, ?15, NULL)",
                     params![
                         att.id,
                         att.run_id,
+                        att.change_id,
                         att.stage_id,
+                        stage_kind,
+                        board_column,
+                        att.stage_label,
                         att.attempt_no,
                         att.parent_attempt_id,
                         att.transition_reason,
-                        att.node_id.as_str(),
+                        att.node_id.as_ref().map(NodeId::as_str),
                         att.persona_id,
                         offset,
                         att_status,
@@ -1819,7 +1995,7 @@ impl FactoryStore {
         self.with_write_tx(|tx| {
             let existing_proj: Option<Project> = tx
                 .query_row(
-                    "SELECT id, slug, name, workflow_id, memory_root, trust_project_pi, strict_arch_blocking, created_at_ms
+                    "SELECT id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, created_at_ms
                      FROM projects WHERE slug = ?1",
                     params![default_project.slug],
                     |row| {
@@ -1830,8 +2006,9 @@ impl FactoryStore {
                             workflow_id: row.get(3)?,
                             memory_root: row.get(4)?,
                             trust_project_pi: row.get::<_, i64>(5)? != 0,
-                            strict_arch_blocking: row.get::<_, i64>(6)? != 0,
-                            created_at_ms: row.get(7)?,
+                            trust_project_workflows: row.get::<_, i64>(6)? != 0,
+                            strict_arch_blocking: row.get::<_, i64>(7)? != 0,
+                            created_at_ms: row.get(8)?,
                         })
                     },
                 )
@@ -1910,14 +2087,16 @@ impl FactoryStore {
 
     pub fn list_stage_attempts(&self, run_id: Option<&str>) -> StoreResult<Vec<StageAttempt>> {
         let sql = if run_id.is_some() {
-            "SELECT id, run_id, stage_id, attempt_no, parent_attempt_id, transition_reason,
+            "SELECT id, run_id, change_id, stage_id, stage_kind, board_column, stage_label,
+                    attempt_no, parent_attempt_id, transition_reason,
                     node_id, persona_id, mux_handle_json, last_event_offset, status, verdict,
-                    started_at_ms, ended_at_ms
+                    outcome_transition, started_at_ms, ended_at_ms
              FROM stage_attempts WHERE run_id = ?1 ORDER BY started_at_ms ASC, rowid ASC"
         } else {
-            "SELECT id, run_id, stage_id, attempt_no, parent_attempt_id, transition_reason,
+            "SELECT id, run_id, change_id, stage_id, stage_kind, board_column, stage_label,
+                    attempt_no, parent_attempt_id, transition_reason,
                     node_id, persona_id, mux_handle_json, last_event_offset, status, verdict,
-                    started_at_ms, ended_at_ms
+                    outcome_transition, started_at_ms, ended_at_ms
              FROM stage_attempts ORDER BY started_at_ms ASC, rowid ASC"
         };
         let mut stmt = self.conn.prepare(sql)?;
@@ -1928,27 +2107,35 @@ impl FactoryStore {
         };
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
-            let mux_s: Option<String> = row.get(8)?;
-            let offset_i64: i64 = row.get(9)?;
-            let status_s: String = row.get(10)?;
-            let verdict_s: Option<String> = row.get(11)?;
+            let stage_kind_s: String = row.get(4)?;
+            let board_col_s: String = row.get(5)?;
+            let node_s: Option<String> = row.get(10)?;
+            let mux_s: Option<String> = row.get(12)?;
+            let offset_i64: i64 = row.get(13)?;
+            let status_s: String = row.get(14)?;
+            let verdict_s: Option<String> = row.get(15)?;
             out.push(StageAttempt {
                 id: row.get(0)?,
                 run_id: row.get(1)?,
-                stage_id: row.get(2)?,
-                attempt_no: row.get(3)?,
-                parent_attempt_id: row.get(4)?,
-                transition_reason: row.get(5)?,
-                node_id: NodeId(row.get(6)?),
-                persona_id: row.get(7)?,
+                change_id: row.get(2)?,
+                stage_id: row.get(3)?,
+                stage_kind: decode_enum("stage_attempts.stage_kind", &stage_kind_s)?,
+                board_column: decode_enum("stage_attempts.board_column", &board_col_s)?,
+                stage_label: row.get(6)?,
+                attempt_no: row.get(7)?,
+                parent_attempt_id: row.get(8)?,
+                transition_reason: row.get(9)?,
+                node_id: node_s.map(NodeId),
+                persona_id: row.get(11)?,
                 mux_handle: mux_s.map(|s| serde_json::from_str(&s)).transpose()?,
                 last_event_offset: offset_i64.max(0) as u64,
                 status: decode_enum("stage_attempts.status", &status_s)?,
                 verdict: verdict_s
                     .map(|s| decode_enum("stage_attempts.verdict", &s))
                     .transpose()?,
-                started_at_ms: row.get(12)?,
-                ended_at_ms: row.get(13)?,
+                outcome_transition: row.get(16)?,
+                started_at_ms: row.get(17)?,
+                ended_at_ms: row.get(18)?,
             });
         }
         Ok(out)
@@ -2317,11 +2504,13 @@ impl FactoryStore {
 
     pub fn upsert_memory_doc(&self, doc: &MemoryDoc) -> StoreResult<()> {
         let layer = encode_enum(&doc.layer)?;
+        let source_kind = encode_enum(&doc.source_kind)?;
         self.conn.execute(
-            "INSERT INTO memory_docs (id, layer, scope_id, rel_path, title, body, content_sha256, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO memory_docs (id, layer, source_kind, scope_id, rel_path, title, body, content_sha256, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(id) DO UPDATE SET
                layer = excluded.layer,
+               source_kind = excluded.source_kind,
                scope_id = excluded.scope_id,
                rel_path = excluded.rel_path,
                title = excluded.title,
@@ -2331,6 +2520,7 @@ impl FactoryStore {
             params![
                 doc.id,
                 layer,
+                source_kind,
                 doc.scope_id,
                 doc.rel_path,
                 doc.title,
@@ -2357,22 +2547,24 @@ impl FactoryStore {
 
     pub fn list_memory_docs(&self) -> StoreResult<Vec<MemoryDoc>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, layer, scope_id, rel_path, title, body, content_sha256, updated_at_ms
+            "SELECT id, layer, source_kind, scope_id, rel_path, title, body, content_sha256, updated_at_ms
              FROM memory_docs ORDER BY layer ASC, scope_id ASC, rel_path ASC",
         )?;
         let mut rows = stmt.query([])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
             let layer_s: String = row.get(1)?;
+            let source_s: String = row.get(2)?;
             out.push(MemoryDoc {
                 id: row.get(0)?,
                 layer: decode_enum("memory_docs.layer", &layer_s)?,
-                scope_id: row.get(2)?,
-                rel_path: row.get(3)?,
-                title: row.get(4)?,
-                body: row.get(5)?,
-                content_sha256: row.get(6)?,
-                updated_at_ms: row.get(7)?,
+                source_kind: decode_enum("memory_docs.source_kind", &source_s)?,
+                scope_id: row.get(3)?,
+                rel_path: row.get(4)?,
+                title: row.get(5)?,
+                body: row.get(6)?,
+                content_sha256: row.get(7)?,
+                updated_at_ms: row.get(8)?,
             });
         }
         Ok(out)
@@ -2394,7 +2586,7 @@ impl FactoryStore {
         })?;
 
         let mut stmt = self.conn.prepare(
-            "SELECT d.id, d.layer, d.scope_id, d.rel_path, d.title, d.body, d.content_sha256, d.updated_at_ms
+            "SELECT d.id, d.layer, d.source_kind, d.scope_id, d.rel_path, d.title, d.body, d.content_sha256, d.updated_at_ms
              FROM memory_fts f
              JOIN memory_docs d ON d.rowid = f.rowid
              WHERE memory_fts MATCH ?1
@@ -2405,15 +2597,17 @@ impl FactoryStore {
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
             let layer_s: String = row.get(1)?;
+            let source_s: String = row.get(2)?;
             out.push(MemoryDoc {
                 id: row.get(0)?,
                 layer: decode_enum("memory_docs.layer", &layer_s)?,
-                scope_id: row.get(2)?,
-                rel_path: row.get(3)?,
-                title: row.get(4)?,
-                body: row.get(5)?,
-                content_sha256: row.get(6)?,
-                updated_at_ms: row.get(7)?,
+                source_kind: decode_enum("memory_docs.source_kind", &source_s)?,
+                scope_id: row.get(3)?,
+                rel_path: row.get(4)?,
+                title: row.get(5)?,
+                body: row.get(6)?,
+                content_sha256: row.get(7)?,
+                updated_at_ms: row.get(8)?,
             });
         }
         Ok(out)
@@ -2651,13 +2845,18 @@ impl FactoryStore {
             nodes: self.list_nodes()?,
             requirements: self.list_requirements()?,
             runs,
+            plans: self.list_plans(None)?,
+            changes: self.list_changes(None, None)?,
+            change_repo_prs: self.list_change_repo_prs(None)?,
             stage_attempts: self.list_stage_attempts(None)?,
             artifacts: self.list_artifacts()?,
             gates: self.list_gates(false)?,
+            external_waits: self.list_external_waits(None, false)?,
             telemetry_summaries,
             personas: self.list_personas()?,
             memory_docs: self.list_memory_docs()?,
             memory_proposals: self.list_memory_proposals()?,
+            memory_awareness_events: self.list_memory_awareness_events()?,
             plugins: self.list_plugins()?,
             feedback_items: self.list_feedback()?,
         };
@@ -3071,16 +3270,21 @@ mod tests {
         let cross_parent = StageAttempt {
             id: "att-cross-parent".into(),
             run_id: "run-m2-ssh".into(),
+            change_id: None,
             stage_id: "implement".into(),
+            stage_kind: StageKind::Harness,
+            board_column: SemanticBoardColumn::Implement,
+            stage_label: None,
             attempt_no: 1,
             parent_attempt_id: Some("att-atlas-disc-1".into()),
             transition_reason: None,
-            node_id: NodeId::local(),
-            persona_id: "careful-implementer".into(),
+            node_id: Some(NodeId::local()),
+            persona_id: Some("careful-implementer".into()),
             mux_handle: None,
             last_event_offset: 0,
             status: StageAttemptStatus::Queued,
             verdict: None,
+            outcome_transition: None,
             started_at_ms: 100,
             ended_at_ms: None,
         };
@@ -3093,16 +3297,21 @@ mod tests {
         let dup_attempt = StageAttempt {
             id: "att-dup-no".into(),
             run_id: "run-m2-ssh".into(),
+            change_id: None,
             stage_id: "plan".into(),
+            stage_kind: StageKind::Harness,
+            board_column: SemanticBoardColumn::Plan,
+            stage_label: None,
             attempt_no: 1,
             parent_attempt_id: None,
             transition_reason: None,
-            node_id: NodeId::local(),
-            persona_id: "staff-architect".into(),
+            node_id: Some(NodeId::local()),
+            persona_id: Some("staff-architect".into()),
             mux_handle: None,
             last_event_offset: 0,
             status: StageAttemptStatus::Queued,
             verdict: None,
+            outcome_transition: None,
             started_at_ms: 100,
             ended_at_ms: None,
         };
@@ -3151,6 +3360,7 @@ mod tests {
             .upsert_memory_doc(&MemoryDoc {
                 id: "mem-global-standards".into(),
                 layer: MemoryLayer::Global,
+                source_kind: MemorySourceKind::FactoryRepo,
                 scope_id: "global".into(),
                 rel_path: "global/standards.md".into(),
                 title: "Global Engineering Standards".into(),
@@ -3287,5 +3497,368 @@ mod tests {
         let md = store.export_feedback_markdown().expect("export markdown");
         assert!(md.contains("Tighten Kanban card spacing"));
         assert!(md.contains("triaged"));
+    }
+
+    #[test]
+    fn rfc004_acceptance_check_1_m1a_upgrade_preserves_all_records_and_restores_fks() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("factory-rfc004-mig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("legacy-m1a.db");
+
+        // 1. Build a genuine populated M1a database using ONLY migrations 1..=3!
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at_ms INTEGER NOT NULL);",
+            )
+            .unwrap();
+            for spec in &MIGRATIONS[..3] {
+                conn.execute_batch(spec.sql).unwrap();
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, 1000)",
+                    params![spec.version],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO nodes (id, label, transport_kind, mux_kind, ssh_host, work_root, health_json)
+                 VALUES ('local', 'Local', 'local', 'rex', NULL, '/work', '{\"status\":\"online\",\"message\":null,\"git_available\":true,\"mux_available\":true,\"harness_available\":true,\"checked_at_ms\":1}')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO projects (id, slug, name, workflow_id, memory_root, trust_project_pi, strict_arch_blocking, created_at_ms)
+                 VALUES ('proj-legacy', 'legacy', 'Legacy', 'default-sdlc-v1', '/mem', 0, 0, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO repositories (id, project_id, slug, local_path, default_branch, arch_role)
+                 VALUES ('repo-legacy', 'proj-legacy', 'app', '/repos/app', 'main', 'core')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO requirements (id, project_id, slug, title, description, target_repos_json, status, created_at_ms)
+                 VALUES ('req-leg', 'proj-legacy', 's', 'Legacy Req', 'desc', '[\"repo-legacy\"]', 'active', 1)",
+                [],
+            )
+            .unwrap();
+            let ws_json = serde_json::to_string(
+                &RequirementWorkspace::new(
+                    "/work/leg",
+                    vec![RepoWorktree {
+                        repo_id: "repo-legacy".into(),
+                        slug: "app".into(),
+                        path: "/work/leg/repos/app".into(),
+                        branch: "feat/leg".into(),
+                        base_ref: "main".into(),
+                    }],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO runs (id, requirement_id, workflow_id, workflow_yaml, status, current_stage, workspace_json, pr_set_json, created_at_ms, updated_at_ms)
+                 VALUES ('run-leg', 'req-leg', 'default-sdlc-v1', ?1, 'waiting_for_human', 'plan', ?2, '[]', 1, 2)",
+                params![DEFAULT_WORKFLOW_YAML, ws_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO stage_attempts (id, run_id, stage_id, attempt_no, parent_attempt_id, transition_reason, node_id, persona_id, mux_handle_json, last_event_offset, status, verdict, started_at_ms, ended_at_ms, consumed_at_ms)
+                 VALUES ('att-leg-1', 'run-leg', 'plan', 1, NULL, 'init', 'local', 'deleted-legacy-persona', NULL, 4096, 'succeeded', 'pass', 10, 20, 25)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO artifacts (id, attempt_id, name, sha256, rel_path, mime_type, created_at_ms)
+                 VALUES ('art-leg-1', 'att-leg-1', 'plan.md', '01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b', 'artifacts/plan.md', 'text/markdown', 15)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO gates (id, run_id, attempt_id, gate_type, status, request_json, response_json, created_at_ms, resolved_at_ms, delivered_at_ms, consumed_at_ms)
+                 VALUES ('gate-leg-1', 'run-leg', 'att-leg-1', 'stage_approval', 'pending', '{\"type\":\"stage_approval\",\"stage_id\":\"plan\",\"artifact_ids\":[\"art-leg-1\"],\"memory_proposal_ids\":[]}', NULL, 25, NULL, NULL, NULL)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO telemetry_events (run_id, attempt_id, source_offset, event_index, event_kind, event_json, ts_ms)
+                 VALUES ('run-leg', 'att-leg-1', 0, 0, 'agent_started', '{\"kind\":\"agent_started\",\"ts_ms\":11}', 11)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO memory_docs (id, layer, scope_id, rel_path, title, body, content_sha256, updated_at_ms)
+                 VALUES ('mem-leg-run', 'run', 'run-leg', 'run/notes.md', 'Notes', 'legacy run note', '01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b', 12)",
+                [],
+            )
+            .unwrap();
+        }
+
+        // 2. Open through real FactoryStore::open -> runs Migration 0004 safely!
+        let upgraded = FactoryStore::open(&db_path).expect("Migration 0004 upgrade must succeed");
+        let fk_on: i64 = upgraded
+            .conn
+            .pragma_query_value(None, "foreign_keys", |r| r.get(0))
+            .unwrap();
+        assert_eq!(fk_on, 1, "PRAGMA foreign_keys MUST be restored to ON");
+
+        let attempts = upgraded.list_stage_attempts(Some("run-leg")).unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].last_event_offset, 4096);
+        assert_eq!(
+            attempts[0].persona_id.as_deref(),
+            Some("deleted-legacy-persona")
+        );
+        assert_eq!(attempts[0].board_column, SemanticBoardColumn::Plan);
+        assert_eq!(upgraded.list_artifacts().unwrap().len(), 1);
+        assert_eq!(upgraded.list_gates(true).unwrap().len(), 1);
+        assert_eq!(upgraded.list_telemetry_events("run-leg").unwrap().len(), 1);
+        let mem = upgraded.list_memory_docs().unwrap();
+        assert_eq!(mem.len(), 1);
+        assert_eq!(mem[0].layer, MemoryLayer::Task);
+        assert_eq!(mem[0].source_kind, MemorySourceKind::FactoryRepo);
+
+        // 3. Immediate post-commit reopen MUST be a clean idempotent no-op!
+        drop(upgraded);
+        let reopened =
+            FactoryStore::open(&db_path).expect("reopen after Migration 0004 must be no-op");
+        assert_eq!(reopened.list_artifacts().unwrap().len(), 1);
+        assert_eq!(reopened.list_gates(true).unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn rfc004_acceptance_check_2_partial_indexes_and_composite_fk_invariants() {
+        let store = FactoryStore::open_in_memory().unwrap();
+        demo::seed_demo(&store).unwrap();
+
+        let plan1 = Plan {
+            id: "plan-atlas-v1".into(),
+            run_id: "run-atlas-checkout".into(),
+            version: 1,
+            implicit: false,
+            status: PlanStatus::Active,
+            summary: "Two-change checkout plan".into(),
+            plan_yaml: "plan_version: 1\nchanges: []\n".into(),
+            delivery_override_json: None,
+            created_at_ms: 100,
+            approved_at_ms: Some(105),
+        };
+        store.upsert_plan(&plan1).unwrap();
+        let dup_active = Plan {
+            id: "plan-atlas-v2-dup".into(),
+            version: 2,
+            ..plan1.clone()
+        };
+        assert!(
+            store.upsert_plan(&dup_active).is_err(),
+            "at most ONE active plan per run"
+        );
+
+        let mk_ws = |root: &str, repo_id: &str, slug: &str| {
+            RequirementWorkspace::new(
+                root,
+                vec![RepoWorktree {
+                    repo_id: repo_id.into(),
+                    slug: slug.into(),
+                    path: format!("{root}/repos/{slug}"),
+                    branch: format!("feat/{slug}"),
+                    base_ref: "main".into(),
+                }],
+            )
+            .unwrap()
+        };
+        let ch1 = Change {
+            id: "ch-1".into(),
+            run_id: "run-atlas-checkout".into(),
+            plan_id: "plan-atlas-v1".into(),
+            slug: "ch-01-schema".into(),
+            title: "Schema".into(),
+            target_repos: vec!["repo-atlas-api".into()],
+            depends_on: vec![],
+            acceptance_criteria: vec![],
+            workspace: mk_ws("/work/ch1", "repo-atlas-api", "api"),
+            branch_strategy: BranchStrategy::Stacked,
+            status: ChangeStatus::Running,
+            current_stage: Some("implement".into()),
+            review_cycle_count: 0,
+            created_at_ms: 110,
+            updated_at_ms: 110,
+            merged_at_ms: None,
+        };
+        let ch2 = Change {
+            id: "ch-2".into(),
+            slug: "ch-02-middleware".into(),
+            title: "Middleware".into(),
+            depends_on: vec!["ch-1".into()],
+            workspace: mk_ws("/work/ch2", "repo-atlas-api", "api"),
+            ..ch1.clone()
+        };
+        store.upsert_change(&ch1).unwrap();
+        store.upsert_change(&ch2).unwrap();
+
+        let att_c1 = StageAttempt {
+            id: "att-ch1-impl-1".into(),
+            run_id: "run-atlas-checkout".into(),
+            change_id: Some("ch-1".into()),
+            stage_id: "implement".into(),
+            stage_kind: StageKind::Harness,
+            board_column: SemanticBoardColumn::Implement,
+            stage_label: Some("Implement Schema".into()),
+            attempt_no: 1,
+            parent_attempt_id: None,
+            transition_reason: None,
+            node_id: Some(NodeId::local()),
+            persona_id: Some("careful-implementer".into()),
+            mux_handle: None,
+            last_event_offset: 0,
+            status: StageAttemptStatus::Running,
+            verdict: None,
+            outcome_transition: None,
+            started_at_ms: 120,
+            ended_at_ms: None,
+        };
+        let att_c2 = StageAttempt {
+            id: "att-ch2-impl-1".into(),
+            change_id: Some("ch-2".into()),
+            ..att_c1.clone()
+        };
+        store.upsert_stage_attempt(&att_c1).unwrap();
+        store.upsert_stage_attempt(&att_c2).unwrap();
+
+        let dup_c1 = StageAttempt {
+            id: "att-ch1-impl-1-dup".into(),
+            ..att_c1.clone()
+        };
+        assert!(store.upsert_stage_attempt(&dup_c1).is_err());
+
+        let human_att = StageAttempt {
+            id: "att-plan-signoff-1".into(),
+            run_id: "run-atlas-checkout".into(),
+            change_id: None,
+            stage_id: "plan_signoff".into(),
+            stage_kind: StageKind::Human,
+            board_column: SemanticBoardColumn::Plan,
+            stage_label: Some("Plan Sign-Off".into()),
+            attempt_no: 1,
+            parent_attempt_id: None,
+            transition_reason: None,
+            node_id: None,
+            persona_id: None,
+            mux_handle: None,
+            last_event_offset: 0,
+            status: StageAttemptStatus::WaitingForHuman,
+            verdict: None,
+            outcome_transition: None,
+            started_at_ms: 125,
+            ended_at_ms: None,
+        };
+        store.upsert_stage_attempt(&human_att).unwrap();
+        let bad_human = StageAttempt {
+            id: "att-bad-human".into(),
+            stage_id: "plan_signoff_2".into(),
+            persona_id: Some("staff-architect".into()),
+            ..human_att.clone()
+        };
+        assert!(store.upsert_stage_attempt(&bad_human).is_err());
+
+        let cross_run_att = StageAttempt {
+            id: "att-cross-run".into(),
+            run_id: "run-m2-ssh".into(),
+            change_id: Some("ch-1".into()),
+            ..att_c1.clone()
+        };
+        assert!(store.upsert_stage_attempt(&cross_run_att).is_err());
+
+        let pr1 = ChangeRepoPr {
+            id: "crp-ch1-api".into(),
+            run_id: "run-atlas-checkout".into(),
+            plan_id: "plan-atlas-v1".into(),
+            change_id: "ch-1".into(),
+            repo_id: "repo-atlas-api".into(),
+            repo_slug: "api".into(),
+            branch: "feat/ch-1".into(),
+            base_branch: "main".into(),
+            merge_order: 0,
+            pr_number: Some(101),
+            pr_url: None,
+            expected_head_sha: Some("sha1".into()),
+            remote_head_sha: Some("sha1".into()),
+            pre_push_remote_sha: None,
+            pending_push_head_sha: None,
+            parent_change_id: None,
+            branch_point_sha: None,
+            restack_state: RestackState::Idle,
+            merge_commit_sha: None,
+            state: ChangePrState::Open,
+            cursor_json: "{}".into(),
+            updated_at_ms: 130,
+        };
+        store.upsert_change_repo_pr(&pr1).unwrap();
+        let pr2_ok = ChangeRepoPr {
+            id: "crp-ch2-api".into(),
+            change_id: "ch-2".into(),
+            branch: "feat/ch-2".into(),
+            base_branch: "feat/ch-1".into(),
+            parent_change_id: Some("ch-1".into()),
+            branch_point_sha: Some("sha1".into()),
+            ..pr1.clone()
+        };
+        store.upsert_change_repo_pr(&pr2_ok).unwrap();
+        let pr2_bad_cross_repo = ChangeRepoPr {
+            id: "crp-ch2-sdk-bad".into(),
+            change_id: "ch-2".into(),
+            repo_id: "repo-atlas-sdk".into(),
+            repo_slug: "sdk".into(),
+            parent_change_id: Some("ch-1".into()),
+            ..pr1.clone()
+        };
+        assert!(
+            store.upsert_change_repo_pr(&pr2_bad_cross_repo).is_err(),
+            "cross-repository branch parent MUST be rejected by composite FK"
+        );
+
+        store
+            .conn
+            .execute(
+                "INSERT INTO task_memory_entries (id, run_id, change_id, scope_kind, mem_key, revision, content, content_sha256, updated_at_ms)
+                 VALUES ('tm-1', 'run-atlas-checkout', NULL, 'initiative', 'plan_spec', 1, 'v1', '01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b', 1)",
+                [],
+            )
+            .unwrap();
+        let dup_init = store.conn.execute(
+            "INSERT INTO task_memory_entries (id, run_id, change_id, scope_kind, mem_key, revision, content, content_sha256, updated_at_ms)
+             VALUES ('tm-2', 'run-atlas-checkout', NULL, 'initiative', 'plan_spec', 1, 'v2', '01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b', 2)",
+            [],
+        );
+        assert!(
+            dup_init.is_err(),
+            "duplicate NULL-scoped initiative Task memory key MUST be rejected"
+        );
+
+        let ev_entry = ExternalEventLedgerEntry {
+            id: "eel-1".into(),
+            provider: "github".into(),
+            repo_id: "repo-atlas-api".into(),
+            pr_number: 101,
+            external_event_id: "comment-999".into(),
+            event_type: "pr_review_comment".into(),
+            head_sha: Some("sha1".into()),
+            payload_json: "{}".into(),
+            observed_at_ms: 200,
+            consumed_by_wait_id: None,
+        };
+        assert!(store.record_external_event_if_new(&ev_entry).unwrap());
+        let ev_dup = ExternalEventLedgerEntry {
+            id: "eel-2".into(),
+            ..ev_entry
+        };
+        assert!(!store.record_external_event_if_new(&ev_dup).unwrap());
     }
 }
