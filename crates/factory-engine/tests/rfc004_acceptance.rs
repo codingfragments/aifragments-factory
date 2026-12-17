@@ -77,7 +77,10 @@ impl PrSensorPlugin for MockPrPlugin {
         Ok(PrMergeResponse {
             merged: true,
             already_merged_externally: false,
+            pending: false,
             merge_commit_sha: Some("merged-sha".into()),
+            merged_into_branch: Some("main".into()),
+            head_sha: Some("head-sha".into()),
         })
     }
 }
@@ -128,11 +131,134 @@ fn workflow_v2_catalog_validation_kahn_cycles_and_v1_adapter() {
         catalog.iter().find(|w| w.id == "feature-sdlc-v2").unwrap()
     ));
 
-    // Versionless legacy M1a v1 workflow adapts deterministically!
+    // Versionless legacy M1a v1 workflow adapts deterministically AND preserves `gate_after`!
     let adapted = parse_and_validate_workflow_v2(DEFAULT_WORKFLOW_YAML).unwrap();
     assert_eq!(adapted.id, "default-sdlc-v1");
     assert_eq!(adapted.version, 1);
-    assert_eq!(adapted.stages.len(), 6);
+    assert!(adapted.stages.iter().any(|s| s.id == "plan_gate"
+        && s.kind == StageKind::Human
+        && s.transitions.get("revise").map(String::as_str) == Some("plan")));
+    assert!(adapted.stages.iter().any(|s| s.id == "review_gate"
+        && s.kind == StageKind::Human
+        && s.transitions.get("revise").map(String::as_str) == Some("implement")));
+
+    // Cyclic Human stage WITHOUT `max_cycles` MUST be rejected even in a cycle with a bounded Harness!
+    let uncapped_human_cycle = r#"id: bad-human-cycle
+version: 2
+workflow_family: test
+stages:
+  - id: plan
+    kind: harness
+    persona: staff-architect
+    max_retries: 2
+    transitions:
+      pass: signoff
+  - id: signoff
+    kind: human
+    transitions:
+      revise: plan
+      approve: $completed
+"#;
+    assert!(
+        parse_and_validate_workflow_v2(uncapped_human_cycle).is_err(),
+        "cyclic human stage missing max_cycles MUST be rejected"
+    );
+
+    // Direct `select_ready_changes` tests (Sequential Stacked vs DependencyDag vs Multi-same-repo parents)!
+    let mk_ws = |slug: &str, repo: &str| {
+        RequirementWorkspace::new(
+            format!("/work/{slug}"),
+            vec![RepoWorktree {
+                repo_id: repo.into(),
+                slug: repo.into(),
+                path: format!("/work/{slug}/repos/{repo}"),
+                branch: format!("feat/{slug}"),
+                base_ref: "main".into(),
+            }],
+        )
+        .unwrap()
+    };
+    let mk_ch = |id: &str, repo: &str, deps: Vec<&str>, st: ChangeStatus| Change {
+        id: id.into(),
+        run_id: "r1".into(),
+        plan_id: "p1".into(),
+        slug: id.into(),
+        title: id.into(),
+        target_repos: vec![repo.into()],
+        depends_on: deps.into_iter().map(str::to_string).collect(),
+        acceptance_criteria: vec![],
+        workspace: mk_ws(id, repo),
+        branch_strategy: BranchStrategy::Stacked,
+        status: st,
+        current_stage: None,
+        review_cycle_count: 0,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+        merged_at_ms: None,
+    };
+    let stacked_cfg = DeliveryConfig {
+        branch_strategy: BranchStrategy::Stacked,
+        ..DeliveryConfig::default()
+    };
+    let c1_run = mk_ch("c1", "api", vec![], ChangeStatus::Running);
+    let c2_q = mk_ch("c2", "web", vec![], ChangeStatus::Queued);
+    assert!(
+        select_ready_changes(
+            &[c1_run.clone(), c2_q.clone()],
+            &[],
+            ChangeExecutionMode::Sequential,
+            &stacked_cfg
+        )
+        .is_empty(),
+        "Sequential stacked mode MUST NOT start later Change while earlier Change is still Running"
+    );
+    assert_eq!(
+        select_ready_changes(
+            &[c1_run, c2_q],
+            &[],
+            ChangeExecutionMode::DependencyDag,
+            &stacked_cfg
+        )
+        .len(),
+        1
+    );
+    let c1_w = mk_ch("c1", "api", vec![], ChangeStatus::WaitingForExternal);
+    let c2_w = mk_ch("c2", "api", vec![], ChangeStatus::WaitingForExternal);
+    let c3_multi = mk_ch("c3", "api", vec!["c1", "c2"], ChangeStatus::Queued);
+    let mk_pr = |cid: &str, num: u32| ChangeRepoPr {
+        id: format!("pr-{cid}"),
+        run_id: "r1".into(),
+        plan_id: "p1".into(),
+        change_id: cid.into(),
+        repo_id: "api".into(),
+        repo_slug: "api".into(),
+        branch: format!("feat/{cid}"),
+        base_branch: "main".into(),
+        merge_order: 0,
+        pr_number: Some(num),
+        pr_url: None,
+        expected_head_sha: Some("sha".into()),
+        remote_head_sha: Some("sha".into()),
+        pre_push_remote_sha: None,
+        pending_push_head_sha: None,
+        parent_change_id: None,
+        branch_point_sha: None,
+        restack_state: RestackState::Idle,
+        merge_commit_sha: None,
+        state: ChangePrState::Open,
+        cursor_json: "{}".into(),
+        updated_at_ms: 1,
+    };
+    assert!(
+        select_ready_changes(
+            &[c1_w, c2_w, c3_multi],
+            &[mk_pr("c1", 1), mk_pr("c2", 2)],
+            ChangeExecutionMode::DependencyDag,
+            &stacked_cfg
+        )
+        .is_empty(),
+        "child with >1 unmerged same-repo parents MUST wait until all merge"
+    );
 
     // Reject unbounded subcycle in `G[V_unbounded]` (even if an adjacent bounded stage exists)!
     let unbounded_subcycle = r#"id: bad-cycle
@@ -409,6 +535,7 @@ changes:
         "att-ch2-wait-1",
         "ch-2",
         &partial_merge,
+        None,
         130,
     )
     .unwrap();
@@ -422,8 +549,104 @@ changes:
         "1 of 2 merged PRs MUST NOT complete the multi-repo Change!"
     );
 
-    // --- Acceptance Check #3 (Part A): PR comment triggers fix loop ONCE; replaying after restart
-    //     AND in a brand-new wait attempt #2 MUST NOT trigger a second fix cycle! ---
+    // Real sibling `PrChecksFailed` triggers `ci_failed` AND leaves merged sibling PR untouched!
+    let ci_fail_batch = vec![(
+        "pr-ch2-web".to_string(),
+        PrPollResponse {
+            events: vec![ExternalEvent::PrChecksFailed {
+                change_id: "ch-2".into(),
+                repo_id: "repo-atlas-web".into(),
+                pr_number: 202,
+                external_event_id: "ci-fail-web-1".into(),
+                head_sha: "web-sha-1".into(),
+                failed_checks: vec!["vitest".into()],
+                details_url: None,
+                ts_ms: 135,
+            }],
+            next_cursor_json: "{\"c\":1.5}".into(),
+            live_head_sha: Some("web-sha-1".into()),
+            live_base_branch: Some("main".into()),
+            live_state: Some(ChangePrState::ChecksFailed),
+            approved_and_green_for_head_and_base: false,
+        },
+    )];
+    assert_eq!(
+        evaluate_poll_batch_in_store(
+            &store,
+            "github",
+            run_id,
+            "wait-ch2-1",
+            "att-ch2-wait-1",
+            "ch-2",
+            &ci_fail_batch,
+            None,
+            135,
+        )
+        .unwrap(),
+        SensorEvaluationOutcome::TransitionTriggered {
+            transition_key: "ci_failed".into(),
+            coalesced_comments: 0,
+        }
+    );
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .list_change_repo_prs(Some("ch-2"))
+            .unwrap()
+            .iter()
+            .find(|p| p.id == "pr-ch2-sdk")
+            .unwrap()
+            .state,
+        ChangePrState::Merged
+    );
+
+    // Open wait #1b, pause `ch-2` for takeover, record comment -> DeferredForTakeover, release takeover -> REPLAYS ONCE!
+    {
+        let s = store.lock().unwrap();
+        s.open_wait_stage_and_external_wait_atomic(
+            &StageAttempt {
+                id: "att-ch2-wait-1b".into(),
+                run_id: run_id.into(),
+                change_id: Some("ch-2".into()),
+                stage_id: "pr_review_wait".into(),
+                stage_kind: StageKind::Wait,
+                board_column: SemanticBoardColumn::PrAndMerge,
+                stage_label: Some("PR Awaiting Review".into()),
+                attempt_no: 2,
+                parent_attempt_id: Some("att-ch2-wait-1".into()),
+                transition_reason: Some("after_ci".into()),
+                node_id: None,
+                persona_id: None,
+                mux_handle: None,
+                last_event_offset: 0,
+                status: StageAttemptStatus::WaitingForExternal,
+                verdict: None,
+                outcome_transition: None,
+                started_at_ms: 138,
+                ended_at_ms: None,
+            },
+            &ExternalWait {
+                id: "wait-ch2-1b".into(),
+                run_id: run_id.into(),
+                attempt_id: "att-ch2-wait-1b".into(),
+                plugin_id: "github".into(),
+                status: ExternalWaitStatus::Pending,
+                sensor_config_json: "{}".into(),
+                created_at_ms: 138,
+                resolved_at_ms: None,
+                consumed_at_ms: None,
+            },
+            138,
+        )
+        .unwrap();
+        let mut paused = ch2.clone();
+        paused.status = ChangeStatus::PausedForTakeover;
+        s.upsert_change(&paused).unwrap();
+    }
+
+    // --- Acceptance Check #3 (Part A): PR comment deferred during takeover replays cleanly after handback,
+    //     and replaying after restart in wait attempt #3 triggers 0 fix cycles! ---
     let comment_ev = ExternalEvent::PrReviewComment {
         change_id: "ch-2".into(),
         repo_id: "repo-atlas-web".into(),
@@ -447,15 +670,39 @@ changes:
             approved_and_green_for_head_and_base: false,
         },
     )];
+    assert_eq!(
+        evaluate_poll_batch_in_store(
+            &store,
+            "github",
+            run_id,
+            "wait-ch2-1b",
+            "att-ch2-wait-1b",
+            "ch-2",
+            &comment_batch,
+            None,
+            140,
+        )
+        .unwrap(),
+        SensorEvaluationOutcome::DeferredForTakeover {
+            observed_new_events: 1
+        }
+    );
+    {
+        let s = store.lock().unwrap();
+        let mut resumed = ch2.clone();
+        resumed.status = ChangeStatus::WaitingForExternal;
+        s.upsert_change(&resumed).unwrap();
+    }
     let res_comment = evaluate_poll_batch_in_store(
         &store,
         "github",
         run_id,
-        "wait-ch2-1",
-        "att-ch2-wait-1",
+        "wait-ch2-1b",
+        "att-ch2-wait-1b",
         "ch-2",
-        &comment_batch,
-        140,
+        &[],
+        None,
+        142,
     )
     .unwrap();
     assert_eq!(
@@ -491,8 +738,8 @@ changes:
             stage_kind: StageKind::Wait,
             board_column: SemanticBoardColumn::PrAndMerge,
             stage_label: Some("PR Awaiting Review".into()),
-            attempt_no: 2,
-            parent_attempt_id: Some("att-ch2-wait-1".into()),
+            attempt_no: 3,
+            parent_attempt_id: Some("att-ch2-wait-1b".into()),
             transition_reason: Some("after_fix".into()),
             node_id: None,
             persona_id: None,
@@ -526,6 +773,7 @@ changes:
         "att-ch2-wait-2",
         "ch-2",
         &comment_batch,
+        None,
         155,
     )
     .unwrap();
@@ -539,9 +787,53 @@ changes:
         "replaying same PR comment in wait generation #2 after restart MUST trigger 0 fix cycles!"
     );
 
-    // --- Acceptance Check #4 (Part B): Non-final stacked merge into parent feature branch REJECTED! ---
+    // --- Acceptance Check #4 (Part B): Non-final stacked merge with REAL parent_change_id escalates BOTH child AND parent! ---
     {
         let s = store2.lock().unwrap();
+        let ch_parent = Change {
+            id: "ch-parent".into(),
+            run_id: run_id.into(),
+            plan_id: "plan-v1".into(),
+            slug: "ch-parent".into(),
+            title: "Parent API".into(),
+            target_repos: vec!["repo-atlas-api".into()],
+            depends_on: vec![],
+            acceptance_criteria: vec![],
+            workspace: ch1.workspace.clone(),
+            branch_strategy: BranchStrategy::Stacked,
+            status: ChangeStatus::WaitingForExternal,
+            current_stage: Some("pr_review_wait".into()),
+            review_cycle_count: 0,
+            created_at_ms: 154,
+            updated_at_ms: 154,
+            merged_at_ms: None,
+        };
+        s.upsert_change(&ch_parent).unwrap();
+        s.upsert_change_repo_pr(&ChangeRepoPr {
+            id: "pr-ch-parent-api".into(),
+            run_id: run_id.into(),
+            plan_id: "plan-v1".into(),
+            change_id: "ch-parent".into(),
+            repo_id: "repo-atlas-api".into(),
+            repo_slug: "api".into(),
+            branch: "feat/parent-unmerged".into(),
+            base_branch: "main".into(),
+            merge_order: 0,
+            pr_number: Some(100),
+            pr_url: None,
+            expected_head_sha: Some("parent-sha".into()),
+            remote_head_sha: Some("parent-sha".into()),
+            pre_push_remote_sha: None,
+            pending_push_head_sha: None,
+            parent_change_id: None,
+            branch_point_sha: None,
+            restack_state: RestackState::Idle,
+            merge_commit_sha: None,
+            state: ChangePrState::Open,
+            cursor_json: "{}".into(),
+            updated_at_ms: 154,
+        })
+        .unwrap();
         s.upsert_change_repo_pr(&ChangeRepoPr {
             id: "pr-ch1-api".into(),
             run_id: run_id.into(),
@@ -550,7 +842,7 @@ changes:
             repo_id: "repo-atlas-api".into(),
             repo_slug: "api".into(),
             branch: "feat/ch-01".into(),
-            base_branch: "main".into(),
+            base_branch: "feat/parent-unmerged".into(),
             merge_order: 0,
             pr_number: Some(101),
             pr_url: None,
@@ -558,8 +850,8 @@ changes:
             remote_head_sha: Some("api-sha-1".into()),
             pre_push_remote_sha: None,
             pending_push_head_sha: None,
-            parent_change_id: None,
-            branch_point_sha: None,
+            parent_change_id: Some("ch-parent".into()),
+            branch_point_sha: Some("parent-sha".into()),
             restack_state: RestackState::Idle,
             merge_commit_sha: None,
             state: ChangePrState::Open,
@@ -630,6 +922,7 @@ changes:
         "att-ch1-wait-1",
         "ch-1",
         &bad_stacked_merge,
+        None,
         160,
     )
     .unwrap();
@@ -640,6 +933,18 @@ changes:
         ),
         "merge into non-final branch MUST escalate to NeedsIntervention, got {bad_merge_res:?}"
     );
+    {
+        let chs = store2
+            .lock()
+            .unwrap()
+            .list_changes(Some(run_id), None)
+            .unwrap();
+        assert_eq!(
+            chs.iter().find(|c| c.id == "ch-parent").unwrap().status,
+            ChangeStatus::NeedsIntervention,
+            "non-final stacked merge MUST also escalate same-repo parent Change!"
+        );
+    }
 
     // --- Acceptance Check #3 (Part B): Durable non-default named transition (`re_discover`) recovery! ---
     let wf_v2 = parse_and_validate_workflow_v2(FEATURE_SDLC_V2_YAML).unwrap();
@@ -725,73 +1030,65 @@ changes:
     target_repos: [repo-atlas-web]
     depends_on: [ch-01-api]
 "#;
-    let blocked = supersede_active_plan_for_replan(&store3, run_id, plan2_yaml, 180).unwrap();
+    let blocked = supersede_active_plan_for_replan(&store3, run_id, plan2_yaml, 3, 180).unwrap();
     assert!(
         matches!(blocked, ReplanOutcome::BlockedByTakeover { .. }),
         "active takeover MUST block silent teardown during replan"
     );
 
-    // Release takeover on ch-2 -> replan supersedes Plan v1 & wait-ch2-2, freezes ch-1!
+    // Release takeover on ch-2 -> verify `max_plan_revisions = 1` rolls back cleanly!
     {
         let s = store3.lock().unwrap();
         let mut r_ch2 = ch2.clone();
         r_ch2.status = ChangeStatus::WaitingForExternal;
         s.upsert_change(&r_ch2).unwrap();
     }
-    let replanned = supersede_active_plan_for_replan(&store3, run_id, plan2_yaml, 185).unwrap();
-    let new_plan_id = match replanned {
+    assert!(
+        supersede_active_plan_for_replan(&store3, run_id, plan2_yaml, 1, 184).is_err(),
+        "exceeding max_plan_revisions MUST roll back cleanly"
+    );
+    let replanned = supersede_active_plan_for_replan(&store3, run_id, plan2_yaml, 3, 185).unwrap();
+    let (new_plan_id, new_web_ch_id) = match replanned {
         ReplanOutcome::SupersededToNewPlan {
             new_plan,
             superseded_change_ids,
-            carried_merged_slugs,
+            carried_merged_changes,
+            new_changes,
             ..
         } => {
             assert_eq!(new_plan.version, 2);
-            assert_eq!(carried_merged_slugs, vec!["ch-01-api".to_string()]);
-            assert_eq!(superseded_change_ids, vec!["ch-2".to_string()]);
-            new_plan.id
+            assert_eq!(carried_merged_changes.len(), 1);
+            assert_eq!(carried_merged_changes[0].slug, "ch-01-api");
+            assert_eq!(carried_merged_changes[0].status, ChangeStatus::Merged);
+            assert_eq!(new_changes.len(), 1);
+            assert_eq!(new_changes[0].slug, "ch-02-web-v2");
+            assert_eq!(new_changes[0].status, ChangeStatus::Queued);
+            assert!(superseded_change_ids.contains(&"ch-2".to_string()));
+            (new_plan.id, new_changes[0].id.clone())
         }
         other => panic!("expected SupersededToNewPlan, got {other:?}"),
     };
+    assert_eq!(
+        store3
+            .lock()
+            .unwrap()
+            .list_changes(Some(run_id), Some(&new_plan_id))
+            .unwrap()
+            .len(),
+        2,
+        "supersede_active_plan_for_replan MUST atomically persist carried Merged + new Queued Changes"
+    );
 
-    // Attempt to consume superseded `wait-ch2-2` (even against a new active Change in the SAME Run) -> REJECTED!
-    let ch2_new = Change {
-        id: "ch-2-v2".into(),
-        run_id: run_id.into(),
-        plan_id: new_plan_id,
-        slug: "ch-02-web-v2".into(),
-        title: "Redesigned Web".into(),
-        target_repos: vec!["repo-atlas-web".into()],
-        depends_on: vec![],
-        acceptance_criteria: vec![],
-        workspace: RequirementWorkspace::new(
-            "/work/ch2v2",
-            vec![RepoWorktree {
-                repo_id: "repo-atlas-web".into(),
-                slug: "web".into(),
-                path: "/work/ch2v2/repos/web".into(),
-                branch: "feat/ch-02-v2".into(),
-                base_ref: "main".into(),
-            }],
-        )
-        .unwrap(),
-        branch_strategy: BranchStrategy::RebaseOnMain,
-        status: ChangeStatus::Running,
-        current_stage: Some("implement".into()),
-        review_cycle_count: 0,
-        created_at_ms: 186,
-        updated_at_ms: 186,
-        merged_at_ms: None,
-    };
-    store3.lock().unwrap().upsert_change(&ch2_new).unwrap();
+    // Attempt to consume superseded `wait-ch2-2` against the auto-persisted active Change -> REJECTED!
     let stale_attempt = evaluate_poll_batch_in_store(
         &store3,
         "github",
         run_id,
         "wait-ch2-2",
         "att-ch2-wait-2",
-        "ch-2-v2",
+        &new_web_ch_id,
         &[],
+        None,
         190,
     )
     .unwrap();
@@ -805,6 +1102,7 @@ changes:
 
     // Zero-harness `HumanStageDecision` end-to-end transactional consumption!
     let signoff_stage = find_stage_v2(&wf_v2, "plan_signoff", false).unwrap();
+    let hsd_ts = discuss_ts + 100;
     let (hsd_att, hsd_gate) = open_human_stage_decision(
         &store3,
         run_id,
@@ -813,7 +1111,7 @@ changes:
         None,
         Some("plan_v2"),
         vec![],
-        195,
+        hsd_ts,
     )
     .unwrap();
     assert_eq!(hsd_att.stage_kind, StageKind::Human);
@@ -823,11 +1121,11 @@ changes:
         s.resolve_gate(
             &hsd_gate.id,
             &serde_json::json!({"transition": "approve"}),
-            196,
+            hsd_ts + 1,
         )
         .unwrap();
         let (consumed_att, chosen) = s
-            .consume_human_stage_decision_atomic(run_id, &hsd_gate.id, 197)
+            .consume_human_stage_decision_atomic(run_id, &hsd_gate.id, hsd_ts + 2)
             .unwrap();
         assert_eq!(consumed_att, hsd_att.id);
         assert_eq!(chosen, "approve");
@@ -1117,25 +1415,59 @@ async fn acceptance_check_5_three_deep_squash_stack_crash_recovery_takeover_and_
     .await;
     assert!(crashed.is_err(), "simulated crash before pr.retarget_base");
 
-    // Now ALSO test crash immediately AFTER `git push` BEFORE SQLite updated `RebasedPendingPush` ->
-    // rewind state back to `RebasedPendingPush` with `pre_push_remote_sha = c2_old_head` and
-    // `pending_push_head_sha = new_c2_head` (while remote ALREADY has `new_c2_head`!)
-    let new_c2_head = run_git(&wt_c2, &["rev-parse", "HEAD"]);
+    // Takeover while in `PushedPendingRetarget` MUST preserve the checkpoint (never overwrite with `Pending`!)
     {
         let s = store.lock().unwrap();
-        let mut pr2 = s
-            .list_change_repo_prs(Some("s-ch2"))
+        let mut c2 = s
+            .list_changes(Some(run_id), None)
             .unwrap()
             .into_iter()
-            .next()
+            .find(|c| c.id == "s-ch2")
             .unwrap();
-        assert_eq!(pr2.restack_state, RestackState::PushedPendingRetarget);
-        pr2.restack_state = RestackState::RebasedPendingPush;
-        pr2.pre_push_remote_sha = Some(c2_old_head.clone());
-        pr2.pending_push_head_sha = Some(new_c2_head.clone());
-        s.upsert_change_repo_pr(&pr2).unwrap();
+        c2.status = ChangeStatus::PausedForTakeover;
+        s.upsert_change(&c2).unwrap();
     }
-    // Recovery detects remote ALREADY has `new_c2_head`, skips force-push, and runs `pr.retarget_base(102, "main")`!
+    assert_eq!(
+        restack_change_repo_pr(
+            &store,
+            &transport,
+            plugin.as_ref(),
+            run_id,
+            "s-ch2",
+            "repo-atlas-api",
+            "main",
+            "origin/main",
+            None,
+            21,
+        )
+        .await
+        .unwrap(),
+        RestackOutcome::DeferredForTakeover
+    );
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .list_change_repo_prs(Some("s-ch2"))
+            .unwrap()[0]
+            .restack_state,
+        RestackState::PushedPendingRetarget,
+        "takeover MUST preserve PushedPendingRetarget checkpoint"
+    );
+    {
+        let s = store.lock().unwrap();
+        let mut c2 = s
+            .list_changes(Some(run_id), None)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == "s-ch2")
+            .unwrap();
+        c2.status = ChangeStatus::WaitingForExternal;
+        s.upsert_change(&c2).unwrap();
+    }
+
+    // Direct recovery from `PushedPendingRetarget` (NO rewind!) completes retarget cleanly!
+    let new_c2_head = run_git(&wt_c2, &["rev-parse", "HEAD"]);
     let rec_c2 = restack_change_repo_pr(
         &store,
         &transport,
@@ -1159,6 +1491,40 @@ async fn acceptance_check_5_three_deep_squash_stack_crash_recovery_takeover_and_
     assert_eq!(
         *plugin.retarget_calls.lock().unwrap(),
         vec![(102, "main".to_string())]
+    );
+
+    // ALSO verify `RebasedPendingPush` crash recovery when remote already holds `pending_push_head_sha`!
+    {
+        let s = store.lock().unwrap();
+        let mut pr2 = s
+            .list_change_repo_prs(Some("s-ch2"))
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        pr2.restack_state = RestackState::RebasedPendingPush;
+        pr2.pre_push_remote_sha = Some(c2_old_head.clone());
+        pr2.pending_push_head_sha = Some(new_c2_head.clone());
+        s.upsert_change_repo_pr(&pr2).unwrap();
+    }
+    assert_eq!(
+        restack_change_repo_pr(
+            &store,
+            &transport,
+            plugin.as_ref(),
+            run_id,
+            "s-ch2",
+            "repo-atlas-api",
+            "main",
+            "origin/main",
+            None,
+            26,
+        )
+        .await
+        .unwrap(),
+        RestackOutcome::Completed {
+            new_head_sha: new_c2_head.clone()
+        }
     );
 
     // CRITICAL: Grandchild `s-ch3` STILL preserves its OLD `branch_point_sha == c2_old_head`!
@@ -1201,27 +1567,63 @@ async fn acceptance_check_5_three_deep_squash_stack_crash_recovery_takeover_and_
     )
     .await
     .unwrap();
-    match conflict_res {
+    let pinned = match conflict_res {
         RestackOutcome::ConflictDetected {
             conflicting_files,
-            inputs_manifest,
+            pinned_inputs,
         } => {
             assert!(conflicting_files.iter().any(|f| f == "big.txt"));
-            assert!(inputs_manifest.files.contains_key("original.diff"));
-            assert!(inputs_manifest.files.contains_key("parent-merge.diff"));
-            assert!(inputs_manifest.files.contains_key("conflict-report.md"));
+            assert!(pinned_inputs.manifest.files.contains_key("original.diff"));
+            assert!(
+                pinned_inputs
+                    .manifest
+                    .files
+                    .contains_key("parent-merge.diff")
+            );
+            assert!(
+                pinned_inputs
+                    .manifest
+                    .files
+                    .contains_key("conflict-report.md")
+            );
+            pinned_inputs
         }
         other => panic!("expected ConflictDetected, got {other:?}"),
-    }
+    };
+
+    // Simulate `conflict_resolve` resolving `big.txt` cleanly onto `conflict_c2_sha`, then
+    // materialize the complete 4-file `merge-verifier` `artifact_inputs` (including `resolved.diff`)!
+    let verifier_stage_dir = tmp.join("stage-verifier");
+    run_git(&wt_c3, &["reset", "--hard", &conflict_c2_sha]);
+    fs::write(
+        wt_c3.join("big.txt"),
+        format!("CONFLICTING_PARENT_CONTENT\n{large_body}"),
+    )
+    .unwrap();
+    run_git(&wt_c3, &["add", "big.txt"]);
+    run_git(&wt_c3, &["commit", "-m", "resolved big.txt"]);
+
+    let verifier_pinned = materialize_resolved_diff_for_merge_verifier(
+        &transport,
+        &wt_c3,
+        &conflict_c2_sha,
+        &conflict_stage_dir,
+        &pinned.manifest_sha256,
+        &verifier_stage_dir,
+    )
+    .await
+    .unwrap();
 
     // Verify full untruncated (> 20 KiB!) `artifact_inputs` pass SHA-256 verification and fail closed on tampering!
     let verified = verify_required_artifact_inputs(
         &transport,
-        &conflict_stage_dir,
+        &verifier_stage_dir,
+        &verifier_pinned.manifest_sha256,
         &[
             "conflict-report.md".into(),
             "original.diff".into(),
             "parent-merge.diff".into(),
+            "resolved.diff".into(),
         ],
     )
     .await
@@ -1230,13 +1632,26 @@ async fn acceptance_check_5_three_deep_squash_stack_crash_recovery_takeover_and_
         verified["original.diff"].len() > 20 * 1024,
         "full untruncated diff (> 20 KiB) MUST be preserved in artifact_inputs!"
     );
-    // Tampering with `original.diff` MUST fail closed!
-    fs::write(conflict_stage_dir.join("inputs/original.diff"), "tampered").unwrap();
     assert!(
-        verify_required_artifact_inputs(&transport, &conflict_stage_dir, &["original.diff".into()])
-            .await
-            .is_err(),
-        "tampered artifact_input MUST fail closed!"
+        verified["resolved.diff"].len() > 20 * 1024,
+        "full untruncated resolved.diff (> 20 KiB) MUST be materialized for merge-verifier!"
+    );
+    // Tampering with `manifest.json` itself MUST fail closed against caller-pinned `manifest_sha256`!
+    fs::write(
+        verifier_stage_dir.join("inputs/manifest.json"),
+        r#"{"files":{}}"#,
+    )
+    .unwrap();
+    assert!(
+        verify_required_artifact_inputs(
+            &transport,
+            &verifier_stage_dir,
+            &verifier_pinned.manifest_sha256,
+            &["resolved.diff".into()],
+        )
+        .await
+        .is_err(),
+        "tampered manifest.json MUST fail closed against independently pinned manifest_sha256!"
     );
 
     let _ = fs::remove_dir_all(&tmp);

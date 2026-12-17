@@ -8,6 +8,7 @@ use factory_memory::{
     compile_memory_slice, sha256_hex,
 };
 use factory_mux::MultiplexerAdapter;
+use factory_plugins::{PrMergeRequest, PrSensorPlugin};
 use factory_store::FactoryStore;
 use factory_transport::NodeTransport;
 use uuid::Uuid;
@@ -21,6 +22,15 @@ use crate::dag::{
     parse_and_validate_workflow,
 };
 use crate::error::{EngineError, EngineResult};
+use crate::plan_v2::{build_change_workspace, parse_and_validate_plan_yaml, select_ready_changes};
+use crate::sensor::{SensorEvaluationOutcome, poll_and_evaluate_external_wait};
+use crate::v2_runtime::{
+    V2TransitionTarget, build_human_stage_and_gate, build_wait_stage_and_external_wait,
+    find_stage_v2, resolve_attempt_v2_transition_target, resolve_transition_target_from_key,
+};
+use crate::workflow_v2::{
+    is_legacy_v1_yaml, parse_and_validate_workflow_v2, workflow_needs_implicit_singleton_change,
+};
 use crate::worktrees::{WorktreeManager, validate_safe_slug};
 
 #[derive(Debug, Clone)]
@@ -58,6 +68,7 @@ pub struct FactoryEngine {
     harness: Arc<dyn HarnessAdapter>,
     work_root: PathBuf,
     local_registry_root: Option<PathBuf>,
+    pr_plugin: Option<Arc<dyn PrSensorPlugin>>,
 }
 
 fn with_store<T>(
@@ -84,11 +95,15 @@ impl FactoryEngine {
             harness,
             work_root,
             local_registry_root,
+            pr_plugin: None,
         }
     }
 
-    /// Start a new concurrent Requirement across 1..N repositories with isolated git worktrees
-    /// and a full 6-stage state-machine DAG.
+    pub fn with_pr_plugin(mut self, plugin: Arc<dyn PrSensorPlugin>) -> Self {
+        self.pr_plugin = Some(plugin);
+        self
+    }
+
     pub async fn start_requirement(
         &self,
         store: &Mutex<FactoryStore>,
@@ -102,7 +117,11 @@ impl FactoryEngine {
 
         let workflow_yaml = input
             .workflow_yaml
+            .clone()
             .unwrap_or_else(|| DEFAULT_WORKFLOW_YAML.to_string());
+        if !is_legacy_v1_yaml(&workflow_yaml) {
+            return self.start_requirement_v2(store, input, workflow_yaml).await;
+        }
         let workflow = parse_and_validate_workflow(&workflow_yaml)?;
         let first_stage = workflow.stages[0].clone();
 
@@ -295,6 +314,19 @@ impl FactoryEngine {
                 arch_report: None,
                 docs_summary: None,
             });
+        }
+
+        if !is_legacy_v1_yaml(&run.workflow_yaml) {
+            return self
+                .advance_after_stage_completion_v2(
+                    store,
+                    &project,
+                    &requirement,
+                    &run,
+                    &prior_attempts,
+                    &completed_attempt,
+                )
+                .await;
         }
 
         let workflow = parse_and_validate_workflow(&run.workflow_yaml)?;
@@ -903,6 +935,1309 @@ impl FactoryEngine {
         })?;
 
         Ok((finalized, published.bundle_hash))
+    }
+
+    // ---- RFC-004 Production Workflow v2 Execution, Human-Stage Dispatch, Sensor Polling & Merge ----
+
+    async fn start_requirement_v2(
+        &self,
+        store: &Mutex<FactoryStore>,
+        input: StartRequirementInput,
+        workflow_yaml: String,
+    ) -> EngineResult<StartedRun> {
+        let workflow = parse_and_validate_workflow_v2(&workflow_yaml)?;
+        let first_stage = workflow.stages[0].clone();
+
+        let (project, target_repos, first_persona_opt) = with_store(store, |s| {
+            let project = s
+                .list_projects()?
+                .into_iter()
+                .find(|p| p.id == input.project_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "project",
+                    id: input.project_id.clone(),
+                })?;
+            let all_repos = s.list_repositories()?;
+            let mut target_repos = Vec::with_capacity(input.target_repo_ids.len());
+            for rid in &input.target_repo_ids {
+                let repo = all_repos
+                    .iter()
+                    .find(|r| r.id == *rid && r.project_id == project.id)
+                    .cloned()
+                    .ok_or_else(|| EngineError::NotFound {
+                        entity: "repository",
+                        id: rid.clone(),
+                    })?;
+                target_repos.push(repo);
+            }
+            if target_repos.is_empty() {
+                return Err(EngineError::Workspace(WorkspaceError::EmptyRepos));
+            }
+            for st in &workflow.stages {
+                if st.kind == StageKind::Harness
+                    && let Some(ref pid) = st.persona
+                {
+                    let _ = resolve_persona_strict(s, pid)?;
+                }
+                for inner in &st.stages {
+                    if inner.kind == StageKind::Harness
+                        && let Some(ref pid) = inner.persona
+                    {
+                        let _ = resolve_persona_strict(s, pid)?;
+                    }
+                }
+            }
+            let first_persona_opt = if first_stage.kind == StageKind::Harness {
+                Some(resolve_persona_strict(
+                    s,
+                    first_stage.persona.as_deref().unwrap_or_default(),
+                )?)
+            } else {
+                None
+            };
+            Ok((project, target_repos, first_persona_opt))
+        })?;
+
+        let topology = load_optional_topology(&project)?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let req_uuid = Uuid::new_v4().simple().to_string();
+        let run_uuid = Uuid::new_v4().simple().to_string();
+        let req_id = format!("req-{req_uuid}");
+        let req_slug = format!("{}-{}", slugify_short(&input.title), &req_uuid[..8]);
+        validate_safe_slug("req_slug", &req_slug)?;
+
+        let wt_mgr = WorktreeManager::new(self.work_root.clone());
+        let workspace = wt_mgr
+            .prepare_workspace(
+                self.transport.as_ref(),
+                &project.slug,
+                &req_id,
+                &req_slug,
+                &target_repos,
+                topology.as_ref(),
+            )
+            .await?;
+
+        let requirement = Requirement {
+            id: req_id.clone(),
+            project_id: project.id.clone(),
+            slug: req_slug.clone(),
+            title: input.title.trim().to_string(),
+            description: input.description.trim().to_string(),
+            target_repo_ids: input.target_repo_ids.clone(),
+            workflow_family: workflow.workflow_family.clone(),
+            status: RequirementStatus::Active,
+            created_at_ms: now_ms,
+        };
+        let run_id = format!("run-{run_uuid}");
+        let needs_singleton = workflow_needs_implicit_singleton_change(&workflow);
+        let singleton_change_id = if needs_singleton {
+            Some(format!("ch-{}", Uuid::new_v4().simple()))
+        } else {
+            None
+        };
+
+        let initial_run_status = match first_stage.kind {
+            StageKind::Human => RunStatus::WaitingForHuman,
+            StageKind::Wait => RunStatus::WaitingForExternal,
+            _ => RunStatus::Queued,
+        };
+        let run = Run {
+            id: run_id.clone(),
+            requirement_id: req_id.clone(),
+            workflow_id: workflow.id.clone(),
+            workflow_yaml,
+            status: initial_run_status,
+            current_stage: first_stage.id.clone(),
+            workspace: workspace.clone(),
+            pr_set: Vec::new(),
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        };
+
+        let (attempt, maybe_gate, maybe_wait) = match first_stage.kind {
+            StageKind::Human => {
+                let (att, gate) = build_human_stage_and_gate(
+                    &[],
+                    &run_id,
+                    singleton_change_id.as_deref(),
+                    &first_stage,
+                    None,
+                    Some("initial_v2"),
+                    vec![],
+                    now_ms,
+                );
+                (att, Some(gate), None)
+            }
+            StageKind::Wait => {
+                let (att, wait) = build_wait_stage_and_external_wait(
+                    &[],
+                    &run_id,
+                    singleton_change_id.as_deref(),
+                    &first_stage,
+                    None,
+                    Some("initial_v2"),
+                    now_ms,
+                )?;
+                (att, None, Some(wait))
+            }
+            StageKind::Harness => {
+                let p = first_persona_opt.as_ref().unwrap();
+                let att = StageAttempt {
+                    id: format!("att-{}", Uuid::new_v4().simple()),
+                    run_id: run_id.clone(),
+                    change_id: singleton_change_id.clone(),
+                    stage_id: first_stage.id.clone(),
+                    stage_kind: StageKind::Harness,
+                    board_column: first_stage.board_column,
+                    stage_label: first_stage
+                        .label
+                        .clone()
+                        .or_else(|| Some(first_stage.id.clone())),
+                    attempt_no: 1,
+                    parent_attempt_id: None,
+                    transition_reason: Some("initial_v2".into()),
+                    node_id: Some(self.transport.node_id().clone()),
+                    persona_id: Some(p.id.clone()),
+                    mux_handle: None,
+                    last_event_offset: 0,
+                    status: StageAttemptStatus::Queued,
+                    verdict: None,
+                    outcome_transition: None,
+                    started_at_ms: now_ms,
+                    ended_at_ms: None,
+                };
+                (att, None, None)
+            }
+            StageKind::ChangeLoop => {
+                return Err(EngineError::InvalidWorkflow {
+                    workflow_id: workflow.id,
+                    reason:
+                        "workflow cannot begin directly with `change_loop` before a Plan exists"
+                            .into(),
+                });
+            }
+        };
+
+        with_store(store, |s| {
+            s.upsert_requirement(&requirement)?;
+            s.upsert_run(&run)?;
+            if let Some(ref cid) = singleton_change_id {
+                let plan_id = format!("plan-{}", Uuid::new_v4().simple());
+                s.upsert_plan(&Plan {
+                    id: plan_id.clone(),
+                    run_id: run_id.clone(),
+                    version: 1,
+                    implicit: true,
+                    status: PlanStatus::Active,
+                    summary: requirement.title.clone(),
+                    plan_yaml: format!(
+                        "plan_version: 1\nsummary: {:?}\nchanges:\n  - id: default\n    title: {:?}\n    target_repos: {:?}\n",
+                        requirement.title, requirement.title, input.target_repo_ids
+                    ),
+                    delivery_override_json: None,
+                    created_at_ms: now_ms,
+                    approved_at_ms: Some(now_ms),
+                })?;
+                s.upsert_change(&Change {
+                    id: cid.clone(),
+                    run_id: run_id.clone(),
+                    plan_id,
+                    slug: "default".into(),
+                    title: requirement.title.clone(),
+                    target_repos: input.target_repo_ids.clone(),
+                    depends_on: vec![],
+                    acceptance_criteria: vec![],
+                    workspace: workspace.clone(),
+                    branch_strategy: workflow.delivery.branch_strategy,
+                    status: ChangeStatus::Running,
+                    current_stage: Some(first_stage.id.clone()),
+                    review_cycle_count: 0,
+                    created_at_ms: now_ms,
+                    updated_at_ms: now_ms,
+                    merged_at_ms: None,
+                })?;
+            }
+            if let Some(ref gate) = maybe_gate {
+                s.open_human_stage_and_gate_atomic(&attempt, gate, now_ms)?;
+            } else if let Some(ref wait) = maybe_wait {
+                s.open_wait_stage_and_external_wait_atomic(&attempt, wait, now_ms)?;
+            } else {
+                s.upsert_stage_attempt(&attempt)?;
+            }
+            Ok(())
+        })?;
+
+        if let Some(persona) = first_persona_opt {
+            let prompt = build_v2_stage_prompt(&requirement, &first_stage.id, None);
+            let (finalized_attempt, bundle_hash) = self
+                .launch_stage_attempt(
+                    store,
+                    &project,
+                    &requirement,
+                    &run,
+                    &attempt,
+                    &persona,
+                    &prompt,
+                )
+                .await?;
+            let updated_run = with_store(store, |s| {
+                Ok(s.list_runs()?
+                    .into_iter()
+                    .find(|r| r.id == run_id)
+                    .unwrap_or(run))
+            })?;
+            Ok(StartedRun {
+                requirement,
+                run: updated_run,
+                initial_attempt: finalized_attempt,
+                bundle_hash,
+            })
+        } else {
+            Ok(StartedRun {
+                requirement,
+                run,
+                initial_attempt: attempt,
+                bundle_hash: String::new(),
+            })
+        }
+    }
+
+    async fn advance_after_stage_completion_v2(
+        &self,
+        store: &Mutex<FactoryStore>,
+        project: &Project,
+        requirement: &Requirement,
+        run: &Run,
+        prior_attempts: &[StageAttempt],
+        completed_attempt: &StageAttempt,
+    ) -> EngineResult<StageAdvanceOutcome> {
+        let workflow = parse_and_validate_workflow_v2(&run.workflow_yaml)?;
+        let target =
+            resolve_attempt_v2_transition_target(store, &workflow, &run.id, &completed_attempt.id)?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+
+        match target {
+            V2TransitionTarget::Completed => {
+                with_store(store, |s| {
+                    s.transition_completed_attempt_terminal(
+                        &run.id,
+                        &completed_attempt.id,
+                        RunStatus::Completed,
+                        RequirementStatus::Completed,
+                        None,
+                        &[],
+                        &[],
+                        now_ms,
+                    )?;
+                    Ok(())
+                })?;
+                Ok(StageAdvanceOutcome {
+                    decision: DagDecision::CompleteRun,
+                    launched_attempt: None,
+                    opened_gate: None,
+                    arch_report: None,
+                    docs_summary: None,
+                })
+            }
+            V2TransitionTarget::Cancelled => {
+                with_store(store, |s| {
+                    s.transition_completed_attempt_terminal(
+                        &run.id,
+                        &completed_attempt.id,
+                        RunStatus::Cancelled,
+                        RequirementStatus::Archived,
+                        None,
+                        &[],
+                        &[],
+                        now_ms,
+                    )?;
+                    Ok(())
+                })?;
+                Ok(StageAdvanceOutcome {
+                    decision: DagDecision::EscalateUnroutableBlocker {
+                        stage_id: completed_attempt.stage_id.clone(),
+                        reason: "cancelled".into(),
+                    },
+                    launched_attempt: None,
+                    opened_gate: None,
+                    arch_report: None,
+                    docs_summary: None,
+                })
+            }
+            V2TransitionTarget::NeedsIntervention { reason } => {
+                with_store(store, |s| {
+                    s.transition_completed_attempt_terminal(
+                        &run.id,
+                        &completed_attempt.id,
+                        RunStatus::NeedsIntervention,
+                        RequirementStatus::WaitingForHuman,
+                        None,
+                        &[],
+                        &[],
+                        now_ms,
+                    )?;
+                    Ok(())
+                })?;
+                Ok(StageAdvanceOutcome {
+                    decision: DagDecision::EscalateUnroutableBlocker {
+                        stage_id: completed_attempt.stage_id.clone(),
+                        reason,
+                    },
+                    launched_attempt: None,
+                    opened_gate: None,
+                    arch_report: None,
+                    docs_summary: None,
+                })
+            }
+            V2TransitionTarget::Replan => {
+                let reason = format!(
+                    "replan requested by stage `{}` ({:?})",
+                    completed_attempt.stage_id, workflow.delivery.on_plan_invalidated
+                );
+                with_store(store, |s| {
+                    s.transition_completed_attempt_terminal(
+                        &run.id,
+                        &completed_attempt.id,
+                        RunStatus::NeedsIntervention,
+                        RequirementStatus::WaitingForHuman,
+                        None,
+                        &[],
+                        &[],
+                        now_ms,
+                    )?;
+                    Ok(())
+                })?;
+                Ok(StageAdvanceOutcome {
+                    decision: DagDecision::EscalateUnroutableBlocker {
+                        stage_id: completed_attempt.stage_id.clone(),
+                        reason,
+                    },
+                    launched_attempt: None,
+                    opened_gate: None,
+                    arch_report: None,
+                    docs_summary: None,
+                })
+            }
+            V2TransitionTarget::ChangeDone => {
+                let all_merged = with_store(store, |s| {
+                    if let Some(ref cid) = completed_attempt.change_id
+                        && let Some(mut ch) = s
+                            .list_changes(Some(&run.id), None)?
+                            .into_iter()
+                            .find(|c| c.id == *cid)
+                    {
+                        ch.status = ChangeStatus::Merged;
+                        ch.merged_at_ms = Some(now_ms);
+                        ch.updated_at_ms = now_ms;
+                        s.upsert_change(&ch)?;
+                    }
+                    let active_plan = s.get_active_plan(&run.id)?;
+                    let changes = match active_plan {
+                        Some(p) => s.list_changes(Some(&run.id), Some(&p.id))?,
+                        None => Vec::new(),
+                    };
+                    let done = !changes.is_empty()
+                        && changes.iter().all(|c| {
+                            matches!(
+                                c.status,
+                                ChangeStatus::Merged
+                                    | ChangeStatus::Superseded
+                                    | ChangeStatus::Cancelled
+                            )
+                        });
+                    Ok(done)
+                })?;
+
+                if all_merged {
+                    let loop_target = workflow
+                        .stages
+                        .iter()
+                        .find(|s| s.kind == StageKind::ChangeLoop)
+                        .and_then(|s| s.transitions.get("all_merged"))
+                        .map(String::as_str)
+                        .unwrap_or("$completed");
+                    if loop_target == "$completed" {
+                        with_store(store, |s| {
+                            s.transition_completed_attempt_terminal(
+                                &run.id,
+                                &completed_attempt.id,
+                                RunStatus::Completed,
+                                RequirementStatus::Completed,
+                                None,
+                                &[],
+                                &[],
+                                now_ms,
+                            )?;
+                            Ok(())
+                        })?;
+                        return Ok(StageAdvanceOutcome {
+                            decision: DagDecision::CompleteRun,
+                            launched_attempt: None,
+                            opened_gate: None,
+                            arch_report: None,
+                            docs_summary: None,
+                        });
+                    }
+                    let next_stage = find_stage_v2(&workflow, loop_target, false)?;
+                    return self
+                        .transition_to_v2_stage(
+                            store,
+                            project,
+                            requirement,
+                            run,
+                            &workflow,
+                            prior_attempts,
+                            completed_attempt,
+                            None,
+                            next_stage,
+                            "all_changes_merged",
+                            now_ms,
+                        )
+                        .await;
+                }
+
+                self.schedule_ready_changes_in_loop(
+                    store,
+                    project,
+                    requirement,
+                    run,
+                    &workflow,
+                    now_ms,
+                )
+                .await
+            }
+            V2TransitionTarget::Stage(next_stage_id) => {
+                let in_change = completed_attempt.change_id.is_some();
+                let next_stage = find_stage_v2(&workflow, &next_stage_id, in_change)?;
+                let reason = completed_attempt
+                    .outcome_transition
+                    .as_deref()
+                    .unwrap_or("pass");
+                self.transition_to_v2_stage(
+                    store,
+                    project,
+                    requirement,
+                    run,
+                    &workflow,
+                    prior_attempts,
+                    completed_attempt,
+                    completed_attempt.change_id.as_deref(),
+                    next_stage,
+                    reason,
+                    now_ms,
+                )
+                .await
+            }
+        }
+    }
+
+    pub async fn advance_after_human_stage_decision(
+        &self,
+        store: &Mutex<FactoryStore>,
+        run_id: &str,
+        gate_id: &str,
+    ) -> EngineResult<StageAdvanceOutcome> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let (
+            project,
+            requirement,
+            run,
+            prior_attempts,
+            gated_attempt,
+            chosen_transition,
+            edited_plan_yaml,
+        ) = with_store(store, |s| {
+            let gate = s
+                .list_gates(false)?
+                .into_iter()
+                .find(|g| g.id == gate_id && g.run_id == run_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "gate",
+                    id: gate_id.to_string(),
+                })?;
+            let resp = gate.response.as_ref().ok_or_else(|| {
+                EngineError::InvalidState(format!("gate `{gate_id}` is not resolved"))
+            })?;
+            let chosen = resp
+                .get("transition")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    EngineError::InvalidState(
+                        "HumanStageDecision response missing `transition`".into(),
+                    )
+                })?
+                .to_string();
+            let edited_plan = resp
+                .get("plan_yaml")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let (p, req, r, prior, att) = load_run_context(s, run_id, &gate.attempt_id)?;
+            Ok((p, req, r, prior, att, chosen, edited_plan))
+        })?;
+
+        if let Some(ref py) = edited_plan_yaml {
+            let _ = parse_and_validate_plan_yaml(py)?;
+        }
+
+        let workflow = parse_and_validate_workflow_v2(&run.workflow_yaml)?;
+        let target = resolve_transition_target_from_key(
+            &workflow,
+            &prior_attempts,
+            &gated_attempt.stage_id,
+            gated_attempt.change_id.as_deref(),
+            Some(&chosen_transition),
+            Some(StageVerdict::Pass),
+        )?;
+
+        match target {
+            V2TransitionTarget::Completed => {
+                with_store(store, |s| {
+                    s.consume_human_stage_decision_and_transition_atomic(
+                        run_id,
+                        gate_id,
+                        None,
+                        None,
+                        None,
+                        Some(RunStatus::Completed),
+                        edited_plan_yaml.as_deref(),
+                        now_ms,
+                    )?;
+                    Ok(())
+                })?;
+                Ok(StageAdvanceOutcome {
+                    decision: DagDecision::CompleteRun,
+                    launched_attempt: None,
+                    opened_gate: None,
+                    arch_report: None,
+                    docs_summary: None,
+                })
+            }
+            V2TransitionTarget::Cancelled => {
+                with_store(store, |s| {
+                    s.consume_human_stage_decision_and_transition_atomic(
+                        run_id,
+                        gate_id,
+                        None,
+                        None,
+                        None,
+                        Some(RunStatus::Cancelled),
+                        edited_plan_yaml.as_deref(),
+                        now_ms,
+                    )?;
+                    Ok(())
+                })?;
+                Ok(StageAdvanceOutcome {
+                    decision: DagDecision::EscalateUnroutableBlocker {
+                        stage_id: gated_attempt.stage_id,
+                        reason: "cancelled_by_human".into(),
+                    },
+                    launched_attempt: None,
+                    opened_gate: None,
+                    arch_report: None,
+                    docs_summary: None,
+                })
+            }
+            V2TransitionTarget::NeedsIntervention { reason } => {
+                with_store(store, |s| {
+                    s.consume_human_stage_decision_and_transition_atomic(
+                        run_id,
+                        gate_id,
+                        None,
+                        None,
+                        None,
+                        Some(RunStatus::NeedsIntervention),
+                        edited_plan_yaml.as_deref(),
+                        now_ms,
+                    )?;
+                    Ok(())
+                })?;
+                Ok(StageAdvanceOutcome {
+                    decision: DagDecision::EscalateUnroutableBlocker {
+                        stage_id: gated_attempt.stage_id,
+                        reason,
+                    },
+                    launched_attempt: None,
+                    opened_gate: None,
+                    arch_report: None,
+                    docs_summary: None,
+                })
+            }
+            V2TransitionTarget::Stage(next_stage_id) => {
+                let in_change = gated_attempt.change_id.is_some();
+                let next_stage = find_stage_v2(&workflow, &next_stage_id, in_change)?;
+                match next_stage.kind {
+                    StageKind::Harness => {
+                        let (persona, next_att) = with_store(store, |s| {
+                            let persona = resolve_persona_strict(
+                                s,
+                                next_stage.persona.as_deref().unwrap_or_default(),
+                            )?;
+                            let next_no = prior_attempts
+                                .iter()
+                                .filter(|a| {
+                                    a.stage_id == next_stage.id
+                                        && a.change_id == gated_attempt.change_id
+                                })
+                                .map(|a| a.attempt_no)
+                                .max()
+                                .unwrap_or(0)
+                                .saturating_add(1);
+                            let next_att = StageAttempt {
+                                id: format!("att-{}", Uuid::new_v4().simple()),
+                                run_id: run_id.to_string(),
+                                change_id: gated_attempt.change_id.clone(),
+                                stage_id: next_stage.id.clone(),
+                                stage_kind: StageKind::Harness,
+                                board_column: next_stage.board_column,
+                                stage_label: next_stage
+                                    .label
+                                    .clone()
+                                    .or_else(|| Some(next_stage.id.clone())),
+                                attempt_no: next_no,
+                                parent_attempt_id: Some(gated_attempt.id.clone()),
+                                transition_reason: Some(format!("human:{chosen_transition}")),
+                                node_id: Some(self.transport.node_id().clone()),
+                                persona_id: Some(persona.id.clone()),
+                                mux_handle: None,
+                                last_event_offset: 0,
+                                status: StageAttemptStatus::Queued,
+                                verdict: None,
+                                outcome_transition: None,
+                                started_at_ms: now_ms,
+                                ended_at_ms: None,
+                            };
+                            s.consume_human_stage_decision_and_transition_atomic(
+                                run_id,
+                                gate_id,
+                                Some(&next_att),
+                                None,
+                                None,
+                                None,
+                                edited_plan_yaml.as_deref(),
+                                now_ms,
+                            )?;
+                            Ok((persona, next_att))
+                        })?;
+
+                        let prompt = build_v2_stage_prompt(
+                            &requirement,
+                            &next_stage.id,
+                            Some(&format!("human:{chosen_transition}")),
+                        );
+                        let (launched, _) = self
+                            .launch_stage_attempt(
+                                store,
+                                &project,
+                                &requirement,
+                                &run,
+                                &next_att,
+                                &persona,
+                                &prompt,
+                            )
+                            .await?;
+                        Ok(StageAdvanceOutcome {
+                            decision: DagDecision::AdvanceStage {
+                                next_stage_id: next_stage.id.clone(),
+                                next_attempt_no: launched.attempt_no,
+                                reason: format!("human:{chosen_transition}"),
+                            },
+                            launched_attempt: Some(launched),
+                            opened_gate: None,
+                            arch_report: None,
+                            docs_summary: None,
+                        })
+                    }
+                    StageKind::Human => {
+                        let (next_att, next_gate) = build_human_stage_and_gate(
+                            &prior_attempts,
+                            run_id,
+                            gated_attempt.change_id.as_deref(),
+                            next_stage,
+                            Some(&gated_attempt.id),
+                            Some(&format!("human:{chosen_transition}")),
+                            vec![],
+                            now_ms,
+                        );
+                        with_store(store, |s| {
+                            s.consume_human_stage_decision_and_transition_atomic(
+                                run_id,
+                                gate_id,
+                                Some(&next_att),
+                                Some(&next_gate),
+                                None,
+                                None,
+                                edited_plan_yaml.as_deref(),
+                                now_ms,
+                            )?;
+                            Ok(())
+                        })?;
+                        Ok(StageAdvanceOutcome {
+                            decision: DagDecision::AdvanceStage {
+                                next_stage_id: next_stage.id.clone(),
+                                next_attempt_no: next_att.attempt_no,
+                                reason: format!("human:{chosen_transition}"),
+                            },
+                            launched_attempt: Some(next_att),
+                            opened_gate: Some(next_gate),
+                            arch_report: None,
+                            docs_summary: None,
+                        })
+                    }
+                    StageKind::Wait => {
+                        let (next_att, next_wait) = build_wait_stage_and_external_wait(
+                            &prior_attempts,
+                            run_id,
+                            gated_attempt.change_id.as_deref(),
+                            next_stage,
+                            Some(&gated_attempt.id),
+                            Some(&format!("human:{chosen_transition}")),
+                            now_ms,
+                        )?;
+                        with_store(store, |s| {
+                            s.consume_human_stage_decision_and_transition_atomic(
+                                run_id,
+                                gate_id,
+                                Some(&next_att),
+                                None,
+                                Some(&next_wait),
+                                None,
+                                edited_plan_yaml.as_deref(),
+                                now_ms,
+                            )?;
+                            Ok(())
+                        })?;
+                        Ok(StageAdvanceOutcome {
+                            decision: DagDecision::AdvanceStage {
+                                next_stage_id: next_stage.id.clone(),
+                                next_attempt_no: next_att.attempt_no,
+                                reason: format!("human:{chosen_transition}"),
+                            },
+                            launched_attempt: Some(next_att),
+                            opened_gate: None,
+                            arch_report: None,
+                            docs_summary: None,
+                        })
+                    }
+                    StageKind::ChangeLoop => {
+                        with_store(store, |s| {
+                            s.consume_human_stage_decision_and_transition_atomic(
+                                run_id,
+                                gate_id,
+                                None,
+                                None,
+                                None,
+                                None,
+                                edited_plan_yaml.as_deref(),
+                                now_ms,
+                            )?;
+                            Ok(())
+                        })?;
+                        self.schedule_ready_changes_in_loop(
+                            store,
+                            &project,
+                            &requirement,
+                            &run,
+                            &workflow,
+                            now_ms,
+                        )
+                        .await
+                    }
+                }
+            }
+            V2TransitionTarget::ChangeDone | V2TransitionTarget::Replan => {
+                with_store(store, |s| {
+                    s.consume_human_stage_decision_and_transition_atomic(
+                        run_id,
+                        gate_id,
+                        None,
+                        None,
+                        None,
+                        Some(RunStatus::Running),
+                        edited_plan_yaml.as_deref(),
+                        now_ms,
+                    )?;
+                    Ok(())
+                })?;
+                Ok(StageAdvanceOutcome {
+                    decision: DagDecision::CompleteRun,
+                    launched_attempt: None,
+                    opened_gate: None,
+                    arch_report: None,
+                    docs_summary: None,
+                })
+            }
+        }
+    }
+
+    pub async fn execute_ordered_change_merge(
+        &self,
+        store: &Mutex<FactoryStore>,
+        run_id: &str,
+        change_id: &str,
+        now_ms: i64,
+    ) -> EngineResult<bool> {
+        let Some(ref plugin) = self.pr_plugin else {
+            return Err(EngineError::InvalidState(
+                "no PrSensorPlugin attached to FactoryEngine".into(),
+            ));
+        };
+        let (all_plan_prs, change_prs, repos_by_id, active_cwd) = with_store(store, |s| {
+            let change = s
+                .list_changes(Some(run_id), None)?
+                .into_iter()
+                .find(|c| c.id == change_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "change",
+                    id: change_id.to_string(),
+                })?;
+            let all_prs = s.list_change_repo_prs(None)?;
+            let mut ch_prs: Vec<ChangeRepoPr> = all_prs
+                .iter()
+                .filter(|p| p.change_id == change_id)
+                .cloned()
+                .collect();
+            ch_prs.sort_by_key(|p| (p.merge_order, p.repo_slug.clone()));
+            let repos_map: std::collections::BTreeMap<String, Repository> = s
+                .list_repositories()?
+                .into_iter()
+                .map(|r| (r.id.clone(), r))
+                .collect();
+            Ok((all_prs, ch_prs, repos_map, change.workspace.active_cwd))
+        })?;
+
+        for mut pr in change_prs {
+            if pr.state == ChangePrState::Merged {
+                continue;
+            }
+            let Some(pr_num) = pr.pr_number else {
+                return Ok(false);
+            };
+            let Some(ref expected_head) = pr.expected_head_sha else {
+                return Ok(false);
+            };
+            let repo = repos_by_id.get(&pr.repo_id);
+            let default_branch = repo.map(|r| r.default_branch.as_str()).unwrap_or("main");
+            let parent_state = pr.parent_change_id.as_deref().and_then(|pid| {
+                all_plan_prs
+                    .iter()
+                    .find(|p| {
+                        p.plan_id == pr.plan_id && p.change_id == pid && p.repo_id == pr.repo_id
+                    })
+                    .map(|p| p.state)
+            });
+            if !pr.is_merge_eligible(
+                parent_state,
+                default_branch,
+                &pr.base_branch,
+                expected_head,
+                true,
+            ) {
+                return Ok(false);
+            }
+            let repo_path = repo
+                .map(|r| r.local_path.clone())
+                .unwrap_or_else(|| active_cwd.clone());
+            let resp = plugin
+                .merge_pr(&PrMergeRequest {
+                    repo_path,
+                    pr_number: pr_num,
+                    merge_mode: MergeMode::Squash,
+                    expected_head_sha: expected_head.clone(),
+                    config: serde_json::json!({}),
+                })
+                .await?;
+            if !resp.merged
+                || resp.pending
+                || resp
+                    .merged_into_branch
+                    .as_deref()
+                    .is_some_and(|b| b != default_branch)
+            {
+                return Ok(false);
+            }
+            pr.state = ChangePrState::Merged;
+            pr.merge_commit_sha = resp.merge_commit_sha;
+            pr.updated_at_ms = now_ms;
+            with_store(store, |s| {
+                s.upsert_change_repo_pr(&pr)?;
+                Ok(())
+            })?;
+        }
+        Ok(true)
+    }
+
+    pub async fn poll_pending_external_waits(
+        &self,
+        store: &Mutex<FactoryStore>,
+        now_ms: i64,
+    ) -> EngineResult<usize> {
+        let Some(ref plugin) = self.pr_plugin else {
+            return Ok(0);
+        };
+        let pending_waits = with_store(store, |s| Ok(s.list_external_waits(None, true)?))?;
+        let mut triggered = 0usize;
+        for w in pending_waits {
+            let declared_transitions = with_store(store, |s| {
+                let run = s.list_runs()?.into_iter().find(|r| r.id == w.run_id);
+                let att = s
+                    .list_stage_attempts(Some(&w.run_id))?
+                    .into_iter()
+                    .find(|a| a.id == w.attempt_id);
+                if let (Some(r), Some(a)) = (run, att)
+                    && let Ok(wf) = parse_and_validate_workflow_v2(&r.workflow_yaml)
+                    && let Ok(st) = find_stage_v2(&wf, &a.stage_id, a.change_id.is_some())
+                {
+                    return Ok(Some(st.transitions.clone()));
+                }
+                Ok(None)
+            })?;
+            if let Ok(SensorEvaluationOutcome::TransitionTriggered { .. }) =
+                poll_and_evaluate_external_wait(
+                    store,
+                    plugin.as_ref(),
+                    &w.run_id,
+                    &w.id,
+                    declared_transitions.as_ref(),
+                    now_ms,
+                )
+                .await
+            {
+                triggered += 1;
+            }
+        }
+        Ok(triggered)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn transition_to_v2_stage(
+        &self,
+        store: &Mutex<FactoryStore>,
+        project: &Project,
+        requirement: &Requirement,
+        run: &Run,
+        workflow: &WorkflowSpecV2,
+        prior_attempts: &[StageAttempt],
+        parent_attempt: &StageAttempt,
+        change_id: Option<&str>,
+        next_stage: &WorkflowStageSpecV2,
+        reason: &str,
+        now_ms: i64,
+    ) -> EngineResult<StageAdvanceOutcome> {
+        match next_stage.kind {
+            StageKind::Harness => {
+                let (persona, next_attempt) = with_store(store, |s| {
+                    let persona = resolve_persona_strict(
+                        s,
+                        next_stage.persona.as_deref().unwrap_or_default(),
+                    )?;
+                    let next_no = prior_attempts
+                        .iter()
+                        .filter(|a| {
+                            a.stage_id == next_stage.id && a.change_id.as_deref() == change_id
+                        })
+                        .map(|a| a.attempt_no)
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    let next_att = StageAttempt {
+                        id: format!("att-{}", Uuid::new_v4().simple()),
+                        run_id: run.id.clone(),
+                        change_id: change_id.map(str::to_string),
+                        stage_id: next_stage.id.clone(),
+                        stage_kind: StageKind::Harness,
+                        board_column: next_stage.board_column,
+                        stage_label: next_stage
+                            .label
+                            .clone()
+                            .or_else(|| Some(next_stage.id.clone())),
+                        attempt_no: next_no,
+                        parent_attempt_id: Some(parent_attempt.id.clone()),
+                        transition_reason: Some(reason.to_string()),
+                        node_id: Some(self.transport.node_id().clone()),
+                        persona_id: Some(persona.id.clone()),
+                        mux_handle: None,
+                        last_event_offset: 0,
+                        status: StageAttemptStatus::Queued,
+                        verdict: None,
+                        outcome_transition: None,
+                        started_at_ms: now_ms,
+                        ended_at_ms: None,
+                    };
+                    s.transition_completed_attempt_to_next(
+                        &run.id,
+                        &parent_attempt.id,
+                        &next_att,
+                        None,
+                        &[],
+                        &[],
+                        now_ms,
+                    )?;
+                    Ok((persona, next_att))
+                })?;
+
+                let prompt = build_v2_stage_prompt(requirement, &next_stage.id, Some(reason));
+                let (launched, _) = self
+                    .launch_stage_attempt(
+                        store,
+                        project,
+                        requirement,
+                        run,
+                        &next_attempt,
+                        &persona,
+                        &prompt,
+                    )
+                    .await?;
+                Ok(StageAdvanceOutcome {
+                    decision: DagDecision::AdvanceStage {
+                        next_stage_id: next_stage.id.clone(),
+                        next_attempt_no: launched.attempt_no,
+                        reason: reason.to_string(),
+                    },
+                    launched_attempt: Some(launched),
+                    opened_gate: None,
+                    arch_report: None,
+                    docs_summary: None,
+                })
+            }
+            StageKind::Human => {
+                let (next_att, gate) = build_human_stage_and_gate(
+                    prior_attempts,
+                    &run.id,
+                    change_id,
+                    next_stage,
+                    Some(&parent_attempt.id),
+                    Some(reason),
+                    vec![],
+                    now_ms,
+                );
+                with_store(store, |s| {
+                    s.transition_completed_attempt_to_next(
+                        &run.id,
+                        &parent_attempt.id,
+                        &next_att,
+                        None,
+                        &[],
+                        &[],
+                        now_ms,
+                    )?;
+                    let _ = s.register_gate_and_transition(&gate, now_ms)?;
+                    Ok(())
+                })?;
+                Ok(StageAdvanceOutcome {
+                    decision: DagDecision::AdvanceStage {
+                        next_stage_id: next_stage.id.clone(),
+                        next_attempt_no: next_att.attempt_no,
+                        reason: reason.to_string(),
+                    },
+                    launched_attempt: Some(next_att),
+                    opened_gate: Some(gate),
+                    arch_report: None,
+                    docs_summary: None,
+                })
+            }
+            StageKind::Wait => {
+                let (next_att, wait) = build_wait_stage_and_external_wait(
+                    prior_attempts,
+                    &run.id,
+                    change_id,
+                    next_stage,
+                    Some(&parent_attempt.id),
+                    Some(reason),
+                    now_ms,
+                )?;
+                with_store(store, |s| {
+                    s.transition_completed_attempt_to_next(
+                        &run.id,
+                        &parent_attempt.id,
+                        &next_att,
+                        None,
+                        &[],
+                        &[],
+                        now_ms,
+                    )?;
+                    s.upsert_external_wait(&wait)?;
+                    s.update_run_status(
+                        &run.id,
+                        RunStatus::WaitingForExternal,
+                        Some(&next_stage.id),
+                        now_ms,
+                    )?;
+                    Ok(())
+                })?;
+                Ok(StageAdvanceOutcome {
+                    decision: DagDecision::AdvanceStage {
+                        next_stage_id: next_stage.id.clone(),
+                        next_attempt_no: next_att.attempt_no,
+                        reason: reason.to_string(),
+                    },
+                    launched_attempt: Some(next_att),
+                    opened_gate: None,
+                    arch_report: None,
+                    docs_summary: None,
+                })
+            }
+            StageKind::ChangeLoop => {
+                self.schedule_ready_changes_in_loop(
+                    store,
+                    project,
+                    requirement,
+                    run,
+                    workflow,
+                    now_ms,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn schedule_ready_changes_in_loop(
+        &self,
+        store: &Mutex<FactoryStore>,
+        project: &Project,
+        requirement: &Requirement,
+        run: &Run,
+        workflow: &WorkflowSpecV2,
+        now_ms: i64,
+    ) -> EngineResult<StageAdvanceOutcome> {
+        let Some(loop_stage) = workflow
+            .stages
+            .iter()
+            .find(|s| s.kind == StageKind::ChangeLoop)
+        else {
+            return Err(EngineError::InvalidWorkflow {
+                workflow_id: workflow.id.clone(),
+                reason: "workflow has no change_loop stage".into(),
+            });
+        };
+        let first_inner = &loop_stage.stages[0];
+        let exec_mode = loop_stage.execution.unwrap_or_default();
+
+        let ready_change = with_store(store, |s| {
+            let Some(active_plan) = s.get_active_plan(&run.id)? else {
+                return Ok(None);
+            };
+            let mut changes = s.list_changes(Some(&run.id), Some(&active_plan.id))?;
+            if changes.is_empty() {
+                let parsed = parse_and_validate_plan_yaml(&active_plan.plan_yaml)?;
+                let all_repos = s.list_repositories()?;
+                for spec_ch in &parsed.changes {
+                    let ws = build_change_workspace(
+                        &run.workspace,
+                        &all_repos,
+                        &spec_ch.id,
+                        &spec_ch.target_repos,
+                    )?;
+                    let ch = Change {
+                        id: format!("ch-{}", Uuid::new_v4().simple()),
+                        run_id: run.id.clone(),
+                        plan_id: active_plan.id.clone(),
+                        slug: spec_ch.id.clone(),
+                        title: spec_ch.title.clone(),
+                        target_repos: spec_ch.target_repos.clone(),
+                        depends_on: spec_ch.depends_on.clone(),
+                        acceptance_criteria: spec_ch.acceptance_criteria.clone(),
+                        workspace: ws,
+                        branch_strategy: workflow.delivery.branch_strategy,
+                        status: ChangeStatus::Queued,
+                        current_stage: None,
+                        review_cycle_count: 0,
+                        created_at_ms: now_ms,
+                        updated_at_ms: now_ms,
+                        merged_at_ms: None,
+                    };
+                    s.upsert_change(&ch)?;
+                    changes.push(ch);
+                }
+            }
+            let prs = s.list_change_repo_prs(None)?;
+            let ready = select_ready_changes(&changes, &prs, exec_mode, &workflow.delivery);
+            Ok(ready.into_iter().next().cloned())
+        })?;
+
+        let Some(mut ch) = ready_change else {
+            return Ok(StageAdvanceOutcome {
+                decision: DagDecision::HoldForTakeover,
+                launched_attempt: None,
+                opened_gate: None,
+                arch_report: None,
+                docs_summary: None,
+            });
+        };
+
+        let (persona, next_att) = with_store(store, |s| {
+            let persona =
+                resolve_persona_strict(s, first_inner.persona.as_deref().unwrap_or_default())?;
+            ch.status = ChangeStatus::Running;
+            ch.current_stage = Some(first_inner.id.clone());
+            ch.updated_at_ms = now_ms;
+            s.upsert_change(&ch)?;
+            let att = StageAttempt {
+                id: format!("att-{}", Uuid::new_v4().simple()),
+                run_id: run.id.clone(),
+                change_id: Some(ch.id.clone()),
+                stage_id: first_inner.id.clone(),
+                stage_kind: StageKind::Harness,
+                board_column: first_inner.board_column,
+                stage_label: first_inner
+                    .label
+                    .clone()
+                    .or_else(|| Some(first_inner.id.clone())),
+                attempt_no: 1,
+                parent_attempt_id: None,
+                transition_reason: Some("change_loop_start".into()),
+                node_id: Some(self.transport.node_id().clone()),
+                persona_id: Some(persona.id.clone()),
+                mux_handle: None,
+                last_event_offset: 0,
+                status: StageAttemptStatus::Queued,
+                verdict: None,
+                outcome_transition: None,
+                started_at_ms: now_ms,
+                ended_at_ms: None,
+            };
+            s.upsert_stage_attempt(&att)?;
+            Ok((persona, att))
+        })?;
+
+        let prompt = build_v2_stage_prompt(requirement, &first_inner.id, Some(&ch.title));
+        let (launched, _) = self
+            .launch_stage_attempt(
+                store,
+                project,
+                requirement,
+                run,
+                &next_att,
+                &persona,
+                &prompt,
+            )
+            .await?;
+        Ok(StageAdvanceOutcome {
+            decision: DagDecision::AdvanceStage {
+                next_stage_id: first_inner.id.clone(),
+                next_attempt_no: 1,
+                reason: "change_loop_start".into(),
+            },
+            launched_attempt: Some(launched),
+            opened_gate: None,
+            arch_report: None,
+            docs_summary: None,
+        })
+    }
+}
+
+fn build_v2_stage_prompt(req: &Requirement, stage_id: &str, reason: Option<&str>) -> String {
+    match reason {
+        Some(r) => format!(
+            "Execute stage `{stage_id}` (transition: {r}) for requirement `{}`: {}\n\n{}",
+            req.slug, req.title, req.description
+        ),
+        None => format!(
+            "Execute stage `{stage_id}` for requirement `{}`: {}\n\n{}",
+            req.slug, req.title, req.description
+        ),
     }
 }
 

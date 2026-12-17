@@ -180,8 +180,7 @@ stages:
         sensor:
           plugin: pr-sensor
           poll_interval_secs: 90
-          config:
-            ignore_authors: ["dependabot[bot]"]
+          config: {}
         transitions:
           review_comment: implement
           changes_requested: implement
@@ -391,9 +390,18 @@ stages:
         checks: [tests, cross-arch, living-docs]
         outputs: [test-report.json, review.md, arch-check.json]
         transitions:
-          pass: push_pr
+          pass: pr_signoff
           backtrack_implement: implement
           backtrack_plan: $replan
+      - id: pr_signoff
+        label: "Pre-PR Sign-Off"
+        kind: human
+        board_column: pr_and_merge
+        max_cycles: 5
+        review_artifacts: [review.md, engine-arch-check.json, merge-verify.md]
+        transitions:
+          approve: push_pr
+          revise: implement
       - id: push_pr
         label: "Push Stacked PR"
         kind: harness
@@ -562,6 +570,7 @@ stages:
     transitions:
       review_comment: doc
       changes_requested: doc
+      ci_failed: doc
       closed_without_merge: $needs_intervention
       merged_externally: $completed
 "#;
@@ -627,49 +636,94 @@ pub fn parse_and_validate_workflow_v2(raw_yaml: &str) -> EngineResult<WorkflowSp
     Ok(spec)
 }
 
-/// Deterministic in-memory adapter for legacy versionless M1a v1 workflows (RFC-004 §9.3).
+/// Returns true if the pinned YAML has no `version` field (legacy M1a v1 workflow).
+pub fn is_legacy_v1_yaml(raw_yaml: &str) -> bool {
+    serde_yaml::from_str::<serde_yaml::Value>(raw_yaml)
+        .ok()
+        .is_some_and(|v| v.get("version").is_none())
+}
+
+/// Deterministic in-memory adapter for legacy versionless M1a v1 workflows preserving `gate_after`
+/// (`mode` + `on_revise`) as explicit zero-harness `StageKind::Human` sign-off stages (P1 #14).
 pub fn adapt_v1_to_v2(v1: &WorkflowSpec) -> WorkflowSpecV2 {
-    let stages = v1
-        .stages
-        .iter()
-        .map(|s| {
-            let mut transitions = BTreeMap::new();
-            if let Some(ref nxt) = s.next {
-                transitions.insert("pass".into(), nxt.clone());
-            } else {
-                transitions.insert("pass".into(), "$completed".into());
-            }
-            if let Some(target) = s.on_fail_implement.as_ref().or(s.on_fail.as_ref()) {
-                transitions.insert("backtrack_implement".into(), target.clone());
-            }
-            if let Some(target) = s.on_fail_plan.as_ref().or(s.on_fail.as_ref()) {
-                transitions.insert("backtrack_plan".into(), target.clone());
-            }
-            WorkflowStageSpecV2 {
-                id: s.id.clone(),
-                label: Some(s.id.clone()),
-                kind: StageKind::Harness,
+    let mut stages = Vec::with_capacity(v1.stages.len() * 2);
+    for s in &v1.stages {
+        let gate_stage_id = s.gate_after.as_ref().map(|_| format!("{}_gate", s.id));
+        let mut transitions = BTreeMap::new();
+        if let Some(ref gid) = gate_stage_id {
+            transitions.insert("pass".into(), gid.clone());
+        } else if let Some(ref nxt) = s.next {
+            transitions.insert("pass".into(), nxt.clone());
+        } else {
+            transitions.insert("pass".into(), "$completed".into());
+        }
+        if let Some(target) = s.on_fail_implement.as_ref().or(s.on_fail.as_ref()) {
+            transitions.insert("backtrack_implement".into(), target.clone());
+        }
+        if let Some(target) = s.on_fail_plan.as_ref().or(s.on_fail.as_ref()) {
+            transitions.insert("backtrack_plan".into(), target.clone());
+        }
+        stages.push(WorkflowStageSpecV2 {
+            id: s.id.clone(),
+            label: Some(s.id.clone()),
+            kind: StageKind::Harness,
+            board_column: SemanticBoardColumn::from_legacy_stage_id(&s.id),
+            persona: Some(s.persona.clone()),
+            prompt: None,
+            max_retries: Some(s.max_retries.max(1)),
+            max_cycles: None,
+            interactive_tools: vec![],
+            checks: s.checks.clone(),
+            outputs: s.outputs.clone(),
+            artifact_inputs: vec![],
+            review_artifacts: vec![],
+            allow_plan_edit: false,
+            require_human_confirm: false,
+            memory: None,
+            sensor: None,
+            source: None,
+            execution: None,
+            stages: vec![],
+            transitions,
+        });
+
+        if let Some(ref gate_after) = s.gate_after {
+            let gid = gate_stage_id.unwrap();
+            let mut gate_transitions = BTreeMap::new();
+            gate_transitions.insert(
+                "approve".into(),
+                s.next.clone().unwrap_or_else(|| "$completed".into()),
+            );
+            gate_transitions.insert("revise".into(), gate_after.on_revise.clone());
+            let mode_lbl = match gate_after.mode {
+                GateAfterMode::Interactive => "Interactive Plan Gate",
+                GateAfterMode::PrSignoff => "PR Sign-Off Gate",
+            };
+            stages.push(WorkflowStageSpecV2 {
+                id: gid,
+                label: Some(mode_lbl.into()),
+                kind: StageKind::Human,
                 board_column: SemanticBoardColumn::from_legacy_stage_id(&s.id),
-                persona: Some(s.persona.clone()),
-                prompt: None,
-                max_retries: Some(s.max_retries.max(1)),
-                max_cycles: None,
+                persona: None,
+                prompt: Some(format!("Approve or revise `{}` outputs.", s.id)),
+                max_retries: None,
+                max_cycles: Some(5),
                 interactive_tools: vec![],
-                checks: s.checks.clone(),
-                outputs: s.outputs.clone(),
+                checks: vec![],
+                outputs: vec![],
                 artifact_inputs: vec![],
-                review_artifacts: vec![],
-                allow_plan_edit: false,
+                review_artifacts: s.outputs.clone(),
+                allow_plan_edit: gate_after.mode == GateAfterMode::Interactive,
                 require_human_confirm: false,
                 memory: None,
                 sensor: None,
                 source: None,
                 execution: None,
                 stages: vec![],
-                transitions,
-            }
-        })
-        .collect();
+                transitions: gate_transitions,
+            });
+        }
+    }
 
     WorkflowSpecV2 {
         id: v1.id.clone(),
@@ -959,6 +1013,49 @@ fn validate_stage_scope(
                 workflow_id: workflow_id.into(),
                 reason: "unbounded transition cycle detected in G[V_unbounded]; every cycle must traverse a stage with explicit max_retries/max_cycles >= 1".into(),
             });
+        }
+    }
+
+    // P1 #14 (RFC-004 §4.2 #2): Independently verify that EVERY `Human` or `Wait` stage
+    // participating in ANY directed cycle (even one containing a capped harness!) declares `max_cycles >= 1`!
+    let full_adj: BTreeMap<&str, Vec<&str>> = stages
+        .iter()
+        .map(|s| {
+            let outs: Vec<&str> = s
+                .transitions
+                .values()
+                .filter(|t| stage_ids.contains(t.as_str()))
+                .map(String::as_str)
+                .collect();
+            (s.id.as_str(), outs)
+        })
+        .collect();
+    for s in stages {
+        if matches!(s.kind, StageKind::Human | StageKind::Wait) && s.max_cycles.unwrap_or(0) < 1 {
+            // BFS from s's outgoing edges: if s is reachable from itself, s is in a cycle!
+            let mut visited_set = BTreeSet::new();
+            let mut q = VecDeque::new();
+            for &nxt in &full_adj[s.id.as_str()] {
+                if visited_set.insert(nxt) {
+                    q.push_back(nxt);
+                }
+            }
+            while let Some(cur) = q.pop_front() {
+                if cur == s.id.as_str() {
+                    return Err(EngineError::InvalidWorkflow {
+                        workflow_id: workflow_id.into(),
+                        reason: format!(
+                            "cyclic {:?} stage `{}` must declare `max_cycles >= 1`",
+                            s.kind, s.id
+                        ),
+                    });
+                }
+                for &nxt in &full_adj[cur] {
+                    if visited_set.insert(nxt) {
+                        q.push_back(nxt);
+                    }
+                }
+            }
         }
     }
 

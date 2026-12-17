@@ -50,6 +50,10 @@ pub async fn run_startup_reconciliation(state: &AppState) {
     let _ = reconcile_unconsumed_completions(state).await;
     let _ = reconcile_unconsumed_stage_approvals(state).await;
     let _ = reconcile_unconsumed_human_stage_decisions(state).await;
+    let _ = state
+        .engine
+        .poll_pending_external_waits(&state.store, chrono::Utc::now().timestamp_millis())
+        .await;
     if let Err(err) = state.reconcile_pending_awareness_events().await {
         warn!("startup awareness journal reconciliation failed: {err}");
     }
@@ -109,6 +113,13 @@ pub fn spawn_stage_watcher(state: Arc<AppState>) -> Option<JoinHandle<()>> {
                     let _ = reconcile_unconsumed_completions(&state).await;
                     let _ = reconcile_unconsumed_stage_approvals(&state).await;
                     let _ = reconcile_unconsumed_human_stage_decisions(&state).await;
+                    let _ = state
+                        .engine
+                        .poll_pending_external_waits(
+                            &state.store,
+                            chrono::Utc::now().timestamp_millis(),
+                        )
+                        .await;
                 }
             }
         }
@@ -269,14 +280,11 @@ pub async fn reconcile_unconsumed_human_stage_decisions(state: &AppState) -> Res
             continue;
         };
         let _guard = run_lock.lock().await;
-        let res = {
-            let store = state
-                .store
-                .lock()
-                .map_err(|_| "store mutex poisoned".to_string())?;
-            store.consume_human_stage_decision_atomic(&run_id, &gate_id, now_ms)
-        };
-        match res {
+        match state
+            .engine
+            .advance_after_human_stage_decision(&state.store, &run_id, &gate_id)
+            .await
+        {
             Ok(_) => {
                 consumed += 1;
                 state.broadcast(DaemonSseEvent::StateUpdated {

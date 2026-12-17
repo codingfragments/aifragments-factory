@@ -18,7 +18,7 @@ use tokio::process::Command;
 
 /// Maximum JSON-RPC stdout response payload accepted from an external plugin (1 MiB).
 pub const MAX_PLUGIN_RESPONSE_BYTES: usize = 1024 * 1024;
-/// Default per-call timeout for out-of-process plugin invocations.
+/// Default per-call timeout covering stdin delivery, streaming output drain, and process exit.
 pub const DEFAULT_PLUGIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Error)]
@@ -88,6 +88,11 @@ pub struct PrRetargetBaseRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PrRetargetBaseResponse {
+    ok: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrMergeRequest {
     pub repo_path: String,
     pub pr_number: u32,
@@ -100,9 +105,17 @@ pub struct PrMergeRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrMergeResponse {
     pub merged: bool,
+    #[serde(default)]
     pub already_merged_externally: bool,
+    /// True when the remote queued/deferred the merge rather than confirming final integration (P1 #12).
+    #[serde(default)]
+    pub pending: bool,
     #[serde(default)]
     pub merge_commit_sha: Option<String>,
+    #[serde(default)]
+    pub merged_into_branch: Option<String>,
+    #[serde(default)]
+    pub head_sha: Option<String>,
 }
 
 /// Vendor-neutral external PR sensor & operations contract (RFC-004 §6.1).
@@ -139,7 +152,8 @@ struct JsonRpcErrorObj {
     message: String,
 }
 
-/// Out-of-process JSON-RPC 2.0 stdio plugin client (one bounded request/response per invocation).
+/// Out-of-process JSON-RPC 2.0 stdio plugin client with a unified deadline covering
+/// stdin delivery, concurrent stdout/stderr draining, immediate overflow kill, and exit wait (P1 #10).
 #[derive(Debug)]
 pub struct JsonRpcStdioPrPlugin {
     plugin_id: String,
@@ -179,7 +193,7 @@ impl JsonRpcStdioPrPlugin {
         params: &P,
     ) -> PluginResult<R> {
         let req_id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let payload = serde_json::to_vec(&JsonRpcRequest {
+        let mut payload = serde_json::to_vec(&JsonRpcRequest {
             jsonrpc: "2.0",
             id: req_id,
             method,
@@ -189,6 +203,7 @@ impl JsonRpcStdioPrPlugin {
             plugin_id: self.plugin_id.clone(),
             reason: e.to_string(),
         })?;
+        payload.push(b'\n');
 
         let mut child = Command::new(&self.program)
             .args(&self.args)
@@ -198,12 +213,10 @@ impl JsonRpcStdioPrPlugin {
             .kill_on_drop(true)
             .spawn()?;
 
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(&payload).await?;
-            stdin.write_all(b"\n").await?;
-            stdin.shutdown().await?;
-        }
-
+        let mut stdin = child.stdin.take().ok_or_else(|| PluginError::Protocol {
+            plugin_id: self.plugin_id.clone(),
+            reason: "plugin stdin pipe unavailable".into(),
+        })?;
         let mut stdout = child.stdout.take().ok_or_else(|| PluginError::Protocol {
             plugin_id: self.plugin_id.clone(),
             reason: "plugin stdout pipe unavailable".into(),
@@ -214,46 +227,70 @@ impl JsonRpcStdioPrPlugin {
         })?;
 
         let plugin_id = self.plugin_id.clone();
-        let wait_fut = async {
-            let mut out_buf = Vec::new();
-            let mut err_buf = Vec::new();
-            let max_plus_one = (MAX_PLUGIN_RESPONSE_BYTES as u64).saturating_add(1);
-            let read_out = async {
-                (&mut stdout)
-                    .take(max_plus_one)
-                    .read_to_end(&mut out_buf)
-                    .await
+
+        // P1 #10: Stdin delivery, concurrent stdout/stderr draining, immediate overflow detection,
+        // and process wait ALL run inside ONE unified timeout!
+        let run_fut = async {
+            let write_stdin = async move {
+                let _ = stdin.write_all(&payload).await;
+                let _ = stdin.shutdown().await;
             };
-            let read_err = async {
-                (&mut stderr)
-                    .take(64 * 1024)
-                    .read_to_end(&mut err_buf)
-                    .await
+
+            let read_stdout = async {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 8192];
+                loop {
+                    let n = stdout.read(&mut chunk).await?;
+                    if n == 0 {
+                        return Ok::<_, PluginError>((buf, false));
+                    }
+                    if buf.len().saturating_add(n) > MAX_PLUGIN_RESPONSE_BYTES {
+                        return Ok((buf, true));
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
             };
-            let (r_out, r_err, status) = tokio::join!(read_out, read_err, child.wait());
-            r_out?;
-            r_err?;
-            let status = status?;
-            Ok::<_, PluginError>((status, out_buf, err_buf))
+
+            let read_stderr = async {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = stderr.read(&mut chunk).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    let cap = 64 * 1024usize.saturating_sub(buf.len());
+                    if cap > 0 {
+                        buf.extend_from_slice(&chunk[..n.min(cap)]);
+                    }
+                }
+                Ok::<_, std::io::Error>(buf)
+            };
+
+            let ((), out_res, err_res) = tokio::join!(write_stdin, read_stdout, read_stderr);
+            let (out_buf, overflowed) = out_res?;
+            if overflowed {
+                let _ = child.kill().await;
+                return Err(PluginError::ResponseTooLarge {
+                    plugin_id: plugin_id.clone(),
+                    max_bytes: MAX_PLUGIN_RESPONSE_BYTES,
+                });
+            }
+            let err_buf = err_res?;
+            let status = child.wait().await?;
+            Ok((status, out_buf, err_buf))
         };
 
-        let (status, out_buf, err_buf) = match tokio::time::timeout(self.timeout, wait_fut).await {
+        let (status, out_buf, err_buf) = match tokio::time::timeout(self.timeout, run_fut).await {
             Ok(res) => res?,
             Err(_) => {
-                let _ = child.kill().await;
                 return Err(PluginError::Timeout {
-                    plugin_id,
+                    plugin_id: self.plugin_id.clone(),
                     timeout_ms: self.timeout.as_millis() as u64,
                 });
             }
         };
 
-        if out_buf.len() > MAX_PLUGIN_RESPONSE_BYTES {
-            return Err(PluginError::ResponseTooLarge {
-                plugin_id: self.plugin_id.clone(),
-                max_bytes: MAX_PLUGIN_RESPONSE_BYTES,
-            });
-        }
         if !status.success() {
             return Err(PluginError::ProcessFailed {
                 plugin_id: self.plugin_id.clone(),
@@ -274,6 +311,13 @@ impl JsonRpcStdioPrPlugin {
                     "mismatched JSON-RPC envelope (jsonrpc={}, id={:?}, expected={req_id})",
                     rpc.jsonrpc, rpc.id
                 ),
+            });
+        }
+        // P2 #1: Reject malformed JSON-RPC envelopes carrying BOTH result and error!
+        if rpc.result.is_some() && rpc.error.is_some() {
+            return Err(PluginError::Protocol {
+                plugin_id: self.plugin_id.clone(),
+                reason: "JSON-RPC response must not contain both `result` and `error`".into(),
             });
         }
         if let Some(err) = rpc.error {
@@ -305,7 +349,13 @@ impl PrSensorPlugin for JsonRpcStdioPrPlugin {
     }
 
     async fn retarget_base(&self, req: &PrRetargetBaseRequest) -> PluginResult<()> {
-        let _: serde_json::Value = self.call("pr.retarget_base", req).await?;
+        let resp: PrRetargetBaseResponse = self.call("pr.retarget_base", req).await?;
+        if !resp.ok {
+            return Err(PluginError::Protocol {
+                plugin_id: self.plugin_id.clone(),
+                reason: "pr.retarget_base returned ok=false".into(),
+            });
+        }
         Ok(())
     }
 
@@ -316,66 +366,183 @@ impl PrSensorPlugin for JsonRpcStdioPrPlugin {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     #[tokio::test]
-    async fn json_rpc_stdio_plugin_roundtrip_and_error_handling() {
-        // Portable POSIX sh mock plugin speaking JSON-RPC 2.0 stdio!
-        let script = r#"
+    async fn json_rpc_stdio_plugin_validates_envelopes_timeouts_and_real_github_plugin_script() {
+        // 1. Reject envelope containing BOTH result and error + reject `ok: false` retarget!
+        let bad_script = r#"
 read line
 id=$(echo "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
 case "$line" in
   *'"method":"pr.poll"'*)
-    printf '{"jsonrpc":"2.0","id":%s,"result":{"events":[],"next_cursor_json":"{}","live_head_sha":"abc123","live_base_branch":"main","live_state":"approved","approved_and_green_for_head_and_base":true}}\n' "$id"
+    printf '{"jsonrpc":"2.0","id":%s,"result":{},"error":{"code":-1,"message":"both"}}\n' "$id"
     ;;
   *'"method":"pr.retarget_base"'*)
-    printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
-    ;;
-  *'"method":"pr.merge"'*)
-    printf '{"jsonrpc":"2.0","id":%s,"result":{"merged":true,"already_merged_externally":false,"merge_commit_sha":"deadbeef"}}\n' "$id"
-    ;;
-  *)
-    printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"method not found"}}\n' "$id"
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":false}}\n' "$id"
     ;;
 esac
 "#;
-        let plugin = JsonRpcStdioPrPlugin::new("mock-pr", "sh", vec!["-c".into(), script.into()]);
+        let bad_plugin =
+            JsonRpcStdioPrPlugin::new("bad-pr", "sh", vec!["-c".into(), bad_script.into()]);
+        assert!(matches!(
+            bad_plugin
+                .poll_pr(&PrPollRequest {
+                    change_id: "c".into(),
+                    repo_id: "r".into(),
+                    repo_path: "/tmp".into(),
+                    pr_number: 1,
+                    cursor_json: "{}".into(),
+                    config: serde_json::json!({}),
+                })
+                .await,
+            Err(PluginError::Protocol { .. })
+        ));
+        assert!(matches!(
+            bad_plugin
+                .retarget_base(&PrRetargetBaseRequest {
+                    repo_path: "/tmp".into(),
+                    pr_number: 1,
+                    new_base_branch: "main".into(),
+                    config: serde_json::json!({}),
+                })
+                .await,
+            Err(PluginError::Protocol { .. })
+        ));
 
-        let poll = plugin
+        // 2. Timeout applies even when plugin refuses to read stdin!
+        let stall_plugin =
+            JsonRpcStdioPrPlugin::new("stall", "sh", vec!["-c".into(), "sleep 5".into()])
+                .with_timeout(Duration::from_millis(80));
+        assert!(matches!(
+            stall_plugin
+                .retarget_base(&PrRetargetBaseRequest {
+                    repo_path: "/tmp".into(),
+                    pr_number: 1,
+                    new_base_branch: "main".into(),
+                    config: serde_json::json!({}),
+                })
+                .await,
+            Err(PluginError::Timeout { .. })
+        ));
+
+        // 3. Exercise the REAL shipped `plugins/factory-plugin-github/factory-plugin-github.mjs`
+        //    against a stubbed `gh` executable in PATH covering:
+        //    - MERGED PR with valid approval + checks -> approved_and_green_for_head_and_base = true (P0 #5!)
+        //    - Inline review comments with real path & line (P1 #11!)
+        //    - CANCELLED check NOT treated as green (P1 #11!)
+        //    - Bounded cursor (zero recursive `prev` growth across polls — P1 #11!)
+        //    - Pending/queued merge reported as `merged: false, pending: true` (P1 #12!)
+        let tmp =
+            std::env::temp_dir().join(format!("factory-gh-plugin-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let fake_gh = tmp.join("gh");
+        let gh_script = r#"#!/bin/sh
+case "$*" in
+  *"pr view 101"*)
+    printf '{"state":"MERGED","baseRefName":"main","headRefOid":"sha101","mergeCommit":{"oid":"merge101"},"mergedBy":{"login":"alice"},"reviewDecision":"APPROVED","reviews":[],"comments":[],"statusCheckRollup":[{"name":"ci","status":"COMPLETED","conclusion":"SUCCESS"}]}\n'
+    ;;
+  *"pr view 102"*)
+    printf '{"state":"OPEN","baseRefName":"main","headRefOid":"sha102","mergeCommit":null,"mergedBy":null,"reviewDecision":"APPROVED","reviews":[],"comments":[],"statusCheckRollup":[{"name":"ci","status":"COMPLETED","conclusion":"CANCELLED"}]}\n'
+    ;;
+  *"pr view 103"*)
+    printf '{"state":"OPEN","baseRefName":"main","headRefOid":"sha103","mergeCommit":null,"mergedBy":null,"reviewDecision":"APPROVED","reviews":[],"comments":[],"statusCheckRollup":[{"name":"ci","status":"COMPLETED","conclusion":"SUCCESS"}]}\n'
+    ;;
+  *"api repos/:owner/:repo/pulls/102/comments"*)
+    printf '[{"id":9001,"user":{"login":"bob"},"body":"Fix null check","path":"src/app.ts","line":17,"created_at":"2026-01-01T00:00:00Z"}]\n'
+    ;;
+  *"api repos/:owner/:repo/pulls/"*"/comments"*)
+    printf '[]\n'
+    ;;
+  *"pr edit 102 --base main"*)
+    exit 0
+    ;;
+  *"pr merge 103"*)
+    exit 0
+    ;;
+  *)
+    printf '[]\n'
+    ;;
+esac
+"#;
+        fs::write(&fake_gh, gh_script).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&fake_gh, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let plugin_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../plugins/factory-plugin-github/factory-plugin-github.mjs");
+        let path_env = format!(
+            "{}:{}",
+            tmp.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let wrapper = format!(
+            "PATH=\"{path_env}\" exec node \"{}\"",
+            plugin_path.display()
+        );
+        let gh_plugin = JsonRpcStdioPrPlugin::new("github-real", "sh", vec!["-c".into(), wrapper]);
+
+        // P0 #5: MERGED PR with approved + SUCCESS checks reports approved_and_green_for_head_and_base = true!
+        let p101 = gh_plugin
             .poll_pr(&PrPollRequest {
                 change_id: "ch-1".into(),
-                repo_id: "repo-1".into(),
-                repo_path: "/tmp".into(),
-                pr_number: 42,
+                repo_id: "r1".into(),
+                repo_path: tmp.to_string_lossy().into_owned(),
+                pr_number: 101,
                 cursor_json: "{}".into(),
                 config: serde_json::json!({}),
             })
             .await
             .unwrap();
-        assert_eq!(poll.live_head_sha.as_deref(), Some("abc123"));
-        assert!(poll.approved_and_green_for_head_and_base);
+        assert!(p101.approved_and_green_for_head_and_base);
+        assert!(
+            p101.events
+                .iter()
+                .any(|e| matches!(e, ExternalEvent::PrMerged { merged_into_branch, .. } if merged_into_branch == "main"))
+        );
+        assert!(!p101.next_cursor_json.contains("\"prev\""));
 
-        plugin
-            .retarget_base(&PrRetargetBaseRequest {
-                repo_path: "/tmp".into(),
-                pr_number: 42,
-                new_base_branch: "main".into(),
+        // P1 #11: CANCELLED check is NOT green + inline review comment includes real `path` & `line`!
+        let p102 = gh_plugin
+            .poll_pr(&PrPollRequest {
+                change_id: "ch-2".into(),
+                repo_id: "r1".into(),
+                repo_path: tmp.to_string_lossy().into_owned(),
+                pr_number: 102,
+                cursor_json: p101.next_cursor_json.clone(),
                 config: serde_json::json!({}),
             })
             .await
             .unwrap();
+        assert!(
+            !p102.approved_and_green_for_head_and_base,
+            "CANCELLED check MUST NOT be classified as green"
+        );
+        assert!(p102.events.iter().any(|e| matches!(
+            e,
+            ExternalEvent::PrReviewComment { path: Some(p), line: Some(17), .. } if p == "src/app.ts"
+        )));
+        assert!(p102.next_cursor_json.len() < 200);
 
-        let merged = plugin
+        // P1 #12: Queued/unconfirmed merge (still OPEN after `gh pr merge`) reports merged=false, pending=true!
+        let m103 = gh_plugin
             .merge_pr(&PrMergeRequest {
-                repo_path: "/tmp".into(),
-                pr_number: 42,
+                repo_path: tmp.to_string_lossy().into_owned(),
+                pr_number: 103,
                 merge_mode: MergeMode::Squash,
-                expected_head_sha: "abc123".into(),
+                expected_head_sha: "sha103".into(),
                 config: serde_json::json!({}),
             })
             .await
             .unwrap();
-        assert!(merged.merged);
-        assert_eq!(merged.merge_commit_sha.as_deref(), Some("deadbeef"));
+        assert!(!m103.merged);
+        assert!(m103.pending);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

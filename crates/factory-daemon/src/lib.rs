@@ -3176,23 +3176,60 @@ mod tests {
             // 1. Undeclared transition key -> 400 Bad Request before mutation!
             // 2. Valid transition on a genuine `kind: human` attempt -> 200 OK, atomic consumption,
             //    idempotent retry, and ZERO `.res.json` file written!
-            let wf_v2 = factory_engine::parse_and_validate_workflow_v2(
-                factory_engine::FEATURE_SDLC_V2_YAML,
-            )
-            .unwrap();
-            let signoff_spec =
-                factory_engine::find_stage_v2(&wf_v2, "plan_signoff", false).unwrap();
-            let (_hsd_att, hsd_gate) = factory_engine::open_human_stage_decision(
-                &state.store,
-                &started.run_id,
-                None,
-                signoff_spec,
-                Some(&started.attempt_id),
-                Some("test_signoff"),
-                vec![],
-                510,
-            )
-            .unwrap();
+            // Verify end-to-end production Workflow v2 (`feature-sdlc-v2`) execution:
+            // 1. Starting a v2 Run opens zero-harness `enqueue` HumanStageDecision gate (NO worker .res.json, NO Rex pane!)
+            let start_v2_resp = app
+                .clone()
+                .oneshot(
+                    Request::post("/api/requirements/start")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::to_string(&StartRequirementRequest {
+                                project_id: created.project.id.clone(),
+                                title: "RFC-004 Production V2 Run".into(),
+                                description: "Verify zero-harness enqueue -> discover -> discuss -> re_discover restart".into(),
+                                target_repo_ids: vec![created.repositories[0].id.clone()],
+                                workflow_yaml: Some(factory_engine::FEATURE_SDLC_V2_YAML.into()),
+                            })
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(start_v2_resp.status(), StatusCode::OK);
+            let start_v2_bytes = axum::body::to_bytes(start_v2_resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let started_v2: StartRequirementResponse =
+                serde_json::from_slice(&start_v2_bytes).unwrap();
+            assert_eq!(
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .list_runs()
+                    .unwrap()
+                    .into_iter()
+                    .find(|r| r.id == started_v2.run_id)
+                    .unwrap()
+                    .current_stage,
+                "enqueue"
+            );
+
+            let hsd_gate = state
+                .store
+                .lock()
+                .unwrap()
+                .list_gates(true)
+                .unwrap()
+                .into_iter()
+                .find(|g| {
+                    g.run_id == started_v2.run_id && g.gate_type == GateType::HumanStageDecision
+                })
+                .expect("zero-harness enqueue HumanStageDecision gate must be open");
+
+            // 2. Reject undeclared transition key (400 Bad Request)
             let bad_hsd_resp = app
                 .clone()
                 .oneshot(
@@ -3207,24 +3244,37 @@ mod tests {
                 .unwrap();
             assert_eq!(bad_hsd_resp.status(), StatusCode::BAD_REQUEST);
 
+            // 3. Resolving `enqueue` with `{"transition":"start"}` atomically transitions AND launches `discover`!
             let ok_hsd_resp = app
                 .clone()
                 .oneshot(
                     Request::post(format!("/api/gates/{}/resolve", hsd_gate.id))
                         .header("content-type", "application/json")
-                        .body(Body::from(r#"{"response":{"transition":"approve"}}"#))
+                        .body(Body::from(r#"{"response":{"transition":"start"}}"#))
                         .unwrap(),
                 )
                 .await
                 .unwrap();
             assert_eq!(ok_hsd_resp.status(), StatusCode::OK);
+            assert!(
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .list_stage_attempts(Some(&started_v2.run_id))
+                    .unwrap()
+                    .iter()
+                    .any(|a| a.stage_id == "discover"),
+                "resolving zero-harness HumanStageDecision MUST atomically dispatch successor `discover`!"
+            );
+
             // Idempotent retry on already-consumed HumanStageDecision returns 200 OK!
             let retry_hsd_resp = app
                 .clone()
                 .oneshot(
                     Request::post(format!("/api/gates/{}/resolve", hsd_gate.id))
                         .header("content-type", "application/json")
-                        .body(Body::from(r#"{"response":{"transition":"approve"}}"#))
+                        .body(Body::from(r#"{"response":{"transition":"start"}}"#))
                         .unwrap(),
                 )
                 .await
@@ -3233,6 +3283,70 @@ mod tests {
             assert!(
                 !gates_dir.join(format!("{}.res.json", hsd_gate.id)).exists(),
                 "HumanStageDecision MUST NEVER write a worker .res.json file"
+            );
+
+            // 4. Acceptance Check #3 (Real Daemon Startup Reconciliation):
+            //    Persist completed `discuss` attempt with `outcome_transition = "re_discover"`, then
+            //    invoke `watcher::run_startup_reconciliation` -> MUST advance to `discover` attempt #2!
+            let discuss_att_id = "att-v2-discuss-reconcile";
+            let rec_now = chrono::Utc::now().timestamp_millis();
+            {
+                let s = state.store.lock().unwrap();
+                s.upsert_stage_attempt(&StageAttempt {
+                    id: discuss_att_id.into(),
+                    run_id: started_v2.run_id.clone(),
+                    change_id: None,
+                    stage_id: "discuss".into(),
+                    stage_kind: StageKind::Harness,
+                    board_column: SemanticBoardColumn::Discover,
+                    stage_label: Some("Architecture Discussion".into()),
+                    attempt_no: 1,
+                    parent_attempt_id: None,
+                    transition_reason: Some("pass".into()),
+                    node_id: Some(NodeId::local()),
+                    persona_id: Some("staff-architect".into()),
+                    mux_handle: None,
+                    last_event_offset: 0,
+                    status: StageAttemptStatus::Running,
+                    verdict: None,
+                    outcome_transition: None,
+                    started_at_ms: rec_now,
+                    ended_at_ms: None,
+                })
+                .unwrap();
+                s.ingest_stage_events_with_transition(
+                    &started_v2.run_id,
+                    discuss_att_id,
+                    0,
+                    32,
+                    &[HarnessEvent::StageCompleted {
+                        verdict: StageVerdict::Pass,
+                        transition: Some("re_discover".into()),
+                        summary: "need deeper scan".into(),
+                        ts_ms: rec_now + 1,
+                    }],
+                    Some(factory_store::EventLifecycleTransition {
+                        attempt_status: StageAttemptStatus::Succeeded,
+                        verdict: Some(StageVerdict::Pass),
+                        outcome_transition: Some("re_discover".into()),
+                        ended_at_ms: Some(rec_now + 1),
+                        run_status: RunStatus::Running,
+                        updated_at_ms: rec_now + 1,
+                    }),
+                )
+                .unwrap();
+            }
+            crate::watcher::run_startup_reconciliation(&state).await;
+            assert!(
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .list_stage_attempts(Some(&started_v2.run_id))
+                    .unwrap()
+                    .iter()
+                    .any(|a| a.stage_id == "discover" && a.attempt_no == 2),
+                "real daemon startup reconciliation MUST resume durable `re_discover` into `discover` attempt #2!"
             );
 
             // Verify GET /api/workflows serves all 5 built-in Workflow v2 playbooks & 8 built-in personas!

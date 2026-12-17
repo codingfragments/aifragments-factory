@@ -616,9 +616,12 @@ async fn post_resolve_gate(
                     .lock()
                     .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
                 store.resolve_gate(&gate_id, &req.response, now_ms)?;
-                if !state.demo_mode {
-                    let _ = store.consume_human_stage_decision_atomic(&run_id, &gate_id, now_ms)?;
-                }
+            }
+            if !state.demo_mode {
+                let _ = state
+                    .engine
+                    .advance_after_human_stage_decision(&state.store, &run_id, &gate_id)
+                    .await?;
             }
         } else if !state.demo_mode {
             // P0 #3: Validate boolean `approved` AND acquire per-run lock BEFORE persisting!

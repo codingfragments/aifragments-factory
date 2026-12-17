@@ -1,18 +1,20 @@
 //! Squash-safe Stacked PR & Rebase-on-Main Restacker + Untruncated Hash-Pinned Conflict Inputs
 //! (RFC-004 §7.2 & Acceptance Check #5).
 //!
-//! Guarantees:
-//! - Checks `PausedForTakeover` immediately BEFORE `git rebase`, `git push`, and `pr.retarget_base`.
-//! - Persists `pre_push_remote_sha` + `pending_push_head_sha` + `RestackState::RebasedPendingPush`
-//!   BEFORE executing `git push --force-with-lease=<branch>:<pre_push_remote_sha>`!
-//! - On restart recovery of `RebasedPendingPush`, fetches actual remote SHA and compares against
-//!   BOTH `pre_push_remote_sha` and `pending_push_head_sha` (zero failed lease retry if push landed!).
-//! - Preserves each descendant's old `branch_point_sha` untouched until that descendant itself rebases!
-//! - Materializes full, untruncated, SHA-256-pinned conflict diff inputs under `<stage_dir>/inputs/`
-//!   (never truncated by 16 KiB Task memory caps) and fails closed if any required input is missing or tampered!
+//! Hardened guarantees:
+//! - Verifies observed remote head against recorded expected head BEFORE rebasing (never overwrites
+//!   unexpected human pushes — P0 #6).
+//! - Pushes the EXACT persisted `pending_push_head_sha` to `refs/heads/<branch>` under
+//!   `--force-with-lease=refs/heads/<branch>:<pre_push_remote_sha>` (P0 #6).
+//! - Preserves `RebasedPendingPush` & `PushedPendingRetarget` checkpoints across `PausedForTakeover`,
+//!   and re-checks takeover immediately before `git rebase`, `git push`, and `pr.retarget_base` (P1 #7).
+//! - Fails closed on git diff extraction errors, preserves raw bytes without lossy UTF-8 decoding,
+//!   pins `manifest_sha256` independently of the adjacent manifest file, and materializes `resolved.diff`
+//!   for `merge-verifier` (P1 #13).
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::process::Command as StdCommand;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -29,33 +31,38 @@ const GIT_CMD_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactInputManifest {
-    pub files: BTreeMap<String, String>, // filename -> 64-hex sha256
+    pub files: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedArtifactInputs {
+    pub manifest: ArtifactInputManifest,
+    /// Independently pinned SHA-256 of the serialized `manifest.json` bytes (P1 #13).
+    pub manifest_sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RestackOutcome {
-    /// Human Takeover Lease active -> deferred cleanly with `RestackState::Pending`.
     DeferredForTakeover,
-    /// Cleanly rebased, pushed with explicit expected-SHA lease, and base-retargeted!
-    Completed { new_head_sha: String },
-    /// Rebase hit a merge conflict -> aborted clean working tree, wrote full hash-pinned
-    /// `artifact_inputs` (`conflict-report.md`, `original.diff`, `parent-merge.diff`), ready for
-    /// `conflict_resolve -> merge_verify -> test_review -> pr_signoff -> push_pr` (or `human_gate`).
+    Completed {
+        new_head_sha: String,
+    },
     ConflictDetected {
         conflicting_files: Vec<String>,
-        inputs_manifest: ArtifactInputManifest,
+        pinned_inputs: PinnedArtifactInputs,
     },
-    /// Unexpected external remote push diverged from both `pre_push_remote_sha` and `pending_push_head_sha`.
-    EscalatedRemoteDivergence { actual_remote_sha: String },
+    EscalatedRemoteDivergence {
+        actual_remote_sha: String,
+    },
 }
 
 /// Materialize immutable, SHA-256-verified full diff artifacts under `<stage_dir>/inputs/`
-/// (supports arbitrary diff sizes well beyond 16 KiB Task memory caps — RFC-004 §4.2 & §7.2).
+/// and return the independently pinned `manifest_sha256` (RFC-004 §4.2 & P1 #13).
 pub async fn write_verified_artifact_inputs(
     transport: &dyn NodeTransport,
     stage_dir: &Path,
     files: &[(&str, &[u8])],
-) -> EngineResult<ArtifactInputManifest> {
+) -> EngineResult<PinnedArtifactInputs> {
     let inputs_dir = stage_dir.join("inputs");
     transport.ensure_dir(&inputs_dir).await?;
 
@@ -82,17 +89,59 @@ pub async fn write_verified_artifact_inputs(
     }
 
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+    let manifest_sha256 = sha256_hex(&manifest_bytes);
     transport
         .write_file_atomic(&inputs_dir.join("manifest.json"), &manifest_bytes)
         .await?;
-    Ok(manifest)
+    Ok(PinnedArtifactInputs {
+        manifest,
+        manifest_sha256,
+    })
 }
 
-/// Fail-closed verification that every required `artifact_input` exists under `<stage_dir>/inputs/`
-/// and matches its recorded SHA-256 digest in `manifest.json` (RFC-004 §4.2 & P1-5).
+/// Materialize `resolved.diff` alongside existing conflict inputs (`conflict-report.md`, `original.diff`,
+/// `parent-merge.diff`) after `conflict_resolve` finishes so `merge-verifier` receives the complete,
+/// hash-pinned 4-file set (P1 #13).
+pub async fn materialize_resolved_diff_for_merge_verifier(
+    transport: &dyn NodeTransport,
+    worktree_path: &Path,
+    new_base_ref: &str,
+    prior_conflict_stage_dir: &Path,
+    prior_manifest_sha256: &str,
+    verifier_stage_dir: &Path,
+) -> EngineResult<PinnedArtifactInputs> {
+    let prior = verify_required_artifact_inputs(
+        transport,
+        prior_conflict_stage_dir,
+        prior_manifest_sha256,
+        &[
+            "conflict-report.md".into(),
+            "original.diff".into(),
+            "parent-merge.diff".into(),
+        ],
+    )
+    .await?;
+    let resolved_diff =
+        run_git_raw_bytes(worktree_path, &["diff", &format!("{new_base_ref}..HEAD")])?;
+    write_verified_artifact_inputs(
+        transport,
+        verifier_stage_dir,
+        &[
+            ("conflict-report.md", &prior["conflict-report.md"]),
+            ("original.diff", &prior["original.diff"]),
+            ("parent-merge.diff", &prior["parent-merge.diff"]),
+            ("resolved.diff", &resolved_diff),
+        ],
+    )
+    .await
+}
+
+/// Fail-closed verification that `manifest.json` matches the caller-pinned `expected_manifest_sha256`
+/// AND every required `artifact_input` exists under `<stage_dir>/inputs/` matching its digest (P1 #13).
 pub async fn verify_required_artifact_inputs(
     transport: &dyn NodeTransport,
     stage_dir: &Path,
+    expected_manifest_sha256: &str,
     required_names: &[String],
 ) -> EngineResult<BTreeMap<String, Vec<u8>>> {
     let inputs_dir = stage_dir.join("inputs");
@@ -106,6 +155,18 @@ pub async fn verify_required_artifact_inputs(
                 .to_string_lossy()
                 .into_owned(),
             reason: "missing artifact_inputs manifest.json".into(),
+        });
+    }
+    let actual_manifest_sha = sha256_hex(&manifest_raw);
+    if actual_manifest_sha != expected_manifest_sha256 {
+        return Err(EngineError::BundleIntegrityConflict {
+            path: inputs_dir
+                .join("manifest.json")
+                .to_string_lossy()
+                .into_owned(),
+            reason: format!(
+                "manifest.json digest mismatch (expected `{expected_manifest_sha256}`, actual `{actual_manifest_sha}`)"
+            ),
         });
     }
     let manifest: ArtifactInputManifest = serde_json::from_slice(&manifest_raw)?;
@@ -140,10 +201,7 @@ pub async fn verify_required_artifact_inputs(
     Ok(verified)
 }
 
-/// Execute or crash-recover a squash-safe stacked restack for one `ChangeRepoPr` (RFC-004 §7.2):
-/// - `new_base_branch`: target PR base branch (e.g., `"main"` or parent branch after middle restack).
-/// - `new_base_ref`: exact git ref/SHA to rebase `--onto` (e.g., `"origin/main"` or `<new_parent_sha>`).
-/// - `conflict_stage_dir`: optional directory where full untruncated conflict inputs are materialized.
+/// Execute or crash-recover a squash-safe stacked restack for one `ChangeRepoPr` (P0 #6, P1 #7, P1 #13).
 #[allow(clippy::too_many_arguments)]
 pub async fn restack_change_repo_pr(
     store: &Mutex<FactoryStore>,
@@ -159,42 +217,53 @@ pub async fn restack_change_repo_pr(
 ) -> EngineResult<RestackOutcome> {
     let (change, mut pr_row, worktree_path) =
         load_restack_context(store, run_id, change_id, repo_id)?;
+    let wt = Path::new(&worktree_path);
 
-    // Per-operation takeover check #1 (before rebase):
+    // P1 #7: Preserve recovery checkpoints (`RebasedPendingPush`, `PushedPendingRetarget`) while paused!
     if is_takeover_active(store, run_id, change_id)? {
-        pr_row.restack_state = RestackState::Pending;
-        pr_row.updated_at_ms = now_ms;
-        persist_pr(store, &pr_row)?;
+        if pr_row.restack_state == RestackState::Idle {
+            pr_row.restack_state = RestackState::Pending;
+            pr_row.updated_at_ms = now_ms;
+            persist_pr(store, &pr_row)?;
+        }
         return Ok(RestackOutcome::DeferredForTakeover);
     }
 
-    let wt = Path::new(&worktree_path);
-
-    // --- Recovery Path A: Crash happened between `git push` and SQLite update (`RebasedPendingPush`) ---
+    // --- Recovery Path A: `RebasedPendingPush` ---
     if pr_row.restack_state == RestackState::RebasedPendingPush {
         let actual_remote = fetch_remote_branch_sha(transport, wt, &pr_row.branch).await?;
         let pre_push = pr_row.pre_push_remote_sha.clone().unwrap_or_default();
         let pending_head = pr_row.pending_push_head_sha.clone().unwrap_or_default();
+        if pending_head.is_empty() {
+            escalate_change_and_run(store, run_id, change_id, now_ms)?;
+            return Ok(RestackOutcome::EscalatedRemoteDivergence {
+                actual_remote_sha: actual_remote.unwrap_or_else(|| "<missing>".into()),
+            });
+        }
 
-        if actual_remote.as_deref() == Some(pending_head.as_str()) && !pending_head.is_empty() {
-            // Remote ALREADY accepted our push before crash -> advance directly to PushedPendingRetarget!
+        if actual_remote.as_deref() == Some(pending_head.as_str()) {
+            // Push ALREADY landed before crash -> advance directly to PushedPendingRetarget!
             pr_row.remote_head_sha = Some(pending_head.clone());
             pr_row.expected_head_sha = Some(pending_head);
             pr_row.restack_state = RestackState::PushedPendingRetarget;
             pr_row.updated_at_ms = now_ms;
             persist_pr(store, &pr_row)?;
-        } else if actual_remote.as_deref() == Some(pre_push.as_str()) || actual_remote.is_none() {
-            // Push never landed -> re-check takeover, then retry explicit force-with-lease!
+        } else if (!pre_push.is_empty() && actual_remote.as_deref() == Some(pre_push.as_str()))
+            || (pre_push.is_empty() && actual_remote.is_none())
+        {
+            // Push never landed -> re-check takeover, then push the EXACT persisted `pending_head` SHA!
             if is_takeover_active(store, run_id, change_id)? {
                 return Ok(RestackOutcome::DeferredForTakeover);
             }
-            git_push_expected_lease(transport, wt, &pr_row.branch, &pre_push).await?;
+            git_push_exact_sha_with_lease(transport, wt, &pending_head, &pr_row.branch, &pre_push)
+                .await?;
             pr_row.remote_head_sha = Some(pending_head.clone());
             pr_row.expected_head_sha = Some(pending_head);
             pr_row.restack_state = RestackState::PushedPendingRetarget;
             pr_row.updated_at_ms = now_ms;
             persist_pr(store, &pr_row)?;
         } else {
+            // Unexpected remote commit OR unexpectedly deleted remote branch -> escalate!
             let actual = actual_remote.unwrap_or_else(|| "<missing>".into());
             escalate_change_and_run(store, run_id, change_id, now_ms)?;
             return Ok(RestackOutcome::EscalatedRemoteDivergence {
@@ -203,7 +272,7 @@ pub async fn restack_change_repo_pr(
         }
     }
 
-    // --- Recovery Path B: Crash happened between `git push` and `pr.retarget_base` (`PushedPendingRetarget`) ---
+    // --- Recovery Path B: `PushedPendingRetarget` ---
     if pr_row.restack_state == RestackState::PushedPendingRetarget {
         if is_takeover_active(store, run_id, change_id)? {
             return Ok(RestackOutcome::DeferredForTakeover);
@@ -220,7 +289,6 @@ pub async fn restack_change_repo_pr(
         }
         let new_base_oid = git_rev_parse(transport, wt, new_base_ref).await?;
         pr_row.base_branch = new_base_branch.to_string();
-        // Update THIS child's `branch_point_sha` ONLY after its own rebase+push+retarget succeeded!
         pr_row.branch_point_sha = Some(new_base_oid);
         pr_row.pre_push_remote_sha = None;
         pr_row.pending_push_head_sha = None;
@@ -232,33 +300,45 @@ pub async fn restack_change_repo_pr(
         });
     }
 
-    // --- Fresh Restack Path: Squash-safe `git rebase --onto <new_base_ref> <branch_point_sha> <branch>` ---
+    // --- Fresh Restack Path ---
     let old_branch_point = pr_row.branch_point_sha.clone().ok_or_else(|| {
         EngineError::InvalidState(format!(
             "change_repo_pr `{}` missing immutable branch_point_sha for stacked restack",
             pr_row.id
         ))
     })?;
-    let pre_push_remote = fetch_remote_branch_sha(transport, wt, &pr_row.branch)
-        .await?
-        .or_else(|| pr_row.remote_head_sha.clone())
-        .or_else(|| pr_row.expected_head_sha.clone())
-        .unwrap_or_default();
 
-    // Capture full untruncated original diff & parent merge diff BEFORE rebasing (for merge-verifier!)
-    let original_diff = git_output_bytes(
-        transport,
-        wt,
-        &["diff", &format!("{old_branch_point}..HEAD")],
-    )
-    .await?;
-    let parent_merge_diff = git_output_bytes(
-        transport,
+    // P0 #6: Verify observed remote head matches our recorded expected/remote head BEFORE rebasing!
+    // If a human pushed an unexpected commit to the remote branch, refuse to rebase or overwrite!
+    let expected_remote = pr_row
+        .remote_head_sha
+        .clone()
+        .or_else(|| pr_row.expected_head_sha.clone());
+    let actual_remote = fetch_remote_branch_sha(transport, wt, &pr_row.branch).await?;
+    if let Some(ref exp) = expected_remote
+        && actual_remote.as_deref() != Some(exp.as_str())
+    {
+        escalate_change_and_run(store, run_id, change_id, now_ms)?;
+        return Ok(RestackOutcome::EscalatedRemoteDivergence {
+            actual_remote_sha: actual_remote.unwrap_or_else(|| "<missing>".into()),
+        });
+    }
+    let pre_push_remote = expected_remote.unwrap_or_default();
+
+    // P1 #13: Capture exact raw bytes (fail-closed on extraction errors!) BEFORE rebasing!
+    let original_diff = run_git_raw_bytes(wt, &["diff", &format!("{old_branch_point}..HEAD")])?;
+    let parent_merge_diff = run_git_raw_bytes(
         wt,
         &["diff", &format!("{old_branch_point}..{new_base_ref}")],
-    )
-    .await
-    .unwrap_or_default();
+    )?;
+
+    // P1 #7: Re-check takeover IMMEDIATELY before mutating `git rebase`!
+    if is_takeover_active(store, run_id, change_id)? {
+        pr_row.restack_state = RestackState::Pending;
+        pr_row.updated_at_ms = now_ms;
+        persist_pr(store, &pr_row)?;
+        return Ok(RestackOutcome::DeferredForTakeover);
+    }
 
     let rebase_out = transport
         .exec(
@@ -288,6 +368,22 @@ pub async fn restack_change_repo_pr(
                 GIT_CMD_TIMEOUT,
             )
             .await?;
+        if conflicting_raw.exit_code != 0 {
+            let _ = transport
+                .exec(
+                    &["git".into(), "rebase".into(), "--abort".into()],
+                    Some(wt),
+                    GIT_CMD_TIMEOUT,
+                )
+                .await;
+            return Err(EngineError::GitFailed {
+                repo: worktree_path,
+                message: format!(
+                    "failed extracting conflict file list: {}",
+                    conflicting_raw.stderr.trim()
+                ),
+            });
+        }
         let conflicting_files: Vec<String> = conflicting_raw
             .stdout
             .lines()
@@ -296,12 +392,19 @@ pub async fn restack_change_repo_pr(
             .map(str::to_string)
             .collect();
 
-        // Capture full conflict report before aborting rebase cleanly!
-        let conflict_markers = git_output_bytes(transport, wt, &["diff"])
-            .await
-            .unwrap_or_default();
-        let report_md = format!(
-            "# Rebase Conflict Report\n\n- Change: `{}` (`{}`)\n- Branch: `{}`\n- Old branch point: `{old_branch_point}`\n- Target base: `{new_base_ref}` (`{new_base_branch}`)\n- Conflicting files:\n{}\n\n```diff\n{}\n```\n",
+        // Fail closed on conflict diff extraction (P1 #13)
+        let conflict_markers = run_git_raw_bytes(wt, &["diff"]);
+        let _ = transport
+            .exec(
+                &["git".into(), "rebase".into(), "--abort".into()],
+                Some(wt),
+                GIT_CMD_TIMEOUT,
+            )
+            .await;
+        let conflict_markers = conflict_markers?;
+
+        let mut report_bytes = format!(
+            "# Rebase Conflict Report\n\n- Change: `{}` (`{}`)\n- Branch: `{}`\n- Old branch point: `{old_branch_point}`\n- Target base: `{new_base_ref}` (`{new_base_branch}`)\n- Conflicting files:\n{}\n\n```diff\n",
             change.slug,
             change.id,
             pr_row.branch,
@@ -310,42 +413,39 @@ pub async fn restack_change_repo_pr(
                 .map(|f| format!("  - `{f}`"))
                 .collect::<Vec<_>>()
                 .join("\n"),
-            String::from_utf8_lossy(&conflict_markers)
-        );
-        let _ = transport
-            .exec(
-                &["git".into(), "rebase".into(), "--abort".into()],
-                Some(wt),
-                GIT_CMD_TIMEOUT,
-            )
-            .await;
+        )
+        .into_bytes();
+        report_bytes.extend_from_slice(&conflict_markers);
+        report_bytes.extend_from_slice(b"\n```\n");
 
-        let manifest = if let Some(stage_dir) = conflict_stage_dir {
+        let pinned_inputs = if let Some(stage_dir) = conflict_stage_dir {
             write_verified_artifact_inputs(
                 transport,
                 stage_dir,
                 &[
-                    ("conflict-report.md", report_md.as_bytes()),
+                    ("conflict-report.md", &report_bytes),
                     ("original.diff", &original_diff),
                     ("parent-merge.diff", &parent_merge_diff),
                 ],
             )
             .await?
         } else {
-            ArtifactInputManifest {
-                files: BTreeMap::new(),
+            PinnedArtifactInputs {
+                manifest: ArtifactInputManifest {
+                    files: BTreeMap::new(),
+                },
+                manifest_sha256: sha256_hex(b"{}"),
             }
         };
 
         pr_row.restack_state = RestackState::Conflict;
         pr_row.updated_at_ms = now_ms;
         persist_pr(store, &pr_row)?;
-        // Suspend any pending ExternalWait on this Change!
         invalidate_pending_waits_for_change(store, run_id, change_id, now_ms)?;
 
         return Ok(RestackOutcome::ConflictDetected {
             conflicting_files,
-            inputs_manifest: manifest,
+            pinned_inputs,
         });
     }
 
@@ -357,11 +457,18 @@ pub async fn restack_change_repo_pr(
     pr_row.updated_at_ms = now_ms;
     persist_pr(store, &pr_row)?;
 
-    // Per-operation takeover check #2 (immediately before `git push --force-with-lease`):
+    // Per-operation takeover check immediately before `git push`:
     if is_takeover_active(store, run_id, change_id)? {
         return Ok(RestackOutcome::DeferredForTakeover);
     }
-    git_push_expected_lease(transport, wt, &pr_row.branch, &pre_push_remote).await?;
+    git_push_exact_sha_with_lease(
+        transport,
+        wt,
+        &new_local_head,
+        &pr_row.branch,
+        &pre_push_remote,
+    )
+    .await?;
 
     pr_row.remote_head_sha = Some(new_local_head.clone());
     pr_row.expected_head_sha = Some(new_local_head.clone());
@@ -369,7 +476,7 @@ pub async fn restack_change_repo_pr(
     pr_row.updated_at_ms = now_ms;
     persist_pr(store, &pr_row)?;
 
-    // Per-operation takeover check #3 (immediately before `pr.retarget_base`):
+    // Per-operation takeover check immediately before `pr.retarget_base`:
     if is_takeover_active(store, run_id, change_id)? {
         return Ok(RestackOutcome::DeferredForTakeover);
     }
@@ -547,9 +654,12 @@ async fn fetch_remote_branch_sha(
     Ok(sha)
 }
 
-async fn git_push_expected_lease(
+/// Push the EXACT persisted commit SHA (`exact_head_sha`) to `refs/heads/<branch>` guarded by
+/// `--force-with-lease=refs/heads/<branch>:<expected_remote_sha>` (P0 #6).
+async fn git_push_exact_sha_with_lease(
     transport: &dyn NodeTransport,
     cwd: &Path,
+    exact_head_sha: &str,
     branch: &str,
     expected_remote_sha: &str,
 ) -> EngineResult<()> {
@@ -558,6 +668,7 @@ async fn git_push_expected_lease(
     } else {
         format!("--force-with-lease=refs/heads/{branch}:{expected_remote_sha}")
     };
+    let refspec = format!("{exact_head_sha}:refs/heads/{branch}");
     let out = transport
         .exec(
             &[
@@ -565,7 +676,7 @@ async fn git_push_expected_lease(
                 "push".into(),
                 lease_arg,
                 "origin".into(),
-                branch.into(),
+                refspec,
             ],
             Some(cwd),
             GIT_CMD_TIMEOUT,
@@ -601,19 +712,22 @@ async fn git_rev_parse(
     Ok(out.stdout.trim().to_string())
 }
 
-async fn git_output_bytes(
-    transport: &dyn NodeTransport,
-    cwd: &Path,
-    args: &[&str],
-) -> EngineResult<Vec<u8>> {
-    let mut cmd = vec!["git".to_string()];
-    cmd.extend(args.iter().map(|s| (*s).to_string()));
-    let out = transport.exec(&cmd, Some(cwd), GIT_CMD_TIMEOUT).await?;
-    if out.exit_code != 0 {
+/// Execute a read-only git diff preserving exact raw bytes (no lossy UTF-8 conversion!) and
+/// failing closed on non-zero exit status (P1 #13).
+fn run_git_raw_bytes(cwd: &Path, args: &[&str]) -> EngineResult<Vec<u8>> {
+    let out = StdCommand::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()?;
+    if !out.status.success() {
         return Err(EngineError::GitFailed {
             repo: cwd.to_string_lossy().into_owned(),
-            message: format!("git {:?} failed: {}", args, out.stderr.trim()),
+            message: format!(
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
         });
     }
-    Ok(out.stdout.into_bytes())
+    Ok(out.stdout)
 }

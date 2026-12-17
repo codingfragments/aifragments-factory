@@ -1,5 +1,6 @@
 //! Workflow v2 Runtime Helpers:
-//! - Zero-harness `kind: human` stage creation & transactional `HumanStageDecision` consumer (RFC-004 §3.4)
+//! - Atomic zero-harness `kind: human` stage + `HumanStageDecision` creation (`open_human_stage_and_gate_atomic`)
+//! - Atomic zero-harness `kind: wait` stage + `ExternalWait` creation (`open_wait_stage_and_external_wait_atomic`)
 //! - Durable named `outcome_transition` resolution & `(run_id, change_id, stage_id)` cycle-cap checking (RFC-004 §4.1–4.2).
 
 use std::sync::Mutex;
@@ -20,8 +21,8 @@ pub enum V2TransitionTarget {
     NeedsIntervention { reason: String },
 }
 
-/// Open a zero-harness `kind: human` stage attempt (`node_id: None`, `persona_id: None`) and its
-/// coordinator-only `GateType::HumanStageDecision` gate (RFC-004 §3.4).
+/// Atomically open a zero-harness `kind: human` stage attempt (`node_id: None`, `persona_id: None`)
+/// AND its coordinator-only `GateType::HumanStageDecision` gate in ONE SQLite transaction (P0 #3).
 #[allow(clippy::too_many_arguments)]
 pub fn open_human_stage_decision(
     store: &Mutex<FactoryStore>,
@@ -42,9 +43,33 @@ pub fn open_human_stage_decision(
     let s = store
         .lock()
         .map_err(|_| EngineError::InvalidState("store mutex poisoned".into()))?;
-
     let prior = s.list_stage_attempts(Some(run_id))?;
-    let next_attempt_no = prior
+    let (attempt, gate) = build_human_stage_and_gate(
+        &prior,
+        run_id,
+        change_id,
+        stage,
+        parent_attempt_id,
+        transition_reason,
+        artifact_ids,
+        now_ms,
+    );
+    s.open_human_stage_and_gate_atomic(&attempt, &gate, now_ms)?;
+    Ok((attempt, gate))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_human_stage_and_gate(
+    prior_attempts: &[StageAttempt],
+    run_id: &str,
+    change_id: Option<&str>,
+    stage: &WorkflowStageSpecV2,
+    parent_attempt_id: Option<&str>,
+    transition_reason: Option<&str>,
+    artifact_ids: Vec<String>,
+    now_ms: i64,
+) -> (StageAttempt, GateRecord) {
+    let next_attempt_no = prior_attempts
         .iter()
         .filter(|a| a.stage_id == stage.id && a.change_id.as_deref() == change_id)
         .map(|a| a.attempt_no)
@@ -73,7 +98,6 @@ pub fn open_human_stage_decision(
         started_at_ms: now_ms,
         ended_at_ms: None,
     };
-    s.upsert_stage_attempt(&attempt)?;
 
     let transitions: Vec<String> = stage.transitions.keys().cloned().collect();
     let gate = GateRecord {
@@ -94,8 +118,68 @@ pub fn open_human_stage_decision(
         created_at_ms: now_ms,
         resolved_at_ms: None,
     };
-    s.register_gate_and_transition(&gate, now_ms)?;
-    Ok((attempt, gate))
+    (attempt, gate)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_wait_stage_and_external_wait(
+    prior_attempts: &[StageAttempt],
+    run_id: &str,
+    change_id: Option<&str>,
+    stage: &WorkflowStageSpecV2,
+    parent_attempt_id: Option<&str>,
+    transition_reason: Option<&str>,
+    now_ms: i64,
+) -> EngineResult<(StageAttempt, ExternalWait)> {
+    let next_attempt_no = prior_attempts
+        .iter()
+        .filter(|a| a.stage_id == stage.id && a.change_id.as_deref() == change_id)
+        .map(|a| a.attempt_no)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+
+    let attempt = StageAttempt {
+        id: format!("att-{}", Uuid::new_v4().simple()),
+        run_id: run_id.to_string(),
+        change_id: change_id.map(str::to_string),
+        stage_id: stage.id.clone(),
+        stage_kind: StageKind::Wait,
+        board_column: stage.board_column,
+        stage_label: stage.label.clone().or_else(|| Some(stage.id.clone())),
+        attempt_no: next_attempt_no,
+        parent_attempt_id: parent_attempt_id.map(str::to_string),
+        transition_reason: transition_reason.map(str::to_string),
+        node_id: None,
+        persona_id: None,
+        mux_handle: None,
+        last_event_offset: 0,
+        status: StageAttemptStatus::WaitingForExternal,
+        verdict: None,
+        outcome_transition: None,
+        started_at_ms: now_ms,
+        ended_at_ms: None,
+    };
+
+    let (plugin_id, cfg_json) = match &stage.sensor {
+        Some(sensor) => (
+            sensor.plugin.clone(),
+            serde_json::to_string(&sensor.config)?,
+        ),
+        None => ("pr-sensor".into(), "{}".into()),
+    };
+    let wait = ExternalWait {
+        id: format!("wait-{}", Uuid::new_v4().simple()),
+        run_id: run_id.to_string(),
+        attempt_id: attempt.id.clone(),
+        plugin_id,
+        status: ExternalWaitStatus::Pending,
+        sensor_config_json: cfg_json,
+        created_at_ms: now_ms,
+        resolved_at_ms: None,
+        consumed_at_ms: None,
+    };
+    Ok((attempt, wait))
 }
 
 /// Resolve the next v2 transition target for a completed stage attempt using its durable
@@ -120,18 +204,33 @@ pub fn resolve_attempt_v2_transition_target(
             id: attempt_id.to_string(),
         })?;
 
-    // Look up stage spec in outer scope or inside `change_loop`
-    let stage = find_stage_v2(workflow, &attempt.stage_id, attempt.change_id.is_some())?;
+    resolve_transition_target_from_key(
+        workflow,
+        &all_attempts,
+        &attempt.stage_id,
+        attempt.change_id.as_deref(),
+        attempt.outcome_transition.as_deref(),
+        attempt.verdict,
+    )
+}
 
-    // Prefer durable `outcome_transition` verbatim; fall back to legacy `verdict` ONLY when NULL!
-    let transition_key = if let Some(ref key) = attempt.outcome_transition {
-        key.clone()
-    } else if let Some(v) = attempt.verdict {
+pub fn resolve_transition_target_from_key(
+    workflow: &WorkflowSpecV2,
+    all_attempts: &[StageAttempt],
+    stage_id: &str,
+    change_id: Option<&str>,
+    explicit_outcome: Option<&str>,
+    verdict: Option<StageVerdict>,
+) -> EngineResult<V2TransitionTarget> {
+    let stage = find_stage_v2(workflow, stage_id, change_id.is_some())?;
+    let transition_key = if let Some(key) = explicit_outcome {
+        key.to_string()
+    } else if let Some(v) = verdict {
         HarnessEvent::resolve_stage_transition(v, None)
             .map_err(|e| EngineError::InvalidState(e.to_string()))?
     } else {
         return Err(EngineError::InvalidState(format!(
-            "attempt `{attempt_id}` has neither outcome_transition nor verdict"
+            "stage `{stage_id}` has neither outcome_transition nor verdict"
         )));
     };
 
@@ -159,11 +258,10 @@ pub fn resolve_attempt_v2_transition_target(
             reason: format!("stage `{}` transitioned to `$needs_intervention`", stage.id),
         }),
         next_stage_id => {
-            // Check scoped `(run_id, change_id, next_stage_id)` retry/cycle cap!
-            let next_stage = find_stage_v2(workflow, next_stage_id, attempt.change_id.is_some())?;
+            let next_stage = find_stage_v2(workflow, next_stage_id, change_id.is_some())?;
             let count_in_scope = all_attempts
                 .iter()
-                .filter(|a| a.stage_id == next_stage_id && a.change_id == attempt.change_id)
+                .filter(|a| a.stage_id == next_stage_id && a.change_id.as_deref() == change_id)
                 .count() as u32;
             let cap = match next_stage.kind {
                 StageKind::Harness => next_stage.max_retries,
@@ -175,8 +273,7 @@ pub fn resolve_attempt_v2_transition_target(
             {
                 return Ok(V2TransitionTarget::NeedsIntervention {
                     reason: format!(
-                        "stage `{next_stage_id}` reached its cap ({max_allowed}) in scope {:?}",
-                        attempt.change_id
+                        "stage `{next_stage_id}` reached its cap ({max_allowed}) in scope {change_id:?}"
                     ),
                 });
             }

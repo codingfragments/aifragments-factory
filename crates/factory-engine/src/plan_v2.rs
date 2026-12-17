@@ -1,5 +1,6 @@
 //! First-class `Plan` YAML parser, multi-Change dependency scheduler (`sequential` vs `dependency_dag`),
-//! and crash-safe `Plan v1 -> Plan v2` supersession preserving merged Changes & active takeovers (RFC-004 §5).
+//! and single-transaction `Plan v1 -> Plan v2` supersession preserving merged Changes & active takeovers
+//! (RFC-004 §5 & §7.1).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Mutex;
@@ -84,7 +85,6 @@ pub fn parse_and_validate_plan_yaml(raw_yaml: &str) -> EngineResult<PlanSpecYaml
         }
     }
 
-    // Kahn topological cycle check over `depends_on`
     let mut indegree: BTreeMap<&str, usize> = slugs.iter().map(|&s| (s, 0usize)).collect();
     let mut adj: BTreeMap<&str, Vec<&str>> = slugs.iter().map(|&s| (s, Vec::new())).collect();
     for ch in &spec.changes {
@@ -133,95 +133,171 @@ pub fn parse_and_validate_plan_yaml(raw_yaml: &str) -> EngineResult<PlanSpecYaml
     Ok(spec)
 }
 
-/// Select `Queued` Changes eligible to start next under `execution_mode` & `delivery` policy:
-/// - `Sequential` *(default)*: at most ONE active Change at a time (under `RebaseOnMain`, waits until
-///   all prior Changes are `Merged`; under `Stacked`, allows starting the next Change once its
-///   predecessors have satisfied `start_next_after`, e.g. `push_pr`!).
-/// - `DependencyDag` *(opt-in)*: returns ALL `Queued` Changes whose `depends_on` predecessors are satisfied!
+/// Select `Queued` Changes eligible to start next under `execution_mode` & `delivery` policy (P1 #9):
+/// - `Sequential`: enforces strict in-order progression independently of `BranchStrategy`!
+///   - Under `RebaseOnMain`: at most ONE non-merged active Change at a time.
+///   - Under `Stacked`: at most ONE Change actively implementing/verifying (`Running`/`WaitingForHuman`/
+///     `PausedForTakeover`/`NeedsIntervention`) at a time, and an earlier Change MUST have reached
+///     `start_next_after` (or `Merged`) before ANY later Change can start!
+/// - `DependencyDag`: launches all `Queued` Changes whose `depends_on` predecessors are satisfied.
+/// - Multi-parent same-repo guard (RFC-004 §7.1): if a Change has `> 1` predecessors sharing the SAME
+///   repository with it, ALL of those same-repository predecessors MUST be `Merged` (no octopus stack!).
 pub fn select_ready_changes<'a>(
     changes: &'a [Change],
     repo_prs: &[ChangeRepoPr],
     execution_mode: ChangeExecutionMode,
     delivery: &DeliveryConfig,
 ) -> Vec<&'a Change> {
-    let active_non_merged_count = changes
-        .iter()
-        .filter(|c| {
-            matches!(
-                c.status,
-                ChangeStatus::Running
-                    | ChangeStatus::WaitingForHuman
-                    | ChangeStatus::WaitingForExternal
-                    | ChangeStatus::PausedForTakeover
-                    | ChangeStatus::NeedsIntervention
-            )
-        })
-        .count();
-
-    if execution_mode == ChangeExecutionMode::Sequential
-        && delivery.branch_strategy == BranchStrategy::RebaseOnMain
-        && active_non_merged_count > 0
-    {
-        return Vec::new();
-    }
-
     let by_slug: BTreeMap<&str, &Change> = changes.iter().map(|c| (c.slug.as_str(), c)).collect();
     let by_id: BTreeMap<&str, &Change> = changes.iter().map(|c| (c.id.as_str(), c)).collect();
 
+    if execution_mode == ChangeExecutionMode::Sequential {
+        // Under Sequential mode, NEVER start a later Change while an earlier Change is still
+        // actively running, paused, waiting for human, or needing intervention!
+        for ch in changes {
+            if matches!(
+                ch.status,
+                ChangeStatus::Superseded | ChangeStatus::Cancelled
+            ) {
+                continue;
+            }
+            if ch.status == ChangeStatus::Merged {
+                continue;
+            }
+            if ch.status == ChangeStatus::Queued {
+                // Only this FIRST non-merged Queued Change can be considered in Sequential mode!
+                return if dependencies_satisfied(ch, &by_slug, &by_id, repo_prs, delivery) {
+                    vec![ch]
+                } else {
+                    Vec::new()
+                };
+            }
+            // Earlier Change is active (`Running` / `WaitingForHuman` / `WaitingForExternal` / etc.)
+            if delivery.branch_strategy == BranchStrategy::RebaseOnMain {
+                return Vec::new();
+            }
+            // Even in Stacked sequential mode, an earlier Change MUST have reached `start_next_after`
+            // (and MUST NOT be actively running/paused/needing intervention) before starting the next!
+            if matches!(
+                ch.status,
+                ChangeStatus::Running
+                    | ChangeStatus::WaitingForHuman
+                    | ChangeStatus::PausedForTakeover
+                    | ChangeStatus::NeedsIntervention
+            ) || !predecessor_reached_stack_milestone(ch, repo_prs, delivery)
+            {
+                return Vec::new();
+            }
+        }
+        return Vec::new();
+    }
+
+    // DependencyDag mode: check every Queued Change independently
     let mut ready = Vec::new();
     for ch in changes {
         if ch.status != ChangeStatus::Queued {
             continue;
         }
-        let deps_ok = ch.depends_on.iter().all(|dep_ref| {
-            let Some(dep) = by_slug
-                .get(dep_ref.as_str())
-                .or_else(|| by_id.get(dep_ref.as_str()))
-            else {
-                return false;
-            };
-            predecessor_satisfied(dep, repo_prs, ch.branch_strategy, delivery)
-        });
-        if deps_ok {
+        if dependencies_satisfied(ch, &by_slug, &by_id, repo_prs, delivery) {
             ready.push(ch);
-            if execution_mode == ChangeExecutionMode::Sequential {
-                break;
-            }
         }
     }
     ready
 }
 
-fn predecessor_satisfied(
+fn dependencies_satisfied(
+    ch: &Change,
+    by_slug: &BTreeMap<&str, &Change>,
+    by_id: &BTreeMap<&str, &Change>,
+    repo_prs: &[ChangeRepoPr],
+    delivery: &DeliveryConfig,
+) -> bool {
+    let mut deps: Vec<&Change> = Vec::with_capacity(ch.depends_on.len());
+    for dep_ref in &ch.depends_on {
+        let Some(&dep) = by_slug
+            .get(dep_ref.as_str())
+            .or_else(|| by_id.get(dep_ref.as_str()))
+        else {
+            return false;
+        };
+        deps.push(dep);
+    }
+
+    // RFC-004 §7.1: Check if multiple predecessors share any repository with `ch`!
+    let mut same_repo_parent_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for repo_id in &ch.target_repos {
+        let count = deps
+            .iter()
+            .filter(|d| d.target_repos.iter().any(|r| r == repo_id))
+            .count();
+        same_repo_parent_counts.insert(repo_id.as_str(), count);
+    }
+
+    for dep in &deps {
+        if dep.status == ChangeStatus::Merged {
+            continue;
+        }
+        // If `ch` is NOT stacked, every predecessor MUST be Merged!
+        if ch.branch_strategy != BranchStrategy::Stacked {
+            return false;
+        }
+        // If `dep` shares a repository with `ch` AND `ch` has >1 parents on that repository,
+        // wait for ALL of those same-repo parents to merge into `main` (never octopus-stack!).
+        let has_multi_same_repo_parents = ch.target_repos.iter().any(|repo_id| {
+            dep.target_repos.iter().any(|r| r == repo_id)
+                && same_repo_parent_counts
+                    .get(repo_id.as_str())
+                    .copied()
+                    .unwrap_or(0)
+                    > 1
+        });
+        if has_multi_same_repo_parents {
+            return false;
+        }
+        if !predecessor_reached_stack_milestone(dep, repo_prs, delivery) {
+            return false;
+        }
+    }
+    true
+}
+
+fn predecessor_reached_stack_milestone(
     dep: &Change,
     repo_prs: &[ChangeRepoPr],
-    child_strategy: BranchStrategy,
     delivery: &DeliveryConfig,
 ) -> bool {
     if dep.status == ChangeStatus::Merged {
         return true;
     }
-    if child_strategy != BranchStrategy::Stacked {
+    if dep.target_repos.is_empty() {
         return false;
     }
-    let dep_prs: Vec<&ChangeRepoPr> = repo_prs.iter().filter(|p| p.change_id == dep.id).collect();
+    // P1 #9: Verify COMPLETE PR coverage across ALL `dep.target_repos`!
+    let dep_prs: Vec<Option<&ChangeRepoPr>> = dep
+        .target_repos
+        .iter()
+        .map(|rid| {
+            repo_prs
+                .iter()
+                .find(|p| p.change_id == dep.id && p.repo_id == *rid)
+        })
+        .collect();
+    if dep_prs.iter().any(Option::is_none) {
+        return false;
+    }
+    let complete_prs: Vec<&ChangeRepoPr> = dep_prs.into_iter().flatten().collect();
+
     match delivery.stacked.start_next_after.as_str() {
-        "pr_approved" => {
-            !dep_prs.is_empty()
-                && dep_prs
-                    .iter()
-                    .all(|p| matches!(p.state, ChangePrState::Approved | ChangePrState::Merged))
-        }
-        "push_pr" => {
-            !dep_prs.is_empty()
-                && dep_prs.iter().all(|p| {
-                    p.pr_number.is_some()
-                        && matches!(
-                            p.state,
-                            ChangePrState::Open | ChangePrState::Approved | ChangePrState::Merged
-                        )
-                })
-        }
+        "pr_approved" => complete_prs
+            .iter()
+            .all(|p| matches!(p.state, ChangePrState::Approved | ChangePrState::Merged)),
+        "push_pr" => complete_prs.iter().all(|p| {
+            p.pr_number.is_some()
+                && matches!(
+                    p.state,
+                    ChangePrState::Open | ChangePrState::Approved | ChangePrState::Merged
+                )
+        }),
         "test_review" => matches!(
             dep.current_stage.as_deref(),
             Some("pr_signoff" | "push_pr" | "pr_review_wait" | "merge")
@@ -234,25 +310,28 @@ fn predecessor_satisfied(
 pub enum ReplanOutcome {
     /// Active Human Takeover Lease on a non-merged Change blocked silent teardown (RFC-004 §5.1).
     BlockedByTakeover { paused_change_ids: Vec<String> },
-    /// Old Plan superseded cleanly; merged Changes frozen & carried forward; new `Plan v(N+1)` active!
+    /// Old Plan superseded atomically in ONE transaction; merged Changes frozen & carried into `Plan v(N+1)`,
+    /// and new Changes persisted as `Queued` under `Plan v(N+1)`!
     SupersededToNewPlan {
         old_plan_id: String,
-        new_plan: Plan,
+        new_plan: Box<Plan>,
         superseded_change_ids: Vec<String>,
-        carried_merged_slugs: Vec<String>,
+        carried_merged_changes: Vec<Change>,
+        new_changes: Vec<Change>,
     },
 }
 
-/// Execute `auto_replan_v2` supersession safely (RFC-004 §5.1 & Acceptance Check #6):
-/// 1. Checks if ANY non-merged Change in the active Plan holds `PausedForTakeover` -> refuses silent
-///    teardown and escalates Run to `NeedsIntervention`!
-/// 2. Atomically transitions active `Plan vN` -> `Superseded`, marks all non-merged Changes + their
-///    pending `external_waits` + pending coordinator gates as `Superseded`.
-/// 3. Persists `Plan v(N+1)` as `Active` (carrying forward already-`Merged` Change slugs as frozen facts).
+/// Execute `auto_replan_v2` supersession atomically in ONE SQLite transaction (P0 #4 & Acceptance Check #6):
+/// 1. Validates `new_plan_yaml` and enforces `max_plan_revisions`.
+/// 2. Refuses silent teardown if ANY non-merged Change holds `PausedForTakeover` (escalating Run to `NeedsIntervention`).
+/// 3. Builds frozen `Merged` Change copies AND brand-new `Queued` Changes for `Plan v(N+1)`.
+/// 4. Commits EVERYTHING (superseding old Plan, non-merged Changes, open PRs, pending waits, pending gates,
+///    and inserting `new_plan` + frozen + new Changes) inside `store.supersede_plan_atomic(...)`!
 pub fn supersede_active_plan_for_replan(
     store: &Mutex<FactoryStore>,
     run_id: &str,
     new_plan_yaml: &str,
+    max_plan_revisions: u32,
     now_ms: i64,
 ) -> EngineResult<ReplanOutcome> {
     let parsed = parse_and_validate_plan_yaml(new_plan_yaml)?;
@@ -266,9 +345,17 @@ pub fn supersede_active_plan_for_replan(
             entity: "active_plan",
             id: run_id.to_string(),
         })?;
+    let run = s
+        .list_runs()?
+        .into_iter()
+        .find(|r| r.id == run_id)
+        .ok_or_else(|| EngineError::NotFound {
+            entity: "run",
+            id: run_id.to_string(),
+        })?;
     let existing_changes = s.list_changes(Some(run_id), Some(&active_plan.id))?;
 
-    // Human Agency Always Wins: NEVER tear down or supersede a Change under active takeover!
+    // Human Agency Always Wins: NEVER tear down a Change under active takeover!
     let paused_ids: Vec<String> = existing_changes
         .iter()
         .filter(|c| c.status == ChangeStatus::PausedForTakeover)
@@ -281,58 +368,21 @@ pub fn supersede_active_plan_for_replan(
         });
     }
 
-    let mut superseded_change_ids = Vec::new();
-    let mut carried_merged_slugs = Vec::new();
-
-    // Mark old plan Superseded FIRST so partial unique index allows new Active plan!
-    let mut old_plan = active_plan.clone();
-    old_plan.status = PlanStatus::Superseded;
-    s.upsert_plan(&old_plan)?;
-
-    let attempts = s.list_stage_attempts(Some(run_id))?;
-    let pending_waits = s.list_external_waits(Some(run_id), true)?;
-    let pending_gates = s.list_gates(true)?;
-
-    for ch in &existing_changes {
-        if ch.status == ChangeStatus::Merged {
-            carried_merged_slugs.push(ch.slug.clone());
-            continue;
-        }
-        let mut sup = ch.clone();
-        sup.status = ChangeStatus::Superseded;
-        sup.updated_at_ms = now_ms;
-        s.upsert_change(&sup)?;
-        superseded_change_ids.push(ch.id.clone());
-
-        let ch_attempt_ids: BTreeSet<&str> = attempts
-            .iter()
-            .filter(|a| a.change_id.as_deref() == Some(ch.id.as_str()))
-            .map(|a| a.id.as_str())
-            .collect();
-
-        for w in &pending_waits {
-            if ch_attempt_ids.contains(w.attempt_id.as_str()) {
-                let mut sw = w.clone();
-                sw.status = ExternalWaitStatus::Superseded;
-                sw.resolved_at_ms = Some(now_ms);
-                s.upsert_external_wait(&sw)?;
-            }
-        }
-        for g in &pending_gates {
-            if g.run_id == run_id && ch_attempt_ids.contains(g.attempt_id.as_str()) {
-                let _ = s.cancel_gate(&g.id, now_ms);
-            }
-        }
-    }
-
     let next_version = active_plan.version.saturating_add(1);
+    let new_plan_id = format!("plan-{}", Uuid::new_v4().simple());
     let delivery_override_json = parsed
         .delivery_override
         .as_ref()
         .map(serde_json::to_string)
         .transpose()?;
+    let default_branch_strategy = parsed
+        .delivery_override
+        .as_ref()
+        .and_then(|d| d.branch_strategy)
+        .unwrap_or_default();
+
     let new_plan = Plan {
-        id: format!("plan-{}", Uuid::new_v4().simple()),
+        id: new_plan_id.clone(),
         run_id: run_id.to_string(),
         version: next_version,
         implicit: false,
@@ -343,12 +393,126 @@ pub fn supersede_active_plan_for_replan(
         created_at_ms: now_ms,
         approved_at_ms: None,
     };
-    s.upsert_plan(&new_plan)?;
+
+    // Carry already-Merged Changes into the replacement Plan as immutable frozen facts,
+    // and build fresh Queued Changes for every unmerged entry in `parsed.changes`!
+    let merged_by_slug: BTreeMap<&str, &Change> = existing_changes
+        .iter()
+        .filter(|c| c.status == ChangeStatus::Merged)
+        .map(|c| (c.slug.as_str(), c))
+        .collect();
+    let all_repos = s.list_repositories()?;
+
+    let mut carried_merged_changes = Vec::new();
+    let mut new_changes = Vec::new();
+    let mut carried_slugs = BTreeSet::new();
+
+    for spec_ch in &parsed.changes {
+        if let Some(&prev_merged) = merged_by_slug.get(spec_ch.id.as_str()) {
+            let mut frozen = prev_merged.clone();
+            frozen.id = format!("ch-{}", Uuid::new_v4().simple());
+            frozen.plan_id = new_plan_id.clone();
+            frozen.status = ChangeStatus::Merged;
+            carried_merged_changes.push(frozen);
+            carried_slugs.insert(spec_ch.id.clone());
+            continue;
+        }
+        let change_id = format!("ch-{}", Uuid::new_v4().simple());
+        let ws = build_change_workspace(
+            &run.workspace,
+            &all_repos,
+            &spec_ch.id,
+            &spec_ch.target_repos,
+        )?;
+        new_changes.push(Change {
+            id: change_id,
+            run_id: run_id.to_string(),
+            plan_id: new_plan_id.clone(),
+            slug: spec_ch.id.clone(),
+            title: spec_ch.title.clone(),
+            target_repos: spec_ch.target_repos.clone(),
+            depends_on: spec_ch.depends_on.clone(),
+            acceptance_criteria: spec_ch.acceptance_criteria.clone(),
+            workspace: ws,
+            branch_strategy: default_branch_strategy,
+            status: ChangeStatus::Queued,
+            current_stage: None,
+            review_cycle_count: 0,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            merged_at_ms: None,
+        });
+    }
+    // Preserve any merged Change from Plan vN even if omitted from the revised YAML!
+    for prev_merged in merged_by_slug.values() {
+        if !carried_slugs.contains(&prev_merged.slug) {
+            let mut frozen = (*prev_merged).clone();
+            frozen.id = format!("ch-{}", Uuid::new_v4().simple());
+            frozen.plan_id = new_plan_id.clone();
+            frozen.status = ChangeStatus::Merged;
+            carried_merged_changes.push(frozen);
+        }
+    }
+
+    let superseded_change_ids = s.supersede_plan_atomic(
+        run_id,
+        &active_plan.id,
+        &new_plan,
+        &carried_merged_changes,
+        &new_changes,
+        max_plan_revisions,
+        now_ms,
+    )?;
 
     Ok(ReplanOutcome::SupersededToNewPlan {
         old_plan_id: active_plan.id,
-        new_plan,
+        new_plan: Box::new(new_plan),
         superseded_change_ids,
-        carried_merged_slugs,
+        carried_merged_changes,
+        new_changes,
     })
+}
+
+/// Construct a valid isolated `RequirementWorkspace` for a Change given its `target_repos`
+/// (accepting either repository IDs or slugs present in the Run's workspace or Project!).
+pub fn build_change_workspace(
+    run_ws: &RequirementWorkspace,
+    all_repos: &[Repository],
+    change_slug: &str,
+    target_repos: &[String],
+) -> EngineResult<RequirementWorkspace> {
+    let ch_root = format!("{}/changes/{change_slug}", run_ws.root);
+    let mut worktrees = Vec::with_capacity(target_repos.len());
+    for target in target_repos {
+        if let Some(existing) = run_ws
+            .repos
+            .iter()
+            .find(|r| r.repo_id == *target || r.slug == *target)
+        {
+            worktrees.push(RepoWorktree {
+                repo_id: existing.repo_id.clone(),
+                slug: existing.slug.clone(),
+                path: format!("{ch_root}/repos/{}", existing.slug),
+                branch: format!("factory/{change_slug}"),
+                base_ref: existing.base_ref.clone(),
+            });
+        } else if let Some(repo) = all_repos
+            .iter()
+            .find(|r| r.id == *target || r.slug == *target)
+        {
+            worktrees.push(RepoWorktree {
+                repo_id: repo.id.clone(),
+                slug: repo.slug.clone(),
+                path: format!("{ch_root}/repos/{}", repo.slug),
+                branch: format!("factory/{change_slug}"),
+                base_ref: repo.default_branch.clone(),
+            });
+        } else {
+            return Err(EngineError::NotFound {
+                entity: "repository",
+                id: target.clone(),
+            });
+        }
+    }
+    Ok(RequirementWorkspace::new(ch_root, worktrees)?)
 }

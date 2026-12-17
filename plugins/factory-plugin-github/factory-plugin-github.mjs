@@ -4,15 +4,21 @@
  *
  * Lives strictly OUTSIDE `crates/factory-*` so the core factory remains 100% vendor-neutral.
  * Speaks single-request JSON-RPC 2.0 over stdin/stdout using the local authenticated `gh` CLI.
- *
- * Supported methods:
- *   - `pr.poll`          -> polls PR state, reviews, comments, and CI checks via `gh pr view`
- *   - `pr.retarget_base` -> retargets PR base branch via `gh pr edit --base <branch>`
- *   - `pr.merge`         -> merges PR safely bound to `expected_head_sha` via `gh pr merge --match-head-commit`
  */
 
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
+
+const ACCEPTABLE_CONCLUSIONS = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
+const FAILED_CONCLUSIONS = new Set([
+	'FAILURE',
+	'TIMED_OUT',
+	'ACTION_REQUIRED',
+	'ERROR',
+	'CANCELLED',
+	'STALE'
+]);
+const PENDING_STATES = new Set(['IN_PROGRESS', 'QUEUED', 'PENDING', 'EXPECTED', 'WAITING']);
 
 function runGh(args, cwd) {
 	return execFileSync('gh', args, {
@@ -23,8 +29,21 @@ function runGh(args, cwd) {
 	});
 }
 
+function fetchInlineReviewComments(prNumber, cwd) {
+	try {
+		const raw = runGh(
+			['api', `repos/:owner/:repo/pulls/${prNumber}/comments`, '--paginate'],
+			cwd
+		);
+		const parsed = JSON.parse(raw);
+		return Array.isArray(parsed) ? parsed : [];
+	} catch {
+		return [];
+	}
+}
+
 function handlePoll(params) {
-	const { change_id, repo_id, repo_path, pr_number, cursor_json, config } = params;
+	const { change_id, repo_id, repo_path, pr_number, config } = params;
 	const ignoreAuthors = new Set((config && config.ignore_authors) || []);
 	const raw = runGh(
 		[
@@ -83,6 +102,7 @@ function handlePoll(params) {
 		}
 	}
 
+	// Conversation comments
 	for (const c of pr.comments || []) {
 		const author = c.author?.login || '';
 		if (!author || ignoreAuthors.has(author)) continue;
@@ -101,19 +121,46 @@ function handlePoll(params) {
 		});
 	}
 
+	// Inline PR review comments (preserving exact `path` and `line` — P1 #11!)
+	for (const ic of fetchInlineReviewComments(pr_number, repo_path)) {
+		const author = ic.user?.login || '';
+		if (!author || ignoreAuthors.has(author)) continue;
+		const lineNum = typeof ic.line === 'number' ? ic.line : typeof ic.original_line === 'number' ? ic.original_line : null;
+		events.push({
+			type: 'pr_review_comment',
+			change_id,
+			repo_id,
+			pr_number,
+			external_event_id: `inline_comment:${ic.id || ic.created_at}`,
+			head_sha: headSha,
+			author,
+			body: ic.body || '',
+			path: ic.path || null,
+			line: lineNum,
+			ts_ms: Date.parse(ic.created_at || '') || nowMs
+		});
+	}
+
+	// Strict check-outcome evaluation (CANCELLED / unrecognized conclusions are NEVER treated as green — P1 #11!)
 	const checks = pr.statusCheckRollup || [];
-	const failedChecks = checks
-		.filter((ck) =>
-			['FAILURE', 'TIMED_OUT', 'ACTION_REQUIRED', 'ERROR'].includes(
-				(ck.conclusion || ck.state || '').toUpperCase()
-			)
-		)
-		.map((ck) => ck.name || ck.context || 'check');
-	const pendingChecks = checks.some((ck) =>
-		['IN_PROGRESS', 'QUEUED', 'PENDING', 'EXPECTED'].includes(
-			(ck.status || ck.state || '').toUpperCase()
-		)
-	);
+	const failedChecks = [];
+	let pendingChecks = false;
+	let allChecksAcceptable = true;
+
+	for (const ck of checks) {
+		const name = ck.name || ck.context || 'check';
+		const status = (ck.status || '').toUpperCase();
+		const conclusion = (ck.conclusion || ck.state || '').toUpperCase();
+		if (PENDING_STATES.has(status) || PENDING_STATES.has(conclusion)) {
+			pendingChecks = true;
+			allChecksAcceptable = false;
+		} else if (FAILED_CONCLUSIONS.has(conclusion)) {
+			failedChecks.push(name);
+			allChecksAcceptable = false;
+		} else if (!ACCEPTABLE_CONCLUSIONS.has(conclusion)) {
+			allChecksAcceptable = false;
+		}
+	}
 
 	if (pr.state === 'OPEN' && failedChecks.length > 0) {
 		events.push({
@@ -121,7 +168,7 @@ function handlePoll(params) {
 			change_id,
 			repo_id,
 			pr_number,
-			external_event_id: `ci_fail:${pr_number}:${headSha}:${failedChecks.sort().join(',')}`,
+			external_event_id: `ci_fail:${pr_number}:${headSha}:${failedChecks.slice().sort().join(',')}`,
 			head_sha: headSha,
 			failed_checks: failedChecks,
 			details_url: null,
@@ -129,13 +176,15 @@ function handlePoll(params) {
 		});
 	}
 
-	const approvedAndGreen =
-		pr.state === 'OPEN' &&
+	// P0 #5: Compute verified approval & green checks for BOTH OPEN and MERGED PRs
+	// so valid external merges satisfy RFC-004 §5.2 eligibility!
+	const checksGreenAndApproved =
 		pr.reviewDecision === 'APPROVED' &&
 		failedChecks.length === 0 &&
-		!pendingChecks;
+		!pendingChecks &&
+		allChecksAcceptable;
 
-	if (approvedAndGreen) {
+	if (pr.state === 'OPEN' && checksGreenAndApproved) {
 		events.push({
 			type: 'pr_approved_and_green',
 			change_id,
@@ -153,15 +202,16 @@ function handlePoll(params) {
 	else if (pr.state === 'CLOSED') liveState = 'closed_without_merge';
 	else if (failedChecks.length > 0) liveState = 'checks_failed';
 	else if (pr.reviewDecision === 'CHANGES_REQUESTED') liveState = 'changes_requested';
-	else if (approvedAndGreen) liveState = 'approved';
+	else if (checksGreenAndApproved) liveState = 'approved';
 
+	// P1 #11: Bounded cursor (never nests `prev` recursively!)
 	return {
 		events,
-		next_cursor_json: JSON.stringify({ last_head_sha: headSha, polled_at_ms: nowMs, prev: cursor_json }),
+		next_cursor_json: JSON.stringify({ last_head_sha: headSha, polled_at_ms: nowMs }),
 		live_head_sha: headSha || null,
 		live_base_branch: baseBranch || null,
 		live_state: liveState,
-		approved_and_green_for_head_and_base: approvedAndGreen
+		approved_and_green_for_head_and_base: checksGreenAndApproved
 	};
 }
 
@@ -173,14 +223,19 @@ function handleRetargetBase(params) {
 
 function handleMerge(params) {
 	const { repo_path, pr_number, merge_mode, expected_head_sha } = params;
-	// Check live state first: if already merged externally, report cleanly (RFC-004 §10)!
-	const viewRaw = runGh(['pr', 'view', String(pr_number), '--json', 'state,mergeCommit'], repo_path);
+	const viewRaw = runGh(
+		['pr', 'view', String(pr_number), '--json', 'state,mergeCommit,baseRefName,headRefOid'],
+		repo_path
+	);
 	const view = JSON.parse(viewRaw);
 	if (view.state === 'MERGED') {
 		return {
-			merged: true,
+			merged: Boolean(view.mergeCommit?.oid),
 			already_merged_externally: true,
-			merge_commit_sha: view.mergeCommit?.oid || null
+			pending: false,
+			merge_commit_sha: view.mergeCommit?.oid || null,
+			merged_into_branch: view.baseRefName || null,
+			head_sha: view.headRefOid || null
 		};
 	}
 
@@ -198,12 +253,21 @@ function handleMerge(params) {
 		],
 		repo_path
 	);
-	const afterRaw = runGh(['pr', 'view', String(pr_number), '--json', 'mergeCommit'], repo_path);
+
+	// P1 #12: Re-read full live state to confirm merge actually landed (vs queued/deferred)!
+	const afterRaw = runGh(
+		['pr', 'view', String(pr_number), '--json', 'state,mergeCommit,baseRefName,headRefOid'],
+		repo_path
+	);
 	const after = JSON.parse(afterRaw);
+	const confirmedMerged = after.state === 'MERGED' && Boolean(after.mergeCommit?.oid);
 	return {
-		merged: true,
+		merged: confirmedMerged,
 		already_merged_externally: false,
-		merge_commit_sha: after.mergeCommit?.oid || null
+		pending: !confirmedMerged && after.state === 'OPEN',
+		merge_commit_sha: after.mergeCommit?.oid || null,
+		merged_into_branch: after.baseRefName || null,
+		head_sha: after.headRefOid || null
 	};
 }
 
