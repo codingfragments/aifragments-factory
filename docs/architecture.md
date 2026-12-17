@@ -86,8 +86,8 @@ Keeping local single-node runs and remote multi-node runs behind identical trait
 - **`SshTransport`:** Uses coordinator-initiated OpenSSH (`ControlMaster` multiplexing, honoring `~/.ssh/config`, `ProxyJump`, and hardware/SSO auth) and `rex -S ssh://HOST`.
 
 #### Stateless Worker Synchronization (Push-Bundle / Pull-Artifacts)
-Because workers cannot dial back to the coordinator:
-1. **Pre-Stage Push:** Before launching a stage, the coordinator builds an immutable, content-addressed **Execution Bundle** containing the resolved Persona, required Skills/Extensions, and relevant 6-Dimension Orthogonal Memory slice (respecting `task_max_bytes`), and pushes it to the node via local copy or SSH / `rex cp`.
+Because workers cannot dial back to the coordinator (currently executed locally via `LocalTransport`, with identical one-way SSH / `rex cp` bundle transfer planned in M2):
+1. **Pre-Stage Push:** Before launching a stage, the coordinator builds an immutable, content-addressed **Execution Bundle** containing the resolved Persona, required Skills/Extensions, and a bounded memory slice, and pushes it to the node (`LocalTransport` today; SSH / `rex cp` in M2). *(Note: live stage-bundle orchestration currently invokes `compile_memory_slice` over Global, Project, and Repository docs; `compile_memory_slice_v2` implementing all 6 dimensions and per-scope `task_max_bytes` budgets is implemented in `factory-memory` and ready for live bundle wiring.)*
 2. **During Execution:** Coordinator tails structured harness/multiplexer events over the outbound channel (and captures byte-exact git diffs via `NodeTransport::exec_raw` during conflict verification).
 3. **Checkpoint Pull:** On stage completion, pause, or failure, the coordinator pulls back structured artifacts, git diffs, session transcripts, and usage metrics into SQLite and the local artifact store.
 

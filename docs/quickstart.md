@@ -3,9 +3,11 @@
 `aifragments-factory` ships a standalone **Rust Coordinator Daemon (`factoryd`)**, a **themeable SvelteKit + Tailwind CSS v4 Mission Control Web UI (`web/`)**, and a **Native Ratatui TUI Cockpit (`factory-tui`)** — all supporting **Catppuccin Macchiato** (dark) and **Catppuccin Latte** (light) with verified WCAG AA contrast.
 
 It runs in three modes:
-1. **Standalone Demo Mode (Zero Backend):** Explore the 7-column semantic Swimlane Kanban, interactive branching Task-History DAG, all 5 gate types (`Ask`/`Brief`/`Grill`/`StageApproval`/`HumanStageDecision`), the 6-Pillar Factory Hub, and Global Local Feedback directly in the browser (`?demo=1`) or terminal (`mise run tui-demo`) using deterministic fixtures.
-2. **Backend Demo Mode (`factoryd run --demo` / `start --demo`):** Runs the real Axum + SQLite WAL/FTS5 (in-memory) daemon seeded with multi-project / multi-repo Workflow v2 data (including stacked PRs, `merge-verifier`, 6-dimension memory, and Awareness Feed events) without spawning live Rex/Pi processes.
-3. **Live Single-Node Mode (`factoryd run` / `start`):** Launches real interactive `pi.dev` sessions inside isolated per-Change git worktrees and local **Rex** panes with `factory-bridge.ts`, live SSE streaming, steering via `inbox.jsonl`, Human Takeover Lease, one-click/one-key Rex focus switching, and optional out-of-process JSON-RPC PR sensors.
+1. **Standalone Demo Mode (Zero Backend):**
+   - **Browser (`?demo=1`):** Explore the 7-column semantic Swimlane Kanban, interactive branching Task-History DAG, all 5 gate types (`Ask`/`Brief`/`Grill`/`StageApproval`/`HumanStageDecision`), the 6-Pillar Factory Hub, and Global Local Feedback against deterministic fixtures.
+   - **Terminal (`mise run tui-demo`):** Explore the 7-column summary bar, Runs list + ASCII branching Task-History DAG, Pending Gates modals, compact Hub summary, and Global Local Feedback (`f`) using an in-memory SQLite demo store.
+2. **Backend Demo Mode (`factoryd run --demo` / `start --demo`):** Runs the real Axum + in-memory SQLite + FTS5 daemon seeded with multi-project / multi-repo Workflow v2 data (including stacked PRs, `merge-verifier`, 6-dimension memory, and Awareness Feed events) without spawning live Rex/Pi processes.
+3. **Live Single-Node Mode (`factoryd run` / `start`):** Runs against a persistent SQLite WAL + FTS5 database and launches real interactive `pi.dev` sessions inside isolated per-Change git worktrees and local **Rex** panes with `factory-bridge.ts`, live SSE streaming, steering via `inbox.jsonl`, Human Takeover Lease, one-click/one-key Rex focus switching, and optional out-of-process JSON-RPC PR sensors.
 
 ---
 
@@ -86,7 +88,7 @@ factoryd status [--pid-file <path>]
 | `GET/POST /api/feedback`, `PATCH /api/feedback/{id}`, `GET /api/feedback/export.md` | Global Local Feedback capture, triage, and Markdown export |
 
 ### Optional External GitHub PR Sensor & Ops Plugin (Live Mode)
-To enable external `pr_review_wait` polling, stacked PR base retargeting, and ordered merges without coupling core crates to GitHub, point `factoryd` at the out-of-process JSON-RPC 2.0 stdio plugin:
+To enable external `pr_review_wait` polling, stacked PR base retargeting, and ordered merges without coupling core crates to GitHub, ensure the GitHub CLI (`gh`) is installed and authenticated (`gh auth status`), then point `factoryd` at the out-of-process JSON-RPC 2.0 stdio plugin:
 
 ```fish
 set -x FACTORY_PR_PLUGIN_CMD node
