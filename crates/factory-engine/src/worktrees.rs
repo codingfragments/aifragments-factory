@@ -123,6 +123,32 @@ impl WorktreeManager {
         repos: &[Repository],
         topology: Option<&TopologyConfig>,
     ) -> EngineResult<RequirementWorkspace> {
+        self.prepare_workspace_with_base_overrides(
+            transport,
+            project_slug,
+            req_id,
+            req_slug,
+            repos,
+            topology,
+            &std::collections::BTreeMap::new(),
+        )
+        .await
+    }
+
+    /// Materialize isolated git worktrees for `repos`, optionally overriding the base ref per
+    /// `repo_id` (used by stacked PR child Changes to branch directly from their same-repo parent's
+    /// head instead of `default_branch` — RFC-004 §7.1, P0 #1).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_workspace_with_base_overrides(
+        &self,
+        transport: &dyn NodeTransport,
+        project_slug: &str,
+        req_id: &str,
+        req_slug: &str,
+        repos: &[Repository],
+        topology: Option<&TopologyConfig>,
+        base_ref_overrides: &std::collections::BTreeMap<String, String>,
+    ) -> EngineResult<RequirementWorkspace> {
         validate_safe_slug("project_slug", project_slug)?;
         validate_safe_slug("req_id", req_id)?;
         validate_safe_slug("req_slug", req_slug)?;
@@ -135,7 +161,11 @@ impl WorktreeManager {
         let mut seen_slugs = BTreeSet::new();
         for repo in repos {
             validate_safe_slug("repo.slug", &repo.slug)?;
-            validate_git_ref("repo.default_branch", &repo.default_branch)?;
+            let eff_base = base_ref_overrides
+                .get(&repo.id)
+                .map(String::as_str)
+                .unwrap_or(&repo.default_branch);
+            validate_git_ref("repo.base_ref", eff_base)?;
             if !seen_ids.insert(repo.id.as_str()) {
                 return Err(EngineError::Workspace(WorkspaceError::DuplicateRepoId(
                     repo.id.clone(),
@@ -164,6 +194,10 @@ impl WorktreeManager {
             let mut manifest_repos = Vec::with_capacity(repos.len());
 
             for repo in repos {
+                let eff_base = base_ref_overrides
+                    .get(&repo.id)
+                    .cloned()
+                    .unwrap_or_else(|| repo.default_branch.clone());
                 let wt_path = repos_parent.join(&repo.slug);
                 let wt_str = wt_path.to_string_lossy().into_owned();
                 let already_exists = transport.path_exists(&wt_path.join(".git")).await?;
@@ -229,7 +263,7 @@ impl WorktreeManager {
                             "-b".into(),
                             branch.clone(),
                             wt_str.clone(),
-                            repo.default_branch.clone(),
+                            eff_base.clone(),
                         ]
                     };
 
@@ -251,7 +285,7 @@ impl WorktreeManager {
                     slug: repo.slug.clone(),
                     path: wt_str.clone(),
                     branch: branch.clone(),
-                    base_ref: repo.default_branch.clone(),
+                    base_ref: eff_base.clone(),
                     merge_order,
                 });
                 worktrees.push(RepoWorktree {
@@ -259,7 +293,7 @@ impl WorktreeManager {
                     slug: repo.slug.clone(),
                     path: wt_str,
                     branch: branch.clone(),
-                    base_ref: repo.default_branch.clone(),
+                    base_ref: eff_base,
                 });
             }
 

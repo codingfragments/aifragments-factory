@@ -595,8 +595,9 @@ async fn post_resolve_gate(
                         "transition `{chosen}` is not a declared transition for gate `{gate_id}`"
                     )));
                 }
-                // P0 #4: Enforce `allow_plan_edit` AND validate `plan_yaml` BEFORE resolving the gate
-                // so invalid YAML or disallowed edits NEVER leave a stranded resolved gate!
+                // P0 #4 & P1 #2: Enforce `allow_plan_edit`, validate `plan_yaml` syntax/DAG, AND
+                // verify every `target_repos` entry belongs to the Run's Project BEFORE resolving
+                // the gate so invalid edits NEVER leave a stranded resolved gate!
                 if let Some(plan_val) = req.response.get("plan_yaml") {
                     if !allow_plan_edit {
                         return Err(ApiError::BadRequest(format!(
@@ -606,8 +607,42 @@ async fn post_resolve_gate(
                     let plan_str = plan_val.as_str().ok_or_else(|| {
                         ApiError::BadRequest("`plan_yaml` must be a YAML string".into())
                     })?;
-                    factory_engine::parse_and_validate_plan_yaml(plan_str)
+                    let parsed_plan = factory_engine::parse_and_validate_plan_yaml(plan_str)
                         .map_err(|e| ApiError::BadRequest(format!("invalid `plan_yaml`: {e}")))?;
+                    let store = state
+                        .store
+                        .lock()
+                        .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+                    let run = store
+                        .list_runs()?
+                        .into_iter()
+                        .find(|r| r.id == run_id)
+                        .ok_or_else(|| ApiError::NotFound(format!("run `{run_id}`")))?;
+                    let req_row = store
+                        .list_requirements()?
+                        .into_iter()
+                        .find(|rq| rq.id == run.requirement_id)
+                        .ok_or_else(|| {
+                            ApiError::NotFound(format!("requirement `{}`", run.requirement_id))
+                        })?;
+                    let project_repos: Vec<Repository> = store
+                        .list_repositories()?
+                        .into_iter()
+                        .filter(|r| r.project_id == req_row.project_id)
+                        .collect();
+                    for ch in &parsed_plan.changes {
+                        for target_ref in &ch.target_repos {
+                            if !project_repos
+                                .iter()
+                                .any(|r| r.id == *target_ref || r.slug == *target_ref)
+                            {
+                                return Err(ApiError::BadRequest(format!(
+                                    "plan change `{}` references unknown repository `{target_ref}` for project `{}`",
+                                    ch.id, req_row.project_id
+                                )));
+                            }
+                        }
+                    }
                 }
             }
             let run_lock = state.run_lock(&run_id)?;

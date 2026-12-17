@@ -329,6 +329,22 @@ pub async fn restack_change_repo_pr(
     }
     let pre_push_remote = expected_remote;
 
+    // P1 #3: Fetch latest remote refs BEFORE resolving `new_base_ref` / capturing diffs / rebasing
+    // so the child worktree ALWAYS sees the newly merged `origin/<default_branch>` or parent head!
+    let fetch_out = transport
+        .exec(
+            &["git".into(), "fetch".into(), "origin".into()],
+            Some(wt),
+            GIT_CMD_TIMEOUT,
+        )
+        .await?;
+    if fetch_out.exit_code != 0 {
+        return Err(EngineError::GitFailed {
+            repo: wt.to_string_lossy().into_owned(),
+            message: format!("git fetch origin failed: {}", fetch_out.stderr.trim()),
+        });
+    }
+
     // P1 #5 / P1 #13: Capture exact raw bytes STRICTLY through `NodeTransport::exec_raw`
     // (fail-closed on extraction errors, never bypassing transport with local `std::process::Command`)!
     let original_diff = run_git_raw_bytes(

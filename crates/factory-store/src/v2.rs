@@ -1517,10 +1517,76 @@ impl FactoryStore {
             )?;
 
             if let Some(plan) = plan_to_activate {
-                tx.execute(
-                    "UPDATE plans SET status = 'superseded' WHERE run_id = ?1 AND status = 'active' AND id != ?2",
-                    params![run_id, plan.id],
-                )?;
+                // P0 #6 / P1 #1: If activating a DIFFERENT replacement Plan while an older Active Plan
+                // exists, atomically supersede the older Plan's non-merged Changes/PRs/waits/gates/attempts!
+                let prev_active = self.get_active_plan(run_id)?;
+                if let Some(old_plan) = prev_active
+                    && old_plan.id != plan.id
+                {
+                    let existing_changes = self.list_changes(Some(run_id), Some(&old_plan.id))?;
+                    if existing_changes
+                        .iter()
+                        .any(|c| c.status == ChangeStatus::PausedForTakeover)
+                    {
+                        return Err(StoreError::TransitionConflict(
+                            "cannot supersede active plan while a Change holds PausedForTakeover"
+                                .into(),
+                        ));
+                    }
+                    let mut old_sup = old_plan;
+                    old_sup.status = PlanStatus::Superseded;
+                    self.upsert_plan(&old_sup)?;
+
+                    let attempts = self.list_stage_attempts(Some(run_id))?;
+                    let pending_waits = self.list_external_waits(Some(run_id), true)?;
+                    let pending_gates = self.list_gates(true)?;
+                    let aborted_s = encode_enum(&StageAttemptStatus::Aborted)?;
+
+                    for ch in &existing_changes {
+                        if ch.status == ChangeStatus::Merged {
+                            continue;
+                        }
+                        let mut sup = ch.clone();
+                        sup.status = ChangeStatus::Superseded;
+                        sup.updated_at_ms = now_ms;
+                        self.upsert_change(&sup)?;
+
+                        for mut pr in self.list_change_repo_prs(Some(&ch.id))? {
+                            if pr.state != ChangePrState::Merged {
+                                pr.state = ChangePrState::ClosedWithoutMerge;
+                                pr.updated_at_ms = now_ms;
+                                self.upsert_change_repo_pr(&pr)?;
+                            }
+                        }
+                        let ch_att_ids: std::collections::BTreeSet<&str> = attempts
+                            .iter()
+                            .filter(|a| a.change_id.as_deref() == Some(ch.id.as_str()))
+                            .map(|a| a.id.as_str())
+                            .collect();
+                        for w in &pending_waits {
+                            if ch_att_ids.contains(w.attempt_id.as_str()) {
+                                let mut sw = w.clone();
+                                sw.status = ExternalWaitStatus::Superseded;
+                                sw.resolved_at_ms = Some(now_ms);
+                                self.upsert_external_wait(&sw)?;
+                            }
+                        }
+                        for g in &pending_gates {
+                            if g.id != gate_id
+                                && g.run_id == run_id
+                                && ch_att_ids.contains(g.attempt_id.as_str())
+                            {
+                                self.cancel_gate(&g.id, now_ms)?;
+                            }
+                        }
+                        tx.execute(
+                            "UPDATE stage_attempts
+                             SET status = ?1, ended_at_ms = COALESCE(ended_at_ms, ?2), consumed_at_ms = COALESCE(consumed_at_ms, ?2)
+                             WHERE run_id = ?3 AND change_id = ?4 AND consumed_at_ms IS NULL",
+                            params![aborted_s, now_ms, run_id, ch.id],
+                        )?;
+                    }
+                }
                 self.upsert_plan(plan)?;
             } else if let Some(new_plan_yaml) = updated_plan_yaml {
                 let updated = tx.execute(
@@ -1684,7 +1750,8 @@ impl FactoryStore {
     }
 
     /// Atomically commit external sensor observations + compare-and-consume wait/attempt/ledger/memory
-    /// AND persist the durable successor attempt/gate/wait in ONE `BEGIN IMMEDIATE` transaction (P0 #2/#3).
+    /// AND persist the durable successor attempt/gate/wait OR durable control-action intent in ONE
+    /// `BEGIN IMMEDIATE` transaction (P0 #2/#3).
     #[allow(clippy::too_many_arguments)]
     pub fn commit_external_wait_evaluation_atomic(
         &self,
@@ -1696,6 +1763,7 @@ impl FactoryStore {
         new_ledger_entries: &[ExternalEventLedgerEntry],
         consumed_ledger_ids: &[String],
         review_comments_task_entry: Option<&TaskMemoryEntry>,
+        pending_control_entry: Option<&TaskMemoryEntry>,
         triggered_transition: Option<&str>,
         successor_attempt: Option<&StageAttempt>,
         successor_gate: Option<&GateRecord>,
@@ -1779,29 +1847,13 @@ impl FactoryStore {
                 if let Some(tm) = review_comments_task_entry {
                     self.upsert_task_memory_entry(tm)?;
                 }
+                if let Some(ctrl) = pending_control_entry {
+                    self.upsert_task_memory_entry(ctrl)?;
+                }
 
-                // P0 #3: Atomically persist the durable successor (Harness / Human / Wait) inside the
-                // EXACT SAME transaction that consumes the wait so no transition is ever lost on crash!
-                if let Some(succ) = successor_attempt {
-                    self.upsert_stage_attempt(succ)?;
-                    if let Some(sg) = successor_gate {
-                        let _ = self.register_gate_request(sg)?;
-                    }
-                    if let Some(sw) = successor_wait {
-                        self.upsert_external_wait(sw)?;
-                    }
-                    let next_ch_status = match succ.stage_kind {
-                        StageKind::Human => ChangeStatus::WaitingForHuman,
-                        StageKind::Wait => ChangeStatus::WaitingForExternal,
-                        _ => ChangeStatus::Queued,
-                    };
-                    let next_ch_s = encode_enum(&next_ch_status)?;
-                    tx.execute(
-                        "UPDATE changes SET status = ?1, current_stage = ?2, updated_at_ms = ?3
-                         WHERE id = ?4 AND run_id = ?5",
-                        params![next_ch_s, succ.stage_id, now_ms, change_id, run_id],
-                    )?;
-                } else if transition_key == "merged_externally" {
+                // Mark Change merged when `merged_externally` fired (even when an outer `all_merged`
+                // successor like `doc` is ALSO being created in this same transaction!).
+                if transition_key == "merged_externally" {
                     let merged_s = encode_enum(&ChangeStatus::Merged)?;
                     tx.execute(
                         "UPDATE changes SET status = ?1, merged_at_ms = COALESCE(merged_at_ms, ?2), updated_at_ms = ?2
@@ -1817,8 +1869,52 @@ impl FactoryStore {
                     )?;
                 }
 
+                // P0 #3: Atomically persist the durable successor (Change-scoped OR outer `all_merged`
+                // like `doc`!) inside the EXACT SAME transaction that consumes the wait!
+                if let Some(succ) = successor_attempt {
+                    self.upsert_stage_attempt(succ)?;
+                    if let Some(sg) = successor_gate {
+                        let _ = self.register_gate_request(sg)?;
+                    }
+                    if let Some(sw) = successor_wait {
+                        self.upsert_external_wait(sw)?;
+                    }
+                    if succ.change_id.as_deref() == Some(change_id) {
+                        let next_ch_status = match succ.stage_kind {
+                            StageKind::Human => ChangeStatus::WaitingForHuman,
+                            StageKind::Wait => ChangeStatus::WaitingForExternal,
+                            _ => ChangeStatus::Queued,
+                        };
+                        let next_ch_s = encode_enum(&next_ch_status)?;
+                        tx.execute(
+                            "UPDATE changes SET status = ?1, current_stage = ?2, updated_at_ms = ?3
+                             WHERE id = ?4 AND run_id = ?5",
+                            params![next_ch_s, succ.stage_id, now_ms, change_id, run_id],
+                        )?;
+                    } else if succ.change_id.is_none() {
+                        // Outer successor (e.g. `all_merged -> doc`): update Run stage & keep Running/Waiting!
+                        let outer_rs = match succ.stage_kind {
+                            StageKind::Human => RunStatus::WaitingForHuman,
+                            StageKind::Wait => RunStatus::WaitingForExternal,
+                            _ => RunStatus::Running,
+                        };
+                        let outer_rs_s = encode_enum(&outer_rs)?;
+                        tx.execute(
+                            "UPDATE runs SET status = ?1, current_stage = ?2, updated_at_ms = ?3 WHERE id = ?4",
+                            params![outer_rs_s, succ.stage_id, now_ms, run_id],
+                        )?;
+                        return Ok(());
+                    }
+                }
+
                 let changes = self.list_changes(Some(run_id), None)?;
-                let agg_s = encode_enum(&aggregate_run_status_from_changes(&changes))?;
+                let mut agg = aggregate_run_status_from_changes(&changes);
+                // P0 #3: NEVER prematurely mark the Run `Completed` inside wait consumption — the
+                // workflow's `all_merged` owner (e.g. `doc` or explicit `$completed`) owns Run completion!
+                if agg == RunStatus::Completed {
+                    agg = RunStatus::Running;
+                }
+                let agg_s = encode_enum(&agg)?;
                 tx.execute(
                     "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
                     params![agg_s, now_ms, run_id],
@@ -1827,6 +1923,39 @@ impl FactoryStore {
 
             Ok(())
         })
+    }
+
+    /// Delete a durable task-memory entry (used to clear completed `control/pending_action` intents).
+    pub fn delete_task_memory_entry_by_key(
+        &self,
+        run_id: &str,
+        change_id: Option<&str>,
+        mem_key: &str,
+    ) -> StoreResult<()> {
+        match change_id {
+            Some(cid) => {
+                self.conn.execute(
+                    "DELETE FROM task_memory_entries WHERE run_id = ?1 AND change_id = ?2 AND mem_key = ?3",
+                    params![run_id, cid, mem_key],
+                )?;
+            }
+            None => {
+                self.conn.execute(
+                    "DELETE FROM task_memory_entries WHERE run_id = ?1 AND change_id IS NULL AND mem_key = ?2",
+                    params![run_id, mem_key],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// List all runs that have a durable `control/pending_action` task-memory entry awaiting execution.
+    pub fn list_runs_with_pending_control_actions(&self) -> StoreResult<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT run_id FROM task_memory_entries WHERE mem_key LIKE 'control/pending_action%'",
+        )?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        collect_rows(rows)
     }
 
     /// Atomically supersede an active Plan into `new_plan` in ONE `BEGIN IMMEDIATE` transaction (P0 #4):

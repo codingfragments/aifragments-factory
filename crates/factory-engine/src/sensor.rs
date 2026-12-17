@@ -424,6 +424,7 @@ pub fn evaluate_poll_batch_in_store(
             None,
             None,
             None,
+            None,
             &[],
             now_ms,
         )?;
@@ -462,8 +463,13 @@ pub fn evaluate_poll_batch_in_store(
                     })
                     .map(|p| p.state)
             });
-            // Fail closed: require real live head SHA and real verified approval/green evidence!
+            // P1 #6 / P1 #8: Fail closed — require non-empty merge_commit_sha, matching LIVE base
+            // branch AND matching event destination, real live head SHA, and verified approval/green!
             let live_head = live_head_by_pr_id
+                .get(&pr_row.id)
+                .map(String::as_str)
+                .unwrap_or("");
+            let live_base = live_base_by_pr_id
                 .get(&pr_row.id)
                 .map(String::as_str)
                 .unwrap_or("");
@@ -471,14 +477,20 @@ pub fn evaluate_poll_batch_in_store(
                 .get(&pr_row.id)
                 .copied()
                 .unwrap_or(false);
+            let live_base_matches =
+                live_base == default_branch && merged_into_branch == default_branch;
+            let has_merge_commit = !merge_commit_sha.trim().is_empty();
 
-            if !pr_row.is_final_external_merge(
-                parent_state,
-                default_branch,
-                merged_into_branch,
-                live_head,
-                approved_green,
-            ) {
+            if !has_merge_commit
+                || !live_base_matches
+                || !pr_row.is_final_external_merge(
+                    parent_state,
+                    default_branch,
+                    merged_into_branch,
+                    live_head,
+                    approved_green,
+                )
+            {
                 let mut esc_ids = vec![change_id.to_string()];
                 // P1 #8 (RFC-004 §5.2): Escalate BOTH child AND affected same-repo parent Change!
                 if let Some(ref pid) = pr_row.parent_change_id {
@@ -517,6 +529,7 @@ pub fn evaluate_poll_batch_in_store(
             &updated_prs,
             &new_ledger_entries,
             &[],
+            None,
             None,
             None,
             None,
@@ -713,6 +726,7 @@ pub fn evaluate_poll_batch_in_store(
             None,
             None,
             None,
+            None,
             &[],
             now_ms,
         )?;
@@ -746,12 +760,29 @@ pub fn evaluate_poll_batch_in_store(
         None
     };
 
-    // P0 #3: Resolve the Workflow v2 target and build the durable successor (Harness / Human / Wait)
-    // so it commits inside the EXACT SAME transaction as consuming the external wait!
+    // P0 #3: Resolve the Workflow v2 target and build the durable successor (Harness / Human / Wait
+    // OR outer `all_merged` stage like `doc`!) AND durable control-action intent so NOTHING is ever
+    // lost if the daemon crashes right after consuming the external wait!
     let mut successor_attempt: Option<StageAttempt> = None;
     let mut successor_gate: Option<GateRecord> = None;
     let mut successor_wait: Option<ExternalWait> = None;
+    let mut pending_control_entry: Option<TaskMemoryEntry> = None;
     let mut extra_escalate: Vec<String> = Vec::new();
+
+    let mk_control = |payload: serde_json::Value| -> TaskMemoryEntry {
+        let content = payload.to_string();
+        TaskMemoryEntry {
+            id: format!("tm-{}", Uuid::new_v4().simple()),
+            run_id: run_id.to_string(),
+            change_id: None,
+            scope_kind: TaskMemoryScopeKind::Initiative,
+            mem_key: format!("control/pending_action/{change_id}"),
+            revision: 1,
+            content_sha256: sha256_hex(content.as_bytes()),
+            content,
+            updated_at_ms: now_ms,
+        }
+    };
 
     if !is_legacy_v1_yaml(&run.workflow_yaml)
         && let Ok(wf) = parse_and_validate_workflow_v2(&run.workflow_yaml)
@@ -840,15 +871,129 @@ pub fn evaluate_poll_batch_in_store(
                 V2TransitionTarget::NeedsIntervention { .. } => {
                     extra_escalate.push(change_id.to_string());
                 }
-                V2TransitionTarget::ChangeDone
-                | V2TransitionTarget::Completed
-                | V2TransitionTarget::Cancelled
-                | V2TransitionTarget::Replan => {}
+                V2TransitionTarget::ChangeDone => {
+                    if transition_key == "merged_externally" {
+                        // Check whether ALL active-Plan Changes are now Merged (including this one)!
+                        let plan_changes = match active_plan {
+                            Some(ref ap) => s.list_changes(Some(run_id), Some(&ap.id))?,
+                            None => Vec::new(),
+                        };
+                        let all_now_merged = !plan_changes.is_empty()
+                            && plan_changes.iter().all(|c| {
+                                c.id == change_id
+                                    || matches!(
+                                        c.status,
+                                        ChangeStatus::Merged
+                                            | ChangeStatus::Superseded
+                                            | ChangeStatus::Cancelled
+                                    )
+                            });
+                        if all_now_merged {
+                            let loop_target = wf
+                                .stages
+                                .iter()
+                                .find(|st| st.kind == StageKind::ChangeLoop)
+                                .and_then(|st| st.transitions.get("all_merged"))
+                                .map(String::as_str)
+                                .unwrap_or("$completed");
+                            if loop_target == "$completed" {
+                                pending_control_entry = Some(mk_control(serde_json::json!({
+                                    "kind": "complete_after_merge",
+                                    "change_id": change_id
+                                })));
+                            } else if let Ok(outer_stage) = find_stage_v2(&wf, loop_target, false) {
+                                // Atomically persist the outer `all_merged` successor (e.g. `doc`)
+                                // inside the EXACT SAME transaction!
+                                match outer_stage.kind {
+                                    StageKind::Harness => {
+                                        let next_no = prior_attempts
+                                            .iter()
+                                            .filter(|a| {
+                                                a.stage_id == outer_stage.id
+                                                    && a.change_id.is_none()
+                                            })
+                                            .map(|a| a.attempt_no)
+                                            .max()
+                                            .unwrap_or(0)
+                                            .saturating_add(1);
+                                        successor_attempt = Some(StageAttempt {
+                                            id: format!("att-{}", Uuid::new_v4().simple()),
+                                            run_id: run_id.to_string(),
+                                            change_id: None,
+                                            stage_id: outer_stage.id.clone(),
+                                            stage_kind: StageKind::Harness,
+                                            board_column: outer_stage.board_column,
+                                            stage_label: outer_stage
+                                                .label
+                                                .clone()
+                                                .or_else(|| Some(outer_stage.id.clone())),
+                                            attempt_no: next_no,
+                                            parent_attempt_id: Some(attempt_id.to_string()),
+                                            transition_reason: Some("all_changes_merged".into()),
+                                            node_id: Some(NodeId::local()),
+                                            persona_id: outer_stage.persona.clone(),
+                                            mux_handle: None,
+                                            last_event_offset: 0,
+                                            status: StageAttemptStatus::Queued,
+                                            verdict: None,
+                                            outcome_transition: None,
+                                            started_at_ms: now_ms,
+                                            ended_at_ms: None,
+                                        });
+                                    }
+                                    StageKind::Human => {
+                                        let (att, gate) = build_human_stage_and_gate(
+                                            &prior_attempts,
+                                            run_id,
+                                            None,
+                                            outer_stage,
+                                            Some(attempt_id),
+                                            Some("all_changes_merged"),
+                                            vec![],
+                                            now_ms,
+                                        );
+                                        successor_attempt = Some(att);
+                                        successor_gate = Some(gate);
+                                    }
+                                    StageKind::Wait | StageKind::ChangeLoop => {}
+                                }
+                            }
+                        } else {
+                            pending_control_entry = Some(mk_control(serde_json::json!({
+                                "kind": "post_merge",
+                                "change_id": change_id
+                            })));
+                        }
+                    } else if transition_key == "approved_and_green" {
+                        pending_control_entry = Some(mk_control(serde_json::json!({
+                            "kind": "execute_merge",
+                            "change_id": change_id
+                        })));
+                    }
+                }
+                V2TransitionTarget::Completed => {
+                    pending_control_entry = Some(mk_control(serde_json::json!({
+                        "kind": "complete_after_merge",
+                        "change_id": change_id
+                    })));
+                }
+                V2TransitionTarget::Cancelled => {
+                    pending_control_entry = Some(mk_control(serde_json::json!({
+                        "kind": "cancel_run",
+                        "change_id": change_id
+                    })));
+                }
+                V2TransitionTarget::Replan => {
+                    pending_control_entry = Some(mk_control(serde_json::json!({
+                        "kind": "replan",
+                        "change_id": change_id
+                    })));
+                }
             }
         }
     }
 
-    // Single atomic `BEGIN IMMEDIATE` compare-and-consume + durable successor commit!
+    // Single atomic `BEGIN IMMEDIATE` compare-and-consume + durable successor/control commit!
     s.commit_external_wait_evaluation_atomic(
         run_id,
         wait_id,
@@ -858,6 +1003,7 @@ pub fn evaluate_poll_batch_in_store(
         &new_ledger_entries,
         &consumed_ledger_ids,
         review_tm.as_ref(),
+        pending_control_entry.as_ref(),
         Some(transition_key),
         successor_attempt.as_ref(),
         successor_gate.as_ref(),

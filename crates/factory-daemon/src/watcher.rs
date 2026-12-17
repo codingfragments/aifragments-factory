@@ -336,6 +336,12 @@ pub async fn reconcile_external_waits_and_restacks(state: &AppState) -> Result<u
                 ids.insert(pr.run_id);
             }
         }
+        for rid in store
+            .list_runs_with_pending_control_actions()
+            .map_err(|e| e.to_string())?
+        {
+            ids.insert(rid);
+        }
         ids.into_iter().collect()
     };
 
@@ -367,6 +373,18 @@ pub async fn reconcile_external_waits_and_restacks(state: &AppState) -> Result<u
             total += n;
             state.broadcast(DaemonSseEvent::StateUpdated {
                 reason: "external_wait_advanced".into(),
+                ts_ms: now_ms,
+            });
+        }
+        if let Ok(n) = state
+            .engine
+            .reconcile_pending_v2_control_actions_for_run(&state.store, &run_id, now_ms)
+            .await
+            && n > 0
+        {
+            total += n;
+            state.broadcast(DaemonSseEvent::StateUpdated {
+                reason: "control_action_reconciled".into(),
                 ts_ms: now_ms,
             });
         }

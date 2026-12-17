@@ -353,6 +353,26 @@ pub fn supersede_active_plan_for_replan(
     max_plan_revisions: u32,
     now_ms: i64,
 ) -> EngineResult<ReplanOutcome> {
+    supersede_active_plan_with_optional_draft(
+        store,
+        run_id,
+        new_plan_yaml,
+        None,
+        max_plan_revisions,
+        now_ms,
+    )
+}
+
+/// Supersede the active Plan into either a freshly created `Plan v(N+1)` OR an already-persisted
+/// Draft Plan (preserving its existing ID & version so `UNIQUE(run_id, version)` never collides — P0 #6).
+pub fn supersede_active_plan_with_optional_draft(
+    store: &Mutex<FactoryStore>,
+    run_id: &str,
+    new_plan_yaml: &str,
+    existing_draft_id: Option<&str>,
+    max_plan_revisions: u32,
+    now_ms: i64,
+) -> EngineResult<ReplanOutcome> {
     let parsed = parse_and_validate_plan_yaml(new_plan_yaml)?;
     let s = store
         .lock()
@@ -387,8 +407,27 @@ pub fn supersede_active_plan_for_replan(
         });
     }
 
-    let next_version = active_plan.version.saturating_add(1);
-    let new_plan_id = format!("plan-{}", Uuid::new_v4().simple());
+    let all_plans = s.list_plans(Some(run_id))?;
+    let reused_draft = existing_draft_id.and_then(|did| {
+        all_plans
+            .iter()
+            .find(|p| p.id == did && p.status == PlanStatus::Draft)
+            .cloned()
+    });
+    let (new_plan_id, next_version) = match reused_draft {
+        Some(d) => (d.id, d.version),
+        None => {
+            let max_v = all_plans
+                .iter()
+                .map(|p| p.version)
+                .max()
+                .unwrap_or(active_plan.version);
+            (
+                format!("plan-{}", Uuid::new_v4().simple()),
+                max_v.saturating_add(1),
+            )
+        }
+    };
     let delivery_override_json = parsed
         .delivery_override
         .as_ref()

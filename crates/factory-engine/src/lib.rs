@@ -25,6 +25,7 @@ pub use plan_v2::{
     PlanChangeSpecYaml, PlanDeliveryOverrideYaml, PlanSpecYaml, ReplanOutcome,
     build_change_workspace, order_changes_by_plan, parse_and_validate_plan_yaml,
     select_ready_changes, supersede_active_plan_for_replan,
+    supersede_active_plan_with_optional_draft,
 };
 pub use restack::{
     ArtifactInputManifest, PinnedArtifactInputs, RestackOutcome,

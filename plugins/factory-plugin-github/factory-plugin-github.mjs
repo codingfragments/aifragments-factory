@@ -61,15 +61,15 @@ function handlePoll(params) {
 	const baseBranch = pr.baseRefName || '';
 	const events = [];
 
-	if (pr.state === 'MERGED') {
+	if (pr.state === 'MERGED' && pr.mergeCommit?.oid) {
 		events.push({
 			type: 'pr_merged',
 			change_id,
 			repo_id,
 			pr_number,
-			external_event_id: `merged:${pr_number}:${pr.mergeCommit?.oid || headSha}`,
+			external_event_id: `merged:${pr_number}:${pr.mergeCommit.oid}`,
 			merged_into_branch: baseBranch,
-			merge_commit_sha: pr.mergeCommit?.oid || headSha,
+			merge_commit_sha: pr.mergeCommit.oid,
 			merged_by: pr.mergedBy?.login || null,
 			ts_ms: nowMs
 		});
