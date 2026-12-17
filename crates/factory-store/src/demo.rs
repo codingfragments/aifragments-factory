@@ -966,6 +966,421 @@ fn seed_requirements_and_runs(store: &FactoryStore) -> StoreResult<()> {
     )?;
     store.mark_gate_delivered("gate-m0-grill", BASE_TS + 7_050)?;
 
+    // 7) Workflow v2 Stacked Multi-Plan / Multi-Change Run (`run-atlas-stacked-v2`) with
+    //    Plan v1 (superseded) -> Plan v2 (active), 3 stacked Changes, PR #101 merged & PR #102 open,
+    //    conflict_resolve -> merge_verify chain, pending ExternalWait, and pending HumanStageDecision!
+    seed_atlas_stacked_v2_run(store)?;
+
+    Ok(())
+}
+
+fn seed_atlas_stacked_v2_run(store: &FactoryStore) -> StoreResult<()> {
+    store.upsert_requirement(&Requirement {
+        id: "req-atlas-stacked-v2".into(),
+        project_id: "proj-atlas".into(),
+        slug: "stacked-gateway-v2".into(),
+        title: "Migrate Payment Gateway to v2 across API -> SDK -> Web (Stacked PRs)".into(),
+        description: "Workflow v2 stacked multi-PR migration with Plan v1->v2 replanning, conflict resolution via merge-verifier, external PR sensor wait, and HumanStageDecision signoff.".into(),
+        target_repo_ids: vec![
+            "repo-atlas-api".into(),
+            "repo-atlas-sdk".into(),
+            "repo-atlas-web".into(),
+        ],
+        workflow_family: "refactor-stacked".into(),
+        status: RequirementStatus::WaitingForHuman,
+        created_at_ms: BASE_TS + 30_000,
+    })?;
+
+    let ws = RequirementWorkspace::new(
+        "/work/atlas/req-atlas-stacked-v2",
+        vec![
+            RepoWorktree {
+                repo_id: "repo-atlas-api".into(),
+                slug: "api".into(),
+                path: "/work/atlas/req-atlas-stacked-v2/repos/api".into(),
+                branch: "factory/stacked-gw-api".into(),
+                base_ref: "main".into(),
+            },
+            RepoWorktree {
+                repo_id: "repo-atlas-sdk".into(),
+                slug: "sdk".into(),
+                path: "/work/atlas/req-atlas-stacked-v2/repos/sdk".into(),
+                branch: "factory/stacked-gw-sdk".into(),
+                base_ref: "main".into(),
+            },
+            RepoWorktree {
+                repo_id: "repo-atlas-web".into(),
+                slug: "web".into(),
+                path: "/work/atlas/req-atlas-stacked-v2/repos/web".into(),
+                branch: "factory/stacked-gw-web".into(),
+                base_ref: "main".into(),
+            },
+        ],
+    )
+    .expect("valid v2 stacked workspace");
+
+    let v2_yaml = r#"id: refactor-stacked-v2
+version: 2
+workflow_family: refactor-stacked
+stages:
+  - id: discover
+    kind: harness
+    persona: staff-explorer
+    max_retries: 2
+    transitions:
+      pass: plan
+  - id: plan
+    kind: harness
+    persona: staff-architect
+    max_retries: 3
+    transitions:
+      pass: plan_signoff
+  - id: plan_signoff
+    kind: human
+    max_cycles: 3
+    allow_plan_edit: true
+    transitions:
+      approve: execute_changes
+      revise: plan
+  - id: execute_changes
+    kind: change_loop
+    source: plan.yaml#changes
+    execution: sequential
+    transitions:
+      all_merged: $completed
+    stages:
+      - id: implement
+        kind: harness
+        persona: careful-implementer
+        max_retries: 3
+        transitions:
+          pass: test_review
+      - id: test_review
+        kind: harness
+        persona: adversarial-reviewer
+        max_retries: 3
+        transitions:
+          pass: pr_signoff
+      - id: pr_signoff
+        kind: human
+        max_cycles: 3
+        transitions:
+          approve: push_pr
+          revise: implement
+      - id: push_pr
+        kind: harness
+        persona: release-operator
+        max_retries: 3
+        transitions:
+          pass: pr_review_wait
+      - id: pr_review_wait
+        kind: wait
+        sensor:
+          plugin: github
+          event_types: [pr_merged]
+          poll_interval_secs: 90
+          config: {}
+        transitions:
+          merged_externally: $change_done
+"#;
+
+    store.upsert_run(&Run {
+        id: "run-atlas-stacked-v2".into(),
+        requirement_id: "req-atlas-stacked-v2".into(),
+        workflow_id: "refactor-stacked-v2".into(),
+        workflow_yaml: v2_yaml.into(),
+        status: RunStatus::WaitingForHuman,
+        current_stage: "pr_signoff".into(),
+        workspace: ws,
+        pr_set: vec![],
+        created_at_ms: BASE_TS + 30_100,
+        updated_at_ms: BASE_TS + 62_000,
+    })?;
+
+    store.upsert_plan(&Plan {
+        id: "plan-atlas-gw-v1".into(),
+        run_id: "run-atlas-stacked-v2".into(),
+        version: 1,
+        implicit: false,
+        status: PlanStatus::Superseded,
+        summary: "Initial 2-change payment gateway migration".into(),
+        plan_yaml: "plan_version: 1\nsummary: Initial 2-change migration\nchanges:\n  - id: ch-01-gateway-api\n    title: API endpoints\n    target_repos: [repo-atlas-api]\n  - id: ch-02-gateway-client\n    title: Combined SDK & Web\n    target_repos: [repo-atlas-sdk, repo-atlas-web]\n    depends_on: [ch-01-gateway-api]\n".into(),
+        delivery_override_json: None,
+        created_at_ms: BASE_TS + 34_000,
+        approved_at_ms: Some(BASE_TS + 35_000),
+    })?;
+    store.upsert_plan(&Plan {
+        id: "plan-atlas-gw-v2".into(),
+        run_id: "run-atlas-stacked-v2".into(),
+        version: 2,
+        implicit: false,
+        status: PlanStatus::Active,
+        summary: "3-change stacked gateway migration freezing merged API change".into(),
+        plan_yaml: "plan_version: 2\nsummary: 3-change stacked migration\nchanges:\n  - id: ch-01-gateway-api\n    title: API endpoints (merged)\n    target_repos: [repo-atlas-api]\n  - id: ch-02-gateway-sdk\n    title: Typed Gateway v2 SDK client\n    target_repos: [repo-atlas-sdk]\n    depends_on: [ch-01-gateway-api]\n  - id: ch-03-gateway-web\n    title: Checkout UI Gateway v2 wiring\n    target_repos: [repo-atlas-web]\n    depends_on: [ch-02-gateway-sdk]\n".into(),
+        delivery_override_json: None,
+        created_at_ms: BASE_TS + 41_000,
+        approved_at_ms: Some(BASE_TS + 42_000),
+    })?;
+
+    let mk_ws = |root: &str, rid: &str, slug: &str, branch: &str, base: &str| {
+        RequirementWorkspace::new(
+            root,
+            vec![RepoWorktree {
+                repo_id: rid.into(),
+                slug: slug.into(),
+                path: format!("{root}/repos/{slug}"),
+                branch: branch.into(),
+                base_ref: base.into(),
+            }],
+        )
+        .expect("valid change ws")
+    };
+    for ch in [
+        Change {
+            id: "ch-gw-v2-api".into(),
+            run_id: "run-atlas-stacked-v2".into(),
+            plan_id: "plan-atlas-gw-v2".into(),
+            slug: "ch-01-gateway-api".into(),
+            title: "Payment Gateway v2 API endpoints (merged)".into(),
+            target_repos: vec!["repo-atlas-api".into()],
+            depends_on: vec![],
+            acceptance_criteria: vec!["POST /v2/payments idempotent".into()],
+            workspace: mk_ws(
+                "/work/atlas/ch-gw-v1-api",
+                "repo-atlas-api",
+                "api",
+                "factory/gw-ch01-a1b2c3",
+                "main",
+            ),
+            branch_strategy: BranchStrategy::Stacked,
+            status: ChangeStatus::Merged,
+            current_stage: Some("merge".into()),
+            review_cycle_count: 1,
+            created_at_ms: BASE_TS + 42_000,
+            updated_at_ms: BASE_TS + 42_000,
+            merged_at_ms: Some(BASE_TS + 40_000),
+        },
+        Change {
+            id: "ch-gw-v2-sdk".into(),
+            run_id: "run-atlas-stacked-v2".into(),
+            plan_id: "plan-atlas-gw-v2".into(),
+            slug: "ch-02-gateway-sdk".into(),
+            title: "Typed Gateway v2 SDK client & retry adapter".into(),
+            target_repos: vec!["repo-atlas-sdk".into()],
+            depends_on: vec!["ch-01-gateway-api".into()],
+            acceptance_criteria: vec!["Zero breaking v1 exports".into()],
+            workspace: mk_ws(
+                "/work/atlas/ch-gw-v2-sdk",
+                "repo-atlas-sdk",
+                "sdk",
+                "factory/gw-ch02-sdk-d4e5f6",
+                "main",
+            ),
+            branch_strategy: BranchStrategy::Stacked,
+            status: ChangeStatus::WaitingForExternal,
+            current_stage: Some("pr_review_wait".into()),
+            review_cycle_count: 2,
+            created_at_ms: BASE_TS + 42_100,
+            updated_at_ms: BASE_TS + 58_000,
+            merged_at_ms: None,
+        },
+        Change {
+            id: "ch-gw-v2-web".into(),
+            run_id: "run-atlas-stacked-v2".into(),
+            plan_id: "plan-atlas-gw-v2".into(),
+            slug: "ch-03-gateway-web".into(),
+            title: "Checkout UI Gateway v2 wiring & fallback banner".into(),
+            target_repos: vec!["repo-atlas-web".into()],
+            depends_on: vec!["ch-02-gateway-sdk".into()],
+            acceptance_criteria: vec!["Playwright checkout happy path".into()],
+            workspace: mk_ws(
+                "/work/atlas/ch-gw-v2-web",
+                "repo-atlas-web",
+                "web",
+                "factory/gw-ch03-web-7a8b9c",
+                "factory/gw-ch02-sdk-d4e5f6",
+            ),
+            branch_strategy: BranchStrategy::Stacked,
+            status: ChangeStatus::WaitingForHuman,
+            current_stage: Some("pr_signoff".into()),
+            review_cycle_count: 1,
+            created_at_ms: BASE_TS + 42_200,
+            updated_at_ms: BASE_TS + 62_000,
+            merged_at_ms: None,
+        },
+    ] {
+        store.upsert_change(&ch)?;
+    }
+
+    store.upsert_change_repo_pr(&ChangeRepoPr {
+        id: "pr-gw-api".into(),
+        run_id: "run-atlas-stacked-v2".into(),
+        plan_id: "plan-atlas-gw-v2".into(),
+        change_id: "ch-gw-v2-api".into(),
+        repo_id: "repo-atlas-api".into(),
+        repo_slug: "api".into(),
+        branch: "factory/gw-ch01-a1b2c3".into(),
+        base_branch: "main".into(),
+        merge_order: 0,
+        pr_number: Some(101),
+        pr_url: Some("https://github.com/atlas-commerce/api/pull/101".into()),
+        expected_head_sha: Some("9f8e7d6c5b4a32109f8e7d6c5b4a32109f8e7d6c".into()),
+        remote_head_sha: Some("9f8e7d6c5b4a32109f8e7d6c5b4a32109f8e7d6c".into()),
+        pre_push_remote_sha: None,
+        pending_push_head_sha: None,
+        parent_change_id: None,
+        branch_point_sha: None,
+        restack_state: RestackState::Idle,
+        merge_commit_sha: Some("a1b2c3d4e5f60718293a4b5c6d7e8f9012345678".into()),
+        state: ChangePrState::Merged,
+        cursor_json: "{}".into(),
+        updated_at_ms: BASE_TS + 40_000,
+    })?;
+    store.upsert_change_repo_pr(&ChangeRepoPr {
+        id: "pr-gw-sdk".into(),
+        run_id: "run-atlas-stacked-v2".into(),
+        plan_id: "plan-atlas-gw-v2".into(),
+        change_id: "ch-gw-v2-sdk".into(),
+        repo_id: "repo-atlas-sdk".into(),
+        repo_slug: "sdk".into(),
+        branch: "factory/gw-ch02-sdk-d4e5f6".into(),
+        base_branch: "main".into(),
+        merge_order: 1,
+        pr_number: Some(102),
+        pr_url: Some("https://github.com/atlas-commerce/sdk/pull/102".into()),
+        expected_head_sha: Some("4c3b2a109f8e7d6c5b4a32109f8e7d6c5b4a3210".into()),
+        remote_head_sha: Some("4c3b2a109f8e7d6c5b4a32109f8e7d6c5b4a3210".into()),
+        pre_push_remote_sha: None,
+        pending_push_head_sha: None,
+        parent_change_id: None,
+        branch_point_sha: Some("a1b2c3d4e5f60718293a4b5c6d7e8f9012345678".into()),
+        restack_state: RestackState::Idle,
+        merge_commit_sha: None,
+        state: ChangePrState::Open,
+        cursor_json: r#"{"poll_interval_secs":90}"#.into(),
+        updated_at_ms: BASE_TS + 58_000,
+    })?;
+
+    for att in [
+        StageAttempt {
+            id: "att-gw-disc-1".into(),
+            run_id: "run-atlas-stacked-v2".into(),
+            change_id: None,
+            stage_id: "discover".into(),
+            stage_kind: StageKind::Harness,
+            board_column: SemanticBoardColumn::Discover,
+            stage_label: Some("Refactor Discovery".into()),
+            attempt_no: 1,
+            parent_attempt_id: None,
+            transition_reason: Some("initial_v2".into()),
+            node_id: Some(NodeId::local()),
+            persona_id: Some("staff-explorer".into()),
+            mux_handle: None,
+            last_event_offset: 800,
+            status: StageAttemptStatus::Succeeded,
+            verdict: Some(StageVerdict::Pass),
+            outcome_transition: Some("pass".into()),
+            started_at_ms: BASE_TS + 30_200,
+            ended_at_ms: Some(BASE_TS + 32_000),
+        },
+        StageAttempt {
+            id: "att-gw-plan-1".into(),
+            run_id: "run-atlas-stacked-v2".into(),
+            change_id: None,
+            stage_id: "plan".into(),
+            stage_kind: StageKind::Harness,
+            board_column: SemanticBoardColumn::Plan,
+            stage_label: Some("Stacked Refactor Plan".into()),
+            attempt_no: 1,
+            parent_attempt_id: Some("att-gw-disc-1".into()),
+            transition_reason: Some("pass".into()),
+            node_id: Some(NodeId::local()),
+            persona_id: Some("staff-architect".into()),
+            mux_handle: None,
+            last_event_offset: 1200,
+            status: StageAttemptStatus::Succeeded,
+            verdict: Some(StageVerdict::Pass),
+            outcome_transition: Some("pass".into()),
+            started_at_ms: BASE_TS + 32_100,
+            ended_at_ms: Some(BASE_TS + 34_000),
+        },
+        StageAttempt {
+            id: "att-gw-sdk-wait-1".into(),
+            run_id: "run-atlas-stacked-v2".into(),
+            change_id: Some("ch-gw-v2-sdk".into()),
+            stage_id: "pr_review_wait".into(),
+            stage_kind: StageKind::Wait,
+            board_column: SemanticBoardColumn::PrAndMerge,
+            stage_label: Some("PR Awaiting Review".into()),
+            attempt_no: 1,
+            parent_attempt_id: None,
+            transition_reason: Some("pass".into()),
+            node_id: None,
+            persona_id: None,
+            mux_handle: None,
+            last_event_offset: 0,
+            status: StageAttemptStatus::WaitingForExternal,
+            verdict: None,
+            outcome_transition: None,
+            started_at_ms: BASE_TS + 56_100,
+            ended_at_ms: None,
+        },
+        StageAttempt {
+            id: "att-gw-web-signoff-1".into(),
+            run_id: "run-atlas-stacked-v2".into(),
+            change_id: Some("ch-gw-v2-web".into()),
+            stage_id: "pr_signoff".into(),
+            stage_kind: StageKind::Human,
+            board_column: SemanticBoardColumn::PrAndMerge,
+            stage_label: Some("Pre-PR Sign-Off".into()),
+            attempt_no: 1,
+            parent_attempt_id: None,
+            transition_reason: Some("pass".into()),
+            node_id: None,
+            persona_id: None,
+            mux_handle: None,
+            last_event_offset: 0,
+            status: StageAttemptStatus::WaitingForHuman,
+            verdict: None,
+            outcome_transition: None,
+            started_at_ms: BASE_TS + 61_600,
+            ended_at_ms: None,
+        },
+    ] {
+        store.upsert_stage_attempt(&att)?;
+    }
+
+    store.upsert_external_wait(&ExternalWait {
+        id: "wait-gw-sdk-102".into(),
+        run_id: "run-atlas-stacked-v2".into(),
+        attempt_id: "att-gw-sdk-wait-1".into(),
+        plugin_id: "github".into(),
+        status: ExternalWaitStatus::Pending,
+        sensor_config_json: r#"{"poll_interval_secs":90}"#.into(),
+        created_at_ms: BASE_TS + 56_100,
+        resolved_at_ms: None,
+        consumed_at_ms: None,
+    })?;
+
+    store.register_gate_request(&GateRecord {
+        id: "gate-gw-web-pr-signoff".into(),
+        run_id: "run-atlas-stacked-v2".into(),
+        attempt_id: "att-gw-web-signoff-1".into(),
+        gate_type: GateType::HumanStageDecision,
+        status: GateStatus::Pending,
+        request: GatePayload::HumanStageDecision {
+            stage_id: "pr_signoff".into(),
+            stage_label: Some("Pre-PR Sign-Off (ch-03-gateway-web)".into()),
+            prompt: Some("Review Checkout UI Gateway v2 diff stacked on PR #102.".into()),
+            artifact_ids: vec![],
+            transitions: vec!["approve".into(), "revise".into()],
+            allow_plan_edit: false,
+        },
+        response: None,
+        created_at_ms: BASE_TS + 61_700,
+        resolved_at_ms: None,
+    })?;
+
     Ok(())
 }
 

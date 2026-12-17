@@ -1,26 +1,37 @@
 import type {
+	Change,
+	ChangeRepoPr,
+	ExternalWait,
 	FactorySnapshot,
 	FeedbackItem,
 	GateRecord,
+	Plan,
 	Project,
 	Requirement,
 	Run,
 	RunStatus,
-	StageAttempt
+	SemanticBoardColumn,
+	StageAttempt,
+	StageKind
 } from './generated';
 
 export interface KanbanColumn {
-	id: string;
+	id: SemanticBoardColumn;
 	label: string;
 }
 
+/**
+ * Unified 7-column semantic Swimlane Kanban model (RFC-004 §3.2).
+ * Heterogeneous workflows (v1 & v2 playbooks) share these 7 columns while each card
+ * preserves its private per-stage display label (`stageLabel`) and semantic `stageKind`.
+ */
 export const KANBAN_COLUMNS: KanbanColumn[] = [
+	{ id: 'intake', label: 'Intake' },
 	{ id: 'discover', label: 'Discover' },
 	{ id: 'plan', label: 'Plan' },
 	{ id: 'implement', label: 'Implement' },
-	{ id: 'test', label: 'Test' },
-	{ id: 'review', label: 'Review / Arch / Docs' },
-	{ id: 'pr_deploy', label: 'PR / Deploy' },
+	{ id: 'verify', label: 'Verify' },
+	{ id: 'pr_and_merge', label: 'PR & Merge' },
 	{ id: 'done', label: 'Done' }
 ];
 
@@ -30,23 +41,69 @@ export interface RunCardView {
 	project: Project | undefined;
 	latestAttempt: StageAttempt | undefined;
 	pendingGates: GateRecord[];
-	columnId: string;
+	pendingWaits: ExternalWait[];
+	activePlan: Plan | undefined;
+	planCount: number;
+	changes: Change[];
+	mergedChangeCount: number;
+	prs: ChangeRepoPr[];
+	hasConflict: boolean;
+	stageLabel: string;
+	stageKind: StageKind | null;
+	columnId: SemanticBoardColumn;
 	needsAttention: boolean;
 }
 
 export interface ProjectSwimlane {
 	project: Project;
-	byColumn: Record<string, RunCardView[]>;
+	byColumn: Record<SemanticBoardColumn, RunCardView[]>;
 	totalRuns: number;
 	attentionCount: number;
 }
 
-export function resolveRunColumn(run: Run): string {
+export function fallbackColumnForStageId(stageId: string): SemanticBoardColumn {
+	switch (stageId) {
+		case 'intake':
+		case 'enqueue':
+			return 'intake';
+		case 'discover':
+		case 'discuss':
+			return 'discover';
+		case 'plan':
+		case 'plan_signoff':
+		case 'plan_gate':
+			return 'plan';
+		case 'implement':
+		case 'conflict_resolve':
+		case 'execute_changes':
+			return 'implement';
+		case 'test':
+		case 'review':
+		case 'test_review':
+		case 'review_gate':
+		case 'merge_verify':
+			return 'verify';
+		case 'pr_deploy':
+		case 'pr_signoff':
+		case 'push_pr':
+		case 'pr_review_wait':
+		case 'merge':
+		case 'merge_confirm':
+		case 'doc':
+			return 'pr_and_merge';
+		default:
+			return 'discover';
+	}
+}
+
+export function resolveRunColumn(run: Run, latestAttempt?: StageAttempt): SemanticBoardColumn {
 	if (run.status === 'completed') {
 		return 'done';
 	}
-	const known = KANBAN_COLUMNS.some((c) => c.id === run.current_stage);
-	return known ? run.current_stage : 'discover';
+	if (latestAttempt) {
+		return latestAttempt.board_column;
+	}
+	return fallbackColumnForStageId(run.current_stage);
 }
 
 export function isAttentionStatus(status: RunStatus): boolean {
@@ -68,17 +125,43 @@ export function buildProjectSwimlanes(snapshot: FactorySnapshot): ProjectSwimlan
 		const attempts = snapshot.stage_attempts
 			.filter((a) => a.run_id === run.id)
 			.sort((a, b) => b.started_at_ms - a.started_at_ms);
+		const latestAttempt = attempts[0];
 		const pendingGates = snapshot.gates.filter(
 			(g) => g.run_id === run.id && g.status === 'pending'
 		);
+		const pendingWaits = snapshot.external_waits.filter(
+			(w) => w.run_id === run.id && w.status === 'pending'
+		);
+		const runPlans = snapshot.plans
+			.filter((p) => p.run_id === run.id)
+			.sort((a, b) => b.version - a.version);
+		const activePlan = runPlans.find((p) => p.status === 'active') ?? runPlans[0];
+		const changes = activePlan
+			? snapshot.changes.filter((c) => c.run_id === run.id && c.plan_id === activePlan.id)
+			: snapshot.changes.filter((c) => c.run_id === run.id);
+		const mergedChangeCount = changes.filter((c) => c.status === 'merged').length;
+		const prs = activePlan
+			? snapshot.change_repo_prs.filter((p) => p.run_id === run.id && p.plan_id === activePlan.id)
+			: snapshot.change_repo_prs.filter((p) => p.run_id === run.id);
+		const hasConflict = prs.some((p) => p.restack_state === 'conflict');
+
 		const card: RunCardView = {
 			run,
 			requirement,
 			project,
-			latestAttempt: attempts[0],
+			latestAttempt,
 			pendingGates,
-			columnId: resolveRunColumn(run),
-			needsAttention: isAttentionStatus(run.status) || pendingGates.length > 0
+			pendingWaits,
+			activePlan,
+			planCount: runPlans.length,
+			changes,
+			mergedChangeCount,
+			prs,
+			hasConflict,
+			stageLabel: latestAttempt?.stage_label ?? latestAttempt?.stage_id ?? run.current_stage,
+			stageKind: latestAttempt?.stage_kind ?? null,
+			columnId: resolveRunColumn(run, latestAttempt),
+			needsAttention: isAttentionStatus(run.status) || pendingGates.length > 0 || hasConflict
 		};
 		const pid = project?.id ?? 'unassigned';
 		const list = cardsByProject.get(pid) ?? [];
@@ -88,14 +171,18 @@ export function buildProjectSwimlanes(snapshot: FactorySnapshot): ProjectSwimlan
 
 	return snapshot.projects.map((project) => {
 		const cards = cardsByProject.get(project.id) ?? [];
-		const byColumn: Record<string, RunCardView[]> = {};
-		for (const col of KANBAN_COLUMNS) {
-			byColumn[col.id] = [];
-		}
+		const byColumn = {
+			intake: [],
+			discover: [],
+			plan: [],
+			implement: [],
+			verify: [],
+			pr_and_merge: [],
+			done: []
+		} as Record<SemanticBoardColumn, RunCardView[]>;
 		for (const card of cards) {
 			byColumn[card.columnId].push(card);
 		}
-		// Sort cards needing attention first in every column
 		for (const col of KANBAN_COLUMNS) {
 			byColumn[col.id].sort((a, b) => {
 				if (a.needsAttention !== b.needsAttention) {
@@ -165,6 +252,32 @@ export function formatRunStatus(status: RunStatus): string {
 	}
 }
 
+export function formatStageKind(kind: StageKind): string {
+	switch (kind) {
+		case 'harness':
+			return 'Harness';
+		case 'human':
+			return 'Human Gate';
+		case 'wait':
+			return 'External Wait';
+		case 'change_loop':
+			return 'Change Loop';
+	}
+}
+
+export function stageKindBadgeClasses(kind: StageKind): string {
+	switch (kind) {
+		case 'human':
+			return 'bg-ctp-yellow/15 text-ctp-status-yellow border-ctp-yellow/45';
+		case 'wait':
+			return 'bg-ctp-lavender/15 text-ctp-lavender border-ctp-lavender/45';
+		case 'change_loop':
+			return 'bg-ctp-teal/15 text-ctp-teal border-ctp-teal/45';
+		default:
+			return 'bg-ctp-surface0 text-ctp-subtext1 border-ctp-surface1';
+	}
+}
+
 export function formatFeedbackMarkdown(items: FeedbackItem[]): string {
 	const lines = ['# Local Feedback Backlog', ''];
 	if (items.length === 0) {
@@ -172,7 +285,9 @@ export function formatFeedbackMarkdown(items: FeedbackItem[]): string {
 		return lines.join('\n') + '\n';
 	}
 	for (const item of items) {
-		lines.push(`- **[${item.kind} | ${item.status}]** \`${item.id}\` — ${item.title} (\`route: ${item.route}\`)`);
+		lines.push(
+			`- **[${item.kind} | ${item.status}]** \`${item.id}\` — ${item.title} (\`route: ${item.route}\`)`
+		);
 		if (item.notes) {
 			lines.push(`  - ${item.notes}`);
 		}

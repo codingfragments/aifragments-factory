@@ -223,7 +223,8 @@ mod tests {
         let snap: FactorySnapshot = serde_json::from_slice(&body).unwrap();
         assert!(snap.demo_mode);
         assert_eq!(snap.projects.len(), 2);
-        assert_eq!(snap.runs.len(), 6);
+        assert_eq!(snap.runs.len(), 7);
+        assert_eq!(snap.plans.len(), 2);
 
         // 3. POST /api/stages/launch rejected cleanly in demo mode
         let launch_resp = app

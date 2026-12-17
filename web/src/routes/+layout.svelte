@@ -78,7 +78,7 @@
 						aifragments-factory
 					</div>
 					<div class="text-[11px] text-ctp-subtext0 leading-none">
-						Sovereign Agentic Coding Factory · M0
+						Sovereign Agentic Coding Factory · M1b
 					</div>
 				</div>
 			</a>

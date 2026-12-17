@@ -3195,18 +3195,29 @@ mod tests {
         assert_eq!(snap1.projects.len(), 2);
         assert_eq!(snap1.repositories.len(), 4);
         assert_eq!(snap1.nodes.len(), 2);
-        assert_eq!(snap1.requirements.len(), 6);
-        assert_eq!(snap1.runs.len(), 6);
+        assert_eq!(snap1.requirements.len(), 7);
+        assert_eq!(snap1.runs.len(), 7);
+        assert_eq!(snap1.plans.len(), 2);
+        assert_eq!(snap1.changes.len(), 3);
+        assert_eq!(snap1.change_repo_prs.len(), 2);
+        assert_eq!(snap1.external_waits.len(), 1);
 
-        // Every seeded run's workflow_yaml must deserialize into WorkflowSpec
+        // Every seeded run's workflow_yaml must deserialize into WorkflowSpec (v1) or WorkflowSpecV2 (v2)
         for run in &snap1.runs {
-            let wf: WorkflowSpec =
-                serde_yaml::from_str(&run.workflow_yaml).expect("parse seeded workflow_yaml");
-            assert_eq!(wf.id, run.workflow_id);
-            assert_eq!(wf.stages.len(), 6);
+            if run.workflow_id.ends_with("-v2") {
+                let wf: WorkflowSpecV2 = serde_yaml::from_str(&run.workflow_yaml)
+                    .expect("parse seeded v2 workflow_yaml");
+                assert_eq!(wf.id, run.workflow_id);
+                assert!(!wf.stages.is_empty());
+            } else {
+                let wf: WorkflowSpec =
+                    serde_yaml::from_str(&run.workflow_yaml).expect("parse seeded workflow_yaml");
+                assert_eq!(wf.id, run.workflow_id);
+                assert_eq!(wf.stages.len(), 6);
+            }
         }
 
-        // All 4 gate types must be present as PENDING gates in Demo Mode
+        // All 5 gate types must be present as PENDING gates in Demo Mode
         let pending = store.list_gates(true).expect("pending gates");
         assert!(pending.iter().any(|g| g.gate_type == GateType::Ask));
         assert!(pending.iter().any(|g| g.gate_type == GateType::Brief));
@@ -3215,6 +3226,11 @@ mod tests {
             pending
                 .iter()
                 .any(|g| g.gate_type == GateType::StageApproval)
+        );
+        assert!(
+            pending
+                .iter()
+                .any(|g| g.gate_type == GateType::HumanStageDecision)
         );
 
         // All seeded artifacts must have valid 64-hex SHA-256 digests
@@ -3616,7 +3632,7 @@ mod tests {
             .load_snapshot(false)
             .expect("load reopened snapshot");
         assert_eq!(snap.projects.len(), 2);
-        assert_eq!(snap.runs.len(), 6);
+        assert_eq!(snap.runs.len(), 7);
         assert!(
             !reopened
                 .search_memory("vendor neutral", 5)

@@ -3,7 +3,9 @@
 	import {
 		buildProjectSwimlanes,
 		formatRunStatus,
+		formatStageKind,
 		KANBAN_COLUMNS,
+		stageKindBadgeClasses,
 		statusBadgeClasses
 	} from '$lib/board';
 	import { missionStore } from '$lib/store.svelte';
@@ -18,10 +20,11 @@
 	let prompt = $state('');
 	let launching = $state(false);
 
-	// M1a: Full 6-stage isolated-worktree Requirement launcher
+	// M1a/v2: Full Requirement launcher with Workflow v2 playbook selector
 	let newReqOpen = $state(false);
 	let selectedProjectId = $state('');
 	let selectedRepoIds = $state<string[]>([]);
+	let selectedWorkflowId = $state('feature-sdlc-v2');
 	let newReqTitle = $state('');
 	let newReqDescription = $state('');
 	let newReqError = $state<string | null>(null);
@@ -60,12 +63,15 @@
 		startingReq = true;
 		newReqError = null;
 		try {
+			const chosenWf = missionStore.workflows.find((w) => w.id === selectedWorkflowId);
+			const workflowYaml =
+				chosenWf && chosenWf.stages.length > 0 ? JSON.stringify(chosenWf) : null;
 			const runId = await missionStore.startRequirement({
 				project_id: selectedProjectId,
 				title: newReqTitle,
 				description: newReqDescription,
 				target_repo_ids: selectedRepoIds,
-				workflow_yaml: null
+				workflow_yaml: workflowYaml
 			});
 			if (runId) {
 				newReqOpen = false;
@@ -188,6 +194,22 @@
 									</a>
 								</div>
 
+								<!-- RFC-004 §3.2: Private per-card stage label + semantic kind + workflow playbook -->
+								<div class="flex flex-wrap items-center gap-1 text-[10px]">
+									<span class="font-mono text-ctp-subtext1 font-medium truncate max-w-[140px]">
+										{card.stageLabel}
+									</span>
+									{#if card.stageKind && card.stageKind !== 'harness'}
+										<span
+											class="rounded border px-1 py-0.2 font-medium {stageKindBadgeClasses(
+												card.stageKind
+											)}"
+										>
+											{formatStageKind(card.stageKind)}
+										</span>
+									{/if}
+								</div>
+
 								<div class="flex flex-wrap items-center gap-1.5">
 									<span
 										class="inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-medium {statusBadgeClasses(
@@ -197,11 +219,25 @@
 										{formatRunStatus(card.run.status)}
 									</span>
 
-									{#if card.run.workspace.repos.length > 1}
+									{#if card.activePlan && card.changes.length > 0}
+										<span
+											class="rounded bg-ctp-teal/15 border border-ctp-teal/40 px-1.5 py-0.5 text-[10px] font-mono text-ctp-teal"
+										>
+											Plan v{card.activePlan.version} · {card.mergedChangeCount}/{card.changes.length}
+										</span>
+									{:else if card.run.workspace.repos.length > 1}
 										<span
 											class="rounded bg-ctp-surface0 px-1.5 py-0.5 text-[10px] font-mono text-ctp-subtext1"
 										>
 											{card.run.workspace.repos.length} repos
+										</span>
+									{/if}
+
+									{#if card.hasConflict}
+										<span
+											class="rounded bg-ctp-red/18 border border-ctp-red/50 px-1.5 py-0.5 text-[10px] font-semibold text-ctp-status-red"
+										>
+											CONFLICT
 										</span>
 									{/if}
 
@@ -210,7 +246,7 @@
 											href="/runs/{card.run.id}"
 											class="rounded bg-ctp-yellow/18 border border-ctp-yellow/50 px-1.5 py-0.5 text-[10px] uppercase font-semibold text-ctp-status-yellow hover:bg-ctp-yellow/28"
 										>
-											{gate.gate_type}
+											{gate.gate_type === 'human_stage_decision' ? 'signoff' : gate.gate_type}
 										</a>
 									{/each}
 								</div>
@@ -280,6 +316,23 @@
 						{#each missionStore.snapshot.projects as proj (proj.id)}
 							<option value={proj.id}>{proj.name} ({proj.slug})</option>
 						{/each}
+					</select>
+				</label>
+
+				<label class="space-y-1 block">
+					<span class="text-ctp-subtext0">Workflow Playbook</span>
+					<select
+						bind:value={selectedWorkflowId}
+						class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-ctp-text"
+					>
+						{#each missionStore.workflows as wf (wf.id)}
+							<option value={wf.id}>
+								{wf.id} ({wf.delivery.branch_strategy}) — {wf.description ?? wf.workflow_family}
+							</option>
+						{/each}
+						<option value="default-sdlc-v1">
+							default-sdlc-v1 (legacy M1a 6-stage loop)
+						</option>
 					</select>
 				</label>
 

@@ -3,7 +3,8 @@ import { formatFeedbackMarkdown } from './board';
 import {
 	createStaticDemoSnapshot,
 	STATIC_DEMO_ARTIFACTS,
-	STATIC_DEMO_EVENTS
+	STATIC_DEMO_EVENTS,
+	STATIC_DEMO_WORKFLOWS
 } from './demo-snapshot';
 import type {
 	ArtifactContentResponse,
@@ -18,7 +19,8 @@ import type {
 	LaunchStageRequest,
 	MemoryDoc,
 	StartRequirementRequest,
-	SteerMode
+	SteerMode,
+	WorkflowSpecV2
 } from './generated';
 
 export interface ToastNotice {
@@ -31,6 +33,7 @@ export interface ToastNotice {
 
 export class FactoryMissionStore {
 	snapshot = $state<FactorySnapshot>(createStaticDemoSnapshot());
+	workflows = $state<WorkflowSpecV2[]>(STATIC_DEMO_WORKFLOWS);
 	staticMode = $state<boolean>(false);
 	connected = $state<boolean>(false);
 	loading = $state<boolean>(false);
@@ -95,6 +98,7 @@ export class FactoryMissionStore {
 		this.loading = false;
 		this.lastError = null;
 		this.snapshot = createStaticDemoSnapshot();
+		this.workflows = STATIC_DEMO_WORKFLOWS;
 		this.runEvents = structuredClone(STATIC_DEMO_EVENTS);
 		this.artifactContents = {};
 		this.showNotice(
@@ -119,6 +123,7 @@ export class FactoryMissionStore {
 			}
 			this.snapshot = snap;
 			this.connected = true;
+			void this.loadWorkflowCatalog();
 			this.subscribeSse(gen);
 			if (this.activeRunId) {
 				void this.loadRunEvents(this.activeRunId);
@@ -508,6 +513,24 @@ export class FactoryMissionStore {
 			if (gen !== this.modeGeneration) return null;
 			this.showNotice('error', `Failed to load artifact ${artifactId}`, String(err));
 			return null;
+		}
+	}
+
+	async loadWorkflowCatalog(): Promise<void> {
+		if (this.staticMode) {
+			this.workflows = STATIC_DEMO_WORKFLOWS;
+			return;
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			const resp = await factoryApi.getWorkflows(DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return;
+			if (resp.workflows.length > 0) {
+				this.workflows = resp.workflows;
+			}
+		} catch {
+			// Keep fallback built-in catalog metadata when older daemon or offline
 		}
 	}
 
