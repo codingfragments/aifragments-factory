@@ -10,6 +10,7 @@ import {
 	isBuiltinPersonaId,
 	isValidHttpUrl,
 	MEMORY_DIMENSIONS,
+	memoryDocsRevision,
 	parsePersonaFormDraft,
 	personaToFormDraft,
 	summarizeWorkflowStages,
@@ -296,5 +297,26 @@ describe('Factory Hub view-model helpers (M1b PR 2)', () => {
 		expect(summary.changeLoopCount).toBe(8);
 		expect(summary.humanGateCount).toBe(2);
 		expect(summary.waitSensorCount).toBe(1);
+	});
+
+	it('produces stable memoryDocsRevision across equivalent replacement snapshots and changes on actual edits', () => {
+		const snapA = createStaticDemoSnapshot();
+		const snapB = createStaticDemoSnapshot();
+		// Cloned replacement array (as produced by unrelated SSE StateUpdated refresh) in reversed order
+		const clonedReversed = [...snapB.memory_docs].reverse().map((d) => ({ ...d }));
+		expect(memoryDocsRevision(snapA.memory_docs)).toBe(memoryDocsRevision(clonedReversed));
+
+		// Actual content hash / timestamp update changes the revision
+		const modified = snapB.memory_docs.map((d, i) =>
+			i === 0 ? { ...d, content_sha256: 'f'.repeat(64) } : { ...d }
+		);
+		expect(memoryDocsRevision(modified)).not.toBe(memoryDocsRevision(snapA.memory_docs));
+
+		// Adding a promoted doc changes the revision
+		const withAdded = [
+			...snapB.memory_docs,
+			{ ...snapB.memory_docs[0], id: 'mem-new-promoted', rel_path: 'global/new.md' }
+		];
+		expect(memoryDocsRevision(withAdded)).not.toBe(memoryDocsRevision(snapA.memory_docs));
 	});
 });

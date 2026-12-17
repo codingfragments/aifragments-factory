@@ -112,6 +112,30 @@ export function filterMemoryDocs(
 	});
 }
 
+/**
+ * Deterministic content-based revision signature for `memory_docs`.
+ * Equivalent replacement snapshots from unrelated SSE `StateUpdated` refreshes produce the
+ * identical signature, while actual promotions, edits, or reverts change it.
+ */
+export function memoryDocsRevision(docs: readonly MemoryDoc[]): string {
+	return docs
+		.map((d) =>
+			[
+				d.id,
+				d.layer,
+				d.source_kind,
+				d.scope_id,
+				d.rel_path,
+				d.title,
+				d.body,
+				d.content_sha256,
+				String(d.updated_at_ms)
+			].join('\u001f')
+		)
+		.sort()
+		.join('\u001e');
+}
+
 export function isAwarenessUnacknowledged(ev: MemoryAwarenessEvent): boolean {
 	return ev.status === 'indexed' && ev.acknowledged_at_ms === null;
 }

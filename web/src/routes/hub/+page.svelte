@@ -20,6 +20,7 @@
 		isAwarenessUnacknowledged,
 		isBuiltinPersonaId,
 		MEMORY_DIMENSIONS,
+		memoryDocsRevision,
 		parsePersonaFormDraft,
 		personaToFormDraft,
 		summarizeWorkflowStages,
@@ -56,15 +57,18 @@
 	let personaSaving = $state(false);
 	let deletingPersonaIds = $state<Set<string>>(new Set());
 
-	// ---- Memory & Awareness state (query-bound + generation-checked) ----
+	// ---- Memory & Awareness state (query-bound + content-revision-checked) ----
 	let memoryQuery = $state('');
 	let submittedMemoryQuery = $state('');
 	let memoryResults = $state<MemoryDoc[] | null>(null);
 	let memoryResultsSnapshotGen = $state(-1);
+	let memoryResultsDocsRev = $state('');
 	let memorySearchSeq = 0;
 	let activeMemoryLayer = $state<MemoryLayer | 'all'>('all');
 	let activeSourceKind = $state<MemorySourceKind | 'all'>('all');
 	let busyAwarenessIds = $state<Set<string>>(new Set());
+
+	const currentMemoryDocsRev = $derived(memoryDocsRevision(missionStore.snapshot.memory_docs));
 
 	// ---- Workflow Catalog state ----
 	let selectedWorkflowId = $state<string | null>(null);
@@ -85,21 +89,27 @@
 			memoryResults = null;
 			submittedMemoryQuery = '';
 			memoryResultsSnapshotGen = -1;
+			memoryResultsDocsRev = '';
 			memorySearchSeq += 1;
 		}
 	});
 
-	// Invalidate cached & in-flight memory search results ONLY when the underlying snapshot memory_docs change.
-	// Using `untrack` ensures assigning fresh `memoryResults` never self-triggers invalidation (P1-1).
+	// Invalidate cached & in-flight memory search results ONLY when the content-based revision
+	// of `memory_docs` actually changes (unrelated SSE snapshot refreshes preserve active searches).
+	let lastObservedDocsRev: string | null = null;
 	$effect(() => {
-		void missionStore.snapshot.memory_docs;
+		const rev = currentMemoryDocsRev;
 		untrack(() => {
-			memorySearchSeq += 1;
-			if (memoryResults !== null) {
-				memoryResults = null;
-				submittedMemoryQuery = '';
-				memoryResultsSnapshotGen = -1;
+			if (lastObservedDocsRev !== null && rev !== lastObservedDocsRev) {
+				memorySearchSeq += 1;
+				if (memoryResults !== null) {
+					memoryResults = null;
+					submittedMemoryQuery = '';
+					memoryResultsSnapshotGen = -1;
+					memoryResultsDocsRev = '';
+				}
 			}
+			lastObservedDocsRev = rev;
 		});
 	});
 
@@ -134,7 +144,8 @@
 		memoryResults !== null &&
 			memoryQuery.trim() !== '' &&
 			memoryQuery.trim() === submittedMemoryQuery &&
-			memoryResultsSnapshotGen === missionStore.snapshotGeneration
+			memoryResultsSnapshotGen === missionStore.snapshotGeneration &&
+			memoryResultsDocsRev === currentMemoryDocsRev
 	);
 	const baseMemoryDocs = $derived(
 		hasFreshSearchResults && memoryResults !== null
@@ -266,10 +277,18 @@
 		}
 		const seq = ++memorySearchSeq;
 		const gen = missionStore.snapshotGeneration;
+		const rev = currentMemoryDocsRev;
 		const results = await missionStore.searchMemory(q);
-		if (seq !== memorySearchSeq || gen !== missionStore.snapshotGeneration) return;
+		if (
+			seq !== memorySearchSeq ||
+			gen !== missionStore.snapshotGeneration ||
+			rev !== currentMemoryDocsRev
+		) {
+			return;
+		}
 		submittedMemoryQuery = q;
 		memoryResultsSnapshotGen = gen;
+		memoryResultsDocsRev = rev;
 		memoryResults = results;
 	}
 
