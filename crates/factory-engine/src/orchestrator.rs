@@ -27,8 +27,9 @@ use crate::plan_v2::{
     select_ready_changes, supersede_active_plan_with_optional_draft,
 };
 use crate::restack::{
-    ConflictRepoContext, RestackOutcome, materialize_resolved_diff_for_merge_verifier,
-    restack_change_repo_pr, verify_required_artifact_inputs, write_verified_artifact_inputs,
+    ConflictRepoContext, RestackOutcome, build_conflict_entry_attempt_and_gate,
+    materialize_resolved_diff_for_merge_verifier, restack_change_repo_pr,
+    verify_required_artifact_inputs, write_verified_artifact_inputs,
 };
 use crate::sensor::{SensorEvaluationOutcome, poll_and_evaluate_external_wait};
 use crate::v2_runtime::{
@@ -1339,9 +1340,31 @@ impl FactoryEngine {
 
         // P0 #1 & #2 & #6 & P1 #5: Ingest verified stage artifacts (`plan.yaml`, `pr-result.json`,
         // and `conflict_resolve` -> `resolved.diff`) BEFORE transitioning!
-        let ingested_draft_plan = self
-            .ingest_v2_stage_artifacts(store, project, run, completed_attempt, now_ms)
+        let (ingested_draft_plan, next_serialized_conflict) = self
+            .ingest_v2_stage_artifacts(store, project, run, &workflow, completed_attempt, now_ms)
             .await?;
+
+        // P0 #2: If verified conflict completion for Repo A atomically consumed `completed_attempt`
+        // and queued the NEXT serialized conflicted repository (Repo B) on this Change, launch
+        // Repo B's resolver immediately (instead of opening `pr_review_wait` prematurely)!
+        if let Some((next_att, next_gate)) = next_serialized_conflict {
+            if next_att.stage_kind == StageKind::Harness {
+                let _ = self
+                    .launch_queued_v2_attempt(store, &run.id, &next_att.id)
+                    .await?;
+            }
+            return Ok(StageAdvanceOutcome {
+                decision: DagDecision::AdvanceStage {
+                    next_stage_id: next_att.stage_id.clone(),
+                    next_attempt_no: next_att.attempt_no,
+                    reason: "next_serialized_conflict".into(),
+                },
+                launched_attempt: Some(next_att),
+                opened_gate: next_gate,
+                arch_report: None,
+                docs_summary: None,
+            });
+        }
 
         // P0 #1 & P0 #4: Track verified conflict-resolution milestones (`merge_verify` & `test_review`)
         // strictly using the immutable repo identity bound to this attempt chain!
@@ -4068,10 +4091,19 @@ impl FactoryEngine {
         }
 
         // P1 #3: Enforce deterministic Plan YAML order before selecting ALL ready Changes!
+        // P0 #1 (defense-in-depth): NEVER reschedule a Change that ALREADY has an existing
+        // StageAttempt into initial `change_loop_start` fan-out!
         order_changes_by_plan(&plan_to_activate.plan_yaml, &mut changes);
+        let started_change_ids: std::collections::BTreeSet<String> = with_store(store, |s| {
+            Ok(s.list_stage_attempts(Some(&run.id))?
+                .into_iter()
+                .filter_map(|a| a.change_id)
+                .collect())
+        })?;
         let ready_ids: std::collections::BTreeSet<String> =
             select_ready_changes(&changes, &existing_prs, exec_mode, &workflow.delivery)
                 .into_iter()
+                .filter(|c| !started_change_ids.contains(&c.id))
                 .map(|c| c.id.clone())
                 .collect();
 
@@ -4526,6 +4558,7 @@ impl FactoryEngine {
         }
 
         if let Some(((project, requirement), run)) = ctx_opt {
+            // P1 #1: Propagate scheduling errors so callers NEVER clear `post_merge` on failure!
             let _ = self
                 .schedule_ready_changes_in_loop(
                     store,
@@ -4535,7 +4568,7 @@ impl FactoryEngine {
                     workflow,
                     now_ms,
                 )
-                .await;
+                .await?;
         }
         Ok(())
     }
@@ -5193,21 +5226,26 @@ impl FactoryEngine {
     }
 
     /// Ingest validated v2 stage artifacts (`plan.yaml`, `pr-result.json`, and `conflict_resolve`
-    /// `resolved.diff` materialization for `merge-verifier`) via `NodeTransport` (P0 #1/#2/#6, P1 #5/#7).
+    /// `resolved.diff` materialization for `merge-verifier`) via `NodeTransport` (P0 #1–#4, P1 #2/#3/#5).
     async fn ingest_v2_stage_artifacts(
         &self,
         store: &Mutex<FactoryStore>,
         project: &Project,
         run: &Run,
+        workflow: &WorkflowSpecV2,
         completed_attempt: &StageAttempt,
         now_ms: i64,
-    ) -> EngineResult<Option<(String, String)>> {
+    ) -> EngineResult<(
+        Option<(String, String)>,
+        Option<(StageAttempt, Option<GateRecord>)>,
+    )> {
         let artifacts_root = self
             .work_root
             .join("stages")
             .join(&completed_attempt.id)
             .join("artifacts");
         let mut ingested_draft_plan: Option<(String, String)> = None;
+        let mut next_serialized_conflict: Option<(StageAttempt, Option<GateRecord>)> = None;
 
         // 1. P1 #3: Replay-idempotent `plan.yaml` ingestion (deterministic Draft ID per attempt!)
         if self
@@ -5315,9 +5353,12 @@ impl FactoryEngine {
                     })?;
                 let repos = s.list_repositories()?;
                 let existing_prs = s.list_change_repo_prs(Some(cid))?;
-                let mut seeded_links: std::collections::BTreeMap<String, (String, String)> = s
-                    .list_task_memory_entries(&run.id, Some(cid))?
-                    .into_iter()
+                let prior_attempts = s.list_stage_attempts(Some(&run.id))?;
+                let authorized_conflict_repo =
+                    conflict_repo_id_from_attempt_chain(&prior_attempts, completed_attempt);
+                let all_tm = s.list_task_memory_entries(&run.id, Some(cid))?;
+                let mut seeded_links: std::collections::BTreeMap<String, (String, String)> = all_tm
+                    .iter()
                     .find(|e| e.mem_key == "stack/parent_links")
                     .and_then(|e| serde_json::from_str(&e.content).ok())
                     .unwrap_or_default();
@@ -5327,6 +5368,8 @@ impl FactoryEngine {
                 let mut entries_to_upsert: Vec<TaskMemoryEntry> = Vec::new();
                 let mut keys_to_delete: Vec<(Option<String>, String)> = Vec::new();
                 let mut mark_children_pending_for_repos: Vec<String> = Vec::new();
+                let mut cleared_conflict_repos: std::collections::BTreeSet<String> =
+                    std::collections::BTreeSet::new();
 
                 for entry in entries {
                     if entry.head_sha.trim().is_empty() {
@@ -5371,8 +5414,9 @@ impl FactoryEngine {
                         .map(|t| t.merge_order_for(&repo.slug))
                         .unwrap_or(entry.merge_order);
 
-                    // P1 #5: Coordinator-owned lineage takes STRICT PRIORITY; reject conflicting
-                    // OR unseeded artifact lineage on non-stacked Changes!
+                    // P1 #3: Coordinator-owned lineage (including ABSENT parent!) is strictly
+                    // authoritative on ALL Changes (including Stacked): an artifact can NEVER
+                    // invent or restore a removed `parent_change_id` or `branch_point_sha`!
                     let seeded = seeded_links.get(&repo.id);
                     let coord_parent = existing_pr
                         .and_then(|p| p.parent_change_id.clone())
@@ -5381,45 +5425,47 @@ impl FactoryEngine {
                         .and_then(|p| p.branch_point_sha.clone())
                         .or_else(|| seeded.map(|(_, sha)| sha.clone()));
 
-                    if change.branch_strategy != BranchStrategy::Stacked
-                        && (entry.parent_change_id.is_some() || entry.branch_point_sha.is_some())
+                    if let Some(ref ep) = entry.parent_change_id
+                        && coord_parent.as_deref() != Some(ep.as_str())
                     {
                         return Err(EngineError::InvalidState(format!(
-                            "pr-result.json supplied stacked lineage for non-stacked change `{cid}`"
+                            "pr-result.json parent_change_id `{ep}` conflicts with authoritative coordinator lineage `{coord_parent:?}`"
                         )));
                     }
-                    if let (Some(cp), Some(ep)) = (&coord_parent, &entry.parent_change_id)
-                        && cp != ep
+                    if let Some(ref eb) = entry.branch_point_sha
+                        && coord_branch_point.as_deref() != Some(eb.as_str())
                     {
                         return Err(EngineError::InvalidState(format!(
-                            "pr-result.json parent_change_id `{ep}` conflicts with coordinator lineage `{cp}`"
-                        )));
-                    }
-                    if let (Some(cb), Some(eb)) = (&coord_branch_point, &entry.branch_point_sha)
-                        && cb != eb
-                    {
-                        return Err(EngineError::InvalidState(format!(
-                            "pr-result.json branch_point_sha `{eb}` conflicts with immutable coordinator branch point `{cb}`"
+                            "pr-result.json branch_point_sha `{eb}` conflicts with authoritative coordinator branch point `{coord_branch_point:?}`"
                         )));
                     }
 
-                    let mut parent_change_id = coord_parent.or(entry.parent_change_id);
-                    let mut branch_point_sha = coord_branch_point.or(entry.branch_point_sha);
+                    let mut parent_change_id = coord_parent;
+                    let mut branch_point_sha = coord_branch_point;
                     let mut effective_base_branch = entry.base_branch;
 
-                    // P0 #1 & P0 #3: Atomic verified conflict completion! Clear `Conflict -> Idle`,
-                    // persist parent removal & retire stale seed, mark descendants `Pending`, AND
-                    // delete `conflict/repo/<repo_id>` all inside `commit_pr_result_ingestion_atomic`!
+                    // P0 #1 & P1 #2: Atomic, HEAD-BOUND verified conflict completion!
+                    // ONLY the authorized repository-bound `push_pr` chain publishing the EXACT
+                    // `resolved_head_sha` verified by `merge_verify` may clear `Conflict -> Idle`!
                     let conflict_key = format!("conflict/repo/{}", repo.id);
-                    let conflict_ctx_opt = s
-                        .list_task_memory_entries(&run.id, Some(cid))?
-                        .into_iter()
+                    let conflict_ctx_opt = all_tm
+                        .iter()
                         .find(|e| e.mem_key == conflict_key)
                         .and_then(|e| serde_json::from_str::<ConflictRepoContext>(&e.content).ok());
                     if next_restack == RestackState::Conflict
+                        && completed_attempt.stage_id == "push_pr"
+                        && authorized_conflict_repo.as_deref() == Some(repo.id.as_str())
                         && let Some(ref cctx) = conflict_ctx_opt
                         && cctx.verified
                     {
+                        if let Some(ref verified_head) = cctx.resolved_head_sha
+                            && *verified_head != entry.head_sha
+                        {
+                            return Err(EngineError::InvalidState(format!(
+                                "pr-result.json head_sha `{}` does not match verified conflict resolution head `{verified_head}`",
+                                entry.head_sha
+                            )));
+                        }
                         next_restack = RestackState::Idle;
                         effective_base_branch = cctx.new_base_branch.clone();
                         if let Some(ref new_bp) = cctx.resolved_base_sha {
@@ -5433,23 +5479,38 @@ impl FactoryEngine {
                         }
                         mark_children_pending_for_repos.push(repo.id.clone());
                         keys_to_delete.push((Some(cid.clone()), conflict_key));
+                        cleared_conflict_repos.insert(repo.id.clone());
                     }
 
-                    // P0 #4: Parent-merged-before-child-PR reconciliation!
+                    // P0 #4 & P1 #5: Late child/grandchild publication reconciliation!
+                    // Trigger restack if EITHER:
+                    //  (a) direct parent is ALREADY Merged while child targets non-default base, OR
+                    //  (b) open parent ALREADY rebased to a newer `expected_head_sha != branch_point_sha`!
                     let mut needs_immediate_restack = false;
                     if next_restack == RestackState::Idle
                         && let Some(ref pid) = parent_change_id
                     {
+                        let parent_pr_opt = s
+                            .list_change_repo_prs(Some(pid))?
+                            .into_iter()
+                            .find(|p| p.repo_id == repo.id);
                         let parent_already_merged = s
                             .list_changes(Some(&run.id), Some(&change.plan_id))?
                             .into_iter()
                             .find(|c| c.id == *pid)
                             .is_some_and(|c| c.status == ChangeStatus::Merged)
-                            || s.list_change_repo_prs(Some(pid))?
-                                .into_iter()
-                                .find(|p| p.repo_id == repo.id)
+                            || parent_pr_opt
+                                .as_ref()
                                 .is_some_and(|p| p.state == ChangePrState::Merged);
-                        if parent_already_merged && effective_base_branch != repo.default_branch {
+                        let open_parent_head_moved = parent_pr_opt
+                            .as_ref()
+                            .filter(|p| p.state != ChangePrState::Merged)
+                            .and_then(|p| p.expected_head_sha.as_deref())
+                            .is_some_and(|p_head| branch_point_sha.as_deref() != Some(p_head));
+
+                        if (parent_already_merged && effective_base_branch != repo.default_branch)
+                            || open_parent_head_moved
+                        {
                             next_restack = RestackState::Pending;
                             needs_immediate_restack = true;
                         }
@@ -5502,6 +5563,43 @@ impl FactoryEngine {
                     }
                 }
 
+                // P0 #2: If we just cleared a conflicted repository, check whether ANY other
+                // serialized repository conflict (`conflict/repo/<other_repo>`) is still queued
+                // on this Change and atomically dispatch its resolver/gate next!
+                let mut next_c_att: Option<StageAttempt> = None;
+                let mut next_c_gate: Option<GateRecord> = None;
+                if !cleared_conflict_repos.is_empty() {
+                    let next_pending_ctx = all_tm
+                        .iter()
+                        .filter_map(|e| {
+                            let rid = e.mem_key.strip_prefix("conflict/repo/")?;
+                            if cleared_conflict_repos.contains(rid) {
+                                return None;
+                            }
+                            serde_json::from_str::<ConflictRepoContext>(&e.content).ok()
+                        })
+                        .min_by(|a, b| a.repo_id.cmp(&b.repo_id));
+                    if let Some(next_ctx) = next_pending_ctx
+                        && let Some(next_pr) =
+                            existing_prs.iter().find(|p| p.repo_id == next_ctx.repo_id)
+                    {
+                        let (att, gate) = build_conflict_entry_attempt_and_gate(
+                            workflow,
+                            &prior_attempts,
+                            &run.id,
+                            cid,
+                            &next_pr.repo_id,
+                            &next_pr.repo_slug,
+                            &next_pr.branch,
+                            &next_ctx.new_base_branch,
+                            self.transport.node_id(),
+                            now_ms,
+                        );
+                        next_c_att = att;
+                        next_c_gate = gate;
+                    }
+                }
+
                 if seeded_links_dirty {
                     if seeded_links.is_empty() {
                         keys_to_delete.push((Some(cid.clone()), "stack/parent_links".into()));
@@ -5528,8 +5626,14 @@ impl FactoryEngine {
                     &entries_to_upsert,
                     &keys_to_delete,
                     &mark_children_pending_for_repos,
+                    next_c_att.as_ref().map(|_| completed_attempt.id.as_str()),
+                    next_c_att.as_ref(),
+                    next_c_gate.as_ref(),
                     now_ms,
                 )?;
+                if let Some(att) = next_c_att {
+                    next_serialized_conflict = Some((att, next_c_gate));
+                }
                 Ok(())
             })?;
         }
@@ -5592,9 +5696,22 @@ impl FactoryEngine {
                     .ok()
                     .filter(|o| o.exit_code == 0)
                     .map(|o| o.stdout.trim().to_string());
+                // P1 #2: Pin the exact resolved commit SHA whose `resolved.diff` is being verified!
+                let resolved_head_oid = self
+                    .transport
+                    .exec(
+                        &["git".into(), "rev-parse".into(), "HEAD".into()],
+                        Some(Path::new(&repo_wt_path)),
+                        std::time::Duration::from_secs(15),
+                    )
+                    .await
+                    .ok()
+                    .filter(|o| o.exit_code == 0)
+                    .map(|o| o.stdout.trim().to_string());
                 ctx.verify_dir = Some(verifier_dir.to_string_lossy().into_owned());
                 ctx.verify_manifest_sha256 = Some(pinned.manifest_sha256);
                 ctx.resolved_base_sha = resolved_base_oid;
+                ctx.resolved_head_sha = resolved_head_oid;
                 let updated_json = serde_json::to_string(&ctx)?;
                 with_store(store, |s| {
                     s.upsert_task_memory_entry(&TaskMemoryEntry {
@@ -5613,7 +5730,7 @@ impl FactoryEngine {
             }
         }
 
-        Ok(ingested_draft_plan)
+        Ok((ingested_draft_plan, next_serialized_conflict))
     }
 
     #[allow(clippy::too_many_arguments)]

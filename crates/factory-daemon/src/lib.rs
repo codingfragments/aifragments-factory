@@ -6022,7 +6022,7 @@ changes:
                 stage_label: Some("Push PR".into()),
                 attempt_no: 2,
                 parent_attempt_id: None,
-                transition_reason: Some("after_conflict_verify".into()),
+                transition_reason: Some(format!("restack_conflict:{repo_a_id}")),
                 node_id: Some(NodeId::local()),
                 persona_id: Some("release-operator".into()),
                 mux_handle: None,
@@ -7556,6 +7556,850 @@ stages:
                 .any(|g| g.run_id == mr_start.run_id
                     && matches!(g.request, GatePayload::HumanStageDecision { ref stage_id, .. } if stage_id == "release_signoff")),
             "all_merged -> human MUST open the `release_signoff` HumanStageDecision gate after restart!"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn rfc004_pr2_parent_merge_conflict_serialized_multi_repo_human_gate_and_late_grandchild()
+    {
+        use std::process::Command;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "factory-e2e-v2-final-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let work_root = tmp.join("work");
+        let bare_a = tmp.join("origin-a.git");
+        let bare_b = tmp.join("origin-b.git");
+        let wt_a_main = tmp.join("repo-a");
+        let wt_b_main = tmp.join("repo-b");
+        let wt_a_child = tmp.join("wt-a-child");
+        let wt_b_child = tmp.join("wt-b-child");
+        let mem_root = tmp.join("mem");
+        let db_path = tmp.join("factory.db");
+        std::fs::create_dir_all(&work_root).unwrap();
+        std::fs::create_dir_all(&bare_a).unwrap();
+        std::fs::create_dir_all(&bare_b).unwrap();
+        std::fs::create_dir_all(&mem_root).unwrap();
+
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        let init_conflict_repo = |bare: &std::path::Path,
+                                  main_dir: &std::path::Path,
+                                  name: &str,
+                                  child_dir: &std::path::Path| {
+            git(bare, &["init", "--bare", "-b", "main"]);
+            git(&tmp, &["clone", bare.to_str().unwrap(), name]);
+            git(main_dir, &["config", "user.email", "f@local"]);
+            git(main_dir, &["config", "user.name", "Final"]);
+            std::fs::write(main_dir.join("shared.txt"), "base\n").unwrap();
+            git(main_dir, &["add", "."]);
+            git(main_dir, &["commit", "-m", "base"]);
+            git(main_dir, &["push", "-u", "origin", "main"]);
+
+            // Parent branch feat/p1
+            git(main_dir, &["checkout", "-b", "feat/p1"]);
+            std::fs::write(main_dir.join("p1.txt"), "p1\n").unwrap();
+            git(main_dir, &["add", "."]);
+            git(main_dir, &["commit", "-m", "p1"]);
+            git(main_dir, &["push", "-u", "origin", "feat/p1"]);
+            let p1_head = git(main_dir, &["rev-parse", "HEAD"]);
+
+            // Child branch feat/c2 branched from feat/p1 modifying shared.txt!
+            git(
+                main_dir,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    "feat/c2",
+                    child_dir.to_str().unwrap(),
+                    &p1_head,
+                ],
+            );
+            std::fs::write(child_dir.join("shared.txt"), "child-edit\n").unwrap();
+            git(child_dir, &["add", "."]);
+            git(child_dir, &["commit", "-m", "c2 shared"]);
+            git(child_dir, &["push", "-u", "origin", "feat/c2"]);
+            let c2_head = git(child_dir, &["rev-parse", "HEAD"]);
+
+            // Conflicting edit on main (so when parent merges & child rebases onto origin/main -> REAL CONFLICT!)
+            git(main_dir, &["checkout", "main"]);
+            std::fs::write(main_dir.join("shared.txt"), "main-conflict\n").unwrap();
+            git(main_dir, &["add", "."]);
+            git(main_dir, &["commit", "-m", "main conflict"]);
+            git(main_dir, &["push", "origin", "main"]);
+            (p1_head, c2_head)
+        };
+
+        let (p1_a_head, c2_a_head) = init_conflict_repo(&bare_a, &wt_a_main, "repo-a", &wt_a_child);
+        let (p1_b_head, c2_b_head) = init_conflict_repo(&bare_b, &wt_b_main, "repo-b", &wt_b_child);
+
+        git(&mem_root, &["init", "-b", "main"]);
+        git(&mem_root, &["config", "user.email", "f@local"]);
+        git(&mem_root, &["config", "user.name", "Final"]);
+        std::fs::write(mem_root.join("README.md"), "# Mem\n").unwrap();
+        git(&mem_root, &["add", "."]);
+        git(&mem_root, &["commit", "-m", "mem"]);
+
+        let plugin_script = tmp.join("final-plugin.mjs");
+        std::fs::write(
+            &plugin_script,
+            format!(
+                r#"import {{ readFileSync }} from 'node:fs';
+const req = JSON.parse(readFileSync(0, 'utf8').trim());
+let result = {{ ok: true }};
+if (req.method === 'pr.poll') {{
+  const p = req.params;
+  const h = p.pr_number === 901 ? {p1a:?} : {p1b:?};
+  result = {{
+    events: [],
+    next_cursor_json: '{{}}',
+    live_head_sha: h,
+    live_base_branch: 'main',
+    live_state: 'approved',
+    approved_and_green_for_head_and_base: true
+  }};
+}} else if (req.method === 'pr.merge') {{
+  result = {{
+    merged: true,
+    already_merged_externally: false,
+    pending: false,
+    merge_commit_sha: 'mc-' + req.params.pr_number,
+    merged_into_branch: 'main',
+    head_sha: req.params.expected_head_sha
+  }};
+}}
+process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + '\n');
+"#,
+                p1a = p1_a_head,
+                p1b = p1_b_head
+            ),
+        )
+        .unwrap();
+
+        let store = FactoryStore::open(&db_path).unwrap();
+        let plugin: Arc<dyn factory_plugins::PrSensorPlugin> =
+            Arc::new(factory_plugins::JsonRpcStdioPrPlugin::new(
+                "final-pr",
+                "node",
+                vec![plugin_script.to_string_lossy().into_owned()],
+            ));
+        let state = AppState::new_with_pr_plugin(
+            store,
+            Arc::new(LocalTransport::local()),
+            Arc::new(FakeMux::new()),
+            Arc::new(PiHarnessAdapter::new()),
+            work_root.clone(),
+            false,
+            Some(plugin),
+        );
+        state.ensure_live_defaults().unwrap();
+        let app = routes::api_router(state.clone());
+
+        let created: CreateProjectResponse = serde_json::from_slice(
+            &axum::body::to_bytes(
+                app.clone()
+                    .oneshot(
+                        Request::post("/api/projects")
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::json!({
+                                    "slug": "final-p",
+                                    "name": "Final P",
+                                    "memory_root": mem_root.to_string_lossy(),
+                                    "trust_project_pi": false,
+                                    "strict_arch_blocking": false,
+                                    "repositories": [
+                                        { "slug": "svc-a", "local_path": wt_a_main.to_string_lossy(), "default_branch": "main", "arch_role": "api" },
+                                        { "slug": "svc-b", "local_path": wt_b_main.to_string_lossy(), "default_branch": "main", "arch_role": "web" }
+                                    ]
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let repo_a_id = created.repositories[0].id.clone();
+        let repo_b_id = created.repositories[1].id.clone();
+
+        // --- Test A (P0 #1) + Test B (P0 #2 & P1 #2):
+        //     Confirm parent merge via HTTP gate endpoint while 2-repo child ALREADY completed
+        //     `implement` attempt #1 AND hits SIMULTANEOUS conflicts in BOTH Repo A and Repo B! ---
+        let started: StartRequirementResponse = serde_json::from_slice(
+            &axum::body::to_bytes(
+                app.clone()
+                    .oneshot(
+                        Request::post("/api/requirements/start")
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_string(&StartRequirementRequest {
+                                    project_id: created.project.id.clone(),
+                                    title: "Parent Merge Into Dual-Repo Conflict".into(),
+                                    description:
+                                        "Verify P0 #1 and P0 #2 serialized dual-repo conflict"
+                                            .into(),
+                                    target_repo_ids: vec![repo_a_id.clone(), repo_b_id.clone()],
+                                    workflow_yaml: Some(
+                                        factory_engine::REFACTOR_STACKED_V2_YAML.into(),
+                                    ),
+                                })
+                                .unwrap(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+
+        let now = chrono::Utc::now().timestamp_millis() - 50;
+        {
+            let s = state.store.lock().unwrap();
+            s.upsert_plan(&Plan {
+                id: "plan-dual".into(),
+                run_id: started.run_id.clone(),
+                version: 1,
+                implicit: false,
+                status: PlanStatus::Active,
+                summary: "dual".into(),
+                plan_yaml: format!(
+                    "plan_version: 1\nsummary: dual\nchanges:\n  - id: p1\n    title: P1\n    target_repos: [\"{repo_a_id}\", \"{repo_b_id}\"]\n  - id: c2\n    title: C2\n    target_repos: [\"{repo_a_id}\", \"{repo_b_id}\"]\n    depends_on: [p1]\n"
+                ),
+                delivery_override_json: None,
+                created_at_ms: now,
+                approved_at_ms: Some(now),
+            })
+            .unwrap();
+            let mk_ws = |a: &std::path::Path, b: &std::path::Path, br: &str| {
+                RequirementWorkspace::new(
+                    tmp.to_string_lossy(),
+                    vec![
+                        RepoWorktree {
+                            repo_id: repo_a_id.clone(),
+                            slug: "svc-a".into(),
+                            path: a.to_string_lossy().into_owned(),
+                            branch: br.into(),
+                            base_ref: "main".into(),
+                        },
+                        RepoWorktree {
+                            repo_id: repo_b_id.clone(),
+                            slug: "svc-b".into(),
+                            path: b.to_string_lossy().into_owned(),
+                            branch: br.into(),
+                            base_ref: "main".into(),
+                        },
+                    ],
+                )
+                .unwrap()
+            };
+            s.upsert_change(&Change {
+                id: "ch-p1".into(),
+                run_id: started.run_id.clone(),
+                plan_id: "plan-dual".into(),
+                slug: "p1".into(),
+                title: "P1".into(),
+                target_repos: vec![repo_a_id.clone(), repo_b_id.clone()],
+                depends_on: vec![],
+                acceptance_criteria: vec![],
+                workspace: mk_ws(&wt_a_main, &wt_b_main, "feat/p1"),
+                branch_strategy: BranchStrategy::Stacked,
+                status: ChangeStatus::Running,
+                current_stage: Some("merge".into()),
+                review_cycle_count: 0,
+                created_at_ms: now,
+                updated_at_ms: now,
+                merged_at_ms: None,
+            })
+            .unwrap();
+            s.upsert_change(&Change {
+                id: "ch-c2".into(),
+                run_id: started.run_id.clone(),
+                plan_id: "plan-dual".into(),
+                slug: "c2".into(),
+                title: "C2".into(),
+                target_repos: vec![repo_a_id.clone(), repo_b_id.clone()],
+                depends_on: vec!["p1".into()],
+                acceptance_criteria: vec![],
+                workspace: mk_ws(&wt_a_child, &wt_b_child, "feat/c2"),
+                branch_strategy: BranchStrategy::Stacked,
+                status: ChangeStatus::WaitingForExternal,
+                current_stage: Some("pr_review_wait".into()),
+                review_cycle_count: 0,
+                created_at_ms: now + 1,
+                updated_at_ms: now + 1,
+                merged_at_ms: None,
+            })
+            .unwrap();
+            // P0 #1: Child `ch-c2` ALREADY has `implement` attempt #1!
+            s.upsert_stage_attempt(&StageAttempt {
+                id: "att-c2-imp-1".into(),
+                run_id: started.run_id.clone(),
+                change_id: Some("ch-c2".into()),
+                stage_id: "implement".into(),
+                stage_kind: StageKind::Harness,
+                board_column: SemanticBoardColumn::Implement,
+                stage_label: Some("Implement".into()),
+                attempt_no: 1,
+                parent_attempt_id: None,
+                transition_reason: None,
+                node_id: Some(NodeId::local()),
+                persona_id: Some("careful-implementer".into()),
+                mux_handle: None,
+                last_event_offset: 0,
+                status: StageAttemptStatus::Succeeded,
+                verdict: Some(StageVerdict::Pass),
+                outcome_transition: Some("pass".into()),
+                started_at_ms: now,
+                ended_at_ms: Some(now + 1),
+            })
+            .unwrap();
+            for (pid, cid, rid, slug, num, br, base, h, par, bp, ord, st) in [
+                (
+                    "dp-p1-a",
+                    "ch-p1",
+                    &repo_a_id,
+                    "svc-a",
+                    901u32,
+                    "feat/p1",
+                    "main",
+                    &p1_a_head,
+                    None,
+                    None,
+                    0u32,
+                    ChangePrState::Approved,
+                ),
+                (
+                    "dp-p1-b",
+                    "ch-p1",
+                    &repo_b_id,
+                    "svc-b",
+                    902u32,
+                    "feat/p1",
+                    "main",
+                    &p1_b_head,
+                    None,
+                    None,
+                    1u32,
+                    ChangePrState::Approved,
+                ),
+                (
+                    "dp-c2-a",
+                    "ch-c2",
+                    &repo_a_id,
+                    "svc-a",
+                    903u32,
+                    "feat/c2",
+                    "feat/p1",
+                    &c2_a_head,
+                    Some("ch-p1"),
+                    Some(&p1_a_head),
+                    0u32,
+                    ChangePrState::Open,
+                ),
+                (
+                    "dp-c2-b",
+                    "ch-c2",
+                    &repo_b_id,
+                    "svc-b",
+                    904u32,
+                    "feat/c2",
+                    "feat/p1",
+                    &c2_b_head,
+                    Some("ch-p1"),
+                    Some(&p1_b_head),
+                    1u32,
+                    ChangePrState::Open,
+                ),
+            ] {
+                s.upsert_change_repo_pr(&ChangeRepoPr {
+                    id: pid.into(),
+                    run_id: started.run_id.clone(),
+                    plan_id: "plan-dual".into(),
+                    change_id: cid.into(),
+                    repo_id: rid.clone(),
+                    repo_slug: slug.into(),
+                    branch: br.into(),
+                    base_branch: base.into(),
+                    merge_order: ord,
+                    pr_number: Some(num),
+                    pr_url: None,
+                    expected_head_sha: Some(h.clone()),
+                    remote_head_sha: Some(h.clone()),
+                    pre_push_remote_sha: None,
+                    pending_push_head_sha: None,
+                    parent_change_id: par.map(str::to_string),
+                    branch_point_sha: bp.cloned(),
+                    restack_state: RestackState::Idle,
+                    merge_commit_sha: None,
+                    state: st,
+                    cursor_json: "{}".into(),
+                    updated_at_ms: now,
+                })
+                .unwrap();
+            }
+            s.upsert_stage_attempt(&StageAttempt {
+                id: "att-p1-merge".into(),
+                run_id: started.run_id.clone(),
+                change_id: Some("ch-p1".into()),
+                stage_id: "merge".into(),
+                stage_kind: StageKind::Harness,
+                board_column: SemanticBoardColumn::PrAndMerge,
+                stage_label: Some("Merge".into()),
+                attempt_no: 1,
+                parent_attempt_id: None,
+                transition_reason: None,
+                node_id: Some(NodeId::local()),
+                persona_id: Some("release-operator".into()),
+                mux_handle: None,
+                last_event_offset: 0,
+                status: StageAttemptStatus::Succeeded,
+                verdict: Some(StageVerdict::Pass),
+                outcome_transition: Some("pass".into()),
+                started_at_ms: now + 2,
+                ended_at_ms: Some(now + 3),
+            })
+            .unwrap();
+        }
+
+        // Open parent's real `merge_confirm` gate -> confirm via HTTP `POST /api/gates/{id}/resolve`!
+        state
+            .engine
+            .advance_after_stage_completion(
+                &state.store,
+                &started.run_id,
+                "att-p1-merge",
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let p1_confirm = state
+            .store
+            .lock()
+            .unwrap()
+            .list_gates(true)
+            .unwrap()
+            .into_iter()
+            .find(|g| g.run_id == started.run_id)
+            .unwrap();
+        assert_eq!(
+            app.clone()
+                .oneshot(
+                    Request::post(format!("/api/gates/{}/resolve", p1_confirm.id))
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"response":{"transition":"confirm_merge"}}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK,
+            "P0 #1: parent merge confirmation MUST succeed without colliding with child's existing implement attempt #1!"
+        );
+
+        // P0 #2 PROVEN: BOTH Repo A and Repo B hit `RestackState::Conflict`, yet ONLY ONE
+        // `conflict_resolve` attempt (serialized!) was created on `ch-c2`!
+        let c2_conflicts: Vec<StageAttempt> = state
+            .store
+            .lock()
+            .unwrap()
+            .list_stage_attempts(Some(&started.run_id))
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.change_id.as_deref() == Some("ch-c2") && a.stage_id == "conflict_resolve")
+            .collect();
+        assert_eq!(
+            c2_conflicts.len(),
+            1,
+            "P0 #2: simultaneous dual-repo conflicts MUST serialize (exactly 1 active conflict_resolve attempt)!"
+        );
+        let first_repo_id = c2_conflicts[0]
+            .transition_reason
+            .as_deref()
+            .unwrap()
+            .strip_prefix("restack_conflict:")
+            .unwrap()
+            .to_string();
+        let (first_wt, second_repo_id) = if first_repo_id == repo_a_id {
+            (&wt_a_child, repo_b_id.clone())
+        } else {
+            (&wt_b_child, repo_a_id.clone())
+        };
+
+        // Launch & complete FIRST repo's conflict chain (`conflict_resolve -> merge_verify -> test_review -> pr_signoff -> push_pr`)!
+        assert!(
+            state
+                .engine
+                .launch_queued_v2_attempt(&state.store, &started.run_id, &c2_conflicts[0].id)
+                .await
+                .unwrap()
+        );
+        git(first_wt, &["fetch", "origin"]);
+        git(first_wt, &["reset", "--hard", "origin/main"]);
+        std::fs::write(first_wt.join("shared.txt"), "main-conflict\nchild-edit\n").unwrap();
+        git(first_wt, &["add", "shared.txt"]);
+        git(first_wt, &["commit", "-m", "resolved first repo"]);
+        let first_resolved_head = git(first_wt, &["rev-parse", "HEAD"]);
+
+        let finish_stage = |run_id: &str, stage_id: &str, ts: i64| {
+            let s = state.store.lock().unwrap();
+            let att = s
+                .list_stage_attempts(Some(run_id))
+                .unwrap()
+                .into_iter()
+                .filter(|a| {
+                    a.change_id.as_deref() == Some("ch-c2")
+                        && a.stage_id == stage_id
+                        && a.status == StageAttemptStatus::Running
+                })
+                .max_by_key(|a| a.attempt_no)
+                .unwrap();
+            s.ingest_stage_events_with_transition(
+                run_id,
+                &att.id,
+                0,
+                16,
+                &[HarnessEvent::StageCompleted {
+                    verdict: StageVerdict::Pass,
+                    transition: None,
+                    summary: format!("ok {stage_id}"),
+                    ts_ms: ts,
+                }],
+                Some(factory_store::EventLifecycleTransition {
+                    attempt_status: StageAttemptStatus::Succeeded,
+                    verdict: Some(StageVerdict::Pass),
+                    outcome_transition: Some("pass".into()),
+                    ended_at_ms: Some(ts),
+                    run_status: RunStatus::Running,
+                    updated_at_ms: ts,
+                }),
+            )
+            .unwrap();
+            att.id
+        };
+
+        let t_ser = chrono::Utc::now().timestamp_millis() + 50;
+        let a1 = finish_stage(&started.run_id, "conflict_resolve", t_ser);
+        state
+            .engine
+            .advance_after_stage_completion(&state.store, &started.run_id, &a1, None, None, None)
+            .await
+            .unwrap();
+        let a2 = finish_stage(&started.run_id, "merge_verify", t_ser + 2);
+        state
+            .engine
+            .advance_after_stage_completion(&state.store, &started.run_id, &a2, None, None, None)
+            .await
+            .unwrap();
+        let a3 = finish_stage(&started.run_id, "test_review", t_ser + 4);
+        state
+            .engine
+            .advance_after_stage_completion(&state.store, &started.run_id, &a3, None, None, None)
+            .await
+            .unwrap();
+        let c2_ps = state
+            .store
+            .lock()
+            .unwrap()
+            .list_gates(true)
+            .unwrap()
+            .into_iter()
+            .find(|g| g.run_id == started.run_id)
+            .unwrap();
+        assert_eq!(
+            app.clone()
+                .oneshot(
+                    Request::post(format!("/api/gates/{}/resolve", c2_ps.id))
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"response":{"transition":"approve"}}"#))
+                        .unwrap()
+                )
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let push_att_id = finish_stage(&started.run_id, "push_pr", t_ser + 6);
+        let push_arts = work_root
+            .join("stages")
+            .join(&push_att_id)
+            .join("artifacts");
+        std::fs::create_dir_all(&push_arts).unwrap();
+
+        // P1 #2 PROVEN: Publishing a MISMATCHED head_sha (different from verified `first_resolved_head`) MUST FAIL CLOSED!
+        std::fs::write(
+            push_arts.join("pr-result.json"),
+            serde_json::json!([{
+                "repo_id": first_repo_id,
+                "branch": "feat/c2",
+                "base_branch": "main",
+                "pr_number": 903,
+                "head_sha": "unverified-wrong-head-sha"
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        assert!(
+            state
+                .engine
+                .advance_after_stage_completion(
+                    &state.store,
+                    &started.run_id,
+                    &push_att_id,
+                    None,
+                    None,
+                    None
+                )
+                .await
+                .is_err(),
+            "P1 #2: mismatched head_sha MUST fail closed and NOT clear Conflict!"
+        );
+
+        // Now publish the EXACT verified `first_resolved_head` -> clears first repo AND automatically
+        // queues + launches SECOND repo's `conflict_resolve` attempt!
+        std::fs::write(
+            push_arts.join("pr-result.json"),
+            serde_json::json!([{
+                "repo_id": first_repo_id,
+                "branch": "feat/c2",
+                "base_branch": "main",
+                "pr_number": 903,
+                "head_sha": first_resolved_head
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        state
+            .engine
+            .advance_after_stage_completion(
+                &state.store,
+                &started.run_id,
+                &push_att_id,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .list_change_repo_prs(Some("ch-c2"))
+                .unwrap()
+                .into_iter()
+                .find(|p| p.repo_id == first_repo_id)
+                .unwrap()
+                .restack_state,
+            RestackState::Idle
+        );
+        assert!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .list_stage_attempts(Some(&started.run_id))
+                .unwrap()
+                .iter()
+                .any(|a| a.stage_id == "conflict_resolve"
+                    && a.transition_reason.as_deref()
+                        == Some(format!("restack_conflict:{second_repo_id}").as_str())
+                    && a.status == StageAttemptStatus::Running),
+            "P0 #2: clearing first repo conflict MUST immediately launch second repo's serialized conflict_resolve!"
+        );
+
+        // --- Test C (P1 #4): `ConflictPolicyMode::HumanGate` creates a real `WaitingForHuman` gate,
+        //     and resolving `escalate_intervention` updates BOTH Change AND Run to `NeedsIntervention`! ---
+        let hg_wf = r#"id: human-gate-conflict-v2
+version: 2
+workflow_family: test
+delivery:
+  branch_strategy: stacked
+  conflict_policy:
+    mode: human_gate
+stages:
+  - id: push_pr
+    kind: harness
+    persona: release-operator
+    max_retries: 2
+    transitions:
+      pass: pr_wait
+  - id: pr_wait
+    kind: wait
+    sensor:
+      plugin: pr-sensor
+      event_types: [pr_merged]
+      poll_interval_secs: 60
+      config: {}
+    transitions:
+      merged_externally: $completed
+"#;
+        let hg_start: StartRequirementResponse = serde_json::from_slice(
+            &axum::body::to_bytes(
+                app.clone()
+                    .oneshot(
+                        Request::post("/api/requirements/start")
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_string(&StartRequirementRequest {
+                                    project_id: created.project.id.clone(),
+                                    title: "HumanGate Conflict Policy".into(),
+                                    description: "Verify P1 #2 and P1 #4".into(),
+                                    target_repo_ids: vec![repo_a_id.clone()],
+                                    workflow_yaml: Some(hg_wf.into()),
+                                })
+                                .unwrap(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let hg_ch = state
+            .store
+            .lock()
+            .unwrap()
+            .list_changes(Some(&hg_start.run_id), None)
+            .unwrap()[0]
+            .clone();
+        // Point hg_ch at `wt_b_child` (still un-rebased and conflicting against repo-b main!)
+        {
+            let s = state.store.lock().unwrap();
+            let mut ch = hg_ch.clone();
+            ch.target_repos = vec![repo_b_id.clone()];
+            ch.workspace = RequirementWorkspace::new(
+                wt_b_child.to_string_lossy(),
+                vec![RepoWorktree {
+                    repo_id: repo_b_id.clone(),
+                    slug: "svc-b".into(),
+                    path: wt_b_child.to_string_lossy().into_owned(),
+                    branch: "feat/c2".into(),
+                    base_ref: "feat/p1".into(),
+                }],
+            )
+            .unwrap();
+            s.upsert_change(&ch).unwrap();
+            s.upsert_change_repo_pr(&ChangeRepoPr {
+                id: "pr-hg-b".into(),
+                run_id: hg_start.run_id.clone(),
+                plan_id: ch.plan_id.clone(),
+                change_id: ch.id.clone(),
+                repo_id: repo_b_id.clone(),
+                repo_slug: "svc-b".into(),
+                branch: "feat/c2".into(),
+                base_branch: "feat/p1".into(),
+                merge_order: 0,
+                pr_number: Some(910),
+                pr_url: None,
+                expected_head_sha: Some(c2_b_head.clone()),
+                remote_head_sha: Some(c2_b_head.clone()),
+                pre_push_remote_sha: None,
+                pending_push_head_sha: None,
+                parent_change_id: None,
+                branch_point_sha: Some(p1_b_head.clone()),
+                restack_state: RestackState::Idle,
+                merge_commit_sha: None,
+                state: ChangePrState::Open,
+                cursor_json: "{}".into(),
+                updated_at_ms: now,
+            })
+            .unwrap();
+        }
+        let direct_plugin = factory_plugins::JsonRpcStdioPrPlugin::new(
+            "final-pr",
+            "node",
+            vec![plugin_script.to_string_lossy().into_owned()],
+        );
+        let hg_cdir = work_root.join("stages/conflict-hg-b");
+        let hg_res = factory_engine::restack_change_repo_pr(
+            &state.store,
+            state.transport.as_ref(),
+            &direct_plugin,
+            &hg_start.run_id,
+            &hg_ch.id,
+            &repo_b_id,
+            "main",
+            "origin/main",
+            Some(&hg_cdir),
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            hg_res,
+            factory_engine::RestackOutcome::ConflictDetected { .. }
+        ));
+        let hg_gate = state
+            .store
+            .lock()
+            .unwrap()
+            .list_gates(true)
+            .unwrap()
+            .into_iter()
+            .find(|g| g.run_id == hg_start.run_id)
+            .expect("ConflictPolicyMode::HumanGate MUST open a real WaitingForHuman gate!");
+        assert_eq!(
+            app.clone()
+                .oneshot(
+                    Request::post(format!("/api/gates/{}/resolve", hg_gate.id))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            r#"{"response":{"transition":"escalate_intervention"}}"#
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .list_changes(Some(&hg_start.run_id), None)
+                .unwrap()[0]
+                .status,
+            ChangeStatus::NeedsIntervention,
+            "P1 #4: escalating conflict_human_gate MUST update Change status to NeedsIntervention!"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

@@ -31,7 +31,7 @@ use crate::workflow_v2::{is_legacy_v1_yaml, parse_and_validate_workflow_v2};
 const GIT_CMD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Per-repository conflict metadata persisted under `conflict/repo/<repo_id>` so simultaneous
-/// multi-repository conflicts on one Change NEVER overwrite each other (P0 #4 & P1 #6).
+/// multi-repository conflicts on one Change NEVER overwrite each other (P0 #4 & P1 #2/#6).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConflictRepoContext {
     pub repo_id: String,
@@ -42,6 +42,9 @@ pub struct ConflictRepoContext {
     pub verify_dir: Option<String>,
     pub verify_manifest_sha256: Option<String>,
     pub resolved_base_sha: Option<String>,
+    /// Exact worktree HEAD commit SHA whose `resolved.diff` was verified by `merge_verify` (P1 #2).
+    #[serde(default)]
+    pub resolved_head_sha: Option<String>,
     pub merge_verified: bool,
     pub verified: bool,
 }
@@ -689,6 +692,7 @@ fn commit_conflict_entry_atomic(
         verify_dir: None,
         verify_manifest_sha256: None,
         resolved_base_sha: None,
+        resolved_head_sha: None,
         merge_verified: false,
         verified: false,
     };
@@ -707,106 +711,48 @@ fn commit_conflict_entry_atomic(
 
     let mut next_attempt: Option<StageAttempt> = None;
     let mut next_human_gate: Option<GateRecord> = None;
+    let mut deferred_behind_active = false;
 
     if let Some(run) = s.list_runs()?.into_iter().find(|r| r.id == pr.run_id)
         && !is_legacy_v1_yaml(&run.workflow_yaml)
         && let Ok(wf) = parse_and_validate_workflow_v2(&run.workflow_yaml)
     {
         let prior = s.list_stage_attempts(Some(&pr.run_id))?;
-        let repo_tag = format!("restack_conflict:{}", pr.repo_id);
-        match wf.delivery.conflict_policy.mode {
-            ConflictPolicyMode::HumanGate => {
-                // P1 #2 (RFC-004 §7.2): Create an actionable `HumanStageDecision` gate in `WaitingForHuman`!
-                let stage_id = "conflict_human_gate".to_string();
-                let next_no = prior
-                    .iter()
-                    .filter(|a| {
-                        a.stage_id == stage_id
-                            && a.change_id.as_deref() == Some(pr.change_id.as_str())
-                    })
-                    .map(|a| a.attempt_no)
-                    .max()
-                    .unwrap_or(0)
-                    .saturating_add(1);
-                let att_id = format!("att-{}", uuid::Uuid::new_v4().simple());
-                next_attempt = Some(StageAttempt {
-                    id: att_id.clone(),
-                    run_id: pr.run_id.clone(),
-                    change_id: Some(pr.change_id.clone()),
-                    stage_id: stage_id.clone(),
-                    stage_kind: StageKind::Human,
-                    board_column: SemanticBoardColumn::PrAndMerge,
-                    stage_label: Some(format!("Resolve Conflict ({})", pr.repo_slug)),
-                    attempt_no: next_no,
-                    parent_attempt_id: None,
-                    transition_reason: Some(repo_tag),
-                    node_id: None,
-                    persona_id: None,
-                    mux_handle: None,
-                    last_event_offset: 0,
-                    status: StageAttemptStatus::WaitingForHuman,
-                    verdict: None,
-                    outcome_transition: None,
-                    started_at_ms: now_ms,
-                    ended_at_ms: None,
-                });
-                next_human_gate = Some(GateRecord {
-                    id: format!("gate-{}", uuid::Uuid::new_v4().simple()),
-                    run_id: pr.run_id.clone(),
-                    attempt_id: att_id,
-                    gate_type: GateType::HumanStageDecision,
-                    status: GateStatus::Pending,
-                    request: GatePayload::HumanStageDecision {
-                        stage_id,
-                        stage_label: Some(format!("Resolve Conflict ({})", pr.repo_slug)),
-                        prompt: Some(format!(
-                            "Rebase conflict in repo `{}` (`{}`) onto `{new_base_branch}` requires human resolution.",
-                            pr.repo_slug, pr.branch
-                        )),
-                        transitions: vec!["resolved_repush".into(), "escalate_intervention".into()],
-                        artifact_ids: vec![],
-                        allow_plan_edit: false,
-                    },
-                    response: None,
-                    created_at_ms: now_ms,
-                    resolved_at_ms: None,
-                });
-            }
-            ConflictPolicyMode::HarnessResolve => {
-                if let Ok(cr_stage) = find_stage_v2(&wf, "conflict_resolve", true) {
-                    let next_no = prior
-                        .iter()
-                        .filter(|a| {
-                            a.stage_id == cr_stage.id
-                                && a.change_id.as_deref() == Some(pr.change_id.as_str())
-                        })
-                        .map(|a| a.attempt_no)
-                        .max()
-                        .unwrap_or(0)
-                        .saturating_add(1);
-                    next_attempt = Some(StageAttempt {
-                        id: format!("att-{}", uuid::Uuid::new_v4().simple()),
-                        run_id: pr.run_id.clone(),
-                        change_id: Some(pr.change_id.clone()),
-                        stage_id: cr_stage.id.clone(),
-                        stage_kind: StageKind::Harness,
-                        board_column: cr_stage.board_column,
-                        stage_label: cr_stage.label.clone().or_else(|| Some(cr_stage.id.clone())),
-                        attempt_no: next_no,
-                        parent_attempt_id: None,
-                        transition_reason: Some(repo_tag),
-                        node_id: Some(node_id.clone()),
-                        persona_id: cr_stage.persona.clone(),
-                        mux_handle: None,
-                        last_event_offset: 0,
-                        status: StageAttemptStatus::Queued,
-                        verdict: None,
-                        outcome_transition: None,
-                        started_at_ms: now_ms,
-                        ended_at_ms: None,
-                    });
-                }
-            }
+        // P0 #2: Serialize concurrent repository conflicts per Change! If another repository's
+        // conflict chain is already active (Queued / Running / WaitingForHuman) on this Change,
+        // persist this repository's ConflictRepoContext without inserting a competing attempt!
+        let has_active_conflict_chain = prior.iter().any(|a| {
+            a.change_id.as_deref() == Some(pr.change_id.as_str())
+                && matches!(
+                    a.status,
+                    StageAttemptStatus::Queued
+                        | StageAttemptStatus::Running
+                        | StageAttemptStatus::WaitingForHuman
+                )
+                && (a.stage_id == "conflict_resolve"
+                    || a.stage_id == "merge_verify"
+                    || a.stage_id == "conflict_human_gate"
+                    || a.transition_reason
+                        .as_deref()
+                        .is_some_and(|r| r.starts_with("restack_conflict:")))
+        });
+        if has_active_conflict_chain {
+            deferred_behind_active = true;
+        } else {
+            let (att, gate) = build_conflict_entry_attempt_and_gate(
+                &wf,
+                &prior,
+                &pr.run_id,
+                &pr.change_id,
+                &pr.repo_id,
+                &pr.repo_slug,
+                &pr.branch,
+                new_base_branch,
+                node_id,
+                now_ms,
+            );
+            next_attempt = att;
+            next_human_gate = gate;
         }
     }
 
@@ -815,9 +761,120 @@ fn commit_conflict_entry_atomic(
         &ctx_entry,
         next_attempt.as_ref(),
         next_human_gate.as_ref(),
+        deferred_behind_active,
         now_ms,
     )?;
     Ok(())
+}
+
+/// Shared builder for a repository-bound conflict resolution attempt (`conflict_resolve` under
+/// `HarnessResolve` OR `conflict_human_gate` + `HumanStageDecision` under `HumanGate` — P0 #2 & P1 #2).
+#[allow(clippy::too_many_arguments)]
+pub fn build_conflict_entry_attempt_and_gate(
+    wf: &WorkflowSpecV2,
+    prior: &[StageAttempt],
+    run_id: &str,
+    change_id: &str,
+    repo_id: &str,
+    repo_slug: &str,
+    branch: &str,
+    new_base_branch: &str,
+    node_id: &NodeId,
+    now_ms: i64,
+) -> (Option<StageAttempt>, Option<GateRecord>) {
+    let repo_tag = format!("restack_conflict:{repo_id}");
+    match wf.delivery.conflict_policy.mode {
+        ConflictPolicyMode::HumanGate => {
+            let stage_id = "conflict_human_gate".to_string();
+            let next_no = prior
+                .iter()
+                .filter(|a| a.stage_id == stage_id && a.change_id.as_deref() == Some(change_id))
+                .map(|a| a.attempt_no)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            let att_id = format!("att-{}", uuid::Uuid::new_v4().simple());
+            let att = StageAttempt {
+                id: att_id.clone(),
+                run_id: run_id.to_string(),
+                change_id: Some(change_id.to_string()),
+                stage_id: stage_id.clone(),
+                stage_kind: StageKind::Human,
+                board_column: SemanticBoardColumn::PrAndMerge,
+                stage_label: Some(format!("Resolve Conflict ({repo_slug})")),
+                attempt_no: next_no,
+                parent_attempt_id: None,
+                transition_reason: Some(repo_tag),
+                node_id: None,
+                persona_id: None,
+                mux_handle: None,
+                last_event_offset: 0,
+                status: StageAttemptStatus::WaitingForHuman,
+                verdict: None,
+                outcome_transition: None,
+                started_at_ms: now_ms,
+                ended_at_ms: None,
+            };
+            let gate = GateRecord {
+                id: format!("gate-{}", uuid::Uuid::new_v4().simple()),
+                run_id: run_id.to_string(),
+                attempt_id: att_id,
+                gate_type: GateType::HumanStageDecision,
+                status: GateStatus::Pending,
+                request: GatePayload::HumanStageDecision {
+                    stage_id,
+                    stage_label: Some(format!("Resolve Conflict ({repo_slug})")),
+                    prompt: Some(format!(
+                        "Rebase conflict in repo `{repo_slug}` (`{branch}`) onto `{new_base_branch}` requires human resolution."
+                    )),
+                    transitions: vec!["resolved_repush".into(), "escalate_intervention".into()],
+                    artifact_ids: vec![],
+                    allow_plan_edit: false,
+                },
+                response: None,
+                created_at_ms: now_ms,
+                resolved_at_ms: None,
+            };
+            (Some(att), Some(gate))
+        }
+        ConflictPolicyMode::HarnessResolve => {
+            if let Ok(cr_stage) = find_stage_v2(wf, "conflict_resolve", true) {
+                let next_no = prior
+                    .iter()
+                    .filter(|a| {
+                        a.stage_id == cr_stage.id && a.change_id.as_deref() == Some(change_id)
+                    })
+                    .map(|a| a.attempt_no)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                let att = StageAttempt {
+                    id: format!("att-{}", uuid::Uuid::new_v4().simple()),
+                    run_id: run_id.to_string(),
+                    change_id: Some(change_id.to_string()),
+                    stage_id: cr_stage.id.clone(),
+                    stage_kind: StageKind::Harness,
+                    board_column: cr_stage.board_column,
+                    stage_label: cr_stage.label.clone().or_else(|| Some(cr_stage.id.clone())),
+                    attempt_no: next_no,
+                    parent_attempt_id: None,
+                    transition_reason: Some(repo_tag),
+                    node_id: Some(node_id.clone()),
+                    persona_id: cr_stage.persona.clone(),
+                    mux_handle: None,
+                    last_event_offset: 0,
+                    status: StageAttemptStatus::Queued,
+                    verdict: None,
+                    outcome_transition: None,
+                    started_at_ms: now_ms,
+                    ended_at_ms: None,
+                };
+                (Some(att), None)
+            } else {
+                (None, None)
+            }
+        }
+    }
 }
 
 async fn fetch_remote_branch_sha(

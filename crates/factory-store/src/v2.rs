@@ -1695,6 +1695,23 @@ impl FactoryStore {
                 }
             } else if let Some(term_status) = terminal_run_status {
                 let term_s = encode_enum(&term_status)?;
+                // P1 #4: When a Change-scoped human gate escalates or cancels, update the Change's
+                // status inside the SAME transaction so it never stays stranded as `WaitingForHuman`!
+                if let Some(ref cid) = change_id {
+                    let ch_term = match term_status {
+                        RunStatus::NeedsIntervention => Some(ChangeStatus::NeedsIntervention),
+                        RunStatus::Cancelled => Some(ChangeStatus::Cancelled),
+                        _ => None,
+                    };
+                    if let Some(cs) = ch_term {
+                        let cs_s = encode_enum(&cs)?;
+                        tx.execute(
+                            "UPDATE changes SET status = ?1, updated_at_ms = ?2
+                             WHERE id = ?3 AND run_id = ?4",
+                            params![cs_s, now_ms, cid, run_id],
+                        )?;
+                    }
+                }
                 tx.execute(
                     "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
                     params![term_s, now_ms, run_id],
@@ -2215,6 +2232,7 @@ impl FactoryStore {
         conflict_ctx_entry: &TaskMemoryEntry,
         next_attempt: Option<&StageAttempt>,
         next_human_gate: Option<&GateRecord>,
+        deferred_behind_active_conflict: bool,
         now_ms: i64,
     ) -> StoreResult<()> {
         self.with_write_tx(|tx| {
@@ -2234,14 +2252,22 @@ impl FactoryStore {
                 }
             }
             self.upsert_task_memory_entry(conflict_ctx_entry)?;
+            if deferred_behind_active_conflict {
+                // P0 #2: Another repository's conflict chain is already active on this Change;
+                // keep this repo's ConflictRepoContext durably queued without perturbing the active attempt!
+                return Ok(());
+            }
             if let Some(att) = next_attempt {
                 self.upsert_stage_attempt(att)?;
                 if let Some(gate) = next_human_gate {
                     let _ = self.register_gate_request(gate)?;
                 }
+                // P0 #1: NEVER reset an already-executing Change back to `ChangeStatus::Queued`
+                // (which is reserved strictly for Changes that have never started!). Keep it
+                // `Running` while the individual `conflict_resolve` attempt is `Queued`.
                 let ch_st = match att.stage_kind {
                     StageKind::Human => ChangeStatus::WaitingForHuman,
-                    _ => ChangeStatus::Queued,
+                    _ => ChangeStatus::Running,
                 };
                 let ch_s = encode_enum(&ch_st)?;
                 tx.execute(
@@ -2276,7 +2302,8 @@ impl FactoryStore {
 
     /// Atomically commit `pr-result.json` ingestion (updated PR rows + verified conflict-context
     /// cleanup + retired lineage seeds + descendant `RestackState::Pending` obligations + any
-    /// immediate restack control intents) in ONE `BEGIN IMMEDIATE` transaction (P0 #3 & P1 #5).
+    /// immediate restack control intents + optional next serialized conflict attempt/gate) in ONE
+    /// `BEGIN IMMEDIATE` transaction (P0 #2, P0 #3 & P1 #5).
     #[allow(clippy::too_many_arguments)]
     pub fn commit_pr_result_ingestion_atomic(
         &self,
@@ -2286,6 +2313,9 @@ impl FactoryStore {
         entries_to_upsert: &[TaskMemoryEntry],
         keys_to_delete: &[(Option<String>, String)],
         mark_children_pending_for_repos: &[String],
+        consume_attempt_for_next_conflict: Option<&str>,
+        next_conflict_attempt: Option<&StageAttempt>,
+        next_conflict_gate: Option<&GateRecord>,
         now_ms: i64,
     ) -> StoreResult<()> {
         self.with_write_tx(|tx| {
@@ -2331,6 +2361,29 @@ impl FactoryStore {
                         )?;
                     }
                 }
+            }
+            if let Some(att) = next_conflict_attempt {
+                if let Some(parent_id) = consume_attempt_for_next_conflict {
+                    crate::verify_consumable_parent_attempt(tx, run_id, parent_id)?;
+                    tx.execute(
+                        "UPDATE stage_attempts SET consumed_at_ms = ?1 WHERE id = ?2 AND run_id = ?3",
+                        params![now_ms, parent_id, run_id],
+                    )?;
+                }
+                self.upsert_stage_attempt(att)?;
+                if let Some(g) = next_conflict_gate {
+                    let _ = self.register_gate_request(g)?;
+                }
+                let ch_st = match att.stage_kind {
+                    StageKind::Human => ChangeStatus::WaitingForHuman,
+                    _ => ChangeStatus::Running,
+                };
+                let ch_s = encode_enum(&ch_st)?;
+                tx.execute(
+                    "UPDATE changes SET status = ?1, current_stage = ?2, updated_at_ms = ?3
+                     WHERE id = ?4 AND run_id = ?5",
+                    params![ch_s, att.stage_id, now_ms, change_id, run_id],
+                )?;
             }
             Ok(())
         })
