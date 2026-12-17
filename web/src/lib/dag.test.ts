@@ -82,8 +82,16 @@ describe('Interactive Task-History DAG engine (M1b PR 1)', () => {
 		expect(fromNode.y).toBeGreaterThan(apiNode.y);
 		expect(apiNode.y).toBeGreaterThan(toNode.y);
 		expect(webDeps[0].labelX).toBeLessThan(apiNode.x);
+		expect(webDeps[0].labelAnchor).toBe('end');
 		expect(webDeps[0].path.startsWith(`M ${fromNode.x} `)).toBe(true);
 		expect(webDeps[0].path.includes(` ${toNode.x} `)).toBe(true);
+
+		// Non-adjacent stacked edge (`ch-02` -> `ch-03`) ALSO right-aligns in left gutter strictly clearing `API`!
+		const webStack = dag.edges.find(
+			(e) => e.kind === 'stack_dep' && e.fromId === 'change:ch-gw-v2-sdk' && e.toId === 'change:ch-gw-v2-web'
+		)!;
+		expect(webStack.labelX).toBeLessThan(apiNode.x);
+		expect(webStack.labelAnchor).toBe('end');
 
 		// Adjacent downward dependency geometry: api (`ch-01`) -> sdk (`ch-02`) connects source BOTTOM to target TOP!
 		const apiToSdk = dag.edges.find(

@@ -36,12 +36,13 @@
 	const selectedWorkflowSpec = $derived(
 		missionStore.workflows.find((w) => w.id === selectedWorkflowId)
 	);
-	// P1 #1: Require fresh, error-free live catalog load (`workflowsLoaded && !workflowsError`)
-	// before submitting any v2 playbook so reconnect failures never send a stale specification!
+	// P1 #1: Require connected live session + fresh, error-free catalog load before submitting
+	// any v2 playbook so disconnect/reconnect races can never send a stale specification!
 	const selectedWorkflowReady = $derived(
 		selectedWorkflowId === 'default-sdlc-v1' ||
 			missionStore.staticMode ||
-			(missionStore.workflowsLoaded &&
+			(missionStore.connected &&
+				missionStore.workflowsLoaded &&
 				!missionStore.workflowsError &&
 				Boolean(selectedWorkflowSpec && selectedWorkflowSpec.stages.length > 0))
 	);

@@ -250,8 +250,10 @@ export class FactoryMissionStore {
 		es.onerror = () => {
 			if (gen !== this.modeGeneration) return;
 			this.connected = false;
-			// P1 #1: Invalidate workflow catalog readiness on SSE disconnect so a restarted daemon
-			// must supply a fresh catalog before v2 playbooks can be submitted!
+			// P1: Advance `catalogGeneration` AND clear cached specs on SSE disconnect so any
+			// in-flight `/api/workflows` response that settles after disconnect is discarded!
+			this.catalogGeneration += 1;
+			this.workflows = [];
 			this.workflowsLoaded = false;
 		};
 		this.sse = es;

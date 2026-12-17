@@ -56,6 +56,7 @@ export interface DagEdge {
 	path: string;
 	labelX: number;
 	labelY: number;
+	labelAnchor: 'middle' | 'end';
 }
 
 export interface DagLane {
@@ -121,6 +122,7 @@ function makeEdgePath(from: DagNode, to: DagNode, kind: DagEdgeKind): {
 	path: string;
 	labelX: number;
 	labelY: number;
+	labelAnchor: 'middle' | 'end';
 } {
 	const x1 = from.x + from.width;
 	const y1 = from.y + from.height / 2;
@@ -134,7 +136,8 @@ function makeEdgePath(from: DagNode, to: DagNode, kind: DagEdgeKind): {
 		return {
 			path: `M ${x1} ${y1} C ${x1 + 24} ${archY}, ${x2 - 24} ${archY}, ${x2} ${y2}`,
 			labelX: midX,
-			labelY: archY - 4
+			labelY: archY - 4,
+			labelAnchor: 'middle'
 		};
 	}
 
@@ -142,8 +145,9 @@ function makeEdgePath(from: DagNode, to: DagNode, kind: DagEdgeKind): {
 		const verticalSpan = Math.abs(to.y - from.y);
 		const isNonAdjacent = verticalSpan > LANE_H + LANE_GAP + 4;
 		if (isNonAdjacent) {
-			// P1 #2: Route non-adjacent dependency/stack edges strictly through the external left
-			// gutter outside all Change rectangles so intermediate nodes NEVER obscure the path or label!
+			// P1 #2 & P2: Route non-adjacent dependency/stack edges through the external left gutter
+			// AND right-align labels (`text-anchor="end"`) so their full text extends leftward
+			// strictly outside every Change rectangle with zero overlap!
 			const gutterOffset = kind === 'stack_dep' ? 18 : 34;
 			const gutterX = Math.max(12, Math.min(from.x, to.x) - gutterOffset);
 			const yFrac = kind === 'stack_dep' ? 0.35 : 0.65;
@@ -153,8 +157,9 @@ function makeEdgePath(from: DagNode, to: DagNode, kind: DagEdgeKind): {
 			const ty = to.y + to.height * yFrac;
 			return {
 				path: `M ${sx} ${sy} C ${gutterX} ${sy}, ${gutterX} ${ty}, ${tx} ${ty}`,
-				labelX: gutterX - 4,
-				labelY: (sy + ty) / 2
+				labelX: gutterX - 6,
+				labelY: (sy + ty) / 2 + (kind === 'stack_dep' ? -6 : 8),
+				labelAnchor: 'end'
 			};
 		}
 		// Adjacent Changes: direction-aware vertical attachment outside both node rectangles!
@@ -168,7 +173,8 @@ function makeEdgePath(from: DagNode, to: DagNode, kind: DagEdgeKind): {
 		return {
 			path: `M ${sx} ${sy} C ${sx} ${midY}, ${tx} ${midY}, ${tx} ${ty}`,
 			labelX: (sx + tx) / 2 + 8,
-			labelY: midY
+			labelY: midY,
+			labelAnchor: 'middle'
 		};
 	}
 
@@ -176,7 +182,8 @@ function makeEdgePath(from: DagNode, to: DagNode, kind: DagEdgeKind): {
 	return {
 		path: `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`,
 		labelX: (x1 + x2) / 2,
-		labelY: (y1 + y2) / 2 - 6
+		labelY: (y1 + y2) / 2 - 6,
+		labelAnchor: 'middle'
 	};
 }
 

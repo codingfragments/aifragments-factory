@@ -358,7 +358,7 @@
 							<text
 								x={edge.labelX}
 								y={edge.labelY}
-								text-anchor="middle"
+								text-anchor={edge.labelAnchor}
 								fill={edgeStroke(edge)}
 								font-size="9.5"
 								font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
