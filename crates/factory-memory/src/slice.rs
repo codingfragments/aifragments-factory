@@ -192,8 +192,12 @@ fn project_doc_priority(rel_path: &str) -> u8 {
 }
 
 /// Execution context for orthogonal per-stage `compile_memory_slice_v2` (RFC-004 §8.2).
+/// Carries explicit `run_id` and optional `change_id` so Change-local Task memory never bleeds
+/// across concurrent Changes or into outer Run stages (P1 #11).
 #[derive(Debug, Clone)]
 pub struct MemorySliceContextV2 {
+    pub run_id: String,
+    pub change_id: Option<String>,
     pub project: ScopeRef,
     pub repos: Vec<ScopeRef>,
     pub workflow_family: String,
@@ -251,14 +255,30 @@ pub fn compile_memory_slice_v2(
         let mut rule_used_bytes = 0usize;
 
         if rule.scope == MemoryLayer::Task {
+            // P1 #11: Strictly filter task entries by `(ctx.run_id, ctx.change_id)`!
+            // Outer stages (`ctx.change_id == None`) see ONLY `Initiative` entries;
+            // Change stages see `Initiative` entries + ONLY their own `Change`'s entries!
+            let scoped_tasks: Vec<&TaskMemoryEntry> = task_entries
+                .iter()
+                .filter(|te| {
+                    te.run_id == ctx.run_id
+                        && match te.scope_kind {
+                            TaskMemoryScopeKind::Initiative => te.change_id.is_none(),
+                            TaskMemoryScopeKind::Change => {
+                                ctx.change_id.is_some() && te.change_id == ctx.change_id
+                            }
+                        }
+                })
+                .collect();
+
             let mut matching: Vec<&TaskMemoryEntry> = if rule.keys.is_empty() {
-                task_entries.iter().collect()
+                scoped_tasks
             } else {
                 rule.keys
                     .iter()
                     .filter_map(|full_key| {
                         let (want_scope, want_key) = parse_task_key(full_key);
-                        task_entries.iter().find(|te| {
+                        scoped_tasks.iter().copied().find(|te| {
                             te.mem_key == want_key
                                 && want_scope.map(|s| s == te.scope_kind).unwrap_or(true)
                         })
@@ -266,7 +286,11 @@ pub fn compile_memory_slice_v2(
                     .collect()
             };
             if rule.keys.is_empty() {
-                matching.sort_by(|a, b| a.mem_key.cmp(&b.mem_key));
+                matching.sort_by(|a, b| {
+                    a.scope_kind
+                        .cmp(&b.scope_kind)
+                        .then_with(|| a.mem_key.cmp(&b.mem_key))
+                });
             }
             for te in matching {
                 let dedup = (te.scope_kind, te.mem_key.as_str());
@@ -281,21 +305,32 @@ pub fn compile_memory_slice_v2(
                     "## [task/{scope_lbl} | coordinator_task | rev:{}] `{}`\n\n",
                     te.revision, te.mem_key
                 );
-                if append_bounded_section(
+                match append_bounded_section(
                     &mut markdown,
                     &header,
                     te.content.trim(),
                     budget,
                     &mut rule_used_bytes,
                 ) {
-                    let truncated = markdown.ends_with("…[truncated]\n\n");
-                    included_tasks.push(SlicedTaskProvenance {
-                        scope_kind: te.scope_kind,
-                        mem_key: te.mem_key.clone(),
-                        revision: te.revision,
-                        content_sha256: te.content_sha256.clone(),
-                        truncated,
-                    });
+                    AppendResult::Skipped => {}
+                    AppendResult::Full => {
+                        included_tasks.push(SlicedTaskProvenance {
+                            scope_kind: te.scope_kind,
+                            mem_key: te.mem_key.clone(),
+                            revision: te.revision,
+                            content_sha256: te.content_sha256.clone(),
+                            truncated: false,
+                        });
+                    }
+                    AppendResult::Truncated => {
+                        included_tasks.push(SlicedTaskProvenance {
+                            scope_kind: te.scope_kind,
+                            mem_key: te.mem_key.clone(),
+                            revision: te.revision,
+                            content_sha256: te.content_sha256.clone(),
+                            truncated: true,
+                        });
+                    }
                 }
             }
             continue;
@@ -328,22 +363,34 @@ pub fn compile_memory_slice_v2(
                 "## [{:?} | {src_lbl} | `{}`] {}\n\n",
                 doc.layer, doc.rel_path, doc.title
             );
-            if append_bounded_section(
+            match append_bounded_section(
                 &mut markdown,
                 &header,
                 doc.body.trim(),
                 budget,
                 &mut rule_used_bytes,
             ) {
-                let truncated = markdown.ends_with("…[truncated]\n\n");
-                included_docs.push(SlicedDocProvenance {
-                    doc_id: doc.id.clone(),
-                    layer: doc.layer,
-                    source_kind: doc.source_kind,
-                    rel_path: doc.rel_path.clone(),
-                    content_sha256: doc.content_sha256.clone(),
-                    truncated,
-                });
+                AppendResult::Skipped => {}
+                AppendResult::Full => {
+                    included_docs.push(SlicedDocProvenance {
+                        doc_id: doc.id.clone(),
+                        layer: doc.layer,
+                        source_kind: doc.source_kind,
+                        rel_path: doc.rel_path.clone(),
+                        content_sha256: doc.content_sha256.clone(),
+                        truncated: false,
+                    });
+                }
+                AppendResult::Truncated => {
+                    included_docs.push(SlicedDocProvenance {
+                        doc_id: doc.id.clone(),
+                        layer: doc.layer,
+                        source_kind: doc.source_kind,
+                        rel_path: doc.rel_path.clone(),
+                        content_sha256: doc.content_sha256.clone(),
+                        truncated: true,
+                    });
+                }
             }
         }
     }
@@ -354,6 +401,13 @@ pub fn compile_memory_slice_v2(
         docs: included_docs,
         task_entries: included_tasks,
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppendResult {
+    Skipped,
+    Full,
+    Truncated,
 }
 
 fn parse_task_key(raw: &str) -> (Option<TaskMemoryScopeKind>, &str) {
@@ -372,26 +426,19 @@ fn doc_matches_v2_rule(doc: &MemoryDoc, scope: MemoryLayer, ctx: &MemorySliceCon
     }
     match scope {
         MemoryLayer::Global => true,
-        MemoryLayer::Project => ctx.project.matches_doc(doc, "projects"),
-        MemoryLayer::Repository => {
-            ctx.repos.iter().any(|r| {
-                if doc.source_kind == MemorySourceKind::InRepo {
-                    return doc.scope_id == r.id;
-                }
-                if let Some(rest) = doc.rel_path.strip_prefix("repos/") {
-                    let parts: Vec<&str> = rest.split('/').collect();
-                    if parts.len() >= 3 {
-                        // Project-qualified `repos/<project_slug>/<repo_slug>/...`:
-                        // strictly require matching BOTH project slug and repo slug!
-                        return parts[0] == ctx.project.slug && parts[1] == r.slug;
-                    }
-                    if parts.len() == 2 {
-                        return parts[0] == r.slug;
-                    }
-                }
-                doc.scope_id == r.id
-            })
+        MemoryLayer::Project => {
+            doc.scope_id == ctx.project.id
+                || (ctx.project.id == ctx.project.slug && ctx.project.matches_doc(doc, "projects"))
         }
+        // P1 #9: Match strictly by resolved stable ownership (`doc.scope_id == r.id`) so identical
+        // repository slugs across distinct memory roots NEVER bleed AND nested legacy paths like
+        // `repos/api/adr/decision.md` work cleanly without guessing layout from path depth!
+        MemoryLayer::Repository => ctx.repos.iter().any(|r| {
+            doc.scope_id == r.id
+                || (doc.source_kind == MemorySourceKind::FactoryRepo
+                    && r.id == r.slug
+                    && doc.scope_id == r.slug)
+        }),
         MemoryLayer::WorkflowType => {
             doc.scope_id == ctx.workflow_family
                 || doc
@@ -411,9 +458,9 @@ fn append_bounded_section(
     body: &str,
     budget_bytes: usize,
     used_bytes: &mut usize,
-) -> bool {
+) -> AppendResult {
     if *used_bytes + header.len() >= budget_bytes {
-        return false;
+        return AppendResult::Skipped;
     }
     let remaining = budget_bytes - *used_bytes - header.len();
     if body.len() + 2 <= remaining {
@@ -421,14 +468,13 @@ fn append_bounded_section(
         markdown.push_str(body);
         markdown.push_str("\n\n");
         *used_bytes += header.len() + body.len() + 2;
-        true
+        AppendResult::Full
     } else {
         let suffix = "\n…[truncated]\n\n";
         if remaining <= suffix.len() {
-            return false;
+            return AppendResult::Skipped;
         }
         let max_body = remaining - suffix.len();
-        // UTF-8 safe byte boundary truncation!
         let mut end = max_body.min(body.len());
         while end > 0 && !body.is_char_boundary(end) {
             end -= 1;
@@ -437,6 +483,6 @@ fn append_bounded_section(
         markdown.push_str(&body[..end]);
         markdown.push_str(suffix);
         *used_bytes = budget_bytes;
-        true
+        AppendResult::Truncated
     }
 }

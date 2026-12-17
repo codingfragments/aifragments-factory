@@ -12,29 +12,47 @@ impl FactoryStore {
 
     pub fn upsert_plan(&self, plan: &Plan) -> StoreResult<()> {
         let status_s = encode_enum(&plan.status)?;
-        self.conn.execute(
-            "INSERT INTO plans (id, run_id, version, implicit, status, summary, plan_yaml, delivery_override_json, created_at_ms, approved_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT(id) DO UPDATE SET
-               status = excluded.status,
-               summary = excluded.summary,
-               plan_yaml = excluded.plan_yaml,
-               delivery_override_json = excluded.delivery_override_json,
-               approved_at_ms = COALESCE(excluded.approved_at_ms, plans.approved_at_ms)",
-            params![
-                plan.id,
-                plan.run_id,
-                plan.version,
-                if plan.implicit { 1i64 } else { 0i64 },
-                status_s,
-                plan.summary,
-                plan.plan_yaml,
-                plan.delivery_override_json,
-                plan.created_at_ms,
-                plan.approved_at_ms,
-            ],
-        )?;
-        Ok(())
+        self.with_write_tx(|tx| {
+            // P2 #2: Reject primary-key collision with a different immutable owner (`run_id`, `version`)!
+            let existing: Option<(String, u32)> = tx
+                .query_row(
+                    "SELECT run_id, version FROM plans WHERE id = ?1",
+                    params![plan.id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((prev_run, prev_ver)) = existing
+                && (prev_run != plan.run_id || prev_ver != plan.version)
+            {
+                return Err(StoreError::TransitionConflict(format!(
+                    "plan `{}` already belongs to run `{prev_run}` version {prev_ver}",
+                    plan.id
+                )));
+            }
+            tx.execute(
+                "INSERT INTO plans (id, run_id, version, implicit, status, summary, plan_yaml, delivery_override_json, created_at_ms, approved_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(id) DO UPDATE SET
+                   status = excluded.status,
+                   summary = excluded.summary,
+                   plan_yaml = excluded.plan_yaml,
+                   delivery_override_json = excluded.delivery_override_json,
+                   approved_at_ms = COALESCE(excluded.approved_at_ms, plans.approved_at_ms)",
+                params![
+                    plan.id,
+                    plan.run_id,
+                    plan.version,
+                    if plan.implicit { 1i64 } else { 0i64 },
+                    status_s,
+                    plan.summary,
+                    plan.plan_yaml,
+                    plan.delivery_override_json,
+                    plan.created_at_ms,
+                    plan.approved_at_ms,
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn list_plans(&self, run_id: Option<&str>) -> StoreResult<Vec<Plan>> {
@@ -101,38 +119,57 @@ impl FactoryStore {
         let branch_strategy_s = encode_enum(&change.branch_strategy)?;
         let status_s = encode_enum(&change.status)?;
 
-        self.conn.execute(
-            "INSERT INTO changes (id, run_id, plan_id, slug, title, target_repos_json, depends_on_json, acceptance_criteria_json, workspace_json, branch_strategy, status, current_stage, review_cycle_count, created_at_ms, updated_at_ms, merged_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
-             ON CONFLICT(id) DO UPDATE SET
-               title = excluded.title,
-               workspace_json = excluded.workspace_json,
-               branch_strategy = excluded.branch_strategy,
-               status = excluded.status,
-               current_stage = excluded.current_stage,
-               review_cycle_count = excluded.review_cycle_count,
-               updated_at_ms = excluded.updated_at_ms,
-               merged_at_ms = COALESCE(excluded.merged_at_ms, changes.merged_at_ms)",
-            params![
-                change.id,
-                change.run_id,
-                change.plan_id,
-                change.slug,
-                change.title,
-                target_repos_json,
-                depends_on_json,
-                acceptance_json,
-                workspace_json,
-                branch_strategy_s,
-                status_s,
-                change.current_stage,
-                change.review_cycle_count,
-                change.created_at_ms,
-                change.updated_at_ms,
-                change.merged_at_ms,
-            ],
-        )?;
-        Ok(())
+        self.with_write_tx(|tx| {
+            let existing: Option<(String, String, String)> = tx
+                .query_row(
+                    "SELECT run_id, plan_id, slug FROM changes WHERE id = ?1",
+                    params![change.id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            if let Some((prev_run, prev_plan, prev_slug)) = existing
+                && (prev_run != change.run_id
+                    || prev_plan != change.plan_id
+                    || prev_slug != change.slug)
+            {
+                return Err(StoreError::TransitionConflict(format!(
+                    "change `{}` already owned by ({prev_run}, {prev_plan}, {prev_slug})",
+                    change.id
+                )));
+            }
+            tx.execute(
+                "INSERT INTO changes (id, run_id, plan_id, slug, title, target_repos_json, depends_on_json, acceptance_criteria_json, workspace_json, branch_strategy, status, current_stage, review_cycle_count, created_at_ms, updated_at_ms, merged_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                 ON CONFLICT(id) DO UPDATE SET
+                   title = excluded.title,
+                   workspace_json = excluded.workspace_json,
+                   branch_strategy = excluded.branch_strategy,
+                   status = excluded.status,
+                   current_stage = excluded.current_stage,
+                   review_cycle_count = excluded.review_cycle_count,
+                   updated_at_ms = excluded.updated_at_ms,
+                   merged_at_ms = COALESCE(excluded.merged_at_ms, changes.merged_at_ms)",
+                params![
+                    change.id,
+                    change.run_id,
+                    change.plan_id,
+                    change.slug,
+                    change.title,
+                    target_repos_json,
+                    depends_on_json,
+                    acceptance_json,
+                    workspace_json,
+                    branch_strategy_s,
+                    status_s,
+                    change.current_stage,
+                    change.review_cycle_count,
+                    change.created_at_ms,
+                    change.updated_at_ms,
+                    change.merged_at_ms,
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn list_changes(
@@ -249,55 +286,72 @@ impl FactoryStore {
     pub fn upsert_change_repo_pr(&self, pr: &ChangeRepoPr) -> StoreResult<()> {
         let restack_s = encode_enum(&pr.restack_state)?;
         let state_s = encode_enum(&pr.state)?;
-        self.conn.execute(
-            "INSERT INTO change_repo_prs (
-                id, run_id, plan_id, change_id, repo_id, repo_slug, branch, base_branch,
-                merge_order, pr_number, pr_url, expected_head_sha, remote_head_sha,
-                pre_push_remote_sha, pending_push_head_sha, parent_change_id, branch_point_sha,
-                restack_state, merge_commit_sha, state, cursor_json, updated_at_ms
-             )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
-             ON CONFLICT(id) DO UPDATE SET
-                base_branch = excluded.base_branch,
-                merge_order = excluded.merge_order,
-                pr_number = COALESCE(excluded.pr_number, change_repo_prs.pr_number),
-                pr_url = COALESCE(excluded.pr_url, change_repo_prs.pr_url),
-                expected_head_sha = excluded.expected_head_sha,
-                remote_head_sha = excluded.remote_head_sha,
-                pre_push_remote_sha = excluded.pre_push_remote_sha,
-                pending_push_head_sha = excluded.pending_push_head_sha,
-                branch_point_sha = excluded.branch_point_sha,
-                restack_state = excluded.restack_state,
-                merge_commit_sha = COALESCE(excluded.merge_commit_sha, change_repo_prs.merge_commit_sha),
-                state = excluded.state,
-                cursor_json = excluded.cursor_json,
-                updated_at_ms = excluded.updated_at_ms",
-            params![
-                pr.id,
-                pr.run_id,
-                pr.plan_id,
-                pr.change_id,
-                pr.repo_id,
-                pr.repo_slug,
-                pr.branch,
-                pr.base_branch,
-                pr.merge_order,
-                pr.pr_number,
-                pr.pr_url,
-                pr.expected_head_sha,
-                pr.remote_head_sha,
-                pr.pre_push_remote_sha,
-                pr.pending_push_head_sha,
-                pr.parent_change_id,
-                pr.branch_point_sha,
-                restack_s,
-                pr.merge_commit_sha,
-                state_s,
-                pr.cursor_json,
-                pr.updated_at_ms,
-            ],
-        )?;
-        Ok(())
+        self.with_write_tx(|tx| {
+            let existing: Option<(String, String, String, String)> = tx
+                .query_row(
+                    "SELECT run_id, plan_id, change_id, repo_id FROM change_repo_prs WHERE id = ?1",
+                    params![pr.id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            if let Some((r, p, c, repo)) = existing
+                && (r != pr.run_id || p != pr.plan_id || c != pr.change_id || repo != pr.repo_id)
+            {
+                return Err(StoreError::TransitionConflict(format!(
+                    "change_repo_pr `{}` ownership mismatch",
+                    pr.id
+                )));
+            }
+            tx.execute(
+                "INSERT INTO change_repo_prs (
+                    id, run_id, plan_id, change_id, repo_id, repo_slug, branch, base_branch,
+                    merge_order, pr_number, pr_url, expected_head_sha, remote_head_sha,
+                    pre_push_remote_sha, pending_push_head_sha, parent_change_id, branch_point_sha,
+                    restack_state, merge_commit_sha, state, cursor_json, updated_at_ms
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+                 ON CONFLICT(id) DO UPDATE SET
+                    base_branch = excluded.base_branch,
+                    merge_order = excluded.merge_order,
+                    pr_number = COALESCE(excluded.pr_number, change_repo_prs.pr_number),
+                    pr_url = COALESCE(excluded.pr_url, change_repo_prs.pr_url),
+                    expected_head_sha = excluded.expected_head_sha,
+                    remote_head_sha = excluded.remote_head_sha,
+                    pre_push_remote_sha = excluded.pre_push_remote_sha,
+                    pending_push_head_sha = excluded.pending_push_head_sha,
+                    branch_point_sha = excluded.branch_point_sha,
+                    restack_state = excluded.restack_state,
+                    merge_commit_sha = COALESCE(excluded.merge_commit_sha, change_repo_prs.merge_commit_sha),
+                    state = excluded.state,
+                    cursor_json = excluded.cursor_json,
+                    updated_at_ms = excluded.updated_at_ms",
+                params![
+                    pr.id,
+                    pr.run_id,
+                    pr.plan_id,
+                    pr.change_id,
+                    pr.repo_id,
+                    pr.repo_slug,
+                    pr.branch,
+                    pr.base_branch,
+                    pr.merge_order,
+                    pr.pr_number,
+                    pr.pr_url,
+                    pr.expected_head_sha,
+                    pr.remote_head_sha,
+                    pr.pre_push_remote_sha,
+                    pr.pending_push_head_sha,
+                    pr.parent_change_id,
+                    pr.branch_point_sha,
+                    restack_s,
+                    pr.merge_commit_sha,
+                    state_s,
+                    pr.cursor_json,
+                    pr.updated_at_ms,
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn list_change_repo_prs(&self, change_id: Option<&str>) -> StoreResult<Vec<ChangeRepoPr>> {
@@ -380,26 +434,43 @@ impl FactoryStore {
 
     pub fn upsert_external_wait(&self, wait: &ExternalWait) -> StoreResult<()> {
         let status_s = encode_enum(&wait.status)?;
-        self.conn.execute(
-            "INSERT INTO external_waits (id, run_id, attempt_id, plugin_id, status, sensor_config_json, created_at_ms, resolved_at_ms, consumed_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(id) DO UPDATE SET
-               status = excluded.status,
-               resolved_at_ms = COALESCE(excluded.resolved_at_ms, external_waits.resolved_at_ms),
-               consumed_at_ms = COALESCE(excluded.consumed_at_ms, external_waits.consumed_at_ms)",
-            params![
-                wait.id,
-                wait.run_id,
-                wait.attempt_id,
-                wait.plugin_id,
-                status_s,
-                wait.sensor_config_json,
-                wait.created_at_ms,
-                wait.resolved_at_ms,
-                wait.consumed_at_ms,
-            ],
-        )?;
-        Ok(())
+        self.with_write_tx(|tx| {
+            let existing: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT run_id, attempt_id FROM external_waits WHERE id = ?1",
+                    params![wait.id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((r, a)) = existing
+                && (r != wait.run_id || a != wait.attempt_id)
+            {
+                return Err(StoreError::TransitionConflict(format!(
+                    "external_wait `{}` already owned by ({r}, {a})",
+                    wait.id
+                )));
+            }
+            tx.execute(
+                "INSERT INTO external_waits (id, run_id, attempt_id, plugin_id, status, sensor_config_json, created_at_ms, resolved_at_ms, consumed_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(id) DO UPDATE SET
+                   status = excluded.status,
+                   resolved_at_ms = COALESCE(excluded.resolved_at_ms, external_waits.resolved_at_ms),
+                   consumed_at_ms = COALESCE(excluded.consumed_at_ms, external_waits.consumed_at_ms)",
+                params![
+                    wait.id,
+                    wait.run_id,
+                    wait.attempt_id,
+                    wait.plugin_id,
+                    status_s,
+                    wait.sensor_config_json,
+                    wait.created_at_ms,
+                    wait.resolved_at_ms,
+                    wait.consumed_at_ms,
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn list_external_waits(
@@ -676,51 +747,68 @@ impl FactoryStore {
     pub fn upsert_memory_awareness_event(&self, ev: &MemoryAwarenessEvent) -> StoreResult<()> {
         let layer_s = encode_enum(&ev.target_layer)?;
         let status_s = encode_enum(&ev.status)?;
-        self.conn.execute(
-            "INSERT INTO memory_awareness_events (
-                id, operation_id, revert_operation_id, proposal_id, run_id, change_id, persona_id,
-                target_layer, scope_id, rel_path, before_file_sha256, after_file_sha256,
-                revert_expected_file_sha256, promoted_block_sha256, edited_block_sha256,
-                commit_sha, revert_commit_sha, diff_markdown, status,
-                created_at_ms, acknowledged_at_ms, reverted_at_ms
-             )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
-             ON CONFLICT(id) DO UPDATE SET
-                revert_operation_id = COALESCE(excluded.revert_operation_id, memory_awareness_events.revert_operation_id),
-                after_file_sha256 = COALESCE(excluded.after_file_sha256, memory_awareness_events.after_file_sha256),
-                revert_expected_file_sha256 = COALESCE(excluded.revert_expected_file_sha256, memory_awareness_events.revert_expected_file_sha256),
-                edited_block_sha256 = COALESCE(excluded.edited_block_sha256, memory_awareness_events.edited_block_sha256),
-                commit_sha = COALESCE(excluded.commit_sha, memory_awareness_events.commit_sha),
-                revert_commit_sha = COALESCE(excluded.revert_commit_sha, memory_awareness_events.revert_commit_sha),
-                status = excluded.status,
-                acknowledged_at_ms = COALESCE(excluded.acknowledged_at_ms, memory_awareness_events.acknowledged_at_ms),
-                reverted_at_ms = COALESCE(excluded.reverted_at_ms, memory_awareness_events.reverted_at_ms)",
-            params![
-                ev.id,
-                ev.operation_id,
-                ev.revert_operation_id,
-                ev.proposal_id,
-                ev.run_id,
-                ev.change_id,
-                ev.persona_id,
-                layer_s,
-                ev.scope_id,
-                ev.rel_path,
-                ev.before_file_sha256,
-                ev.after_file_sha256,
-                ev.revert_expected_file_sha256,
-                ev.promoted_block_sha256,
-                ev.edited_block_sha256,
-                ev.commit_sha,
-                ev.revert_commit_sha,
-                ev.diff_markdown,
-                status_s,
-                ev.created_at_ms,
-                ev.acknowledged_at_ms,
-                ev.reverted_at_ms,
-            ],
-        )?;
-        Ok(())
+        self.with_write_tx(|tx| {
+            let existing: Option<(String, String, String)> = tx
+                .query_row(
+                    "SELECT operation_id, proposal_id, run_id FROM memory_awareness_events WHERE id = ?1",
+                    params![ev.id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            if let Some((op, prop, run)) = existing
+                && (op != ev.operation_id || prop != ev.proposal_id || run != ev.run_id)
+            {
+                return Err(StoreError::TransitionConflict(format!(
+                    "memory_awareness_event `{}` ownership mismatch",
+                    ev.id
+                )));
+            }
+            tx.execute(
+                "INSERT INTO memory_awareness_events (
+                    id, operation_id, revert_operation_id, proposal_id, run_id, change_id, persona_id,
+                    target_layer, scope_id, rel_path, before_file_sha256, after_file_sha256,
+                    revert_expected_file_sha256, promoted_block_sha256, edited_block_sha256,
+                    commit_sha, revert_commit_sha, diff_markdown, status,
+                    created_at_ms, acknowledged_at_ms, reverted_at_ms
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+                 ON CONFLICT(id) DO UPDATE SET
+                    revert_operation_id = COALESCE(excluded.revert_operation_id, memory_awareness_events.revert_operation_id),
+                    after_file_sha256 = COALESCE(excluded.after_file_sha256, memory_awareness_events.after_file_sha256),
+                    revert_expected_file_sha256 = COALESCE(excluded.revert_expected_file_sha256, memory_awareness_events.revert_expected_file_sha256),
+                    edited_block_sha256 = COALESCE(excluded.edited_block_sha256, memory_awareness_events.edited_block_sha256),
+                    commit_sha = COALESCE(excluded.commit_sha, memory_awareness_events.commit_sha),
+                    revert_commit_sha = COALESCE(excluded.revert_commit_sha, memory_awareness_events.revert_commit_sha),
+                    status = excluded.status,
+                    acknowledged_at_ms = COALESCE(excluded.acknowledged_at_ms, memory_awareness_events.acknowledged_at_ms),
+                    reverted_at_ms = COALESCE(excluded.reverted_at_ms, memory_awareness_events.reverted_at_ms)",
+                params![
+                    ev.id,
+                    ev.operation_id,
+                    ev.revert_operation_id,
+                    ev.proposal_id,
+                    ev.run_id,
+                    ev.change_id,
+                    ev.persona_id,
+                    layer_s,
+                    ev.scope_id,
+                    ev.rel_path,
+                    ev.before_file_sha256,
+                    ev.after_file_sha256,
+                    ev.revert_expected_file_sha256,
+                    ev.promoted_block_sha256,
+                    ev.edited_block_sha256,
+                    ev.commit_sha,
+                    ev.revert_commit_sha,
+                    ev.diff_markdown,
+                    status_s,
+                    ev.created_at_ms,
+                    ev.acknowledged_at_ms,
+                    ev.reverted_at_ms,
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn list_memory_awareness_events(&self) -> StoreResult<Vec<MemoryAwarenessEvent>> {
@@ -798,6 +886,135 @@ impl FactoryStore {
              SET acknowledged_at_ms = COALESCE(acknowledged_at_ms, ?1)
              WHERE id = ?2",
             params![acknowledged_at_ms, event_id],
+        )?;
+        if updated != 1 {
+            return Err(StoreError::NotFound {
+                entity: "memory_awareness_event",
+                id: event_id.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// List all awareness journal rows in `pending_write` or `reverting` needing crash recovery (P1 #4).
+    pub fn list_pending_awareness_recovery_events(&self) -> StoreResult<Vec<MemoryAwarenessEvent>> {
+        Ok(self
+            .list_memory_awareness_events()?
+            .into_iter()
+            .filter(|e| {
+                matches!(
+                    e.status,
+                    MemoryAwarenessStatus::PendingWrite | MemoryAwarenessStatus::Reverting
+                )
+            })
+            .collect())
+    }
+
+    /// Atomically finalize an applied awareness promotion (`indexed`, `commit_sha`, `after_file_sha256`),
+    /// mark its source proposal `accepted`, AND upsert the updated `MemoryDoc` in FTS5 (P1 #4).
+    pub fn finalize_awareness_promotion_and_upsert_doc(
+        &self,
+        event_id: &str,
+        commit_sha: &str,
+        after_file_sha256: &str,
+        doc: &MemoryDoc,
+    ) -> StoreResult<()> {
+        let indexed_s = encode_enum(&MemoryAwarenessStatus::Indexed)?;
+        let accepted_s = encode_enum(&MemoryProposalStatus::Accepted)?;
+        self.with_write_tx(|tx| {
+            let proposal_id: Option<String> = tx
+                .query_row(
+                    "SELECT proposal_id FROM memory_awareness_events WHERE id = ?1",
+                    params![event_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(proposal_id) = proposal_id else {
+                return Err(StoreError::NotFound {
+                    entity: "memory_awareness_event",
+                    id: event_id.to_string(),
+                });
+            };
+            tx.execute(
+                "UPDATE memory_awareness_events
+                 SET status = ?1, commit_sha = ?2, after_file_sha256 = ?3
+                 WHERE id = ?4",
+                params![indexed_s, commit_sha, after_file_sha256, event_id],
+            )?;
+            tx.execute(
+                "UPDATE memory_proposals SET status = ?1 WHERE id = ?2",
+                params![accepted_s, proposal_id],
+            )?;
+            self.upsert_memory_doc(doc)?;
+            Ok(())
+        })
+    }
+
+    /// Persist `reverting` + `revert_operation_id` + `revert_expected_file_sha256` BEFORE disk mutation (P1 #4 & #6).
+    pub fn mark_awareness_reverting(
+        &self,
+        event_id: &str,
+        revert_operation_id: &str,
+        revert_expected_file_sha256: &str,
+    ) -> StoreResult<()> {
+        let reverting_s = encode_enum(&MemoryAwarenessStatus::Reverting)?;
+        let updated = self.conn.execute(
+            "UPDATE memory_awareness_events
+             SET status = ?1,
+                 revert_operation_id = COALESCE(revert_operation_id, ?2),
+                 revert_expected_file_sha256 = ?3
+             WHERE id = ?4",
+            params![
+                reverting_s,
+                revert_operation_id,
+                revert_expected_file_sha256,
+                event_id
+            ],
+        )?;
+        if updated != 1 {
+            return Err(StoreError::NotFound {
+                entity: "memory_awareness_event",
+                id: event_id.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Atomically finalize a completed awareness revert (`reverted`, `revert_commit_sha`, `reverted_at_ms`)
+    /// AND re-index the updated `MemoryDoc` in SQLite FTS5 (P1 #4).
+    pub fn finalize_awareness_revert_and_upsert_doc(
+        &self,
+        event_id: &str,
+        revert_commit_sha: &str,
+        reverted_at_ms: i64,
+        doc: &MemoryDoc,
+    ) -> StoreResult<()> {
+        let reverted_s = encode_enum(&MemoryAwarenessStatus::Reverted)?;
+        self.with_write_tx(|tx| {
+            let updated = tx.execute(
+                "UPDATE memory_awareness_events
+                 SET status = ?1,
+                     revert_commit_sha = ?2,
+                     reverted_at_ms = COALESCE(reverted_at_ms, ?3)
+                 WHERE id = ?4",
+                params![reverted_s, revert_commit_sha, reverted_at_ms, event_id],
+            )?;
+            if updated != 1 {
+                return Err(StoreError::NotFound {
+                    entity: "memory_awareness_event",
+                    id: event_id.to_string(),
+                });
+            }
+            self.upsert_memory_doc(doc)?;
+            Ok(())
+        })
+    }
+
+    pub fn mark_awareness_revert_conflict(&self, event_id: &str) -> StoreResult<()> {
+        let conflict_s = encode_enum(&MemoryAwarenessStatus::RevertConflict)?;
+        let updated = self.conn.execute(
+            "UPDATE memory_awareness_events SET status = ?1 WHERE id = ?2",
+            params![conflict_s, event_id],
         )?;
         if updated != 1 {
             return Err(StoreError::NotFound {

@@ -10,6 +10,7 @@ pub enum MemoryLayer {
     /// Domain Axis: Project / Cross-Repo Architecture (ADRs, contracts, topology).
     Project,
     /// Domain Axis: Repository conventions, build/test quirks, hot spots.
+    #[serde(alias = "repo")]
     Repository,
     /// Craft Axis: Workflow-family playbooks & checklists (`workflows/<workflow_family>/`).
     WorkflowType,

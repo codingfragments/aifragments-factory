@@ -761,17 +761,63 @@ mod tests {
             cursor_json: "{}".into(),
             updated_at_ms: 1,
         };
-        assert!(!pr.is_merge_eligible(Some(ChangePrState::Open), "main", "feat/ch-1", "aaa111"));
-        assert!(!pr.is_final_external_merge("main", "feat/ch-1"));
+        // Non-final base / unmerged parent / non-idle / missing approval / ChecksFailed MUST fail!
+        assert!(!pr.is_merge_eligible(
+            Some(ChangePrState::Open),
+            "main",
+            "feat/ch-1",
+            "aaa111",
+            true
+        ));
+        assert!(!pr.is_final_external_merge(
+            Some(ChangePrState::Open),
+            "main",
+            "feat/ch-1",
+            Some("aaa111")
+        ));
+        assert!(!pr.is_final_external_merge(
+            Some(ChangePrState::Open),
+            "main",
+            "main",
+            Some("aaa111")
+        ));
         pr.restack_state = RestackState::Pending;
-        assert!(!pr.is_merge_eligible(Some(ChangePrState::Merged), "main", "main", "aaa111"));
+        assert!(!pr.is_merge_eligible(Some(ChangePrState::Merged), "main", "main", "aaa111", true));
         let mut parentless = pr.clone();
         parentless.parent_change_id = None;
-        assert!(!parentless.is_merge_eligible(None, "main", "main", "aaa111"));
+        assert!(!parentless.is_merge_eligible(None, "main", "main", "aaa111", true));
+
         pr.restack_state = RestackState::Idle;
-        assert!(pr.is_merge_eligible(Some(ChangePrState::Merged), "main", "main", "aaa111"));
-        assert!(!pr.is_merge_eligible(Some(ChangePrState::Merged), "main", "main", "stale999"));
-        assert!(pr.is_final_external_merge("main", "main"));
+        pr.state = ChangePrState::ChecksFailed;
+        assert!(
+            !pr.is_merge_eligible(Some(ChangePrState::Merged), "main", "main", "aaa111", true),
+            "ChecksFailed PR MUST NOT be merge-eligible"
+        );
+        pr.state = ChangePrState::Approved;
+        assert!(
+            !pr.is_merge_eligible(Some(ChangePrState::Merged), "main", "main", "aaa111", false),
+            "unverified checks/approval on final head+base MUST NOT be merge-eligible"
+        );
+        assert!(pr.is_merge_eligible(Some(ChangePrState::Merged), "main", "main", "aaa111", true));
+        assert!(!pr.is_merge_eligible(
+            Some(ChangePrState::Merged),
+            "main",
+            "main",
+            "stale999",
+            true
+        ));
+        assert!(pr.is_final_external_merge(
+            Some(ChangePrState::Merged),
+            "main",
+            "main",
+            Some("aaa111")
+        ));
+        assert!(!pr.is_final_external_merge(
+            Some(ChangePrState::Merged),
+            "main",
+            "main",
+            Some("wrong-head")
+        ));
 
         let closed = ExternalEvent::PrClosedWithoutMerge {
             change_id: "c1".into(),
@@ -795,11 +841,44 @@ mod tests {
 
         assert_eq!(
             HarnessEvent::resolve_stage_transition(StageVerdict::Pass, Some("re_discover")),
-            "re_discover"
+            Ok("re_discover".into())
         );
         assert_eq!(
             HarnessEvent::resolve_stage_transition(StageVerdict::BacktrackPlan, None),
-            "backtrack_plan"
+            Ok("backtrack_plan".into())
         );
+        assert!(
+            HarnessEvent::resolve_stage_transition(StageVerdict::Pass, Some("   ")).is_err(),
+            "explicit blank transition key MUST be rejected"
+        );
+
+        // P1 #3: Deserialize the COMPLETE RFC-004 reference `feature-sdlc-v2` playbook (incl. `scope: repo`!)
+        let rfc_md = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../docs/planning/rfcs/RFC-004-workflow-v2-plans-stacked-prs-orthogonal-memory.md"),
+        )
+        .expect("RFC-004 doc must exist");
+        let marker = "```yaml\nid: feature-sdlc-v2\n";
+        let start = rfc_md
+            .find(marker)
+            .expect("RFC-004 must contain feature-sdlc-v2 yaml block")
+            + "```yaml\n".len();
+        let end = rfc_md[start..]
+            .find("\n```")
+            .expect("yaml block must close")
+            + start;
+        let wf: WorkflowSpecV2 = serde_yaml::from_str(&rfc_md[start..end])
+            .expect("RFC-004 reference YAML must deserialize cleanly");
+        assert_eq!(wf.id, "feature-sdlc-v2");
+        assert_eq!(wf.version, 2);
+        assert_eq!(wf.workflow_family, "feature-sdlc");
+        assert_eq!(wf.stages.len(), 7);
+        let loop_stage = wf
+            .stages
+            .iter()
+            .find(|s| s.id == "execute_changes")
+            .expect("change_loop stage present");
+        assert_eq!(loop_stage.kind, StageKind::ChangeLoop);
+        assert_eq!(loop_stage.stages.len(), 8);
     }
 }

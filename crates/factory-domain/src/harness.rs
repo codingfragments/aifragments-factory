@@ -195,16 +195,24 @@ pub enum HarnessEvent {
 
 impl HarnessEvent {
     /// Resolve the durable v2 transition key for a `StageCompleted` verdict + optional explicit key.
-    pub fn resolve_stage_transition(verdict: StageVerdict, explicit: Option<&str>) -> String {
-        if let Some(key) = explicit.map(str::trim).filter(|k| !k.is_empty()) {
-            return key.to_string();
+    /// Explicitly supplied blank keys (`Some("   ")`) are REJECTED rather than silently falling back (RFC-004 §4.1).
+    pub fn resolve_stage_transition(
+        verdict: StageVerdict,
+        explicit: Option<&str>,
+    ) -> Result<String, &'static str> {
+        if let Some(raw) = explicit {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("explicit stage transition key must not be blank");
+            }
+            return Ok(trimmed.to_string());
         }
-        match verdict {
+        Ok(match verdict {
             StageVerdict::Pass => "pass".to_string(),
             StageVerdict::BacktrackImplement => "backtrack_implement".to_string(),
             StageVerdict::BacktrackPlan => "backtrack_plan".to_string(),
             StageVerdict::NeedsHuman => "$needs_intervention".to_string(),
-        }
+        })
     }
 
     pub fn ts_ms(&self) -> i64 {

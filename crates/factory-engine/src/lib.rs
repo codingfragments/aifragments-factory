@@ -671,11 +671,14 @@ stages:
                 1501,
             )
             .unwrap();
-        store
-            .lock()
-            .unwrap()
-            .mark_gate_delivered(&forged_gate.id, 1502)
-            .unwrap();
+        // Coordinator-only StageApproval gates MUST NOT enter worker `.res.json` delivery (RFC-004 §3.4)!
+        assert!(matches!(
+            store
+                .lock()
+                .unwrap()
+                .mark_gate_delivered(&forged_gate.id, 1502),
+            Err(StoreError::GateConflict { .. })
+        ));
         assert!(matches!(
             engine
                 .advance_after_stage_gate(&store, &run_id, &forged_gate.id)

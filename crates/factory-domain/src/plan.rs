@@ -158,16 +158,18 @@ fn default_empty_json_object() -> String {
 }
 
 impl ChangeRepoPr {
-    /// Enforce the RFC-004 §5.2 Per-Repository Merge Eligibility Invariant:
+    /// Enforce the COMPLETE RFC-004 §5.2 Per-Repository Merge Eligibility Invariant:
     /// 1. `restack_state == Idle` AND (`parent_change_id.is_none()` OR `parent_pr_state == Some(Merged)`).
-    /// 2. Live `live_base_branch` matches final `repo_default_branch` (never a stacked parent feature branch!).
+    /// 2. Live `live_base_branch` equals final `repo_default_branch` (never a stacked parent feature branch).
     /// 3. Live `live_head_sha` matches `expected_head_sha`.
+    /// 4. Verified approval & green checks specifically for `(live_head_sha, repo_default_branch)` AND `state == Approved`.
     pub fn is_merge_eligible(
         &self,
         parent_pr_state: Option<ChangePrState>,
         repo_default_branch: &str,
         live_base_branch: &str,
         live_head_sha: &str,
+        approved_and_green_for_head_and_base: bool,
     ) -> bool {
         if self.restack_state != RestackState::Idle {
             return false;
@@ -178,16 +180,36 @@ impl ChangeRepoPr {
         if live_base_branch != repo_default_branch {
             return false;
         }
-        self.expected_head_sha.as_deref() == Some(live_head_sha)
+        if self.expected_head_sha.as_deref() != Some(live_head_sha) {
+            return false;
+        }
+        approved_and_green_for_head_and_base && self.state == ChangePrState::Approved
     }
 
-    /// Returns true if an observed external merge satisfies integration into the final default branch.
+    /// Enforce the COMPLETE RFC-004 §5.2 invariant for external merge completion:
+    /// requires `restack_state == Idle`, parent integrated, destination equals `repo_default_branch`,
+    /// and (when expected head is recorded) matching `merged_head_sha`.
     pub fn is_final_external_merge(
         &self,
+        parent_pr_state: Option<ChangePrState>,
         repo_default_branch: &str,
         merged_into_branch: &str,
+        merged_head_sha: Option<&str>,
     ) -> bool {
-        self.restack_state == RestackState::Idle && merged_into_branch == repo_default_branch
+        if self.restack_state != RestackState::Idle {
+            return false;
+        }
+        if self.parent_change_id.is_some() && parent_pr_state != Some(ChangePrState::Merged) {
+            return false;
+        }
+        if merged_into_branch != repo_default_branch {
+            return false;
+        }
+        if let Some(expected) = self.expected_head_sha.as_deref() {
+            merged_head_sha == Some(expected)
+        } else {
+            true
+        }
     }
 }
 

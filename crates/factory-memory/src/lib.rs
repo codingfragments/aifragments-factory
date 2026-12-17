@@ -7,14 +7,15 @@ pub mod topology;
 
 pub use awareness::{
     AppliedAwarenessPromotion, PreparedAwarenessPromotion, PreparedAwarenessRevert, RevertOutcome,
-    end_marker, execute_awareness_write_and_commit, execute_or_recover_awareness_revert,
+    end_marker, enforce_awareness_governance_floor, execute_awareness_write_and_commit,
+    execute_or_recover_awareness_revert, find_git_commit_by_exact_trailer,
     prepare_awareness_promotion, prepare_awareness_revert, start_marker,
 };
 pub use error::{MemoryError, MemoryResult};
 pub use promotion::apply_memory_promotion;
 pub use repo::{
     MAX_MEMORY_FILE_BYTES, MemoryRepository, RepoOwnerHint, canonical_memory_doc_id,
-    scan_in_repo_memory_paths, sha256_hex,
+    scan_in_repo_memory_paths, scan_in_repo_memory_paths_at_default_branch, sha256_hex,
 };
 pub use slice::{
     CompiledMemorySlice, CompiledMemorySliceV2, DEFAULT_MEMORY_SLICE_MAX_CHARS,
@@ -513,18 +514,65 @@ repos:
         // Compile v2 orthogonal slice combining FactoryRepo + InRepo + WorkflowType + Persona + Task!
         let mut combined = docs;
         combined.extend(in1);
-        let task_entries = vec![TaskMemoryEntry {
-            id: "tm-1".into(),
-            run_id: "run-1".into(),
-            change_id: None,
-            scope_kind: TaskMemoryScopeKind::Initiative,
-            mem_key: "plan_spec".into(),
-            revision: 2,
-            content: "changes: [ch-01]".into(),
-            content_sha256: sha256_hex(b"changes: [ch-01]"),
-            updated_at_ms: 1,
+        let root_distinct = make_tmp_root("ortho6-distinct");
+        fs::create_dir_all(root_distinct.join("repos/api/adr")).unwrap();
+        fs::write(
+            root_distinct.join("repos/api/adr/decision.md"),
+            "# Separate Root API\nSeparateRootSecret999\n…[truncated]",
+        )
+        .unwrap();
+        let distinct_owner = vec![RepoOwnerHint {
+            project_id: "proj-gamma".into(),
+            project_slug: "gamma".into(),
+            repo_id: "repo-gamma-api".into(),
+            repo_slug: "api".into(),
         }];
+        let gamma_docs = MemoryRepository::open(&root_distinct)
+            .unwrap()
+            .scan_all_with_owners(&distinct_owner)
+            .unwrap();
+        assert_eq!(gamma_docs.len(), 1);
+        assert_eq!(gamma_docs[0].scope_id, "repo-gamma-api");
+        combined.extend(gamma_docs.clone());
+
+        let task_entries = vec![
+            TaskMemoryEntry {
+                id: "tm-1".into(),
+                run_id: "run-1".into(),
+                change_id: None,
+                scope_kind: TaskMemoryScopeKind::Initiative,
+                mem_key: "plan_spec".into(),
+                revision: 2,
+                content: "changes: [ch-01, ch-02]".into(),
+                content_sha256: sha256_hex(b"changes: [ch-01, ch-02]"),
+                updated_at_ms: 1,
+            },
+            TaskMemoryEntry {
+                id: "tm-c1".into(),
+                run_id: "run-1".into(),
+                change_id: Some("ch-01".into()),
+                scope_kind: TaskMemoryScopeKind::Change,
+                mem_key: "impl_notes".into(),
+                revision: 1,
+                content: "CHANGE_ONE_ONLY_SECRET".into(),
+                content_sha256: sha256_hex(b"CHANGE_ONE_ONLY_SECRET"),
+                updated_at_ms: 2,
+            },
+            TaskMemoryEntry {
+                id: "tm-c2".into(),
+                run_id: "run-1".into(),
+                change_id: Some("ch-02".into()),
+                scope_kind: TaskMemoryScopeKind::Change,
+                mem_key: "impl_notes".into(),
+                revision: 1,
+                content: "CHANGE_TWO_ONLY_SECRET".into(),
+                content_sha256: sha256_hex(b"CHANGE_TWO_ONLY_SECRET"),
+                updated_at_ms: 3,
+            },
+        ];
         let ctx = MemorySliceContextV2 {
+            run_id: "run-1".into(),
+            change_id: Some("ch-02".into()),
             project: ScopeRef::new("proj-alpha", "alpha"),
             repos: vec![ScopeRef::new("repo-alpha-api", "api")],
             workflow_family: "feature-sdlc".into(),
@@ -553,20 +601,95 @@ repos:
             },
             StageMemoryReadRule {
                 scope: MemoryLayer::Task,
-                keys: vec!["initiative.plan_spec".into()],
+                keys: vec!["initiative.plan_spec".into(), "change.impl_notes".into()],
                 max_bytes: Some(2048),
             },
         ];
         let sliced = compile_memory_slice_v2(&combined, &task_entries, &ctx, &rules, 8192);
         assert!(sliced.markdown.contains("Zero inbound"));
         assert!(sliced.markdown.contains("Port 8081"));
-        assert!(!sliced.markdown.contains("Port 9091")); // Beta repo excluded!
-        assert!(sliced.markdown.contains("Rule A")); // InRepo AGENTS.md included!
+        assert!(!sliced.markdown.contains("Port 9091"));
+        assert!(!sliced.markdown.contains("SeparateRootSecret999"));
+        assert!(sliced.markdown.contains("Rule A"));
         assert!(sliced.markdown.contains("Write plan.yaml"));
         assert!(sliced.markdown.contains("Check imports after rebase"));
         assert!(sliced.markdown.contains("rev:2"));
+        assert!(sliced.markdown.contains("CHANGE_TWO_ONLY_SECRET"));
+        assert!(!sliced.markdown.contains("CHANGE_ONE_ONLY_SECRET"));
 
-        // Ambiguous legacy `repos/api/` shared by two projects MUST return explicit diagnostic error!
+        let outer_ctx = MemorySliceContextV2 {
+            change_id: None,
+            ..ctx.clone()
+        };
+        let outer_sliced =
+            compile_memory_slice_v2(&combined, &task_entries, &outer_ctx, &rules, 8192);
+        assert!(!outer_sliced.markdown.contains("CHANGE_ONE_ONLY_SECRET"));
+        assert!(!outer_sliced.markdown.contains("CHANGE_TWO_ONLY_SECRET"));
+
+        let gamma_ctx = MemorySliceContextV2 {
+            run_id: "run-g".into(),
+            change_id: None,
+            project: ScopeRef::new("proj-gamma", "gamma"),
+            repos: vec![ScopeRef::new("repo-gamma-api", "api")],
+            workflow_family: "feature-sdlc".into(),
+            persona_id: None,
+        };
+        let gamma_sliced = compile_memory_slice_v2(
+            &combined,
+            &[],
+            &gamma_ctx,
+            &[StageMemoryReadRule {
+                scope: MemoryLayer::Repository,
+                keys: vec![],
+                max_bytes: Some(4096),
+            }],
+            8192,
+        );
+        assert_eq!(gamma_sliced.docs.len(), 1);
+        assert!(!gamma_sliced.docs[0].truncated);
+        assert!(gamma_sliced.markdown.contains("SeparateRootSecret999"));
+
+        // P1 #12: Default-branch Git indexing ignores feature-branch-only AGENTS.md edits!
+        let git_r = make_tmp_root("inrepo-git-branch");
+        init_git_memory_repo(&git_r);
+        fs::write(git_r.join("AGENTS.md"), "# Main Agents\nMAIN_BRANCH_RULE\n").unwrap();
+        let run_g = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&git_r)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+        run_g(&["add", "AGENTS.md"]);
+        run_g(&["commit", "-m", "main agents"]);
+        run_g(&["checkout", "-b", "feat/unmerged-work"]);
+        fs::write(
+            git_r.join("AGENTS.md"),
+            "# Feature Agents\nUNMERGED_FEATURE_SECRET\n",
+        )
+        .unwrap();
+        let main_only = scan_in_repo_memory_paths_at_default_branch(
+            &git_r,
+            "repo-alpha-api",
+            "main",
+            &["AGENTS.md".into()],
+        )
+        .unwrap();
+        assert_eq!(main_only.len(), 1);
+        assert!(main_only[0].body.contains("MAIN_BRANCH_RULE"));
+        assert!(!main_only[0].body.contains("UNMERGED_FEATURE_SECRET"));
+
+        // Unowned legacy `repos/ghost/` MUST return UnownedLegacyRepoScope!
+        fs::create_dir_all(root.join("repos/ghost")).unwrap();
+        fs::write(root.join("repos/ghost/notes.md"), "# Ghost\n").unwrap();
+        assert!(matches!(
+            mem_repo.scan_all_with_owners(&owners),
+            Err(MemoryError::UnownedLegacyRepoScope { slug }) if slug == "ghost"
+        ));
+        let _ = fs::remove_dir_all(root.join("repos/ghost"));
+
+        // Ambiguous legacy `repos/api/` shared by two projects MUST return AmbiguousLegacyRepoScope!
         fs::create_dir_all(root.join("repos/api")).unwrap();
         fs::write(root.join("repos/api/legacy.md"), "# Ambiguous\n").unwrap();
         assert!(matches!(
@@ -575,6 +698,8 @@ repos:
         ));
 
         let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&root_distinct);
+        let _ = fs::remove_dir_all(&git_r);
         let _ = fs::remove_dir_all(&r1);
         let _ = fs::remove_dir_all(&r2);
     }
@@ -613,30 +738,120 @@ repos:
             created_at_ms: 100,
         };
 
-        // 1. Prepare + execute awareness promotion -> commits with Factory-Op trailer!
+        // P1 #8: Governance safety floor MUST reject Global, topology.yaml, and non-AutoWithAwareness!
+        let global_prop = MemoryProposal {
+            id: "mp-global".into(),
+            target_layer: MemoryLayer::Global,
+            scope_id: "global".into(),
+            target_path: "global/sec.md".into(),
+            ..prop.clone()
+        };
+        assert!(
+            prepare_awareness_promotion(
+                &mem_repo,
+                &global_prop,
+                "global",
+                "global",
+                "op-g",
+                MemoryGovernancePolicy::AutoWithAwareness
+            )
+            .is_err()
+        );
+        let topo_prop = MemoryProposal {
+            id: "mp-topo".into(),
+            target_layer: MemoryLayer::Project,
+            scope_id: "proj-a".into(),
+            target_path: "projects/alpha/topology.yaml".into(),
+            ..prop.clone()
+        };
+        assert!(
+            prepare_awareness_promotion(
+                &mem_repo,
+                &topo_prop,
+                "alpha",
+                "proj-a",
+                "op-t",
+                MemoryGovernancePolicy::AutoWithAwareness
+            )
+            .is_err()
+        );
+        assert!(
+            prepare_awareness_promotion(
+                &mem_repo,
+                &prop,
+                "merge-verifier",
+                "merge-verifier",
+                "op-gate",
+                MemoryGovernancePolicy::ApprovalGate
+            )
+            .is_err()
+        );
+
+        // P0 #2: Stage an UNRELATED human file in the memory Git repo; awareness promotion MUST NOT commit it!
+        fs::write(root.join("unrelated-human-wip.md"), "# Human WIP\n").unwrap();
+        let stage_wip = std::process::Command::new("git")
+            .args(["add", "unrelated-human-wip.md"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(stage_wip.status.success());
+
+        // 1. Prepare + execute awareness promotion -> commits ONLY target with exact Factory-Op trailer!
         let prepared = prepare_awareness_promotion(
             &mem_repo,
             &prop,
             "merge-verifier",
             "merge-verifier",
-            "op-promote-1",
+            "op-10",
+            MemoryGovernancePolicy::AutoWithAwareness,
         )
         .unwrap();
         let applied1 = execute_awareness_write_and_commit(&mem_repo, &prepared).unwrap();
 
-        // Simulate crash between Git commit (`Factory-Op`) and SQLite `indexed` update ->
-        // re-running execute_awareness_write_and_commit returns the EXACT same commit SHA (0 duplicate commits)!
+        let committed_files = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["show", "--name-only", "--format=", &applied1.commit_sha])
+                .current_dir(&root)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert!(committed_files.contains("personas/merge-verifier/heuristics.md"));
+        assert!(!committed_files.contains("unrelated-human-wip.md"));
+        let still_staged = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["diff", "--cached", "--name-only"])
+                .current_dir(&root)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert!(still_staged.contains("unrelated-human-wip.md"));
+
+        // P1 #7: Exact trailer parsing MUST NOT match substring `op-1` against `op-10`!
+        assert_eq!(
+            find_git_commit_by_exact_trailer(&root, "Factory-Op", "op-1").unwrap(),
+            None
+        );
+        assert_eq!(
+            find_git_commit_by_exact_trailer(&root, "Factory-Op", "op-10").unwrap(),
+            Some(applied1.commit_sha.clone())
+        );
+
         let applied2 = execute_awareness_write_and_commit(&mem_repo, &prepared).unwrap();
         assert_eq!(applied1.commit_sha, applied2.commit_sha);
 
-        // 2. Make UNRELATED edits elsewhere in the file after promotion!
+        // 2. Make UNRELATED edits including an INDENTED code block & NO trailing newline (P1 #5)!
         let current_text = fs::read_to_string(&target).unwrap();
-        let with_unrelated = format!("{current_text}\nUnrelated human note added later.\n");
+        let with_unrelated =
+            format!("{current_text}\n    indented_code_line();\n\nNo trailing newline");
         fs::write(&target, &with_unrelated).unwrap();
 
         let mut ev = MemoryAwarenessEvent {
             id: "aw-1".into(),
-            operation_id: "op-promote-1".into(),
+            operation_id: "op-10".into(),
             revert_operation_id: None,
             proposal_id: prop.id.clone(),
             run_id: "run-1".into(),
@@ -659,7 +874,6 @@ repos:
             reverted_at_ms: None,
         };
 
-        // Prepare revert -> persists `revert_expected_file_sha256` BEFORE touching disk!
         let prep_rev = prepare_awareness_revert(&mem_repo, &ev, "merge-verifier", "op-rev-1")
             .unwrap()
             .expect("clean block should prepare revert");
@@ -667,16 +881,22 @@ repos:
         ev.revert_operation_id = Some(prep_rev.revert_operation_id.clone());
         ev.revert_expected_file_sha256 = Some(prep_rev.revert_expected_file_sha256.clone());
 
+        // P1 #6: Unrelated edit AFTER prepare returns NeedsReprepare!
+        fs::write(&target, format!("{with_unrelated} extra")).unwrap();
+        assert!(matches!(
+            execute_or_recover_awareness_revert(&mem_repo, &ev, "merge-verifier", "merge-verifier")
+                .unwrap(),
+            RevertOutcome::NeedsReprepare { .. }
+        ));
+
         // 3. Simulate crash AFTER atomic block removal, BEFORE `Factory-Revert-Op` Git commit!
-        let post_revert_only =
-            "# Heuristics\n\nExisting human line.\n\nUnrelated human note added later.\n";
+        let post_revert_only = "# Heuristics\n\nExisting human line.\n\n    indented_code_line();\n\nNo trailing newline";
         assert_eq!(
             sha256_hex(post_revert_only.as_bytes()),
             prep_rev.revert_expected_file_sha256
         );
         fs::write(&target, post_revert_only).unwrap();
 
-        // Recovery via `revert_expected_file_sha256` commits cleanly while preserving unrelated edits!
         let rev_res =
             execute_or_recover_awareness_revert(&mem_repo, &ev, "merge-verifier", "merge-verifier")
                 .unwrap();
@@ -685,8 +905,7 @@ repos:
                 doc,
                 revert_commit_sha,
             } => {
-                assert!(doc.body.contains("Unrelated human note added later."));
-                assert!(!doc.body.contains("Cargo.lock"));
+                assert_eq!(doc.body, post_revert_only);
                 revert_commit_sha
             }
             other => panic!("expected Reverted, got {other:?}"),
@@ -725,13 +944,14 @@ repos:
             "merge-verifier",
             "merge-verifier",
             "op-promote-2",
+            MemoryGovernancePolicy::AutoWithAwareness,
         )
         .unwrap();
         let app2 = execute_awareness_write_and_commit(&mem_repo, &prep2).unwrap();
-        let tampered = fs::read_to_string(&target)
+        let ws_tampered = fs::read_to_string(&target)
             .unwrap()
-            .replace("Original promoted line.", "Human customized this line.");
-        fs::write(&target, &tampered).unwrap();
+            .replace("Original promoted line.", "Original promoted line.   ");
+        fs::write(&target, &ws_tampered).unwrap();
         let ev2 = MemoryAwarenessEvent {
             id: "aw-2".into(),
             operation_id: "op-promote-2".into(),
@@ -749,7 +969,7 @@ repos:
             prepare_awareness_revert(&mem_repo, &ev2, "merge-verifier", "op-rev-2")
                 .unwrap()
                 .is_err(),
-            "overlapping edit inside promoted block MUST report conflict"
+            "whitespace-only edit inside promoted block MUST report conflict"
         );
         assert!(matches!(
             execute_or_recover_awareness_revert(
@@ -761,11 +981,41 @@ repos:
             .unwrap(),
             RevertOutcome::Conflict { .. }
         ));
-        assert!(
-            fs::read_to_string(&target)
-                .unwrap()
-                .contains("Human customized this line.")
-        );
+
+        // P0 #2: Two concurrent promotions to DIFFERENT targets in the SAME Git memory repo!
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for idx in 0..2 {
+            let repo_c = mem_repo.clone();
+            let bar = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let p = MemoryProposal {
+                    id: format!("mp-conc-{idx}"),
+                    run_id: "run-conc".into(),
+                    target_layer: MemoryLayer::Persona,
+                    scope_id: "merge-verifier".into(),
+                    target_path: format!("personas/merge-verifier/conc-{idx}.md"),
+                    rationale: "concurrent".into(),
+                    diff_markdown: format!("+Concurrent note {idx}"),
+                    status: MemoryProposalStatus::Accepted,
+                    created_at_ms: 200 + idx,
+                };
+                let pr = prepare_awareness_promotion(
+                    &repo_c,
+                    &p,
+                    "merge-verifier",
+                    "merge-verifier",
+                    format!("op-conc-{idx}"),
+                    MemoryGovernancePolicy::AutoWithAwareness,
+                )
+                .unwrap();
+                bar.wait();
+                execute_awareness_write_and_commit(&repo_c, &pr).unwrap()
+            }));
+        }
+        let r0 = handles.remove(0).join().unwrap();
+        let r1 = handles.remove(0).join().unwrap();
+        assert_ne!(r0.commit_sha, r1.commit_sha);
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -2983,4 +2983,487 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn rfc004_pr1_gate_isolation_awareness_recovery_qualified_repo_and_default_branch_in_repo()
+     {
+        let tmp = std::env::temp_dir().join(format!(
+            "factory-rfc004-pr1-e2e-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("factory.db");
+        let work_root = tmp.join("work");
+        let mem_root = tmp.join("memory-git");
+        let repo_dir = tmp.join("repo-api");
+
+        // Initialize real Git target repository with `AGENTS.md` on `main`, then switch checkout
+        // to a dirty feature branch with unmerged edits (P1 #12)!
+        init_temp_git_repo(&repo_dir);
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        std::fs::write(
+            repo_dir.join("AGENTS.md"),
+            "# API Agents\nMAIN_ONLY_INVARIANT_77\n",
+        )
+        .unwrap();
+        run_git(&repo_dir, &["add", "AGENTS.md"]);
+        run_git(&repo_dir, &["commit", "-m", "add AGENTS.md on main"]);
+        run_git(&repo_dir, &["checkout", "-b", "feat/dirty-unmerged"]);
+        std::fs::write(
+            repo_dir.join("AGENTS.md"),
+            "# Dirty Feature\nFEATURE_UNMERGED_LEAK_88\n",
+        )
+        .unwrap();
+
+        // Initialize real Git Factory Memory repository with project-qualified `repos/alpha/api/`!
+        init_temp_git_repo(&mem_root);
+        std::fs::create_dir_all(mem_root.join("repos/alpha/api")).unwrap();
+        std::fs::create_dir_all(mem_root.join("personas/merge-verifier")).unwrap();
+        std::fs::write(
+            mem_root.join("repos/alpha/api/notes.md"),
+            "# Alpha API Notes\nBase note.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mem_root.join("personas/merge-verifier/rules.md"),
+            "# Merge Verifier\nCheck imports.\n",
+        )
+        .unwrap();
+        run_git(&mem_root, &["add", "."]);
+        run_git(&mem_root, &["commit", "-m", "seed memory"]);
+
+        // --- Boot Daemon #1 on real file-backed SQLite ---
+        let (run_id, aw_pending_id, aw_reverting_id) = {
+            let store = FactoryStore::open(&db_path).unwrap();
+            let state = AppState::new(
+                store,
+                Arc::new(LocalTransport::local()),
+                Arc::new(FakeMux::new()),
+                Arc::new(PiHarnessAdapter::new()),
+                work_root.clone(),
+                false,
+            );
+            state.ensure_live_defaults().unwrap();
+            let app = build_app(state.clone());
+
+            // P1 #12: POST /api/projects accepts `in_repo_memory_paths` and indexes ONLY `main`!
+            let create_resp = app
+                .clone()
+                .oneshot(
+                    Request::post("/api/projects")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "slug": "alpha",
+                                "name": "Alpha",
+                                "memory_root": mem_root.to_string_lossy(),
+                                "trust_project_pi": false,
+                                "strict_arch_blocking": false,
+                                "repositories": [{
+                                    "slug": "api",
+                                    "local_path": repo_dir.to_string_lossy(),
+                                    "default_branch": "main",
+                                    "arch_role": "api",
+                                    "in_repo_memory_paths": ["AGENTS.md"]
+                                }]
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(create_resp.status(), StatusCode::OK);
+            let created: CreateProjectResponse = serde_json::from_slice(
+                &axum::body::to_bytes(create_resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let docs_after_create = state.store.lock().unwrap().list_memory_docs().unwrap();
+            assert!(
+                docs_after_create
+                    .iter()
+                    .any(|d| d.source_kind == MemorySourceKind::InRepo
+                        && d.body.contains("MAIN_ONLY_INVARIANT_77")),
+                "default-branch AGENTS.md must be indexed"
+            );
+            assert!(
+                !docs_after_create
+                    .iter()
+                    .any(|d| d.body.contains("FEATURE_UNMERGED_LEAK_88")),
+                "unmerged feature-branch AGENTS.md edits MUST NOT be indexed"
+            );
+
+            // Start requirement so we have a real Run & Attempt!
+            let start_resp = app
+                .clone()
+                .oneshot(
+                    Request::post("/api/requirements/start")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "project_id": created.project.id,
+                                "title": "PR1 E2E Checks",
+                                "description": "Test gates, qualified repo promotion, and awareness recovery",
+                                "target_repo_ids": [created.repositories[0].id],
+                                "workflow_yaml": null
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(start_resp.status(), StatusCode::OK);
+            let started: StartRequirementResponse = serde_json::from_slice(
+                &axum::body::to_bytes(start_resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+
+            // P0 #1: Worker-originated `HumanStageDecision` `.req.json` MUST be rejected by watcher!
+            let gates_dir = work_root
+                .join("stages")
+                .join(&started.attempt_id)
+                .join("gates");
+            std::fs::create_dir_all(&gates_dir).unwrap();
+            let rogue_gate_req = serde_json::json!({
+                "id": "gate-rogue-hsd",
+                "gate_type": "human_stage_decision",
+                "request": {
+                    "type": "human_stage_decision",
+                    "stage_id": "plan_signoff",
+                    "transitions": ["approve", "revise"]
+                },
+                "created_at_ms": 500
+            });
+            std::fs::write(
+                gates_dir.join("gate-rogue-hsd.req.json"),
+                rogue_gate_req.to_string(),
+            )
+            .unwrap();
+            watcher::reconcile_stage_dir(&state, &started.attempt_id, false)
+                .await
+                .unwrap();
+            assert!(
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .list_gates(false)
+                    .unwrap()
+                    .is_empty(),
+                "worker-originated HumanStageDecision MUST be rejected by watcher"
+            );
+
+            // P0 #1: Even if a coordinator-created HumanStageDecision exists in SQLite,
+            // POST /api/gates/{id}/resolve MUST NOT write a worker `.res.json` file!
+            state
+                .store
+                .lock()
+                .unwrap()
+                .register_gate_request(&GateRecord {
+                    id: "gate-coord-hsd".into(),
+                    run_id: started.run_id.clone(),
+                    attempt_id: started.attempt_id.clone(),
+                    gate_type: GateType::HumanStageDecision,
+                    status: GateStatus::Pending,
+                    request: GatePayload::HumanStageDecision {
+                        stage_id: "plan_signoff".into(),
+                        stage_label: Some("Plan Sign-Off".into()),
+                        prompt: None,
+                        artifact_ids: vec![],
+                        transitions: vec!["approve".into()],
+                        allow_plan_edit: false,
+                    },
+                    response: None,
+                    created_at_ms: 510,
+                    resolved_at_ms: None,
+                })
+                .unwrap();
+            let hsd_resp = app
+                .clone()
+                .oneshot(
+                    Request::post("/api/gates/gate-coord-hsd/resolve")
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"response":{"transition":"approve"}}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(hsd_resp.status(), StatusCode::BAD_REQUEST);
+            assert!(
+                !gates_dir.join("gate-coord-hsd.res.json").exists(),
+                "HumanStageDecision MUST NEVER write a worker .res.json file"
+            );
+
+            // P1 #10: Project-qualified `repos/alpha/api/notes.md` promotion via HTTP route succeeds
+            // AND updates the EXACT same scanned MemoryDoc.id without creating duplicates!
+            let prop_qual = MemoryProposal {
+                id: "mp-qual-alpha-api".into(),
+                run_id: started.run_id.clone(),
+                target_layer: MemoryLayer::Repository,
+                scope_id: created.repositories[0].id.clone(),
+                target_path: "repos/alpha/api/notes.md".into(),
+                rationale: "Qualified repo path".into(),
+                diff_markdown: "+QUALIFIED_REPO_RULE_42".into(),
+                status: MemoryProposalStatus::Pending,
+                created_at_ms: 520,
+            };
+            state
+                .store
+                .lock()
+                .unwrap()
+                .upsert_memory_proposal(&prop_qual)
+                .unwrap();
+            let acc_qual = app
+                .clone()
+                .oneshot(
+                    Request::post("/api/memory/proposals/mp-qual-alpha-api/accept")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                acc_qual.status(),
+                StatusCode::OK,
+                "project-qualified repos/alpha/api/notes.md promotion MUST succeed"
+            );
+            let matching_notes: Vec<_> = state
+                .store
+                .lock()
+                .unwrap()
+                .list_memory_docs()
+                .unwrap()
+                .into_iter()
+                .filter(|d| d.rel_path == "repos/alpha/api/notes.md")
+                .collect();
+            assert_eq!(
+                matching_notes.len(),
+                1,
+                "qualified promotion MUST update scanned doc in place without duplicates"
+            );
+            assert!(matching_notes[0].body.contains("QUALIFIED_REPO_RULE_42"));
+
+            // P1 #4 (Acceptance Check #7 with REAL Git + REAL file-backed SQLite drop & reopen!):
+            // Window A: Persist `PendingWrite`, execute Git commit (`Factory-Op`), then CRASH before SQLite `indexed`!
+            let prop_crash_promote = MemoryProposal {
+                id: "mp-aw-crash-1".into(),
+                run_id: started.run_id.clone(),
+                target_layer: MemoryLayer::Persona,
+                scope_id: "merge-verifier".into(),
+                target_path: "personas/merge-verifier/rules.md".into(),
+                rationale: "Crash window A".into(),
+                diff_markdown: "+CRASH_WINDOW_A_TOKEN".into(),
+                status: MemoryProposalStatus::Pending,
+                created_at_ms: 530,
+            };
+            state
+                .store
+                .lock()
+                .unwrap()
+                .upsert_memory_proposal(&prop_crash_promote)
+                .unwrap();
+            let mem_repo = factory_memory::MemoryRepository::open(&mem_root).unwrap();
+            let prep_a = factory_memory::prepare_awareness_promotion(
+                &mem_repo,
+                &prop_crash_promote,
+                "merge-verifier",
+                "merge-verifier",
+                "op-crash-a",
+                MemoryGovernancePolicy::AutoWithAwareness,
+            )
+            .unwrap();
+            let aw_pending = MemoryAwarenessEvent {
+                id: "aw-crash-a".into(),
+                operation_id: "op-crash-a".into(),
+                revert_operation_id: None,
+                proposal_id: prop_crash_promote.id.clone(),
+                run_id: started.run_id.clone(),
+                change_id: None,
+                persona_id: Some("merge-verifier".into()),
+                target_layer: MemoryLayer::Persona,
+                scope_id: "merge-verifier".into(),
+                rel_path: "personas/merge-verifier/rules.md".into(),
+                before_file_sha256: prep_a.before_file_sha256.clone(),
+                after_file_sha256: None,
+                revert_expected_file_sha256: None,
+                promoted_block_sha256: prep_a.promoted_block_sha256.clone(),
+                edited_block_sha256: None,
+                commit_sha: None,
+                revert_commit_sha: None,
+                diff_markdown: prop_crash_promote.diff_markdown.clone(),
+                status: MemoryAwarenessStatus::PendingWrite,
+                created_at_ms: 531,
+                acknowledged_at_ms: None,
+                reverted_at_ms: None,
+            };
+            state
+                .store
+                .lock()
+                .unwrap()
+                .upsert_memory_awareness_event(&aw_pending)
+                .unwrap();
+            // Commit to Git (`Factory-Op: op-crash-a`), then drop Daemon #1 BEFORE SQLite finalize!
+            let _ = factory_memory::execute_awareness_write_and_commit(&mem_repo, &prep_a).unwrap();
+
+            // Window B: Apply a second awareness promotion cleanly, prepare Revert (`Reverting`),
+            // execute the Git revert commit (`Factory-Revert-Op`), then CRASH before SQLite `reverted`!
+            let prop_crash_revert = MemoryProposal {
+                id: "mp-aw-crash-2".into(),
+                run_id: started.run_id.clone(),
+                target_layer: MemoryLayer::Persona,
+                scope_id: "merge-verifier".into(),
+                target_path: "personas/merge-verifier/rules.md".into(),
+                rationale: "Crash window B".into(),
+                diff_markdown: "+CRASH_WINDOW_B_REVERT_ME".into(),
+                status: MemoryProposalStatus::Pending,
+                created_at_ms: 535,
+            };
+            state
+                .store
+                .lock()
+                .unwrap()
+                .upsert_memory_proposal(&prop_crash_revert)
+                .unwrap();
+            let aw_b = state
+                .apply_awareness_promotion_durable(
+                    &prop_crash_revert,
+                    Some("merge-verifier".into()),
+                    None,
+                    MemoryGovernancePolicy::AutoWithAwareness,
+                )
+                .await
+                .unwrap();
+            assert_eq!(aw_b.status, MemoryAwarenessStatus::Indexed);
+            let prep_rev_b = factory_memory::prepare_awareness_revert(
+                &mem_repo,
+                &aw_b,
+                "merge-verifier",
+                "revop-crash-b",
+            )
+            .unwrap()
+            .unwrap();
+            state
+                .store
+                .lock()
+                .unwrap()
+                .mark_awareness_reverting(
+                    &aw_b.id,
+                    &prep_rev_b.revert_operation_id,
+                    &prep_rev_b.revert_expected_file_sha256,
+                )
+                .unwrap();
+            let mut aw_b_rev = aw_b.clone();
+            aw_b_rev.status = MemoryAwarenessStatus::Reverting;
+            aw_b_rev.revert_operation_id = Some(prep_rev_b.revert_operation_id);
+            aw_b_rev.revert_expected_file_sha256 = Some(prep_rev_b.revert_expected_file_sha256);
+            let _ = factory_memory::execute_or_recover_awareness_revert(
+                &mem_repo,
+                &aw_b_rev,
+                "merge-verifier",
+                "merge-verifier",
+            )
+            .unwrap();
+
+            (started.run_id, aw_pending.id, aw_b.id)
+            // Daemon #1 crashes/drops here!
+        };
+
+        let commits_before_restart = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-list", "--count", "HEAD"])
+                .current_dir(&mem_root)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .parse::<usize>()
+        .unwrap();
+
+        // --- Boot Daemon #2 on reopened file-backed SQLite & run startup reconciliation! ---
+        let store2 = FactoryStore::open(&db_path).unwrap();
+        let state2 = AppState::new(
+            store2,
+            Arc::new(LocalTransport::local()),
+            Arc::new(FakeMux::new()),
+            Arc::new(PiHarnessAdapter::new()),
+            work_root.clone(),
+            false,
+        );
+        watcher::run_startup_reconciliation(&state2).await;
+
+        let commits_after_restart = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-list", "--count", "HEAD"])
+                .current_dir(&mem_root)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .parse::<usize>()
+        .unwrap();
+        assert_eq!(
+            commits_before_restart, commits_after_restart,
+            "startup awareness recovery MUST NOT create duplicate Git commits"
+        );
+
+        let recovered_events = state2
+            .store
+            .lock()
+            .unwrap()
+            .list_memory_awareness_events()
+            .unwrap();
+        assert_eq!(recovered_events.len(), 2);
+        let ev_a = recovered_events
+            .iter()
+            .find(|e| e.id == aw_pending_id)
+            .unwrap();
+        assert_eq!(ev_a.status, MemoryAwarenessStatus::Indexed);
+        assert!(ev_a.commit_sha.is_some());
+        let ev_b = recovered_events
+            .iter()
+            .find(|e| e.id == aw_reverting_id)
+            .unwrap();
+        assert_eq!(ev_b.status, MemoryAwarenessStatus::Reverted);
+        assert!(ev_b.revert_commit_sha.is_some());
+
+        // FTS5 reflects A applied and B reverted!
+        let fts_a = state2
+            .store
+            .lock()
+            .unwrap()
+            .search_memory("\"CRASH_WINDOW_A_TOKEN\"", 5)
+            .unwrap();
+        assert_eq!(fts_a.len(), 1);
+        let fts_b = state2
+            .store
+            .lock()
+            .unwrap()
+            .search_memory("\"CRASH_WINDOW_B_REVERT_ME\"", 5)
+            .unwrap();
+        assert!(fts_b.is_empty());
+        let _ = run_id;
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

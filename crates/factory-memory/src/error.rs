@@ -36,6 +36,11 @@ pub enum MemoryError {
     )]
     AmbiguousLegacyRepoScope { slug: String, projects: Vec<String> },
 
+    #[error(
+        "unowned legacy repository memory directory `repos/{slug}/` matches zero registered repositories; migrate to `repos/<project_slug>/{slug}/` or register the repository"
+    )]
+    UnownedLegacyRepoScope { slug: String },
+
     #[error("git memory operation failed: {0}")]
     Git(String),
 }

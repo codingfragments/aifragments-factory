@@ -163,6 +163,8 @@ pub struct CreateRepositoryInput {
     pub default_branch: String,
     #[serde(default)]
     pub arch_role: String,
+    #[serde(default)]
+    pub in_repo_memory_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

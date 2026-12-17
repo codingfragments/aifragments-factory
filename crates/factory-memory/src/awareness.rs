@@ -1,24 +1,25 @@
 //! Crash-Safe Memory Awareness Journal & Conflict-Safe 1-Click Revert (RFC-004 §8.3).
 //!
-//! Protocol:
-//! 1. `prepare_awareness_promotion` validates target path & computes `before_file_sha256` and
-//!    `promoted_block_sha256` BEFORE disk mutation so the caller commits a `PendingWrite` row first.
-//! 2. `execute_awareness_write_and_commit` writes the delimited block atomically under an exclusive
-//!    OS file lock and creates a Git commit tagged `Factory-Op: <operation_id>` (checking Git log
-//!    first so crash recovery never produces duplicate commits).
-//! 3. `prepare_awareness_revert` verifies the delimited block hash, computes the exact post-revert
-//!    file preserving unrelated edits elsewhere in the file, and returns `revert_expected_file_sha256`
-//!    so the caller persists `Reverting` + `revert_operation_id` + `revert_expected_file_sha256`
-//!    BEFORE touching disk.
-//! 4. `execute_or_recover_awareness_revert` reconciles ALL crash windows idempotently (post-commit,
-//!    post-atomic-write/pre-commit, normal match, and overlapping-edit conflict).
+//! Guarantees:
+//! - **Governance Safety Floor (P1 #8):** Rejects `Global`, `topology.yaml`/`topology.yml`,
+//!   `Task`, and any effective policy other than `AutoWithAwareness`.
+//! - **Git Commit Isolation & Per-Repo Serialization (P0 #2):** Acquires `<memory_root>/.factory-git.lock`
+//!   and commits ONLY the target path (`git add -N -- <rel> && git commit --only ... -- <rel>`),
+//!   preserving any unrelated staged human work in `.git/index`!
+//! - **Exact Trailer Matching (P1 #7):** Parses exact Git trailer values on `HEAD`
+//!   (`%(trailers:key=...,valueonly)`) instead of substring `--grep`.
+//! - **Byte-Exact Block Removal & Verification (P1 #5 & #6):** Hashes the exact bytes inside
+//!   marker delimiters without `.trim()`, preserves every unrelated byte (indentation, blank lines,
+//!   lack of trailing newline), and verifies recomputed post-revert digest matches persisted
+//!   `revert_expected_file_sha256` before mutating disk!
 
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use factory_domain::{
-    MemoryAwarenessEvent, MemoryAwarenessStatus, MemoryDoc, MemoryProposal, MemorySourceKind,
+    MemoryAwarenessEvent, MemoryAwarenessStatus, MemoryDoc, MemoryGovernancePolicy, MemoryLayer,
+    MemoryProposal, MemorySourceKind,
 };
 
 use crate::error::{MemoryError, MemoryResult};
@@ -71,26 +72,71 @@ pub enum RevertOutcome {
         doc: MemoryDoc,
         revert_commit_sha: String,
     },
+    /// Unrelated edits landed between `prepare_awareness_revert` and execution; caller MUST
+    /// durably update `revert_expected_file_sha256` before retrying so disk & journal stay aligned (P1 #6).
+    NeedsReprepare {
+        updated_expected_file_sha256: String,
+    },
     Conflict {
         reason: String,
     },
 }
 
-/// Phase 1 of `auto_with_awareness`: validate target & compute pre-write hashes BEFORE touching disk.
+/// Validate the RFC-004 §8.3 hard governance safety floor for automatic awareness promotions (P1 #8).
+pub fn enforce_awareness_governance_floor(
+    proposal: &MemoryProposal,
+    effective_policy: MemoryGovernancePolicy,
+) -> MemoryResult<()> {
+    if !proposal.target_layer.is_durable() {
+        return Err(MemoryError::InvalidPromotion {
+            proposal_id: proposal.id.clone(),
+            layer: proposal.target_layer,
+            reason: "ephemeral Task memory cannot be promoted via Awareness Journal".into(),
+        });
+    }
+    if proposal.target_layer == MemoryLayer::Global {
+        return Err(MemoryError::InvalidPromotion {
+            proposal_id: proposal.id.clone(),
+            layer: proposal.target_layer,
+            reason: "Global memory is hard-floored at strict_pr and cannot auto-apply".into(),
+        });
+    }
+    let norm_path = proposal.target_path.replace('\\', "/").to_ascii_lowercase();
+    if norm_path.ends_with("/topology.yaml")
+        || norm_path.ends_with("/topology.yml")
+        || norm_path == "topology.yaml"
+        || norm_path == "topology.yml"
+    {
+        return Err(MemoryError::InvalidPromotion {
+            proposal_id: proposal.id.clone(),
+            layer: proposal.target_layer,
+            reason: "topology.yaml hard-blocker rules are hard-floored at strict_pr and cannot auto-apply".into(),
+        });
+    }
+    if effective_policy != MemoryGovernancePolicy::AutoWithAwareness {
+        return Err(MemoryError::InvalidPromotion {
+            proposal_id: proposal.id.clone(),
+            layer: proposal.target_layer,
+            reason: format!(
+                "effective governance policy `{effective_policy:?}` does not allow automatic awareness application"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Phase 1 of `auto_with_awareness`: enforce governance floor, validate target, and compute
+/// pre-write hashes BEFORE touching disk.
 pub fn prepare_awareness_promotion(
     repo: &MemoryRepository,
     proposal: &MemoryProposal,
     target_slug: &str,
     scope_owner_id: &str,
     operation_id: impl Into<String>,
+    effective_policy: MemoryGovernancePolicy,
 ) -> MemoryResult<PreparedAwarenessPromotion> {
-    if !proposal.target_layer.is_durable() {
-        return Err(MemoryError::InvalidPromotion {
-            proposal_id: proposal.id.clone(),
-            layer: proposal.target_layer,
-            reason: "Task memory cannot be promoted via Awareness Journal".into(),
-        });
-    }
+    enforce_awareness_governance_floor(proposal, effective_policy)?;
+
     let abs_target = resolve_safe_promotion_target(
         repo.root(),
         proposal.target_layer,
@@ -108,14 +154,14 @@ pub fn prepare_awareness_promotion(
 
     let before_file_sha256 =
         read_existing_file_bounded(&abs_target)?.map(|s| sha256_hex(s.as_bytes()));
-    let normalized_body = addition.trim();
+    let body = addition.trim_end_matches('\n');
     let delimited_block = format!(
         "{}\n{}\n{}",
         start_marker(&proposal.id),
-        normalized_body,
+        body,
         end_marker(&proposal.id)
     );
-    let promoted_block_sha256 = sha256_hex(normalized_body.as_bytes());
+    let promoted_block_sha256 = sha256_hex(body.as_bytes());
 
     Ok(PreparedAwarenessPromotion {
         operation_id: operation_id.into(),
@@ -130,8 +176,8 @@ pub fn prepare_awareness_promotion(
 }
 
 /// Phase 2 of `auto_with_awareness` (also crash-idempotent startup recovery for `PendingWrite`!):
-/// checks Git log for `Factory-Op: <operation_id>` FIRST so a crash between Git commit and SQLite
-/// `indexed` update NEVER creates a duplicate commit!
+/// checks exact Git trailer `Factory-Op` on `HEAD` FIRST so a crash between Git commit and SQLite
+/// `indexed` update NEVER creates a duplicate commit, and commits ONLY the target path!
 pub fn execute_awareness_write_and_commit(
     repo: &MemoryRepository,
     prepared: &PreparedAwarenessPromotion,
@@ -139,19 +185,18 @@ pub fn execute_awareness_write_and_commit(
     if let Some(parent) = prepared.abs_target.parent() {
         fs::create_dir_all(parent)?;
     }
-    let _lock = acquire_target_lock(&prepared.abs_target)?;
+    let _git_lock = acquire_repo_git_lock(repo.root())?;
+    let _target_lock = acquire_target_lock(&prepared.abs_target)?;
 
-    // Crash recovery: if Git already has `Factory-Op: <operation_id>`, finalize without duplicate commit!
-    if let Some(existing_sha) = find_git_commit_by_trailer(
-        repo.root(),
-        &format!("Factory-Op: {}", prepared.operation_id),
-    )? {
+    if let Some(existing_sha) =
+        find_git_commit_by_exact_trailer(repo.root(), "Factory-Op", &prepared.operation_id)?
+    {
         let doc = load_doc_from_file_scoped(
             repo.root(),
             &prepared.abs_target,
             prepared.proposal.target_layer,
             MemorySourceKind::FactoryRepo,
-            &prepared.proposal.scope_id,
+            &prepared.scope_owner_id,
             &prepared.scope_owner_id,
         )?;
         let after_sha = doc.content_sha256.clone();
@@ -165,10 +210,14 @@ pub fn execute_awareness_write_and_commit(
     let existing = read_existing_file_bounded(&prepared.abs_target)?.unwrap_or_default();
     let updated = if existing.contains(&start_marker(&prepared.proposal.id)) {
         existing
-    } else if existing.trim().is_empty() {
+    } else if existing.is_empty() {
         format!("{}\n", prepared.delimited_block)
+    } else if existing.ends_with("\n\n") {
+        format!("{existing}{}\n", prepared.delimited_block)
+    } else if existing.ends_with('\n') {
+        format!("{existing}\n{}\n", prepared.delimited_block)
     } else {
-        format!("{}\n\n{}\n", existing.trim_end(), prepared.delimited_block)
+        format!("{existing}\n\n{}\n", prepared.delimited_block)
     };
     if updated.len() as u64 > MAX_MEMORY_FILE_BYTES {
         return Err(MemoryError::FileTooLarge {
@@ -186,13 +235,14 @@ pub fn execute_awareness_write_and_commit(
         prepared.operation_id,
         prepared.proposal.run_id
     );
-    let commit_sha = git_add_and_commit(repo.root(), &prepared.abs_target, &commit_msg)?;
+    let commit_sha =
+        git_commit_single_path_isolated(repo.root(), &prepared.abs_target, &commit_msg)?;
     let doc = load_doc_from_file_scoped(
         repo.root(),
         &prepared.abs_target,
         prepared.proposal.target_layer,
         MemorySourceKind::FactoryRepo,
-        &prepared.proposal.scope_id,
+        &prepared.scope_owner_id,
         &prepared.scope_owner_id,
     )?;
     let after_sha = doc.content_sha256.clone();
@@ -203,8 +253,8 @@ pub fn execute_awareness_write_and_commit(
     })
 }
 
-/// Phase 1 of Revert: verify block hash & compute `revert_expected_file_sha256` (preserving any
-/// unrelated edits elsewhere in the file!) BEFORE touching disk (RFC-004 §8.3).
+/// Phase 1 of Revert: verify exact block bytes & compute `revert_expected_file_sha256`
+/// (preserving every single unrelated byte!) BEFORE touching disk (RFC-004 §8.3).
 pub fn prepare_awareness_revert(
     repo: &MemoryRepository,
     event: &MemoryAwarenessEvent,
@@ -217,7 +267,7 @@ pub fn prepare_awareness_revert(
         target_slug,
         &event.rel_path,
     )?;
-    let _lock = acquire_target_lock(&abs_target)?;
+    let _target_lock = acquire_target_lock(&abs_target)?;
     let existing = read_existing_file_bounded(&abs_target)?.unwrap_or_default();
     let expected_block_sha = event
         .edited_block_sha256
@@ -235,7 +285,8 @@ pub fn prepare_awareness_revert(
 }
 
 /// Phase 2 of Revert (and crash-idempotent startup recovery for `Reverting`!):
-/// handles ALL 4 crash/recovery/conflict cases cleanly per RFC-004 §8.3!
+/// checks exact trailer on `HEAD`, verifies persisted `revert_expected_file_sha256` BEFORE writing
+/// (returning `NeedsReprepare` if unrelated edits landed after `prepare`), and isolates the Git commit!
 pub fn execute_or_recover_awareness_revert(
     repo: &MemoryRepository,
     event: &MemoryAwarenessEvent,
@@ -259,18 +310,19 @@ pub fn execute_or_recover_awareness_revert(
         target_slug,
         &event.rel_path,
     )?;
-    let _lock = acquire_target_lock(&abs_target)?;
+    let _git_lock = acquire_repo_git_lock(repo.root())?;
+    let _target_lock = acquire_target_lock(&abs_target)?;
 
     // Case 1: Crash happened AFTER `Factory-Revert-Op` Git commit, BEFORE SQLite `reverted`!
     if let Some(existing_rev_sha) =
-        find_git_commit_by_trailer(repo.root(), &format!("Factory-Revert-Op: {revert_op_id}"))?
+        find_git_commit_by_exact_trailer(repo.root(), "Factory-Revert-Op", revert_op_id)?
     {
         let doc = load_doc_from_file_scoped(
             repo.root(),
             &abs_target,
             event.target_layer,
             MemorySourceKind::FactoryRepo,
-            &event.scope_id,
+            scope_owner_id,
             scope_owner_id,
         )?;
         return Ok(RevertOutcome::Reverted {
@@ -290,13 +342,14 @@ pub fn execute_or_recover_awareness_revert(
                 "memory({:?}): revert proposal {}\n\nFactory-Revert-Op: {}",
                 event.target_layer, event.proposal_id, revert_op_id
             );
-            let revert_commit_sha = git_add_and_commit(repo.root(), &abs_target, &msg)?;
+            let revert_commit_sha =
+                git_commit_single_path_isolated(repo.root(), &abs_target, &msg)?;
             let doc = load_doc_from_file_scoped(
                 repo.root(),
                 &abs_target,
                 event.target_layer,
                 MemorySourceKind::FactoryRepo,
-                &event.scope_id,
+                scope_owner_id,
                 scope_owner_id,
             )?;
             return Ok(RevertOutcome::Reverted {
@@ -309,7 +362,7 @@ pub fn execute_or_recover_awareness_revert(
         });
     }
 
-    // Case 3: Normal revert — verify exact block SHA-256 (preserving unrelated edits elsewhere!)
+    // Case 3: Normal revert — verify exact block bytes AND verify persisted expected digest!
     let expected_block_sha = event
         .edited_block_sha256
         .as_deref()
@@ -320,18 +373,27 @@ pub fn execute_or_recover_awareness_revert(
             Err(reason) => return Ok(RevertOutcome::Conflict { reason }),
         };
 
+    // P1 #6: Ensure recomputed post-revert digest matches persisted `revert_expected_file_sha256`
+    // BEFORE mutating disk so a concurrent unrelated edit never causes journal/disk drift!
+    let computed_sha = sha256_hex(post_revert.as_bytes());
+    if event.revert_expected_file_sha256.as_deref() != Some(computed_sha.as_str()) {
+        return Ok(RevertOutcome::NeedsReprepare {
+            updated_expected_file_sha256: computed_sha,
+        });
+    }
+
     write_file_atomic(&abs_target, post_revert.as_bytes())?;
     let msg = format!(
         "memory({:?}): revert proposal {}\n\nFactory-Revert-Op: {}",
         event.target_layer, event.proposal_id, revert_op_id
     );
-    let revert_commit_sha = git_add_and_commit(repo.root(), &abs_target, &msg)?;
+    let revert_commit_sha = git_commit_single_path_isolated(repo.root(), &abs_target, &msg)?;
     let doc = load_doc_from_file_scoped(
         repo.root(),
         &abs_target,
         event.target_layer,
         MemorySourceKind::FactoryRepo,
-        &event.scope_id,
+        scope_owner_id,
         scope_owner_id,
     )?;
     Ok(RevertOutcome::Reverted {
@@ -340,6 +402,11 @@ pub fn execute_or_recover_awareness_revert(
     })
 }
 
+/// Exact byte-offset removal of the delimited proposal block (P1 #5):
+/// - Strips ONLY the single protocol `\n` after `start_marker` and before `end_marker` before hashing
+///   (so even leading/trailing whitespace edits inside the block trigger Conflict!).
+/// - Preserves ALL unrelated bytes before and after the block verbatim (indentation, extra blank lines,
+///   trailing spaces, and absence of terminal newline).
 fn remove_verified_delimited_block(
     file_text: &str,
     proposal_id: &str,
@@ -352,29 +419,87 @@ fn remove_verified_delimited_block(
             "start marker for proposal `{proposal_id}` not found"
         ));
     };
-    let after_start = start_idx + start_m.len();
-    let Some(rel_end) = file_text[after_start..].find(&end_m) else {
+    let after_start_m = start_idx + start_m.len();
+    if !file_text[after_start_m..].starts_with('\n') {
+        return Err(format!(
+            "malformed start marker delimiter for proposal `{proposal_id}`"
+        ));
+    }
+    let body_start = after_start_m + 1;
+    let end_delim = format!("\n{end_m}");
+    let Some(rel_end) = file_text[body_start..].find(&end_delim) else {
         return Err(format!("end marker for proposal `{proposal_id}` not found"));
     };
-    let inner_raw = &file_text[after_start..after_start + rel_end];
-    let inner_trimmed = inner_raw.trim();
-    let actual_sha = sha256_hex(inner_trimmed.as_bytes());
+    let body_end = body_start + rel_end;
+    let inner_exact = &file_text[body_start..body_end];
+    let actual_sha = sha256_hex(inner_exact.as_bytes());
     if actual_sha != expected_block_sha {
         return Err(format!(
             "promoted block was modified out-of-band (expected sha256 `{expected_block_sha}`, found `{actual_sha}`)"
         ));
     }
 
-    let end_idx = after_start + rel_end + end_m.len();
-    let before = file_text[..start_idx].trim_end();
-    let after = file_text[end_idx..].trim();
-    let merged = match (before.is_empty(), after.is_empty()) {
-        (true, true) => String::new(),
-        (true, false) => format!("{after}\n"),
-        (false, true) => format!("{before}\n"),
-        (false, false) => format!("{before}\n\n{after}\n"),
-    };
-    Ok(merged)
+    // Consume the end marker plus its own single line terminator if present.
+    let mut remove_end = body_end + end_delim.len();
+    if file_text[remove_end..].starts_with('\n') {
+        remove_end += 1;
+    }
+
+    let mut remove_start = start_idx;
+    let before = &file_text[..remove_start];
+    let after = &file_text[remove_end..];
+
+    // Remove ONLY the single blank separator line inserted immediately around the block,
+    // never trimming unrelated indentation, trailing spaces, or extra blank lines!
+    if before.ends_with("\n\n") && after.is_empty() {
+        // Block was appended at EOF with a preceding blank separator line.
+        remove_start -= 1;
+    } else if before.ends_with("\n\n") && after.starts_with('\n') {
+        // Block sits between two sections: keep the blank line separating them, drop our own extra `\n`.
+        remove_end += 1;
+    } else if before.ends_with("\n\n") {
+        // Block preceded by `\n\n` and immediately followed by content -> drop one separator `\n`.
+        remove_start -= 1;
+    } else if before.is_empty() && after.starts_with('\n') {
+        // Block was at BOF followed by a blank separator line.
+        remove_end += 1;
+    }
+
+    let mut out = String::with_capacity(file_text.len().saturating_sub(remove_end - remove_start));
+    out.push_str(&file_text[..remove_start]);
+    out.push_str(&file_text[remove_end..]);
+    Ok(out)
+}
+
+struct RepoGitLock {
+    file: File,
+}
+
+impl Drop for RepoGitLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Exclusive per-canonical-memory-repository OS lock serializing Git index/commit mutations
+/// across concurrent promotions to distinct target files (P0 #2).
+fn acquire_repo_git_lock(canonical_root: &Path) -> MemoryResult<RepoGitLock> {
+    let lock_path = canonical_root.join(".factory-git.lock");
+    if let Ok(meta) = fs::symlink_metadata(&lock_path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err(MemoryError::SymlinkNotAllowed(
+            lock_path.to_string_lossy().into_owned(),
+        ));
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    file.lock()?;
+    Ok(RepoGitLock { file })
 }
 
 fn read_existing_file_bounded(abs_target: &Path) -> MemoryResult<Option<String>> {
@@ -399,25 +524,22 @@ fn read_existing_file_bounded(abs_target: &Path) -> MemoryResult<Option<String>>
     }
 }
 
-fn find_git_commit_by_trailer(repo_root: &Path, trailer: &str) -> MemoryResult<Option<String>> {
+/// Exact Git trailer lookup on `HEAD` (never substring `--grep` or unrelated branches — P1 #7).
+pub fn find_git_commit_by_exact_trailer(
+    repo_root: &Path,
+    trailer_key: &str,
+    expected_value: &str,
+) -> MemoryResult<Option<String>> {
+    let fmt = format!("--format=%H%x1f%(trailers:key={trailer_key},valueonly,separator=%x1e)%x1d");
     let out = Command::new("git")
-        .args([
-            "log",
-            "--all",
-            "--fixed-strings",
-            "--grep",
-            trailer,
-            "-n",
-            "1",
-            "--format=%H",
-        ])
+        .args(["log", "HEAD", &fmt])
         .current_dir(repo_root)
         .output()?;
     if !out.status.success() {
-        // Fresh repo with zero commits yet returns non-zero on `git log` — treat as not found.
         let stderr = String::from_utf8_lossy(&out.stderr);
         if stderr.contains("does not have any commits yet")
             || stderr.contains("bad default revision")
+            || stderr.contains("unknown revision")
         {
             return Ok(None);
         }
@@ -426,43 +548,103 @@ fn find_git_commit_by_trailer(repo_root: &Path, trailer: &str) -> MemoryResult<O
             stderr.trim()
         )));
     }
-    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if sha.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(sha))
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for record in stdout.split('\x1d') {
+        let trimmed = record.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((sha, values_part)) = trimmed.split_once('\x1f') else {
+            continue;
+        };
+        for val in values_part.split('\x1e') {
+            if val.trim() == expected_value {
+                return Ok(Some(sha.trim().to_string()));
+            }
+        }
     }
+    Ok(None)
 }
 
-fn git_add_and_commit(repo_root: &Path, abs_target: &Path, message: &str) -> MemoryResult<String> {
+/// Commit ONLY `abs_target` without committing any unrelated staged changes in `.git/index` (P0 #2).
+fn git_commit_single_path_isolated(
+    repo_root: &Path,
+    abs_target: &Path,
+    message: &str,
+) -> MemoryResult<String> {
     let rel = abs_target
         .strip_prefix(repo_root)
         .map_err(|_| MemoryError::UnsafePath {
             path: abs_target.to_string_lossy().into_owned(),
             reason: "target outside memory git root".into(),
         })?;
-    let add = Command::new("git")
-        .arg("add")
-        .arg("--")
-        .arg(rel)
+
+    let has_head = Command::new("git")
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
         .current_dir(repo_root)
-        .output()?;
-    if !add.status.success() {
-        return Err(MemoryError::Git(format!(
-            "git add failed: {}",
-            String::from_utf8_lossy(&add.stderr).trim()
-        )));
+        .output()?
+        .status
+        .success();
+
+    if has_head {
+        // Mark untracked file as intent-to-add without staging other files, then `--only`
+        // commits strictly `rel`, preserving any unrelated staged changes in `.git/index`!
+        let intent = Command::new("git")
+            .arg("add")
+            .arg("--intent-to-add")
+            .arg("--")
+            .arg(rel)
+            .current_dir(repo_root)
+            .output()?;
+        if !intent.status.success() {
+            return Err(MemoryError::Git(format!(
+                "git add --intent-to-add failed: {}",
+                String::from_utf8_lossy(&intent.stderr).trim()
+            )));
+        }
+        let commit = Command::new("git")
+            .args(["commit", "--only", "--allow-empty", "-m", message, "--"])
+            .arg(rel)
+            .current_dir(repo_root)
+            .output()?;
+        if !commit.status.success() {
+            return Err(MemoryError::Git(format!(
+                "git commit --only failed: {}",
+                String::from_utf8_lossy(&commit.stderr).trim()
+            )));
+        }
+    } else {
+        // Root commit in an empty repository (use temporary index so unrelated staged files stay untouched!).
+        let tmp_idx = repo_root.join(format!(".git/factory-tmp-idx-{}", std::process::id()));
+        let _ = fs::remove_file(&tmp_idx);
+        let add = Command::new("git")
+            .env("GIT_INDEX_FILE", &tmp_idx)
+            .arg("add")
+            .arg("--")
+            .arg(rel)
+            .current_dir(repo_root)
+            .output()?;
+        if !add.status.success() {
+            let _ = fs::remove_file(&tmp_idx);
+            return Err(MemoryError::Git(format!(
+                "git add failed on root commit: {}",
+                String::from_utf8_lossy(&add.stderr).trim()
+            )));
+        }
+        let commit = Command::new("git")
+            .env("GIT_INDEX_FILE", &tmp_idx)
+            .args(["commit", "--allow-empty", "-m", message])
+            .current_dir(repo_root)
+            .output()?;
+        let _ = fs::remove_file(&tmp_idx);
+        if !commit.status.success() {
+            return Err(MemoryError::Git(format!(
+                "git root commit failed: {}",
+                String::from_utf8_lossy(&commit.stderr).trim()
+            )));
+        }
     }
-    let commit = Command::new("git")
-        .args(["commit", "--allow-empty", "-m", message])
-        .current_dir(repo_root)
-        .output()?;
-    if !commit.status.success() {
-        return Err(MemoryError::Git(format!(
-            "git commit failed: {}",
-            String::from_utf8_lossy(&commit.stderr).trim()
-        )));
-    }
+
     let rev = Command::new("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(repo_root)

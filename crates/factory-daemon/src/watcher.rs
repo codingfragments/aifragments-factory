@@ -49,6 +49,7 @@ pub async fn run_startup_reconciliation(state: &AppState) {
     }
     let _ = reconcile_unconsumed_completions(state).await;
     let _ = reconcile_unconsumed_stage_approvals(state).await;
+    let _ = state.reconcile_pending_awareness_events().await;
 }
 
 /// On startup, immediately reconciles active attempts, undelivered resolved gates,
@@ -783,12 +784,15 @@ pub async fn reconcile_stage_dir(
             warn!("ignoring gate file {name} with unsafe id `{}`", req_file.id);
             continue;
         }
-        // P0: StageApproval gates are strictly coordinator-created at verified stage boundaries —
-        // never accept a worker-originated StageApproval request from gates/*.req.json!
-        if req_file.gate_type == GateType::StageApproval
-            || matches!(req_file.request, GatePayload::StageApproval { .. })
+        // P0 #1 (RFC-004 §3.4): Coordinator-only gates (`StageApproval` & `HumanStageDecision`)
+        // are strictly coordinator-created — NEVER accept worker-originated requests from gates/*.req.json!
+        if req_file.gate_type.is_coordinator_only()
+            || req_file.request.gate_type().is_coordinator_only()
         {
-            warn!("rejecting unauthorized worker-originated StageApproval gate file `{name}`");
+            warn!(
+                "rejecting unauthorized worker-originated coordinator-only gate `{:?}` from `{name}`",
+                req_file.gate_type
+            );
             continue;
         }
 
@@ -1067,20 +1071,27 @@ pub fn project_lifecycle_with_intervention(
                 if status == StageAttemptStatus::PausedForTakeover {
                     continue;
                 }
-                verdict = Some(*v);
-                outcome_transition = Some(HarnessEvent::resolve_stage_transition(
-                    *v,
-                    transition.as_deref(),
-                ));
-                ended_at_ms = Some(*ts_ms);
-                status = match v {
-                    StageVerdict::Pass => StageAttemptStatus::Succeeded,
-                    StageVerdict::NeedsHuman => StageAttemptStatus::WaitingForHuman,
-                    StageVerdict::BacktrackImplement | StageVerdict::BacktrackPlan => {
-                        StageAttemptStatus::Failed
+                match HarnessEvent::resolve_stage_transition(*v, transition.as_deref()) {
+                    Ok(resolved) => {
+                        verdict = Some(*v);
+                        outcome_transition = Some(resolved);
+                        ended_at_ms = Some(*ts_ms);
+                        status = match v {
+                            StageVerdict::Pass => StageAttemptStatus::Succeeded,
+                            StageVerdict::NeedsHuman => StageAttemptStatus::WaitingForHuman,
+                            StageVerdict::BacktrackImplement | StageVerdict::BacktrackPlan => {
+                                StageAttemptStatus::Failed
+                            }
+                        };
+                        changed = true;
                     }
-                };
-                changed = true;
+                    Err(_) => {
+                        // Explicit blank transition key escalates fail-closed to NeedsIntervention (P2).
+                        ended_at_ms = Some(*ts_ms);
+                        status = StageAttemptStatus::NeedsIntervention;
+                        changed = true;
+                    }
+                }
             }
             HarnessEvent::SessionEnded { ts_ms } => {
                 if status != StageAttemptStatus::PausedForTakeover

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use factory_domain::{MemoryDoc, MemoryLayer, MemorySourceKind};
 use sha2::{Digest, Sha256};
@@ -141,6 +142,157 @@ pub fn scan_in_repo_memory_paths(
     Ok(out)
 }
 
+/// Index optional `in_repo_memory_paths` strictly from the repository's configured `default_branch`
+/// Git tree (NEVER reading unmerged edits from an active feature-branch checkout — RFC-004 §8.2 & P1 #12).
+/// Rejects Git symlink entries (mode `120000`) and enforces `MAX_MEMORY_FILE_BYTES`.
+pub fn scan_in_repo_memory_paths_at_default_branch(
+    repo_root: &Path,
+    repository_id: &str,
+    default_branch: &str,
+    rel_paths: &[String],
+) -> MemoryResult<Vec<MemoryDoc>> {
+    if rel_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let root_meta = fs::symlink_metadata(repo_root)?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(MemoryError::InvalidMemoryRoot(
+            repo_root.to_string_lossy().into_owned(),
+        ));
+    }
+    let canonical_root = fs::canonicalize(repo_root)?;
+
+    let target_ref = resolve_default_branch_ref(&canonical_root, default_branch)?;
+    let Some(git_ref) = target_ref else {
+        return Ok(Vec::new());
+    };
+
+    let mut docs_by_id: BTreeMap<String, MemoryDoc> = BTreeMap::new();
+    for raw_rel in rel_paths {
+        let trimmed = raw_rel.trim().trim_end_matches('/');
+        if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.starts_with('\\') {
+            return Err(MemoryError::UnsafePath {
+                path: raw_rel.clone(),
+                reason: "in_repo_memory_paths must be non-empty repo-relative paths".into(),
+            });
+        }
+        let segments: Vec<&str> = trimmed.split(['/', '\\']).collect();
+        for seg in &segments {
+            validate_clean_segment(seg)?;
+        }
+        let norm_target = segments.join("/");
+
+        let ls = Command::new("git")
+            .args(["ls-tree", "-r", "-l", "-z", &git_ref, "--", &norm_target])
+            .current_dir(&canonical_root)
+            .output()?;
+        if !ls.status.success() {
+            return Err(MemoryError::Git(format!(
+                "git ls-tree failed for `{git_ref}`: {}",
+                String::from_utf8_lossy(&ls.stderr).trim()
+            )));
+        }
+
+        for entry in ls.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+            let entry_str = std::str::from_utf8(entry).map_err(|_| MemoryError::UnsafePath {
+                path: raw_rel.clone(),
+                reason: "non-UTF-8 path in git tree".into(),
+            })?;
+            let Some((meta_part, path_part)) = entry_str.split_once('\t') else {
+                continue;
+            };
+            let mut fields = meta_part.split_whitespace();
+            let mode = fields.next().unwrap_or("");
+            let obj_type = fields.next().unwrap_or("");
+            let blob_oid = fields.next().unwrap_or("");
+            let size_s = fields.next().unwrap_or("0");
+
+            if mode == "120000" {
+                return Err(MemoryError::SymlinkNotAllowed(path_part.to_string()));
+            }
+            if obj_type != "blob" || !has_allowed_extension(Path::new(path_part)) {
+                continue;
+            }
+            let size = size_s.parse::<u64>().unwrap_or(0);
+            if size > MAX_MEMORY_FILE_BYTES {
+                return Err(MemoryError::FileTooLarge {
+                    path: path_part.to_string(),
+                    size,
+                    max: MAX_MEMORY_FILE_BYTES,
+                });
+            }
+
+            let show = Command::new("git")
+                .args(["cat-file", "blob", blob_oid])
+                .current_dir(&canonical_root)
+                .output()?;
+            if !show.status.success() {
+                return Err(MemoryError::Git(format!(
+                    "git cat-file failed for `{blob_oid}`: {}",
+                    String::from_utf8_lossy(&show.stderr).trim()
+                )));
+            }
+            if show.stdout.len() as u64 > MAX_MEMORY_FILE_BYTES {
+                return Err(MemoryError::FileTooLarge {
+                    path: path_part.to_string(),
+                    size: show.stdout.len() as u64,
+                    max: MAX_MEMORY_FILE_BYTES,
+                });
+            }
+            let body = String::from_utf8(show.stdout).map_err(|_| MemoryError::UnsafePath {
+                path: path_part.to_string(),
+                reason: "in-repo memory file is not valid UTF-8".into(),
+            })?;
+            let content_sha256 = sha256_hex(body.as_bytes());
+            let title = extract_title(&body, path_part);
+            let id = canonical_memory_doc_id(
+                MemorySourceKind::InRepo,
+                &canonical_root,
+                repository_id,
+                MemoryLayer::Repository,
+                path_part,
+            );
+            docs_by_id.insert(
+                id.clone(),
+                MemoryDoc {
+                    id,
+                    layer: MemoryLayer::Repository,
+                    source_kind: MemorySourceKind::InRepo,
+                    scope_id: repository_id.to_string(),
+                    rel_path: path_part.to_string(),
+                    title,
+                    body,
+                    content_sha256,
+                    updated_at_ms: chrono::Utc::now().timestamp_millis(),
+                },
+            );
+        }
+    }
+
+    let mut out: Vec<MemoryDoc> = docs_by_id.into_values().collect();
+    out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Ok(out)
+}
+
+fn resolve_default_branch_ref(
+    repo_root: &Path,
+    default_branch: &str,
+) -> MemoryResult<Option<String>> {
+    for candidate in [
+        format!("refs/heads/{default_branch}"),
+        format!("refs/remotes/origin/{default_branch}"),
+    ] {
+        let out = Command::new("git")
+            .args(["rev-parse", "--verify", "--quiet", &candidate])
+            .current_dir(repo_root)
+            .output()?;
+        if out.status.success() {
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
+}
+
 /// Read/write accessor over the Git-backed 4-layer memory root (Layers 0–2 on disk).
 ///
 /// Expected layout (RFC-003):
@@ -276,7 +428,7 @@ impl MemoryRepository {
                     &sub,
                     MemoryLayer::Project,
                     MemorySourceKind::FactoryRepo,
-                    &proj_slug,
+                    owner_id,
                     owner_id,
                     &mut docs,
                 )?;
@@ -286,8 +438,9 @@ impl MemoryRepository {
         let repos_dir = self.root.join("repos");
         if let Some(dir) = existing_real_dir(&repos_dir)? {
             for (first_seg, sub) in list_real_subdirs(&dir)? {
-                // Check if `first_seg` matches a known project slug with nested `<repo_slug>/` subdirs!
-                let is_project_qualified = repo_owners.iter().any(|h| h.project_slug == first_seg);
+                let is_project_qualified = repo_owners
+                    .iter()
+                    .any(|h| !h.project_slug.is_empty() && h.project_slug == first_seg);
                 if is_project_qualified {
                     for (repo_slug, repo_sub) in list_real_subdirs(&sub)? {
                         let owner_id = repo_owners
@@ -300,21 +453,23 @@ impl MemoryRepository {
                             &repo_sub,
                             MemoryLayer::Repository,
                             MemorySourceKind::FactoryRepo,
-                            &repo_slug,
+                            owner_id,
                             owner_id,
                             &mut docs,
                         )?;
                     }
-                    // Also reject stray direct files under a project-qualified dir only if ambiguous;
-                    // direct files under `repos/<first_seg>/` that aren't subdirs fall through cleanly if empty.
                     continue;
                 }
 
-                // Legacy `repos/<repo_slug>/` layout: allowed ONLY when unambiguous across `repo_owners`!
+                // Legacy `repos/<repo_slug>/` layout: when ownership hints are supplied,
+                // require STRICTLY ONE matching repository owner (0 -> Unowned, >1 -> Ambiguous — P1 #9)!
                 let matching: Vec<&RepoOwnerHint> = repo_owners
                     .iter()
-                    .filter(|h| h.repo_slug == first_seg)
+                    .filter(|h| !h.repo_slug.is_empty() && h.repo_slug == first_seg)
                     .collect();
+                if !repo_owners.is_empty() && matching.is_empty() {
+                    return Err(MemoryError::UnownedLegacyRepoScope { slug: first_seg });
+                }
                 if matching.len() > 1 {
                     let mut projects: Vec<String> =
                         matching.iter().map(|h| h.project_slug.clone()).collect();
@@ -334,7 +489,7 @@ impl MemoryRepository {
                     &sub,
                     MemoryLayer::Repository,
                     MemorySourceKind::FactoryRepo,
-                    &first_seg,
+                    owner_id,
                     owner_id,
                     &mut docs,
                 )?;

@@ -786,45 +786,39 @@ impl FactoryStore {
             }
 
             if let Some(tr) = transition {
-                // P0 #2: Guard lifecycle projection transactionally against stale or already-consumed
-                // attempts so late takeover/handback events from a prior stage can NEVER overwrite
-                // an already-advanced, gated, or completed run!
-                let (latest_attempt_id, consumed_at_ms): (Option<String>, Option<i64>) = (
-                    tx.query_row(
-                        "SELECT id FROM stage_attempts WHERE run_id = ?1
-                         ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
-                        params![run_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?,
-                    tx.query_row(
-                        "SELECT consumed_at_ms FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
+                // P0 #2 & P1 #13: Scope current-attempt eligibility to `(run_id, change_id)` so
+                // concurrent Changes NEVER drop each other's completion outcomes while late events
+                // on stale/consumed attempts still cannot overwrite an already-advanced lifecycle!
+                let (attempt_change_id, consumed_at_ms): (Option<String>, Option<i64>) = tx
+                    .query_row(
+                        "SELECT change_id, consumed_at_ms FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
                         params![attempt_id, run_id],
-                        |r| r.get(0),
-                    )?,
-                );
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?;
+                let latest_attempt_id: Option<String> = match attempt_change_id.as_deref() {
+                    None => tx
+                        .query_row(
+                            "SELECT id FROM stage_attempts WHERE run_id = ?1 AND change_id IS NULL
+                             ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
+                            params![run_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?,
+                    Some(cid) => tx
+                        .query_row(
+                            "SELECT id FROM stage_attempts WHERE run_id = ?1 AND change_id = ?2
+                             ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
+                            params![run_id, cid],
+                            |r| r.get(0),
+                        )
+                        .optional()?,
+                };
                 let is_current_unconsumed =
                     latest_attempt_id.as_deref() == Some(attempt_id) && consumed_at_ms.is_none();
 
                 if is_current_unconsumed {
                     let att_status_s = encode_enum(&tr.attempt_status)?;
                     let verdict_s = tr.verdict.as_ref().map(encode_enum).transpose()?;
-                    let effective_run_status = if tr.run_status == RunStatus::Running {
-                        // Preserve WaitingForHuman if any pending gate exists for this run!
-                        let has_pending_gate: i64 = tx.query_row(
-                            "SELECT COUNT(*) FROM gates WHERE run_id = ?1 AND status = 'pending'",
-                            params![run_id],
-                            |r| r.get(0),
-                        )?;
-                        if has_pending_gate > 0 {
-                            RunStatus::WaitingForHuman
-                        } else {
-                            tr.run_status
-                        }
-                    } else {
-                        tr.run_status
-                    };
-                    let run_status_s = encode_enum(&effective_run_status)?;
                     tx.execute(
                         "UPDATE stage_attempts
                          SET status = ?1,
@@ -841,10 +835,72 @@ impl FactoryStore {
                             run_id
                         ],
                     )?;
-                    tx.execute(
-                        "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
-                        params![run_status_s, tr.updated_at_ms, run_id],
-                    )?;
+
+                    if let Some(cid) = attempt_change_id.as_deref() {
+                        // Update Change status and aggregate RunStatus cleanly across active Changes!
+                        let ch_status = match tr.attempt_status {
+                            StageAttemptStatus::Queued => ChangeStatus::Queued,
+                            StageAttemptStatus::Running | StageAttemptStatus::Succeeded => {
+                                ChangeStatus::Running
+                            }
+                            StageAttemptStatus::WaitingForHuman => ChangeStatus::WaitingForHuman,
+                            StageAttemptStatus::WaitingForExternal => {
+                                ChangeStatus::WaitingForExternal
+                            }
+                            StageAttemptStatus::PausedForTakeover => {
+                                ChangeStatus::PausedForTakeover
+                            }
+                            StageAttemptStatus::NeedsIntervention => {
+                                ChangeStatus::NeedsIntervention
+                            }
+                            StageAttemptStatus::Failed => {
+                                if matches!(
+                                    tr.verdict,
+                                    Some(
+                                        StageVerdict::BacktrackImplement
+                                            | StageVerdict::BacktrackPlan
+                                    )
+                                ) {
+                                    ChangeStatus::Running
+                                } else {
+                                    ChangeStatus::NeedsIntervention
+                                }
+                            }
+                            StageAttemptStatus::Aborted => ChangeStatus::Cancelled,
+                        };
+                        let ch_status_s = encode_enum(&ch_status)?;
+                        tx.execute(
+                            "UPDATE changes SET status = ?1, updated_at_ms = ?2 WHERE id = ?3 AND run_id = ?4",
+                            params![ch_status_s, tr.updated_at_ms, cid, run_id],
+                        )?;
+                        let changes = self.list_changes(Some(run_id), None)?;
+                        let agg_status = aggregate_run_status_from_changes(&changes);
+                        let run_status_s = encode_enum(&agg_status)?;
+                        tx.execute(
+                            "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                            params![run_status_s, tr.updated_at_ms, run_id],
+                        )?;
+                    } else {
+                        let effective_run_status = if tr.run_status == RunStatus::Running {
+                            let has_pending_gate: i64 = tx.query_row(
+                                "SELECT COUNT(*) FROM gates WHERE run_id = ?1 AND status = 'pending'",
+                                params![run_id],
+                                |r| r.get(0),
+                            )?;
+                            if has_pending_gate > 0 {
+                                RunStatus::WaitingForHuman
+                            } else {
+                                tr.run_status
+                            }
+                        } else {
+                            tr.run_status
+                        };
+                        let run_status_s = encode_enum(&effective_run_status)?;
+                        tx.execute(
+                            "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                            params![run_status_s, tr.updated_at_ms, run_id],
+                        )?;
+                    }
                 }
             }
 
@@ -937,19 +993,29 @@ impl FactoryStore {
     /// pending or undelivered gates remain on that run (P0-4).
     pub fn mark_gate_delivered(&self, gate_id: &str, delivered_at_ms: i64) -> StoreResult<()> {
         self.with_write_tx(|tx| {
-            let row: Option<(String, String, String)> = tx
+            let row: Option<(String, String, String, String)> = tx
                 .query_row(
-                    "SELECT run_id, attempt_id, status FROM gates WHERE id = ?1",
+                    "SELECT run_id, attempt_id, gate_type, status FROM gates WHERE id = ?1",
                     params![gate_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()?;
-            let Some((run_id, attempt_id, status_s)) = row else {
+            let Some((run_id, attempt_id, gate_type_s, status_s)) = row else {
                 return Err(StoreError::NotFound {
                     entity: "gate",
                     id: gate_id.to_string(),
                 });
             };
+            let gate_type: GateType = decode_enum("gates.gate_type", &gate_type_s)?;
+            // P0 #1 (RFC-004 §3.4): Coordinator-only gates NEVER enter worker `.res.json` delivery!
+            if gate_type.is_coordinator_only() {
+                return Err(StoreError::GateConflict {
+                    gate_id: gate_id.to_string(),
+                    reason: format!(
+                        "coordinator-only gate `{gate_type:?}` cannot be marked worker-delivered"
+                    ),
+                });
+            }
             let status: GateStatus = decode_enum("gates.status", &status_s)?;
             if status != GateStatus::Resolved {
                 return Err(StoreError::GateConflict {
@@ -1082,6 +1148,7 @@ impl FactoryStore {
                AND a.id = (
                    SELECT a2.id FROM stage_attempts a2
                    WHERE a2.run_id = a.run_id
+                     AND ((a.change_id IS NULL AND a2.change_id IS NULL) OR a2.change_id = a.change_id)
                    ORDER BY a2.started_at_ms DESC, a2.rowid DESC LIMIT 1
                )
              ORDER BY a.started_at_ms ASC, a.rowid ASC",
@@ -1090,39 +1157,49 @@ impl FactoryStore {
         collect_rows(rows)
     }
 
-    /// Check whether `attempt_id` is still the latest attempt for `run_id` AND has not been
-    /// consumed by `FactoryEngine` (P1: guards stale completion artifact reads & escalations).
+    /// Check whether `attempt_id` is still the latest attempt within its `(run_id, change_id)`
+    /// scope AND has not been consumed by `FactoryEngine` (P1 & P1 #13).
     pub fn is_attempt_current_and_unconsumed(
         &self,
         run_id: &str,
         attempt_id: &str,
     ) -> StoreResult<bool> {
-        let latest: Option<String> = self
+        let meta: Option<(Option<String>, Option<i64>)> = self
             .conn
             .query_row(
-                "SELECT id FROM stage_attempts WHERE run_id = ?1
-                 ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
-                params![run_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if latest.as_deref() != Some(attempt_id) {
-            return Ok(false);
-        }
-        let consumed: Option<Option<i64>> = self
-            .conn
-            .query_row(
-                "SELECT consumed_at_ms FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
+                "SELECT change_id, consumed_at_ms FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
                 params![attempt_id, run_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        Ok(matches!(consumed, Some(None)))
+        let Some((change_id, None)) = meta else {
+            return Ok(false);
+        };
+        let latest: Option<String> = match change_id.as_deref() {
+            None => self
+                .conn
+                .query_row(
+                    "SELECT id FROM stage_attempts WHERE run_id = ?1 AND change_id IS NULL
+                     ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
+                    params![run_id],
+                    |r| r.get(0),
+                )
+                .optional()?,
+            Some(cid) => self
+                .conn
+                .query_row(
+                    "SELECT id FROM stage_attempts WHERE run_id = ?1 AND change_id = ?2
+                     ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
+                    params![run_id, cid],
+                    |r| r.get(0),
+                )
+                .optional()?,
+        };
+        Ok(latest.as_deref() == Some(attempt_id))
     }
 
     /// Atomically escalate `runs.status = 'needs_intervention'` ONLY if `attempt_id` is STILL
-    /// the latest attempt on `run_id` AND unconsumed (P1: prevents stale artifact errors from
-    /// overwriting an already-advanced, gated, or completed run).
+    /// the latest attempt within its `(run_id, change_id)` scope AND unconsumed (P1 & P1 #13).
     pub fn escalate_run_if_attempt_current_unconsumed(
         &self,
         run_id: &str,
@@ -1130,26 +1207,43 @@ impl FactoryStore {
         updated_at_ms: i64,
     ) -> StoreResult<bool> {
         self.with_write_tx(|tx| {
-            let latest: Option<String> = tx
+            let meta: Option<(Option<String>, Option<i64>)> = tx
                 .query_row(
-                    "SELECT id FROM stage_attempts WHERE run_id = ?1
-                     ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
-                    params![run_id],
-                    |r| r.get(0),
+                    "SELECT change_id, consumed_at_ms FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
+                    params![attempt_id, run_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
+            let Some((change_id, None)) = meta else {
+                return Ok(false);
+            };
+            let latest: Option<String> = match change_id.as_deref() {
+                None => tx
+                    .query_row(
+                        "SELECT id FROM stage_attempts WHERE run_id = ?1 AND change_id IS NULL
+                         ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
+                        params![run_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?,
+                Some(cid) => tx
+                    .query_row(
+                        "SELECT id FROM stage_attempts WHERE run_id = ?1 AND change_id = ?2
+                         ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
+                        params![run_id, cid],
+                        |r| r.get(0),
+                    )
+                    .optional()?,
+            };
             if latest.as_deref() != Some(attempt_id) {
                 return Ok(false);
             }
-            let consumed: Option<Option<i64>> = tx
-                .query_row(
-                    "SELECT consumed_at_ms FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
-                    params![attempt_id, run_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if !matches!(consumed, Some(None)) {
-                return Ok(false);
+            if let Some(cid) = change_id.as_deref() {
+                tx.execute(
+                    "UPDATE changes SET status = 'needs_intervention', updated_at_ms = ?1
+                     WHERE id = ?2 AND run_id = ?3 AND status != 'paused_for_takeover'",
+                    params![updated_at_ms, cid, run_id],
+                )?;
             }
             tx.execute(
                 "UPDATE stage_attempts SET status = 'needs_intervention'
@@ -1951,12 +2045,15 @@ impl FactoryStore {
     }
 
     /// Return all gate IDs for `run_id` that are either still `pending` or `resolved`
-    /// awaiting `.res.json` delivery (P1-3).
+    /// awaiting `.res.json` delivery (worker gates only — coordinator-only gates never have `.res.json` — RFC-004 §3.4).
     pub fn list_outstanding_gate_ids(&self, run_id: &str) -> StoreResult<Vec<String>> {
         let mut stmt = self.conn.prepare(
             "SELECT id FROM gates
              WHERE run_id = ?1
-               AND (status = 'pending' OR (status = 'resolved' AND delivered_at_ms IS NULL))
+               AND (status = 'pending'
+                    OR (status = 'resolved'
+                        AND gate_type NOT IN ('stage_approval', 'human_stage_decision')
+                        AND delivered_at_ms IS NULL))
              ORDER BY created_at_ms ASC, id ASC",
         )?;
         let rows = stmt.query_map(params![run_id], |row| row.get(0))?;
@@ -2962,7 +3059,10 @@ fn verify_consumable_parent_attempt(
     let outstanding_gates: i64 = tx.query_row(
         "SELECT COUNT(*) FROM gates
          WHERE run_id = ?1
-           AND (status = 'pending' OR (status = 'resolved' AND delivered_at_ms IS NULL))",
+           AND (status = 'pending'
+                OR (status = 'resolved'
+                    AND gate_type NOT IN ('stage_approval', 'human_stage_decision')
+                    AND delivered_at_ms IS NULL))",
         params![run_id],
         |r| r.get(0),
     )?;
@@ -3630,6 +3730,41 @@ mod tests {
         assert_eq!(reopened.list_artifacts().unwrap().len(), 1);
         assert_eq!(reopened.list_gates(true).unwrap().len(), 1);
 
+        // 4. P2 #3: Complete Acceptance Check #1 by consuming the preserved M1a StageApproval gate
+        //    and continuing the pinned versionless `default-sdlc-v1` workflow into `implement`!
+        reopened
+            .resolve_gate("gate-leg-1", &serde_json::json!({"approved": true}), 30)
+            .unwrap();
+        let next_impl = StageAttempt {
+            id: "att-leg-impl-1".into(),
+            run_id: "run-leg".into(),
+            change_id: None,
+            stage_id: "implement".into(),
+            stage_kind: StageKind::Harness,
+            board_column: SemanticBoardColumn::Implement,
+            stage_label: Some("implement".into()),
+            attempt_no: 1,
+            parent_attempt_id: Some("att-leg-1".into()),
+            transition_reason: Some("gate_approved".into()),
+            node_id: Some(NodeId::local()),
+            persona_id: Some("careful-implementer".into()),
+            mux_handle: None,
+            last_event_offset: 0,
+            status: StageAttemptStatus::Queued,
+            verdict: None,
+            outcome_transition: None,
+            started_at_ms: 31,
+            ended_at_ms: None,
+        };
+        reopened
+            .consume_stage_gate_and_transition("run-leg", "gate-leg-1", Some(&next_impl), 31)
+            .expect("preserved M1a StageApproval gate must advance workflow cleanly after Migration 0004");
+        assert_eq!(
+            reopened.list_stage_attempts(Some("run-leg")).unwrap().len(),
+            2
+        );
+        assert!(reopened.list_gates(true).unwrap().is_empty());
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
@@ -3860,5 +3995,87 @@ mod tests {
             ..ev_entry
         };
         assert!(!store.record_external_event_if_new(&ev_dup).unwrap());
+
+        // P1 #13: Concurrent Change attempts (`att-ch1-impl-1` started BEFORE `att-ch2-impl-1`):
+        // completing `ch-1` MUST persist its status, verdict & outcome_transition even though `ch-2` is newer!
+        let c1_done = HarnessEvent::StageCompleted {
+            verdict: StageVerdict::Pass,
+            transition: Some("custom_review".into()),
+            summary: "ch-1 implemented".into(),
+            ts_ms: 250,
+        };
+        store
+            .ingest_stage_events_with_transition(
+                "run-atlas-checkout",
+                "att-ch1-impl-1",
+                0,
+                42,
+                &[c1_done],
+                Some(EventLifecycleTransition {
+                    attempt_status: StageAttemptStatus::Succeeded,
+                    verdict: Some(StageVerdict::Pass),
+                    outcome_transition: Some("custom_review".into()),
+                    ended_at_ms: Some(250),
+                    run_status: RunStatus::Running,
+                    updated_at_ms: 250,
+                }),
+            )
+            .unwrap();
+        let saved_c1 = store
+            .list_stage_attempts(Some("run-atlas-checkout"))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == "att-ch1-impl-1")
+            .unwrap();
+        assert_eq!(saved_c1.status, StageAttemptStatus::Succeeded);
+        assert_eq!(saved_c1.verdict, Some(StageVerdict::Pass));
+        assert_eq!(
+            saved_c1.outcome_transition.as_deref(),
+            Some("custom_review")
+        );
+
+        // P0 #1: mark_gate_delivered MUST reject coordinator-only HumanStageDecision gates!
+        store
+            .register_gate_request(&GateRecord {
+                id: "gate-hsd-1".into(),
+                run_id: "run-atlas-checkout".into(),
+                attempt_id: "att-plan-signoff-1".into(),
+                gate_type: GateType::HumanStageDecision,
+                status: GateStatus::Pending,
+                request: GatePayload::HumanStageDecision {
+                    stage_id: "plan_signoff".into(),
+                    stage_label: Some("Plan Sign-Off".into()),
+                    prompt: None,
+                    artifact_ids: vec![],
+                    transitions: vec!["approve".into(), "revise".into()],
+                    allow_plan_edit: true,
+                },
+                response: None,
+                created_at_ms: 260,
+                resolved_at_ms: None,
+            })
+            .unwrap();
+        store
+            .resolve_gate(
+                "gate-hsd-1",
+                &serde_json::json!({"transition": "approve"}),
+                265,
+            )
+            .unwrap();
+        assert!(matches!(
+            store.mark_gate_delivered("gate-hsd-1", 266),
+            Err(StoreError::GateConflict { .. })
+        ));
+
+        // P2 #2: Ownership collision on v2 upserts MUST return TransitionConflict!
+        let colliding_plan = Plan {
+            id: "plan-atlas-v1".into(),
+            run_id: "run-m2-ssh".into(), // different owner!
+            ..plan1
+        };
+        assert!(matches!(
+            store.upsert_plan(&colliding_plan),
+            Err(StoreError::TransitionConflict(_))
+        ));
     }
 }
