@@ -6,6 +6,7 @@ use crate::harness::{HarnessEvent, MuxHandle};
 use crate::memory::{
     FeedbackKind, FeedbackStatus, MemoryAwarenessEvent, MemoryDoc, MemoryProposalStatus,
 };
+use crate::persona::ResolvedPersona;
 use crate::workflow::{ArtifactRecord, WorkflowSpecV2};
 use crate::workspace::{NodeHealth, Project, Repository, RequirementWorkspace};
 
@@ -257,4 +258,18 @@ pub struct WorkflowCatalogResponse {
 pub struct MemoryAwarenessActionResponse {
     pub ok: bool,
     pub event: MemoryAwarenessEvent,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PersonaActionResponse {
+    pub ok: bool,
+    pub persona: ResolvedPersona,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct DeletePersonaResponse {
+    pub ok: bool,
+    pub id: String,
 }

@@ -1,4 +1,9 @@
-import type { FactorySnapshot, HarnessEvent, WorkflowSpecV2 } from './generated';
+import type {
+	FactorySnapshot,
+	HarnessEvent,
+	WorkflowSpecV2,
+	WorkflowStageSpecV2
+} from './generated';
 
 const BASE = 1_760_000_000_000;
 
@@ -1363,19 +1368,94 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 		],
 		personas: [
 			{
-				id: 'staff-explorer',
-				name: 'Staff Explorer',
-				role: 'Discover affected code paths, ADRs, and constraints',
-				system_instructions: 'Map boundaries and surface ambiguities via factory_ask.',
+				id: 'adversarial-reviewer',
+				name: 'Adversarial Reviewer',
+				role: 'Cross-model code review, Cross-Architecture check, and Living-Docs sync',
+				system_instructions:
+					'Verify declared topology rules (hard_blocker) and surface advisory design notes.',
+				models: [
+					{ provider: 'openai', id: 'gpt-6.3-astra', thinking: 'high' },
+					{ provider: 'anthropic', id: 'claude-opus-4-6', thinking: 'high' }
+				],
+				max_transient_errors_before_failover: 2,
+				stage_budget_cap_usd: 2.5,
+				skills: ['cross-arch-check', 'living-docs'],
+				extensions: ['factory-bridge.ts'],
+				mcp_allowlist: { servers: [] }
+			},
+			{
+				id: 'careful-implementer',
+				name: 'Careful Implementer',
+				role: 'Execute approved plans cleanly with targeted tests',
+				system_instructions:
+					'Keep diffs minimal, follow repo conventions, emit test evidence.',
+				models: [
+					{ provider: 'anthropic', id: 'claude-sonnet-4-6', thinking: 'high' },
+					{ provider: 'openai', id: 'gpt-6.3-astra', thinking: 'high' },
+					{ provider: 'google', id: 'gemini-2.5-pro', thinking: 'medium' }
+				],
+				max_transient_errors_before_failover: 2,
+				stage_budget_cap_usd: 4.5,
+				skills: ['rust-workspace', 'sveltekit-tailwind'],
+				extensions: ['factory-bridge.ts'],
+				mcp_allowlist: { servers: [] }
+			},
+			{
+				id: 'docs-curator',
+				name: 'Docs Curator',
+				role: 'Keep evergreen architecture docs, living glossaries, and repository runbooks synchronized with code changes',
+				system_instructions:
+					'Verify README, docs/architecture.md, and ADR links stay current without introducing drift.',
+				models: [
+					{ provider: 'anthropic', id: 'claude-sonnet-4-6', thinking: 'medium' },
+					{ provider: 'google', id: 'gemini-2.5-pro', thinking: 'medium' }
+				],
+				max_transient_errors_before_failover: 2,
+				stage_budget_cap_usd: 1.75,
+				skills: ['living-docs', 'architecture-check'],
+				extensions: ['factory-bridge.ts'],
+				mcp_allowlist: { servers: [] }
+			},
+			{
+				id: 'merge-verifier',
+				name: 'Merge Verifier',
+				role: 'Audit restack & conflict resolutions against SHA-256 pinned original, parent-merge, and resolved diffs',
+				system_instructions:
+					'Compare conflict-report.md, original.diff, parent-merge.diff, and resolved.diff; fail loudly on silently dropped logic.',
+				models: [
+					{ provider: 'openai', id: 'gpt-6.3-astra', thinking: 'high' },
+					{ provider: 'anthropic', id: 'claude-opus-4-6', thinking: 'high' }
+				],
+				max_transient_errors_before_failover: 2,
+				stage_budget_cap_usd: 2.25,
+				skills: ['conflict-audit', 'cross-arch-check'],
+				extensions: ['factory-bridge.ts'],
+				mcp_allowlist: { servers: [] }
+			},
+			{
+				id: 'release-operator',
+				name: 'Release Operator',
+				role: 'Prepare PR descriptions, verify clean branches, and emit pr-result.json',
+				system_instructions: 'Open clean PRs in topological merge order after human sign-off.',
 				models: [
 					{ provider: 'anthropic', id: 'claude-sonnet-4-6', thinking: 'medium' },
 					{ provider: 'openai', id: 'gpt-6.3-astra', thinking: 'medium' }
 				],
 				max_transient_errors_before_failover: 2,
 				stage_budget_cap_usd: 1.5,
-				skills: ['repo-discovery', 'adr-reader'],
+				skills: [],
 				extensions: ['factory-bridge.ts'],
-				mcp_allowlist: { servers: [] }
+				mcp_allowlist: {
+					servers: [
+						{
+							name: 'github-ro',
+							command: 'npx',
+							args: ['-y', '@factory/mcp-github-readonly'],
+							url: null,
+							env_passthrough: ['GITHUB_READONLY_TOKEN']
+						}
+					]
+				}
 			},
 			{
 				id: 'staff-architect',
@@ -1393,17 +1473,32 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				mcp_allowlist: { servers: [] }
 			},
 			{
-				id: 'adversarial-reviewer',
-				name: 'Adversarial Reviewer',
-				role: 'Cross-model code review, Cross-Architecture check, and Living-Docs sync',
-				system_instructions: 'Verify declared topology rules and surface advisory notes.',
+				id: 'staff-explorer',
+				name: 'Staff Explorer',
+				role: 'Discover affected code paths, ADRs, and constraints',
+				system_instructions: 'Map boundaries and surface ambiguities via factory_ask.',
 				models: [
-					{ provider: 'openai', id: 'gpt-6.3-astra', thinking: 'high' },
-					{ provider: 'anthropic', id: 'claude-opus-4-6', thinking: 'high' }
+					{ provider: 'anthropic', id: 'claude-sonnet-4-6', thinking: 'medium' },
+					{ provider: 'openai', id: 'gpt-6.3-astra', thinking: 'medium' }
 				],
 				max_transient_errors_before_failover: 2,
-				stage_budget_cap_usd: 2.5,
-				skills: ['cross-arch-check', 'living-docs'],
+				stage_budget_cap_usd: 1.5,
+				skills: ['repo-discovery', 'adr-reader'],
+				extensions: ['factory-bridge.ts'],
+				mcp_allowlist: { servers: [] }
+			},
+			{
+				id: 'test-verifier',
+				name: 'Test Verifier',
+				role: 'Run unit, integration, and regression test suites and emit test-report.json',
+				system_instructions: 'Verify all tests pass and backtrack cleanly on failures.',
+				models: [
+					{ provider: 'anthropic', id: 'claude-sonnet-4-6', thinking: 'medium' },
+					{ provider: 'openai', id: 'gpt-6.3-astra', thinking: 'medium' }
+				],
+				max_transient_errors_before_failover: 2,
+				stage_budget_cap_usd: 2.0,
+				skills: [],
 				extensions: ['factory-bridge.ts'],
 				mcp_allowlist: { servers: [] }
 			}
@@ -1430,6 +1525,61 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				body: 'Core crates must stay 100% vendor neutral; external enterprise plugins attach only via JSON-RPC stdio.',
 				content_sha256: '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824',
 				updated_at_ms: BASE + 2_000
+			},
+			{
+				id: 'mem-repo-atlas-api',
+				layer: 'repository',
+				source_kind: 'factory_repo',
+				scope_id: 'repo-atlas-api',
+				rel_path: 'repos/api/conventions.md',
+				title: 'Atlas API Build & Idempotency Quirks',
+				body: 'Checkout mutations require Idempotency-Key TTL of 24h backed by Postgres advisory locks.',
+				content_sha256: '486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7',
+				updated_at_ms: BASE + 3_000
+			},
+			{
+				id: 'mem-repo-factory-agents',
+				layer: 'repository',
+				source_kind: 'in_repo',
+				scope_id: 'repo-factory',
+				rel_path: 'AGENTS.md',
+				title: 'In-Repo AGENTS.md (Read-Only Source)',
+				body: 'Acyclic Cargo workspace layering: factory-domain -> base adapters -> factory-harness -> factory-engine -> daemon/tui.',
+				content_sha256: '9b74c9897bac770ffc029102a200c5de11111111111111111111111111111111',
+				updated_at_ms: BASE + 3_200
+			},
+			{
+				id: 'mem-workflow-refactor-stacked',
+				layer: 'workflow_type',
+				source_kind: 'factory_repo',
+				scope_id: 'refactor-stacked',
+				rel_path: 'workflows/refactor-stacked/playbook-notes.md',
+				title: 'Stacked Refactor Playbook Heuristics',
+				body: 'Always record parent_head_sha before squash-merge so git rebase --onto drops superseded parent commits cleanly.',
+				content_sha256: '5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8',
+				updated_at_ms: BASE + 3_500
+			},
+			{
+				id: 'mem-persona-merge-verifier',
+				layer: 'persona',
+				source_kind: 'factory_repo',
+				scope_id: 'merge-verifier',
+				rel_path: 'personas/merge-verifier/heuristics.md',
+				title: 'Merge Verifier Conflict-Audit Checklist',
+				body: 'Verify exported TypeScript symbols and retry backoff jitter survive rebase conflict resolution without silent truncation.',
+				content_sha256: '6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b',
+				updated_at_ms: BASE + 3_800
+			},
+			{
+				id: 'mem-task-atlas-stacked',
+				layer: 'task',
+				source_kind: 'factory_repo',
+				scope_id: 'req-atlas-stacked-v2',
+				rel_path: 'tasks/req-atlas-stacked-v2/initiative-notes.md',
+				title: 'Gateway v2 Initiative Shared Scratchpad',
+				body: 'Plan v2 split SDK & Web into independent stacked PRs while freezing merged API PR #101.',
+				content_sha256: 'd4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35',
+				updated_at_ms: BASE + 4_100
 			}
 		],
 		memory_proposals: [
@@ -1446,7 +1596,58 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				created_at_ms: BASE + 47_400
 			}
 		],
-		memory_awareness_events: [],
+		memory_awareness_events: [
+			{
+				id: 'aware-mv-01',
+				operation_id: 'op-aware-mv-01',
+				revert_operation_id: null,
+				proposal_id: 'prop-mv-01',
+				run_id: 'run-atlas-stacked-v2',
+				change_id: 'ch-gw-v2-sdk',
+				persona_id: 'merge-verifier',
+				target_layer: 'persona',
+				scope_id: 'merge-verifier',
+				rel_path: 'personas/merge-verifier/heuristics.md',
+				before_file_sha256: 'aaaaaaaa11111111aaaaaaaa11111111aaaaaaaa11111111aaaaaaaa11111111',
+				after_file_sha256: '6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b',
+				revert_expected_file_sha256: null,
+				promoted_block_sha256: 'ef2d127de37b942baad06145e54b0c619a1f22327b2ebbcfbec78f5564afe39d',
+				edited_block_sha256: null,
+				commit_sha: 'c4f81a9e2b7d',
+				revert_commit_sha: null,
+				diff_markdown:
+					'+ ## Squash-Merge Rebase Symbol Check\n+ Always diff exported SDK type declarations before signing off on restack resolutions.',
+				status: 'indexed',
+				created_at_ms: BASE + 53_100,
+				acknowledged_at_ms: null,
+				reverted_at_ms: null
+			},
+			{
+				id: 'aware-wf-02',
+				operation_id: 'op-aware-wf-02',
+				revert_operation_id: null,
+				proposal_id: 'prop-wf-02',
+				run_id: 'run-atlas-stacked-v2',
+				change_id: null,
+				persona_id: 'staff-architect',
+				target_layer: 'workflow_type',
+				scope_id: 'refactor-stacked',
+				rel_path: 'workflows/refactor-stacked/playbook-notes.md',
+				before_file_sha256: 'bbbbbbbb22222222bbbbbbbb22222222bbbbbbbb22222222bbbbbbbb22222222',
+				after_file_sha256: '5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8',
+				revert_expected_file_sha256: null,
+				promoted_block_sha256: '7902699be42c8a8e46fbbb4501726517e86b22c56a189f7625a6da49081b2451',
+				edited_block_sha256: null,
+				commit_sha: '8a21d04f7c33',
+				revert_commit_sha: null,
+				diff_markdown:
+					'+ ## Freeze Merged Prefix on Replan\n+ Carry merged parent Changes forward verbatim when superseding Plan v1 -> v2.',
+				status: 'indexed',
+				created_at_ms: BASE + 42_500,
+				acknowledged_at_ms: BASE + 44_000,
+				reverted_at_ms: null
+			}
+		],
 		plugins: [
 			{
 				id: 'core-transport-local',
@@ -1565,6 +1766,110 @@ export const STATIC_DEMO_ARTIFACTS: Record<string, string> = {
 		'# Review Summary (`ch-03-gateway-web`)\n\n- Stacked cleanly on `factory/gw-ch02-sdk-d4e5f6` (PR #102).\n- Playwright checkout happy path and accessible fallback banner verified.\n- Cross-Architecture check: `PASS` (zero boundary violations).\n'
 };
 
+function demoStage(
+	partial: Pick<WorkflowStageSpecV2, 'id' | 'kind' | 'board_column'> &
+		Partial<WorkflowStageSpecV2>
+): WorkflowStageSpecV2 {
+	return {
+		label: null,
+		persona: null,
+		prompt: null,
+		max_retries: null,
+		max_cycles: null,
+		interactive_tools: [],
+		checks: [],
+		outputs: [],
+		artifact_inputs: [],
+		review_artifacts: [],
+		allow_plan_edit: false,
+		require_human_confirm: false,
+		memory: null,
+		sensor: null,
+		source: null,
+		execution: null,
+		stages: [],
+		transitions: {},
+		...partial
+	};
+}
+
+const DEMO_CHANGE_LOOP_STAGES = (stacked: boolean): WorkflowStageSpecV2[] => [
+	demoStage({
+		id: 'implement',
+		label: stacked ? 'Implement Stacked Change' : 'Implement Change',
+		kind: 'harness',
+		board_column: 'implement',
+		persona: 'careful-implementer',
+		max_retries: 3,
+		transitions: { pass: 'test_review' }
+	}),
+	demoStage({
+		id: 'test_review',
+		label: stacked ? 'Verify & Strict Cross-Arch' : 'Test, Review & Arch Check',
+		kind: 'harness',
+		board_column: 'verify',
+		persona: 'adversarial-reviewer',
+		max_retries: 3,
+		checks: ['cross_arch', 'living_docs'],
+		transitions: { pass: 'pr_signoff', backtrack_implement: 'implement' }
+	}),
+	demoStage({
+		id: 'pr_signoff',
+		label: 'Pre-PR Sign-Off',
+		kind: 'human',
+		board_column: 'pr_and_merge',
+		max_cycles: 3,
+		transitions: { approve: 'push_pr', revise: 'implement' }
+	}),
+	demoStage({
+		id: 'push_pr',
+		label: stacked ? 'Push Stacked PR' : 'Push & Open/Update PR',
+		kind: 'harness',
+		board_column: 'pr_and_merge',
+		persona: 'release-operator',
+		max_retries: 2,
+		transitions: { pass: 'pr_review_wait' }
+	}),
+	demoStage({
+		id: 'pr_review_wait',
+		label: 'PR Awaiting Review',
+		kind: 'wait',
+		board_column: 'pr_and_merge',
+		transitions: {
+			approved_and_green: 'merge',
+			changes_requested: 'implement',
+			merged_externally: '$change_done'
+		}
+	}),
+	demoStage({
+		id: 'merge',
+		label: stacked ? 'Merge Eligible PR' : 'Automated Merge',
+		kind: 'harness',
+		board_column: 'pr_and_merge',
+		persona: 'release-operator',
+		require_human_confirm: true,
+		transitions: { pass: '$change_done' }
+	}),
+	demoStage({
+		id: 'conflict_resolve',
+		label: stacked ? 'Resolve Restack Conflict' : 'Resolve Rebase Conflict',
+		kind: 'harness',
+		board_column: 'implement',
+		persona: 'careful-implementer',
+		max_retries: 2,
+		transitions: { pass: 'merge_verify' }
+	}),
+	demoStage({
+		id: 'merge_verify',
+		label: 'Verify Conflict Resolution',
+		kind: 'harness',
+		board_column: 'verify',
+		persona: 'merge-verifier',
+		max_retries: 2,
+		transitions: { pass: 'test_review', fail: 'conflict_resolve' }
+	})
+];
+
 export const STATIC_DEMO_WORKFLOWS: WorkflowSpecV2[] = [
 	{
 		id: 'feature-sdlc-v2',
@@ -1593,7 +1898,70 @@ export const STATIC_DEMO_WORKFLOWS: WorkflowSpecV2[] = [
 		},
 		memory_defaults: { task_max_bytes: 24576 },
 		task_memory: { initiative: [], change: [] },
-		stages: []
+		stages: [
+			demoStage({
+				id: 'enqueue',
+				label: 'Triage & Enqueue',
+				kind: 'human',
+				board_column: 'intake',
+				transitions: { start: 'discover' }
+			}),
+			demoStage({
+				id: 'discover',
+				label: 'Codebase Discovery',
+				kind: 'harness',
+				board_column: 'discover',
+				persona: 'staff-explorer',
+				max_retries: 2,
+				transitions: { pass: 'discuss' }
+			}),
+			demoStage({
+				id: 'discuss',
+				label: 'Architecture Discussion',
+				kind: 'harness',
+				board_column: 'discover',
+				persona: 'staff-architect',
+				max_retries: 2,
+				transitions: { pass: 'plan' }
+			}),
+			demoStage({
+				id: 'plan',
+				label: 'Multi-Change Planning',
+				kind: 'harness',
+				board_column: 'plan',
+				persona: 'staff-architect',
+				max_retries: 3,
+				transitions: { pass: 'plan_signoff' }
+			}),
+			demoStage({
+				id: 'plan_signoff',
+				label: 'Plan Sign-Off',
+				kind: 'human',
+				board_column: 'plan',
+				allow_plan_edit: true,
+				max_cycles: 3,
+				transitions: { approve: 'execute_changes', revise: 'plan' }
+			}),
+			demoStage({
+				id: 'execute_changes',
+				label: 'Change Delivery Loop',
+				kind: 'change_loop',
+				board_column: 'implement',
+				source: 'plan.yaml#changes',
+				execution: 'sequential',
+				stages: DEMO_CHANGE_LOOP_STAGES(false),
+				transitions: { all_merged: 'doc' }
+			}),
+			demoStage({
+				id: 'doc',
+				label: 'Closing Docs & Memory',
+				kind: 'harness',
+				board_column: 'done',
+				persona: 'docs-curator',
+				max_retries: 2,
+				transitions: { pass: '$completed' }
+			})
+		]
 	},
 	{
 		id: 'refactor-stacked-v2',
@@ -1622,7 +1990,54 @@ export const STATIC_DEMO_WORKFLOWS: WorkflowSpecV2[] = [
 		},
 		memory_defaults: { task_max_bytes: 24576 },
 		task_memory: { initiative: [], change: [] },
-		stages: []
+		stages: [
+			demoStage({
+				id: 'discover',
+				label: 'Refactor Discovery',
+				kind: 'harness',
+				board_column: 'discover',
+				persona: 'staff-explorer',
+				max_retries: 2,
+				transitions: { pass: 'plan' }
+			}),
+			demoStage({
+				id: 'plan',
+				label: 'Stacked Refactor Plan',
+				kind: 'harness',
+				board_column: 'plan',
+				persona: 'staff-architect',
+				max_retries: 3,
+				transitions: { pass: 'plan_signoff' }
+			}),
+			demoStage({
+				id: 'plan_signoff',
+				label: 'Plan Sign-Off',
+				kind: 'human',
+				board_column: 'plan',
+				allow_plan_edit: true,
+				max_cycles: 3,
+				transitions: { approve: 'execute_changes', revise: 'plan' }
+			}),
+			demoStage({
+				id: 'execute_changes',
+				label: 'Stacked Changes',
+				kind: 'change_loop',
+				board_column: 'implement',
+				source: 'plan.yaml#changes',
+				execution: 'sequential',
+				stages: DEMO_CHANGE_LOOP_STAGES(true),
+				transitions: { all_merged: 'doc' }
+			}),
+			demoStage({
+				id: 'doc',
+				label: 'Closing Docs & Memory',
+				kind: 'harness',
+				board_column: 'done',
+				persona: 'docs-curator',
+				max_retries: 2,
+				transitions: { pass: '$completed' }
+			})
+		]
 	},
 	{
 		id: 'bugfix-fast-v2',
@@ -1650,7 +2065,59 @@ export const STATIC_DEMO_WORKFLOWS: WorkflowSpecV2[] = [
 		},
 		memory_defaults: { task_max_bytes: 24576 },
 		task_memory: { initiative: [], change: [] },
-		stages: []
+		stages: [
+			demoStage({
+				id: 'reproduce',
+				label: 'Reproduce Bug',
+				kind: 'harness',
+				board_column: 'discover',
+				persona: 'staff-explorer',
+				max_retries: 2,
+				transitions: { pass: 'implement' }
+			}),
+			demoStage({
+				id: 'implement',
+				label: 'Fix & Regression Test',
+				kind: 'harness',
+				board_column: 'implement',
+				persona: 'careful-implementer',
+				max_retries: 3,
+				transitions: { pass: 'test_review' }
+			}),
+			demoStage({
+				id: 'test_review',
+				label: 'Verify Fix',
+				kind: 'harness',
+				board_column: 'verify',
+				persona: 'adversarial-reviewer',
+				max_retries: 2,
+				transitions: { pass: 'push_pr', backtrack_implement: 'implement' }
+			}),
+			demoStage({
+				id: 'push_pr',
+				label: 'Push & Open PR',
+				kind: 'harness',
+				board_column: 'pr_and_merge',
+				persona: 'release-operator',
+				transitions: { pass: 'pr_review_wait' }
+			}),
+			demoStage({
+				id: 'pr_review_wait',
+				label: 'PR Awaiting Review',
+				kind: 'wait',
+				board_column: 'pr_and_merge',
+				transitions: { approved_and_green: 'merge', changes_requested: 'implement' }
+			}),
+			demoStage({
+				id: 'merge',
+				label: 'Merge PR',
+				kind: 'harness',
+				board_column: 'pr_and_merge',
+				persona: 'release-operator',
+				require_human_confirm: true,
+				transitions: { pass: '$completed' }
+			})
+		]
 	},
 	{
 		id: 'research-spike-v2',
@@ -1678,7 +2145,39 @@ export const STATIC_DEMO_WORKFLOWS: WorkflowSpecV2[] = [
 		},
 		memory_defaults: { task_max_bytes: 24576 },
 		task_memory: { initiative: [], change: [] },
-		stages: []
+		stages: [
+			demoStage({
+				id: 'discover',
+				label: 'Explore & Prototype',
+				kind: 'harness',
+				board_column: 'discover',
+				persona: 'staff-explorer',
+				transitions: { pass: 'discuss' }
+			}),
+			demoStage({
+				id: 'discuss',
+				label: 'Interactive Briefing & Grill',
+				kind: 'harness',
+				board_column: 'discover',
+				persona: 'staff-architect',
+				transitions: { pass: 'brief_signoff' }
+			}),
+			demoStage({
+				id: 'brief_signoff',
+				label: 'Spike Sign-Off',
+				kind: 'human',
+				board_column: 'plan',
+				transitions: { approve: 'doc', revise: 'discuss' }
+			}),
+			demoStage({
+				id: 'doc',
+				label: 'Distill ADR & Memory',
+				kind: 'harness',
+				board_column: 'done',
+				persona: 'docs-curator',
+				transitions: { pass: '$completed' }
+			})
+		]
 	},
 	{
 		id: 'doc-sync-v2',
@@ -1706,6 +2205,45 @@ export const STATIC_DEMO_WORKFLOWS: WorkflowSpecV2[] = [
 		},
 		memory_defaults: { task_max_bytes: 24576 },
 		task_memory: { initiative: [], change: [] },
-		stages: []
+		stages: [
+			demoStage({
+				id: 'discover',
+				label: 'Audit Stale Docs',
+				kind: 'harness',
+				board_column: 'discover',
+				persona: 'staff-explorer',
+				transitions: { pass: 'doc' }
+			}),
+			demoStage({
+				id: 'doc',
+				label: 'Draft Documentation Updates',
+				kind: 'harness',
+				board_column: 'implement',
+				persona: 'docs-curator',
+				transitions: { pass: 'pr_signoff' }
+			}),
+			demoStage({
+				id: 'pr_signoff',
+				label: 'Docs Sign-Off',
+				kind: 'human',
+				board_column: 'pr_and_merge',
+				transitions: { approve: 'push_pr', revise: 'doc' }
+			}),
+			demoStage({
+				id: 'push_pr',
+				label: 'Open Docs PR',
+				kind: 'harness',
+				board_column: 'pr_and_merge',
+				persona: 'release-operator',
+				transitions: { pass: 'pr_review_wait' }
+			}),
+			demoStage({
+				id: 'pr_review_wait',
+				label: 'Docs PR Awaiting Review',
+				kind: 'wait',
+				board_column: 'pr_and_merge',
+				transitions: { approved_and_green: '$completed', changes_requested: 'doc' }
+			})
+		]
 	}
 ];

@@ -18,6 +18,7 @@ import type {
 	JsonValue,
 	LaunchStageRequest,
 	MemoryDoc,
+	ResolvedPersona,
 	StartRequirementRequest,
 	SteerMode,
 	WorkflowSpecV2
@@ -645,6 +646,163 @@ export class FactoryMissionStore {
 			if (gen !== this.modeGeneration) return false;
 			this.showNotice('error', 'Failed to reject memory proposal', String(err));
 			return false;
+		}
+	}
+
+	async acknowledgeMemoryAwareness(eventId: string): Promise<boolean> {
+		if (this.staticMode) {
+			const ev = this.snapshot.memory_awareness_events.find((e) => e.id === eventId);
+			if (!ev) return false;
+			if (ev.status !== 'indexed') {
+				this.showNotice('warn', `Cannot acknowledge awareness event in status ${ev.status} (Demo)`);
+				return false;
+			}
+			ev.acknowledged_at_ms = Date.now();
+			this.showNotice('success', `Acknowledged memory update ${ev.rel_path} (Demo)`);
+			return true;
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			await factoryApi.acknowledgeMemoryAwareness(eventId, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return false;
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return false;
+			this.showNotice('success', `Acknowledged awareness event ${eventId}`);
+			return true;
+		} catch (err) {
+			if (gen !== this.modeGeneration) return false;
+			this.showNotice('error', 'Failed to acknowledge awareness event', String(err));
+			return false;
+		}
+	}
+
+	async revertMemoryAwareness(eventId: string): Promise<boolean> {
+		if (this.staticMode) {
+			const ev = this.snapshot.memory_awareness_events.find((e) => e.id === eventId);
+			if (!ev) return false;
+			if (ev.status !== 'indexed') {
+				this.showNotice('warn', `Cannot revert awareness event in status ${ev.status} (Demo)`);
+				return false;
+			}
+			ev.status = 'reverted';
+			ev.reverted_at_ms = Date.now();
+			ev.revert_commit_sha = 'rev0demo1234';
+			this.showNotice('info', `Reverted memory update ${ev.rel_path} (Demo)`);
+			return true;
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			await factoryApi.revertMemoryAwareness(eventId, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return false;
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return false;
+			this.showNotice('info', `Reverted awareness event ${eventId}`);
+			return true;
+		} catch (err) {
+			if (gen !== this.modeGeneration) return false;
+			this.showNotice('error', 'Failed to revert awareness event', String(err));
+			return false;
+		}
+	}
+
+	async createPersona(persona: ResolvedPersona): Promise<{ ok: boolean; error?: string }> {
+		if (this.staticMode) {
+			if (this.snapshot.personas.some((p) => p.id === persona.id)) {
+				const error = `persona \`${persona.id}\` already exists`;
+				this.showNotice('error', 'Create persona failed', error);
+				return { ok: false, error };
+			}
+			this.snapshot.personas = [...this.snapshot.personas, structuredClone(persona)].sort((a, b) =>
+				a.id.localeCompare(b.id)
+			);
+			this.showNotice('success', `Created persona ${persona.name} (Demo)`);
+			return { ok: true };
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			await factoryApi.createPersona(persona, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return { ok: false };
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return { ok: false };
+			this.showNotice('success', `Created persona ${persona.name}`);
+			return { ok: true };
+		} catch (err) {
+			if (gen !== this.modeGeneration) return { ok: false };
+			const error = err instanceof Error ? err.message : String(err);
+			this.showNotice('error', 'Failed to create persona', error);
+			return { ok: false, error };
+		}
+	}
+
+	async updatePersona(
+		personaId: string,
+		persona: ResolvedPersona
+	): Promise<{ ok: boolean; error?: string }> {
+		if (this.staticMode) {
+			const idx = this.snapshot.personas.findIndex((p) => p.id === personaId);
+			if (idx === -1) {
+				const error = `persona \`${personaId}\` not found`;
+				this.showNotice('error', 'Update persona failed', error);
+				return { ok: false, error };
+			}
+			const next = [...this.snapshot.personas];
+			next[idx] = structuredClone(persona);
+			this.snapshot.personas = next;
+			this.showNotice('success', `Updated persona ${persona.name} (Demo)`);
+			return { ok: true };
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			await factoryApi.updatePersona(personaId, persona, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return { ok: false };
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return { ok: false };
+			this.showNotice('success', `Updated persona ${persona.name}`);
+			return { ok: true };
+		} catch (err) {
+			if (gen !== this.modeGeneration) return { ok: false };
+			const error = err instanceof Error ? err.message : String(err);
+			this.showNotice('error', 'Failed to update persona', error);
+			return { ok: false, error };
+		}
+	}
+
+	async deletePersona(personaId: string): Promise<{ ok: boolean; error?: string }> {
+		if (this.staticMode) {
+			const refs = this.snapshot.stage_attempts.filter((a) => a.persona_id === personaId).length;
+			if (refs > 0) {
+				const error = `persona \`${personaId}\` is referenced by ${refs} stage attempt(s) and cannot be deleted`;
+				this.showNotice('warn', 'Cannot delete active persona', error);
+				return { ok: false, error };
+			}
+			const before = this.snapshot.personas.length;
+			this.snapshot.personas = this.snapshot.personas.filter((p) => p.id !== personaId);
+			if (this.snapshot.personas.length === before) {
+				const error = `persona \`${personaId}\` not found`;
+				this.showNotice('error', 'Delete persona failed', error);
+				return { ok: false, error };
+			}
+			this.showNotice('info', `Deleted persona ${personaId} (Demo)`);
+			return { ok: true };
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			await factoryApi.deletePersona(personaId, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return { ok: false };
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return { ok: false };
+			this.showNotice('info', `Deleted persona ${personaId}`);
+			return { ok: true };
+		} catch (err) {
+			if (gen !== this.modeGeneration) return { ok: false };
+			const error = err instanceof Error ? err.message : String(err);
+			this.showNotice('error', 'Failed to delete persona', error);
+			return { ok: false, error };
 		}
 	}
 }

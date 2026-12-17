@@ -9907,4 +9907,228 @@ if (req.method === 'pr.poll') {{
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn m1b_persona_crud_validation_conflict_and_in_use_guards() {
+        let store = FactoryStore::open_in_memory().unwrap();
+        factory_store::demo::seed_demo(&store).unwrap();
+        let state = AppState::new(
+            store,
+            Arc::new(LocalTransport::new(NodeId::local())),
+            Arc::new(FakeMux::new()),
+            Arc::new(PiHarnessAdapter::new()),
+            std::env::temp_dir().join("factory-persona-crud-test"),
+            true,
+        );
+        let app = routes::api_router(state);
+
+        // 1. Seeded demo includes merge-verifier, docs-curator, all 6 memory dims, and 2 awareness events
+        let snap_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/state")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(snap_resp.status(), StatusCode::OK);
+        let snap: FactorySnapshot = serde_json::from_slice(
+            &axum::body::to_bytes(snap_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(snap.personas.iter().any(|p| p.id == "merge-verifier"));
+        assert!(snap.personas.iter().any(|p| p.id == "docs-curator"));
+        assert_eq!(snap.memory_awareness_events.len(), 2);
+        assert!(
+            snap.memory_docs
+                .iter()
+                .any(|d| d.source_kind == MemorySourceKind::InRepo)
+        );
+
+        // 2. POST /api/personas creates a new custom persona
+        let custom = ResolvedPersona {
+            id: "security-auditor".into(),
+            name: "Security Auditor".into(),
+            role: "Audit auth boundaries and SSRF guards".into(),
+            system_instructions: "Verify zero inbound network assumptions.".into(),
+            models: vec![ModelSpec {
+                provider: "openai".into(),
+                id: "gpt-6.3-astra".into(),
+                thinking: ThinkingLevel::High,
+            }],
+            max_transient_errors_before_failover: 2,
+            stage_budget_cap_usd: Some(3.25),
+            skills: vec!["threat-model".into()],
+            extensions: vec!["factory-bridge.ts".into()],
+            mcp_allowlist: McpAllowlist {
+                servers: vec![McpServerSpec {
+                    name: "sec-ro".into(),
+                    command: None,
+                    args: vec![],
+                    url: Some("https://mcp.internal.local/sec".into()),
+                    env_passthrough: vec!["SEC_AUDIT_TOKEN".into()],
+                }],
+            },
+        };
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/personas")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&custom).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::OK);
+        let created: PersonaActionResponse = serde_json::from_slice(
+            &axum::body::to_bytes(create_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(created.ok);
+        assert_eq!(created.persona.id, "security-auditor");
+
+        // 3. Duplicate POST returns 409 Conflict
+        let dup_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/personas")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&custom).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup_resp.status(), StatusCode::CONFLICT);
+
+        // 4. Invalid skill path traversal rejected with 400 Bad Request
+        let mut bad_skill = custom.clone();
+        bad_skill.id = "bad-skill-persona".into();
+        bad_skill.skills = vec!["../escape".into()];
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/personas")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&bad_skill).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 5. PUT /api/personas/{id} updates existing persona; mismatched id returns 400; unknown returns 404
+        let mut updated_payload = custom.clone();
+        updated_payload.stage_budget_cap_usd = Some(4.00);
+        let put_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/personas/security-auditor")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&updated_payload).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_resp.status(), StatusCode::OK);
+        let put_body: PersonaActionResponse = serde_json::from_slice(
+            &axum::body::to_bytes(put_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(put_body.persona.stage_budget_cap_usd, Some(4.00));
+
+        let mismatch_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/personas/other-id")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&updated_payload).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mismatch_resp.status(), StatusCode::BAD_REQUEST);
+
+        let mut missing_payload = custom.clone();
+        missing_payload.id = "does-not-exist".into();
+        let not_found_put = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/personas/does-not-exist")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&missing_payload).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(not_found_put.status(), StatusCode::NOT_FOUND);
+
+        // 6. DELETE referenced persona (`merge-verifier`, used by att-gw-sdk-mv-1) returns 409 Conflict
+        let in_use_del = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/personas/merge-verifier")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(in_use_del.status(), StatusCode::CONFLICT);
+
+        // 7. DELETE unreferenced custom persona succeeds; second DELETE returns 404 Not Found
+        let del_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/personas/security-auditor")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_ok.status(), StatusCode::OK);
+        let del_body: DeletePersonaResponse = serde_json::from_slice(
+            &axum::body::to_bytes(del_ok.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(del_body.id, "security-auditor");
+
+        let del_again = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/personas/security-auditor")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_again.status(), StatusCode::NOT_FOUND);
+    }
 }

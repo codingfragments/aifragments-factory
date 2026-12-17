@@ -23,6 +23,14 @@ pub struct EventLifecycleTransition {
     pub updated_at_ms: i64,
 }
 
+/// Result of attempting to delete a persona atomically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PersonaDeleteOutcome {
+    Deleted,
+    NotFound,
+    InUse { attempt_count: usize },
+}
+
 struct MigrationSpec {
     version: i64,
     sql: &'static str,
@@ -423,6 +431,68 @@ impl FactoryStore {
             params![persona.id, persona.name, persona.role, persona_json],
         )?;
         Ok(())
+    }
+
+    /// Atomically insert a new persona, returning `Ok(false)` if a persona with the same id already exists.
+    pub fn insert_persona_if_absent(&self, persona: &ResolvedPersona) -> StoreResult<bool> {
+        let persona_json = serde_json::to_string(persona)?;
+        let rows = self.conn.execute(
+            "INSERT OR IGNORE INTO personas (id, name, role, persona_json)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![persona.id, persona.name, persona.role, persona_json],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Atomically update an existing persona, returning `Ok(false)` if no row matches `persona.id`.
+    pub fn update_persona_if_exists(&self, persona: &ResolvedPersona) -> StoreResult<bool> {
+        let persona_json = serde_json::to_string(persona)?;
+        let rows = self.conn.execute(
+            "UPDATE personas SET name = ?2, role = ?3, persona_json = ?4 WHERE id = ?1",
+            params![persona.id, persona.name, persona.role, persona_json],
+        )?;
+        Ok(rows > 0)
+    }
+
+    pub fn get_persona(&self, id: &str) -> StoreResult<Option<ResolvedPersona>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT persona_json FROM personas WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.map(|r| serde_json::from_str(&r).map_err(StoreError::from))
+            .transpose()
+    }
+
+    /// Atomically delete a persona only if it exists and is not referenced by any `stage_attempts`.
+    pub fn delete_persona_if_unreferenced(&self, id: &str) -> StoreResult<PersonaDeleteOutcome> {
+        let tx = self.begin_tx(TransactionBehavior::Immediate)?;
+        let exists: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM personas WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )?;
+        if exists == 0 {
+            tx.commit()?;
+            return Ok(PersonaDeleteOutcome::NotFound);
+        }
+        let attempt_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM stage_attempts WHERE persona_id = ?1",
+            params![id],
+            |row| row.get(0),
+        )?;
+        if attempt_count > 0 {
+            tx.commit()?;
+            return Ok(PersonaDeleteOutcome::InUse {
+                attempt_count: usize::try_from(attempt_count).unwrap_or(usize::MAX),
+            });
+        }
+        tx.execute("DELETE FROM personas WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(PersonaDeleteOutcome::Deleted)
     }
 
     pub fn list_personas(&self) -> StoreResult<Vec<ResolvedPersona>> {

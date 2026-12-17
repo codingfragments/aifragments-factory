@@ -432,4 +432,79 @@ describe('FactoryMissionStore mode isolation, SSE reconnect resync & static gate
 		expect(store.connected).toBe(true);
 		expect(store.workflowsLoaded).toBe(true);
 	});
+
+	it('M1b PR 2: supports Persona CRUD and Awareness acknowledge/revert in Static Demo Mode', async () => {
+		const store = new FactoryMissionStore();
+		store.enableStaticDemoMode();
+
+		const initialCount = store.snapshot.personas.length;
+		const created = await store.createPersona({
+			id: 'sec-auditor',
+			name: 'Security Auditor',
+			role: 'Audit auth boundaries',
+			system_instructions: 'Check zero-inbound boundaries.',
+			models: [{ provider: 'openai', id: 'gpt-6.3-astra', thinking: 'high' }],
+			max_transient_errors_before_failover: 2,
+			stage_budget_cap_usd: 3.0,
+			skills: ['threat-model'],
+			extensions: ['factory-bridge.ts'],
+			mcp_allowlist: { servers: [] }
+		});
+		expect(created.ok).toBe(true);
+		expect(store.snapshot.personas).toHaveLength(initialCount + 1);
+
+		const dup = await store.createPersona({
+			id: 'sec-auditor',
+			name: 'Duplicate',
+			role: 'Dup',
+			system_instructions: '',
+			models: [{ provider: 'openai', id: 'gpt-6.3-astra', thinking: 'medium' }],
+			max_transient_errors_before_failover: 2,
+			stage_budget_cap_usd: null,
+			skills: [],
+			extensions: [],
+			mcp_allowlist: { servers: [] }
+		});
+		expect(dup.ok).toBe(false);
+
+		const updated = await store.updatePersona('sec-auditor', {
+			id: 'sec-auditor',
+			name: 'Principal Security Auditor',
+			role: 'Audit auth boundaries',
+			system_instructions: 'Check zero-inbound boundaries.',
+			models: [{ provider: 'openai', id: 'gpt-6.3-astra', thinking: 'high' }],
+			max_transient_errors_before_failover: 3,
+			stage_budget_cap_usd: 4.5,
+			skills: ['threat-model'],
+			extensions: ['factory-bridge.ts'],
+			mcp_allowlist: { servers: [] }
+		});
+		expect(updated.ok).toBe(true);
+		expect(store.snapshot.personas.find((p) => p.id === 'sec-auditor')?.name).toBe(
+			'Principal Security Auditor'
+		);
+
+		// Deleting a referenced persona (`merge-verifier`) must be blocked
+		const blocked = await store.deletePersona('merge-verifier');
+		expect(blocked.ok).toBe(false);
+
+		// Deleting unreferenced custom persona succeeds
+		const deleted = await store.deletePersona('sec-auditor');
+		expect(deleted.ok).toBe(true);
+		expect(store.snapshot.personas).toHaveLength(initialCount);
+
+		// Awareness feed acknowledge & revert
+		expect(
+			store.snapshot.memory_awareness_events.find((e) => e.id === 'aware-mv-01')?.acknowledged_at_ms
+		).toBeNull();
+		expect(await store.acknowledgeMemoryAwareness('aware-mv-01')).toBe(true);
+		expect(
+			store.snapshot.memory_awareness_events.find((e) => e.id === 'aware-mv-01')?.acknowledged_at_ms
+		).not.toBeNull();
+
+		expect(await store.revertMemoryAwareness('aware-mv-01')).toBe(true);
+		const reverted = store.snapshot.memory_awareness_events.find((e) => e.id === 'aware-mv-01')!;
+		expect(reverted.status).toBe('reverted');
+		expect(reverted.revert_commit_sha).toBeTruthy();
+	});
 });

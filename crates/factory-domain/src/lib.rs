@@ -560,6 +560,8 @@ mod tests {
             .expect("export MemoryProposalDecisionResponse");
         MemorySearchQuery::export_all_to(&out_dir).expect("export MemorySearchQuery");
         MemorySearchResponse::export_all_to(&out_dir).expect("export MemorySearchResponse");
+        PersonaActionResponse::export_all_to(&out_dir).expect("export PersonaActionResponse");
+        DeletePersonaResponse::export_all_to(&out_dir).expect("export DeletePersonaResponse");
 
         let mut stems = vec![
             "ArchCheckReport",
@@ -589,6 +591,7 @@ mod tests {
             "CreateProjectResponse",
             "CreateRepositoryInput",
             "DaemonSseEvent",
+            "DeletePersonaResponse",
             "DeliveryConfig",
             "ExternalEvent",
             "ExternalEventLedgerEntry",
@@ -686,6 +689,7 @@ mod tests {
             "UpdateFeedbackStatusRequest",
             "UpdateFeedbackStatusResponse",
             "WorkflowCatalogResponse",
+            "PersonaActionResponse",
             "WorkflowSpec",
             "WorkflowSpecV2",
             "WorkflowStageSpec",
