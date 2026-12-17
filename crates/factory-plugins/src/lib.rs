@@ -228,55 +228,59 @@ impl JsonRpcStdioPrPlugin {
 
         let plugin_id = self.plugin_id.clone();
 
-        // P1 #10: Stdin delivery, concurrent stdout/stderr draining, immediate overflow detection,
-        // and process wait ALL run inside ONE unified timeout!
+        // P1 #10 & P1 #6: Stdin delivery, concurrent stdout/stderr draining, immediate short-circuit
+        // kill on stdout overflow (never waiting for peer pipes to close), and process reap ALL run
+        // inside ONE unified timeout!
         let run_fut = async {
-            let write_stdin = async move {
+            let write_task = tokio::spawn(async move {
                 let _ = stdin.write_all(&payload).await;
                 let _ = stdin.shutdown().await;
-            };
+            });
 
-            let read_stdout = async {
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 8192];
-                loop {
-                    let n = stdout.read(&mut chunk).await?;
-                    if n == 0 {
-                        return Ok::<_, PluginError>((buf, false));
-                    }
-                    if buf.len().saturating_add(n) > MAX_PLUGIN_RESPONSE_BYTES {
-                        return Ok((buf, true));
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                }
-            };
-
-            let read_stderr = async {
+            let stderr_task = tokio::spawn(async move {
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 4096];
                 loop {
-                    let n = stderr.read(&mut chunk).await?;
-                    if n == 0 {
-                        break;
-                    }
-                    let cap = 64 * 1024usize.saturating_sub(buf.len());
-                    if cap > 0 {
-                        buf.extend_from_slice(&chunk[..n.min(cap)]);
+                    match stderr.read(&mut chunk).await {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let cap = 64 * 1024usize.saturating_sub(buf.len());
+                            if cap > 0 {
+                                buf.extend_from_slice(&chunk[..n.min(cap)]);
+                            }
+                        }
+                        Err(e) => return Err(e),
                     }
                 }
                 Ok::<_, std::io::Error>(buf)
-            };
+            });
 
-            let ((), out_res, err_res) = tokio::join!(write_stdin, read_stdout, read_stderr);
-            let (out_buf, overflowed) = out_res?;
-            if overflowed {
-                let _ = child.kill().await;
-                return Err(PluginError::ResponseTooLarge {
-                    plugin_id: plugin_id.clone(),
-                    max_bytes: MAX_PLUGIN_RESPONSE_BYTES,
-                });
+            let mut out_buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                let n = stdout.read(&mut chunk).await?;
+                if n == 0 {
+                    break;
+                }
+                if out_buf.len().saturating_add(n) > MAX_PLUGIN_RESPONSE_BYTES {
+                    // Short-circuit immediately: kill & reap child, abort helper tasks!
+                    write_task.abort();
+                    stderr_task.abort();
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err(PluginError::ResponseTooLarge {
+                        plugin_id: plugin_id.clone(),
+                        max_bytes: MAX_PLUGIN_RESPONSE_BYTES,
+                    });
+                }
+                out_buf.extend_from_slice(&chunk[..n]);
             }
-            let err_buf = err_res?;
+
+            let _ = write_task.await;
+            let err_buf = stderr_task.await.map_err(|e| PluginError::Protocol {
+                plugin_id: plugin_id.clone(),
+                reason: format!("stderr reader task failed: {e}"),
+            })??;
             let status = child.wait().await?;
             Ok((status, out_buf, err_buf))
         };

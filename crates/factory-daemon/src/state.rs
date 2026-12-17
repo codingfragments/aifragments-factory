@@ -11,6 +11,7 @@ use factory_memory::{
     scan_in_repo_memory_paths_at_default_branch,
 };
 use factory_mux::MultiplexerAdapter;
+use factory_plugins::{JsonRpcStdioPrPlugin, PrSensorPlugin};
 use factory_store::FactoryStore;
 use factory_transport::NodeTransport;
 use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock, broadcast, watch};
@@ -122,15 +123,44 @@ impl AppState {
         work_root: PathBuf,
         demo_mode: bool,
     ) -> Arc<Self> {
+        let default_plugin = if demo_mode {
+            None
+        } else {
+            discover_configured_pr_plugin()
+        };
+        Self::new_with_pr_plugin(
+            store,
+            transport,
+            mux,
+            harness,
+            work_root,
+            demo_mode,
+            default_plugin,
+        )
+    }
+
+    pub fn new_with_pr_plugin(
+        store: FactoryStore,
+        transport: Arc<dyn NodeTransport>,
+        mux: Arc<dyn MultiplexerAdapter>,
+        harness: Arc<PiHarnessAdapter>,
+        work_root: PathBuf,
+        demo_mode: bool,
+        pr_plugin: Option<Arc<dyn PrSensorPlugin>>,
+    ) -> Arc<Self> {
         let (events_tx, _) = broadcast::channel(512);
         let (shutdown_tx, _) = watch::channel(false);
-        let engine = Arc::new(FactoryEngine::new(
+        let mut engine = FactoryEngine::new(
             transport.clone(),
             mux.clone(),
             harness.clone(),
             work_root.clone(),
             None,
-        ));
+        );
+        if let Some(plugin) = pr_plugin {
+            engine = engine.with_pr_plugin(plugin);
+        }
+        let engine = Arc::new(engine);
         Arc::new(Self {
             store: Arc::new(Mutex::new(store)),
             transport,
@@ -1319,4 +1349,24 @@ fn is_permanent_api_error(err: &ApiError) -> bool {
         ApiError::Memory(mem_err) => is_permanent_memory_error(mem_err),
         _ => false,
     }
+}
+
+/// Vendor-neutral composition-root plugin discovery via `FACTORY_PR_PLUGIN_CMD` / `FACTORY_PR_PLUGIN_ARGS`
+/// (and optional `FACTORY_PR_PLUGIN_ID`). Zero vendor-specific logic in `crates/factory-*`.
+fn discover_configured_pr_plugin() -> Option<Arc<dyn PrSensorPlugin>> {
+    let cmd = std::env::var("FACTORY_PR_PLUGIN_CMD")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    let plugin_id = std::env::var("FACTORY_PR_PLUGIN_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "pr-sensor".into());
+    let args: Vec<String> = match std::env::var("FACTORY_PR_PLUGIN_ARGS") {
+        Ok(raw) if !raw.trim().is_empty() => serde_json::from_str::<Vec<String>>(&raw)
+            .unwrap_or_else(|_| raw.split_whitespace().map(str::to_string).collect()),
+        _ => Vec::new(),
+    };
+    Some(Arc::new(JsonRpcStdioPrPlugin::new(plugin_id, cmd, args)))
 }

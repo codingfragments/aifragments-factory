@@ -14,7 +14,6 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::Command as StdCommand;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -121,8 +120,12 @@ pub async fn materialize_resolved_diff_for_merge_verifier(
         ],
     )
     .await?;
-    let resolved_diff =
-        run_git_raw_bytes(worktree_path, &["diff", &format!("{new_base_ref}..HEAD")])?;
+    let resolved_diff = run_git_raw_bytes(
+        transport,
+        worktree_path,
+        &["diff", &format!("{new_base_ref}..HEAD")],
+    )
+    .await?;
     write_verified_artifact_inputs(
         transport,
         verifier_stage_dir,
@@ -308,29 +311,38 @@ pub async fn restack_change_repo_pr(
         ))
     })?;
 
-    // P0 #6: Verify observed remote head matches our recorded expected/remote head BEFORE rebasing!
-    // If a human pushed an unexpected commit to the remote branch, refuse to rebase or overwrite!
-    let expected_remote = pr_row
-        .remote_head_sha
-        .clone()
-        .or_else(|| pr_row.expected_head_sha.clone());
+    // P0 #6: Verify observed remote head strictly against our independently recorded
+    // `expected_head_sha` (NEVER promote an observed `remote_head_sha` from polling into
+    // authorization to overwrite an unexpected remote commit!).
+    let Some(expected_remote) = pr_row.expected_head_sha.clone() else {
+        escalate_change_and_run(store, run_id, change_id, now_ms)?;
+        return Ok(RestackOutcome::EscalatedRemoteDivergence {
+            actual_remote_sha: "<missing-expected-head>".into(),
+        });
+    };
     let actual_remote = fetch_remote_branch_sha(transport, wt, &pr_row.branch).await?;
-    if let Some(ref exp) = expected_remote
-        && actual_remote.as_deref() != Some(exp.as_str())
-    {
+    if actual_remote.as_deref() != Some(expected_remote.as_str()) {
         escalate_change_and_run(store, run_id, change_id, now_ms)?;
         return Ok(RestackOutcome::EscalatedRemoteDivergence {
             actual_remote_sha: actual_remote.unwrap_or_else(|| "<missing>".into()),
         });
     }
-    let pre_push_remote = expected_remote.unwrap_or_default();
+    let pre_push_remote = expected_remote;
 
-    // P1 #13: Capture exact raw bytes (fail-closed on extraction errors!) BEFORE rebasing!
-    let original_diff = run_git_raw_bytes(wt, &["diff", &format!("{old_branch_point}..HEAD")])?;
+    // P1 #5 / P1 #13: Capture exact raw bytes STRICTLY through `NodeTransport::exec_raw`
+    // (fail-closed on extraction errors, never bypassing transport with local `std::process::Command`)!
+    let original_diff = run_git_raw_bytes(
+        transport,
+        wt,
+        &["diff", &format!("{old_branch_point}..HEAD")],
+    )
+    .await?;
     let parent_merge_diff = run_git_raw_bytes(
+        transport,
         wt,
         &["diff", &format!("{old_branch_point}..{new_base_ref}")],
-    )?;
+    )
+    .await?;
 
     // P1 #7: Re-check takeover IMMEDIATELY before mutating `git rebase`!
     if is_takeover_active(store, run_id, change_id)? {
@@ -393,7 +405,7 @@ pub async fn restack_change_repo_pr(
             .collect();
 
         // Fail closed on conflict diff extraction (P1 #13)
-        let conflict_markers = run_git_raw_bytes(wt, &["diff"]);
+        let conflict_markers = run_git_raw_bytes(transport, wt, &["diff"]).await;
         let _ = transport
             .exec(
                 &["git".into(), "rebase".into(), "--abort".into()],
@@ -712,14 +724,18 @@ async fn git_rev_parse(
     Ok(out.stdout.trim().to_string())
 }
 
-/// Execute a read-only git diff preserving exact raw bytes (no lossy UTF-8 conversion!) and
-/// failing closed on non-zero exit status (P1 #13).
-fn run_git_raw_bytes(cwd: &Path, args: &[&str]) -> EngineResult<Vec<u8>> {
-    let out = StdCommand::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .output()?;
-    if !out.status.success() {
+/// Execute a read-only git diff preserving exact raw bytes over `NodeTransport::exec_raw`
+/// (zero coordinator-local `std::process::Command`, failing closed on non-zero exit — P1 #5/#13).
+async fn run_git_raw_bytes(
+    transport: &dyn NodeTransport,
+    cwd: &Path,
+    args: &[&str],
+) -> EngineResult<Vec<u8>> {
+    let mut cmd = Vec::with_capacity(args.len() + 1);
+    cmd.push("git".to_string());
+    cmd.extend(args.iter().map(|a| (*a).to_string()));
+    let out = transport.exec_raw(&cmd, Some(cwd), GIT_CMD_TIMEOUT).await?;
+    if out.exit_code != 0 {
         return Err(EngineError::GitFailed {
             repo: cwd.to_string_lossy().into_owned(),
             message: format!(

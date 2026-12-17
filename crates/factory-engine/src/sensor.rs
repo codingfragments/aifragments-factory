@@ -15,6 +15,11 @@ use factory_store::FactoryStore;
 use uuid::Uuid;
 
 use crate::error::{EngineError, EngineResult};
+use crate::v2_runtime::{
+    V2TransitionTarget, build_human_stage_and_gate, build_wait_stage_and_external_wait,
+    find_stage_v2, resolve_transition_target_from_key,
+};
+use crate::workflow_v2::{is_legacy_v1_yaml, parse_and_validate_workflow_v2};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SensorEvaluationOutcome {
@@ -293,6 +298,13 @@ pub fn evaluate_poll_batch_in_store(
                 s.list_unconsumed_external_events_for_pr(provider, &pr.repo_id, pr_num)?
             {
                 if let Ok(ev) = serde_json::from_str::<ExternalEvent>(&deferred.payload_json) {
+                    // P1 #7: Revalidate embedded Change/Repo/PR ownership on replay!
+                    if event_change_id(&ev) != change_id
+                        || ev.repo_id() != pr.repo_id
+                        || Some(ev.pr_number()) != pr.pr_number
+                    {
+                        continue;
+                    }
                     let key = (
                         deferred.repo_id.clone(),
                         deferred.pr_number,
@@ -309,6 +321,7 @@ pub fn evaluate_poll_batch_in_store(
     let mut new_ledger_entries: Vec<ExternalEventLedgerEntry> = Vec::new();
     let mut approved_verified_by_pr_id: BTreeMap<String, bool> = BTreeMap::new();
     let mut live_head_by_pr_id: BTreeMap<String, String> = BTreeMap::new();
+    let mut live_base_by_pr_id: BTreeMap<String, String> = BTreeMap::new();
     let mut updated_pr_ids: BTreeSet<String> = BTreeSet::new();
     let mut observed_new_count = 0usize;
 
@@ -321,6 +334,7 @@ pub fn evaluate_poll_batch_in_store(
         pr_row.cursor_json = resp.next_cursor_json.clone();
         if let Some(ref base) = resp.live_base_branch {
             pr_row.base_branch = base.clone();
+            live_base_by_pr_id.insert(pr_row.id.clone(), base.clone());
         }
         if let Some(ref head) = resp.live_head_sha {
             pr_row.remote_head_sha = Some(head.clone());
@@ -405,6 +419,9 @@ pub fn evaluate_poll_batch_in_store(
             &updated_prs,
             &new_ledger_entries,
             &[],
+            None,
+            None,
+            None,
             None,
             None,
             &[],
@@ -500,6 +517,9 @@ pub fn evaluate_poll_batch_in_store(
             &updated_prs,
             &new_ledger_entries,
             &[],
+            None,
+            None,
+            None,
             None,
             None,
             &esc_ids,
@@ -618,10 +638,14 @@ pub fn evaluate_poll_batch_in_store(
     {
         Some("ci_failed")
     } else if all_required_prs_present && transition_declared("approved_and_green") {
-        let all_unmerged_eligible = change_prs
+        // P1 #7: Require authoritative LIVE base + LIVE head + verified approval/green status AND a
+        // matching fresh `PrApprovedAndGreen` event for every unmerged PR (never fall back to stored base)!
+        let unmerged_prs: Vec<&ChangeRepoPr> = change_prs
             .iter()
             .filter(|p| p.state != ChangePrState::Merged)
-            .all(|p| {
+            .collect();
+        let all_unmerged_eligible = !unmerged_prs.is_empty()
+            && unmerged_prs.iter().all(|p| {
                 let def_br = repos_by_id
                     .get(&p.repo_id)
                     .map(|r| r.default_branch.as_str())
@@ -636,17 +660,31 @@ pub fn evaluate_poll_batch_in_store(
                         })
                         .map(|pp| pp.state)
                 });
-                let live_head = live_head_by_pr_id
-                    .get(&p.id)
-                    .map(String::as_str)
-                    .unwrap_or("");
+                let Some(live_head) = live_head_by_pr_id.get(&p.id).map(String::as_str) else {
+                    return false;
+                };
+                let Some(live_base) = live_base_by_pr_id.get(&p.id).map(String::as_str) else {
+                    return false;
+                };
                 let verified = approved_verified_by_pr_id
                     .get(&p.id)
                     .copied()
                     .unwrap_or(false);
-                p.is_merge_eligible(parent_state, def_br, &p.base_branch, live_head, verified)
+                let has_matching_event = actionable.iter().any(|(_, e)| {
+                    matches!(
+                        e,
+                        ExternalEvent::PrApprovedAndGreen {
+                            repo_id,
+                            head_sha,
+                            base_branch,
+                            ..
+                        } if *repo_id == p.repo_id && head_sha == live_head && base_branch == def_br
+                    )
+                });
+                has_matching_event
+                    && p.is_merge_eligible(parent_state, def_br, live_base, live_head, verified)
             });
-        if all_unmerged_eligible && !candidate_events.is_empty() {
+        if all_unmerged_eligible {
             Some("approved_and_green")
         } else {
             None
@@ -670,6 +708,9 @@ pub fn evaluate_poll_batch_in_store(
             &updated_prs,
             &new_ledger_entries,
             &consumed_ledger_ids,
+            None,
+            None,
+            None,
             None,
             None,
             &[],
@@ -705,7 +746,109 @@ pub fn evaluate_poll_batch_in_store(
         None
     };
 
-    // Single atomic `BEGIN IMMEDIATE` compare-and-consume commit!
+    // P0 #3: Resolve the Workflow v2 target and build the durable successor (Harness / Human / Wait)
+    // so it commits inside the EXACT SAME transaction as consuming the external wait!
+    let mut successor_attempt: Option<StageAttempt> = None;
+    let mut successor_gate: Option<GateRecord> = None;
+    let mut successor_wait: Option<ExternalWait> = None;
+    let mut extra_escalate: Vec<String> = Vec::new();
+
+    if !is_legacy_v1_yaml(&run.workflow_yaml)
+        && let Ok(wf) = parse_and_validate_workflow_v2(&run.workflow_yaml)
+    {
+        let prior_attempts = s.list_stage_attempts(Some(run_id))?;
+        if let Ok(target) = resolve_transition_target_from_key(
+            &wf,
+            &prior_attempts,
+            &attempt.stage_id,
+            Some(change_id),
+            Some(transition_key),
+            Some(StageVerdict::Pass),
+        ) {
+            match target {
+                V2TransitionTarget::Stage(next_stage_id) => {
+                    if let Ok(next_stage) = find_stage_v2(&wf, &next_stage_id, true) {
+                        match next_stage.kind {
+                            StageKind::Harness => {
+                                let next_no = prior_attempts
+                                    .iter()
+                                    .filter(|a| {
+                                        a.stage_id == next_stage.id
+                                            && a.change_id.as_deref() == Some(change_id)
+                                    })
+                                    .map(|a| a.attempt_no)
+                                    .max()
+                                    .unwrap_or(0)
+                                    .saturating_add(1);
+                                successor_attempt = Some(StageAttempt {
+                                    id: format!("att-{}", Uuid::new_v4().simple()),
+                                    run_id: run_id.to_string(),
+                                    change_id: Some(change_id.to_string()),
+                                    stage_id: next_stage.id.clone(),
+                                    stage_kind: StageKind::Harness,
+                                    board_column: next_stage.board_column,
+                                    stage_label: next_stage
+                                        .label
+                                        .clone()
+                                        .or_else(|| Some(next_stage.id.clone())),
+                                    attempt_no: next_no,
+                                    parent_attempt_id: Some(attempt_id.to_string()),
+                                    transition_reason: Some(format!("sensor:{transition_key}")),
+                                    node_id: Some(NodeId::local()),
+                                    persona_id: next_stage.persona.clone(),
+                                    mux_handle: None,
+                                    last_event_offset: 0,
+                                    status: StageAttemptStatus::Queued,
+                                    verdict: None,
+                                    outcome_transition: None,
+                                    started_at_ms: now_ms,
+                                    ended_at_ms: None,
+                                });
+                            }
+                            StageKind::Human => {
+                                let (att, gate) = build_human_stage_and_gate(
+                                    &prior_attempts,
+                                    run_id,
+                                    Some(change_id),
+                                    next_stage,
+                                    Some(attempt_id),
+                                    Some(&format!("sensor:{transition_key}")),
+                                    vec![],
+                                    now_ms,
+                                );
+                                successor_attempt = Some(att);
+                                successor_gate = Some(gate);
+                            }
+                            StageKind::Wait => {
+                                if let Ok((att, nw)) = build_wait_stage_and_external_wait(
+                                    &prior_attempts,
+                                    run_id,
+                                    Some(change_id),
+                                    next_stage,
+                                    Some(attempt_id),
+                                    Some(&format!("sensor:{transition_key}")),
+                                    now_ms,
+                                ) {
+                                    successor_attempt = Some(att);
+                                    successor_wait = Some(nw);
+                                }
+                            }
+                            StageKind::ChangeLoop => {}
+                        }
+                    }
+                }
+                V2TransitionTarget::NeedsIntervention { .. } => {
+                    extra_escalate.push(change_id.to_string());
+                }
+                V2TransitionTarget::ChangeDone
+                | V2TransitionTarget::Completed
+                | V2TransitionTarget::Cancelled
+                | V2TransitionTarget::Replan => {}
+            }
+        }
+    }
+
+    // Single atomic `BEGIN IMMEDIATE` compare-and-consume + durable successor commit!
     s.commit_external_wait_evaluation_atomic(
         run_id,
         wait_id,
@@ -716,7 +859,10 @@ pub fn evaluate_poll_batch_in_store(
         &consumed_ledger_ids,
         review_tm.as_ref(),
         Some(transition_key),
-        &[],
+        successor_attempt.as_ref(),
+        successor_gate.as_ref(),
+        successor_wait.as_ref(),
+        &extra_escalate,
         now_ms,
     )?;
 

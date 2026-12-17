@@ -40,6 +40,7 @@ interface InboxEnvelope {
 
 interface PendingCompletion {
   verdict: string;
+  transition?: string;
   summary: string;
   ts_ms: number;
 }
@@ -275,8 +276,12 @@ function loadCursorFile(
     if (v === null) return true;
     if (typeof v !== "object" || Array.isArray(v)) return false;
     const p = v as Record<string, unknown>;
+    const transitionOk =
+      p.transition === undefined ||
+      (typeof p.transition === "string" && p.transition.trim().length > 0);
     return (
       typeof p.verdict === "string" &&
+      transitionOk &&
       typeof p.summary === "string" &&
       typeof p.ts_ms === "number" &&
       Number.isFinite(p.ts_ms)
@@ -896,6 +901,7 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
         emit({
           kind: "stage_completed",
           verdict: pending.verdict,
+          ...(pending.transition ? { transition: pending.transition } : {}),
           summary: pending.summary,
           ts_ms: pending.ts_ms,
         });
@@ -1463,7 +1469,7 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
     name: "factory_complete_stage",
     label: "Factory Complete Stage",
     description:
-      "Finish the current workflow stage with an explicit verdict (pass, backtrack_implement, backtrack_plan, or needs_human).",
+      "Finish the current workflow stage with an explicit verdict (pass, backtrack_implement, backtrack_plan, or needs_human) and optional named Workflow v2 transition key (e.g. re_discover, needs_replan).",
     parameters: {
       type: "object",
       properties: {
@@ -1471,12 +1477,24 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
           type: "string",
           enum: ["pass", "backtrack_implement", "backtrack_plan", "needs_human"],
         },
+        transition: {
+          type: "string",
+          description: "Optional non-empty Workflow v2 named transition key declared on this stage.",
+        },
         summary: { type: "string" },
       },
       required: ["verdict", "summary"],
     } as never,
     async execute(_callId, rawParams, _signal, _onUpdate, ctx) {
-      const params = rawParams as { verdict: string; summary: string };
+      const params = rawParams as { verdict: string; transition?: string; summary: string };
+      let normalizedTransition: string | undefined;
+      if (params.transition !== undefined) {
+        const trimmed = params.transition.trim();
+        if (trimmed.length === 0) {
+          throw new Error("transition key must be a non-empty string when provided");
+        }
+        normalizedTransition = trimmed;
+      }
       // P0-2: Block terminal completion while Human Takeover Lease is held.
       if (state.takeoverActive) {
         return {
@@ -1510,6 +1528,7 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
       const ts = nowMs();
       state.pendingCompletion = {
         verdict: params.verdict,
+        ...(normalizedTransition ? { transition: normalizedTransition } : {}),
         summary: params.summary,
         ts_ms: ts,
       };
@@ -1518,6 +1537,7 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
       emit({
         kind: "stage_completed",
         verdict: params.verdict,
+        ...(normalizedTransition ? { transition: normalizedTransition } : {}),
         summary: params.summary,
         ts_ms: ts,
       });
@@ -1529,8 +1549,15 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
       updateStatusBanner(ctx);
       ctx.abort();
       return {
-        content: [{ type: "text", text: `Stage marked completed with verdict=${params.verdict}.` }],
-        details: { verdict: params.verdict },
+        content: [
+          {
+            type: "text",
+            text: normalizedTransition
+              ? `Stage marked completed with verdict=${params.verdict}, transition=${normalizedTransition}.`
+              : `Stage marked completed with verdict=${params.verdict}.`,
+          },
+        ],
+        details: { verdict: params.verdict, transition: normalizedTransition ?? null },
       };
     },
   });

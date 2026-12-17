@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use factory_domain::*;
@@ -8,7 +8,7 @@ use factory_memory::{
     compile_memory_slice, sha256_hex,
 };
 use factory_mux::MultiplexerAdapter;
-use factory_plugins::{PrMergeRequest, PrSensorPlugin};
+use factory_plugins::{PrMergeRequest, PrPollRequest, PrSensorPlugin};
 use factory_store::FactoryStore;
 use factory_transport::NodeTransport;
 use uuid::Uuid;
@@ -22,7 +22,13 @@ use crate::dag::{
     parse_and_validate_workflow,
 };
 use crate::error::{EngineError, EngineResult};
-use crate::plan_v2::{build_change_workspace, parse_and_validate_plan_yaml, select_ready_changes};
+use crate::plan_v2::{
+    ReplanOutcome, order_changes_by_plan, parse_and_validate_plan_yaml, select_ready_changes,
+    supersede_active_plan_for_replan,
+};
+use crate::restack::{
+    RestackOutcome, materialize_resolved_diff_for_merge_verifier, restack_change_repo_pr,
+};
 use crate::sensor::{SensorEvaluationOutcome, poll_and_evaluate_external_wait};
 use crate::v2_runtime::{
     V2TransitionTarget, build_human_stage_and_gate, build_wait_stage_and_external_wait,
@@ -865,8 +871,24 @@ impl FactoryEngine {
             Ok((all_docs, fts_hits))
         })?;
 
-        let repo_scopes: Vec<ScopeRef> = run
-            .workspace
+        // P1 #2: Resolve Change-isolated workspace when launching a Change-scoped attempt so
+        // concurrent Changes execute in their own isolated git worktrees (NOT shared `run.workspace`)!
+        let (active_workspace, change_slug_opt) = if let Some(ref cid) = attempt.change_id {
+            with_store(store, |s| {
+                let ch = s
+                    .list_changes(Some(&run.id), None)?
+                    .into_iter()
+                    .find(|c| c.id == *cid);
+                Ok(match ch {
+                    Some(c) => (c.workspace, Some(c.slug)),
+                    None => (run.workspace.clone(), None),
+                })
+            })?
+        } else {
+            (run.workspace.clone(), None)
+        };
+
+        let repo_scopes: Vec<ScopeRef> = active_workspace
             .repos
             .iter()
             .map(|wt| ScopeRef::new(&wt.repo_id, &wt.slug))
@@ -894,7 +916,7 @@ impl FactoryEngine {
         let stage_dir = self.work_root.join("stages").join(&attempt.id);
         let launch_cfg = StageLaunchConfig {
             stage_run_id: attempt.id.clone(),
-            workspace: run.workspace.clone(),
+            workspace: active_workspace.clone(),
             bundle_dir: published.remote_dir.to_string_lossy().into_owned(),
             stage_dir: stage_dir.to_string_lossy().into_owned(),
             session_id: format!("pi-{}", attempt.id),
@@ -905,7 +927,10 @@ impl FactoryEngine {
         };
 
         let session_label = format!("{}-{}", project.slug, requirement.slug);
-        let window_label = format!("{}-{}", attempt.stage_id, attempt.attempt_no);
+        let window_label = match change_slug_opt {
+            Some(slug) => format!("{slug}-{}-{}", attempt.stage_id, attempt.attempt_no),
+            None => format!("{}-{}", attempt.stage_id, attempt.attempt_no),
+        };
 
         let prepared = self
             .harness
@@ -916,7 +941,7 @@ impl FactoryEngine {
                 .build_spawn_spec(&launch_cfg, &prepared, &session_label, &window_label)?;
         let mux_session = self
             .mux
-            .ensure_session(&session_label, &run.workspace.active_cwd)
+            .ensure_session(&session_label, &active_workspace.active_cwd)
             .await?;
         let mux_handle = self.mux.spawn_block(&mux_session, spawn_spec).await?;
 
@@ -1213,9 +1238,16 @@ impl FactoryEngine {
         completed_attempt: &StageAttempt,
     ) -> EngineResult<StageAdvanceOutcome> {
         let workflow = parse_and_validate_workflow_v2(&run.workflow_yaml)?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+
+        // P0 #1 & #2 & P1 #5: Ingest verified stage artifacts (`plan.yaml`, `pr-result.json`,
+        // and `conflict_resolve` -> `resolved.diff`) BEFORE transitioning!
+        let ingested_plan_yaml = self
+            .ingest_v2_stage_artifacts(store, run, completed_attempt, now_ms)
+            .await?;
+
         let target =
             resolve_attempt_v2_transition_target(store, &workflow, &run.id, &completed_attempt.id)?;
-        let now_ms = chrono::Utc::now().timestamp_millis();
 
         match target {
             V2TransitionTarget::Completed => {
@@ -1291,6 +1323,57 @@ impl FactoryEngine {
                 })
             }
             V2TransitionTarget::Replan => {
+                // P1 #1: Dispatch `$replan` strictly according to `workflow.delivery.on_plan_invalidated`!
+                if workflow.delivery.on_plan_invalidated == PlanInvalidationPolicy::AutoReplanV2 {
+                    if let Some(new_plan_yaml) = ingested_plan_yaml.as_deref() {
+                        match supersede_active_plan_for_replan(
+                            store,
+                            &run.id,
+                            new_plan_yaml,
+                            workflow.delivery.max_plan_revisions,
+                            now_ms,
+                        )? {
+                            ReplanOutcome::BlockedByTakeover { .. } => {
+                                return Ok(StageAdvanceOutcome {
+                                    decision: DagDecision::HoldForTakeover,
+                                    launched_attempt: None,
+                                    opened_gate: None,
+                                    arch_report: None,
+                                    docs_summary: None,
+                                });
+                            }
+                            ReplanOutcome::SupersededToNewPlan { .. } => {
+                                return self
+                                    .schedule_ready_changes_in_loop(
+                                        store,
+                                        project,
+                                        requirement,
+                                        run,
+                                        &workflow,
+                                        now_ms,
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                    if let Ok(plan_stage) = find_stage_v2(&workflow, "plan", false) {
+                        return self
+                            .transition_to_v2_stage(
+                                store,
+                                project,
+                                requirement,
+                                run,
+                                &workflow,
+                                prior_attempts,
+                                completed_attempt,
+                                None,
+                                plan_stage,
+                                "auto_replan_v2",
+                                now_ms,
+                            )
+                            .await;
+                    }
+                }
                 let reason = format!(
                     "replan requested by stage `{}` ({:?})",
                     completed_attempt.stage_id, workflow.delivery.on_plan_invalidated
@@ -1320,18 +1403,48 @@ impl FactoryEngine {
                 })
             }
             V2TransitionTarget::ChangeDone => {
-                let all_merged = with_store(store, |s| {
-                    if let Some(ref cid) = completed_attempt.change_id
-                        && let Some(mut ch) = s
-                            .list_changes(Some(&run.id), None)?
-                            .into_iter()
-                            .find(|c| c.id == *cid)
-                    {
-                        ch.status = ChangeStatus::Merged;
-                        ch.merged_at_ms = Some(now_ms);
-                        ch.updated_at_ms = now_ms;
-                        s.upsert_change(&ch)?;
+                // P0 #5: NEVER derive `Merged` from a harness verdict alone! For PR-delivery workflows,
+                // verify live/confirmed PR merge across ALL `change.target_repos` (executing live-verified
+                // ordered merge if needed), else escalate to `NeedsIntervention`!
+                if let Some(ref cid) = completed_attempt.change_id {
+                    let verified = self
+                        .verify_or_execute_change_merge_for_completion(
+                            store, &workflow, &run.id, cid, now_ms,
+                        )
+                        .await?;
+                    if !verified {
+                        with_store(store, |s| {
+                            s.transition_completed_attempt_terminal(
+                                &run.id,
+                                &completed_attempt.id,
+                                RunStatus::NeedsIntervention,
+                                RequirementStatus::WaitingForHuman,
+                                None,
+                                &[],
+                                &[],
+                                now_ms,
+                            )?;
+                            Ok(())
+                        })?;
+                        return Ok(StageAdvanceOutcome {
+                            decision: DagDecision::EscalateUnroutableBlocker {
+                                stage_id: completed_attempt.stage_id.clone(),
+                                reason: format!(
+                                    "change `{cid}` cannot complete without verified merged PRs for all target_repos"
+                                ),
+                            },
+                            launched_attempt: None,
+                            opened_gate: None,
+                            arch_report: None,
+                            docs_summary: None,
+                        });
                     }
+                    let _ = self
+                        .restack_dependent_changes_after_parent_merge(store, &run.id, cid, now_ms)
+                        .await?;
+                }
+
+                let all_merged = with_store(store, |s| {
                     let active_plan = s.get_active_plan(&run.id)?;
                     let changes = match active_plan {
                         Some(p) => s.list_changes(Some(&run.id), Some(&p.id))?,
@@ -1397,6 +1510,18 @@ impl FactoryEngine {
                         .await;
                 }
 
+                // Mark completed attempt consumed before fanning out next ready Changes!
+                with_store(store, |s| {
+                    s.transition_completed_attempt_to_change_loop_atomic(
+                        &run.id,
+                        &completed_attempt.id,
+                        None,
+                        &[],
+                        &[],
+                        now_ms,
+                    )?;
+                    Ok(())
+                })?;
                 self.schedule_ready_changes_in_loop(
                     store,
                     project,
@@ -1503,6 +1628,9 @@ impl FactoryEngine {
                         None,
                         Some(RunStatus::Completed),
                         edited_plan_yaml.as_deref(),
+                        None,
+                        &[],
+                        &[],
                         now_ms,
                     )?;
                     Ok(())
@@ -1525,6 +1653,9 @@ impl FactoryEngine {
                         None,
                         Some(RunStatus::Cancelled),
                         edited_plan_yaml.as_deref(),
+                        None,
+                        &[],
+                        &[],
                         now_ms,
                     )?;
                     Ok(())
@@ -1550,6 +1681,9 @@ impl FactoryEngine {
                         None,
                         Some(RunStatus::NeedsIntervention),
                         edited_plan_yaml.as_deref(),
+                        None,
+                        &[],
+                        &[],
                         now_ms,
                     )?;
                     Ok(())
@@ -1617,6 +1751,9 @@ impl FactoryEngine {
                                 None,
                                 None,
                                 edited_plan_yaml.as_deref(),
+                                None,
+                                &[],
+                                &[],
                                 now_ms,
                             )?;
                             Ok((persona, next_att))
@@ -1670,6 +1807,9 @@ impl FactoryEngine {
                                 None,
                                 None,
                                 edited_plan_yaml.as_deref(),
+                                None,
+                                &[],
+                                &[],
                                 now_ms,
                             )?;
                             Ok(())
@@ -1705,6 +1845,9 @@ impl FactoryEngine {
                                 Some(&next_wait),
                                 None,
                                 edited_plan_yaml.as_deref(),
+                                None,
+                                &[],
+                                &[],
                                 now_ms,
                             )?;
                             Ok(())
@@ -1722,6 +1865,22 @@ impl FactoryEngine {
                         })
                     }
                     StageKind::ChangeLoop => {
+                        // P0 #2 & #4 & P1 #2/#3: Atomically activate Plan (edited or latest Draft/Active),
+                        // materialize REAL isolated Change git worktrees, compute ALL ready Changes in
+                        // deterministic Plan order, commit gate consumption + Plan + Changes + initial
+                        // Queued attempts in ONE transaction, then launch EVERY ready Change!
+                        let (plan_to_activate, materialized_changes, fanout_attempts) = self
+                            .prepare_change_loop_entry(
+                                store,
+                                &project,
+                                &requirement,
+                                &run,
+                                &workflow,
+                                edited_plan_yaml.as_deref(),
+                                now_ms,
+                            )
+                            .await?;
+
                         with_store(store, |s| {
                             s.consume_human_stage_decision_and_transition_atomic(
                                 run_id,
@@ -1730,24 +1889,105 @@ impl FactoryEngine {
                                 None,
                                 None,
                                 None,
-                                edited_plan_yaml.as_deref(),
+                                None,
+                                Some(&plan_to_activate),
+                                &materialized_changes,
+                                &fanout_attempts,
                                 now_ms,
                             )?;
                             Ok(())
                         })?;
-                        self.schedule_ready_changes_in_loop(
-                            store,
-                            &project,
-                            &requirement,
-                            &run,
-                            &workflow,
-                            now_ms,
-                        )
-                        .await
+
+                        let mut first_launched = None;
+                        for att in &fanout_attempts {
+                            if self
+                                .launch_queued_v2_attempt(store, run_id, &att.id)
+                                .await?
+                                && first_launched.is_none()
+                            {
+                                first_launched = with_store(store, |s| {
+                                    Ok(s.list_stage_attempts(Some(run_id))?
+                                        .into_iter()
+                                        .find(|a| a.id == att.id))
+                                })?;
+                            }
+                        }
+                        let next_stage_id = fanout_attempts
+                            .first()
+                            .map(|a| a.stage_id.clone())
+                            .unwrap_or_else(|| next_stage.id.clone());
+                        Ok(StageAdvanceOutcome {
+                            decision: DagDecision::AdvanceStage {
+                                next_stage_id,
+                                next_attempt_no: 1,
+                                reason: format!("human:{chosen_transition}"),
+                            },
+                            launched_attempt: first_launched,
+                            opened_gate: None,
+                            arch_report: None,
+                            docs_summary: None,
+                        })
                     }
                 }
             }
-            V2TransitionTarget::ChangeDone | V2TransitionTarget::Replan => {
+            V2TransitionTarget::ChangeDone => {
+                // P0 #4 & #5: Verify PR merge invariant before closing Change from human decision!
+                if let Some(ref cid) = gated_attempt.change_id {
+                    let ok = self
+                        .verify_or_execute_change_merge_for_completion(
+                            store, &workflow, run_id, cid, now_ms,
+                        )
+                        .await?;
+                    if !ok {
+                        with_store(store, |s| {
+                            s.consume_human_stage_decision_and_transition_atomic(
+                                run_id,
+                                gate_id,
+                                None,
+                                None,
+                                None,
+                                Some(RunStatus::NeedsIntervention),
+                                edited_plan_yaml.as_deref(),
+                                None,
+                                &[],
+                                &[],
+                                now_ms,
+                            )?;
+                            Ok(())
+                        })?;
+                        return Ok(StageAdvanceOutcome {
+                            decision: DagDecision::EscalateUnroutableBlocker {
+                                stage_id: gated_attempt.stage_id,
+                                reason: format!(
+                                    "change `{cid}` lacks verified merged PRs for all target_repos"
+                                ),
+                            },
+                            launched_attempt: None,
+                            opened_gate: None,
+                            arch_report: None,
+                            docs_summary: None,
+                        });
+                    }
+                    let _ = self
+                        .restack_dependent_changes_after_parent_merge(store, run_id, cid, now_ms)
+                        .await?;
+                }
+                let all_merged = with_store(store, |s| {
+                    let active_plan = s.get_active_plan(run_id)?;
+                    let chs = match active_plan {
+                        Some(p) => s.list_changes(Some(run_id), Some(&p.id))?,
+                        None => Vec::new(),
+                    };
+                    Ok(!chs.is_empty()
+                        && chs.iter().all(|c| {
+                            matches!(
+                                c.status,
+                                ChangeStatus::Merged
+                                    | ChangeStatus::Superseded
+                                    | ChangeStatus::Cancelled
+                            )
+                        }))
+                })?;
                 with_store(store, |s| {
                     s.consume_human_stage_decision_and_transition_atomic(
                         run_id,
@@ -1755,14 +1995,114 @@ impl FactoryEngine {
                         None,
                         None,
                         None,
-                        Some(RunStatus::Running),
+                        Some(if all_merged {
+                            RunStatus::Completed
+                        } else {
+                            RunStatus::Running
+                        }),
                         edited_plan_yaml.as_deref(),
+                        None,
+                        &[],
+                        &[],
+                        now_ms,
+                    )?;
+                    Ok(())
+                })?;
+                if all_merged {
+                    Ok(StageAdvanceOutcome {
+                        decision: DagDecision::CompleteRun,
+                        launched_attempt: None,
+                        opened_gate: None,
+                        arch_report: None,
+                        docs_summary: None,
+                    })
+                } else {
+                    self.schedule_ready_changes_in_loop(
+                        store,
+                        &project,
+                        &requirement,
+                        &run,
+                        &workflow,
+                        now_ms,
+                    )
+                    .await
+                }
+            }
+            V2TransitionTarget::Replan => {
+                // P0 #4 & P1 #1: Honor `on_plan_invalidated` (supersede if edited YAML provided or route to `plan`)!
+                if workflow.delivery.on_plan_invalidated == PlanInvalidationPolicy::AutoReplanV2
+                    && let Some(ref py) = edited_plan_yaml
+                {
+                    with_store(store, |s| {
+                        s.consume_human_stage_decision_and_transition_atomic(
+                            run_id,
+                            gate_id,
+                            None,
+                            None,
+                            None,
+                            Some(RunStatus::Running),
+                            None,
+                            None,
+                            &[],
+                            &[],
+                            now_ms,
+                        )?;
+                        Ok(())
+                    })?;
+                    match supersede_active_plan_for_replan(
+                        store,
+                        run_id,
+                        py,
+                        workflow.delivery.max_plan_revisions,
+                        now_ms,
+                    )? {
+                        ReplanOutcome::BlockedByTakeover { .. } => {
+                            return Ok(StageAdvanceOutcome {
+                                decision: DagDecision::HoldForTakeover,
+                                launched_attempt: None,
+                                opened_gate: None,
+                                arch_report: None,
+                                docs_summary: None,
+                            });
+                        }
+                        ReplanOutcome::SupersededToNewPlan { .. } => {
+                            return self
+                                .schedule_ready_changes_in_loop(
+                                    store,
+                                    &project,
+                                    &requirement,
+                                    &run,
+                                    &workflow,
+                                    now_ms,
+                                )
+                                .await;
+                        }
+                    }
+                }
+                with_store(store, |s| {
+                    s.consume_human_stage_decision_and_transition_atomic(
+                        run_id,
+                        gate_id,
+                        None,
+                        None,
+                        None,
+                        Some(RunStatus::NeedsIntervention),
+                        None,
+                        None,
+                        &[],
+                        &[],
                         now_ms,
                     )?;
                     Ok(())
                 })?;
                 Ok(StageAdvanceOutcome {
-                    decision: DagDecision::CompleteRun,
+                    decision: DagDecision::EscalateUnroutableBlocker {
+                        stage_id: gated_attempt.stage_id,
+                        reason: format!(
+                            "replan requested by human ({:?})",
+                            workflow.delivery.on_plan_invalidated
+                        ),
+                    },
                     launched_attempt: None,
                     opened_gate: None,
                     arch_report: None,
@@ -1772,6 +2112,11 @@ impl FactoryEngine {
         }
     }
 
+    /// Execute ordered, LIVE-VERIFIED multi-repo merge for a Change (P0 #5):
+    /// - Rejects empty `target_repos` or incomplete `ChangeRepoPr` coverage.
+    /// - Polls LIVE `head_sha`, `base_branch`, and `approved_and_green_for_head_and_base` BEFORE every merge.
+    /// - Verifies post-merge `merged && !pending && merged_into_branch == Some(default_branch) && head_sha == Some(expected_head) && merge_commit_sha.is_some()`.
+    /// - Marks Change `Merged` and automatically triggers stacked child restacks!
     pub async fn execute_ordered_change_merge(
         &self,
         store: &Mutex<FactoryStore>,
@@ -1784,7 +2129,7 @@ impl FactoryEngine {
                 "no PrSensorPlugin attached to FactoryEngine".into(),
             ));
         };
-        let (all_plan_prs, change_prs, repos_by_id, active_cwd) = with_store(store, |s| {
+        let (change, all_plan_prs, change_prs, repos_by_id) = with_store(store, |s| {
             let change = s
                 .list_changes(Some(run_id), None)?
                 .into_iter()
@@ -1805,11 +2150,24 @@ impl FactoryEngine {
                 .into_iter()
                 .map(|r| (r.id.clone(), r))
                 .collect();
-            Ok((all_prs, ch_prs, repos_map, change.workspace.active_cwd))
+            Ok((change, all_prs, ch_prs, repos_map))
         })?;
+
+        // P0 #5: Reject empty target_repos OR missing PR coverage for ANY target repo!
+        if change.target_repos.is_empty()
+            || !change
+                .target_repos
+                .iter()
+                .all(|rid| change_prs.iter().any(|p| p.repo_id == *rid))
+        {
+            return Ok(false);
+        }
 
         for mut pr in change_prs {
             if pr.state == ChangePrState::Merged {
+                if pr.merge_commit_sha.is_none() {
+                    return Ok(false);
+                }
                 continue;
             }
             let Some(pr_num) = pr.pr_number else {
@@ -1828,18 +2186,37 @@ impl FactoryEngine {
                     })
                     .map(|p| p.state)
             });
+            let repo_path = repo
+                .map(|r| r.local_path.clone())
+                .unwrap_or_else(|| change.workspace.active_cwd.clone());
+
+            // P0 #5: Fresh LIVE eligibility check right before mutating!
+            let live = plugin
+                .poll_pr(&PrPollRequest {
+                    repo_path: repo_path.clone(),
+                    change_id: change.id.clone(),
+                    repo_id: pr.repo_id.clone(),
+                    pr_number: pr_num,
+                    cursor_json: pr.cursor_json.clone(),
+                    config: serde_json::json!({}),
+                })
+                .await?;
+            let Some(live_head) = live.live_head_sha.as_deref() else {
+                return Ok(false);
+            };
+            let Some(live_base) = live.live_base_branch.as_deref() else {
+                return Ok(false);
+            };
             if !pr.is_merge_eligible(
                 parent_state,
                 default_branch,
-                &pr.base_branch,
-                expected_head,
-                true,
+                live_base,
+                live_head,
+                live.approved_and_green_for_head_and_base,
             ) {
                 return Ok(false);
             }
-            let repo_path = repo
-                .map(|r| r.local_path.clone())
-                .unwrap_or_else(|| active_cwd.clone());
+
             let resp = plugin
                 .merge_pr(&PrMergeRequest {
                     repo_path,
@@ -1849,12 +2226,12 @@ impl FactoryEngine {
                     config: serde_json::json!({}),
                 })
                 .await?;
+            // P0 #5: Require explicit matching base branch, head SHA, non-pending status, & merge commit SHA!
             if !resp.merged
                 || resp.pending
-                || resp
-                    .merged_into_branch
-                    .as_deref()
-                    .is_some_and(|b| b != default_branch)
+                || resp.merge_commit_sha.is_none()
+                || resp.merged_into_branch.as_deref() != Some(default_branch)
+                || resp.head_sha.as_deref() != Some(expected_head.as_str())
             {
                 return Ok(false);
             }
@@ -1866,21 +2243,40 @@ impl FactoryEngine {
                 Ok(())
             })?;
         }
+
+        // All target_repos confirmed Merged -> persist Change::Merged!
+        with_store(store, |s| {
+            if let Some(mut ch) = s
+                .list_changes(Some(run_id), None)?
+                .into_iter()
+                .find(|c| c.id == change_id)
+            {
+                ch.status = ChangeStatus::Merged;
+                ch.merged_at_ms = Some(now_ms);
+                ch.updated_at_ms = now_ms;
+                s.upsert_change(&ch)?;
+            }
+            Ok(())
+        })?;
         Ok(true)
     }
 
-    pub async fn poll_pending_external_waits(
+    /// Poll all pending external waits belonging to `run_id` (invoked under `state.run_lock(run_id)`!).
+    /// Handles durable successor dispatch (`Queued` Harness launch, auto-merge via `execute_ordered_change_merge`,
+    /// post-merge stacked child restacks, and Change-loop completion — P0 #1/#3/#5).
+    pub async fn poll_external_waits_for_run(
         &self,
         store: &Mutex<FactoryStore>,
+        run_id: &str,
         now_ms: i64,
     ) -> EngineResult<usize> {
         let Some(ref plugin) = self.pr_plugin else {
             return Ok(0);
         };
-        let pending_waits = with_store(store, |s| Ok(s.list_external_waits(None, true)?))?;
+        let pending_waits = with_store(store, |s| Ok(s.list_external_waits(Some(run_id), true)?))?;
         let mut triggered = 0usize;
         for w in pending_waits {
-            let declared_transitions = with_store(store, |s| {
+            let (declared_transitions, change_id_opt, workflow_opt) = with_store(store, |s| {
                 let run = s.list_runs()?.into_iter().find(|r| r.id == w.run_id);
                 let att = s
                     .list_stage_attempts(Some(&w.run_id))?
@@ -1890,11 +2286,12 @@ impl FactoryEngine {
                     && let Ok(wf) = parse_and_validate_workflow_v2(&r.workflow_yaml)
                     && let Ok(st) = find_stage_v2(&wf, &a.stage_id, a.change_id.is_some())
                 {
-                    return Ok(Some(st.transitions.clone()));
+                    return Ok((Some(st.transitions.clone()), a.change_id, Some(wf)));
                 }
-                Ok(None)
+                Ok((None, None, None))
             })?;
-            if let Ok(SensorEvaluationOutcome::TransitionTriggered { .. }) =
+
+            if let Ok(SensorEvaluationOutcome::TransitionTriggered { transition_key, .. }) =
                 poll_and_evaluate_external_wait(
                     store,
                     plugin.as_ref(),
@@ -1906,9 +2303,283 @@ impl FactoryEngine {
                 .await
             {
                 triggered += 1;
+
+                // 1. Launch any durably committed `Queued` Harness successor attempt immediately!
+                let queued_for_run = with_store(store, |s| {
+                    Ok(s.list_queued_harness_attempts()?
+                        .into_iter()
+                        .filter(|a| a.run_id == run_id)
+                        .collect::<Vec<_>>())
+                })?;
+                for qa in &queued_for_run {
+                    let _ = self.launch_queued_v2_attempt(store, run_id, &qa.id).await;
+                }
+
+                // 2. If `approved_and_green` transitions directly to `$change_done` (no intermediate
+                //    human/harness stage), execute live-verified ordered merge right now!
+                if let (Some(cid), Some(wf)) = (change_id_opt.as_deref(), workflow_opt.as_ref()) {
+                    if transition_key == "approved_and_green"
+                        && declared_transitions
+                            .as_ref()
+                            .and_then(|t| t.get("approved_and_green"))
+                            .map(String::as_str)
+                            == Some("$change_done")
+                        && queued_for_run.is_empty()
+                    {
+                        if self
+                            .execute_ordered_change_merge(store, run_id, cid, now_ms)
+                            .await
+                            .unwrap_or(false)
+                        {
+                            let _ = self
+                                .restack_dependent_changes_after_parent_merge(
+                                    store, run_id, cid, now_ms,
+                                )
+                                .await;
+                            let _ = self
+                                .advance_change_loop_after_merge(store, run_id, wf, now_ms)
+                                .await;
+                        }
+                    } else if transition_key == "merged_externally" {
+                        let _ = self
+                            .restack_dependent_changes_after_parent_merge(
+                                store, run_id, cid, now_ms,
+                            )
+                            .await;
+                        let _ = self
+                            .advance_change_loop_after_merge(store, run_id, wf, now_ms)
+                            .await;
+                    }
+                }
             }
         }
         Ok(triggered)
+    }
+
+    pub async fn poll_pending_external_waits(
+        &self,
+        store: &Mutex<FactoryStore>,
+        now_ms: i64,
+    ) -> EngineResult<usize> {
+        let run_ids: std::collections::BTreeSet<String> = with_store(store, |s| {
+            Ok(s.list_external_waits(None, true)?
+                .into_iter()
+                .map(|w| w.run_id)
+                .collect())
+        })?;
+        let mut total = 0usize;
+        for rid in run_ids {
+            total += self
+                .poll_external_waits_for_run(store, &rid, now_ms)
+                .await?;
+        }
+        Ok(total)
+    }
+
+    /// Recover any in-flight stacked restacks (`Pending`, `RebasedPendingPush`, `PushedPendingRetarget`)
+    /// for `run_id` after daemon restart or takeover handback (P0 #1).
+    pub async fn reconcile_pending_restacks_for_run(
+        &self,
+        store: &Mutex<FactoryStore>,
+        run_id: &str,
+        now_ms: i64,
+    ) -> EngineResult<usize> {
+        let Some(ref plugin) = self.pr_plugin else {
+            return Ok(0);
+        };
+        let pending_prs: Vec<(ChangeRepoPr, String)> = with_store(store, |s| {
+            let Some(active_plan) = s.get_active_plan(run_id)? else {
+                return Ok(Vec::new());
+            };
+            let repos_map: std::collections::BTreeMap<String, Repository> = s
+                .list_repositories()?
+                .into_iter()
+                .map(|r| (r.id.clone(), r))
+                .collect();
+            let mut out = Vec::new();
+            for pr in s.list_change_repo_prs(None)? {
+                if pr.run_id == run_id
+                    && pr.plan_id == active_plan.id
+                    && matches!(
+                        pr.restack_state,
+                        RestackState::Pending
+                            | RestackState::RebasedPendingPush
+                            | RestackState::PushedPendingRetarget
+                    )
+                {
+                    let def_br = repos_map
+                        .get(&pr.repo_id)
+                        .map(|r| r.default_branch.clone())
+                        .unwrap_or_else(|| "main".into());
+                    out.push((pr, def_br));
+                }
+            }
+            Ok(out)
+        })?;
+
+        let mut recovered = 0usize;
+        for (pr, default_branch) in pending_prs {
+            let new_base_ref = format!("origin/{default_branch}");
+            let conflict_dir = self
+                .work_root
+                .join("stages")
+                .join(format!("conflict-{}-{}", pr.change_id, now_ms));
+            match restack_change_repo_pr(
+                store,
+                self.transport.as_ref(),
+                plugin.as_ref(),
+                run_id,
+                &pr.change_id,
+                &pr.repo_id,
+                &default_branch,
+                &new_base_ref,
+                Some(&conflict_dir),
+                now_ms,
+            )
+            .await
+            {
+                Ok(RestackOutcome::Completed { .. }) => recovered += 1,
+                Ok(RestackOutcome::ConflictDetected { pinned_inputs, .. }) => {
+                    self.record_conflict_and_queue_resolver(
+                        store,
+                        run_id,
+                        &pr.change_id,
+                        &conflict_dir,
+                        &pinned_inputs.manifest_sha256,
+                        &new_base_ref,
+                        now_ms,
+                    )?;
+                    recovered += 1;
+                }
+                _ => {}
+            }
+        }
+        Ok(recovered)
+    }
+
+    /// Automatically restack all active-Plan stacked child PRs whose `parent_change_id == merged_change_id`
+    /// onto the repository's `default_branch` after their parent squash-merged (P0 #1 & P1 #5).
+    pub async fn restack_dependent_changes_after_parent_merge(
+        &self,
+        store: &Mutex<FactoryStore>,
+        run_id: &str,
+        merged_change_id: &str,
+        now_ms: i64,
+    ) -> EngineResult<usize> {
+        let Some(ref plugin) = self.pr_plugin else {
+            return Ok(0);
+        };
+        let dependents: Vec<(ChangeRepoPr, String)> = with_store(store, |s| {
+            let Some(active_plan) = s.get_active_plan(run_id)? else {
+                return Ok(Vec::new());
+            };
+            let repos_map: std::collections::BTreeMap<String, Repository> = s
+                .list_repositories()?
+                .into_iter()
+                .map(|r| (r.id.clone(), r))
+                .collect();
+            let mut out = Vec::new();
+            for pr in s.list_change_repo_prs(None)? {
+                if pr.run_id == run_id
+                    && pr.plan_id == active_plan.id
+                    && pr.parent_change_id.as_deref() == Some(merged_change_id)
+                    && pr.state != ChangePrState::Merged
+                {
+                    let def_br = repos_map
+                        .get(&pr.repo_id)
+                        .map(|r| r.default_branch.clone())
+                        .unwrap_or_else(|| "main".into());
+                    out.push((pr, def_br));
+                }
+            }
+            Ok(out)
+        })?;
+
+        let mut restacked = 0usize;
+        for (child_pr, default_branch) in dependents {
+            let new_base_ref = format!("origin/{default_branch}");
+            let conflict_dir = self
+                .work_root
+                .join("stages")
+                .join(format!("conflict-{}-{}", child_pr.change_id, now_ms));
+            match restack_change_repo_pr(
+                store,
+                self.transport.as_ref(),
+                plugin.as_ref(),
+                run_id,
+                &child_pr.change_id,
+                &child_pr.repo_id,
+                &default_branch,
+                &new_base_ref,
+                Some(&conflict_dir),
+                now_ms,
+            )
+            .await
+            {
+                Ok(RestackOutcome::Completed { .. }) => restacked += 1,
+                Ok(RestackOutcome::ConflictDetected { pinned_inputs, .. }) => {
+                    self.record_conflict_and_queue_resolver(
+                        store,
+                        run_id,
+                        &child_pr.change_id,
+                        &conflict_dir,
+                        &pinned_inputs.manifest_sha256,
+                        &new_base_ref,
+                        now_ms,
+                    )?;
+                    restacked += 1;
+                }
+                _ => {}
+            }
+        }
+        Ok(restacked)
+    }
+
+    /// Launch a durably committed `Queued` Workflow v2 `StageKind::Harness` attempt (P0 #3).
+    /// Returns `Ok(true)` if launched, `Ok(false)` if already launched or no longer `Queued`.
+    pub async fn launch_queued_v2_attempt(
+        &self,
+        store: &Mutex<FactoryStore>,
+        run_id: &str,
+        attempt_id: &str,
+    ) -> EngineResult<bool> {
+        let maybe_ctx = with_store(store, |s| {
+            let (project, requirement, run, _prior, attempt) =
+                load_run_context(s, run_id, attempt_id)?;
+            if attempt.stage_kind != StageKind::Harness
+                || attempt.status != StageAttemptStatus::Queued
+                || attempt.mux_handle.is_some()
+            {
+                return Ok(None);
+            }
+            let persona_id = attempt.persona_id.as_deref().ok_or_else(|| {
+                EngineError::InvalidState(format!(
+                    "queued harness attempt `{attempt_id}` missing persona_id"
+                ))
+            })?;
+            let persona = resolve_persona_strict(s, persona_id)?;
+            Ok(Some((project, requirement, run, attempt, persona)))
+        })?;
+        let Some((project, requirement, run, attempt, persona)) = maybe_ctx else {
+            return Ok(false);
+        };
+        let prompt = build_v2_stage_prompt(
+            &requirement,
+            &attempt.stage_id,
+            attempt.transition_reason.as_deref(),
+        );
+        let _ = self
+            .launch_stage_attempt(
+                store,
+                &project,
+                &requirement,
+                &run,
+                &attempt,
+                &persona,
+                &prompt,
+            )
+            .await?;
+        Ok(true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2003,6 +2674,7 @@ impl FactoryEngine {
                 })
             }
             StageKind::Human => {
+                // P0 #4: Single-transaction Harness -> Human transition + gate registration!
                 let (next_att, gate) = build_human_stage_and_gate(
                     prior_attempts,
                     &run.id,
@@ -2014,16 +2686,13 @@ impl FactoryEngine {
                     now_ms,
                 );
                 with_store(store, |s| {
-                    s.transition_completed_attempt_to_next(
+                    s.transition_completed_attempt_to_human_gate_atomic(
                         &run.id,
                         &parent_attempt.id,
                         &next_att,
-                        None,
-                        &[],
-                        &[],
+                        &gate,
                         now_ms,
                     )?;
-                    let _ = s.register_gate_and_transition(&gate, now_ms)?;
                     Ok(())
                 })?;
                 Ok(StageAdvanceOutcome {
@@ -2039,6 +2708,7 @@ impl FactoryEngine {
                 })
             }
             StageKind::Wait => {
+                // P0 #4: Single-transaction Harness -> Wait transition + external_wait registration!
                 let (next_att, wait) = build_wait_stage_and_external_wait(
                     prior_attempts,
                     &run.id,
@@ -2049,20 +2719,11 @@ impl FactoryEngine {
                     now_ms,
                 )?;
                 with_store(store, |s| {
-                    s.transition_completed_attempt_to_next(
+                    s.transition_completed_attempt_to_external_wait_atomic(
                         &run.id,
                         &parent_attempt.id,
                         &next_att,
-                        None,
-                        &[],
-                        &[],
-                        now_ms,
-                    )?;
-                    s.upsert_external_wait(&wait)?;
-                    s.update_run_status(
-                        &run.id,
-                        RunStatus::WaitingForExternal,
-                        Some(&next_stage.id),
+                        &wait,
                         now_ms,
                     )?;
                     Ok(())
@@ -2080,28 +2741,76 @@ impl FactoryEngine {
                 })
             }
             StageKind::ChangeLoop => {
-                self.schedule_ready_changes_in_loop(
-                    store,
-                    project,
-                    requirement,
-                    run,
-                    workflow,
-                    now_ms,
-                )
-                .await
+                // P0 #2 & #4: Single-transaction Harness -> ChangeLoop activation + fan-out!
+                let (plan_to_activate, materialized_changes, fanout_attempts) = self
+                    .prepare_change_loop_entry(
+                        store,
+                        project,
+                        requirement,
+                        run,
+                        workflow,
+                        None,
+                        now_ms,
+                    )
+                    .await?;
+                with_store(store, |s| {
+                    s.transition_completed_attempt_to_change_loop_atomic(
+                        &run.id,
+                        &parent_attempt.id,
+                        Some(&plan_to_activate),
+                        &materialized_changes,
+                        &fanout_attempts,
+                        now_ms,
+                    )?;
+                    Ok(())
+                })?;
+                let mut first_launched = None;
+                for att in &fanout_attempts {
+                    if self
+                        .launch_queued_v2_attempt(store, &run.id, &att.id)
+                        .await?
+                        && first_launched.is_none()
+                    {
+                        first_launched = with_store(store, |s| {
+                            Ok(s.list_stage_attempts(Some(&run.id))?
+                                .into_iter()
+                                .find(|a| a.id == att.id))
+                        })?;
+                    }
+                }
+                let next_stage_id = fanout_attempts
+                    .first()
+                    .map(|a| a.stage_id.clone())
+                    .unwrap_or_else(|| next_stage.id.clone());
+                Ok(StageAdvanceOutcome {
+                    decision: DagDecision::AdvanceStage {
+                        next_stage_id,
+                        next_attempt_no: 1,
+                        reason: reason.to_string(),
+                    },
+                    launched_attempt: first_launched,
+                    opened_gate: None,
+                    arch_report: None,
+                    docs_summary: None,
+                })
             }
         }
     }
 
-    async fn schedule_ready_changes_in_loop(
+    /// Resolve/activate the Plan, materialize REAL isolated git worktrees for every Change (P1 #2),
+    /// sort deterministically by Plan YAML order (P1 #3), and build initial `Queued` `StageAttempt`s
+    /// for EVERY ready Change in the DAG (P1 #2)!
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_change_loop_entry(
         &self,
         store: &Mutex<FactoryStore>,
         project: &Project,
         requirement: &Requirement,
         run: &Run,
         workflow: &WorkflowSpecV2,
+        edited_plan_yaml: Option<&str>,
         now_ms: i64,
-    ) -> EngineResult<StageAdvanceOutcome> {
+    ) -> EngineResult<(Plan, Vec<Change>, Vec<StageAttempt>)> {
         let Some(loop_stage) = workflow
             .stages
             .iter()
@@ -2115,49 +2824,190 @@ impl FactoryEngine {
         let first_inner = &loop_stage.stages[0];
         let exec_mode = loop_stage.execution.unwrap_or_default();
 
-        let ready_change = with_store(store, |s| {
-            let Some(active_plan) = s.get_active_plan(&run.id)? else {
-                return Ok(None);
-            };
-            let mut changes = s.list_changes(Some(&run.id), Some(&active_plan.id))?;
-            if changes.is_empty() {
-                let parsed = parse_and_validate_plan_yaml(&active_plan.plan_yaml)?;
-                let all_repos = s.list_repositories()?;
-                for spec_ch in &parsed.changes {
-                    let ws = build_change_workspace(
-                        &run.workspace,
-                        &all_repos,
-                        &spec_ch.id,
-                        &spec_ch.target_repos,
-                    )?;
-                    let ch = Change {
-                        id: format!("ch-{}", Uuid::new_v4().simple()),
-                        run_id: run.id.clone(),
-                        plan_id: active_plan.id.clone(),
-                        slug: spec_ch.id.clone(),
-                        title: spec_ch.title.clone(),
-                        target_repos: spec_ch.target_repos.clone(),
-                        depends_on: spec_ch.depends_on.clone(),
-                        acceptance_criteria: spec_ch.acceptance_criteria.clone(),
-                        workspace: ws,
-                        branch_strategy: workflow.delivery.branch_strategy,
-                        status: ChangeStatus::Queued,
-                        current_stage: None,
-                        review_cycle_count: 0,
-                        created_at_ms: now_ms,
-                        updated_at_ms: now_ms,
-                        merged_at_ms: None,
-                    };
-                    s.upsert_change(&ch)?;
-                    changes.push(ch);
-                }
-            }
-            let prs = s.list_change_repo_prs(None)?;
-            let ready = select_ready_changes(&changes, &prs, exec_mode, &workflow.delivery);
-            Ok(ready.into_iter().next().cloned())
-        })?;
+        let (plan_to_activate, existing_changes, existing_prs, all_repos, first_persona) =
+            with_store(store, |s| {
+                let first_persona =
+                    resolve_persona_strict(s, first_inner.persona.as_deref().unwrap_or_default())?;
+                let all_plans = s.list_plans(Some(&run.id))?;
+                let latest_plan = all_plans
+                    .iter()
+                    .find(|p| p.status == PlanStatus::Active)
+                    .or_else(|| {
+                        all_plans
+                            .iter()
+                            .filter(|p| p.status == PlanStatus::Draft)
+                            .max_by_key(|p| p.version)
+                    })
+                    .cloned();
 
-        let Some(mut ch) = ready_change else {
+                let mut plan = match (edited_plan_yaml, latest_plan) {
+                    (Some(py), Some(mut p)) => {
+                        let parsed = parse_and_validate_plan_yaml(py)?;
+                        p.summary = parsed.summary;
+                        p.plan_yaml = py.to_string();
+                        p.status = PlanStatus::Active;
+                        p.approved_at_ms = Some(now_ms);
+                        p
+                    }
+                    (Some(py), None) => {
+                        let parsed = parse_and_validate_plan_yaml(py)?;
+                        Plan {
+                            id: format!("plan-{}", Uuid::new_v4().simple()),
+                            run_id: run.id.clone(),
+                            version: 1,
+                            implicit: false,
+                            status: PlanStatus::Active,
+                            summary: parsed.summary,
+                            plan_yaml: py.to_string(),
+                            delivery_override_json: None,
+                            created_at_ms: now_ms,
+                            approved_at_ms: Some(now_ms),
+                        }
+                    }
+                    (None, Some(mut p)) => {
+                        p.status = PlanStatus::Active;
+                        p.approved_at_ms = Some(p.approved_at_ms.unwrap_or(now_ms));
+                        p
+                    }
+                    (None, None) => {
+                        return Err(EngineError::InvalidState(format!(
+                            "cannot enter change_loop for run `{}`: no Draft or Active Plan exists",
+                            run.id
+                        )));
+                    }
+                };
+                if plan.plan_yaml.trim().is_empty() {
+                    return Err(EngineError::InvalidState("Plan has empty plan_yaml".into()));
+                }
+                let existing = s.list_changes(Some(&run.id), Some(&plan.id))?;
+                let prs = s.list_change_repo_prs(None)?;
+                let repos = s.list_repositories()?;
+                plan.approved_at_ms = Some(plan.approved_at_ms.unwrap_or(now_ms));
+                Ok((plan, existing, prs, repos, first_persona))
+            })?;
+
+        let parsed = parse_and_validate_plan_yaml(&plan_to_activate.plan_yaml)?;
+        let topology = load_optional_topology(project)?;
+        let wt_mgr = WorktreeManager::new(self.work_root.clone());
+
+        let mut changes = existing_changes;
+        let existing_slugs: std::collections::BTreeSet<String> =
+            changes.iter().map(|c| c.slug.clone()).collect();
+
+        for (idx, spec_ch) in parsed.changes.iter().enumerate() {
+            if existing_slugs.contains(&spec_ch.id) {
+                continue;
+            }
+            let target_repo_objs: Vec<Repository> = spec_ch
+                .target_repos
+                .iter()
+                .map(|rid| {
+                    all_repos
+                        .iter()
+                        .find(|r| r.id == *rid || r.slug == *rid)
+                        .cloned()
+                        .ok_or_else(|| EngineError::NotFound {
+                            entity: "repository",
+                            id: rid.clone(),
+                        })
+                })
+                .collect::<EngineResult<Vec<_>>>()?;
+
+            let ch_id = format!("ch-{}", Uuid::new_v4().simple());
+            let ch_branch_slug = format!("{}-{}", requirement.slug, spec_ch.id);
+            let ch_branch_slug_safe = slugify_short(&ch_branch_slug);
+            validate_safe_slug("change_slug", &ch_branch_slug_safe)?;
+
+            // P1 #2: Materialize a REAL isolated git worktree per Change via WorktreeManager!
+            let ws = wt_mgr
+                .prepare_workspace(
+                    self.transport.as_ref(),
+                    &project.slug,
+                    &ch_id,
+                    &ch_branch_slug_safe,
+                    &target_repo_objs,
+                    topology.as_ref(),
+                )
+                .await?;
+
+            changes.push(Change {
+                id: ch_id,
+                run_id: run.id.clone(),
+                plan_id: plan_to_activate.id.clone(),
+                slug: spec_ch.id.clone(),
+                title: spec_ch.title.clone(),
+                target_repos: target_repo_objs.into_iter().map(|r| r.id).collect(),
+                depends_on: spec_ch.depends_on.clone(),
+                acceptance_criteria: spec_ch.acceptance_criteria.clone(),
+                workspace: ws,
+                branch_strategy: workflow.delivery.branch_strategy,
+                status: ChangeStatus::Queued,
+                current_stage: None,
+                review_cycle_count: 0,
+                created_at_ms: now_ms.saturating_add(idx as i64),
+                updated_at_ms: now_ms,
+                merged_at_ms: None,
+            });
+        }
+
+        // P1 #3: Enforce deterministic Plan YAML order before selecting ALL ready Changes!
+        order_changes_by_plan(&plan_to_activate.plan_yaml, &mut changes);
+        let ready_ids: std::collections::BTreeSet<String> =
+            select_ready_changes(&changes, &existing_prs, exec_mode, &workflow.delivery)
+                .into_iter()
+                .map(|c| c.id.clone())
+                .collect();
+
+        let mut fanout_attempts = Vec::new();
+        for ch in &mut changes {
+            if ready_ids.contains(&ch.id) {
+                ch.status = ChangeStatus::Running;
+                ch.current_stage = Some(first_inner.id.clone());
+                ch.updated_at_ms = now_ms;
+                fanout_attempts.push(StageAttempt {
+                    id: format!("att-{}", Uuid::new_v4().simple()),
+                    run_id: run.id.clone(),
+                    change_id: Some(ch.id.clone()),
+                    stage_id: first_inner.id.clone(),
+                    stage_kind: StageKind::Harness,
+                    board_column: first_inner.board_column,
+                    stage_label: first_inner
+                        .label
+                        .clone()
+                        .or_else(|| Some(first_inner.id.clone())),
+                    attempt_no: 1,
+                    parent_attempt_id: None,
+                    transition_reason: Some("change_loop_start".into()),
+                    node_id: Some(self.transport.node_id().clone()),
+                    persona_id: Some(first_persona.id.clone()),
+                    mux_handle: None,
+                    last_event_offset: 0,
+                    status: StageAttemptStatus::Queued,
+                    verdict: None,
+                    outcome_transition: None,
+                    started_at_ms: now_ms,
+                    ended_at_ms: None,
+                });
+            }
+        }
+
+        Ok((plan_to_activate, changes, fanout_attempts))
+    }
+
+    async fn schedule_ready_changes_in_loop(
+        &self,
+        store: &Mutex<FactoryStore>,
+        project: &Project,
+        requirement: &Requirement,
+        run: &Run,
+        workflow: &WorkflowSpecV2,
+        now_ms: i64,
+    ) -> EngineResult<StageAdvanceOutcome> {
+        let (plan_to_activate, materialized_changes, fanout_attempts) = self
+            .prepare_change_loop_entry(store, project, requirement, run, workflow, None, now_ms)
+            .await?;
+
+        if fanout_attempts.is_empty() {
             return Ok(StageAdvanceOutcome {
                 decision: DagDecision::HoldForTakeover,
                 launched_attempt: None,
@@ -2165,67 +3015,491 @@ impl FactoryEngine {
                 arch_report: None,
                 docs_summary: None,
             });
-        };
+        }
 
-        let (persona, next_att) = with_store(store, |s| {
-            let persona =
-                resolve_persona_strict(s, first_inner.persona.as_deref().unwrap_or_default())?;
-            ch.status = ChangeStatus::Running;
-            ch.current_stage = Some(first_inner.id.clone());
-            ch.updated_at_ms = now_ms;
-            s.upsert_change(&ch)?;
-            let att = StageAttempt {
-                id: format!("att-{}", Uuid::new_v4().simple()),
-                run_id: run.id.clone(),
-                change_id: Some(ch.id.clone()),
-                stage_id: first_inner.id.clone(),
-                stage_kind: StageKind::Harness,
-                board_column: first_inner.board_column,
-                stage_label: first_inner
-                    .label
-                    .clone()
-                    .or_else(|| Some(first_inner.id.clone())),
-                attempt_no: 1,
-                parent_attempt_id: None,
-                transition_reason: Some("change_loop_start".into()),
-                node_id: Some(self.transport.node_id().clone()),
-                persona_id: Some(persona.id.clone()),
-                mux_handle: None,
-                last_event_offset: 0,
-                status: StageAttemptStatus::Queued,
-                verdict: None,
-                outcome_transition: None,
-                started_at_ms: now_ms,
-                ended_at_ms: None,
-            };
-            s.upsert_stage_attempt(&att)?;
-            Ok((persona, att))
+        with_store(store, |s| {
+            s.upsert_plan(&plan_to_activate)?;
+            for ch in &materialized_changes {
+                s.upsert_change(ch)?;
+            }
+            for att in &fanout_attempts {
+                s.upsert_stage_attempt(att)?;
+            }
+            Ok(())
         })?;
 
-        let prompt = build_v2_stage_prompt(requirement, &first_inner.id, Some(&ch.title));
-        let (launched, _) = self
-            .launch_stage_attempt(
-                store,
-                project,
-                requirement,
-                run,
-                &next_att,
-                &persona,
-                &prompt,
-            )
-            .await?;
+        let mut first_launched = None;
+        for att in &fanout_attempts {
+            if self
+                .launch_queued_v2_attempt(store, &run.id, &att.id)
+                .await?
+                && first_launched.is_none()
+            {
+                first_launched = with_store(store, |s| {
+                    Ok(s.list_stage_attempts(Some(&run.id))?
+                        .into_iter()
+                        .find(|a| a.id == att.id))
+                })?;
+            }
+        }
+
+        let next_stage_id = fanout_attempts[0].stage_id.clone();
         Ok(StageAdvanceOutcome {
             decision: DagDecision::AdvanceStage {
-                next_stage_id: first_inner.id.clone(),
+                next_stage_id,
                 next_attempt_no: 1,
                 reason: "change_loop_start".into(),
             },
-            launched_attempt: Some(launched),
+            launched_attempt: first_launched,
             opened_gate: None,
             arch_report: None,
             docs_summary: None,
         })
     }
+
+    async fn advance_change_loop_after_merge(
+        &self,
+        store: &Mutex<FactoryStore>,
+        run_id: &str,
+        workflow: &WorkflowSpecV2,
+        now_ms: i64,
+    ) -> EngineResult<()> {
+        let (all_merged, ctx_opt) = with_store(store, |s| {
+            let Some(active_plan) = s.get_active_plan(run_id)? else {
+                return Ok((false, None));
+            };
+            let chs = s.list_changes(Some(run_id), Some(&active_plan.id))?;
+            let done = !chs.is_empty()
+                && chs.iter().all(|c| {
+                    matches!(
+                        c.status,
+                        ChangeStatus::Merged | ChangeStatus::Superseded | ChangeStatus::Cancelled
+                    )
+                });
+            let run = s.list_runs()?.into_iter().find(|r| r.id == run_id);
+            let req = run.as_ref().and_then(|r| {
+                s.list_requirements()
+                    .ok()?
+                    .into_iter()
+                    .find(|rq| rq.id == r.requirement_id)
+            });
+            let proj = req.as_ref().and_then(|rq| {
+                s.list_projects()
+                    .ok()?
+                    .into_iter()
+                    .find(|p| p.id == rq.project_id)
+            });
+            Ok((done, proj.zip(req).zip(run)))
+        })?;
+
+        if all_merged {
+            let loop_target = workflow
+                .stages
+                .iter()
+                .find(|s| s.kind == StageKind::ChangeLoop)
+                .and_then(|s| s.transitions.get("all_merged"))
+                .map(String::as_str)
+                .unwrap_or("$completed");
+            if loop_target == "$completed" {
+                with_store(store, |s| {
+                    s.update_run_status(run_id, RunStatus::Completed, None, now_ms)?;
+                    Ok(())
+                })?;
+            }
+            return Ok(());
+        }
+
+        if let Some(((project, requirement), run)) = ctx_opt {
+            let _ = self
+                .schedule_ready_changes_in_loop(
+                    store,
+                    &project,
+                    &requirement,
+                    &run,
+                    workflow,
+                    now_ms,
+                )
+                .await;
+        }
+        Ok(())
+    }
+
+    async fn verify_or_execute_change_merge_for_completion(
+        &self,
+        store: &Mutex<FactoryStore>,
+        workflow: &WorkflowSpecV2,
+        run_id: &str,
+        change_id: &str,
+        now_ms: i64,
+    ) -> EngineResult<bool> {
+        let (has_pr_delivery, change, change_prs) = with_store(store, |s| {
+            let ch = s
+                .list_changes(Some(run_id), None)?
+                .into_iter()
+                .find(|c| c.id == change_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "change",
+                    id: change_id.to_string(),
+                })?;
+            let prs = s.list_change_repo_prs(Some(change_id))?;
+            Ok((
+                workflow_has_pr_delivery(workflow) || !prs.is_empty(),
+                ch,
+                prs,
+            ))
+        })?;
+
+        if !has_pr_delivery {
+            // Non-PR workflow (e.g. research spike): safe to mark Change Merged directly.
+            with_store(store, |s| {
+                let mut ch = change;
+                ch.status = ChangeStatus::Merged;
+                ch.merged_at_ms = Some(now_ms);
+                ch.updated_at_ms = now_ms;
+                s.upsert_change(&ch)?;
+                Ok(())
+            })?;
+            return Ok(true);
+        }
+
+        if change.target_repos.is_empty() {
+            return Ok(false);
+        }
+        let all_already_merged = change.target_repos.iter().all(|rid| {
+            change_prs.iter().any(|p| {
+                p.repo_id == *rid
+                    && p.state == ChangePrState::Merged
+                    && p.merge_commit_sha.is_some()
+            })
+        });
+        if all_already_merged {
+            with_store(store, |s| {
+                let mut ch = change;
+                ch.status = ChangeStatus::Merged;
+                ch.merged_at_ms = Some(ch.merged_at_ms.unwrap_or(now_ms));
+                ch.updated_at_ms = now_ms;
+                s.upsert_change(&ch)?;
+                Ok(())
+            })?;
+            return Ok(true);
+        }
+        if self.pr_plugin.is_some() {
+            return self
+                .execute_ordered_change_merge(store, run_id, change_id, now_ms)
+                .await;
+        }
+        Ok(false)
+    }
+
+    /// Ingest validated v2 stage artifacts (`plan.yaml`, `pr-result.json`, and `conflict_resolve`
+    /// `resolved.diff` materialization for `merge-verifier`) via `NodeTransport` (P0 #1/#2, P1 #5).
+    async fn ingest_v2_stage_artifacts(
+        &self,
+        store: &Mutex<FactoryStore>,
+        run: &Run,
+        completed_attempt: &StageAttempt,
+        now_ms: i64,
+    ) -> EngineResult<Option<String>> {
+        let artifacts_root = self
+            .work_root
+            .join("stages")
+            .join(&completed_attempt.id)
+            .join("artifacts");
+        let mut ingested_plan_yaml = None;
+
+        // 1. Ingest `plan.yaml` (if emitted by planning stage) -> persist validated Draft Plan!
+        if self
+            .transport
+            .path_exists(&artifacts_root.join("plan.yaml"))
+            .await
+            .unwrap_or(false)
+            && let Ok(Some((bytes, truncated))) = self
+                .transport
+                .read_bounded_contained_file(&artifacts_root, "plan.yaml", 256 * 1024)
+                .await
+            && !truncated
+            && let Ok(yaml_str) = String::from_utf8(bytes)
+        {
+            let parsed = parse_and_validate_plan_yaml(&yaml_str)?;
+            with_store(store, |s| {
+                let next_ver = s
+                    .list_plans(Some(&run.id))?
+                    .iter()
+                    .map(|p| p.version)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                let draft = Plan {
+                    id: format!("plan-{}", Uuid::new_v4().simple()),
+                    run_id: run.id.clone(),
+                    version: next_ver,
+                    implicit: false,
+                    status: PlanStatus::Draft,
+                    summary: parsed.summary,
+                    plan_yaml: yaml_str.clone(),
+                    delivery_override_json: None,
+                    created_at_ms: now_ms,
+                    approved_at_ms: None,
+                };
+                s.upsert_plan(&draft)?;
+                Ok(())
+            })?;
+            ingested_plan_yaml = Some(yaml_str);
+        }
+
+        // 2. Ingest `pr-result.json` on Change-scoped stages (e.g. `push_pr`) -> validate & persist `ChangeRepoPr` rows!
+        if let Some(ref cid) = completed_attempt.change_id
+            && self
+                .transport
+                .path_exists(&artifacts_root.join("pr-result.json"))
+                .await
+                .unwrap_or(false)
+            && let Ok(Some((bytes, truncated))) = self
+                .transport
+                .read_bounded_contained_file(&artifacts_root, "pr-result.json", 256 * 1024)
+                .await
+            && !truncated
+        {
+            #[derive(serde::Deserialize)]
+            #[serde(untagged)]
+            enum PrResultFile {
+                List(Vec<PrResultEntry>),
+                Wrapped { prs: Vec<PrResultEntry> },
+            }
+            #[derive(serde::Deserialize)]
+            struct PrResultEntry {
+                repo_id: String,
+                branch: String,
+                base_branch: String,
+                pr_number: u32,
+                #[serde(default)]
+                pr_url: Option<String>,
+                head_sha: String,
+                #[serde(default)]
+                merge_order: u32,
+                #[serde(default)]
+                parent_change_id: Option<String>,
+                #[serde(default)]
+                branch_point_sha: Option<String>,
+            }
+            let parsed: PrResultFile = serde_json::from_slice(&bytes)
+                .map_err(|e| EngineError::InvalidState(format!("malformed pr-result.json: {e}")))?;
+            let entries = match parsed {
+                PrResultFile::List(v) => v,
+                PrResultFile::Wrapped { prs } => prs,
+            };
+            with_store(store, |s| {
+                let change = s
+                    .list_changes(Some(&run.id), None)?
+                    .into_iter()
+                    .find(|c| c.id == *cid)
+                    .ok_or_else(|| EngineError::NotFound {
+                        entity: "change",
+                        id: cid.clone(),
+                    })?;
+                let repos = s.list_repositories()?;
+                let existing_prs = s.list_change_repo_prs(Some(cid))?;
+                for entry in entries {
+                    if entry.head_sha.trim().is_empty() {
+                        return Err(EngineError::InvalidState(
+                            "pr-result.json entry missing non-empty `head_sha`".into(),
+                        ));
+                    }
+                    let repo = repos
+                        .iter()
+                        .find(|r| r.id == entry.repo_id || r.slug == entry.repo_id)
+                        .ok_or_else(|| EngineError::NotFound {
+                            entity: "repository",
+                            id: entry.repo_id.clone(),
+                        })?;
+                    if !change.target_repos.iter().any(|rid| rid == &repo.id) {
+                        return Err(EngineError::InvalidState(format!(
+                            "pr-result.json repo `{}` is not in change `{}` target_repos",
+                            repo.id, cid
+                        )));
+                    }
+                    let existing_id = existing_prs
+                        .iter()
+                        .find(|p| p.repo_id == repo.id)
+                        .map(|p| p.id.clone())
+                        .unwrap_or_else(|| format!("pr-{}", Uuid::new_v4().simple()));
+                    s.upsert_change_repo_pr(&ChangeRepoPr {
+                        id: existing_id,
+                        run_id: run.id.clone(),
+                        plan_id: change.plan_id.clone(),
+                        change_id: change.id.clone(),
+                        repo_id: repo.id.clone(),
+                        repo_slug: repo.slug.clone(),
+                        branch: entry.branch,
+                        base_branch: entry.base_branch,
+                        merge_order: entry.merge_order,
+                        pr_number: Some(entry.pr_number),
+                        pr_url: entry.pr_url,
+                        expected_head_sha: Some(entry.head_sha.clone()),
+                        remote_head_sha: Some(entry.head_sha),
+                        pre_push_remote_sha: None,
+                        pending_push_head_sha: None,
+                        parent_change_id: entry.parent_change_id,
+                        branch_point_sha: entry.branch_point_sha,
+                        restack_state: RestackState::Idle,
+                        merge_commit_sha: None,
+                        state: ChangePrState::Open,
+                        cursor_json: "{}".into(),
+                        updated_at_ms: now_ms,
+                    })?;
+                }
+                Ok(())
+            })?;
+        }
+
+        // 3. P1 #5: When `conflict_resolve` finishes, materialize `resolved.diff` and independently
+        //    persist the 4-file `merge_verify/manifest-sha256` pin in coordinator SQLite!
+        if completed_attempt.stage_id == "conflict_resolve"
+            && let Some(ref cid) = completed_attempt.change_id
+        {
+            let maybe_pin = with_store(store, |s| {
+                let entries = s.list_task_memory_entries(&run.id, Some(cid))?;
+                let sha = entries
+                    .iter()
+                    .find(|e| e.mem_key == "conflict/manifest-sha256")
+                    .map(|e| e.content.clone());
+                let dir = entries
+                    .iter()
+                    .find(|e| e.mem_key == "conflict/stage-dir")
+                    .map(|e| e.content.clone());
+                let base = entries
+                    .iter()
+                    .find(|e| e.mem_key == "conflict/new-base-ref")
+                    .map(|e| e.content.clone());
+                let wt = s
+                    .list_changes(Some(&run.id), None)?
+                    .into_iter()
+                    .find(|c| c.id == *cid)
+                    .map(|c| c.workspace.active_cwd);
+                Ok(sha.zip(dir).zip(base).zip(wt))
+            })?;
+            if let Some((((prior_sha, prior_dir), new_base_ref), wt_path)) = maybe_pin {
+                let verifier_dir = self
+                    .work_root
+                    .join("stages")
+                    .join(format!("verify-{cid}-{now_ms}"));
+                let pinned = materialize_resolved_diff_for_merge_verifier(
+                    self.transport.as_ref(),
+                    Path::new(&wt_path),
+                    &new_base_ref,
+                    Path::new(&prior_dir),
+                    &prior_sha,
+                    &verifier_dir,
+                )
+                .await?;
+                with_store(store, |s| {
+                    for (k, v) in [
+                        ("merge_verify/manifest-sha256", pinned.manifest_sha256),
+                        (
+                            "merge_verify/stage-dir",
+                            verifier_dir.to_string_lossy().into_owned(),
+                        ),
+                    ] {
+                        s.upsert_task_memory_entry(&TaskMemoryEntry {
+                            id: format!("tm-{}", Uuid::new_v4().simple()),
+                            run_id: run.id.clone(),
+                            change_id: Some(cid.clone()),
+                            scope_kind: TaskMemoryScopeKind::Change,
+                            mem_key: k.into(),
+                            revision: 1,
+                            content_sha256: factory_memory::sha256_hex(v.as_bytes()),
+                            content: v,
+                            updated_at_ms: now_ms,
+                        })?;
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+
+        Ok(ingested_plan_yaml)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_conflict_and_queue_resolver(
+        &self,
+        store: &Mutex<FactoryStore>,
+        run_id: &str,
+        change_id: &str,
+        conflict_dir: &Path,
+        manifest_sha256: &str,
+        new_base_ref: &str,
+        now_ms: i64,
+    ) -> EngineResult<()> {
+        with_store(store, |s| {
+            for (k, v) in [
+                ("conflict/manifest-sha256", manifest_sha256.to_string()),
+                (
+                    "conflict/stage-dir",
+                    conflict_dir.to_string_lossy().into_owned(),
+                ),
+                ("conflict/new-base-ref", new_base_ref.to_string()),
+            ] {
+                s.upsert_task_memory_entry(&TaskMemoryEntry {
+                    id: format!("tm-{}", Uuid::new_v4().simple()),
+                    run_id: run_id.to_string(),
+                    change_id: Some(change_id.to_string()),
+                    scope_kind: TaskMemoryScopeKind::Change,
+                    mem_key: k.into(),
+                    revision: 1,
+                    content_sha256: factory_memory::sha256_hex(v.as_bytes()),
+                    content: v,
+                    updated_at_ms: now_ms,
+                })?;
+            }
+            if let Some(run) = s.list_runs()?.into_iter().find(|r| r.id == run_id)
+                && let Ok(wf) = parse_and_validate_workflow_v2(&run.workflow_yaml)
+                && let Ok(cr_stage) = find_stage_v2(&wf, "conflict_resolve", true)
+            {
+                let prior = s.list_stage_attempts(Some(run_id))?;
+                let next_no = prior
+                    .iter()
+                    .filter(|a| {
+                        a.stage_id == "conflict_resolve"
+                            && a.change_id.as_deref() == Some(change_id)
+                    })
+                    .map(|a| a.attempt_no)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                s.upsert_stage_attempt(&StageAttempt {
+                    id: format!("att-{}", Uuid::new_v4().simple()),
+                    run_id: run_id.to_string(),
+                    change_id: Some(change_id.to_string()),
+                    stage_id: cr_stage.id.clone(),
+                    stage_kind: StageKind::Harness,
+                    board_column: cr_stage.board_column,
+                    stage_label: cr_stage.label.clone().or_else(|| Some(cr_stage.id.clone())),
+                    attempt_no: next_no,
+                    parent_attempt_id: None,
+                    transition_reason: Some("restack_conflict".into()),
+                    node_id: Some(self.transport.node_id().clone()),
+                    persona_id: cr_stage.persona.clone(),
+                    mux_handle: None,
+                    last_event_offset: 0,
+                    status: StageAttemptStatus::Queued,
+                    verdict: None,
+                    outcome_transition: None,
+                    started_at_ms: now_ms,
+                    ended_at_ms: None,
+                })?;
+            }
+            Ok(())
+        })
+    }
+}
+
+fn workflow_has_pr_delivery(wf: &WorkflowSpecV2) -> bool {
+    let check_stage =
+        |s: &WorkflowStageSpecV2| s.kind == StageKind::Wait || s.id == "push_pr" || s.id == "merge";
+    wf.stages
+        .iter()
+        .any(|s| check_stage(s) || s.stages.iter().any(check_stage))
 }
 
 fn build_v2_stage_prompt(req: &Requirement, stage_id: &str, reason: Option<&str>) -> String {

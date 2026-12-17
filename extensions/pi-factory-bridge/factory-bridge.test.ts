@@ -744,4 +744,86 @@ describe("factory-bridge runtime invariants", () => {
     expect(completeRes.content[0].text).toContain("budget cap");
     await h2.fire("session_shutdown", {});
   });
+
+  test("RFC-004 P1-4: factory_complete_stage emits named transition and preserves it across reload", async () => {
+    const stageDirect = createStageDir({
+      stage_run_id: "st-named-transition-direct",
+      models: [{ provider: "anthropic", id: "claude-sonnet-4-6", thinking: "high" }],
+      max_transient_errors_before_failover: 1,
+      stage_budget_cap_usd: null,
+    });
+    process.env.FACTORY_STAGE_DIR = stageDirect;
+    const h = new MockPiHarness();
+    factoryBridgeExtension(h.api() as never);
+    await h.fire("session_start", {});
+
+    // Blank transition rejected cleanly
+    await expect(
+      h.tools
+        .get("factory_complete_stage")!
+        .execute("c-bad", { verdict: "pass", transition: "   ", summary: "bad" }, undefined, undefined, h.ctx)
+    ).rejects.toThrow("non-empty");
+
+    await h.tools
+      .get("factory_complete_stage")!
+      .execute(
+        "c-ok",
+        { verdict: "pass", transition: "re_discover", summary: "need deeper discovery" },
+        undefined,
+        undefined,
+        h.ctx
+      );
+    const directEvents = readEvents(stageDirect);
+    expect(
+      directEvents.some(
+        (e) =>
+          e.kind === "stage_completed" &&
+          e.verdict === "pass" &&
+          e.transition === "re_discover"
+      )
+    ).toBe(true);
+    await h.fire("session_shutdown", {});
+
+    // Crash recovery preserves pendingCompletion.transition!
+    const stageRec = createStageDir({
+      stage_run_id: "st-named-transition-recover",
+      models: [{ provider: "anthropic", id: "claude-sonnet-4-6", thinking: "high" }],
+      max_transient_errors_before_failover: 1,
+      stage_budget_cap_usd: null,
+    });
+    fs.writeFileSync(
+      path.join(stageRec, "bridge-cursor.json"),
+      JSON.stringify({
+        inboxOffset: 0,
+        lastProcessedSeq: 0,
+        initialPromptSent: true,
+        takeoverActive: false,
+        stageCompleted: false,
+        completedVerdict: null,
+        pendingCompletion: {
+          verdict: "pass",
+          transition: "re_discover",
+          summary: "recovered transition",
+          ts_ms: 54321,
+        },
+        cumulativeCostUsd: 0,
+        budgetExhausted: false,
+        modelIndex: 0,
+        failoverExhausted: false,
+      })
+    );
+    process.env.FACTORY_STAGE_DIR = stageRec;
+    const hRec = new MockPiHarness();
+    factoryBridgeExtension(hRec.api() as never);
+    await hRec.fire("session_start", {});
+    expect(
+      readEvents(stageRec).some(
+        (e) =>
+          e.kind === "stage_completed" &&
+          e.transition === "re_discover" &&
+          e.summary === "recovered transition"
+      )
+    ).toBe(true);
+    await hRec.fire("session_shutdown", {});
+  });
 });

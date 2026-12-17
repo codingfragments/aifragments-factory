@@ -312,6 +312,7 @@ dependencies = [
  "factory-harness",
  "factory-memory",
  "factory-mux",
+ "factory-plugins",
  "factory-store",
  "factory-transport",
  "serde",

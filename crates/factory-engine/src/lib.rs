@@ -23,8 +23,8 @@ pub use error::{EngineError, EngineResult};
 pub use orchestrator::{FactoryEngine, StageAdvanceOutcome, StartRequirementInput, StartedRun};
 pub use plan_v2::{
     PlanChangeSpecYaml, PlanDeliveryOverrideYaml, PlanSpecYaml, ReplanOutcome,
-    build_change_workspace, parse_and_validate_plan_yaml, select_ready_changes,
-    supersede_active_plan_for_replan,
+    build_change_workspace, order_changes_by_plan, parse_and_validate_plan_yaml,
+    select_ready_changes, supersede_active_plan_for_replan,
 };
 pub use restack::{
     ArtifactInputManifest, PinnedArtifactInputs, RestackOutcome,

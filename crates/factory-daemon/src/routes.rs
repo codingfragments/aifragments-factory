@@ -585,13 +585,30 @@ async fn post_resolve_gate(
                     )
                 })?;
             if let GatePayload::HumanStageDecision {
-                ref transitions, ..
+                ref transitions,
+                allow_plan_edit,
+                ..
             } = gate_request
-                && !transitions.iter().any(|t| t == chosen)
             {
-                return Err(ApiError::BadRequest(format!(
-                    "transition `{chosen}` is not a declared transition for gate `{gate_id}`"
-                )));
+                if !transitions.iter().any(|t| t == chosen) {
+                    return Err(ApiError::BadRequest(format!(
+                        "transition `{chosen}` is not a declared transition for gate `{gate_id}`"
+                    )));
+                }
+                // P0 #4: Enforce `allow_plan_edit` AND validate `plan_yaml` BEFORE resolving the gate
+                // so invalid YAML or disallowed edits NEVER leave a stranded resolved gate!
+                if let Some(plan_val) = req.response.get("plan_yaml") {
+                    if !allow_plan_edit {
+                        return Err(ApiError::BadRequest(format!(
+                            "gate `{gate_id}` does not allow plan edits (`allow_plan_edit=false`)"
+                        )));
+                    }
+                    let plan_str = plan_val.as_str().ok_or_else(|| {
+                        ApiError::BadRequest("`plan_yaml` must be a YAML string".into())
+                    })?;
+                    factory_engine::parse_and_validate_plan_yaml(plan_str)
+                        .map_err(|e| ApiError::BadRequest(format!("invalid `plan_yaml`: {e}")))?;
+                }
             }
             let run_lock = state.run_lock(&run_id)?;
             let _guard = run_lock.lock().await;

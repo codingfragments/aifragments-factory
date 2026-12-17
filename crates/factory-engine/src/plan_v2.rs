@@ -133,6 +133,25 @@ pub fn parse_and_validate_plan_yaml(raw_yaml: &str) -> EngineResult<PlanSpecYaml
     Ok(spec)
 }
 
+/// Sort Changes deterministically in the exact order declared by `plan_yaml` (falling back to
+/// `created_at_ms` + `slug` for carried Changes omitted from the YAML — P1 #3).
+pub fn order_changes_by_plan(plan_yaml: &str, changes: &mut [Change]) {
+    let rank_by_slug: BTreeMap<String, usize> = parse_and_validate_plan_yaml(plan_yaml)
+        .map(|p| {
+            p.changes
+                .into_iter()
+                .enumerate()
+                .map(|(idx, c)| (c.id, idx))
+                .collect()
+        })
+        .unwrap_or_default();
+    changes.sort_by(|a, b| {
+        let ra = rank_by_slug.get(&a.slug).copied().unwrap_or(usize::MAX);
+        let rb = rank_by_slug.get(&b.slug).copied().unwrap_or(usize::MAX);
+        (ra, a.created_at_ms, &a.slug).cmp(&(rb, b.created_at_ms, &b.slug))
+    });
+}
+
 /// Select `Queued` Changes eligible to start next under `execution_mode` & `delivery` policy (P1 #9):
 /// - `Sequential`: enforces strict in-order progression independently of `BranchStrategy`!
 ///   - Under `RebaseOnMain`: at most ONE non-merged active Change at a time.
@@ -407,12 +426,14 @@ pub fn supersede_active_plan_for_replan(
     let mut new_changes = Vec::new();
     let mut carried_slugs = BTreeSet::new();
 
-    for spec_ch in &parsed.changes {
+    for (idx, spec_ch) in parsed.changes.iter().enumerate() {
+        let ts = now_ms.saturating_add(idx as i64);
         if let Some(&prev_merged) = merged_by_slug.get(spec_ch.id.as_str()) {
             let mut frozen = prev_merged.clone();
             frozen.id = format!("ch-{}", Uuid::new_v4().simple());
             frozen.plan_id = new_plan_id.clone();
             frozen.status = ChangeStatus::Merged;
+            frozen.created_at_ms = ts;
             carried_merged_changes.push(frozen);
             carried_slugs.insert(spec_ch.id.clone());
             continue;
@@ -438,7 +459,7 @@ pub fn supersede_active_plan_for_replan(
             status: ChangeStatus::Queued,
             current_stage: None,
             review_cycle_count: 0,
-            created_at_ms: now_ms,
+            created_at_ms: ts,
             updated_at_ms: now_ms,
             merged_at_ms: None,
         });

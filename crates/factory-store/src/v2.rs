@@ -1114,11 +1114,187 @@ impl FactoryStore {
         })
     }
 
+    /// Atomically consume a completed parent attempt AND open a `StageKind::Human` attempt +
+    /// `HumanStageDecision` gate in ONE `BEGIN IMMEDIATE` transaction (P0 #4).
+    pub fn transition_completed_attempt_to_human_gate_atomic(
+        &self,
+        run_id: &str,
+        parent_attempt_id: &str,
+        next_attempt: &StageAttempt,
+        gate: &GateRecord,
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        self.with_write_tx(|tx| {
+            crate::verify_consumable_parent_attempt(tx, run_id, parent_attempt_id)?;
+            tx.execute(
+                "UPDATE stage_attempts SET consumed_at_ms = ?1 WHERE id = ?2 AND run_id = ?3",
+                params![now_ms, parent_attempt_id, run_id],
+            )?;
+            self.upsert_stage_attempt(next_attempt)?;
+            let _ = self.register_gate_request(gate)?;
+            if let Some(ref cid) = next_attempt.change_id {
+                let ch_s = encode_enum(&ChangeStatus::WaitingForHuman)?;
+                tx.execute(
+                    "UPDATE changes SET status = ?1, current_stage = ?2, updated_at_ms = ?3
+                     WHERE id = ?4 AND run_id = ?5",
+                    params![ch_s, next_attempt.stage_id, now_ms, cid, run_id],
+                )?;
+                let changes = self.list_changes(Some(run_id), None)?;
+                let agg_s = encode_enum(&aggregate_run_status_from_changes(&changes))?;
+                tx.execute(
+                    "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                    params![agg_s, now_ms, run_id],
+                )?;
+            } else {
+                let run_s = encode_enum(&RunStatus::WaitingForHuman)?;
+                tx.execute(
+                    "UPDATE runs SET status = ?1, current_stage = ?2, updated_at_ms = ?3 WHERE id = ?4",
+                    params![run_s, next_attempt.stage_id, now_ms, run_id],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Atomically consume a completed parent attempt AND open a `StageKind::Wait` attempt +
+    /// `ExternalWait` row in ONE `BEGIN IMMEDIATE` transaction (P0 #4).
+    pub fn transition_completed_attempt_to_external_wait_atomic(
+        &self,
+        run_id: &str,
+        parent_attempt_id: &str,
+        next_attempt: &StageAttempt,
+        wait: &ExternalWait,
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        self.with_write_tx(|tx| {
+            crate::verify_consumable_parent_attempt(tx, run_id, parent_attempt_id)?;
+            tx.execute(
+                "UPDATE stage_attempts SET consumed_at_ms = ?1 WHERE id = ?2 AND run_id = ?3",
+                params![now_ms, parent_attempt_id, run_id],
+            )?;
+            self.upsert_stage_attempt(next_attempt)?;
+            self.upsert_external_wait(wait)?;
+            if let Some(ref cid) = next_attempt.change_id {
+                let ch_s = encode_enum(&ChangeStatus::WaitingForExternal)?;
+                tx.execute(
+                    "UPDATE changes SET status = ?1, current_stage = ?2, updated_at_ms = ?3
+                     WHERE id = ?4 AND run_id = ?5",
+                    params![ch_s, next_attempt.stage_id, now_ms, cid, run_id],
+                )?;
+                let changes = self.list_changes(Some(run_id), None)?;
+                let agg_s = encode_enum(&aggregate_run_status_from_changes(&changes))?;
+                tx.execute(
+                    "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                    params![agg_s, now_ms, run_id],
+                )?;
+            } else {
+                let run_s = encode_enum(&RunStatus::WaitingForExternal)?;
+                tx.execute(
+                    "UPDATE runs SET status = ?1, current_stage = ?2, updated_at_ms = ?3 WHERE id = ?4",
+                    params![run_s, next_attempt.stage_id, now_ms, run_id],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Atomically consume a completed parent attempt AND enter `change_loop` (activating Plan +
+    /// upserting Changes + inserting 1..N initial `Queued` attempts) in ONE transaction (P0 #2/#4).
+    #[allow(clippy::too_many_arguments)]
+    pub fn transition_completed_attempt_to_change_loop_atomic(
+        &self,
+        run_id: &str,
+        parent_attempt_id: &str,
+        plan_to_activate: Option<&Plan>,
+        changes_to_upsert: &[Change],
+        initial_attempts: &[StageAttempt],
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        self.with_write_tx(|tx| {
+            crate::verify_consumable_parent_attempt(tx, run_id, parent_attempt_id)?;
+            tx.execute(
+                "UPDATE stage_attempts SET consumed_at_ms = ?1 WHERE id = ?2 AND run_id = ?3",
+                params![now_ms, parent_attempt_id, run_id],
+            )?;
+            if let Some(plan) = plan_to_activate {
+                tx.execute(
+                    "UPDATE plans SET status = 'superseded' WHERE run_id = ?1 AND status = 'active' AND id != ?2",
+                    params![run_id, plan.id],
+                )?;
+                self.upsert_plan(plan)?;
+            }
+            for ch in changes_to_upsert {
+                self.upsert_change(ch)?;
+            }
+            for att in initial_attempts {
+                self.upsert_stage_attempt(att)?;
+            }
+            let changes = self.list_changes(Some(run_id), None)?;
+            let agg_s = encode_enum(&aggregate_run_status_from_changes(&changes))?;
+            let stage_name = initial_attempts
+                .first()
+                .map(|a| a.stage_id.as_str())
+                .unwrap_or("change_loop");
+            tx.execute(
+                "UPDATE runs SET status = ?1, current_stage = ?2, updated_at_ms = ?3 WHERE id = ?4",
+                params![agg_s, stage_name, now_ms, run_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// List all `Queued` `StageKind::Harness` attempts whose Run is non-terminal/non-paused and
+    /// whose Change (if any) belongs to the Run's active Plan (for crash-safe startup dispatch — P0 #3).
+    pub fn list_queued_harness_attempts(&self) -> StoreResult<Vec<StageAttempt>> {
+        let mut out = Vec::new();
+        for run in self.list_runs()? {
+            if matches!(
+                run.status,
+                RunStatus::Completed
+                    | RunStatus::Failed
+                    | RunStatus::Cancelled
+                    | RunStatus::PausedForTakeover
+                    | RunStatus::NeedsIntervention
+            ) {
+                continue;
+            }
+            let active_plan_id = self.get_active_plan(&run.id)?.map(|p| p.id);
+            let changes = self.list_changes(Some(&run.id), None)?;
+            for att in self.list_stage_attempts(Some(&run.id))? {
+                if att.stage_kind != StageKind::Harness
+                    || att.status != StageAttemptStatus::Queued
+                    || att.mux_handle.is_some()
+                {
+                    continue;
+                }
+                if let Some(ref cid) = att.change_id {
+                    let Some(ch) = changes.iter().find(|c| c.id == *cid) else {
+                        continue;
+                    };
+                    if active_plan_id.as_deref() != Some(ch.plan_id.as_str())
+                        || matches!(
+                            ch.status,
+                            ChangeStatus::Superseded
+                                | ChangeStatus::Cancelled
+                                | ChangeStatus::Merged
+                                | ChangeStatus::PausedForTakeover
+                                | ChangeStatus::NeedsIntervention
+                        )
+                    {
+                        continue;
+                    }
+                }
+                out.push(att);
+            }
+        }
+        Ok(out)
+    }
+
     // ---- Coordinator-Only `HumanStageDecision` Transactional Consumption (RFC-004 §3.4) ----
 
     /// Atomically validate & consume a resolved coordinator-only `HumanStageDecision` gate and commit
-    /// its durable workflow transition (optional successor attempt/gate/wait, optional Plan YAML edit,
-    /// or terminal Run/Requirement status) in ONE `BEGIN IMMEDIATE` transaction (P0 #3).
+    /// its durable workflow transition (optional successor attempt/gate/wait, optional Plan activation
+    /// + multi-Change fan-out, optional Plan YAML edit, or terminal Run status) in ONE transaction (P0 #2/#3/#4).
     #[allow(clippy::too_many_arguments)]
     pub fn consume_human_stage_decision_and_transition_atomic(
         &self,
@@ -1129,6 +1305,9 @@ impl FactoryStore {
         next_wait: Option<&ExternalWait>,
         terminal_run_status: Option<RunStatus>,
         updated_plan_yaml: Option<&str>,
+        plan_to_activate: Option<&Plan>,
+        fanout_changes: &[Change],
+        fanout_attempts: &[StageAttempt],
         now_ms: i64,
     ) -> StoreResult<(String, String)> {
         self.with_write_tx(|tx| {
@@ -1337,15 +1516,43 @@ impl FactoryStore {
                 ],
             )?;
 
-            if let Some(new_plan_yaml) = updated_plan_yaml {
+            if let Some(plan) = plan_to_activate {
                 tx.execute(
+                    "UPDATE plans SET status = 'superseded' WHERE run_id = ?1 AND status = 'active' AND id != ?2",
+                    params![run_id, plan.id],
+                )?;
+                self.upsert_plan(plan)?;
+            } else if let Some(new_plan_yaml) = updated_plan_yaml {
+                let updated = tx.execute(
                     "UPDATE plans SET plan_yaml = ?1, approved_at_ms = COALESCE(approved_at_ms, ?2)
                      WHERE run_id = ?3 AND status = 'active'",
                     params![new_plan_yaml, now_ms, run_id],
                 )?;
+                if updated != 1 {
+                    return Err(StoreError::TransitionConflict(format!(
+                        "cannot apply edited plan_yaml: no active Plan exists for run `{run_id}`"
+                    )));
+                }
             }
 
-            if let Some(next_att) = next_attempt {
+            if !fanout_changes.is_empty() || !fanout_attempts.is_empty() {
+                for ch in fanout_changes {
+                    self.upsert_change(ch)?;
+                }
+                for att in fanout_attempts {
+                    self.upsert_stage_attempt(att)?;
+                }
+                let changes = self.list_changes(Some(run_id), None)?;
+                let agg = encode_enum(&aggregate_run_status_from_changes(&changes))?;
+                let first_stage = fanout_attempts
+                    .first()
+                    .map(|a| a.stage_id.as_str())
+                    .unwrap_or("change_loop");
+                tx.execute(
+                    "UPDATE runs SET status = ?1, current_stage = ?2, updated_at_ms = ?3 WHERE id = ?4",
+                    params![agg, first_stage, now_ms, run_id],
+                )?;
+            } else if let Some(next_att) = next_attempt {
                 self.upsert_stage_attempt(next_att)?;
                 if let Some(ng) = next_human_gate {
                     let _ = self.register_gate_request(ng)?;
@@ -1414,7 +1621,17 @@ impl FactoryStore {
         now_ms: i64,
     ) -> StoreResult<(String, String)> {
         self.consume_human_stage_decision_and_transition_atomic(
-            run_id, gate_id, None, None, None, None, None, now_ms,
+            run_id,
+            gate_id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            &[],
+            now_ms,
         )
     }
 
@@ -1467,7 +1684,7 @@ impl FactoryStore {
     }
 
     /// Atomically commit external sensor observations + compare-and-consume wait/attempt/ledger/memory
-    /// in ONE `BEGIN IMMEDIATE` transaction (P0 #2 & P1 #8).
+    /// AND persist the durable successor attempt/gate/wait in ONE `BEGIN IMMEDIATE` transaction (P0 #2/#3).
     #[allow(clippy::too_many_arguments)]
     pub fn commit_external_wait_evaluation_atomic(
         &self,
@@ -1480,6 +1697,9 @@ impl FactoryStore {
         consumed_ledger_ids: &[String],
         review_comments_task_entry: Option<&TaskMemoryEntry>,
         triggered_transition: Option<&str>,
+        successor_attempt: Option<&StageAttempt>,
+        successor_gate: Option<&GateRecord>,
+        successor_wait: Option<&ExternalWait>,
         escalate_change_ids: &[String],
         now_ms: i64,
     ) -> StoreResult<()> {
@@ -1505,6 +1725,19 @@ impl FactoryStore {
                     "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
                     params![ni_run, now_ms, run_id],
                 )?;
+                return Ok(());
+            }
+
+            // Even on StillWaiting (e.g. partial multi-repo merge), mark already-applied ledger entries consumed!
+            if triggered_transition.is_none() {
+                for lid in consumed_ledger_ids {
+                    tx.execute(
+                        "UPDATE external_event_ledger
+                         SET consumed_by_wait_id = ?1
+                         WHERE id = ?2 AND consumed_by_wait_id IS NULL",
+                        params![wait_id, lid],
+                    )?;
+                }
                 return Ok(());
             }
 
@@ -1547,14 +1780,43 @@ impl FactoryStore {
                     self.upsert_task_memory_entry(tm)?;
                 }
 
-                if transition_key == "merged_externally" {
+                // P0 #3: Atomically persist the durable successor (Harness / Human / Wait) inside the
+                // EXACT SAME transaction that consumes the wait so no transition is ever lost on crash!
+                if let Some(succ) = successor_attempt {
+                    self.upsert_stage_attempt(succ)?;
+                    if let Some(sg) = successor_gate {
+                        let _ = self.register_gate_request(sg)?;
+                    }
+                    if let Some(sw) = successor_wait {
+                        self.upsert_external_wait(sw)?;
+                    }
+                    let next_ch_status = match succ.stage_kind {
+                        StageKind::Human => ChangeStatus::WaitingForHuman,
+                        StageKind::Wait => ChangeStatus::WaitingForExternal,
+                        _ => ChangeStatus::Queued,
+                    };
+                    let next_ch_s = encode_enum(&next_ch_status)?;
+                    tx.execute(
+                        "UPDATE changes SET status = ?1, current_stage = ?2, updated_at_ms = ?3
+                         WHERE id = ?4 AND run_id = ?5",
+                        params![next_ch_s, succ.stage_id, now_ms, change_id, run_id],
+                    )?;
+                } else if transition_key == "merged_externally" {
                     let merged_s = encode_enum(&ChangeStatus::Merged)?;
                     tx.execute(
                         "UPDATE changes SET status = ?1, merged_at_ms = COALESCE(merged_at_ms, ?2), updated_at_ms = ?2
                          WHERE id = ?3 AND run_id = ?4",
                         params![merged_s, now_ms, change_id, run_id],
                     )?;
+                } else if transition_key == "closed_without_merge" {
+                    let ni_s = encode_enum(&ChangeStatus::NeedsIntervention)?;
+                    tx.execute(
+                        "UPDATE changes SET status = ?1, updated_at_ms = ?2
+                         WHERE id = ?3 AND run_id = ?4",
+                        params![ni_s, now_ms, change_id, run_id],
+                    )?;
                 }
+
                 let changes = self.list_changes(Some(run_id), None)?;
                 let agg_s = encode_enum(&aggregate_run_status_from_changes(&changes))?;
                 tx.execute(
@@ -1656,6 +1918,15 @@ impl FactoryStore {
                         self.cancel_gate(&g.id, now_ms)?;
                     }
                 }
+                // P1 #1: Mark active/unconsumed attempts of superseded Changes as Cancelled & consumed
+                // so superseded work can never advance after replan!
+                let cancelled_s = encode_enum(&StageAttemptStatus::Aborted)?;
+                tx.execute(
+                    "UPDATE stage_attempts
+                     SET status = ?1, ended_at_ms = COALESCE(ended_at_ms, ?2), consumed_at_ms = COALESCE(consumed_at_ms, ?2)
+                     WHERE run_id = ?3 AND change_id = ?4 AND consumed_at_ms IS NULL",
+                    params![cancelled_s, now_ms, run_id, ch.id],
+                )?;
             }
 
             self.upsert_plan(new_plan)?;

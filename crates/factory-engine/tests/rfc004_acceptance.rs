@@ -1527,6 +1527,65 @@ async fn acceptance_check_5_three_deep_squash_stack_crash_recovery_takeover_and_
         }
     );
 
+    // P0 #6: Even if a sensor poll observed an unexpected remote commit `B` and stored it in
+    // `remote_head_sha`, fresh restack MUST compare strictly against `expected_head_sha` (`A`)
+    // and escalate `EscalatedRemoteDivergence` without rebasing or overwriting `B`!
+    {
+        fs::write(wt_c2.join("human_push.txt"), "human-commit\n").unwrap();
+        run_git(&wt_c2, &["add", "human_push.txt"]);
+        run_git(&wt_c2, &["commit", "-m", "human out-of-band push"]);
+        run_git(&wt_c2, &["push", "origin", "feat/ch-2"]);
+        let human_remote_sha = run_git(&wt_c2, &["rev-parse", "HEAD"]);
+        {
+            let s = store.lock().unwrap();
+            let mut pr2 = s
+                .list_change_repo_prs(Some("s-ch2"))
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap();
+            // Simulate sensor poll updating `remote_head_sha` while `expected_head_sha` stays `new_c2_head`!
+            pr2.expected_head_sha = Some(new_c2_head.clone());
+            pr2.remote_head_sha = Some(human_remote_sha.clone());
+            pr2.branch_point_sha = Some(c1_head.clone());
+            pr2.restack_state = RestackState::Idle;
+            s.upsert_change_repo_pr(&pr2).unwrap();
+        }
+        let div_res = restack_change_repo_pr(
+            &store,
+            &transport,
+            plugin.as_ref(),
+            run_id,
+            "s-ch2",
+            "repo-atlas-api",
+            "main",
+            "origin/main",
+            None,
+            27,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            div_res,
+            RestackOutcome::EscalatedRemoteDivergence {
+                actual_remote_sha: human_remote_sha.clone()
+            },
+            "sensor-observed remote_head_sha MUST NEVER authorize overwriting an unexpected human push!"
+        );
+        // Restore `s-ch2` status & remote tip for subsequent conflict check
+        {
+            let s = store.lock().unwrap();
+            let mut c2 = s
+                .list_changes(Some(run_id), None)
+                .unwrap()
+                .into_iter()
+                .find(|c| c.id == "s-ch2")
+                .unwrap();
+            c2.status = ChangeStatus::WaitingForExternal;
+            s.upsert_change(&c2).unwrap();
+        }
+    }
+
     // CRITICAL: Grandchild `s-ch3` STILL preserves its OLD `branch_point_sha == c2_old_head`!
     {
         let pr3 = store

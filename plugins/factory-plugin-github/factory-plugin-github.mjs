@@ -229,9 +229,10 @@ function handleMerge(params) {
 	);
 	const view = JSON.parse(viewRaw);
 	if (view.state === 'MERGED') {
+		const headMatches = Boolean(expected_head_sha) && view.headRefOid === expected_head_sha;
 		return {
-			merged: Boolean(view.mergeCommit?.oid),
-			already_merged_externally: true,
+			merged: headMatches && Boolean(view.mergeCommit?.oid),
+			already_merged_externally: headMatches,
 			pending: false,
 			merge_commit_sha: view.mergeCommit?.oid || null,
 			merged_into_branch: view.baseRefName || null,
