@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::BTreeSet;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -193,6 +194,8 @@ pub enum GateModalKind {
         goal: String,
         chunk_lines: Vec<String>,
         chunk_scroll: u16,
+        /// Explicit human acknowledgement flag for questionless Briefs (P0).
+        acknowledged: bool,
         /// All structured questions from `BriefChunk.questions` + `summary_questions` (P0-2).
         questions: Vec<QuestionDraft>,
         focus: BriefFocus,
@@ -271,16 +274,19 @@ impl GateModalState {
                 for q in summary_questions {
                     questions.push(QuestionDraft::from_question(q));
                 }
-                let initial_focus = if questions.is_empty() {
-                    BriefFocus::Chunks
-                } else {
-                    BriefFocus::QuestionOptions(0)
+                let initial_focus = match questions.first() {
+                    None => BriefFocus::Chunks,
+                    Some(first) if first.question.options.is_empty() => {
+                        BriefFocus::QuestionCustom(0)
+                    }
+                    Some(_) => BriefFocus::QuestionOptions(0),
                 };
                 GateModalKind::Brief {
                     title: title.clone(),
                     goal: goal.clone(),
                     chunk_lines,
                     chunk_scroll: 0,
+                    acknowledged: false,
                     questions,
                     focus: initial_focus,
                     notes: String::new(),
@@ -357,7 +363,10 @@ impl GateModalState {
                 Ok(serde_json::json!({ "answers": answers }))
             }
             GateModalKind::Brief {
-                questions, notes, ..
+                acknowledged,
+                questions,
+                notes,
+                ..
             } => {
                 let mut answers = serde_json::Map::new();
                 for q in questions {
@@ -366,12 +375,15 @@ impl GateModalState {
                     }
                 }
                 let trimmed = notes.trim();
-                // Require at least one explicit question answer (if structured questions exist) or explicit notes
-                if !questions.is_empty() && answers.is_empty() && trimmed.is_empty() {
-                    return Err(
-                        "Answer at least one Brief question (Space) or enter notes before submitting."
-                            .into(),
-                    );
+                // P0: Require explicit human action — NEVER submit an untouched Brief (with OR without questions).
+                if answers.is_empty() && trimmed.is_empty() && !*acknowledged {
+                    return Err(if questions.is_empty() {
+                        "Explicitly acknowledge the Brief (Space on Chunks) or enter notes before submitting."
+                            .into()
+                    } else {
+                        "Answer at least one Brief question (Space), acknowledge (Space on Chunks), or enter notes."
+                            .into()
+                    });
                 }
                 Ok(serde_json::json!({
                     "answers": answers,
@@ -445,6 +457,12 @@ impl FeedbackModalState {
 pub enum ActiveModal {
     Gate(GateModalState),
     Feedback(FeedbackModalState),
+    /// Dedicated wrapped modal displaying the full copyable Rex CLI fallback command (RFC-001).
+    RexFallback {
+        attempt_id: String,
+        reason: String,
+        cli_command: String,
+    },
     Help,
 }
 
@@ -462,6 +480,9 @@ pub struct App {
     pub selected_gate_id: Option<String>,
     pub dag_scroll: u16,
     pub hub_scroll: u16,
+    /// Exact wrapped max scroll bounds updated by `ui::render` from Ratatui's `Paragraph::line_count`.
+    pub dag_max_scroll: Cell<u16>,
+    pub hub_max_scroll: Cell<u16>,
     pub modal: Option<ActiveModal>,
     pub toast: Option<Toast>,
     pub submitting: bool,
@@ -492,6 +513,8 @@ impl App {
             selected_gate_id: None,
             dag_scroll: 0,
             hub_scroll: 0,
+            dag_max_scroll: Cell::new(u16::MAX),
+            hub_max_scroll: Cell::new(u16::MAX),
             modal: None,
             toast: None,
             submitting: false,
@@ -650,10 +673,8 @@ impl App {
     pub fn update_snapshot(&mut self, snapshot: FactorySnapshot) {
         self.snapshot = snapshot;
         self.reconcile_selection();
-        let max_dag = self.selected_run_dag_lines().len().saturating_sub(1) as u16;
-        self.dag_scroll = self.dag_scroll.min(max_dag);
-        let max_hub = self.hub_total_lines().saturating_sub(1) as u16;
-        self.hub_scroll = self.hub_scroll.min(max_hub);
+        self.dag_scroll = self.dag_scroll.min(self.dag_max_scroll.get());
+        self.hub_scroll = self.hub_scroll.min(self.hub_max_scroll.get());
     }
 
     fn reconcile_selection(&mut self) {
@@ -745,13 +766,21 @@ impl App {
                         reason,
                         cli_command,
                     }) => {
-                        self.set_toast(ToastTone::Info, format!("{reason} Run: {cli_command}"));
+                        self.modal = Some(ActiveModal::RexFallback {
+                            attempt_id,
+                            reason: reason.clone(),
+                            cli_command: cli_command.clone(),
+                        });
+                        self.set_toast(ToastTone::Info, format!("Rex command: {cli_command}"));
                     }
                     Ok(FocusOutcome::AttachCommand { cli_command }) => {
-                        self.set_toast(
-                            ToastTone::Info,
-                            format!("Attach to Rex pane: {cli_command}"),
-                        );
+                        self.modal = Some(ActiveModal::RexFallback {
+                            attempt_id,
+                            reason: "Attach directly to the live Rex pane using this command:"
+                                .into(),
+                            cli_command: cli_command.clone(),
+                        });
+                        self.set_toast(ToastTone::Info, format!("Rex command: {cli_command}"));
                     }
                     Err(err) => {
                         self.set_toast(ToastTone::Error, format!("Rex focus failed: {err}"));
@@ -883,12 +912,11 @@ impl App {
             KeyCode::Char('J') | KeyCode::PageDown => {
                 match self.active_tab {
                     ActiveTab::Runs => {
-                        let max_scroll =
-                            self.selected_run_dag_lines().len().saturating_sub(1) as u16;
+                        let max_scroll = self.dag_max_scroll.get();
                         self.dag_scroll = self.dag_scroll.saturating_add(4).min(max_scroll);
                     }
                     ActiveTab::Hub => {
-                        let max_scroll = self.hub_total_lines().saturating_sub(1) as u16;
+                        let max_scroll = self.hub_max_scroll.get();
                         self.hub_scroll = self.hub_scroll.saturating_add(4).min(max_scroll);
                     }
                     ActiveTab::Gates => self.move_selection(1),
@@ -947,7 +975,7 @@ impl App {
                 self.selected_gate_id = Some(ids[next].clone());
             }
             ActiveTab::Hub => {
-                let max_scroll = self.hub_total_lines().saturating_sub(1) as u16;
+                let max_scroll = self.hub_max_scroll.get();
                 if delta > 0 {
                     self.hub_scroll = self.hub_scroll.saturating_add(1).min(max_scroll);
                 } else {
@@ -1108,6 +1136,12 @@ impl App {
                     key.code,
                     KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter
                 ) {
+                    return None;
+                }
+                None
+            }
+            ActiveModal::RexFallback { .. } => {
+                if matches!(key.code, KeyCode::Enter | KeyCode::Char('q')) {
                     return None;
                 }
                 None
@@ -1348,134 +1382,200 @@ impl App {
             GateModalKind::Brief {
                 chunk_lines,
                 chunk_scroll,
+                acknowledged,
                 questions,
                 focus,
                 notes,
                 ..
-            } => match key.code {
-                KeyCode::Tab => {
-                    *focus = match *focus {
-                        BriefFocus::Chunks => {
-                            if questions.is_empty() {
-                                BriefFocus::Notes
-                            } else {
-                                BriefFocus::QuestionOptions(0)
-                            }
-                        }
-                        BriefFocus::QuestionOptions(idx) => BriefFocus::QuestionCustom(idx),
-                        BriefFocus::QuestionCustom(idx) => {
-                            if idx + 1 < questions.len() {
-                                BriefFocus::QuestionOptions(idx + 1)
-                            } else {
-                                BriefFocus::Notes
-                            }
-                        }
-                        BriefFocus::Notes => BriefFocus::Chunks,
-                    };
-                    None
-                }
-                KeyCode::BackTab => {
-                    *focus = match *focus {
-                        BriefFocus::Chunks => BriefFocus::Notes,
-                        BriefFocus::Notes => {
-                            if questions.is_empty() {
-                                BriefFocus::Chunks
-                            } else {
-                                BriefFocus::QuestionCustom(questions.len() - 1)
-                            }
-                        }
-                        BriefFocus::QuestionCustom(idx) => BriefFocus::QuestionOptions(idx),
-                        BriefFocus::QuestionOptions(idx) => {
-                            if idx == 0 {
-                                BriefFocus::Chunks
-                            } else {
-                                BriefFocus::QuestionCustom(idx - 1)
-                            }
-                        }
-                    };
-                    None
-                }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    match *focus {
-                        BriefFocus::Chunks => *chunk_scroll = chunk_scroll.saturating_sub(1),
-                        BriefFocus::QuestionOptions(idx) => {
-                            if let Some(q) = questions.get_mut(idx)
-                                && q.cursor > 0
-                            {
-                                q.cursor -= 1;
-                            }
-                        }
-                        BriefFocus::QuestionCustom(_) | BriefFocus::Notes => {}
+            } => {
+                let focus_for_question = |idx: usize, qs: &[QuestionDraft]| -> BriefFocus {
+                    if qs.get(idx).is_some_and(|q| q.question.options.is_empty()) {
+                        BriefFocus::QuestionCustom(idx)
+                    } else {
+                        BriefFocus::QuestionOptions(idx)
                     }
-                    None
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    match *focus {
-                        BriefFocus::Chunks => {
-                            let max_scroll = chunk_lines.len().saturating_sub(1) as u16;
-                            *chunk_scroll = chunk_scroll.saturating_add(1).min(max_scroll);
-                        }
-                        BriefFocus::QuestionOptions(idx) => {
-                            if let Some(q) = questions.get_mut(idx)
-                                && q.cursor + 1 < q.question.options.len()
-                            {
-                                q.cursor += 1;
+                };
+                match key.code {
+                    KeyCode::Tab => {
+                        *focus = match *focus {
+                            BriefFocus::Chunks => {
+                                if questions.is_empty() {
+                                    BriefFocus::Notes
+                                } else {
+                                    focus_for_question(0, questions)
+                                }
                             }
-                        }
-                        BriefFocus::QuestionCustom(_) | BriefFocus::Notes => {}
+                            BriefFocus::QuestionOptions(idx) => BriefFocus::QuestionCustom(idx),
+                            BriefFocus::QuestionCustom(idx) => {
+                                if idx + 1 < questions.len() {
+                                    focus_for_question(idx + 1, questions)
+                                } else {
+                                    BriefFocus::Notes
+                                }
+                            }
+                            BriefFocus::Notes => BriefFocus::Chunks,
+                        };
+                        None
                     }
-                    None
-                }
-                KeyCode::Char(' ') => {
-                    if let BriefFocus::QuestionOptions(idx) = *focus
-                        && let Some(q) = questions.get_mut(idx)
-                    {
-                        q.toggle_current();
-                    } else if matches!(*focus, BriefFocus::QuestionCustom(_) | BriefFocus::Notes) {
+                    KeyCode::BackTab => {
+                        *focus = match *focus {
+                            BriefFocus::Chunks => BriefFocus::Notes,
+                            BriefFocus::Notes => {
+                                if questions.is_empty() {
+                                    BriefFocus::Chunks
+                                } else {
+                                    BriefFocus::QuestionCustom(questions.len() - 1)
+                                }
+                            }
+                            BriefFocus::QuestionCustom(idx) => {
+                                if questions
+                                    .get(idx)
+                                    .is_some_and(|q| q.question.options.is_empty())
+                                {
+                                    if idx == 0 {
+                                        BriefFocus::Chunks
+                                    } else {
+                                        BriefFocus::QuestionCustom(idx - 1)
+                                    }
+                                } else {
+                                    BriefFocus::QuestionOptions(idx)
+                                }
+                            }
+                            BriefFocus::QuestionOptions(idx) => {
+                                if idx == 0 {
+                                    BriefFocus::Chunks
+                                } else {
+                                    BriefFocus::QuestionCustom(idx - 1)
+                                }
+                            }
+                        };
+                        None
+                    }
+                    KeyCode::Up => {
                         match *focus {
+                            BriefFocus::Chunks => *chunk_scroll = chunk_scroll.saturating_sub(1),
+                            BriefFocus::QuestionOptions(idx) => {
+                                if let Some(q) = questions.get_mut(idx)
+                                    && q.cursor > 0
+                                {
+                                    q.cursor -= 1;
+                                }
+                            }
+                            BriefFocus::QuestionCustom(_) | BriefFocus::Notes => {}
+                        }
+                        None
+                    }
+                    KeyCode::Down => {
+                        match *focus {
+                            BriefFocus::Chunks => {
+                                let max_scroll = chunk_lines.len().saturating_sub(1) as u16;
+                                *chunk_scroll = chunk_scroll.saturating_add(1).min(max_scroll);
+                            }
+                            BriefFocus::QuestionOptions(idx) => {
+                                if let Some(q) = questions.get_mut(idx)
+                                    && q.cursor + 1 < q.question.options.len()
+                                {
+                                    q.cursor += 1;
+                                }
+                            }
+                            BriefFocus::QuestionCustom(_) | BriefFocus::Notes => {}
+                        }
+                        None
+                    }
+                    // P1: Restrict vim 'j'/'k' navigation strictly to non-text-editing focus states so typing 'j'/'k' works!
+                    KeyCode::Char('k')
+                        if matches!(
+                            *focus,
+                            BriefFocus::Chunks | BriefFocus::QuestionOptions(_)
+                        ) =>
+                    {
+                        match *focus {
+                            BriefFocus::Chunks => *chunk_scroll = chunk_scroll.saturating_sub(1),
+                            BriefFocus::QuestionOptions(idx) => {
+                                if let Some(q) = questions.get_mut(idx)
+                                    && q.cursor > 0
+                                {
+                                    q.cursor -= 1;
+                                }
+                            }
+                            _ => {}
+                        }
+                        None
+                    }
+                    KeyCode::Char('j')
+                        if matches!(
+                            *focus,
+                            BriefFocus::Chunks | BriefFocus::QuestionOptions(_)
+                        ) =>
+                    {
+                        match *focus {
+                            BriefFocus::Chunks => {
+                                let max_scroll = chunk_lines.len().saturating_sub(1) as u16;
+                                *chunk_scroll = chunk_scroll.saturating_add(1).min(max_scroll);
+                            }
+                            BriefFocus::QuestionOptions(idx) => {
+                                if let Some(q) = questions.get_mut(idx)
+                                    && q.cursor + 1 < q.question.options.len()
+                                {
+                                    q.cursor += 1;
+                                }
+                            }
+                            _ => {}
+                        }
+                        None
+                    }
+                    KeyCode::Char(' ') => {
+                        match *focus {
+                            BriefFocus::Chunks => {
+                                *acknowledged = !*acknowledged;
+                            }
+                            BriefFocus::QuestionOptions(idx) => {
+                                if let Some(q) = questions.get_mut(idx) {
+                                    q.toggle_current();
+                                }
+                            }
                             BriefFocus::QuestionCustom(idx) => {
                                 if let Some(q) = questions.get_mut(idx) {
                                     q.custom.push(' ');
                                 }
                             }
                             BriefFocus::Notes => notes.push(' '),
+                        }
+                        None
+                    }
+                    KeyCode::Backspace => {
+                        match *focus {
+                            BriefFocus::QuestionCustom(idx) => {
+                                if let Some(q) = questions.get_mut(idx) {
+                                    q.custom.pop();
+                                }
+                            }
+                            BriefFocus::Notes => {
+                                notes.pop();
+                            }
                             _ => {}
                         }
+                        None
                     }
-                    None
-                }
-                KeyCode::Backspace => {
-                    match *focus {
-                        BriefFocus::QuestionCustom(idx) => {
-                            if let Some(q) = questions.get_mut(idx) {
-                                q.custom.pop();
+                    KeyCode::Char(c)
+                        if !key.modifiers.contains(KeyModifiers::CONTROL)
+                            && !key.modifiers.contains(KeyModifiers::ALT) =>
+                    {
+                        match *focus {
+                            BriefFocus::QuestionCustom(idx) => {
+                                if let Some(q) = questions.get_mut(idx) {
+                                    q.custom.push(c);
+                                }
                             }
+                            BriefFocus::Notes => notes.push(c),
+                            _ => {}
                         }
-                        BriefFocus::Notes => {
-                            notes.pop();
-                        }
-                        _ => {}
+                        None
                     }
-                    None
+                    KeyCode::Enter => submit(gm, &mut self.submitting),
+                    _ => None,
                 }
-                KeyCode::Char(c)
-                    if !key.modifiers.contains(KeyModifiers::CONTROL)
-                        && !key.modifiers.contains(KeyModifiers::ALT) =>
-                {
-                    match *focus {
-                        BriefFocus::QuestionCustom(idx) => {
-                            if let Some(q) = questions.get_mut(idx) {
-                                q.custom.push(c);
-                            }
-                        }
-                        BriefFocus::Notes => notes.push(c),
-                        _ => {}
-                    }
-                    None
-                }
-                KeyCode::Enter => submit(gm, &mut self.submitting),
-                _ => None,
-            },
+            }
             GateModalKind::Grill {
                 draft,
                 editing_custom,

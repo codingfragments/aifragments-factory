@@ -25,32 +25,92 @@ const CANONICAL_COLUMNS: [(SemanticBoardColumn, &str); 7] = [
     (SemanticBoardColumn::Done, "DONE"),
 ];
 
-/// Compute wrapped visual row count for a set of lines inside `inner_width` so scroll offsets
-/// clamp cleanly to actual rendered height (P2-3).
-fn wrapped_line_count(lines: &[Line<'_>], inner_width: u16) -> usize {
-    let w = usize::from(inner_width.max(1));
-    lines
-        .iter()
-        .map(|l| {
-            let chars = l.width();
-            chars.max(1).div_ceil(w)
-        })
-        .sum()
+/// Compute exact word-wrapped visual row count for `lines` inside `inner_width` matching
+/// Ratatui's `Wrap { trim: false }` word-boundary wrapping (P1).
+fn exact_wrapped_rows(lines: &[Line<'_>], inner_width: u16) -> usize {
+    let max_w = usize::from(inner_width.max(1));
+    let mut total = 0usize;
+    for line in lines {
+        let mut full = String::new();
+        for span in &line.spans {
+            full.push_str(span.content.as_ref());
+        }
+        if full.is_empty() {
+            total += 1;
+            continue;
+        }
+        let mut rows = 1usize;
+        let mut col = 0usize;
+        // Split into alternating whitespace / non-whitespace runs preserving leading spaces (`trim: false`)
+        let mut chars = full.chars().peekable();
+        while chars.peek().is_some() {
+            let is_ws = chars.peek().is_some_and(|c| c.is_whitespace());
+            let mut token_w = 0usize;
+            while let Some(&c) = chars.peek() {
+                if c.is_whitespace() != is_ws {
+                    break;
+                }
+                chars.next();
+                let mut buf = [0u8; 4];
+                let s: &str = c.encode_utf8(&mut buf);
+                token_w += Span::raw(s).width().max(1);
+            }
+            if col == 0 {
+                if token_w <= max_w {
+                    col = token_w;
+                } else {
+                    rows += (token_w - 1) / max_w;
+                    col = ((token_w - 1) % max_w) + 1;
+                }
+            } else if col + token_w <= max_w {
+                col += token_w;
+            } else if is_ws {
+                // Whitespace that overflows wraps onto next row
+                rows += 1;
+                let rem = token_w;
+                if rem <= max_w {
+                    col = rem;
+                } else {
+                    rows += (rem - 1) / max_w;
+                    col = ((rem - 1) % max_w) + 1;
+                }
+            } else {
+                // Non-whitespace word moves to next line
+                rows += 1;
+                if token_w <= max_w {
+                    col = token_w;
+                } else {
+                    rows += (token_w - 1) / max_w;
+                    col = ((token_w - 1) % max_w) + 1;
+                }
+            }
+        }
+        total += rows;
+    }
+    total
+}
+
+fn max_scroll_for(total_rows: usize, viewport_rows: u16) -> u16 {
+    let max_scroll = total_rows.saturating_sub(usize::from(viewport_rows.max(1)));
+    u16::try_from(max_scroll).unwrap_or(u16::MAX)
 }
 
 fn clamp_scroll(requested: u16, total_rows: usize, viewport_rows: u16) -> u16 {
-    let max_scroll = total_rows.saturating_sub(usize::from(viewport_rows.max(1)));
-    let max_u16 = u16::try_from(max_scroll).unwrap_or(u16::MAX);
-    requested.min(max_u16)
+    requested.min(max_scroll_for(total_rows, viewport_rows))
 }
 
-/// Compute a scroll offset that guarantees `focus_row` (0-indexed visual row) stays inside `viewport_rows` (P1-7).
-fn scroll_to_keep_visible(focus_row: usize, total_rows: usize, viewport_rows: u16) -> u16 {
+/// Compute a scroll offset guaranteeing the LAST visual row of the active control (`focus_end_row`,
+/// 1-indexed wrapped row count through the focused line inclusive) stays visible inside `viewport_rows` (P1).
+fn scroll_to_keep_focus_end_visible(
+    focus_end_row: usize,
+    total_rows: usize,
+    viewport_rows: u16,
+) -> u16 {
     let vp = usize::from(viewport_rows.max(1));
-    if total_rows <= vp || focus_row < vp.saturating_sub(1) {
+    if total_rows <= vp || focus_end_row <= vp {
         return 0;
     }
-    let desired = focus_row.saturating_sub(vp / 2);
+    let desired = focus_end_row.saturating_sub(vp);
     let max_scroll = total_rows.saturating_sub(vp);
     u16::try_from(desired.min(max_scroll)).unwrap_or(u16::MAX)
 }
@@ -97,6 +157,11 @@ pub fn render(frame: &mut Frame, app: &App) {
         match modal {
             ActiveModal::Gate(gm) => render_gate_modal(frame, gm, area, &p),
             ActiveModal::Feedback(fb) => render_feedback_modal(frame, fb, area, &p),
+            ActiveModal::RexFallback {
+                attempt_id,
+                reason,
+                cli_command,
+            } => render_rex_fallback_modal(frame, attempt_id, reason, cli_command, area, &p),
             ActiveModal::Help => render_help_modal(frame, area, &p),
         }
     }
@@ -403,7 +468,9 @@ fn render_runs_view(frame: &mut Frame, app: &App, area: Rect, p: &ThemePalette) 
         .style(Style::default().bg(p.base));
 
     let dag_inner = dag_block.inner(panes[1]);
-    let total_dag_rows = wrapped_line_count(&styled_lines, dag_inner.width);
+    let total_dag_rows = exact_wrapped_rows(&styled_lines, dag_inner.width);
+    let dag_max = max_scroll_for(total_dag_rows, dag_inner.height);
+    app.dag_max_scroll.set(dag_max);
     let clamped_dag_scroll = clamp_scroll(app.dag_scroll, total_dag_rows, dag_inner.height);
 
     let dag_widget = Paragraph::new(styled_lines)
@@ -812,7 +879,9 @@ fn render_hub_view(frame: &mut Frame, app: &App, area: Rect, p: &ThemePalette) {
         .border_style(Style::default().fg(p.surface1))
         .style(Style::default().bg(p.base));
     let inner = block.inner(area);
-    let total_rows = wrapped_line_count(&lines, inner.width);
+    let total_rows = exact_wrapped_rows(&lines, inner.width);
+    let hub_max = max_scroll_for(total_rows, inner.height);
+    app.hub_max_scroll.set(hub_max);
     let clamped_scroll = clamp_scroll(app.hub_scroll, total_rows, inner.height);
 
     frame.render_widget(
@@ -1007,7 +1076,10 @@ fn render_gate_modal(frame: &mut Frame, gm: &GateModalState, area: Rect, p: &The
             let approve_sel = *approved == Some(true);
             let revise_sel = *approved == Some(false);
             body.push(Line::from(vec![
-                Span::raw("Decision ('a' approve / 'r' revise): "),
+                Span::styled(
+                    "Decision ('a' approve / 'r' revise): ",
+                    Style::default().fg(p.text),
+                ),
                 Span::styled(
                     if approve_sel {
                         " [● APPROVE] "
@@ -1206,6 +1278,7 @@ fn render_gate_modal(frame: &mut Frame, gm: &GateModalState, area: Rect, p: &The
             goal,
             chunk_lines,
             chunk_scroll,
+            acknowledged,
             questions,
             focus,
             notes,
@@ -1219,9 +1292,6 @@ fn render_gate_modal(frame: &mut Frame, gm: &GateModalState, area: Rect, p: &The
                 Style::default().fg(p.subtext1),
             )));
             body.push(Line::raw(""));
-            if *focus == BriefFocus::Chunks {
-                focus_line_idx = body.len();
-            }
             let max_chunk_preview = usize::from((modal_rows[1].height / 2).max(3));
             for cl in chunk_lines
                 .iter()
@@ -1233,6 +1303,33 @@ fn render_gate_modal(frame: &mut Frame, gm: &GateModalState, area: Rect, p: &The
                     Style::default().fg(p.subtext1),
                 )));
             }
+            if *focus == BriefFocus::Chunks {
+                focus_line_idx = body.len();
+            }
+            body.push(Line::from(Span::styled(
+                format!(
+                    "{} {} Acknowledge Brief (Space)",
+                    if *focus == BriefFocus::Chunks {
+                        "▶"
+                    } else {
+                        " "
+                    },
+                    if *acknowledged { "[x]" } else { "[ ]" }
+                ),
+                Style::default()
+                    .fg(if *acknowledged {
+                        p.status_green
+                    } else if *focus == BriefFocus::Chunks {
+                        p.lavender
+                    } else {
+                        p.subtext1
+                    })
+                    .add_modifier(if *acknowledged || *focus == BriefFocus::Chunks {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            )));
             // P0-2: Render ALL structured Brief chunk & summary questions interactively!
             if !questions.is_empty() {
                 body.push(Line::raw(""));
@@ -1392,14 +1489,11 @@ fn render_gate_modal(frame: &mut Frame, gm: &GateModalState, area: Rect, p: &The
         }
     }
 
-    let body_rows_before_focus =
-        wrapped_line_count(&body[..focus_line_idx.min(body.len())], modal_rows[1].width);
-    let total_body_rows = wrapped_line_count(&body, modal_rows[1].width);
-    let body_scroll = scroll_to_keep_visible(
-        body_rows_before_focus,
-        total_body_rows,
-        modal_rows[1].height,
-    );
+    let focus_end_slice = &body[..(focus_line_idx + 1).min(body.len())];
+    let focus_end_row = exact_wrapped_rows(focus_end_slice, modal_rows[1].width);
+    let total_body_rows = exact_wrapped_rows(&body, modal_rows[1].width);
+    let body_scroll =
+        scroll_to_keep_focus_end_visible(focus_end_row, total_body_rows, modal_rows[1].height);
 
     frame.render_widget(
         Paragraph::new(body)
@@ -1409,10 +1503,14 @@ fn render_gate_modal(frame: &mut Frame, gm: &GateModalState, area: Rect, p: &The
         modal_rows[1],
     );
 
-    // Pinned Footer Action Bar (never clipped!)
+    let action_text = if modal_rows[2].width >= 66 {
+        "Space: Select  ·  Tab: Next Field  ·  Enter: Submit  ·  Esc: Cancel"
+    } else {
+        "Space:Sel Tab:Next Enter:Submit Esc:Cancel"
+    };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            "Space: Select  ·  Tab: Next Field  ·  Enter: Submit  ·  Esc: Cancel",
+            action_text,
             Style::default()
                 .fg(p.status_yellow)
                 .add_modifier(Modifier::BOLD),
@@ -1423,12 +1521,12 @@ fn render_gate_modal(frame: &mut Frame, gm: &GateModalState, area: Rect, p: &The
 }
 
 fn render_feedback_modal(frame: &mut Frame, fb: &FeedbackModalState, area: Rect, p: &ThemePalette) {
-    let popup = centered_rect(72, 60, area);
+    let popup = centered_rect(80, 74, area);
     frame.render_widget(Clear, popup);
 
     let outer = Block::default()
         .title(Span::styled(
-            " Global Local Feedback (SQLite feedback_items) ",
+            " Global Local Feedback ",
             Style::default().fg(p.peach).add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
@@ -1437,10 +1535,28 @@ fn render_feedback_modal(frame: &mut Frame, fb: &FeedbackModalState, area: Rect,
     let inner = outer.inner(popup);
     frame.render_widget(outer, popup);
 
+    let err_h = if fb.error.is_some() { 1 } else { 0 };
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(3), Constraint::Length(1)])
+        .constraints([
+            Constraint::Length(err_h),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ])
         .split(inner);
+
+    if let Some(ref err) = fb.error {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!("Error: {err}"),
+                Style::default()
+                    .fg(p.status_red)
+                    .add_modifier(Modifier::BOLD),
+            )))
+            .style(Style::default().bg(p.mantle)),
+            rows[0],
+        );
+    }
 
     let kind_spans: Vec<Span> = FEEDBACK_KINDS
         .iter()
@@ -1471,20 +1587,17 @@ fn render_feedback_modal(frame: &mut Frame, fb: &FeedbackModalState, area: Rect,
         ),
         Style::default().fg(p.subtext0),
     ))];
-    if let Some(ref err) = fb.error {
-        lines.push(Line::from(Span::styled(
-            format!("Error: {err}"),
-            Style::default()
-                .fg(p.status_red)
-                .add_modifier(Modifier::BOLD),
-        )));
-    }
     lines.push(Line::raw(""));
+
+    let mut focus_line_idx = 0usize;
+    if fb.active_field == FeedbackField::Kind {
+        focus_line_idx = lines.len();
+    }
     let mut kind_line = vec![Span::styled(
         if fb.active_field == FeedbackField::Kind {
             "▶ Kind (←/→): "
         } else {
-            "  Kind:       "
+            "  Kind: "
         },
         Style::default().fg(if fb.active_field == FeedbackField::Kind {
             p.lavender
@@ -1495,6 +1608,10 @@ fn render_feedback_modal(frame: &mut Frame, fb: &FeedbackModalState, area: Rect,
     kind_line.extend(kind_spans);
     lines.push(Line::from(kind_line));
     lines.push(Line::raw(""));
+
+    if fb.active_field == FeedbackField::Title {
+        focus_line_idx = lines.len();
+    }
     lines.push(Line::from(Span::styled(
         format!(
             "{} Title: {}",
@@ -1514,6 +1631,10 @@ fn render_feedback_modal(frame: &mut Frame, fb: &FeedbackModalState, area: Rect,
             .add_modifier(Modifier::BOLD),
     )));
     lines.push(Line::raw(""));
+
+    if fb.active_field == FeedbackField::Notes {
+        focus_line_idx = lines.len();
+    }
     lines.push(Line::from(Span::styled(
         format!(
             "{} Notes: {}",
@@ -1531,6 +1652,83 @@ fn render_feedback_modal(frame: &mut Frame, fb: &FeedbackModalState, area: Rect,
         }),
     )));
 
+    let focus_end_row = exact_wrapped_rows(
+        &lines[..(focus_line_idx + 1).min(lines.len())],
+        rows[1].width,
+    );
+    let total_rows = exact_wrapped_rows(&lines, rows[1].width);
+    let scroll = scroll_to_keep_focus_end_visible(focus_end_row, total_rows, rows[1].height);
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(Style::default().bg(p.mantle))
+            .scroll((scroll, 0))
+            .wrap(Wrap { trim: false }),
+        rows[1],
+    );
+
+    let fb_hint = if rows[2].width >= 60 {
+        "Tab: Next Field  ·  Enter: Save Local Feedback  ·  Esc: Cancel"
+    } else {
+        "Tab:Field Enter:Save Esc:Cancel"
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            fb_hint,
+            Style::default().fg(p.peach).add_modifier(Modifier::BOLD),
+        )))
+        .style(Style::default().bg(p.surface0)),
+        rows[2],
+    );
+}
+
+/// Dedicated wrapped modal displaying the full, unobstructed, copyable Rex CLI fallback command (RFC-001).
+fn render_rex_fallback_modal(
+    frame: &mut Frame,
+    attempt_id: &str,
+    reason: &str,
+    cli_command: &str,
+    area: Rect,
+    p: &ThemePalette,
+) {
+    let popup = centered_rect(82, 58, area);
+    frame.render_widget(Clear, popup);
+
+    let outer = Block::default()
+        .title(Span::styled(
+            " Rex Focus Command (Copyable) ",
+            Style::default().fg(p.teal).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(p.teal))
+        .style(Style::default().bg(p.mantle));
+    let inner = outer.inner(popup);
+    frame.render_widget(outer, popup);
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(1)])
+        .split(inner);
+
+    let lines = vec![
+        Line::from(Span::styled(
+            format!("Attempt: {attempt_id}"),
+            Style::default().fg(p.subtext0),
+        )),
+        Line::from(Span::styled(
+            reason.to_string(),
+            Style::default().fg(p.subtext1),
+        )),
+        Line::raw(""),
+        Line::from(Span::styled(
+            cli_command.to_string(),
+            Style::default()
+                .fg(p.status_green)
+                .bg(p.base)
+                .add_modifier(Modifier::BOLD),
+        )),
+    ];
+
     frame.render_widget(
         Paragraph::new(lines)
             .style(Style::default().bg(p.mantle))
@@ -1539,8 +1737,8 @@ fn render_feedback_modal(frame: &mut Frame, fb: &FeedbackModalState, area: Rect,
     );
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            "Tab: Next Field  ·  Enter: Save Local Feedback  ·  Esc: Cancel",
-            Style::default().fg(p.peach).add_modifier(Modifier::BOLD),
+            "Enter / Esc: Close",
+            Style::default().fg(p.teal).add_modifier(Modifier::BOLD),
         )))
         .style(Style::default().bg(p.surface0)),
         rows[1],

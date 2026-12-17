@@ -47,11 +47,12 @@ impl TerminalGuard {
         enable_raw_mode()?;
         RAW_MODE_ACTIVE.store(true, Ordering::SeqCst);
 
+        // Arm alternate-screen cleanup BEFORE writing the escape sequence so even a flush error rolls back cleanly.
+        ALT_SCREEN_ACTIVE.store(true, Ordering::SeqCst);
         if let Err(err) = execute!(io::stdout(), EnterAlternateScreen) {
             restore_terminal();
             return Err(err);
         }
-        ALT_SCREEN_ACTIVE.store(true, Ordering::SeqCst);
         Ok(Self)
     }
 }

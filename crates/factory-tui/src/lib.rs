@@ -123,7 +123,7 @@ mod tests {
                 .any(|g| g.id == "gate-gw-web-pr-signoff")
         );
 
-        // 4. One-key Rex focus jump (`x`) on run-m1b-tui (PausedForTakeover)
+        // 4. One-key Rex focus jump (`x`) on run-m1b-tui (PausedForTakeover) opens copyable RexFallback modal!
         app.selected_run_id = Some("run-m1b-tui".into());
         let rex_cmd = app.handle_key(key(KeyCode::Char('x'))).unwrap();
         let AppCommand::FocusRex { attempt_id } = rex_cmd else {
@@ -134,11 +134,21 @@ mod tests {
             attempt_id,
             result: focus_res.map_err(|e| e.to_string()),
         });
-        assert!(
-            app.toast
-                .as_ref()
-                .is_some_and(|t| t.message.contains("rex focus -s"))
-        );
+        assert!(matches!(app.modal, Some(ActiveModal::RexFallback { .. })));
+        // Verify full copyable command is visible even at 60x16 minimum terminal size!
+        let mut rex_term = Terminal::new(TestBackend::new(60, 16)).unwrap();
+        rex_term.draw(|f| render(f, &app)).unwrap();
+        let rex_buf: String = rex_term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rex_buf.contains("rex focus -s"));
+        assert!(rex_buf.contains("rex-blk-ratatui-cockpit-01"));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
 
         // 5. Global Local Feedback hotkey (`f`) saves into SQLite feedback_items
         app.handle_key(key(KeyCode::Char('f')));
@@ -460,6 +470,220 @@ mod tests {
         assert!(validate_safe_path_id("../escape").is_err());
         assert!(validate_safe_path_id("bad/id").is_err());
         assert!(validate_safe_path_id("").is_err());
+    }
+
+    #[tokio::test]
+    async fn pass3_regressions_questionless_brief_jk_typing_all_untouched_gates_and_60x16_scrolling()
+     {
+        let client = DemoTuiClient::new().unwrap();
+        let snap = client.fetch_state().await.unwrap();
+        let mut app = App::new(snap.clone(), ThemeKind::Macchiato, true, "demo".into());
+
+        // 1. P0: Questionless Brief refuses untouched Enter; explicit Space acknowledge succeeds!
+        let questionless_brief = GateRecord {
+            id: "gate-qless-brief".into(),
+            run_id: "run-m2-ssh".into(),
+            attempt_id: "att-m2-ssh-plan-1".into(),
+            gate_type: GateType::Brief,
+            status: GateStatus::Pending,
+            request: GatePayload::Brief {
+                title: "Architecture Summary".into(),
+                goal: "Confirm outbound-only SSH design".into(),
+                tray: None,
+                chunks: vec![BriefChunk {
+                    title: "Zero Inbound".into(),
+                    main_point: "Coordinator always initiates SSH ControlMaster.".into(),
+                    purpose: None,
+                    key_points: vec!["No open worker ports".into()],
+                    details: None,
+                    remember: vec![],
+                    questions: vec![],
+                }],
+                summary_questions: vec![],
+            },
+            response: None,
+            created_at_ms: 1,
+            resolved_at_ms: None,
+        };
+        assert!(questionless_brief.request.validate().is_ok());
+        app.modal = Some(ActiveModal::Gate(crate::app::GateModalState::from_gate(
+            &questionless_brief,
+        )));
+        assert!(
+            app.handle_key(key(KeyCode::Enter)).is_none(),
+            "untouched questionless Brief MUST NOT submit on instant Enter"
+        );
+        app.handle_key(key(KeyCode::Char(' '))); // explicitly acknowledge Brief
+        assert!(app.handle_key(key(KeyCode::Enter)).is_some());
+        app.submitting = false;
+        app.modal = None;
+
+        // 2. P1: Multi-question Brief (chunk optionless custom-only Q + summary choice Q) preserves 'j'/'k' & all Q IDs!
+        let multi_brief = GateRecord {
+            id: "gate-multi-brief".into(),
+            run_id: "run-m2-ssh".into(),
+            attempt_id: "att-m2-ssh-plan-1".into(),
+            gate_type: GateType::Brief,
+            status: GateStatus::Pending,
+            request: GatePayload::Brief {
+                title: "Multi-Q Brief".into(),
+                goal: "Test chunk + summary questions".into(),
+                tray: None,
+                chunks: vec![BriefChunk {
+                    title: "Chunk 1".into(),
+                    main_point: "Custom open question".into(),
+                    purpose: None,
+                    key_points: vec![],
+                    details: None,
+                    remember: vec![],
+                    questions: vec![AskQuestion {
+                        id: "q-chunk-open".into(),
+                        question: "Any constraints?".into(),
+                        context: None,
+                        multi_select: false,
+                        options: vec![], // custom-only open question -> must focus QuestionCustom(0) directly!
+                    }],
+                }],
+                summary_questions: vec![AskQuestion {
+                    id: "q-summary-choice".into(),
+                    question: "Proceed?".into(),
+                    context: None,
+                    multi_select: false,
+                    options: vec![
+                        AskOption {
+                            label: "Yes".into(),
+                            description: None,
+                            recommended: true,
+                            tradeoffs: vec![],
+                        },
+                        AskOption {
+                            label: "Revise".into(),
+                            description: None,
+                            recommended: false,
+                            tradeoffs: vec![],
+                        },
+                    ],
+                }],
+            },
+            response: None,
+            created_at_ms: 2,
+            resolved_at_ms: None,
+        };
+        assert!(multi_brief.request.validate().is_ok());
+        app.modal = Some(ActiveModal::Gate(crate::app::GateModalState::from_gate(
+            &multi_brief,
+        )));
+        // Initial focus must land directly on QuestionCustom(0) because q-chunk-open has no options!
+        for ch in "keep jobs".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        // Tab -> QuestionOptions(1), Space selects "Yes", Tab -> QuestionCustom(1), Tab -> Notes
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Char(' ')));
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Tab));
+        for ch in "keep jobs in queue".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        let multi_cmd = app.handle_key(key(KeyCode::Enter)).unwrap();
+        let AppCommand::ResolveGate { response, .. } = multi_cmd else {
+            panic!("expected ResolveGate");
+        };
+        assert_eq!(response["answers"]["q-chunk-open"]["custom"], "keep jobs");
+        assert_eq!(
+            response["answers"]["q-summary-choice"]["selected"],
+            serde_json::json!(["Yes"])
+        );
+        assert_eq!(response["notes"], "keep jobs in queue");
+        app.submitting = false;
+        app.modal = None;
+
+        // 3. P2: Untouched StageApproval AND untouched Grill both refuse instant Enter!
+        let stage_gate = snap
+            .gates
+            .iter()
+            .find(|g| g.gate_type == GateType::StageApproval && g.status == GateStatus::Pending)
+            .unwrap();
+        app.modal = Some(ActiveModal::Gate(crate::app::GateModalState::from_gate(
+            stage_gate,
+        )));
+        assert!(app.handle_key(key(KeyCode::Enter)).is_none());
+        app.handle_key(key(KeyCode::Char('a')));
+        let stage_cmd = app.handle_key(key(KeyCode::Enter)).unwrap();
+        if let AppCommand::ResolveGate { response, .. } = stage_cmd {
+            assert_eq!(response["approved"], true);
+        } else {
+            panic!("expected ResolveGate");
+        }
+        app.submitting = false;
+
+        let grill_gate = snap
+            .gates
+            .iter()
+            .find(|g| g.gate_type == GateType::Grill && g.status == GateStatus::Pending)
+            .unwrap();
+        app.modal = Some(ActiveModal::Gate(crate::app::GateModalState::from_gate(
+            grill_gate,
+        )));
+        assert!(app.handle_key(key(KeyCode::Enter)).is_none());
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert!(app.handle_key(key(KeyCode::Enter)).is_some());
+        app.submitting = false;
+        app.modal = None;
+
+        // 4. P1: Feedback modal at 60x16 renders Kind, Title, Notes (with long wrapped end), and validation error!
+        app.handle_key(key(KeyCode::Char('f')));
+        // Trigger validation error on empty Title
+        assert!(app.handle_key(key(KeyCode::Enter)).is_none());
+        let mut term60 = Terminal::new(TestBackend::new(60, 16)).unwrap();
+        term60.draw(|f| render(f, &app)).unwrap();
+        let err_screen: String = term60
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(err_screen.contains("Error: Title is required"));
+
+        // Switch to Notes and type long text ending in ZZZEND
+        app.handle_key(key(KeyCode::Tab));
+        for ch in "Long feedback note wrapping across several rows at 60 cols ZZZEND".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        term60.draw(|f| render(f, &app)).unwrap();
+        let notes_screen: String = term60
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            notes_screen.contains("ZZZEND"),
+            "Feedback modal must auto-scroll Notes so the active typing position stays visible at 60x16"
+        );
+        app.handle_key(key(KeyCode::Esc));
+
+        // 5. P1: DAG scrolling at 60x16 uses exact wrapped bounds so the final DAG blocker row is reachable!
+        app.selected_run_id = Some("run-atlas-stacked-v2".into());
+        app.dag_scroll = 0;
+        term60.draw(|f| render(f, &app)).unwrap();
+        for _ in 0..80 {
+            app.handle_key(key(KeyCode::Char('J')));
+        }
+        term60.draw(|f| render(f, &app)).unwrap();
+        let bottom_dag: String = term60
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            bottom_dag.contains("wait-gw-sdk-102"),
+            "Wrapped DAG scrolling at 60x16 must reach the final wrapped row (`wait-gw-sdk-102`)"
+        );
     }
 
     #[tokio::test]
