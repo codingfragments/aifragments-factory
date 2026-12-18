@@ -848,6 +848,57 @@ fn glob_overlap_symmetric_multi_wildcard_and_dilworth_dag_width() {
         "docs/*.md"
     ));
 
+    // P1 (Pass 14): Dotted & hidden directory literal ancestor overlap + Blocker escalation!
+    assert!(factory_engine::glob_patterns_may_overlap(
+        "src/v1.0",
+        "src/v1.0/migrations/001.sql"
+    ));
+    assert!(factory_engine::glob_patterns_may_overlap(
+        "src/v1.0/migrations/001.sql",
+        "src/v1.0"
+    ));
+    assert!(factory_engine::glob_patterns_may_overlap(
+        ".github",
+        ".github/workflows/ci.yml"
+    ));
+    assert!(!factory_engine::glob_patterns_may_overlap(
+        "src/v1.0",
+        "src/v1.00/migrations/001.sql"
+    ));
+    assert!(!factory_engine::glob_patterns_may_overlap(
+        "src/foo.rs",
+        "src/**/*.sql"
+    ));
+    let dotted_yaml = r#"plan_version: 1
+summary: Dotted dir migration overlap
+changes:
+  - id: d1
+    title: V1 dir edit
+    target_repos: [api]
+    touched_paths: ["api:src/v1.0"]
+  - id: d2
+    title: V1 migration
+    target_repos: [api]
+    touched_paths: ["api:src/v1.0/migrations/001.sql"]
+"#;
+    let dotted_spec = parse_and_validate_plan_yaml(dotted_yaml).unwrap();
+    let dotted_report = analyze_plan_concurrency(
+        &dotted_spec,
+        &sample_repos(),
+        None,
+        None,
+        ChangeExecutionMode::DependencyDag,
+    );
+    assert!(
+        dotted_report
+            .findings
+            .iter()
+            .any(|f| f.severity == ConcurrencyFindingSeverity::Blocker
+                && f.kind == ConcurrencyFindingKind::SameRepoPathOverlap),
+        "expected Blocker finding for dotted directory ancestor overlapping migration, got: {:?}",
+        dotted_report.findings
+    );
+
     // P2 #2: Exact Dilworth DAG width vs naive earliest-wave width!
     // DAG:
     //   c1 (wave 0) -> c3 (wave 1)
@@ -4085,7 +4136,16 @@ stages:
         allow_plan_edit: true
         transitions:
           replan: $replan
+          continue: execute_changes
           done: $change_done
+      - id: execute_changes
+        label: "Inner Continuation Harness"
+        kind: harness
+        board_column: implement
+        persona: careful-implementer
+        max_retries: 1
+        transitions:
+          pass: $change_done
     transitions:
       all_merged: $completed
 "#;
@@ -4188,7 +4248,7 @@ stages:
                 stage_label: Some("Inner Review".into()),
                 prompt: Some("Replan or escalate?".into()),
                 artifact_ids: vec![],
-                transitions: vec!["replan".into(), "done".into()],
+                transitions: vec!["replan".into(), "continue".into(), "done".into()],
                 allow_plan_edit: true,
                 concurrency_review_required: true,
             },
@@ -4228,6 +4288,18 @@ stages:
                 "run-dup-scope",
                 "gate-dup-inner-review",
                 &serde_json::json!({ "transition": "replan" }),
+            )
+            .is_ok()
+        );
+
+        // (b2) P1 (Pass 14): Inner `review -> execute_changes` targets the INNER harness stage
+        //      sharing the outer ChangeLoop's ID — MUST NOT falsely trigger ChangeLoop blocker check!
+        assert!(
+            FactoryEngine::preflight_validate_human_stage_decision(
+                &s,
+                "run-dup-scope",
+                "gate-dup-inner-review",
+                &serde_json::json!({ "transition": "continue" }),
             )
             .is_ok()
         );

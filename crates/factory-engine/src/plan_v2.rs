@@ -689,12 +689,6 @@ pub fn glob_patterns_may_overlap(a: &str, b: &str) -> bool {
     if segs_a.is_empty() || segs_b.is_empty() {
         return false;
     }
-    if is_dir_prefix(trim_a, &segs_a) {
-        segs_a.push("**");
-    }
-    if is_dir_prefix(trim_b, &segs_b) {
-        segs_b.push("**");
-    }
 
     fn seg_overlap(x: &str, y: &str) -> bool {
         let xb: Vec<char> = x.chars().collect();
@@ -722,6 +716,28 @@ pub fn glob_patterns_may_overlap(a: &str, b: &str) -> bool {
             }
         }
         dp[0][0]
+    }
+
+    // P1 (Pass 14): Recognize exact segment-boundary literal ancestor relationships independently
+    // of filename-extension heuristics so dotted directories (`src/v1.0` vs `src/v1.0/migrations/001.sql`)
+    // and hidden directories (`.github` vs `.github/workflows/ci.yml`) ALWAYS detect overlap!
+    let is_literal_ancestor = |anc: &[&str], desc: &[&str]| -> bool {
+        anc.len() < desc.len()
+            && anc.iter().all(|s| !s.contains('*'))
+            && anc
+                .iter()
+                .zip(desc.iter())
+                .all(|(a_seg, d_seg)| *d_seg != "**" && seg_overlap(a_seg, d_seg))
+    };
+    if is_literal_ancestor(&segs_a, &segs_b) || is_literal_ancestor(&segs_b, &segs_a) {
+        return true;
+    }
+
+    if is_dir_prefix(trim_a, &segs_a) {
+        segs_a.push("**");
+    }
+    if is_dir_prefix(trim_b, &segs_b) {
+        segs_b.push("**");
     }
 
     fn dp(

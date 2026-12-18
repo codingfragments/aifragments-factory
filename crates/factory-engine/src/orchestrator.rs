@@ -2550,19 +2550,18 @@ impl FactoryEngine {
                 .is_some_and(|a| a.change_id.is_some())
             && let Ok(gate_stage) = find_stage_v2(&wf, g_stage_id, in_change_loop)
             && let Some(target_stage_id) = gate_stage.transitions.get(chosen)
-            && let Some(cl_stage) = wf
-                .stages
-                .iter()
-                .find(|s| s.id == *target_stage_id && s.kind == StageKind::ChangeLoop)
-                .or_else(|| {
-                    if target_stage_id == "$replan"
-                        && wf.delivery.on_plan_invalidated == PlanInvalidationPolicy::AutoReplanV2
-                    {
-                        wf.stages.iter().find(|s| s.kind == StageKind::ChangeLoop)
-                    } else {
-                        None
-                    }
-                })
+            && let Some(cl_stage) = if target_stage_id == "$replan"
+                && wf.delivery.on_plan_invalidated == PlanInvalidationPolicy::AutoReplanV2
+            {
+                wf.stages.iter().find(|s| s.kind == StageKind::ChangeLoop)
+            } else {
+                // P1 (Pass 14): Resolve non-control transition targets in the EXACT `(in_change_loop)`
+                // scope matching runtime dispatch so an inner stage sharing an outer ChangeLoop's ID
+                // NEVER falsely triggers ChangeLoop blocker enforcement!
+                find_stage_v2(&wf, target_stage_id, in_change_loop)
+                    .ok()
+                    .filter(|s| s.kind == StageKind::ChangeLoop)
+            }
             && cl_stage.concurrency_policy == ConcurrencyPolicy::BlockOnOverlap
         {
             let effective_plan_yaml = if target_stage_id == "$replan" {
