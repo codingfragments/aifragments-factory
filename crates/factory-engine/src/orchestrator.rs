@@ -331,13 +331,16 @@ impl FactoryEngine {
         let (finalized_attempt, bundle_hash) = match launch_res {
             Ok(ok) => ok,
             Err(err) => {
-                let _ = with_store(store, |s| {
-                    Ok(s.record_attempt_launch_failure(
-                        &run_id,
-                        &attempt_id,
-                        chrono::Utc::now().timestamp_millis(),
-                    )?)
-                });
+                // P1 #1: Never mutate lifecycle state when a reservation was lost prior to spawn!
+                if !matches!(err, EngineError::ReservationLost { .. }) {
+                    let _ = with_store(store, |s| {
+                        Ok(s.record_attempt_launch_failure(
+                            &run_id,
+                            &attempt_id,
+                            chrono::Utc::now().timestamp_millis(),
+                        )?)
+                    });
+                }
                 return Err(err);
             }
         };
@@ -651,13 +654,15 @@ impl FactoryEngine {
                 {
                     Ok((att, _)) => att,
                     Err(err) => {
-                        let _ = with_store(store, |s| {
-                            Ok(s.record_attempt_launch_failure(
-                                &run.id,
-                                &next_attempt.id,
-                                chrono::Utc::now().timestamp_millis(),
-                            )?)
-                        });
+                        if !matches!(err, EngineError::ReservationLost { .. }) {
+                            let _ = with_store(store, |s| {
+                                Ok(s.record_attempt_launch_failure(
+                                    &run.id,
+                                    &next_attempt.id,
+                                    chrono::Utc::now().timestamp_millis(),
+                                )?)
+                            });
+                        }
                         return Err(err);
                     }
                 };
@@ -830,13 +835,15 @@ impl FactoryEngine {
                 {
                     Ok((att, _)) => att,
                     Err(err) => {
-                        let _ = with_store(store, |s| {
-                            Ok(s.record_attempt_launch_failure(
-                                &run.id,
-                                &next_attempt.id,
-                                chrono::Utc::now().timestamp_millis(),
-                            )?)
-                        });
+                        if !matches!(err, EngineError::ReservationLost { .. }) {
+                            let _ = with_store(store, |s| {
+                                Ok(s.record_attempt_launch_failure(
+                                    &run.id,
+                                    &next_attempt.id,
+                                    chrono::Utc::now().timestamp_millis(),
+                                )?)
+                            });
+                        }
                         return Err(err);
                     }
                 };
@@ -1293,16 +1300,22 @@ impl FactoryEngine {
             }
         };
 
-        // P0 #1 & P1: Persist `spawn_started_at_ms` immediately BEFORE invoking `mux.spawn_block`
-        // AND strictly require `Ok(true)` (proving the reservation was still active & durably
-        // marked!). On `Ok(false)`, abort cleanly WITHOUT spawning or mutating lifecycle state!
-        let marked_spawn = match with_store(store, |s| {
+        // P0 #1, P1 #1 & P1 #3: Persist `spawn_started_at_ms` immediately BEFORE invoking
+        // `mux.spawn_block`, atomically rechecking Run/Change/attempt takeover & lifecycle
+        // eligibility!
+        // - `Marked` -> safe to spawn.
+        // - `DeferredForTakeover` -> still-pre-spawn reservation was released atomically; return
+        //   cleanly leaving the attempt `Queued` until explicit handback!
+        // - `ReservationLost` -> return `EngineError::ReservationLost` WITHOUT spawning or
+        //   mutating lifecycle state!
+        let spawn_gate = match with_store(store, |s| {
             Ok(s.mark_harness_spawn_started_atomic(
+                &run.id,
                 &attempt.id,
                 chrono::Utc::now().timestamp_millis(),
             )?)
         }) {
-            Ok(flag) => flag,
+            Ok(outcome) => outcome,
             Err(err) => {
                 let _ = crate::admission::StageAdmissionController::release_reservation(
                     store,
@@ -1311,11 +1324,16 @@ impl FactoryEngine {
                 return Err(err);
             }
         };
-        if !marked_spawn {
-            return Err(EngineError::InvalidState(format!(
-                "stage attempt `{}` lost its admission reservation before spawn; aborting without spawning",
-                attempt.id
-            )));
+        match spawn_gate {
+            factory_store::SpawnStartOutcome::Marked => {}
+            factory_store::SpawnStartOutcome::DeferredForTakeover => {
+                return Ok((attempt.clone(), String::new()));
+            }
+            factory_store::SpawnStartOutcome::ReservationLost => {
+                return Err(EngineError::ReservationLost {
+                    attempt_id: attempt.id.clone(),
+                });
+            }
         }
 
         let mux_handle = match self.mux.spawn_block(&mux_session, spawn_spec).await {

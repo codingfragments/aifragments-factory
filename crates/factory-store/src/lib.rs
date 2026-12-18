@@ -26,6 +26,20 @@ pub struct EventLifecycleTransition {
     pub updated_at_ms: i64,
 }
 
+/// Outcome of the atomic pre-spawn boundary check (`mark_harness_spawn_started_atomic`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnStartOutcome {
+    /// Durable `spawn_started_at_ms` written — safe to invoke `mux.spawn_block`.
+    Marked,
+    /// Human takeover (`PausedForTakeover`) became active on the Run or a sibling Change/attempt
+    /// during async preparation; still-pre-spawn `admitted_at_ms` was safely released so the
+    /// attempt stays `Queued` until explicit handback (RFC-006 §5.1, P1 #3).
+    DeferredForTakeover,
+    /// Reservation was already lost/cleared or lifecycle became ineligible — abort WITHOUT
+    /// spawning or mutating lifecycle state (P1 #1).
+    ReservationLost,
+}
+
 /// Atomic outcome of `FactoryStore::try_admit_harness_attempt_atomic` (RFC-006 §5.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HarnessAdmissionOutcome {
@@ -737,21 +751,128 @@ impl FactoryStore {
             .collect())
     }
 
-    /// Persist a durable spawn-in-progress marker immediately BEFORE calling `mux.spawn_block`
-    /// so startup recovery can distinguish demonstrably pre-spawn crashes (`spawn_started_at_ms IS NULL`)
-    /// from ambiguous crashes across the spawn/finalize boundary (`spawn_started_at_ms IS NOT NULL` — P0 #1).
+    /// Persist a durable spawn-in-progress marker immediately BEFORE calling `mux.spawn_block`,
+    /// atomically rechecking Run/Change/attempt takeover & lifecycle eligibility inside ONE
+    /// `BEGIN IMMEDIATE` transaction (P0 #1, P1 #1 & P1 #3):
+    /// - If the reservation was lost or lifecycle became terminal/intervention -> `ReservationLost` (no mutation!).
+    /// - If the Run or any attempt/Change of the Run entered `PausedForTakeover` during async
+    ///   preparation -> releases the still-pre-spawn `admitted_at_ms = NULL` and returns `DeferredForTakeover`!
+    /// - Otherwise sets `spawn_started_at_ms = now_ms` and returns `Marked`!
     pub fn mark_harness_spawn_started_atomic(
         &self,
+        run_id: &str,
         attempt_id: &str,
         now_ms: i64,
-    ) -> StoreResult<bool> {
-        let updated = self.conn.execute(
-            "UPDATE stage_attempts
-             SET spawn_started_at_ms = ?1
-             WHERE id = ?2 AND status = 'queued' AND admitted_at_ms IS NOT NULL AND mux_handle_json IS NULL",
-            params![now_ms, attempt_id],
-        )?;
-        Ok(updated > 0)
+    ) -> StoreResult<SpawnStartOutcome> {
+        self.with_write_tx(|tx| {
+            struct SpawnRow {
+                status: String,
+                admitted_at_ms: Option<i64>,
+                mux_handle_json: Option<String>,
+                change_id: Option<String>,
+            }
+            let row: Option<SpawnRow> = tx
+                .query_row(
+                    "SELECT status, admitted_at_ms, mux_handle_json, change_id
+                     FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
+                    params![attempt_id, run_id],
+                    |r| {
+                        Ok(SpawnRow {
+                            status: r.get(0)?,
+                            admitted_at_ms: r.get(1)?,
+                            mux_handle_json: r.get(2)?,
+                            change_id: r.get(3)?,
+                        })
+                    },
+                )
+                .optional()?;
+            let Some(SpawnRow {
+                status: att_status,
+                admitted_at_ms: admitted,
+                mux_handle_json: mux_json,
+                change_id,
+            }) = row else {
+                return Ok(SpawnStartOutcome::ReservationLost);
+            };
+            if att_status != "queued" || admitted.is_none() || mux_json.is_some() {
+                return Ok(SpawnStartOutcome::ReservationLost);
+            }
+
+            let run_status: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM runs WHERE id = ?1",
+                    params![run_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let att_paused: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM stage_attempts WHERE run_id = ?1 AND status = 'paused_for_takeover'",
+                params![run_id],
+                |r| r.get(0),
+            )?;
+            let ch_paused: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM changes WHERE run_id = ?1 AND status = 'paused_for_takeover'",
+                params![run_id],
+                |r| r.get(0),
+            )?;
+            if run_status.as_deref() == Some("paused_for_takeover")
+                || att_paused > 0
+                || ch_paused > 0
+            {
+                // Still pre-spawn (`spawn_started_at_ms` NOT set) — release `admitted_at_ms` safely!
+                tx.execute(
+                    "UPDATE stage_attempts
+                     SET admitted_at_ms = NULL
+                     WHERE id = ?1 AND status = 'queued' AND mux_handle_json IS NULL",
+                    params![attempt_id],
+                )?;
+                return Ok(SpawnStartOutcome::DeferredForTakeover);
+            }
+
+            if matches!(
+                run_status.as_deref(),
+                None | Some("completed" | "failed" | "cancelled" | "needs_intervention")
+            ) {
+                return Ok(SpawnStartOutcome::ReservationLost);
+            }
+
+            if let Some(ref cid) = change_id {
+                let ch_and_plan: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT c.status, p.status
+                         FROM changes c
+                         JOIN plans p ON p.id = c.plan_id
+                         WHERE c.id = ?1 AND c.run_id = ?2",
+                        params![cid, run_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((c_status, p_status)) = ch_and_plan else {
+                    return Ok(SpawnStartOutcome::ReservationLost);
+                };
+                if p_status != "active"
+                    || matches!(
+                        c_status.as_str(),
+                        "merged" | "superseded" | "cancelled" | "needs_intervention"
+                    )
+                {
+                    return Ok(SpawnStartOutcome::ReservationLost);
+                }
+            }
+
+            let updated = tx.execute(
+                "UPDATE stage_attempts
+                 SET spawn_started_at_ms = ?1
+                 WHERE id = ?2 AND run_id = ?3
+                   AND status = 'queued' AND admitted_at_ms IS NOT NULL AND mux_handle_json IS NULL",
+                params![now_ms, attempt_id, run_id],
+            )?;
+            if updated == 1 {
+                Ok(SpawnStartOutcome::Marked)
+            } else {
+                Ok(SpawnStartOutcome::ReservationLost)
+            }
+        })
     }
 
     /// Release an un-spawned admission reservation (`admitted_at_ms = NULL, spawn_started_at_ms = NULL`)
@@ -1102,8 +1223,9 @@ impl FactoryStore {
     }
 
     /// Record confirmed mux process exit/missing (`process_exited_at_ms = exited_at_ms`),
-    /// transitioning Attempt + Run to `NeedsIntervention` AND immediately releasing Node/Plan
-    /// capacity (P1: distinguishes confirmed exit from still-live `NeedsIntervention`!).
+    /// transitioning Attempt + owning Change (when Change-scoped) to `NeedsIntervention`,
+    /// preserving `PausedForTakeover` and terminal Run states via Change-aggregate precedence,
+    /// AND immediately releasing Node/Plan capacity (P1 #2).
     pub fn mark_attempt_process_exited_atomic(
         &self,
         run_id: &str,
@@ -1112,7 +1234,16 @@ impl FactoryStore {
     ) -> StoreResult<()> {
         let att_ni = encode_enum(&StageAttemptStatus::NeedsIntervention)?;
         let run_ni = encode_enum(&RunStatus::NeedsIntervention)?;
+        let ch_ni = encode_enum(&ChangeStatus::NeedsIntervention)?;
         self.with_write_tx(|tx| {
+            let change_id: Option<String> = tx
+                .query_row(
+                    "SELECT change_id FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
+                    params![attempt_id, run_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
             tx.execute(
                 "UPDATE stage_attempts
                  SET status = ?1,
@@ -1121,10 +1252,31 @@ impl FactoryStore {
                  WHERE id = ?3 AND run_id = ?4",
                 params![att_ni, exited_at_ms, attempt_id, run_id],
             )?;
-            tx.execute(
-                "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
-                params![run_ni, exited_at_ms, run_id],
-            )?;
+            if let Some(ref cid) = change_id {
+                tx.execute(
+                    "UPDATE changes
+                     SET status = ?1, updated_at_ms = ?2
+                     WHERE id = ?3 AND run_id = ?4
+                       AND status NOT IN ('merged', 'superseded', 'cancelled', 'paused_for_takeover')",
+                    params![ch_ni, exited_at_ms, cid, run_id],
+                )?;
+                let all_chs = self.list_changes(Some(run_id), None)?;
+                let agg = aggregate_run_status_from_changes(&all_chs);
+                let agg_s = encode_enum(&agg)?;
+                tx.execute(
+                    "UPDATE runs SET status = ?1, updated_at_ms = ?2
+                     WHERE id = ?3
+                       AND status NOT IN ('paused_for_takeover', 'completed', 'failed', 'cancelled')",
+                    params![agg_s, exited_at_ms, run_id],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE runs SET status = ?1, updated_at_ms = ?2
+                     WHERE id = ?3
+                       AND status NOT IN ('paused_for_takeover', 'completed', 'failed', 'cancelled')",
+                    params![run_ni, exited_at_ms, run_id],
+                )?;
+            }
             Ok(())
         })
     }

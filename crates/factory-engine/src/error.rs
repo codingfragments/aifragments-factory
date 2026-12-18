@@ -46,6 +46,9 @@ pub enum EngineError {
         reason: String,
     },
 
+    #[error("stage attempt `{attempt_id}` lost its admission reservation before spawn")]
+    ReservationLost { attempt_id: String },
+
     #[error("git command failed in `{repo}`: {message}")]
     GitFailed { repo: String, message: String },
 

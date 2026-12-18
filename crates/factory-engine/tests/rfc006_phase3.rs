@@ -2012,7 +2012,11 @@ stages:
     {
         let s = store.lock().unwrap();
         // Only `att-mid` crossed the spawn boundary (`mark_harness_spawn_started_atomic`), then crashed BEFORE `finalize_stage_launch`!
-        assert!(s.mark_harness_spawn_started_atomic("att-mid", 22).unwrap());
+        assert_eq!(
+            s.mark_harness_spawn_started_atomic("run-mid", "att-mid", 22)
+                .unwrap(),
+            factory_store::SpawnStartOutcome::Marked
+        );
         assert_eq!(
             s.count_active_harness_attempts_on_node(NodeId::local().as_str(), None)
                 .unwrap(),
@@ -3163,8 +3167,185 @@ stages:
     let drop_res = drop_engine
         .launch_queued_v2_attempt(&store3, "run-drop", "att-drop")
         .await;
-    assert!(drop_res.is_err());
+    assert!(matches!(
+        drop_res,
+        Err(factory_engine::EngineError::ReservationLost { .. })
+    ));
     assert_eq!(drop_spawns.load(Ordering::SeqCst), 0);
+    {
+        let s = store3.lock().unwrap();
+        let att = s
+            .list_stage_attempts(Some("run-drop"))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == "att-drop")
+            .unwrap();
+        assert_eq!(att.status, StageAttemptStatus::Queued);
+        assert_eq!(att.ended_at_ms, None);
+        let run = s
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == "run-drop")
+            .unwrap();
+        assert_eq!(run.status, RunStatus::Running);
+    }
+
+    // 4. P1 #3: Sibling enters `PausedForTakeover` DURING async `ensure_session` ->
+    //    `mark_harness_spawn_started_atomic` vetoes launch (`DeferredForTakeover`), releases
+    //    pre-spawn reservation cleanly, calls ZERO `spawn_block`, and leaves attempt `Queued`!
+    struct TakeoverDuringPrepMux {
+        store_ref: Arc<Mutex<FactoryStore>>,
+        run_id: String,
+        spawn_calls: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl MultiplexerAdapter for TakeoverDuringPrepMux {
+        fn kind(&self) -> MuxKind {
+            MuxKind::Rex
+        }
+        async fn check_available(&self) -> MuxResult<MuxHealth> {
+            Ok(MuxHealth {
+                kind: MuxKind::Rex,
+                available: true,
+                version: Some("mock".into()),
+                message: None,
+            })
+        }
+        async fn ensure_session(&self, label: &str, _cwd: &str) -> MuxResult<String> {
+            // Simulate human takeover arriving on the Run/sibling during async prep!
+            let s = self.store_ref.lock().unwrap();
+            s.update_run_status(&self.run_id, RunStatus::PausedForTakeover, None, 50)
+                .unwrap();
+            Ok(format!("sess-{label}"))
+        }
+        async fn spawn_block(&self, _session_id: &str, _spec: SpawnSpec) -> MuxResult<MuxHandle> {
+            self.spawn_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(MuxHandle {
+                node_id: NodeId::local(),
+                mux_kind: MuxKind::Rex,
+                session_id: "s".into(),
+                window_id: "w".into(),
+                block_id: "b".into(),
+                session_label: "lbl".into(),
+            })
+        }
+        async fn block_status(&self, _handle: &MuxHandle) -> MuxResult<BlockStatus> {
+            Ok(BlockStatus::Running)
+        }
+        async fn capture(
+            &self,
+            _handle: &MuxHandle,
+            _format: CaptureFormat,
+            _trim: bool,
+        ) -> MuxResult<String> {
+            Ok(String::new())
+        }
+        async fn send_input(
+            &self,
+            _handle: &MuxHandle,
+            _text: &str,
+            _submit: bool,
+        ) -> MuxResult<()> {
+            Ok(())
+        }
+        async fn send_key(&self, _handle: &MuxHandle, _key: &str) -> MuxResult<()> {
+            Ok(())
+        }
+        async fn kill_block(&self, _handle: &MuxHandle) -> MuxResult<()> {
+            Ok(())
+        }
+        async fn kill_session(&self, _session_id: &str) -> MuxResult<()> {
+            Ok(())
+        }
+        async fn focus_client(
+            &self,
+            _client_id: Option<&str>,
+            _handle: &MuxHandle,
+        ) -> MuxResult<FocusOutcome> {
+            Ok(FocusOutcome::ManualHint {
+                reason: "mock".into(),
+                cli_command: "rex attach".into(),
+            })
+        }
+    }
+    let tk_spawns = Arc::new(AtomicUsize::new(0));
+    let tk_engine = FactoryEngine::new(
+        Arc::new(factory_transport::LocalTransport::new(NodeId::local())),
+        Arc::new(TakeoverDuringPrepMux {
+            store_ref: store3.clone(),
+            run_id: "run-drop".into(),
+            spawn_calls: tk_spawns.clone(),
+        }),
+        Arc::new(factory_harness::PiHarnessAdapter::new()),
+        base_dir.clone(),
+        None,
+    );
+    let tk_launched = tk_engine
+        .launch_queued_v2_attempt(&store3, "run-drop", "att-drop")
+        .await
+        .unwrap();
+    assert!(!tk_launched);
+    assert_eq!(tk_spawns.load(Ordering::SeqCst), 0);
+    {
+        let s = store3.lock().unwrap();
+        // Pre-spawn reservation was cleanly released (Node active == 0) while attempt stays `Queued`!
+        assert_eq!(
+            s.count_active_harness_attempts_on_node(NodeId::local().as_str(), None)
+                .unwrap(),
+            0
+        );
+        let att = s
+            .list_stage_attempts(Some("run-drop"))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == "att-drop")
+            .unwrap();
+        assert_eq!(att.status, StageAttemptStatus::Queued);
+    }
+
+    // 5. P1 #2: Change-scoped `mark_attempt_process_exited_atomic` updates owning Change to
+    //    `NeedsIntervention` AND preserves sibling `PausedForTakeover` on Run!
+    {
+        let s = store.lock().unwrap();
+        // Put sibling `ch-p6-sib` into `PausedForTakeover` and Run `run-p6` into `PausedForTakeover`
+        let mut ch_sib = s
+            .list_changes(Some("run-p6"), None)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == "ch-p6-sib")
+            .unwrap();
+        ch_sib.status = ChangeStatus::PausedForTakeover;
+        s.upsert_change(&ch_sib).unwrap();
+        s.update_run_status("run-p6", RunStatus::PausedForTakeover, None, 60)
+            .unwrap();
+        // When `att-p6` exits unexpectedly, Run MUST preserve `PausedForTakeover` while `ch-p6` is `NeedsIntervention`!
+        s.mark_attempt_process_exited_atomic("run-p6", "att-p6", 65)
+            .unwrap();
+        let run_after = s
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == "run-p6")
+            .unwrap();
+        assert_eq!(run_after.status, RunStatus::PausedForTakeover);
+        let ch_exited = s
+            .list_changes(Some("run-p6"), None)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == "ch-p6")
+            .unwrap();
+        assert_eq!(ch_exited.status, ChangeStatus::NeedsIntervention);
+        // Once sibling leaves takeover back to `Running`, Change-aggregate status MUST still be
+        // `NeedsIntervention` (because `ch-p6` was durably marked `NeedsIntervention`!)
+        ch_sib.status = ChangeStatus::Running;
+        s.upsert_change(&ch_sib).unwrap();
+        let all_chs = s.list_changes(Some("run-p6"), None).unwrap();
+        assert_eq!(
+            aggregate_run_status_from_changes(&all_chs),
+            RunStatus::NeedsIntervention
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&base_dir);
 }

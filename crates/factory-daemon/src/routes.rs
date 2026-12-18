@@ -586,19 +586,34 @@ async fn post_launch_stage(
         }
     };
 
-    // P0 #1 & P1: Persist `spawn_started_at_ms` immediately BEFORE invoking `mux.spawn_block`
-    // AND strictly require `Ok(true)`! On `Ok(false)`, abort with 409 Conflict WITHOUT spawning
-    // or overwriting lifecycle state!
+    // P0 #1, P1 #1 & P1 #3: Persist `spawn_started_at_ms` immediately BEFORE invoking
+    // `mux.spawn_block`, atomically rechecking takeover & reservation ownership!
     {
         let store = state
             .store
             .lock()
             .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-        match store
-            .mark_harness_spawn_started_atomic(&attempt_id, chrono::Utc::now().timestamp_millis())
-        {
-            Ok(true) => {}
-            Ok(false) => {
+        match store.mark_harness_spawn_started_atomic(
+            &run_id,
+            &attempt_id,
+            chrono::Utc::now().timestamp_millis(),
+        ) {
+            Ok(factory_store::SpawnStartOutcome::Marked) => {}
+            Ok(factory_store::SpawnStartOutcome::DeferredForTakeover) => {
+                let _ = store.cleanup_manual_launch_atomic(
+                    &req_record.id,
+                    &run_id,
+                    &attempt_id,
+                    StageAttemptStatus::Aborted,
+                    RunStatus::Cancelled,
+                    RequirementStatus::Archived,
+                    chrono::Utc::now().timestamp_millis(),
+                );
+                return Err(ApiError::Conflict(format!(
+                    "manual stage launch `{attempt_id}` deferred by human takeover before spawn"
+                )));
+            }
+            Ok(factory_store::SpawnStartOutcome::ReservationLost) => {
                 return Err(ApiError::Conflict(format!(
                     "manual stage launch `{attempt_id}` lost its admission reservation before spawn"
                 )));
