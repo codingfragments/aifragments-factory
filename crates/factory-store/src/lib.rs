@@ -2,11 +2,12 @@ pub mod demo;
 pub mod error;
 pub mod v2;
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use factory_domain::*;
 use rusqlite::{
-    Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
 
 pub use error::{StoreError, StoreResult};
@@ -78,6 +79,120 @@ pub struct FactoryStore {
 }
 
 impl FactoryStore {
+    /// Highest schema migration version compiled into this binary.
+    pub fn latest_schema_version() -> i64 {
+        MIGRATIONS.last().map(|m| m.version).unwrap_or(0)
+    }
+
+    /// Highest schema migration version currently applied to this open store.
+    pub fn applied_schema_version(&self) -> StoreResult<i64> {
+        let ver: Option<i64> = self
+            .conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .flatten();
+        Ok(ver.unwrap_or(0))
+    }
+
+    /// Open an existing SQLite file strictly read-only without creating WAL/SHM sidecars
+    /// when the database is quiescent (no `-wal` or `-shm` sidecar files present). When a live
+    /// WAL sidecar exists, uses normal `SQLITE_OPEN_READ_ONLY` so live uncommitted WAL frames
+    /// are still observed accurately.
+    fn open_readonly_filesystem_neutral(path: &Path) -> StoreResult<Connection> {
+        let mut wal_os = path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let mut shm_os = path.as_os_str().to_os_string();
+        shm_os.push("-shm");
+        let has_live_wal = Path::new(&wal_os).exists() || Path::new(&shm_os).exists();
+
+        if !has_live_wal {
+            // Escape SQLite URI delimiters while preserving multi-byte UTF-8 characters (`café` etc.).
+            let raw = path.to_string_lossy();
+            let mut encoded = String::with_capacity(raw.len() + 16);
+            encoded.push_str("file:");
+            for ch in raw.chars() {
+                match ch {
+                    '?' => encoded.push_str("%3F"),
+                    '#' => encoded.push_str("%23"),
+                    '%' => encoded.push_str("%25"),
+                    _ => encoded.push(ch),
+                }
+            }
+            encoded.push_str("?immutable=1");
+            return Ok(Connection::open_with_flags(
+                &encoded,
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_URI
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?);
+        }
+
+        Ok(Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?)
+    }
+
+    /// Inspect an on-disk SQLite store's applied schema version strictly read-only without
+    /// creating the file, sidecars, or running migrations (`Ok(None)` if the file does not exist).
+    pub fn inspect_schema_version_readonly(path: &Path) -> StoreResult<Option<i64>> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let conn = Self::open_readonly_filesystem_neutral(path)?;
+        let table_exists: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+            [],
+            |row| row.get(0),
+        )?;
+        if table_exists == 0 {
+            return Ok(Some(0));
+        }
+        let ver: Option<i64> = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .flatten();
+        Ok(Some(ver.unwrap_or(0)))
+    }
+
+    /// Read existing personas from an on-disk SQLite store strictly read-only without creating
+    /// the database, sidecars, or running migrations (`Ok(vec![])` if file or table is absent).
+    /// Verifies that every row's primary-key `id` matches the embedded JSON `persona.id`.
+    pub fn list_personas_readonly(path: &Path) -> StoreResult<Vec<ResolvedPersona>> {
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let conn = Self::open_readonly_filesystem_neutral(path)?;
+        let table_exists: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'personas'",
+            [],
+            |row| row.get(0),
+        )?;
+        if table_exists == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare("SELECT id, persona_json FROM personas ORDER BY id ASC")?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let row_id: String = row.get(0)?;
+            let raw: String = row.get(1)?;
+            let parsed: ResolvedPersona = serde_json::from_str(&raw)?;
+            if parsed.id != row_id {
+                return Err(StoreError::CorruptRecord(format!(
+                    "personas row id `{row_id}` does not match embedded persona_json.id `{}`",
+                    parsed.id
+                )));
+            }
+            out.push(parsed);
+        }
+        Ok(out)
+    }
+
     /// Open or create a persistent SQLite database in WAL mode with foreign keys enabled.
     pub fn open(path: impl AsRef<Path>) -> StoreResult<Self> {
         let conn = Connection::open(path)?;
@@ -474,6 +589,24 @@ impl FactoryStore {
         if is_builtin_persona_id(id) {
             return Ok(PersonaDeleteOutcome::BuiltInProtected);
         }
+        self.delete_persona_inner(id)
+    }
+
+    /// Atomically delete a persona only if it exists, is not in `protected_ids` (e.g. personas
+    /// referenced by workflows loaded from the active local config directory), and is not
+    /// referenced by any `stage_attempts`.
+    pub fn delete_persona_with_protected_ids(
+        &self,
+        id: &str,
+        protected_ids: &BTreeSet<String>,
+    ) -> StoreResult<PersonaDeleteOutcome> {
+        if protected_ids.contains(id) {
+            return Ok(PersonaDeleteOutcome::BuiltInProtected);
+        }
+        self.delete_persona_inner(id)
+    }
+
+    fn delete_persona_inner(&self, id: &str) -> StoreResult<PersonaDeleteOutcome> {
         let tx = self.begin_tx(TransactionBehavior::Immediate)?;
         let exists: i64 = tx.query_row(
             "SELECT COUNT(*) FROM personas WHERE id = ?1",

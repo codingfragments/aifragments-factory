@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -106,6 +106,14 @@ pub struct AppState {
     pub shutdown_tx: watch::Sender<bool>,
     pub work_root: PathBuf,
     pub demo_mode: bool,
+    /// Resolved live data/config root served by this daemon (both initialized AND legacy live modes).
+    live_data_root: Mutex<Option<PathBuf>>,
+    /// Active initialized local config directory (`config.yaml` present), if any.
+    config_dir: Mutex<Option<PathBuf>>,
+    /// Workflows loaded strictly from `<config_dir>/workflows/*.yaml` when `config_dir` is set.
+    loaded_workflows: Mutex<Option<Vec<(WorkflowSpecV2, String)>>>,
+    /// Serializes Persona CRUD mutations across SQLite and `<config_dir>/personas/*.yaml` write-through.
+    pub persona_crud_lock: Mutex<()>,
     inbox_seqs: Mutex<BTreeMap<String, u64>>,
     attempt_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     run_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
@@ -171,6 +179,10 @@ impl AppState {
             shutdown_tx,
             work_root,
             demo_mode,
+            live_data_root: Mutex::new(None),
+            config_dir: Mutex::new(None),
+            loaded_workflows: Mutex::new(None),
+            persona_crud_lock: Mutex::new(()),
             inbox_seqs: Mutex::new(BTreeMap::new()),
             attempt_locks: Mutex::new(BTreeMap::new()),
             run_locks: Mutex::new(BTreeMap::new()),
@@ -1142,13 +1154,25 @@ impl AppState {
             }
         }
 
-        // P1 #7: Insert each missing built-in workflow persona individually so existing M0 databases
-        // receive all 6 required workflow personas without overwriting user-customized records!
-        let existing_persona_ids: std::collections::BTreeSet<String> =
-            store.list_personas()?.into_iter().map(|p| p.id).collect();
-        for persona in default_live_personas() {
-            if !existing_persona_ids.contains(&persona.id) {
+        // P1 #7: When running against an initialized local config directory (`config.yaml`),
+        // sync personas strictly from `<config_dir>/personas/*.yaml` without silently auto-seeding
+        // built-in defaults (so `--empty` stays genuinely empty!). Legacy uninitialized dirs retain
+        // the backwards-compatible built-in seeding behavior.
+        if let Some(cfg_dir) = self.active_config_dir() {
+            let disk_personas = crate::config_dir::load_personas_from_dir(
+                &crate::config_dir::personas_dir(&cfg_dir),
+            )
+            .map_err(ApiError::Internal)?;
+            for persona in disk_personas {
                 store.upsert_persona(&persona)?;
+            }
+        } else {
+            let existing_persona_ids: std::collections::BTreeSet<String> =
+                store.list_personas()?.into_iter().map(|p| p.id).collect();
+            for persona in default_live_personas() {
+                if !existing_persona_ids.contains(&persona.id) {
+                    store.upsert_persona(&persona)?;
+                }
             }
         }
 
@@ -1156,6 +1180,67 @@ impl AppState {
         let _ = self.sync_all_memory_roots();
 
         Ok(())
+    }
+
+    /// Record the resolved live data root served by this daemon (independent of whether
+    /// `config.yaml` is initialized) so `/api/health` always reports config-dir identity accurately.
+    pub fn set_live_data_root(&self, dir: PathBuf) {
+        if let Ok(mut guard) = self.live_data_root.lock() {
+            *guard = Some(dir);
+        }
+    }
+
+    pub fn live_data_root(&self) -> Option<PathBuf> {
+        self.live_data_root
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| self.active_config_dir())
+    }
+
+    /// Attach an initialized local config directory and load its `<config_dir>/workflows/*.yaml`
+    /// catalog into memory. Fails loudly if any workflow file in the directory is invalid.
+    pub fn configure_local_config_dir(&self, dir: PathBuf) -> Result<(), String> {
+        let workflows = crate::config_dir::load_config_workflows(&dir)?;
+        self.set_live_data_root(dir.clone());
+        *self
+            .config_dir
+            .lock()
+            .map_err(|_| "config_dir mutex poisoned".to_string())? = Some(dir);
+        *self
+            .loaded_workflows
+            .lock()
+            .map_err(|_| "loaded_workflows mutex poisoned".to_string())? = Some(workflows);
+        Ok(())
+    }
+
+    pub fn active_config_dir(&self) -> Option<PathBuf> {
+        self.config_dir.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Active workflow catalog served by `GET /api/workflows`.
+    /// When running against an initialized config dir, serves `<config_dir>/workflows/*.yaml`;
+    /// otherwise falls back to the compiled-in built-in catalog.
+    pub fn workflow_catalog(&self) -> Vec<WorkflowSpecV2> {
+        if let Ok(guard) = self.loaded_workflows.lock()
+            && let Some(ref loaded) = *guard
+        {
+            return loaded.iter().map(|(spec, _)| spec.clone()).collect();
+        }
+        factory_engine::builtin_workflow_catalog()
+    }
+
+    /// When running against an initialized config dir, returns the exact set of persona IDs
+    /// referenced by workflows currently loaded from `<config_dir>/workflows/`.
+    /// Returns `None` in legacy/demo mode (using the built-in persona protection list).
+    pub fn referenced_workflow_persona_ids(&self) -> Option<BTreeSet<String>> {
+        let guard = self.loaded_workflows.lock().ok()?;
+        let loaded = guard.as_ref()?;
+        let mut out = BTreeSet::new();
+        for (spec, _) in loaded {
+            out.extend(factory_engine::referenced_persona_ids(spec));
+        }
+        Some(out)
     }
 }
 
@@ -1236,7 +1321,7 @@ fn default_builtin_plugins() -> Vec<PluginRecord> {
     ]
 }
 
-fn default_live_personas() -> Vec<ResolvedPersona> {
+pub(crate) fn default_live_personas() -> Vec<ResolvedPersona> {
     let make = |id: &str,
                 name: &str,
                 role: &str,

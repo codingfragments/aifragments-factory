@@ -1778,39 +1778,159 @@ stages:
       pass: $completed
 "#;
 
+/// Canonical built-in 10-playbook Workflow v2 `(id, yaml)` registry (5 core + 5 methodology playbooks).
+pub const BUILTIN_WORKFLOW_YAMLS: &[(&str, &str)] = &[
+    ("feature-sdlc-v2", FEATURE_SDLC_V2_YAML),
+    ("bugfix-fast-v2", BUGFIX_FAST_V2_YAML),
+    ("refactor-stacked-v2", REFACTOR_STACKED_V2_YAML),
+    ("research-spike-v2", RESEARCH_SPIKE_V2_YAML),
+    ("doc-sync-v2", DOC_SYNC_V2_YAML),
+    ("gsd-waves-v2", GSD_WAVES_V2_YAML),
+    ("superpowers-tdd-v2", SUPERPOWERS_TDD_V2_YAML),
+    ("openspec-brownfield-v2", OPENSPEC_BROWNFIELD_V2_YAML),
+    ("ralph-oracle-v2", RALPH_ORACLE_V2_YAML),
+    ("bmad-agile-v2", BMAD_AGILE_V2_YAML),
+];
+
 /// Built-in 10-playbook Workflow v2 catalog (5 core + 5 methodology playbooks).
 pub fn builtin_workflow_catalog() -> Vec<WorkflowSpecV2> {
-    [
-        FEATURE_SDLC_V2_YAML,
-        BUGFIX_FAST_V2_YAML,
-        REFACTOR_STACKED_V2_YAML,
-        RESEARCH_SPIKE_V2_YAML,
-        DOC_SYNC_V2_YAML,
-        GSD_WAVES_V2_YAML,
-        SUPERPOWERS_TDD_V2_YAML,
-        OPENSPEC_BROWNFIELD_V2_YAML,
-        RALPH_ORACLE_V2_YAML,
-        BMAD_AGILE_V2_YAML,
-    ]
-    .into_iter()
-    .map(|raw| parse_and_validate_workflow_v2(raw).expect("built-in WorkflowSpecV2 must be valid"))
-    .collect()
+    BUILTIN_WORKFLOW_YAMLS
+        .iter()
+        .map(|(_, raw)| {
+            parse_and_validate_workflow_v2(raw).expect("built-in WorkflowSpecV2 must be valid")
+        })
+        .collect()
 }
 
 pub fn load_builtin_workflow_yaml(id: &str) -> Option<&'static str> {
-    match id {
-        "feature-sdlc-v2" => Some(FEATURE_SDLC_V2_YAML),
-        "bugfix-fast-v2" => Some(BUGFIX_FAST_V2_YAML),
-        "refactor-stacked-v2" => Some(REFACTOR_STACKED_V2_YAML),
-        "research-spike-v2" => Some(RESEARCH_SPIKE_V2_YAML),
-        "doc-sync-v2" => Some(DOC_SYNC_V2_YAML),
-        "gsd-waves-v2" => Some(GSD_WAVES_V2_YAML),
-        "superpowers-tdd-v2" => Some(SUPERPOWERS_TDD_V2_YAML),
-        "openspec-brownfield-v2" => Some(OPENSPEC_BROWNFIELD_V2_YAML),
-        "ralph-oracle-v2" => Some(RALPH_ORACLE_V2_YAML),
-        "bmad-agile-v2" => Some(BMAD_AGILE_V2_YAML),
-        _ => None,
+    BUILTIN_WORKFLOW_YAMLS
+        .iter()
+        .find(|(wf_id, _)| *wf_id == id)
+        .map(|(_, yaml)| *yaml)
+}
+
+/// Load and strictly validate every `*.yaml` / `*.yml` workflow playbook from a directory
+/// in deterministic filename order, rejecting duplicate workflow IDs and returning each
+/// workflow's source path alongside its parsed spec and raw YAML.
+pub fn load_workflows_with_paths(
+    dir: &std::path::Path,
+) -> EngineResult<Vec<(WorkflowSpecV2, String, std::path::PathBuf)>> {
+    if !dir.exists() {
+        return Ok(Vec::new());
     }
+    let mut paths = Vec::new();
+    let entries = std::fs::read_dir(dir).map_err(|e| EngineError::InvalidWorkflow {
+        workflow_id: dir.display().to_string(),
+        reason: format!("failed to read workflows directory: {e}"),
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|e| EngineError::InvalidWorkflow {
+            workflow_id: dir.display().to_string(),
+            reason: format!("failed to enumerate workflows directory: {e}"),
+        })?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let is_yaml = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"));
+        if is_yaml {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+
+    let mut seen_ids = std::collections::BTreeSet::new();
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        let raw = std::fs::read_to_string(&path).map_err(|e| EngineError::InvalidWorkflow {
+            workflow_id: path.display().to_string(),
+            reason: format!("failed to read workflow file: {e}"),
+        })?;
+        let spec =
+            parse_and_validate_workflow_v2(&raw).map_err(|e| EngineError::InvalidWorkflow {
+                workflow_id: path.display().to_string(),
+                reason: e.to_string(),
+            })?;
+        if spec.id != spec.id.trim() {
+            return Err(EngineError::InvalidWorkflow {
+                workflow_id: spec.id,
+                reason: format!(
+                    "workflow id in `{}` must not contain leading or trailing whitespace",
+                    path.display()
+                ),
+            });
+        }
+        if spec.id == "default-sdlc-v1" {
+            return Err(EngineError::InvalidWorkflow {
+                workflow_id: spec.id,
+                reason: format!(
+                    "workflow id `default-sdlc-v1` in `{}` is reserved for the legacy M1a fallback; choose a distinct Workflow v2 id",
+                    path.display()
+                ),
+            });
+        }
+        if !seen_ids.insert(spec.id.clone()) {
+            return Err(EngineError::InvalidWorkflow {
+                workflow_id: spec.id,
+                reason: format!("duplicate workflow id found in `{}`", path.display()),
+            });
+        }
+        out.push((spec, raw, path));
+    }
+    Ok(out)
+}
+
+/// Load and strictly validate every `*.yaml` / `*.yml` workflow playbook from a directory
+/// in deterministic filename order, rejecting duplicate workflow IDs.
+pub fn load_workflows_from_dir(
+    dir: &std::path::Path,
+) -> EngineResult<Vec<(WorkflowSpecV2, String)>> {
+    Ok(load_workflows_with_paths(dir)?
+        .into_iter()
+        .map(|(spec, raw, _)| (spec, raw))
+        .collect())
+}
+
+/// Collect every persona ID referenced by a validated Workflow v2 specification
+/// (outer stages, nested `change_loop` stages, and conflict resolver/verifier personas).
+pub fn referenced_persona_ids(spec: &WorkflowSpecV2) -> std::collections::BTreeSet<String> {
+    fn collect_stages(
+        stages: &[WorkflowStageSpecV2],
+        out: &mut std::collections::BTreeSet<String>,
+    ) {
+        for stage in stages {
+            if let Some(ref p) = stage.persona {
+                let trimmed = p.trim();
+                if !trimmed.is_empty() {
+                    out.insert(trimmed.to_string());
+                }
+            }
+            if !stage.stages.is_empty() {
+                collect_stages(&stage.stages, out);
+            }
+        }
+    }
+
+    let mut out = std::collections::BTreeSet::new();
+    collect_stages(&spec.stages, &mut out);
+    let resolver = spec.delivery.conflict_policy.resolver_persona.trim();
+    if !resolver.is_empty() {
+        out.insert(resolver.to_string());
+    }
+    let verifier = spec.delivery.conflict_policy.verifier_persona.trim();
+    if !verifier.is_empty() {
+        out.insert(verifier.to_string());
+    }
+    out
 }
 
 /// Returns true if a flat delivery workflow (`bugfix-fast-v2`, `doc-sync-v2`) has external PR waits

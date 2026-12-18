@@ -1,4 +1,5 @@
 pub mod cli;
+pub mod config_dir;
 pub mod error;
 pub mod lifecycle;
 pub mod routes;
@@ -10928,6 +10929,7 @@ if (req.method === 'pr.poll') {{
         // 2. P1 #2 & P2 #9: Background argv preserves hyphen-prefixed args, spaces, repeated args, and subcommand prefix!
         let opts_standalone = lifecycle::StartBackgroundOptions {
             bind: "127.0.0.1:4170".parse().unwrap(),
+            config_dir: None,
             db: None,
             work_root: None,
             web_dir: None,

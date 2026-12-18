@@ -1,0 +1,2494 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use factory_domain::{ResolvedPersona, WorkflowSpecV2};
+use factory_engine::{BUILTIN_WORKFLOW_YAMLS, load_workflows_from_dir, load_workflows_with_paths};
+use factory_store::FactoryStore;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::lifecycle::{self, ProcessIdentity};
+use crate::state::default_live_personas;
+
+pub const CONFIG_MANIFEST_FILE: &str = "config.yaml";
+pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+pub const WORKFLOWS_SUBDIR: &str = "workflows";
+pub const PERSONAS_SUBDIR: &str = "personas";
+pub const DEFAULT_DB_FILENAME: &str = "state.db";
+pub const DEFAULT_WORK_SUBDIR: &str = "work";
+
+pub const CONFIG_DIR_LOCK_FILE: &str = ".factory-daemon.lock";
+
+const DEFAULT_GITIGNORE: &str = "\
+# Runtime state (keep config.yaml, workflows/, and personas/ in Git)
+state.db
+state.db-wal
+state.db-shm
+work/
+factoryd.log
+factoryd.pid.json
+factoryd.pid.json.lock
+.factory-daemon.lock
+";
+
+/// Exclusive OS-backed ownership lock for a config/data directory (`<config-dir>/.factory-daemon.lock`).
+/// Held by EVERY live daemon (foreground `run`, custom `--pid-file`, and background `start`) and
+/// acquired exclusively during legacy directory bootstrap so a live foreground daemon can never
+/// race a legacy `factory config update`.
+pub struct ConfigDirLock {
+    lock_file: File,
+}
+
+impl ConfigDirLock {
+    pub fn acquire(config_dir: &Path) -> Result<Self, String> {
+        fs::create_dir_all(config_dir)
+            .map_err(|e| format!("failed to create {}: {e}", config_dir.display()))?;
+        let lock_path = config_dir.join(CONFIG_DIR_LOCK_FILE);
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| format!("failed to open {}: {e}", lock_path.display()))?;
+        match lock_file.try_lock() {
+            Ok(()) => Ok(Self { lock_file }),
+            Err(fs::TryLockError::WouldBlock) => Err(format!(
+                "another factoryd instance or config bootstrap is currently active for `{}` (lock held on {}) — stop it first (`factory daemon stop`) before running `factory config update`",
+                config_dir.display(),
+                lock_path.display()
+            )),
+            Err(err) => Err(format!("failed to lock {}: {err}", lock_path.display())),
+        }
+    }
+}
+
+impl Drop for ConfigDirLock {
+    fn drop(&mut self) {
+        let _ = self.lock_file.unlock();
+    }
+}
+
+static TMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Manifest persisted at `<config-dir>/config.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigManifest {
+    pub schema_version: u32,
+    #[serde(default = "default_db_rel")]
+    pub db_path: String,
+    #[serde(default = "default_work_rel")]
+    pub work_root: String,
+    pub initialized_at_ms: i64,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+    /// SHA-256 digests of unmodified built-in workflow files written by `config init`/`config update`.
+    #[serde(default)]
+    pub managed_workflow_hashes: BTreeMap<String, String>,
+    /// SHA-256 digests of unmodified built-in persona files written by `config init`/`config update`.
+    #[serde(default)]
+    pub managed_persona_hashes: BTreeMap<String, String>,
+}
+
+fn default_db_rel() -> String {
+    DEFAULT_DB_FILENAME.to_string()
+}
+
+fn default_work_rel() -> String {
+    DEFAULT_WORK_SUBDIR.to_string()
+}
+
+impl ConfigManifest {
+    pub fn new(now_ms: i64) -> Self {
+        Self {
+            schema_version: CONFIG_SCHEMA_VERSION,
+            db_path: DEFAULT_DB_FILENAME.to_string(),
+            work_root: DEFAULT_WORK_SUBDIR.to_string(),
+            initialized_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            managed_workflow_hashes: BTreeMap::new(),
+            managed_persona_hashes: BTreeMap::new(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != CONFIG_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported config.yaml schema_version `{}` (expected `{CONFIG_SCHEMA_VERSION}`)",
+                self.schema_version
+            ));
+        }
+        validate_manifest_path(&self.db_path, "db_path")?;
+        validate_manifest_path(&self.work_root, "work_root")?;
+        Ok(())
+    }
+
+    pub fn resolved_db_path(&self, config_dir: &Path) -> Result<PathBuf, String> {
+        resolve_manifest_path(config_dir, &self.db_path, "db_path")
+    }
+
+    pub fn resolved_work_root(&self, config_dir: &Path) -> Result<PathBuf, String> {
+        resolve_manifest_path(config_dir, &self.work_root, "work_root")
+    }
+}
+
+fn validate_manifest_path(raw: &str, field: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("config.yaml `{field}` must not be empty"));
+    }
+    if trimmed.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r') {
+        return Err(format!(
+            "config.yaml `{field}` contains invalid control bytes"
+        ));
+    }
+    let p = Path::new(trimmed);
+    if !p.is_absolute() && p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!(
+            "config.yaml relative `{field}` (`{trimmed}`) must not contain `..` traversal components"
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_manifest_path(config_dir: &Path, raw: &str, field: &str) -> Result<PathBuf, String> {
+    validate_manifest_path(raw, field)?;
+    let p = Path::new(raw.trim());
+    if p.is_absolute() {
+        Ok(p.to_path_buf())
+    } else {
+        Ok(config_dir.join(p))
+    }
+}
+
+/// Strict path-segment identifier validator (`[A-Za-z0-9_-]{1,128}`) shared across
+/// HTTP routes, YAML disk loaders, and legacy DB exports.
+pub fn validate_safe_identifier(id: &str, field: &str) -> Result<(), String> {
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!(
+            "invalid {field} `{id}`: must match [A-Za-z0-9_-]{{1,128}}"
+        ));
+    }
+    Ok(())
+}
+
+pub fn is_valid_http_url(raw: &str) -> bool {
+    if raw.len() > 400 || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let rest = if let Some(r) = raw.strip_prefix("https://") {
+        r
+    } else if let Some(r) = raw.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let port_opt = if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some(end) = bracketed.find(']') else {
+            return false;
+        };
+        let ipv6_host = &bracketed[..end];
+        if ipv6_host.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        let after = &bracketed[end + 1..];
+        if after.is_empty() {
+            None
+        } else if let Some(p) = after.strip_prefix(':') {
+            Some(p)
+        } else {
+            return false;
+        }
+    } else {
+        let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
+            (h, Some(p))
+        } else {
+            (authority, None)
+        };
+        if host.is_empty()
+            || host.contains(':')
+            || !host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+            || host.starts_with('.')
+            || host.ends_with('.')
+            || host.contains("..")
+            || host
+                .split('.')
+                .any(|label| label.is_empty() || label.starts_with('-') || label.ends_with('-'))
+        {
+            return false;
+        }
+        port
+    };
+    if let Some(p) = port_opt
+        && (p.is_empty()
+            || !p.bytes().all(|b| b.is_ascii_digit())
+            || p.parse::<u16>().ok().filter(|&n| n > 0).is_none())
+    {
+        return false;
+    }
+    true
+}
+
+/// Canonical persona validator & normalizer shared verbatim by HTTP CRUD routes,
+/// YAML disk loaders, and legacy DB exports (ensures 100% validation parity).
+pub fn validate_and_normalize_persona(
+    mut persona: ResolvedPersona,
+) -> Result<ResolvedPersona, String> {
+    persona.id = persona.id.trim().to_string();
+    validate_safe_identifier(&persona.id, "persona.id")?;
+
+    persona.name = persona.name.trim().to_string();
+    if persona.name.is_empty() || persona.name.len() > 120 {
+        return Err("persona.name must be 1..=120 non-empty characters".into());
+    }
+
+    persona.role = persona.role.trim().to_string();
+    if persona.role.is_empty() || persona.role.len() > 400 {
+        return Err("persona.role must be 1..=400 non-empty characters".into());
+    }
+
+    persona.system_instructions = persona.system_instructions.trim().to_string();
+    if persona.system_instructions.len() > 16_000 {
+        return Err("persona.system_instructions exceeds 16000 characters".into());
+    }
+
+    if persona.models.is_empty() {
+        return Err("persona.models must include at least one primary model".into());
+    }
+    for (idx, model) in persona.models.iter_mut().enumerate() {
+        model.provider = model.provider.trim().to_string();
+        model.id = model.id.trim().to_string();
+        if model.provider.is_empty()
+            || model.provider.len() > 80
+            || model
+                .provider
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || c == '/')
+        {
+            return Err(format!(
+                "persona.models[{idx}].provider must be a non-empty identifier without whitespace or `/`"
+            ));
+        }
+        if model.id.is_empty()
+            || model.id.len() > 120
+            || model
+                .id
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(format!(
+                "persona.models[{idx}].id must be a non-empty identifier without whitespace"
+            ));
+        }
+    }
+
+    if persona.max_transient_errors_before_failover == 0
+        || persona.max_transient_errors_before_failover > 20
+    {
+        return Err("persona.max_transient_errors_before_failover must be between 1 and 20".into());
+    }
+
+    if let Some(cap) = persona.stage_budget_cap_usd
+        && (!cap.is_finite() || cap < 0.0)
+    {
+        return Err("persona.stage_budget_cap_usd must be a finite non-negative number".into());
+    }
+
+    let validate_token_list = |items: &mut Vec<String>,
+                               field: &str,
+                               forbid_paths: bool|
+     -> Result<(), String> {
+        let mut normalized = Vec::with_capacity(items.len());
+        for raw in items.iter() {
+            let v = raw.trim();
+            if v.is_empty() || v.len() > 120 || v.chars().any(|c| c.is_control()) {
+                return Err(format!(
+                    "{field} entries must be 1..=120 non-control characters"
+                ));
+            }
+            if forbid_paths
+                && (v == "."
+                    || v.contains('/')
+                    || v.contains('\\')
+                    || v.contains("..")
+                    || v.contains(','))
+            {
+                return Err(format!(
+                    "{field} entry `{v}` must not be `.` or contain `,`, path separators, or `..`"
+                ));
+            }
+            if !normalized.iter().any(|existing| existing == v) {
+                normalized.push(v.to_string());
+            }
+        }
+        *items = normalized;
+        Ok(())
+    };
+
+    validate_token_list(&mut persona.skills, "persona.skills", true)?;
+    validate_token_list(&mut persona.extensions, "persona.extensions", true)?;
+    let mut seen_servers = BTreeSet::new();
+    for (idx, srv) in persona.mcp_allowlist.servers.iter_mut().enumerate() {
+        srv.name = srv.name.trim().to_string();
+        if srv.name.is_empty()
+            || srv.name.len() > 80
+            || srv
+                .name
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(format!(
+                "persona.mcp_allowlist.servers[{idx}].name must be a non-empty identifier without whitespace"
+            ));
+        }
+        if !seen_servers.insert(srv.name.clone()) {
+            return Err(format!(
+                "duplicate MCP server name `{}` in persona.mcp_allowlist.servers",
+                srv.name
+            ));
+        }
+        srv.command = srv
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        srv.url = srv
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        match (&srv.command, &srv.url) {
+            (None, None) => {
+                return Err(format!(
+                    "MCP server `{}` must specify either `command` or `url`",
+                    srv.name
+                ));
+            }
+            (Some(_), Some(_)) => {
+                return Err(format!(
+                    "MCP server `{}` cannot specify both `command` and `url`",
+                    srv.name
+                ));
+            }
+            (Some(cmd), None) => {
+                if cmd.len() > 240 || cmd.chars().any(|c| c.is_control()) {
+                    return Err(format!("MCP server `{}` command is invalid", srv.name));
+                }
+            }
+            (None, Some(url)) => {
+                if !is_valid_http_url(url) {
+                    return Err(format!(
+                        "MCP server `{}` url must be a valid http:// or https:// URL with a host",
+                        srv.name
+                    ));
+                }
+                if !srv.args.is_empty() {
+                    return Err(format!(
+                        "MCP server `{}` cannot include command `args` when using `url` transport",
+                        srv.name
+                    ));
+                }
+            }
+        }
+        for arg in &mut srv.args {
+            if arg.len() > 400 || arg.chars().any(|c| c.is_control()) {
+                return Err(format!("MCP server `{}` contains an invalid arg", srv.name));
+            }
+        }
+        validate_token_list(
+            &mut srv.env_passthrough,
+            &format!("persona.mcp_allowlist.servers[{idx}].env_passthrough"),
+            false,
+        )?;
+        for env_name in &srv.env_passthrough {
+            if !env_name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return Err(format!(
+                    "MCP server `{}` env_passthrough `{env_name}` must be an env var name (ASCII alphanumeric/_)",
+                    srv.name
+                ));
+            }
+        }
+    }
+
+    Ok(persona)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ConfigInitOptions {
+    /// Leave `workflows/`, `personas/`, and `state.db` empty without seeding built-in defaults.
+    pub empty: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigInitReport {
+    pub config_dir: String,
+    pub db_path: String,
+    pub work_root: String,
+    pub empty: bool,
+    pub workflows_written: usize,
+    pub personas_written: usize,
+    pub db_schema_version: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ConfigUpdateOptions {
+    /// Update workflows scope (when all three scope flags are false, all scopes run).
+    pub workflows: bool,
+    /// Update personas scope.
+    pub personas: bool,
+    /// Run pending SQLite migrations scope.
+    pub migrate: bool,
+    /// Restrict workflow/persona updates to specific built-in IDs.
+    pub only: Vec<String>,
+    /// Overwrite locally modified built-in workflow/persona files (and synced DB rows).
+    pub force: bool,
+    /// Preview planned changes without creating or modifying any file or database.
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigItemAction {
+    Added,
+    Updated,
+    Overwritten,
+    Unchanged,
+    SkippedModified,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigItemChange {
+    pub kind: String,
+    pub id: String,
+    pub path: String,
+    pub action: ConfigItemAction,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigUpdateReport {
+    pub config_dir: String,
+    pub db_path: String,
+    pub dry_run: bool,
+    pub bootstrapped_manifest: bool,
+    pub scopes: Vec<String>,
+    pub db_schema_before: Option<i64>,
+    pub db_schema_after: i64,
+    pub migrations_applied: bool,
+    pub items: Vec<ConfigItemChange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigStatusReport {
+    pub config_dir: String,
+    pub exists: bool,
+    pub initialized: bool,
+    pub legacy_detected: bool,
+    pub db_path: String,
+    pub db_exists: bool,
+    pub work_root: String,
+    pub db_schema_version: Option<i64>,
+    pub latest_schema_version: i64,
+    pub migrations_pending: bool,
+    pub workflows_count: usize,
+    pub workflow_errors: Vec<String>,
+    pub personas_file_count: usize,
+    pub persona_errors: Vec<String>,
+    pub missing_builtin_workflows: Vec<String>,
+    pub outdated_builtin_workflows: Vec<String>,
+    pub modified_builtin_workflows: Vec<String>,
+    pub missing_builtin_personas: Vec<String>,
+    pub outdated_builtin_personas: Vec<String>,
+    pub modified_builtin_personas: Vec<String>,
+}
+
+pub fn manifest_path(config_dir: &Path) -> PathBuf {
+    config_dir.join(CONFIG_MANIFEST_FILE)
+}
+
+pub fn workflows_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join(WORKFLOWS_SUBDIR)
+}
+
+pub fn personas_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join(PERSONAS_SUBDIR)
+}
+
+pub fn is_initialized_config_dir(config_dir: &Path) -> bool {
+    manifest_path(config_dir).is_file()
+}
+
+pub fn load_manifest(config_dir: &Path) -> Result<ConfigManifest, String> {
+    let path = manifest_path(config_dir);
+    let raw =
+        fs::read_to_string(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let manifest: ConfigManifest = serde_yaml::from_str(&raw)
+        .map_err(|e| format!("invalid YAML in {}: {e}", path.display()))?;
+    manifest.validate()?;
+    Ok(manifest)
+}
+
+pub fn sha256_hex(content: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(content.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent()
+        && let Ok(dir) = File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+}
+
+/// Crash-durable atomic file replacement: exclusive temp-file creation (`create_new`),
+/// full write + `sync_all`, error cleanup on all failure paths, atomic `rename`, and parent-dir sync.
+pub fn write_file_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
+    }
+    let seq = TMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("factory-config");
+    let nonce = Uuid::new_v4().simple();
+    let tmp = path.with_file_name(format!(".{fname}.tmp.{}.{seq}.{nonce}", std::process::id()));
+
+    let write_res = (|| -> Result<(), String> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("failed to create temp file {}: {e}", tmp.display()))?;
+        f.write_all(content)
+            .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("failed to sync {}: {e}", tmp.display()))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "failed to rename {} -> {}: {err}",
+            tmp.display(),
+            path.display()
+        ));
+    }
+    sync_parent_dir(path);
+    Ok(())
+}
+
+pub fn serialize_persona_yaml(persona: &ResolvedPersona) -> Result<String, String> {
+    serde_yaml::to_string(persona)
+        .map_err(|e| format!("failed to serialize persona `{}` to YAML: {e}", persona.id))
+}
+
+/// Resolve a non-colliding YAML path for `id` inside `dir`: returns the existing indexed file path
+/// if `id` already lives on disk (honoring `.yml` / renamed files), or `<dir>/<id>.yaml` ONLY if
+/// that canonical filename is not already occupied on disk by an unrelated record.
+fn resolve_non_colliding_yaml_path(
+    dir: &Path,
+    kind: &str,
+    id: &str,
+    existing_paths: &BTreeMap<String, PathBuf>,
+) -> Result<(PathBuf, bool), String> {
+    if let Some(existing) = existing_paths.get(id) {
+        return Ok((existing.clone(), true));
+    }
+    let canonical = dir.join(format!("{id}.yaml"));
+    if canonical.exists() {
+        return Err(format!(
+            "cannot write {kind} `{id}` to `{}`: file already exists and belongs to a different {kind} ID (rename or remove it first)",
+            canonical.display()
+        ));
+    }
+    Ok((canonical, false))
+}
+
+/// Resolve the existing YAML path for `persona_id` (honoring `.yml` or custom filenames),
+/// or return the canonical `<config_dir>/personas/<persona_id>.yaml` path ONLY if unoccupied.
+pub fn resolve_persona_file_path(
+    config_dir: &Path,
+    persona_id: &str,
+) -> Result<(PathBuf, bool), String> {
+    validate_safe_identifier(persona_id, "persona_id")?;
+    let p_dir = personas_dir(config_dir);
+    let indexed: BTreeMap<String, PathBuf> = load_personas_with_paths(&p_dir)?
+        .into_iter()
+        .map(|(p, path)| (p.id, path))
+        .collect();
+    resolve_non_colliding_yaml_path(&p_dir, "persona", persona_id, &indexed)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreatePersonaFileError {
+    Conflict(String),
+    Io(String),
+}
+
+/// Crash-durable **create-only** atomic file publication: writes + `sync_all`s an exclusive temp
+/// file, then links it to `path` via `fs::hard_link` (strictly non-replacing `EEXIST`, closing any
+/// TOCTOU window against externally created files), removes the temp name, and syncs the parent dir.
+fn write_file_create_new(path: &Path, content: &[u8]) -> Result<(), CreatePersonaFileError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            CreatePersonaFileError::Io(format!(
+                "failed to create directory {}: {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    let seq = TMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("factory-config");
+    let nonce = Uuid::new_v4().simple();
+    let tmp = path.with_file_name(format!(".{fname}.tmp.{}.{seq}.{nonce}", std::process::id()));
+
+    let write_res = (|| -> Result<(), String> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("failed to create temp file {}: {e}", tmp.display()))?;
+        f.write_all(content)
+            .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("failed to sync {}: {e}", tmp.display()))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(CreatePersonaFileError::Io(err));
+    }
+
+    let link_res = fs::hard_link(&tmp, path);
+    let _ = fs::remove_file(&tmp);
+    match link_res {
+        Ok(()) => {
+            sync_parent_dir(path);
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(CreatePersonaFileError::Conflict(format!(
+                "refusing to overwrite concurrently created file `{}`",
+                path.display()
+            )))
+        }
+        Err(err) => Err(CreatePersonaFileError::Io(format!(
+            "failed to publish new file {}: {err}",
+            path.display()
+        ))),
+    }
+}
+
+/// Create-only persona YAML publication used by `POST /api/personas`: rejects any pre-existing
+/// same-ID file (regardless of filename) AND publishes the canonical file without replacement.
+pub fn create_persona_file_exclusive(
+    config_dir: &Path,
+    persona: &ResolvedPersona,
+) -> Result<PathBuf, CreatePersonaFileError> {
+    validate_safe_identifier(&persona.id, "persona.id").map_err(CreatePersonaFileError::Io)?;
+    let (path, existed) = resolve_persona_file_path(config_dir, &persona.id)
+        .map_err(CreatePersonaFileError::Conflict)?;
+    if existed {
+        return Err(CreatePersonaFileError::Conflict(format!(
+            "persona `{}` already exists on disk at `{}` — restart the daemon to sync it or update/remove that file first",
+            persona.id,
+            path.display()
+        )));
+    }
+    let yaml = serialize_persona_yaml(persona).map_err(CreatePersonaFileError::Io)?;
+    write_file_create_new(&path, yaml.as_bytes())?;
+    Ok(path)
+}
+
+pub fn write_persona_file_atomic(
+    config_dir: &Path,
+    persona: &ResolvedPersona,
+) -> Result<PathBuf, String> {
+    validate_safe_identifier(&persona.id, "persona.id")?;
+    let (path, _) = resolve_persona_file_path(config_dir, &persona.id)?;
+    let yaml = serialize_persona_yaml(persona)?;
+    write_file_atomic(&path, yaml.as_bytes())?;
+    Ok(path)
+}
+
+/// Stage-remove the on-disk YAML file for `persona_id` (matching by embedded ID regardless
+/// of `.yaml`/`.yml`/custom filename). Returns the staged temp backup path if a file existed
+/// so the caller can either finalize removal or restore it on rollback.
+pub fn stage_remove_persona_file(
+    config_dir: &Path,
+    persona_id: &str,
+) -> Result<Option<(PathBuf, PathBuf)>, String> {
+    let (path, existed) = resolve_persona_file_path(config_dir, persona_id)?;
+    if !existed {
+        return Ok(None);
+    }
+    let seq = TMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("persona.yaml");
+    let nonce = Uuid::new_v4().simple();
+    let staged = path.with_file_name(format!(".{fname}.del.{}.{seq}.{nonce}", std::process::id()));
+    fs::rename(&path, &staged)
+        .map_err(|e| format!("failed to stage removal of {}: {e}", path.display()))?;
+    sync_parent_dir(&path);
+    Ok(Some((path, staged)))
+}
+
+pub fn finalize_staged_removal(staged: &Path) {
+    let _ = fs::remove_file(staged);
+    sync_parent_dir(staged);
+}
+
+pub fn restore_staged_removal(original: &Path, staged: &Path) -> Result<(), String> {
+    fs::rename(staged, original).map_err(|e| {
+        format!(
+            "failed to restore staged file {} -> {}: {e}",
+            staged.display(),
+            original.display()
+        )
+    })?;
+    sync_parent_dir(original);
+    Ok(())
+}
+
+/// Load and strictly validate all `*.yaml` / `*.yml` persona files from `<config-dir>/personas/`
+/// in deterministic sorted filename order, returning each persona alongside its source path.
+pub fn load_personas_with_paths(dir: &Path) -> Result<Vec<(ResolvedPersona, PathBuf)>, String> {
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut paths = Vec::new();
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("failed to enumerate {}: {e}", dir.display()))?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let is_yaml = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"));
+        if is_yaml {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+
+    let mut seen_ids = BTreeSet::new();
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let parsed: ResolvedPersona = serde_yaml::from_str(&raw)
+            .map_err(|e| format!("invalid persona YAML in {}: {e}", path.display()))?;
+        let persona = validate_and_normalize_persona(parsed)
+            .map_err(|e| format!("invalid persona in {}: {e}", path.display()))?;
+        if !seen_ids.insert(persona.id.clone()) {
+            return Err(format!(
+                "duplicate persona id `{}` in {}",
+                persona.id,
+                path.display()
+            ));
+        }
+        out.push((persona, path));
+    }
+    Ok(out)
+}
+
+/// Load and strictly validate all `*.yaml` / `*.yml` persona files from `<config-dir>/personas/`.
+pub fn load_personas_from_dir(dir: &Path) -> Result<Vec<ResolvedPersona>, String> {
+    Ok(load_personas_with_paths(dir)?
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect())
+}
+
+/// Load workflows strictly from an initialized `<config-dir>/workflows/`.
+pub fn load_config_workflows(config_dir: &Path) -> Result<Vec<(WorkflowSpecV2, String)>, String> {
+    load_workflows_from_dir(&workflows_dir(config_dir)).map_err(|e| e.to_string())
+}
+
+/// Check synchronously whether a live `factoryd` is currently active for `config_dir`.
+fn running_daemon_pid_for_dir(config_dir: &Path) -> Result<Option<u32>, String> {
+    let pid_file = lifecycle::default_pid_file_in(config_dir);
+    let Some(info) = lifecycle::read_pid_file(&pid_file)? else {
+        return Ok(None);
+    };
+    match lifecycle::verify_daemon_identity(&info) {
+        ProcessIdentity::Matches => Ok(Some(info.pid)),
+        ProcessIdentity::Unknown(reason) => Err(format!(
+            "cannot verify whether factoryd pid {} in {} is running ({reason}); stop it before bootstrapping config",
+            info.pid,
+            config_dir.display()
+        )),
+        ProcessIdentity::NotRunning | ProcessIdentity::Mismatch(_) => Ok(None),
+    }
+}
+
+/// Initialize a brand-new local config directory.
+/// Refuses to proceed if `config_dir` already exists and is non-empty.
+pub fn init_config_dir(
+    config_dir: &Path,
+    opts: &ConfigInitOptions,
+) -> Result<ConfigInitReport, String> {
+    if config_dir.exists() {
+        if !config_dir.is_dir() {
+            return Err(format!(
+                "cannot initialize `{}`: path exists and is not a directory",
+                config_dir.display()
+            ));
+        }
+        let mut entries = fs::read_dir(config_dir)
+            .map_err(|e| format!("failed to inspect {}: {e}", config_dir.display()))?;
+        if entries
+            .next()
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            return Err(format!(
+                "refusing to initialize non-empty config directory `{}` — use `factory config update` to upgrade or add defaults to an existing directory",
+                config_dir.display()
+            ));
+        }
+    }
+
+    fs::create_dir_all(config_dir)
+        .map_err(|e| format!("failed to create {}: {e}", config_dir.display()))?;
+    fs::create_dir_all(workflows_dir(config_dir))
+        .map_err(|e| format!("failed to create workflows dir: {e}"))?;
+    fs::create_dir_all(personas_dir(config_dir))
+        .map_err(|e| format!("failed to create personas dir: {e}"))?;
+    fs::create_dir_all(config_dir.join(DEFAULT_WORK_SUBDIR))
+        .map_err(|e| format!("failed to create work dir: {e}"))?;
+
+    write_file_atomic(&config_dir.join(".gitignore"), DEFAULT_GITIGNORE.as_bytes())?;
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let mut manifest = ConfigManifest::new(now_ms);
+    let db_path = manifest.resolved_db_path(config_dir)?;
+    let work_root = manifest.resolved_work_root(config_dir)?;
+    let store = FactoryStore::open(&db_path).map_err(|e| {
+        format!(
+            "failed to initialize SQLite store {}: {e}",
+            db_path.display()
+        )
+    })?;
+    let db_schema_version = store
+        .applied_schema_version()
+        .map_err(|e| format!("failed to inspect schema version: {e}"))?;
+
+    let mut workflows_written = 0usize;
+    let mut personas_written = 0usize;
+
+    if !opts.empty {
+        for (id, yaml) in BUILTIN_WORKFLOW_YAMLS {
+            let dest = workflows_dir(config_dir).join(format!("{id}.yaml"));
+            write_file_atomic(&dest, yaml.as_bytes())?;
+            manifest
+                .managed_workflow_hashes
+                .insert((*id).to_string(), sha256_hex(yaml));
+            workflows_written += 1;
+        }
+        for persona in default_live_personas() {
+            let persona = validate_and_normalize_persona(persona)?;
+            let yaml = serialize_persona_yaml(&persona)?;
+            let dest = personas_dir(config_dir).join(format!("{}.yaml", persona.id));
+            write_file_atomic(&dest, yaml.as_bytes())?;
+            store
+                .upsert_persona(&persona)
+                .map_err(|e| format!("failed to seed persona `{}` into SQLite: {e}", persona.id))?;
+            manifest
+                .managed_persona_hashes
+                .insert(persona.id.clone(), sha256_hex(&yaml));
+            personas_written += 1;
+        }
+    }
+
+    let manifest_yaml = serde_yaml::to_string(&manifest)
+        .map_err(|e| format!("failed to serialize config.yaml: {e}"))?;
+    write_file_atomic(&manifest_path(config_dir), manifest_yaml.as_bytes())?;
+
+    Ok(ConfigInitReport {
+        config_dir: config_dir.display().to_string(),
+        db_path: db_path.display().to_string(),
+        work_root: work_root.display().to_string(),
+        empty: opts.empty,
+        workflows_written,
+        personas_written,
+        db_schema_version,
+    })
+}
+
+/// Update an initialized or legacy config directory with newly introduced factory defaults
+/// and pending SQLite migrations while preserving user-modified files unless `--force` is set.
+pub fn update_config_dir(
+    config_dir: &Path,
+    opts: &ConfigUpdateOptions,
+) -> Result<ConfigUpdateReport, String> {
+    if !config_dir.exists() {
+        return Err(format!(
+            "config directory `{}` does not exist — run `factory config init` first",
+            config_dir.display()
+        ));
+    }
+    if !config_dir.is_dir() {
+        return Err(format!(
+            "config path `{}` is not a directory",
+            config_dir.display()
+        ));
+    }
+
+    let all_scopes = !opts.workflows && !opts.personas && !opts.migrate;
+    let do_workflows = all_scopes || opts.workflows;
+    let do_personas = all_scopes || opts.personas;
+    let do_migrate = all_scopes || opts.migrate;
+
+    let mut scopes = Vec::new();
+    if do_workflows {
+        scopes.push("workflows".to_string());
+    }
+    if do_personas {
+        scopes.push("personas".to_string());
+    }
+    if do_migrate {
+        scopes.push("migrate".to_string());
+    }
+
+    let builtin_workflows: BTreeMap<&str, &str> = BUILTIN_WORKFLOW_YAMLS.iter().copied().collect();
+    let builtin_personas: Vec<ResolvedPersona> = default_live_personas()
+        .into_iter()
+        .map(validate_and_normalize_persona)
+        .collect::<Result<Vec<_>, _>>()?;
+    let builtin_persona_ids: BTreeSet<&str> =
+        builtin_personas.iter().map(|p| p.id.as_str()).collect();
+    let only_set: BTreeSet<String> = opts
+        .only
+        .iter()
+        .flat_map(|s| s.split(','))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    // P1 #4: Explicitly passed `--only ""` or `--only ","` MUST fail instead of widening to all defaults!
+    if !opts.only.is_empty() && only_set.is_empty() {
+        return Err("`--only` filter was provided but contained no non-empty built-in IDs".into());
+    }
+    if !only_set.is_empty() {
+        if !do_workflows && !do_personas {
+            return Err(
+                "`--only` cannot be combined with `--migrate` alone (include `--workflows` or `--personas`)".into(),
+            );
+        }
+        for id in &only_set {
+            let known_wf = do_workflows && builtin_workflows.contains_key(id.as_str());
+            let known_persona = do_personas && builtin_persona_ids.contains(id.as_str());
+            if !known_wf && !known_persona {
+                return Err(format!(
+                    "unknown built-in id `{id}` in `--only` for selected scope(s) ({})",
+                    scopes.join(", ")
+                ));
+            }
+        }
+    }
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    // P1 #1: Acquire the cross-process `ConfigDirLock` for EVERY mutating `config update`
+    // (both initialized AND legacy directories) BEFORE snapshotting files or SQLite, while
+    // keeping `--dry-run` strictly lock-free & read-only.
+    let _update_lock: Option<ConfigDirLock> = if !opts.dry_run {
+        if let Some(pid) = running_daemon_pid_for_dir(config_dir)? {
+            return Err(format!(
+                "factoryd (pid={pid}) is currently running for `{}` — stop it first (`factory daemon stop`), run `factory config update`, then restart (`factory up`)",
+                config_dir.display()
+            ));
+        }
+        Some(ConfigDirLock::acquire(config_dir)?)
+    } else {
+        None
+    };
+
+    let (mut manifest, bootstrapped_manifest) = if is_initialized_config_dir(config_dir) {
+        (load_manifest(config_dir)?, false)
+    } else {
+        // P1 #6: Never bootstrap a legacy directory with partial scope flags or `--only`,
+        // which would write `config.yaml` with an empty `workflows/` dir and hide the existing catalog!
+        if !all_scopes || !only_set.is_empty() {
+            return Err(format!(
+                "legacy directory `{}` has no `config.yaml` yet — run a full `factory config update` (without --workflows/--personas/--migrate/--only) first to bootstrap workflows, personas, and manifest safely",
+                config_dir.display()
+            ));
+        }
+        (ConfigManifest::new(now_ms), true)
+    };
+
+    let db_path = manifest.resolved_db_path(config_dir)?;
+    let db_schema_before = FactoryStore::inspect_schema_version_readonly(&db_path)
+        .map_err(|e| format!("failed to inspect {}: {e}", db_path.display()))?;
+    let latest_version = FactoryStore::latest_schema_version();
+    let migrations_needed = db_schema_before.is_none_or(|v| v < latest_version);
+
+    // P2 #9: Never run implicit unannounced schema migrations when `--personas` is selected without `--migrate`.
+    if do_personas && !do_migrate && migrations_needed {
+        return Err(format!(
+            "SQLite store `{}` requires schema migration (v{} -> v{latest_version}) before syncing personas — run `factory config update --migrate` or a full `factory config update`",
+            db_path.display(),
+            db_schema_before.unwrap_or(0)
+        ));
+    }
+
+    // P1 #3: Build validated ID-to-path indices across `.yaml`/`.yml`/renamed files BEFORE planning writes!
+    let wf_dir = workflows_dir(config_dir);
+    let existing_wf_paths: BTreeMap<String, PathBuf> = if do_workflows {
+        load_workflows_with_paths(&wf_dir)
+            .map_err(|e| {
+                format!(
+                    "failed to index existing workflows in {}: {e}",
+                    wf_dir.display()
+                )
+            })?
+            .into_iter()
+            .map(|(spec, _, path)| (spec.id, path))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+
+    let p_dir = personas_dir(config_dir);
+    let existing_persona_paths: BTreeMap<String, PathBuf> = if do_personas {
+        load_personas_with_paths(&p_dir)?
+            .into_iter()
+            .map(|(p, path)| (p.id, path))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+
+    // P1 #1 & #2: Propagate read/deserialization/validation errors BEFORE any mutation!
+    let existing_db_personas: BTreeMap<String, ResolvedPersona> = if do_personas && db_path.exists()
+    {
+        read_and_validate_personas_from_db_readonly(&db_path)?
+    } else {
+        BTreeMap::new()
+    };
+
+    let mut items = Vec::new();
+    let mut pending_workflow_writes: Vec<(PathBuf, String, String, String)> = Vec::new();
+    // (path, persona, yaml, write_file, track_hash)
+    let mut pending_persona_writes: Vec<(PathBuf, ResolvedPersona, String, bool, bool)> =
+        Vec::new();
+
+    if do_workflows {
+        for (id, builtin_yaml) in BUILTIN_WORKFLOW_YAMLS {
+            if !only_set.is_empty() && !only_set.contains(*id) {
+                continue;
+            }
+            let (path, existed) =
+                resolve_non_colliding_yaml_path(&wf_dir, "workflow", id, &existing_wf_paths)?;
+            let new_hash = sha256_hex(builtin_yaml);
+            let (action, detail) = if !existed {
+                pending_workflow_writes.push((
+                    path.clone(),
+                    (*id).to_string(),
+                    (*builtin_yaml).to_string(),
+                    new_hash,
+                ));
+                (ConfigItemAction::Added, None)
+            } else {
+                let current_raw = fs::read_to_string(&path)
+                    .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+                let current_hash = sha256_hex(&current_raw);
+                if current_hash == new_hash {
+                    manifest
+                        .managed_workflow_hashes
+                        .insert((*id).to_string(), new_hash);
+                    (ConfigItemAction::Unchanged, None)
+                } else if manifest
+                    .managed_workflow_hashes
+                    .get(*id)
+                    .is_some_and(|h| h == &current_hash)
+                {
+                    pending_workflow_writes.push((
+                        path.clone(),
+                        (*id).to_string(),
+                        (*builtin_yaml).to_string(),
+                        new_hash,
+                    ));
+                    (
+                        ConfigItemAction::Updated,
+                        Some("fast-forwarded unmodified factory default".into()),
+                    )
+                } else if opts.force {
+                    pending_workflow_writes.push((
+                        path.clone(),
+                        (*id).to_string(),
+                        (*builtin_yaml).to_string(),
+                        new_hash,
+                    ));
+                    (
+                        ConfigItemAction::Overwritten,
+                        Some("overwrote locally modified file (--force)".into()),
+                    )
+                } else {
+                    (
+                        ConfigItemAction::SkippedModified,
+                        Some(
+                            "locally modified — kept user file (pass --force to overwrite)".into(),
+                        ),
+                    )
+                }
+            };
+            items.push(ConfigItemChange {
+                kind: "workflow".into(),
+                id: (*id).to_string(),
+                path: path.display().to_string(),
+                action,
+                detail,
+            });
+        }
+    }
+
+    if do_personas {
+        for persona in &builtin_personas {
+            if !only_set.is_empty() && !only_set.contains(&persona.id) {
+                continue;
+            }
+            let (path, existed) = resolve_non_colliding_yaml_path(
+                &p_dir,
+                "persona",
+                &persona.id,
+                &existing_persona_paths,
+            )?;
+            let builtin_yaml = serialize_persona_yaml(persona)?;
+            let new_hash = sha256_hex(&builtin_yaml);
+
+            let (action, detail) = if !existed {
+                if let Some(db_persona) = existing_db_personas.get(&persona.id)
+                    && db_persona != persona
+                    && !opts.force
+                {
+                    let db_yaml = serialize_persona_yaml(db_persona)?;
+                    pending_persona_writes.push((
+                        path.clone(),
+                        db_persona.clone(),
+                        db_yaml,
+                        true,
+                        false,
+                    ));
+                    (
+                        ConfigItemAction::SkippedModified,
+                        Some("preserved existing customized persona from state.db and exported to disk (pass --force to overwrite)".into()),
+                    )
+                } else {
+                    let action = if existing_db_personas
+                        .get(&persona.id)
+                        .is_some_and(|p| p != persona)
+                    {
+                        ConfigItemAction::Overwritten
+                    } else {
+                        ConfigItemAction::Added
+                    };
+                    let detail = if action == ConfigItemAction::Overwritten {
+                        Some("overwrote customized DB persona (--force)".into())
+                    } else {
+                        None
+                    };
+                    pending_persona_writes.push((
+                        path.clone(),
+                        persona.clone(),
+                        builtin_yaml,
+                        true,
+                        true,
+                    ));
+                    (action, detail)
+                }
+            } else {
+                let current_raw = fs::read_to_string(&path)
+                    .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+                let current_hash = sha256_hex(&current_raw);
+                if current_hash == new_hash {
+                    manifest
+                        .managed_persona_hashes
+                        .insert(persona.id.clone(), new_hash);
+                    if existing_db_personas.get(&persona.id) != Some(persona) {
+                        pending_persona_writes.push((
+                            path.clone(),
+                            persona.clone(),
+                            builtin_yaml,
+                            false,
+                            true,
+                        ));
+                    }
+                    (ConfigItemAction::Unchanged, None)
+                } else if manifest
+                    .managed_persona_hashes
+                    .get(&persona.id)
+                    .is_some_and(|h| h == &current_hash)
+                {
+                    pending_persona_writes.push((
+                        path.clone(),
+                        persona.clone(),
+                        builtin_yaml,
+                        true,
+                        true,
+                    ));
+                    (
+                        ConfigItemAction::Updated,
+                        Some("fast-forwarded unmodified factory default".into()),
+                    )
+                } else if opts.force {
+                    pending_persona_writes.push((
+                        path.clone(),
+                        persona.clone(),
+                        builtin_yaml,
+                        true,
+                        true,
+                    ));
+                    (
+                        ConfigItemAction::Overwritten,
+                        Some("overwrote locally modified file (--force)".into()),
+                    )
+                } else {
+                    (
+                        ConfigItemAction::SkippedModified,
+                        Some(
+                            "locally modified — kept user file (pass --force to overwrite)".into(),
+                        ),
+                    )
+                }
+            };
+            items.push(ConfigItemChange {
+                kind: "persona".into(),
+                id: persona.id.clone(),
+                path: path.display().to_string(),
+                action,
+                detail,
+            });
+        }
+
+        // P1 #6: Retryably export any custom (non-built-in) DB persona that has no file on disk yet
+        // (regardless of whether `bootstrapped_manifest` is true!), failing cleanly on filename collision.
+        if only_set.is_empty() {
+            for (db_id, db_persona) in &existing_db_personas {
+                if builtin_persona_ids.contains(db_id.as_str())
+                    || existing_persona_paths.contains_key(db_id)
+                {
+                    continue;
+                }
+                validate_safe_identifier(db_id, "persona.id")?;
+                let (path, _) = resolve_non_colliding_yaml_path(
+                    &p_dir,
+                    "persona",
+                    db_id,
+                    &existing_persona_paths,
+                )?;
+                let yaml = serialize_persona_yaml(db_persona)?;
+                pending_persona_writes.push((path.clone(), db_persona.clone(), yaml, true, false));
+                items.push(ConfigItemChange {
+                    kind: "persona".into(),
+                    id: db_id.clone(),
+                    path: path.display().to_string(),
+                    action: ConfigItemAction::Added,
+                    detail: Some("exported existing custom persona from state.db to disk".into()),
+                });
+            }
+        }
+
+        // P2 #4: Detect case-insensitive destination filename collisions across all planned persona
+        // writes (e.g. SQLite rows `Alice` and `alice` on macOS/Windows filesystems) BEFORE writing!
+        let mut planned_lower_paths = BTreeSet::new();
+        for (path, persona, _, write_file, _) in &pending_persona_writes {
+            if !*write_file {
+                continue;
+            }
+            let lower_key = path.to_string_lossy().to_ascii_lowercase();
+            if !planned_lower_paths.insert(lower_key) {
+                return Err(format!(
+                    "conflicting persona export destination `{}` for persona `{}` (case-insensitive filename collision with another planned persona write)",
+                    path.display(),
+                    persona.id
+                ));
+            }
+        }
+    }
+
+    let mut db_schema_after = db_schema_before.unwrap_or(0);
+    let mut migrations_applied = false;
+
+    if !opts.dry_run {
+        fs::create_dir_all(&wf_dir).map_err(|e| format!("failed to create workflows dir: {e}"))?;
+        fs::create_dir_all(&p_dir).map_err(|e| format!("failed to create personas dir: {e}"))?;
+        fs::create_dir_all(manifest.resolved_work_root(config_dir)?)
+            .map_err(|e| format!("failed to create work dir: {e}"))?;
+
+        let gitignore_path = config_dir.join(".gitignore");
+        if !gitignore_path.exists() {
+            write_file_atomic(&gitignore_path, DEFAULT_GITIGNORE.as_bytes())?;
+        }
+
+        for (path, id, yaml, hash) in pending_workflow_writes {
+            write_file_atomic(&path, yaml.as_bytes())?;
+            manifest.managed_workflow_hashes.insert(id, hash);
+        }
+
+        let need_db = do_migrate || !pending_persona_writes.is_empty();
+        if need_db {
+            if let Some(parent) = db_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+            let store = FactoryStore::open(&db_path)
+                .map_err(|e| format!("failed to open/migrate {}: {e}", db_path.display()))?;
+            db_schema_after = store
+                .applied_schema_version()
+                .map_err(|e| format!("failed to inspect schema version: {e}"))?;
+            migrations_applied = do_migrate && migrations_needed;
+
+            for (path, persona, yaml, write_file, track_hash) in pending_persona_writes {
+                if write_file {
+                    write_file_atomic(&path, yaml.as_bytes())?;
+                }
+                store.upsert_persona(&persona).map_err(|e| {
+                    format!("failed to sync persona `{}` into SQLite: {e}", persona.id)
+                })?;
+                if track_hash {
+                    manifest
+                        .managed_persona_hashes
+                        .insert(persona.id.clone(), sha256_hex(&yaml));
+                }
+            }
+        }
+
+        manifest.updated_at_ms = now_ms;
+        let manifest_yaml = serde_yaml::to_string(&manifest)
+            .map_err(|e| format!("failed to serialize config.yaml: {e}"))?;
+        write_file_atomic(&manifest_path(config_dir), manifest_yaml.as_bytes())?;
+    } else if do_migrate && migrations_needed {
+        db_schema_after = latest_version;
+        migrations_applied = true;
+    }
+
+    Ok(ConfigUpdateReport {
+        config_dir: config_dir.display().to_string(),
+        db_path: db_path.display().to_string(),
+        dry_run: opts.dry_run,
+        bootstrapped_manifest,
+        scopes,
+        db_schema_before,
+        db_schema_after,
+        migrations_applied,
+        items,
+    })
+}
+
+/// Strictly read-only inspection of a config directory for `factory config status` & `factory doctor`.
+pub fn inspect_config_status(config_dir: &Path) -> Result<ConfigStatusReport, String> {
+    let exists = config_dir.exists();
+    let initialized = is_initialized_config_dir(config_dir);
+    let latest_schema_version = FactoryStore::latest_schema_version();
+
+    let (manifest_opt, db_path, work_root) = if initialized {
+        let m = load_manifest(config_dir)?;
+        let db = m.resolved_db_path(config_dir)?;
+        let work = m.resolved_work_root(config_dir)?;
+        (Some(m), db, work)
+    } else {
+        (
+            None,
+            config_dir.join(DEFAULT_DB_FILENAME),
+            config_dir.join(DEFAULT_WORK_SUBDIR),
+        )
+    };
+
+    let db_exists = db_path.is_file();
+    let legacy_detected = !initialized && db_exists;
+    let db_schema_version = FactoryStore::inspect_schema_version_readonly(&db_path)
+        .map_err(|e| format!("failed to inspect {}: {e}", db_path.display()))?;
+    let migrations_pending =
+        db_exists && db_schema_version.is_some_and(|v| v < latest_schema_version);
+
+    let mut workflow_errors = Vec::new();
+    let wf_indexed: BTreeMap<String, PathBuf> =
+        match load_workflows_with_paths(&workflows_dir(config_dir)) {
+            Ok(wfs) => wfs
+                .into_iter()
+                .map(|(spec, _, path)| (spec.id, path))
+                .collect(),
+            Err(err) => {
+                workflow_errors.push(err.to_string());
+                BTreeMap::new()
+            }
+        };
+    let workflows_count = wf_indexed.len();
+
+    let mut persona_errors = Vec::new();
+    let persona_indexed: BTreeMap<String, PathBuf> =
+        match load_personas_with_paths(&personas_dir(config_dir)) {
+            Ok(ps) => ps.into_iter().map(|(p, path)| (p.id, path)).collect(),
+            Err(err) => {
+                persona_errors.push(err);
+                BTreeMap::new()
+            }
+        };
+    let personas_file_count = persona_indexed.len();
+
+    let mut missing_builtin_workflows = Vec::new();
+    let mut outdated_builtin_workflows = Vec::new();
+    let mut modified_builtin_workflows = Vec::new();
+    let mut missing_builtin_personas = Vec::new();
+    let mut outdated_builtin_personas = Vec::new();
+    let mut modified_builtin_personas = Vec::new();
+
+    if initialized {
+        let managed_wf = manifest_opt.as_ref().map(|m| &m.managed_workflow_hashes);
+        for (id, builtin_yaml) in BUILTIN_WORKFLOW_YAMLS {
+            let new_hash = sha256_hex(builtin_yaml);
+            let Some(path) = wf_indexed.get(*id) else {
+                missing_builtin_workflows.push((*id).to_string());
+                continue;
+            };
+            if let Ok(raw) = fs::read_to_string(path) {
+                let current_hash = sha256_hex(&raw);
+                if current_hash != new_hash {
+                    if managed_wf
+                        .and_then(|m| m.get(*id))
+                        .is_some_and(|h| h == &current_hash)
+                    {
+                        outdated_builtin_workflows.push((*id).to_string());
+                    } else {
+                        modified_builtin_workflows.push((*id).to_string());
+                    }
+                }
+            }
+        }
+
+        let managed_p = manifest_opt.as_ref().map(|m| &m.managed_persona_hashes);
+        for persona in default_live_personas() {
+            let persona = validate_and_normalize_persona(persona)?;
+            let builtin_yaml = serialize_persona_yaml(&persona)?;
+            let new_hash = sha256_hex(&builtin_yaml);
+            let Some(path) = persona_indexed.get(&persona.id) else {
+                missing_builtin_personas.push(persona.id);
+                continue;
+            };
+            if let Ok(raw) = fs::read_to_string(path) {
+                let current_hash = sha256_hex(&raw);
+                if current_hash != new_hash {
+                    if managed_p
+                        .and_then(|m| m.get(&persona.id))
+                        .is_some_and(|h| h == &current_hash)
+                    {
+                        outdated_builtin_personas.push(persona.id);
+                    } else {
+                        modified_builtin_personas.push(persona.id);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(ConfigStatusReport {
+        config_dir: config_dir.display().to_string(),
+        exists,
+        initialized,
+        legacy_detected,
+        db_path: db_path.display().to_string(),
+        db_exists,
+        work_root: work_root.display().to_string(),
+        db_schema_version,
+        latest_schema_version,
+        migrations_pending,
+        workflows_count,
+        workflow_errors,
+        personas_file_count,
+        persona_errors,
+        missing_builtin_workflows,
+        outdated_builtin_workflows,
+        modified_builtin_workflows,
+        missing_builtin_personas,
+        outdated_builtin_personas,
+        modified_builtin_personas,
+    })
+}
+
+fn read_and_validate_personas_from_db_readonly(
+    db_path: &Path,
+) -> Result<BTreeMap<String, ResolvedPersona>, String> {
+    let personas = FactoryStore::list_personas_readonly(db_path)
+        .map_err(|e| format!("failed to read personas from {}: {e}", db_path.display()))?;
+    let mut map = BTreeMap::new();
+    for p in personas {
+        // P2 #6: Validate the original stored ID BEFORE trimming/normalization so rows like
+        // `"alice "` fail loudly instead of silently collapsing into `"alice"`.
+        validate_safe_identifier(&p.id, "persona.id")
+            .map_err(|e| format!("invalid persona id stored in {}: {e}", db_path.display()))?;
+        let validated = validate_and_normalize_persona(p)
+            .map_err(|e| format!("invalid persona stored in {}: {e}", db_path.display()))?;
+        if map.insert(validated.id.clone(), validated).is_some() {
+            return Err(format!(
+                "duplicate normalized persona id found in {}",
+                db_path.display()
+            ));
+        }
+    }
+    Ok(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use factory_domain::{McpAllowlist, McpServerSpec, ModelSpec, ThinkingLevel};
+    use factory_harness::PiHarnessAdapter;
+    use factory_mux::RexAdapter;
+    use factory_transport::LocalTransport;
+    use tower::ServiceExt;
+
+    fn fresh_tmp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "factory-cfgdir-test-{tag}-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn snapshot_dir_entries(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        fn walk(base: &Path, cur: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            let Ok(entries) = fs::read_dir(cur) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let rel = p.strip_prefix(base).unwrap().to_path_buf();
+                if p.is_dir() {
+                    walk(base, &p, out);
+                } else if p.is_file() {
+                    out.insert(rel, fs::read(&p).unwrap_or_default());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    #[test]
+    fn init_seeds_defaults_refuses_non_empty_and_validates_manifest_paths() {
+        let dir = fresh_tmp_dir("init-defaults");
+
+        let report = init_config_dir(&dir, &ConfigInitOptions { empty: false }).unwrap();
+        assert!(!report.empty);
+        assert_eq!(report.workflows_written, BUILTIN_WORKFLOW_YAMLS.len());
+        assert_eq!(report.personas_written, default_live_personas().len());
+        assert_eq!(
+            report.db_schema_version,
+            FactoryStore::latest_schema_version()
+        );
+        assert!(manifest_path(&dir).is_file());
+        assert!(dir.join(".gitignore").is_file());
+        assert!(dir.join("state.db").is_file());
+
+        let err = init_config_dir(&dir, &ConfigInitOptions { empty: false }).unwrap_err();
+        assert!(err.contains("non-empty"), "unexpected error: {err}");
+
+        let mut bad = ConfigManifest::new(1);
+        bad.db_path = "../escape.db".into();
+        assert!(bad.validate().is_err());
+        bad.db_path = "state.db".into();
+        bad.work_root = "nested/../../escape".into();
+        assert!(bad.validate().is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn init_empty_and_filesystem_neutral_dry_run_and_status_on_closed_wal_db() {
+        let dir = fresh_tmp_dir("init-empty-neutral");
+
+        let report = init_config_dir(&dir, &ConfigInitOptions { empty: true }).unwrap();
+        assert!(report.empty);
+        assert_eq!(report.workflows_written, 0);
+        assert_eq!(report.personas_written, 0);
+
+        // Snapshot exact filesystem bytes (including sidecars!) after closing state.db.
+        let before_snap = snapshot_dir_entries(&dir);
+
+        // P2 #10: `inspect_config_status` and `update --dry-run` MUST NOT create `-wal`/`-shm` or modify ANY file!
+        let st = inspect_config_status(&dir).unwrap();
+        assert!(st.initialized);
+        assert_eq!(st.workflows_count, 0);
+        assert_eq!(st.personas_file_count, 0);
+        assert_eq!(
+            st.missing_builtin_workflows.len(),
+            BUILTIN_WORKFLOW_YAMLS.len()
+        );
+        assert_eq!(
+            st.missing_builtin_personas.len(),
+            default_live_personas().len()
+        );
+        assert_eq!(snapshot_dir_entries(&dir), before_snap);
+
+        let dry = update_config_dir(
+            &dir,
+            &ConfigUpdateOptions {
+                workflows: true,
+                only: vec!["bugfix-fast-v2".into()],
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.items.len(), 1);
+        assert_eq!(dry.items[0].action, ConfigItemAction::Added);
+        assert_eq!(snapshot_dir_entries(&dir), before_snap);
+
+        // Unknown `--only` id fails loudly.
+        assert!(
+            update_config_dir(
+                &dir,
+                &ConfigUpdateOptions {
+                    workflows: true,
+                    only: vec!["nonexistent-wf".into()],
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+
+        let applied = update_config_dir(
+            &dir,
+            &ConfigUpdateOptions {
+                workflows: true,
+                only: vec!["bugfix-fast-v2".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(applied.items.len(), 1);
+        assert_eq!(applied.items[0].action, ConfigItemAction::Added);
+        assert_eq!(load_config_workflows(&dir).unwrap().len(), 1);
+        assert!(
+            load_personas_from_dir(&personas_dir(&dir))
+                .unwrap()
+                .is_empty()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_preserves_local_edits_handles_renamed_yml_files_and_fast_forwards_defaults() {
+        let dir = fresh_tmp_dir("update-preserve-renamed");
+        init_config_dir(&dir, &ConfigInitOptions { empty: false }).unwrap();
+
+        // P1 #3: Rename `bugfix-fast-v2.yaml` -> `my-bugfix.yml` and `staff-explorer.yaml` -> `explorer.yml`.
+        let wf_orig = workflows_dir(&dir).join("bugfix-fast-v2.yaml");
+        let wf_renamed = workflows_dir(&dir).join("my-bugfix.yml");
+        let custom_wf = format!(
+            "{}\n# user local note\n",
+            fs::read_to_string(&wf_orig).unwrap()
+        );
+        fs::remove_file(&wf_orig).unwrap();
+        fs::write(&wf_renamed, &custom_wf).unwrap();
+
+        let p_orig = personas_dir(&dir).join("staff-explorer.yaml");
+        let p_renamed = personas_dir(&dir).join("explorer.yml");
+        let mut p: ResolvedPersona =
+            serde_yaml::from_str(&fs::read_to_string(&p_orig).unwrap()).unwrap();
+        p.name = "My Custom Explorer".into();
+        fs::remove_file(&p_orig).unwrap();
+        fs::write(&p_renamed, serialize_persona_yaml(&p).unwrap()).unwrap();
+
+        // Simulate an older unmodified factory default for `doc-sync-v2.yaml`.
+        let doc_path = workflows_dir(&dir).join("doc-sync-v2.yaml");
+        let old_doc = format!(
+            "{}\n# old factory default v0.1.0\n",
+            fs::read_to_string(&doc_path).unwrap()
+        );
+        fs::write(&doc_path, &old_doc).unwrap();
+        let mut manifest = load_manifest(&dir).unwrap();
+        manifest
+            .managed_workflow_hashes
+            .insert("doc-sync-v2".into(), sha256_hex(&old_doc));
+        write_file_atomic(
+            &manifest_path(&dir),
+            serde_yaml::to_string(&manifest).unwrap().as_bytes(),
+        )
+        .unwrap();
+
+        let report = update_config_dir(&dir, &ConfigUpdateOptions::default()).unwrap();
+        // Neither renamed file was duplicated as `<id>.yaml`!
+        assert!(!wf_orig.exists());
+        assert!(!p_orig.exists());
+        assert_eq!(
+            report
+                .items
+                .iter()
+                .find(|i| i.id == "bugfix-fast-v2")
+                .unwrap()
+                .action,
+            ConfigItemAction::SkippedModified
+        );
+        assert_eq!(
+            report
+                .items
+                .iter()
+                .find(|i| i.id == "staff-explorer")
+                .unwrap()
+                .action,
+            ConfigItemAction::SkippedModified
+        );
+        assert_eq!(
+            report
+                .items
+                .iter()
+                .find(|i| i.id == "doc-sync-v2")
+                .unwrap()
+                .action,
+            ConfigItemAction::Updated
+        );
+
+        // Forced update writes IN PLACE to the renamed `.yml` files without creating duplicate `.yaml` files!
+        let forced = update_config_dir(
+            &dir,
+            &ConfigUpdateOptions {
+                only: vec!["bugfix-fast-v2,staff-explorer".into()],
+                force: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            forced
+                .items
+                .iter()
+                .all(|i| i.action == ConfigItemAction::Overwritten)
+        );
+        assert!(!wf_orig.exists());
+        assert!(!p_orig.exists());
+        assert!(load_config_workflows(&dir).is_ok());
+        assert!(load_personas_from_dir(&personas_dir(&dir)).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_bootstrap_refuses_scoped_flags_running_daemon_and_corrupt_db_rows() {
+        // 1. P1 #6: Scoped `--migrate` / `--personas` / `--only` refused on legacy dir without config.yaml.
+        let dir = fresh_tmp_dir("legacy-guards");
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.db");
+        let store = FactoryStore::open(&db_path).unwrap();
+
+        let mut custom_arch = default_live_personas()
+            .into_iter()
+            .find(|p| p.id == "staff-architect")
+            .unwrap();
+        custom_arch.name = "Custom Legacy Architect".into();
+        store.upsert_persona(&custom_arch).unwrap();
+
+        let custom_ops = ResolvedPersona {
+            id: "custom-ops".into(),
+            name: "Custom Ops".into(),
+            role: "Ops helper".into(),
+            system_instructions: "Be careful.".into(),
+            models: vec![ModelSpec {
+                provider: "openai".into(),
+                id: "gpt-6.3-astra".into(),
+                thinking: ThinkingLevel::Medium,
+            }],
+            max_transient_errors_before_failover: 2,
+            stage_budget_cap_usd: None,
+            skills: vec![],
+            extensions: vec!["factory-bridge.ts".into()],
+            mcp_allowlist: McpAllowlist::default(),
+        };
+        store.upsert_persona(&custom_ops).unwrap();
+        drop(store);
+
+        assert!(
+            update_config_dir(
+                &dir,
+                &ConfigUpdateOptions {
+                    migrate: true,
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+        assert!(!is_initialized_config_dir(&dir));
+
+        // 2. P1 #7: Refuse legacy bootstrap when a live daemon PID matching current process is recorded.
+        let (exe_name, lstart) = lifecycle::current_process_identity().unwrap();
+        lifecycle::write_pid_file_atomic(
+            &lifecycle::default_pid_file_in(&dir),
+            &lifecycle::DaemonPidInfo {
+                pid: std::process::id(),
+                bind: "127.0.0.1:4170".into(),
+                demo_mode: false,
+                log_path: None,
+                started_at_ms: 1,
+                command_marker: "factoryd".into(),
+                exe_name,
+                os_start_time: Some(lstart),
+            },
+        )
+        .unwrap();
+        let active_err = update_config_dir(&dir, &ConfigUpdateOptions::default()).unwrap_err();
+        assert!(active_err.contains("currently running for"), "{active_err}");
+        fs::remove_file(lifecycle::default_pid_file_in(&dir)).unwrap();
+
+        // 3. Full bootstrap succeeds, preserving customized built-in & exporting custom persona!
+        let report = update_config_dir(&dir, &ConfigUpdateOptions::default()).unwrap();
+        assert!(report.bootstrapped_manifest);
+        assert_eq!(
+            report
+                .items
+                .iter()
+                .find(|i| i.id == "staff-architect")
+                .unwrap()
+                .action,
+            ConfigItemAction::SkippedModified
+        );
+        assert!(personas_dir(&dir).join("custom-ops.yaml").is_file());
+
+        // 4. P1 #6 retryable custom export: remove custom-ops.yaml and re-run `update --personas` -> re-exported!
+        fs::remove_file(personas_dir(&dir).join("custom-ops.yaml")).unwrap();
+        let retry = update_config_dir(
+            &dir,
+            &ConfigUpdateOptions {
+                personas: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            retry
+                .items
+                .iter()
+                .any(|i| i.id == "custom-ops" && i.action == ConfigItemAction::Added)
+        );
+        assert!(personas_dir(&dir).join("custom-ops.yaml").is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_persona_row_aborts_update_before_any_mutation_and_validates_ids() {
+        let dir = fresh_tmp_dir("corrupt-db-row");
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.db");
+        let store = FactoryStore::open(&db_path).unwrap();
+
+        // Seed one valid customized built-in persona.
+        let mut custom_arch = default_live_personas()
+            .into_iter()
+            .find(|p| p.id == "staff-architect")
+            .unwrap();
+        custom_arch.name = "Preserved Architect".into();
+        store.upsert_persona(&custom_arch).unwrap();
+
+        // Insert a persona with unsafe traversal id directly into SQLite (P1 #1 & P1 #2).
+        let mut bad_persona = custom_arch.clone();
+        bad_persona.id = "../escape".into();
+        store.upsert_persona(&bad_persona).unwrap();
+        drop(store);
+
+        let before_db_bytes = fs::read(&db_path).unwrap();
+        let err = update_config_dir(&dir, &ConfigUpdateOptions::default()).unwrap_err();
+        assert!(err.contains("invalid persona"), "unexpected err: {err}");
+        // Neither config.yaml, workflows/, personas/, nor state.db were modified on failure!
+        assert!(!is_initialized_config_dir(&dir));
+        assert!(!workflows_dir(&dir).exists());
+        assert!(!personas_dir(&dir).exists());
+        assert_eq!(fs::read(&db_path).unwrap(), before_db_bytes);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_persona_loader_enforces_full_api_validation_parity() {
+        let dir = fresh_tmp_dir("validation-parity");
+        fs::create_dir_all(personas_dir(&dir)).unwrap();
+
+        let base = ResolvedPersona {
+            id: "audit-bot".into(),
+            name: "Audit Bot".into(),
+            role: "Security checks".into(),
+            system_instructions: "Check everything.".into(),
+            models: vec![ModelSpec {
+                provider: "openai".into(),
+                id: "gpt-6.3-astra".into(),
+                thinking: ThinkingLevel::High,
+            }],
+            max_transient_errors_before_failover: 2,
+            stage_budget_cap_usd: Some(5.0),
+            skills: vec!["sec-review".into()],
+            extensions: vec!["factory-bridge.ts".into()],
+            mcp_allowlist: McpAllowlist::default(),
+        };
+
+        // Invalid model provider containing `/`
+        let mut bad_model = base.clone();
+        bad_model.models[0].provider = "open/ai".into();
+        fs::write(
+            personas_dir(&dir).join("audit-bot.yaml"),
+            serialize_persona_yaml(&bad_model).unwrap(),
+        )
+        .unwrap();
+        assert!(load_personas_from_dir(&personas_dir(&dir)).is_err());
+
+        // Invalid negative budget
+        let mut bad_budget = base.clone();
+        bad_budget.stage_budget_cap_usd = Some(-1.0);
+        fs::write(
+            personas_dir(&dir).join("audit-bot.yaml"),
+            serialize_persona_yaml(&bad_budget).unwrap(),
+        )
+        .unwrap();
+        assert!(load_personas_from_dir(&personas_dir(&dir)).is_err());
+
+        // Invalid path traversal skill
+        let mut bad_skill = base.clone();
+        bad_skill.skills = vec!["../secret".into()];
+        fs::write(
+            personas_dir(&dir).join("audit-bot.yaml"),
+            serialize_persona_yaml(&bad_skill).unwrap(),
+        )
+        .unwrap();
+        assert!(load_personas_from_dir(&personas_dir(&dir)).is_err());
+
+        // Invalid MCP server specifying both command AND url
+        let mut bad_mcp = base.clone();
+        bad_mcp.mcp_allowlist.servers = vec![McpServerSpec {
+            name: "bad".into(),
+            command: Some("node".into()),
+            args: vec![],
+            url: Some("https://example.com/mcp".into()),
+            env_passthrough: vec![],
+        }];
+        fs::write(
+            personas_dir(&dir).join("audit-bot.yaml"),
+            serialize_persona_yaml(&bad_mcp).unwrap(),
+        )
+        .unwrap();
+        let err = load_personas_from_dir(&personas_dir(&dir)).unwrap_err();
+        assert!(
+            err.contains("audit-bot.yaml"),
+            "missing filename in err: {err}"
+        );
+
+        // Valid persona passes
+        fs::write(
+            personas_dir(&dir).join("audit-bot.yaml"),
+            serialize_persona_yaml(&base).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            load_personas_from_dir(&personas_dir(&dir)).unwrap().len(),
+            1
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn daemon_crud_respects_renamed_yml_and_rolls_back_on_disk_failure() {
+        let dir = fresh_tmp_dir("daemon-crud-rollback");
+        init_config_dir(&dir, &ConfigInitOptions { empty: true }).unwrap();
+
+        let custom_wf = factory_engine::RESEARCH_SPIKE_V2_YAML
+            .replace("id: research-spike-v2", "id: custom-spike-v2");
+        fs::write(workflows_dir(&dir).join("custom-spike.yaml"), &custom_wf).unwrap();
+
+        // Pre-place a persona under a custom `.yml` filename (P1 #3).
+        let p = ResolvedPersona {
+            id: "release-operator".into(),
+            name: "Release Operator".into(),
+            role: "Ships releases".into(),
+            system_instructions: "Check CI.".into(),
+            models: vec![ModelSpec {
+                provider: "openai".into(),
+                id: "gpt-6.3-astra".into(),
+                thinking: ThinkingLevel::Low,
+            }],
+            max_transient_errors_before_failover: 2,
+            stage_budget_cap_usd: None,
+            skills: vec![],
+            extensions: vec!["factory-bridge.ts".into()],
+            mcp_allowlist: McpAllowlist::default(),
+        };
+        let custom_yml_path = personas_dir(&dir).join("custom-release-op.yml");
+        fs::write(&custom_yml_path, serialize_persona_yaml(&p).unwrap()).unwrap();
+
+        let store = FactoryStore::open(dir.join("state.db")).unwrap();
+        let state = crate::AppState::new(
+            store,
+            Arc::new(LocalTransport::local()),
+            Arc::new(RexAdapter::local()),
+            Arc::new(PiHarnessAdapter::new()),
+            dir.join("work"),
+            false,
+        );
+        state.configure_local_config_dir(dir.clone()).unwrap();
+        state.ensure_live_defaults().unwrap();
+
+        let app = crate::build_app(state.clone());
+
+        // 1. PUT updates `custom-release-op.yml` IN PLACE (zero duplicate `release-operator.yaml`!).
+        let mut p_updated = p.clone();
+        p_updated.name = "Updated Release Op".into();
+        let put_resp = app
+            .clone()
+            .oneshot(
+                Request::put("/api/personas/release-operator")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_string(&p_updated).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_resp.status(), StatusCode::OK);
+        assert!(!personas_dir(&dir).join("release-operator.yaml").exists());
+        assert!(
+            fs::read_to_string(&custom_yml_path)
+                .unwrap()
+                .contains("Updated Release Op")
+        );
+
+        // 2. P1 #4 & #5 (and P2 #5): Make `personas/` read-only (0o555) and verify the OS actually
+        //    enforces non-writable permissions (root processes bypass 0o555) before asserting rollback!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let p_dir = personas_dir(&dir);
+            fs::set_permissions(&p_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let probe_path = p_dir.join(".perm-probe");
+            let enforces_ro = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&probe_path)
+                .is_err();
+            let _ = fs::remove_file(&probe_path);
+
+            if enforces_ro {
+                let failed_del = app
+                    .clone()
+                    .oneshot(
+                        Request::delete("/api/personas/release-operator")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(failed_del.status(), StatusCode::INTERNAL_SERVER_ERROR);
+                assert!(
+                    state
+                        .store
+                        .lock()
+                        .unwrap()
+                        .get_persona("release-operator")
+                        .unwrap()
+                        .is_some()
+                );
+                assert!(custom_yml_path.is_file());
+
+                let mut p_fail = p_updated.clone();
+                p_fail.name = "Should Rollback".into();
+                let failed_put = app
+                    .clone()
+                    .oneshot(
+                        Request::put("/api/personas/release-operator")
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_string(&p_fail).unwrap()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(failed_put.status(), StatusCode::INTERNAL_SERVER_ERROR);
+                assert_eq!(
+                    state
+                        .store
+                        .lock()
+                        .unwrap()
+                        .get_persona("release-operator")
+                        .unwrap()
+                        .unwrap()
+                        .name,
+                    "Updated Release Op"
+                );
+            }
+
+            fs::set_permissions(&p_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // 3. DELETE removes `custom-release-op.yml` cleanly so restart does NOT resurrect it!
+        let del_resp = app
+            .clone()
+            .oneshot(
+                Request::delete("/api/personas/release-operator")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+        assert!(!custom_yml_path.exists());
+        assert!(
+            load_personas_from_dir(&personas_dir(&dir))
+                .unwrap()
+                .is_empty()
+        );
+
+        // 4. Deleting a persona referenced by the loaded workflow (`staff-explorer`) returns 409!
+        let mut explorer = p.clone();
+        explorer.id = "staff-explorer".into();
+        let create_exp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/personas")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_string(&explorer).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_exp.status(), StatusCode::OK);
+        let del_protected = app
+            .oneshot(
+                Request::delete("/api/personas/staff-explorer")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_protected.status(), StatusCode::CONFLICT);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn regression_canonical_collision_empty_only_foreground_lock_unicode_path_and_whitespace_id()
+     {
+        // 1. P2 #5: Non-ASCII Unicode directory (`café`) works for closed-WAL status & dry-run!
+        let unicode_dir = fresh_tmp_dir("café-unicode");
+        init_config_dir(&unicode_dir, &ConfigInitOptions { empty: true }).unwrap();
+        let before_unicode = snapshot_dir_entries(&unicode_dir);
+        let st = inspect_config_status(&unicode_dir).unwrap();
+        assert!(st.initialized);
+        assert_eq!(
+            st.db_schema_version,
+            Some(FactoryStore::latest_schema_version())
+        );
+        assert_eq!(snapshot_dir_entries(&unicode_dir), before_unicode);
+
+        // 2. P1 #4: Empty / whitespace / comma-only `--only` filters MUST error without mutating!
+        for bad_only in ["", "   ", " , , "] {
+            let err = update_config_dir(
+                &unicode_dir,
+                &ConfigUpdateOptions {
+                    only: vec![bad_only.into()],
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(err.contains("--only"), "unexpected err: {err}");
+        }
+        assert_eq!(snapshot_dir_entries(&unicode_dir), before_unicode);
+
+        // 3. P1 #1: Canonical filename collision (`personas/alice.yaml` holds `id: bob`):
+        //    - POST `alice` MUST fail with 409 Conflict without overwriting Bob's file!
+        //    - `update --workflows --force` MUST fail without overwriting unrelated `bugfix-fast-v2.yaml`
+        //      holding a different workflow ID!
+        let bob = ResolvedPersona {
+            id: "bob".into(),
+            name: "Bob".into(),
+            role: "Original owner of alice.yaml".into(),
+            system_instructions: "Stay intact.".into(),
+            models: vec![ModelSpec {
+                provider: "openai".into(),
+                id: "gpt-6.3-astra".into(),
+                thinking: ThinkingLevel::Low,
+            }],
+            max_transient_errors_before_failover: 2,
+            stage_budget_cap_usd: None,
+            skills: vec![],
+            extensions: vec!["factory-bridge.ts".into()],
+            mcp_allowlist: McpAllowlist::default(),
+        };
+        let alice_file = personas_dir(&unicode_dir).join("alice.yaml");
+        fs::write(&alice_file, serialize_persona_yaml(&bob).unwrap()).unwrap();
+
+        let store = FactoryStore::open(unicode_dir.join("state.db")).unwrap();
+        let state = crate::AppState::new(
+            store,
+            Arc::new(LocalTransport::local()),
+            Arc::new(RexAdapter::local()),
+            Arc::new(PiHarnessAdapter::new()),
+            unicode_dir.join("work"),
+            false,
+        );
+        state
+            .configure_local_config_dir(unicode_dir.clone())
+            .unwrap();
+        state.ensure_live_defaults().unwrap();
+        let app = crate::build_app(state);
+
+        let mut alice = bob.clone();
+        alice.id = "alice".into();
+        alice.name = "Alice".into();
+        let post_collision = app
+            .oneshot(
+                Request::post("/api/personas")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_string(&alice).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_collision.status(), StatusCode::CONFLICT);
+        // Bob's file MUST be untouched!
+        assert!(fs::read_to_string(&alice_file).unwrap().contains("id: bob"));
+
+        // Workflow filename collision: `workflows/bugfix-fast-v2.yaml` holds `id: my-other-wf`.
+        let other_wf = factory_engine::RESEARCH_SPIKE_V2_YAML
+            .replace("id: research-spike-v2", "id: my-other-wf");
+        let colliding_wf_path = workflows_dir(&unicode_dir).join("bugfix-fast-v2.yaml");
+        fs::write(&colliding_wf_path, &other_wf).unwrap();
+        let wf_collision_err = update_config_dir(
+            &unicode_dir,
+            &ConfigUpdateOptions {
+                workflows: true,
+                only: vec!["bugfix-fast-v2".into()],
+                force: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            wf_collision_err.contains("belongs to a different workflow ID"),
+            "{wf_collision_err}"
+        );
+        assert!(
+            fs::read_to_string(&colliding_wf_path)
+                .unwrap()
+                .contains("id: my-other-wf")
+        );
+
+        // 4. P1 #2: Foreground daemon holding `ConfigDirLock` (with ZERO pid file!) blocks legacy bootstrap!
+        let fg_dir = fresh_tmp_dir("foreground-lock");
+        fs::create_dir_all(&fg_dir).unwrap();
+        let _ = FactoryStore::open(fg_dir.join("state.db")).unwrap();
+        let _fg_lock = ConfigDirLock::acquire(&fg_dir).unwrap();
+        let lock_err = update_config_dir(&fg_dir, &ConfigUpdateOptions::default()).unwrap_err();
+        assert!(lock_err.contains("currently active"), "{lock_err}");
+        drop(_fg_lock);
+        assert!(update_config_dir(&fg_dir, &ConfigUpdateOptions::default()).is_ok());
+
+        // 5. P2 #6: Trailing whitespace stored persona ID (`"alice "`) rejected before normalization!
+        let ws_dir = fresh_tmp_dir("whitespace-id");
+        fs::create_dir_all(&ws_dir).unwrap();
+        let ws_store = FactoryStore::open(ws_dir.join("state.db")).unwrap();
+        let mut ws_persona = bob.clone();
+        ws_persona.id = "alice ".into();
+        ws_store.upsert_persona(&ws_persona).unwrap();
+        drop(ws_store);
+        let ws_err = update_config_dir(&ws_dir, &ConfigUpdateOptions::default()).unwrap_err();
+        assert!(ws_err.contains("invalid persona id"), "{ws_err}");
+
+        // 6. P1 #1 (Pass 3): Initialized config update ALSO respects `ConfigDirLock` (while `--dry-run` works)!
+        let _init_lock = ConfigDirLock::acquire(&unicode_dir).unwrap();
+        assert!(
+            update_config_dir(
+                &unicode_dir,
+                &ConfigUpdateOptions {
+                    personas: true,
+                    only: vec!["staff-explorer".into()],
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .is_ok()
+        );
+        let locked_err = update_config_dir(
+            &unicode_dir,
+            &ConfigUpdateOptions {
+                personas: true,
+                only: vec!["staff-explorer".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(locked_err.contains("currently active"), "{locked_err}");
+        drop(_init_lock);
+
+        // 7. P1 #2 (Pass 3): POST rejects same-ID persona added on disk after startup without overwriting it!
+        let disk_only_dir = fresh_tmp_dir("disk-only-post");
+        init_config_dir(&disk_only_dir, &ConfigInitOptions { empty: true }).unwrap();
+        let disk_store = FactoryStore::open(disk_only_dir.join("state.db")).unwrap();
+        let disk_state = crate::AppState::new(
+            disk_store,
+            Arc::new(LocalTransport::local()),
+            Arc::new(RexAdapter::local()),
+            Arc::new(PiHarnessAdapter::new()),
+            disk_only_dir.join("work"),
+            false,
+        );
+        disk_state
+            .configure_local_config_dir(disk_only_dir.clone())
+            .unwrap();
+        disk_state.ensure_live_defaults().unwrap();
+        let disk_app = crate::build_app(disk_state);
+
+        // User drops `personas/custom.yml` with `id: charlie` AFTER startup (not yet in SQLite).
+        let mut charlie_disk = bob.clone();
+        charlie_disk.id = "charlie".into();
+        charlie_disk.name = "User Authored Charlie".into();
+        let charlie_path = personas_dir(&disk_only_dir).join("custom.yml");
+        let orig_charlie_bytes = serialize_persona_yaml(&charlie_disk).unwrap();
+        fs::write(&charlie_path, &orig_charlie_bytes).unwrap();
+
+        let mut charlie_post = charlie_disk.clone();
+        charlie_post.name = "API Overwrite Attempt".into();
+        let post_disk_conflict = disk_app
+            .oneshot(
+                Request::post("/api/personas")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_string(&charlie_post).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_disk_conflict.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            fs::read_to_string(&charlie_path).unwrap(),
+            orig_charlie_bytes
+        );
+
+        // 8. P1 #3 & P2 (Pass 4): Reserved legacy workflow ID `default-sdlc-v1` (exact AND padded!) rejected!
+        let reserved_wf = factory_engine::RESEARCH_SPIKE_V2_YAML
+            .replace("id: research-spike-v2", "id: default-sdlc-v1");
+        fs::write(
+            workflows_dir(&disk_only_dir).join("reserved.yaml"),
+            reserved_wf,
+        )
+        .unwrap();
+        let reserved_err = load_config_workflows(&disk_only_dir).unwrap_err();
+        assert!(reserved_err.contains("reserved"), "{reserved_err}");
+        let padded_wf = factory_engine::RESEARCH_SPIKE_V2_YAML
+            .replace("id: research-spike-v2", "id: \" default-sdlc-v1 \"");
+        fs::write(
+            workflows_dir(&disk_only_dir).join("reserved.yaml"),
+            padded_wf,
+        )
+        .unwrap();
+        let padded_err = load_config_workflows(&disk_only_dir).unwrap_err();
+        assert!(padded_err.contains("whitespace"), "{padded_err}");
+        fs::remove_file(workflows_dir(&disk_only_dir).join("reserved.yaml")).unwrap();
+
+        // 8b. P1 (Pass 4): `create_persona_file_exclusive` NEVER overwrites a concurrently created file!
+        let mut dave = bob.clone();
+        dave.id = "dave".into();
+        dave.name = "API Dave".into();
+        let dave_path = personas_dir(&disk_only_dir).join("dave.yaml");
+        fs::write(&dave_path, "# external concurrent user file\n").unwrap();
+        match write_file_create_new(&dave_path, b"# api overwrite attempt\n") {
+            Err(CreatePersonaFileError::Conflict(_)) => {}
+            other => panic!("expected Conflict on existing file, got {other:?}"),
+        }
+        assert_eq!(
+            fs::read_to_string(&dave_path).unwrap(),
+            "# external concurrent user file\n"
+        );
+        fs::remove_file(&dave_path).unwrap();
+        assert!(create_persona_file_exclusive(&disk_only_dir, &dave).is_ok());
+        let orig_dave = fs::read_to_string(&dave_path).unwrap();
+        dave.name = "Second Attempt".into();
+        assert!(matches!(
+            create_persona_file_exclusive(&disk_only_dir, &dave),
+            Err(CreatePersonaFileError::Conflict(_))
+        ));
+        assert_eq!(fs::read_to_string(&dave_path).unwrap(), orig_dave);
+
+        // 9. P2 #4 (Pass 3): Case-insensitive export collision (`Alice` vs `alice`) rejected before writes!
+        let case_dir = fresh_tmp_dir("case-collision");
+        fs::create_dir_all(&case_dir).unwrap();
+        let case_store = FactoryStore::open(case_dir.join("state.db")).unwrap();
+        let mut p_upper = bob.clone();
+        p_upper.id = "Alice".into();
+        let mut p_lower = bob.clone();
+        p_lower.id = "alice".into();
+        case_store.upsert_persona(&p_upper).unwrap();
+        case_store.upsert_persona(&p_lower).unwrap();
+        drop(case_store);
+        let case_err = update_config_dir(&case_dir, &ConfigUpdateOptions::default()).unwrap_err();
+        assert!(
+            case_err.contains("case-insensitive filename collision"),
+            "{case_err}"
+        );
+        assert!(!is_initialized_config_dir(&case_dir));
+
+        let _ = fs::remove_dir_all(&case_dir);
+        let _ = fs::remove_dir_all(&disk_only_dir);
+        let _ = fs::remove_dir_all(&unicode_dir);
+        let _ = fs::remove_dir_all(&fg_dir);
+        let _ = fs::remove_dir_all(&ws_dir);
+    }
+}

@@ -40,7 +40,11 @@ pub struct RunArgs {
     #[arg(long, default_value = "127.0.0.1:4170")]
     pub bind: SocketAddr,
 
-    /// Path to persistent SQLite state database (ignored when --demo is set).
+    /// Local config/data directory holding config.yaml, workflows/, personas/, and state.db (env: FACTORY_CONFIG_DIR).
+    #[arg(long, env = "FACTORY_CONFIG_DIR")]
+    pub config_dir: Option<PathBuf>,
+
+    /// Path to persistent SQLite state database (overrides config.yaml db_path; ignored when --demo is set).
     #[arg(long)]
     pub db: Option<PathBuf>,
 
@@ -87,7 +91,11 @@ pub struct StartArgs {
     #[arg(long, default_value = "127.0.0.1:4170")]
     pub bind: SocketAddr,
 
-    /// Path to persistent SQLite state database (ignored when --demo is set).
+    /// Local config/data directory holding config.yaml, workflows/, personas/, and state.db (env: FACTORY_CONFIG_DIR).
+    #[arg(long, env = "FACTORY_CONFIG_DIR")]
+    pub config_dir: Option<PathBuf>,
+
+    /// Path to persistent SQLite state database (overrides config.yaml db_path; ignored when --demo is set).
     #[arg(long)]
     pub db: Option<PathBuf>,
 
@@ -130,14 +138,22 @@ pub struct StartArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct ControlArgs {
-    /// Path to PID metadata file (defaults to ~/.aifragments-factory/factoryd.pid.json).
+    /// Local config/data directory (env: FACTORY_CONFIG_DIR; defaults to ~/.aifragments-factory).
+    #[arg(long, env = "FACTORY_CONFIG_DIR")]
+    pub config_dir: Option<PathBuf>,
+
+    /// Path to PID metadata file (defaults to <config-dir>/factoryd.pid.json).
     #[arg(long)]
     pub pid_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Args)]
 pub struct LogsArgs {
-    /// Path to background daemon log file (defaults to ~/.aifragments-factory/factoryd.log).
+    /// Local config/data directory (env: FACTORY_CONFIG_DIR; defaults to ~/.aifragments-factory).
+    #[arg(long, env = "FACTORY_CONFIG_DIR")]
+    pub config_dir: Option<PathBuf>,
+
+    /// Path to background daemon log file (defaults to <config-dir>/factoryd.log).
     #[arg(long)]
     pub log_file: Option<PathBuf>,
 
@@ -322,10 +338,16 @@ pub async fn run_daemon_cli(
                 eprintln!("error: --pr-plugin command must not be empty or whitespace");
                 std::process::exit(1);
             }
-            let pid_file = args.pid_file.unwrap_or_else(lifecycle::default_pid_file);
-            let log_file = args.log_file.unwrap_or_else(lifecycle::default_log_file);
+            let data_root = lifecycle::resolve_data_root(args.config_dir.as_deref());
+            let pid_file = args
+                .pid_file
+                .unwrap_or_else(|| lifecycle::default_pid_file_in(&data_root));
+            let log_file = args
+                .log_file
+                .unwrap_or_else(|| lifecycle::default_log_file_in(&data_root));
             match lifecycle::start_background(StartBackgroundOptions {
                 bind: args.bind,
+                config_dir: args.config_dir,
                 db: args.db,
                 work_root: args.work_root,
                 web_dir: args.web_dir,
@@ -358,7 +380,10 @@ pub async fn run_daemon_cli(
             }
         }
         DaemonCommand::Stop(args) => {
-            let pid_file = args.pid_file.unwrap_or_else(lifecycle::default_pid_file);
+            let data_root = lifecycle::resolve_data_root(args.config_dir.as_deref());
+            let pid_file = args
+                .pid_file
+                .unwrap_or_else(|| lifecycle::default_pid_file_in(&data_root));
             match lifecycle::stop_background(&pid_file, Duration::from_secs(5)).await {
                 Ok(Some(pid)) => {
                     println!("factoryd stopped (pid={pid})");
@@ -375,7 +400,10 @@ pub async fn run_daemon_cli(
             }
         }
         DaemonCommand::Status(args) => {
-            let pid_file = args.pid_file.unwrap_or_else(lifecycle::default_pid_file);
+            let data_root = lifecycle::resolve_data_root(args.config_dir.as_deref());
+            let pid_file = args
+                .pid_file
+                .unwrap_or_else(|| lifecycle::default_pid_file_in(&data_root));
             match lifecycle::check_status(&pid_file).await {
                 Ok(DaemonStatus::Running { info, healthy }) => {
                     println!(
@@ -407,7 +435,10 @@ pub async fn run_daemon_cli(
 }
 
 async fn run_logs(args: LogsArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let log_file = args.log_file.unwrap_or_else(lifecycle::default_log_file);
+    let data_root = lifecycle::resolve_data_root(args.config_dir.as_deref());
+    let log_file = args
+        .log_file
+        .unwrap_or_else(|| lifecycle::default_log_file_in(&data_root));
     if !log_file.exists() {
         eprintln!("No log file found at {}", log_file.display());
         std::process::exit(1);
@@ -495,11 +526,31 @@ pub async fn run_foreground(args: RunArgs) -> Result<(), Box<dyn std::error::Err
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
     let bound_addr = listener.local_addr()?;
 
-    let data_root = lifecycle::default_data_root();
-    let raw_work_root = args
-        .work_root
-        .clone()
-        .unwrap_or_else(|| data_root.join("work"));
+    let data_root = lifecycle::resolve_data_root(args.config_dir.as_deref());
+    // P1 #2: Acquire config-directory-scoped ownership lock for EVERY live daemon (foreground
+    // `run`, custom `--pid-file`, and background `start`) BEFORE opening SQLite so legacy
+    // bootstrap can never race an active foreground daemon!
+    let _config_dir_lock = if !args.demo {
+        Some(crate::config_dir::ConfigDirLock::acquire(&data_root).map_err(std::io::Error::other)?)
+    } else {
+        None
+    };
+    let initialized_manifest =
+        if !args.demo && crate::config_dir::is_initialized_config_dir(&data_root) {
+            Some(crate::config_dir::load_manifest(&data_root).map_err(std::io::Error::other)?)
+        } else {
+            None
+        };
+
+    let raw_work_root = if let Some(explicit) = args.work_root.clone() {
+        explicit
+    } else if let Some(ref manifest) = initialized_manifest {
+        manifest
+            .resolved_work_root(&data_root)
+            .map_err(std::io::Error::other)?
+    } else {
+        data_root.join("work")
+    };
     let work_root = if raw_work_root.is_absolute() {
         raw_work_root
     } else {
@@ -529,7 +580,15 @@ pub async fn run_foreground(args: RunArgs) -> Result<(), Box<dyn std::error::Err
         demo::seed_demo(&s)?;
         s
     } else {
-        let db_path = args.db.unwrap_or_else(|| data_root.join("state.db"));
+        let db_path = if let Some(explicit) = args.db {
+            explicit
+        } else if let Some(ref manifest) = initialized_manifest {
+            manifest
+                .resolved_db_path(&data_root)
+                .map_err(std::io::Error::other)?
+        } else {
+            data_root.join("state.db")
+        };
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -556,6 +615,19 @@ pub async fn run_foreground(args: RunArgs) -> Result<(), Box<dyn std::error::Err
             args.demo,
         )
     };
+    if !args.demo {
+        state.set_live_data_root(data_root.clone());
+    }
+    if !args.demo && initialized_manifest.is_some() {
+        state
+            .configure_local_config_dir(data_root.clone())
+            .map_err(std::io::Error::other)?;
+    } else if !args.demo && data_root.join("state.db").is_file() {
+        info!(
+            config_dir = %data_root.display(),
+            "running in legacy uninitialized config mode (run `factory config update` to materialize local workflows/ and personas/ YAML files)"
+        );
+    }
     state.ensure_live_defaults()?;
     watcher::reconcile_stranded_launch_intents(&state)
         .map_err(|e| std::io::Error::other(format!("startup reconciliation failed: {e}")))?;

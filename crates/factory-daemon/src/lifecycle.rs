@@ -139,12 +139,43 @@ pub fn default_data_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".aifragments-factory"))
 }
 
+/// Resolve the active local config/data directory: explicit `--config-dir`, else
+/// non-empty `FACTORY_CONFIG_DIR`, else `~/.aifragments-factory`.
+/// Relative paths are resolved against the current working directory so detached
+/// background daemons always receive an unambiguous absolute path.
+pub fn resolve_data_root(config_dir: Option<&Path>) -> PathBuf {
+    let raw = if let Some(dir) = config_dir {
+        dir.to_path_buf()
+    } else if let Some(env_dir) = std::env::var_os("FACTORY_CONFIG_DIR")
+        && !env_dir.is_empty()
+    {
+        PathBuf::from(env_dir)
+    } else {
+        default_data_root()
+    };
+    if raw.is_absolute() {
+        raw
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&raw))
+            .unwrap_or(raw)
+    }
+}
+
+pub fn default_pid_file_in(data_root: &Path) -> PathBuf {
+    data_root.join("factoryd.pid.json")
+}
+
+pub fn default_log_file_in(data_root: &Path) -> PathBuf {
+    data_root.join("factoryd.log")
+}
+
 pub fn default_pid_file() -> PathBuf {
-    default_data_root().join("factoryd.pid.json")
+    default_pid_file_in(&resolve_data_root(None))
 }
 
 pub fn default_log_file() -> PathBuf {
-    default_data_root().join("factoryd.log")
+    default_log_file_in(&resolve_data_root(None))
 }
 
 pub fn current_exe_basename() -> String {
@@ -375,6 +406,7 @@ pub async fn check_status(pid_file: &Path) -> Result<DaemonStatus, String> {
 #[derive(Debug, Clone)]
 pub struct StartBackgroundOptions {
     pub bind: SocketAddr,
+    pub config_dir: Option<PathBuf>,
     pub db: Option<PathBuf>,
     pub work_root: Option<PathBuf>,
     pub web_dir: Option<PathBuf>,
@@ -400,6 +432,10 @@ pub fn build_background_args(opts: &StartBackgroundOptions) -> Vec<OsString> {
     args.push(OsString::from("run"));
     args.push(OsString::from("--bind"));
     args.push(OsString::from(opts.bind.to_string()));
+    if let Some(config_dir) = &opts.config_dir {
+        args.push(OsString::from("--config-dir"));
+        args.push(config_dir.as_os_str().to_os_string());
+    }
     args.push(OsString::from("--pid-file"));
     args.push(opts.pid_file.as_os_str().to_os_string());
     args.push(OsString::from("--log-file"));
