@@ -69,6 +69,7 @@ pub struct TuiRunOptions {
     pub demo: bool,
     pub theme: ThemeKind,
     pub poll_ms: u64,
+    pub no_color: bool,
 }
 
 fn spawn_command(
@@ -149,6 +150,7 @@ pub async fn run_tui(opts: TuiRunOptions) -> Result<(), Box<dyn std::error::Erro
         backend.is_standalone_demo(),
         backend.endpoint_label(),
     );
+    app.no_color = opts.no_color;
     if let Some(msg) = fallback_msg {
         app.set_toast(ToastTone::Warn, msg);
     }

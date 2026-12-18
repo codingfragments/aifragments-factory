@@ -43,11 +43,13 @@ struct Cli {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
     run_tui(TuiRunOptions {
         url: cli.url,
         demo: cli.demo,
         theme: cli.theme.into(),
         poll_ms: cli.poll_ms,
+        no_color,
     })
     .await
 }

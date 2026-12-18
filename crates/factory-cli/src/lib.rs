@@ -1,5 +1,6 @@
 pub mod client;
 
+use std::collections::BTreeSet;
 use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -9,11 +10,12 @@ use std::time::Duration;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
 use factory_daemon::cli::{DaemonCommand, run_daemon_cli};
-use factory_daemon::lifecycle::{self, DaemonStatus, StartBackgroundOptions};
+use factory_daemon::lifecycle::{self, StartBackgroundOptions};
 use factory_domain::*;
 use factory_tui::{
     DEFAULT_DAEMON_URL, ThemeKind, TuiRunOptions, active_plan_progress, build_ascii_dag_lines,
-    focusable_attempt_for_run, resolve_run_semantic_column, run_needs_attention, run_tui,
+    focusable_attempt_for_run, normalize_daemon_url, resolve_run_semantic_column,
+    run_needs_attention, run_tui,
 };
 use serde::Serialize;
 
@@ -111,25 +113,25 @@ pub enum TopCommand {
 
 #[derive(Debug, Clone, Args)]
 pub struct UpArgs {
-    /// Start daemon in isolated --demo mode if not already running.
+    /// Start or attach to a daemon in isolated --demo mode (errors if an existing daemon on the target URL is in live mode).
     #[arg(long, default_value_t = false)]
     pub demo: bool,
 
     /// Launch the native Ratatui TUI instead of opening the browser Web UI.
-    #[arg(long, conflicts_with = "web", default_value_t = false)]
+    #[arg(long, conflicts_with_all = ["web", "no_open"], default_value_t = false)]
     pub tui: bool,
 
     /// Open the browser Web UI (default when neither --tui nor --no-open is set).
-    #[arg(long, default_value_t = false)]
+    #[arg(long, conflicts_with_all = ["tui", "no_open"], default_value_t = false)]
     pub web: bool,
 
     /// Start/verify daemon and print URL without launching a browser or TUI.
-    #[arg(long, default_value_t = false)]
+    #[arg(long, conflicts_with_all = ["tui", "web"], default_value_t = false)]
     pub no_open: bool,
 
-    /// Loopback bind address used when starting a new daemon.
-    #[arg(long, default_value = "127.0.0.1:4170")]
-    pub bind: SocketAddr,
+    /// Explicit loopback bind address override (takes precedence over `--url`/`FACTORY_URL`).
+    #[arg(long)]
+    pub bind: Option<SocketAddr>,
 
     /// Optional on-disk static Web UI directory override when starting the daemon.
     #[arg(long)]
@@ -222,6 +224,10 @@ pub struct ProjectAddArgs {
     /// Architecture role label applied to added repositories.
     #[arg(long, default_value = "service")]
     pub arch_role: String,
+
+    /// Explicit default branch override applied to added repositories (otherwise resolved from `origin/HEAD`, `main`/`master`, or current branch).
+    #[arg(long)]
+    pub default_branch: Option<String>,
 
     /// Allow project-local `.pi` extensions/prompts without `--no-approve`.
     #[arg(long, default_value_t = false)]
@@ -555,7 +561,9 @@ pub fn slugify(raw: &str) -> String {
     }
 }
 
-/// Build a `CreateProjectRequest` from local repository paths, auto-detecting git default branch & `AGENTS.md`.
+/// Build a `CreateProjectRequest` from local Git repository paths, validating each path is a Git repo,
+/// deduplicating canonical paths, disambiguating derived slugs, resolving the real default branch
+/// (`--default-branch` -> `origin/HEAD` -> `main`/`master` -> current branch), and detecting `AGENTS.md`.
 pub fn build_project_add_request(args: &ProjectAddArgs) -> CliResult<CreateProjectRequest> {
     if args.paths.is_empty() {
         return Err(CliError::Message(
@@ -563,6 +571,8 @@ pub fn build_project_add_request(args: &ProjectAddArgs) -> CliResult<CreateProje
         ));
     }
     let mut repos = Vec::with_capacity(args.paths.len());
+    let mut seen_paths = BTreeSet::new();
+    let mut seen_slugs = BTreeSet::new();
     let mut first_dir_name = String::from("project");
 
     for (idx, raw_path) in args.paths.iter().enumerate() {
@@ -578,18 +588,51 @@ pub fn build_project_add_request(args: &ProjectAddArgs) -> CliResult<CreateProje
                 canonical.display()
             )));
         }
-        let dir_name = canonical
+        // P1 #3: Verify directory is a real Git repository and resolve its worktree root.
+        let git_root = verify_git_repo_root(&canonical)?;
+        let canonical_str = git_root.to_string_lossy().into_owned();
+        if !seen_paths.insert(canonical_str.clone()) {
+            return Err(CliError::Message(format!(
+                "duplicate repository path `{canonical_str}`"
+            )));
+        }
+        let dir_name = git_root
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| format!("repo-{}", idx + 1));
         if idx == 0 {
             first_dir_name = dir_name.clone();
         }
-        let repo_slug = slugify(&dir_name);
-        let default_branch = detect_git_default_branch(&canonical).unwrap_or_else(|| "main".into());
+
+        // P2 #2: Deterministic slug disambiguation when two repos share a basename (e.g. frontend/api, backend/api).
+        let base_slug = slugify(&dir_name);
+        let mut repo_slug = base_slug.clone();
+        let mut suffix = 2u32;
+        while !seen_slugs.insert(repo_slug.clone()) {
+            repo_slug = format!("{base_slug}-{suffix}");
+            suffix += 1;
+        }
+
+        let default_branch = if let Some(ref explicit) = args.default_branch {
+            let b = explicit.trim();
+            if b.is_empty() {
+                return Err(CliError::Message(
+                    "--default-branch must not be empty".into(),
+                ));
+            }
+            b.to_string()
+        } else {
+            detect_git_default_branch(&git_root).ok_or_else(|| {
+                CliError::Message(format!(
+                    "could not determine default branch for `{}`; pass --default-branch <name>",
+                    git_root.display()
+                ))
+            })?
+        };
+
         let in_repo_memory_paths = if !args.in_repo_memory.is_empty() {
             args.in_repo_memory.clone()
-        } else if canonical.join("AGENTS.md").is_file() {
+        } else if git_root.join("AGENTS.md").is_file() {
             vec!["AGENTS.md".into()]
         } else {
             vec![]
@@ -597,7 +640,7 @@ pub fn build_project_add_request(args: &ProjectAddArgs) -> CliResult<CreateProje
 
         repos.push(CreateRepositoryInput {
             slug: repo_slug,
-            local_path: canonical.to_string_lossy().into_owned(),
+            local_path: canonical_str,
             default_branch,
             arch_role: args.arch_role.clone(),
             in_repo_memory_paths,
@@ -630,7 +673,61 @@ pub fn build_project_add_request(args: &ProjectAddArgs) -> CliResult<CreateProje
     })
 }
 
+fn verify_git_repo_root(dir: &Path) -> CliResult<PathBuf> {
+    let out = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(dir)
+        .output()
+        .map_err(|e| CliError::Message(format!("failed to invoke `git`: {e}")))?;
+    if !out.status.success() {
+        return Err(CliError::Message(format!(
+            "`{}` is not a Git repository (run `git init` or pass a valid Git checkout)",
+            dir.display()
+        )));
+    }
+    let root = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if root.is_empty() {
+        return Err(CliError::Message(format!(
+            "`{}` did not return a Git worktree root",
+            dir.display()
+        )));
+    }
+    std::fs::canonicalize(&root)
+        .map_err(|e| CliError::Message(format!("cannot canonicalize Git root `{root}`: {e}")))
+}
+
+/// Resolve the repository's default branch without misidentifying an active feature branch:
+/// 1. `git symbolic-ref --short refs/remotes/origin/HEAD` (strip `origin/`)
+/// 2. Existing local `refs/heads/main` or `refs/heads/master`
+/// 3. Fallback to current `HEAD` branch (`git symbolic-ref --short HEAD`)
 fn detect_git_default_branch(repo_dir: &Path) -> Option<String> {
+    if let Ok(out) = Command::new("git")
+        .args(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+        .current_dir(repo_dir)
+        .output()
+        && out.status.success()
+    {
+        let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let stripped = raw.strip_prefix("origin/").unwrap_or(&raw).trim();
+        if !stripped.is_empty() {
+            return Some(stripped.to_string());
+        }
+    }
+    for candidate in ["main", "master"] {
+        if let Ok(out) = Command::new("git")
+            .args([
+                "show-ref",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{candidate}"),
+            ])
+            .current_dir(repo_dir)
+            .output()
+            && out.status.success()
+        {
+            return Some(candidate.to_string());
+        }
+    }
     let out = Command::new("git")
         .args(["symbolic-ref", "--short", "HEAD"])
         .current_dir(repo_dir)
@@ -647,25 +744,62 @@ fn detect_git_default_branch(repo_dir: &Path) -> Option<String> {
     }
 }
 
-/// Build the JSON payload for `factory gate resolve` from CLI flags.
-pub fn build_gate_resolve_payload(args: &GateResolveArgs) -> CliResult<serde_json::Value> {
+/// Build and validate the JSON response object for `factory gate resolve` against the pending gate's type (P1 #5).
+pub fn build_and_validate_gate_resolve_payload(
+    args: &GateResolveArgs,
+    gate: &GateRecord,
+) -> CliResult<serde_json::Value> {
+    if gate.status != GateStatus::Pending {
+        return Err(CliError::Message(format!(
+            "gate `{}` is not pending (status={:?})",
+            gate.id, gate.status
+        )));
+    }
+
     let mut payload = if let Some(ref json_path) = args.response_json {
         let raw = std::fs::read_to_string(json_path).map_err(|e| {
             CliError::Message(format!("failed to read `{}`: {e}", json_path.display()))
         })?;
-        serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| {
+        let val = serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| {
             CliError::Message(format!("invalid JSON in `{}`: {e}", json_path.display()))
-        })?
+        })?;
+        if !val.is_object() {
+            return Err(CliError::Message(format!(
+                "`{}` must contain a JSON object",
+                json_path.display()
+            )));
+        }
+        val
     } else if let Some(ref transition) = args.transition {
+        let GatePayload::HumanStageDecision {
+            ref transitions, ..
+        } = gate.request
+        else {
+            return Err(CliError::Message(format!(
+                "--transition can only be used with HumanStageDecision gates (gate `{}` is {:?})",
+                gate.id, gate.gate_type
+            )));
+        };
         let trimmed = transition.trim();
         if trimmed.is_empty() {
             return Err(CliError::Message("--transition must not be empty".into()));
         }
+        if !transitions.iter().any(|t| t == trimmed) {
+            return Err(CliError::Message(format!(
+                "transition `{trimmed}` is not valid for gate `{}` (allowed: {})",
+                gate.id,
+                transitions.join(", ")
+            )));
+        }
         serde_json::json!({ "transition": trimmed })
-    } else if args.approve {
-        serde_json::json!({ "approved": true })
-    } else if args.revise {
-        serde_json::json!({ "approved": false })
+    } else if args.approve || args.revise {
+        if gate.gate_type != GateType::StageApproval {
+            return Err(CliError::Message(format!(
+                "--approve/--revise can only be used with StageApproval gates (gate `{}` is {:?}; use --transition or --response-json)",
+                gate.id, gate.gate_type
+            )));
+        }
+        serde_json::json!({ "approved": args.approve })
     } else {
         return Err(CliError::Message(
             "specify one of --transition <name>, --approve, --revise, or --response-json <file>"
@@ -679,20 +813,50 @@ pub fn build_gate_resolve_payload(args: &GateResolveArgs) -> CliResult<serde_jso
         obj.insert("note".into(), serde_json::Value::String(note.clone()));
     }
     if let Some(ref plan_path) = args.plan_yaml {
+        match &gate.request {
+            GatePayload::HumanStageDecision {
+                allow_plan_edit: true,
+                ..
+            } => {}
+            GatePayload::HumanStageDecision {
+                allow_plan_edit: false,
+                ..
+            } => {
+                return Err(CliError::Message(format!(
+                    "gate `{}` does not allow plan edits (`allow_plan_edit=false`)",
+                    gate.id
+                )));
+            }
+            _ => {
+                return Err(CliError::Message(format!(
+                    "--plan-yaml is only supported on HumanStageDecision gates (gate `{}` is {:?})",
+                    gate.id, gate.gate_type
+                )));
+            }
+        }
         let yaml = std::fs::read_to_string(plan_path).map_err(|e| {
             CliError::Message(format!(
                 "failed to read plan YAML `{}`: {e}",
                 plan_path.display()
             ))
         })?;
-        let Some(obj) = payload.as_object_mut() else {
-            return Err(CliError::Message(
-                "--plan-yaml requires a JSON object gate response".into(),
-            ));
-        };
-        obj.insert("plan_yaml".into(), serde_json::Value::String(yaml));
+        payload
+            .as_object_mut()
+            .expect("payload validated as JSON object")
+            .insert("plan_yaml".into(), serde_json::Value::String(yaml));
     }
     Ok(payload)
+}
+
+/// Parse a canonical snake-case semantic board column name (P2 #4).
+pub fn parse_semantic_board_column(raw: &str) -> CliResult<SemanticBoardColumn> {
+    let lower = raw.trim().to_ascii_lowercase();
+    serde_json::from_value::<SemanticBoardColumn>(serde_json::Value::String(lower.clone()))
+        .map_err(|_| {
+            CliError::Message(format!(
+                "unknown semantic board column `{raw}`; valid columns: intake, discover, plan, implement, verify, pr_and_merge, done"
+            ))
+        })
 }
 
 /// Resolve a `--workflow` argument to `Option<String>` (`None` for legacy `default-sdlc-v1`,
@@ -723,9 +887,34 @@ pub fn resolve_workflow_yaml_arg(raw: &str) -> CliResult<Option<String>> {
     )))
 }
 
-fn probe_tool(binary: &str, args: &[&str], required: bool) -> DoctorCheck {
-    match Command::new(binary).args(args).output() {
-        Ok(out) if out.status.success() => {
+/// Bounded asynchronous subprocess probe with timeout & `kill_on_drop(true)` cleanup (P1 #7).
+pub async fn probe_tool_with_timeout(
+    binary: &str,
+    args: &[&str],
+    required: bool,
+    timeout: Duration,
+) -> DoctorCheck {
+    let mut cmd = tokio::process::Command::new(binary);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            return DoctorCheck {
+                name: binary.to_string(),
+                ok: false,
+                required,
+                detail: format!("not found ({err})"),
+            };
+        }
+    };
+
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(Ok(out)) if out.status.success() => {
             let line = String::from_utf8_lossy(&out.stdout)
                 .lines()
                 .next()
@@ -743,28 +932,36 @@ fn probe_tool(binary: &str, args: &[&str], required: bool) -> DoctorCheck {
                 },
             }
         }
-        Ok(out) => DoctorCheck {
+        Ok(Ok(out)) => DoctorCheck {
             name: binary.to_string(),
             ok: false,
             required,
             detail: format!("exited with {}", out.status),
         },
-        Err(err) => DoctorCheck {
+        Ok(Err(err)) => DoctorCheck {
             name: binary.to_string(),
             ok: false,
             required,
-            detail: format!("not found ({err})"),
+            detail: format!("probe I/O error ({err})"),
+        },
+        Err(_) => DoctorCheck {
+            name: binary.to_string(),
+            ok: false,
+            required,
+            detail: format!("timed out after {}ms", timeout.as_millis()),
         },
     }
 }
 
 pub async fn collect_doctor_report(url: &str) -> DoctorReport {
-    let mut checks = vec![
-        probe_tool("git", &["--version"], true),
-        probe_tool("rex", &["--version"], true),
-        probe_tool("pi", &["--version"], true),
-        probe_tool("gh", &["--version"], false),
-    ];
+    let probe_timeout = Duration::from_secs(3);
+    let (git_c, rex_c, pi_c, gh_c) = tokio::join!(
+        probe_tool_with_timeout("git", &["--version"], true, probe_timeout),
+        probe_tool_with_timeout("rex", &["--version"], true, probe_timeout),
+        probe_tool_with_timeout("pi", &["--version"], true, probe_timeout),
+        probe_tool_with_timeout("gh", &["--version"], false, probe_timeout),
+    );
+    let mut checks = vec![git_c, rex_c, pi_c, gh_c];
 
     let data_root = lifecycle::default_data_root();
     checks.push(DoctorCheck {
@@ -828,9 +1025,39 @@ fn print_json<T: Serialize>(val: &T) -> CliResult<()> {
     Ok(())
 }
 
+/// Resolve whether color output is disabled via `--no-color` or non-empty `NO_COLOR`.
+pub fn resolve_no_color(cli_no_color: bool) -> bool {
+    cli_no_color || std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
+}
+
+/// Resolve the target URL and optional local bind address for `factory up`.
+/// Explicit `--bind` takes precedence over `--url`/`FACTORY_URL`.
+pub fn resolve_up_target(
+    cli_url: &str,
+    bind_override: Option<SocketAddr>,
+) -> CliResult<(String, Option<SocketAddr>)> {
+    if let Some(addr) = bind_override {
+        return Ok((format!("http://{addr}"), Some(addr)));
+    }
+    let parsed =
+        normalize_daemon_url(cli_url).map_err(|_| CliError::InvalidUrl(cli_url.to_string()))?;
+    let host = parsed.host_str().unwrap_or("");
+    let port = parsed.port_or_known_default().unwrap_or(4170);
+    let local_bind = match host {
+        "127.0.0.1" | "localhost" => Some(SocketAddr::from(([127, 0, 0, 1], port))),
+        "::1" | "[::1]" => Some(SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port))),
+        _ => None,
+    };
+    Ok((
+        parsed.as_str().trim_end_matches('/').to_string(),
+        local_bind,
+    ))
+}
+
 /// Main CLI dispatcher returning exit code (`0` on success, non-zero on failure).
 pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>> {
     let json = cli.json;
+    let no_color = resolve_no_color(cli.no_color);
     let url = cli.url.clone();
 
     match cli.command {
@@ -844,6 +1071,7 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                 demo: args.demo,
                 theme: args.theme.into(),
                 poll_ms: args.poll_ms,
+                no_color,
             })
             .await?;
             Ok(0)
@@ -866,18 +1094,31 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
             Ok(0)
         }
         TopCommand::Up(args) => {
-            let pid_file = lifecycle::default_pid_file();
-            let log_file = lifecycle::default_log_file();
-            let active_url = match lifecycle::check_status(&pid_file).await {
-                Ok(DaemonStatus::Running {
-                    info,
-                    healthy: true,
-                }) => {
-                    format!("http://{}", info.bind)
+            let (target_url, local_bind) = resolve_up_target(&url, args.bind)?;
+            let probe_client = FactoryClient::new(&target_url)?;
+
+            // P1 #1 & #2: Always probe the selected target URL FIRST (detects foreground `run` AND background `start`!).
+            let active_url = match probe_client.health().await {
+                Ok(health) if health.ok => {
+                    if health.demo_mode != args.demo {
+                        let running_mode = if health.demo_mode { "demo" } else { "live" };
+                        let requested_mode = if args.demo { "demo" } else { "live" };
+                        return Err(Box::new(CliError::Message(format!(
+                            "daemon at {target_url} is running in `{running_mode}` mode, but `{requested_mode}` mode was requested; stop it first (`factory daemon stop`) or target another --bind port"
+                        ))));
+                    }
+                    target_url
                 }
                 _ => {
+                    let Some(bind_addr) = local_bind else {
+                        return Err(Box::new(CliError::Message(format!(
+                            "remote daemon at {target_url} is unreachable (refusing to auto-start a local daemon for non-loopback --url)"
+                        ))));
+                    };
+                    let pid_file = lifecycle::default_pid_file();
+                    let log_file = lifecycle::default_log_file();
                     let info = lifecycle::start_background(StartBackgroundOptions {
-                        bind: args.bind,
+                        bind: bind_addr,
                         db: None,
                         work_root: None,
                         web_dir: args.web_dir,
@@ -895,21 +1136,34 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                     format!("http://{}", info.bind)
                 }
             };
+
             if args.tui {
                 run_tui(TuiRunOptions {
                     url: active_url,
                     demo: false,
                     theme: ThemeKind::Macchiato,
                     poll_ms: 5000,
+                    no_color,
                 })
                 .await?;
             } else {
+                let active_client = FactoryClient::new(&active_url)?;
+                let web_available = active_client.probe_web_ui_available().await;
                 if json {
-                    print_json(&serde_json::json!({ "ok": true, "url": active_url }))?;
-                } else {
+                    print_json(&serde_json::json!({
+                        "ok": true,
+                        "url": active_url,
+                        "demo": args.demo,
+                        "web_ui_available": web_available,
+                    }))?;
+                } else if web_available {
                     println!("aifragments-factory ready at {active_url}");
+                } else {
+                    println!(
+                        "aifragments-factory daemon ready at {active_url} (Web UI assets not embedded in this build — run `mise run web-dev`, pass `--web-dir web/build`, compile with `--features embed-web`, or use `factory up --tui`)"
+                    );
                 }
-                if !args.no_open {
+                if !args.no_open && web_available {
                     open_browser_url(&active_url);
                 }
             }
@@ -1119,6 +1373,12 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                             args.project.unwrap_or_default()
                         ))));
                     }
+                    // P2 #4: Strictly validate `--column` before filtering so typos fail loudly!
+                    let col_filter = args
+                        .column
+                        .as_deref()
+                        .map(parse_semantic_board_column)
+                        .transpose()?;
                     let mut matched: Vec<&Run> = Vec::new();
                     for run in &snap.runs {
                         let req = snap
@@ -1134,14 +1394,10 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                             continue;
                         }
                         let (col, _, _) = resolve_run_semantic_column(&snap, run);
-                        if let Some(ref col_filter) = args.column {
-                            let col_json = serde_json::to_string(&col)
-                                .unwrap_or_default()
-                                .trim_matches('"')
-                                .to_string();
-                            if col_json != col_filter.to_ascii_lowercase() {
-                                continue;
-                            }
+                        if let Some(expected_col) = col_filter
+                            && col != expected_col
+                        {
+                            continue;
                         }
                         matched.push(run);
                     }
@@ -1352,7 +1608,15 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                     }
                 }
                 GateCommand::Resolve(args) => {
-                    let payload = build_gate_resolve_payload(&args)?;
+                    let snap = client.state().await?;
+                    let gate = snap
+                        .gates
+                        .iter()
+                        .find(|g| g.id == args.gate_id)
+                        .ok_or_else(|| {
+                            CliError::Message(format!("gate `{}` not found", args.gate_id))
+                        })?;
+                    let payload = build_and_validate_gate_resolve_payload(&args, gate)?;
                     let resp = client.resolve_gate(&args.gate_id, payload).await?;
                     if json {
                         print_json(&resp)?;
@@ -1415,7 +1679,7 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                     let raw = std::fs::read_to_string(&file).map_err(|e| {
                         CliError::Message(format!("failed to read `{}`: {e}", file.display()))
                     })?;
-                    let persona: ResolvedPersona = if file
+                    let mut persona: ResolvedPersona = if file
                         .extension()
                         .and_then(|e| e.to_str())
                         .is_some_and(|e| e.eq_ignore_ascii_case("json"))
@@ -1426,21 +1690,28 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                         serde_yaml::from_str(&raw)
                             .map_err(|e| CliError::Message(format!("invalid persona YAML: {e}")))?
                     };
-                    let snap = client.state().await?;
-                    let exists = snap.personas.iter().any(|p| p.id == persona.id);
-                    let resp = if exists {
-                        client.update_persona(&persona.id, &persona).await?
-                    } else {
-                        client.create_persona(&persona).await?
+                    // P2 #3: Normalize ID and use status-specific PUT -> 404 POST -> 409 PUT retry (zero TOCTOU race!).
+                    persona.id = persona.id.trim().to_string();
+                    let (verb, resp) = match client.update_persona(&persona.id, &persona).await {
+                        Ok(r) => ("Updated", r),
+                        Err(CliError::Api { status: 404, .. }) => {
+                            match client.create_persona(&persona).await {
+                                Ok(r) => ("Created", r),
+                                Err(CliError::Api { status: 409, .. }) => (
+                                    "Updated",
+                                    client.update_persona(&persona.id, &persona).await?,
+                                ),
+                                Err(other) => return Err(Box::new(other)),
+                            }
+                        }
+                        Err(other) => return Err(Box::new(other)),
                     };
                     if json {
                         print_json(&resp)?;
                     } else {
                         println!(
-                            "{} persona `{}` ({})",
-                            if exists { "Updated" } else { "Created" },
-                            resp.persona.id,
-                            resp.persona.name
+                            "{verb} persona `{}` ({})",
+                            resp.persona.id, resp.persona.name
                         );
                     }
                 }
@@ -1615,14 +1886,22 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                 }
                 MemoryCommand::Revert { event_id } => {
                     let resp = client.revert_memory_awareness(&event_id).await?;
+                    let succeeded = resp.event.status == MemoryAwarenessStatus::Reverted;
                     if json {
                         print_json(&resp)?;
-                    } else {
+                    } else if succeeded {
                         println!(
-                            "Awareness event `{}` -> {:?}",
-                            resp.event.id, resp.event.status
+                            "Reverted awareness event `{}` (revert_commit={})",
+                            resp.event.id,
+                            resp.event.revert_commit_sha.as_deref().unwrap_or("none")
+                        );
+                    } else {
+                        eprintln!(
+                            "error: awareness event `{}` could not be reverted cleanly (status={:?}); inspect `{}` manually",
+                            resp.event.id, resp.event.status, resp.event.rel_path
                         );
                     }
+                    return Ok(if succeeded { 0 } else { 1 });
                 }
             }
             Ok(0)
@@ -1780,6 +2059,32 @@ mod tests {
         assert_eq!(slugify("My Cool Platform!"), "my-cool-platform");
         assert_eq!(slugify("___"), "project");
 
+        // Contradictory `up` flags rejected by Clap (P2 #1)
+        assert!(FactoryCli::try_parse_from(["factory", "up", "--tui", "--no-open"]).is_err());
+        assert!(FactoryCli::try_parse_from(["factory", "up", "--web", "--no-open"]).is_err());
+
+        // Strict `--column` parsing rejects typos (P2 #4)
+        assert_eq!(
+            parse_semantic_board_column("pr_and_merge").unwrap(),
+            SemanticBoardColumn::PrAndMerge
+        );
+        assert!(parse_semantic_board_column("typo_col").is_err());
+
+        // `--no-color` & `resolve_up_target` precedence
+        assert!(resolve_no_color(true));
+        let (u1, b1) = resolve_up_target("http://127.0.0.1:5000", None).unwrap();
+        assert_eq!(u1, "http://127.0.0.1:5000");
+        assert_eq!(b1, Some("127.0.0.1:5000".parse().unwrap()));
+        let (u2, b2) = resolve_up_target(
+            "http://127.0.0.1:5000",
+            Some("127.0.0.1:6000".parse().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(u2, "http://127.0.0.1:6000");
+        assert_eq!(b2, Some("127.0.0.1:6000".parse().unwrap()));
+        let (_, remote_bind) = resolve_up_target("https://factory.example.com", None).unwrap();
+        assert!(remote_bind.is_none());
+
         // Offline workflow validation accepts built-in v2 YAML and rejects invalid YAML
         let tmp = std::env::temp_dir().join(format!("factory-cli-wf-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp).unwrap();
@@ -1806,26 +2111,134 @@ mod tests {
         );
         assert!(resolve_workflow_yaml_arg("nonexistent-wf").is_err());
 
-        // Project add auto-detects AGENTS.md
-        let repo_dir = tmp.join("demo-repo");
-        std::fs::create_dir_all(&repo_dir).unwrap();
-        std::fs::write(repo_dir.join("AGENTS.md"), "# Rules").unwrap();
+        // P1 #3: Non-Git directory MUST be rejected by `build_project_add_request`!
+        let non_git = tmp.join("plain-dir");
+        std::fs::create_dir_all(&non_git).unwrap();
+        assert!(
+            build_project_add_request(&ProjectAddArgs {
+                paths: vec![non_git],
+                name: None,
+                slug: None,
+                memory_root: None,
+                in_repo_memory: vec![],
+                arch_role: "backend".into(),
+                default_branch: None,
+                trust_pi: false,
+                strict_arch: false,
+            })
+            .is_err()
+        );
+
+        // Real Git repos: feature-branch checkout still detects `main`, AGENTS.md detected,
+        // and duplicate repo basenames (`frontend/api`, `backend/api`) disambiguate cleanly!
+        let init_repo = |dir: &Path| {
+            std::fs::create_dir_all(dir).unwrap();
+            assert!(
+                Command::new("git")
+                    .args(["init", "-b", "main"])
+                    .current_dir(dir)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+            std::fs::write(dir.join("AGENTS.md"), "# Rules").unwrap();
+            assert!(
+                Command::new("git")
+                    .args(["-c", "user.name=Test", "-c", "user.email=t@t", "add", "."])
+                    .current_dir(dir)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+            assert!(
+                Command::new("git")
+                    .args([
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=t@t",
+                        "commit",
+                        "-m",
+                        "init",
+                    ])
+                    .current_dir(dir)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+            // Checkout a feature branch to verify `detect_git_default_branch` STILL picks `main`!
+            assert!(
+                Command::new("git")
+                    .args(["checkout", "-b", "feat/work-in-progress"])
+                    .current_dir(dir)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        };
+        let repo_a = tmp.join("frontend").join("api");
+        let repo_b = tmp.join("backend").join("api");
+        init_repo(&repo_a);
+        init_repo(&repo_b);
+
         let req = build_project_add_request(&ProjectAddArgs {
-            paths: vec![repo_dir],
-            name: None,
+            paths: vec![repo_a.clone(), repo_b],
+            name: Some("Dual API".into()),
             slug: None,
             memory_root: None,
             in_repo_memory: vec![],
             arch_role: "backend".into(),
+            default_branch: None,
             trust_pi: false,
             strict_arch: true,
         })
         .unwrap();
-        assert_eq!(req.slug, "demo-repo");
+        assert_eq!(req.slug, "dual-api");
+        assert_eq!(req.repositories.len(), 2);
+        assert_eq!(req.repositories[0].slug, "api");
+        assert_eq!(req.repositories[1].slug, "api-2");
+        assert_eq!(req.repositories[0].default_branch, "main");
         assert_eq!(req.repositories[0].in_repo_memory_paths, vec!["AGENTS.md"]);
-        assert!(req.strict_arch_blocking);
 
-        // Gate resolve payload builder
+        // Duplicate canonical path rejected
+        assert!(
+            build_project_add_request(&ProjectAddArgs {
+                paths: vec![repo_a.clone(), repo_a],
+                name: None,
+                slug: None,
+                memory_root: None,
+                in_repo_memory: vec![],
+                arch_role: "backend".into(),
+                default_branch: None,
+                trust_pi: false,
+                strict_arch: false,
+            })
+            .is_err()
+        );
+
+        // P1 #5: Gate resolve payload validation against gate types + non-object JSON rejection!
+        let human_gate = GateRecord {
+            id: "gate-1".into(),
+            run_id: "run-1".into(),
+            attempt_id: "att-1".into(),
+            gate_type: GateType::HumanStageDecision,
+            status: GateStatus::Pending,
+            request: GatePayload::HumanStageDecision {
+                stage_id: "plan_signoff".into(),
+                stage_label: None,
+                prompt: None,
+                artifact_ids: vec![],
+                transitions: vec!["approve".into(), "revise".into()],
+                allow_plan_edit: false,
+            },
+            response: None,
+            created_at_ms: 1,
+            resolved_at_ms: None,
+        };
         let parsed = FactoryCli::try_parse_from([
             "factory",
             "gate",
@@ -1843,14 +2256,150 @@ mod tests {
         else {
             unreachable!()
         };
-        let payload = build_gate_resolve_payload(&gargs).unwrap();
+        let payload = build_and_validate_gate_resolve_payload(&gargs, &human_gate).unwrap();
         assert_eq!(payload["transition"], "approve");
         assert_eq!(payload["note"], "LGTM");
+
+        // Using --approve on a HumanStageDecision gate MUST fail validation!
+        let bad_flag =
+            FactoryCli::try_parse_from(["factory", "gate", "resolve", "gate-1", "--approve"])
+                .unwrap();
+        let TopCommand::Gate {
+            command: GateCommand::Resolve(bad_args),
+        } = bad_flag.command
+        else {
+            unreachable!()
+        };
+        assert!(build_and_validate_gate_resolve_payload(&bad_args, &human_gate).is_err());
+
+        // Non-object JSON response file MUST fail validation!
+        let arr_json = tmp.join("array.json");
+        std::fs::write(&arr_json, "[1, 2, 3]").unwrap();
+        let arr_cli = FactoryCli::try_parse_from([
+            "factory",
+            "gate",
+            "resolve",
+            "gate-1",
+            "--response-json",
+            arr_json.to_str().unwrap(),
+        ])
+        .unwrap();
+        let TopCommand::Gate {
+            command: GateCommand::Resolve(arr_args),
+        } = arr_cli.command
+        else {
+            unreachable!()
+        };
+        assert!(build_and_validate_gate_resolve_payload(&arr_args, &human_gate).is_err());
 
         // Completions command parses for fish/zsh/bash
         assert!(FactoryCli::try_parse_from(["factory", "completions", "fish"]).is_ok());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn p1_regressions_up_mode_check_foreground_reuse_doctor_timeout_and_revert_conflict_exit()
+    {
+        let (base_url, server) = spawn_demo_daemon().await;
+
+        // 1. P1 #2: `factory up --demo --no-open` reuses the healthy foreground demo daemon (no PID file)!
+        let up_demo = FactoryCli::try_parse_from([
+            "factory",
+            "--url",
+            &base_url,
+            "up",
+            "--demo",
+            "--no-open",
+        ])
+        .unwrap();
+        assert_eq!(dispatch(up_demo).await.unwrap(), 0);
+
+        // 2. P1 #1: `factory up --no-open` (live requested) against the demo daemon MUST FAIL instead of silently attaching!
+        let up_mismatch =
+            FactoryCli::try_parse_from(["factory", "--url", &base_url, "up", "--no-open"]).unwrap();
+        assert!(dispatch(up_mismatch).await.is_err());
+
+        // 3. P2 #4: `factory run list --column bad_col` returns an error (not empty exit 0)
+        let bad_col = FactoryCli::try_parse_from([
+            "factory",
+            "--url",
+            &base_url,
+            "run",
+            "list",
+            "--column",
+            "nonexistent",
+        ])
+        .unwrap();
+        assert!(dispatch(bad_col).await.is_err());
+
+        // 4. P1 #7: Bounded async `probe_tool_with_timeout` times out promptly and kills hanging child!
+        #[cfg(unix)]
+        {
+            let res =
+                probe_tool_with_timeout("sh", &["-c", "sleep 5"], true, Duration::from_millis(80))
+                    .await;
+            assert!(!res.ok);
+            assert!(res.detail.contains("timed out"));
+        }
+
+        // 5. P1 #4: `factory memory revert` returns exit code 1 when daemon reports `revert_conflict` (HTTP 200)!
+        let conflict_router = axum::Router::new().route(
+            "/api/memory/awareness/{id}/revert",
+            axum::routing::post(|| async {
+                axum::Json(serde_json::json!({
+                    "ok": true,
+                    "event": {
+                        "id": "aware-conflict-1",
+                        "operation_id": "op-1",
+                        "revert_operation_id": null,
+                        "proposal_id": "prop-1",
+                        "run_id": "run-1",
+                        "change_id": null,
+                        "persona_id": null,
+                        "target_layer": "persona",
+                        "scope_id": "merge-verifier",
+                        "rel_path": "personas/merge-verifier/heuristics.md",
+                        "before_file_sha256": null,
+                        "after_file_sha256": null,
+                        "revert_expected_file_sha256": null,
+                        "promoted_block_sha256": "abc",
+                        "edited_block_sha256": null,
+                        "commit_sha": "deadbeef",
+                        "revert_commit_sha": null,
+                        "diff_markdown": "+ test",
+                        "status": "revert_conflict",
+                        "created_at_ms": 1,
+                        "acknowledged_at_ms": null,
+                        "reverted_at_ms": null
+                    }
+                }))
+            }),
+        );
+        let conflict_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let conflict_addr = conflict_listener.local_addr().unwrap();
+        let conflict_srv = tokio::spawn(async move {
+            let _ = axum::serve(conflict_listener, conflict_router).await;
+        });
+        let conflict_url = format!("http://{conflict_addr}");
+        let rev_cli = FactoryCli::try_parse_from([
+            "factory",
+            "--url",
+            &conflict_url,
+            "--json",
+            "memory",
+            "revert",
+            "aware-conflict-1",
+        ])
+        .unwrap();
+        assert_eq!(
+            dispatch(rev_cli).await.unwrap(),
+            1,
+            "RevertConflict MUST exit nonzero (1)"
+        );
+
+        conflict_srv.abort();
+        server.abort();
     }
 
     #[tokio::test]

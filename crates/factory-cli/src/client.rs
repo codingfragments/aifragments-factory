@@ -97,8 +97,8 @@ impl FactoryClient {
 
     async fn decode_text(resp: reqwest::Response) -> CliResult<String> {
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
         if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
             let message = serde_json::from_str::<ApiErrorEnvelope>(&body)
                 .ok()
                 .and_then(|e| e.error)
@@ -115,7 +115,18 @@ impl FactoryClient {
                 message,
             });
         }
-        Ok(body)
+        // P1 #6: Propagate body read failures on 2xx responses instead of writing an empty string!
+        Ok(resp.text().await?)
+    }
+
+    pub async fn probe_web_ui_available(&self) -> bool {
+        let Ok(url) = self.endpoint(&[]) else {
+            return false;
+        };
+        match self.http.head(url).send().await {
+            Ok(resp) => resp.status().is_success(),
+            Err(_) => false,
+        }
     }
 
     pub async fn health(&self) -> CliResult<HealthResponse> {
