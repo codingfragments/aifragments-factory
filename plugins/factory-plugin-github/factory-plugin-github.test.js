@@ -52,6 +52,27 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 				process.stdout.write(JSON.stringify([{ number: 42, title: 'BadDate', updated_at: 'not-a-date' }]));
 				process.exit(0);
 			}
+			if (mode === 'bad_feb30') {
+				process.stdout.write(JSON.stringify([{ number: 42, title: 'Feb30', updated_at: '2026-02-30T00:00:00Z' }]));
+				process.exit(0);
+			}
+			if (mode === 'tz_offsets') {
+				// 13:00+02:00 is 11:00Z (EARLIER than 12:00Z!) — canonical UTC comparison must pick 12:00Z!
+				process.stdout.write(JSON.stringify([
+					{ number: 20, title: 'UTC12', body: '', html_url: 'https://github.com/acme/api/issues/20', labels: [], state: 'open', updated_at: '2026-12-10T12:00:00Z' },
+					{ number: 21, title: 'Plus2', body: '', html_url: 'https://github.com/acme/api/issues/21', labels: [], state: 'open', updated_at: '2026-12-10T13:00:00+02:00' }
+				]));
+				process.exit(0);
+			}
+			if (mode === 'mutated_closed_a') {
+				// Issue #10 ('A') was closed between polls -> page shifted to [B (#11), C (#12), D (#13)]!
+				process.stdout.write(JSON.stringify([
+					{ number: 11, node_id: 'I_11', title: 'B', body: 'Body B', html_url: 'https://github.com/Acme/API/issues/11', labels: [{ name: 'factory-intake' }], milestone: { title: 'M2b' }, state: 'open', updated_at: '2026-12-10T10:00:00Z' },
+					{ number: 12, node_id: 'I_12', title: 'C', body: 'Body C', html_url: 'https://github.com/Acme/API/issues/12', labels: [{ name: 'factory-intake' }], milestone: { title: 'M2b' }, state: 'open', updated_at: '2026-12-10T10:00:00Z' },
+					{ number: 13, node_id: 'I_13', title: 'D', body: 'Body D', html_url: 'https://github.com/Acme/API/issues/13', labels: [{ name: 'factory-intake' }], milestone: { title: 'M2b' }, state: 'open', updated_at: '2026-12-10T10:00:00Z' }
+				]));
+				process.exit(0);
+			}
 
 			const since = field('since=');
 			const page = Number(field('page=') || '1');
@@ -206,10 +227,44 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 				'github:issue:acme/api#14'
 			]);
 			expect(JSON.parse(p3.result.next_cursor_json)).toEqual({
-				since: '2026-12-15T12:00:00Z',
+				since: '2026-12-15T12:00:00.000Z',
 				page: 1,
 				skip_in_page: 0
 			});
+
+			// 1b. Pass 3 P1 #1: Mutable upstream — issue #10 closed between polls (`[A,B,C,D]` -> `[B,C,D]`)!
+			//     Anchor mismatch (`list[1]` is #12 != anchor #11) triggers safe rescan so #12 ('C') is NEVER skipped!
+			const mut = invokePlugin(
+				{
+					jsonrpc: '2.0',
+					id: 31,
+					method: 'tracker.poll_issues',
+					params: {
+						cursor_json: p1.result.next_cursor_json,
+						limit: 10,
+						config: { repo: 'acme/api', labels: ['factory-intake'], milestone: 'M2b' }
+					}
+				},
+				fakeDir,
+				{ GH_MODE: 'mutated_closed_a' }
+			);
+			expect(mut.error).toBeUndefined();
+			expect(mut.result.issues.map((i) => i.external_id)).toContain('github:issue:acme/api#12');
+			expect(mut.result.issues.map((i) => i.external_id)).toContain('github:issue:acme/api#13');
+
+			// 1c. Pass 3 P1 #2: Timezone offset normalization picks chronologically greater UTC 12:00Z over 13:00+02:00 (11:00Z)!
+			const tz = invokePlugin(
+				{
+					jsonrpc: '2.0',
+					id: 32,
+					method: 'tracker.poll_issues',
+					params: { cursor_json: '', limit: 10, config: { repo: 'acme/api' } }
+				},
+				fakeDir,
+				{ GH_MODE: 'tz_offsets' }
+			);
+			expect(tz.error).toBeUndefined();
+			expect(JSON.parse(tz.result.next_cursor_json).since).toBe('2026-12-10T12:00:00.000Z');
 
 			// 2. 10 full pages of filtered PRs followed by an eligible issue on page 11 NEVER stalls!
 			const f1 = invokePlugin(
@@ -243,8 +298,8 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 			expect(f2.error).toBeUndefined();
 			expect(f2.result.issues.map((i) => i.external_id)).toEqual(['github:issue:acme/api#1001']);
 
-			// 3. Reject boolean numbers, string numbers, and non-ISO timestamps fail-closed!
-			for (const badMode of ['bad_bool', 'bad_str_num', 'bad_date']) {
+			// 3. Reject boolean numbers, string numbers, non-ISO timestamps, and invalid calendar dates (`2026-02-30`)!
+			for (const badMode of ['bad_bool', 'bad_str_num', 'bad_date', 'bad_feb30']) {
 				const bad = invokePlugin(
 					{
 						jsonrpc: '2.0',
@@ -340,9 +395,12 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 			expect(first.error).toBeUndefined();
 			expect(first.result.commented).toBe(true);
 
-			// 4. Reject empty `?`, empty `#`, credential, query, fragment, and >400-byte URLs!
+			// 4. Reject empty `?`, empty `#`, empty userinfo `@`, missing `//`, port 0, credential, query, fragment, and >400-byte URLs!
 			for (const bad of [
 				'https://tok@github.com/acme/api/pull/99',
+				'https://@github.com/acme/api/pull/99',
+				'https:github.com/acme/api/pull/99',
+				'https://github.com:0/acme/api/pull/99',
 				'https://github.com/acme/api/pull/99?',
 				'https://github.com/acme/api/pull/99#',
 				'https://github.com/acme/api/pull/99?token=abc',

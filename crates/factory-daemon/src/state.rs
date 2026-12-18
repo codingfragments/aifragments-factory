@@ -1598,20 +1598,33 @@ fn is_valid_plugin_id(id: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
 }
 
+/// Normalize trailing path separators WITHOUT resolving symlinks so Unix `lstat`
+/// (`symlink_metadata`) checks a trailing-slash symlink path itself rather than its target (Pass 3 P1 #3).
+fn strip_trailing_separators(path: &Path) -> PathBuf {
+    let raw = path.as_os_str().to_string_lossy();
+    let trimmed = raw.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        path.to_path_buf()
+    } else {
+        PathBuf::from(trimmed)
+    }
+}
+
 /// Scan a trusted plugin directory for `factory-plugin-<id>` entries while strictly rejecting
-/// symlinked discovery roots, symlinked plugin folders, symlinked executables, and any canonical
-/// path escaping `dir` (P0 #2 & Pass 2 P1 #2).
+/// symlinked discovery roots (even with trailing `/`), symlinked plugin folders, symlinked
+/// executables, and any canonical path escaping `dir` (P0 #2, Pass 2 P1 #2 & Pass 3 P1 #3).
 pub fn scan_trusted_tracker_plugins_dir(
     dir: &Path,
     out: &mut BTreeMap<String, Arc<dyn TrackerPlugin>>,
 ) {
-    let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
+    let normalized_dir = strip_trailing_separators(dir);
+    let Ok(dir_meta) = std::fs::symlink_metadata(&normalized_dir) else {
         return;
     };
     if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
         return;
     }
-    let Ok(canon_dir) = std::fs::canonicalize(dir) else {
+    let Ok(canon_dir) = std::fs::canonicalize(&normalized_dir) else {
         return;
     };
     let Ok(entries) = std::fs::read_dir(&canon_dir) else {

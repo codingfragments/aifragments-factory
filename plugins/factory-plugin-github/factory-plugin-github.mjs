@@ -24,7 +24,8 @@ const GH_REPO_RE = /^[A-Za-z0-9._-]{1,100}\/[A-Za-z0-9._-]{1,100}$/;
 const GH_ISSUE_KEY_RE = /^([A-Za-z0-9._-]{1,100}\/[A-Za-z0-9._-]{1,100})#([1-9][0-9]*)$/;
 const GH_ISSUE_URL_RE =
 	/^https:\/\/[^/\s]+\/([A-Za-z0-9._-]{1,100}\/[A-Za-z0-9._-]{1,100})\/issues\/([1-9][0-9]*)$/;
-const ISO_8601_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+const ISO_8601_PARTS_RE =
+	/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|([+-])(\d{2}):(\d{2}))$/;
 const MAX_URL_BYTES = 400;
 const FIXED_UPSTREAM_PER_PAGE = 100;
 const MAX_PAGES_PER_POLL = 10;
@@ -67,7 +68,7 @@ function validateGhRepo(repo) {
 function validateSafeHttpsUrl(rawUrl, field) {
 	if (
 		typeof rawUrl !== 'string' ||
-		rawUrl.length === 0 ||
+		!rawUrl.startsWith('https://') ||
 		Buffer.byteLength(rawUrl, 'utf8') > MAX_URL_BYTES ||
 		/[\x00-\x1f\x7f\s]/.test(rawUrl) ||
 		rawUrl.includes('?') ||
@@ -77,23 +78,81 @@ function validateSafeHttpsUrl(rawUrl, field) {
 			`${field} must be a valid credential-free https:// URL (<= ${MAX_URL_BYTES} bytes, no query/fragment)`
 		);
 	}
+	const rest = rawUrl.slice('https://'.length);
+	const slashIdx = rest.indexOf('/');
+	const authority = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
+	// Reject any userinfo (`@` including empty `https://@host`), empty host, or explicit port 0!
+	if (!authority || authority.includes('@')) {
+		throw new Error(`${field} must not contain userinfo or empty authority`);
+	}
+	const colonIdx = authority.lastIndexOf(':');
+	if (colonIdx !== -1 && !authority.endsWith(']')) {
+		const portStr = authority.slice(colonIdx + 1);
+		const portNum = Number(portStr);
+		if (!/^\d+$/.test(portStr) || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+			throw new Error(`${field} has invalid port '${portStr}'`);
+		}
+	}
 	let parsed;
 	try {
 		parsed = new URL(rawUrl);
 	} catch {
 		throw new Error(`${field} is not a valid URL`);
 	}
-	if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+	if (parsed.protocol !== 'https:' || parsed.username || parsed.password || !parsed.hostname) {
 		throw new Error(`${field} must be a credential-free https:// URL without query or fragment`);
 	}
 	return rawUrl;
 }
 
-function validateIsoTimestamp(raw, field) {
-	if (typeof raw !== 'string' || !ISO_8601_RE.test(raw) || Number.isNaN(Date.parse(raw))) {
+/**
+ * Strictly validate calendar components (rejecting e.g. `2026-02-30`) and normalize to canonical
+ * UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SS.sssZ`) so lexicographic watermark comparisons are always
+ * chronologically exact across timezone offsets and fractional seconds (Pass 3 P1 #2).
+ */
+function validateAndNormalizeIsoTimestamp(raw, field) {
+	if (typeof raw !== 'string') {
 		throw new Error(`${field} must be a valid ISO-8601 timestamp (got ${JSON.stringify(raw)})`);
 	}
-	return raw;
+	const m = raw.match(ISO_8601_PARTS_RE);
+	if (!m) {
+		throw new Error(`${field} must be a valid ISO-8601 timestamp (got ${JSON.stringify(raw)})`);
+	}
+	const year = Number(m[1]);
+	const month = Number(m[2]);
+	const day = Number(m[3]);
+	const hour = Number(m[4]);
+	const minute = Number(m[5]);
+	const second = Number(m[6]);
+	const fracStr = m[7] || '0';
+	const ms = Number(fracStr.slice(0, 3).padEnd(3, '0'));
+	if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+		throw new Error(`${field} contains out-of-range calendar/time component: ${raw}`);
+	}
+	// Verify exact calendar validity (catches Feb 29 on non-leap years, Feb 30, Apr 31, etc.)
+	const check = new Date(Date.UTC(year, month - 1, day, hour, minute, second, ms));
+	if (
+		check.getUTCFullYear() !== year ||
+		check.getUTCMonth() !== month - 1 ||
+		check.getUTCDate() !== day ||
+		check.getUTCHours() !== hour ||
+		check.getUTCMinutes() !== minute ||
+		check.getUTCSeconds() !== second
+	) {
+		throw new Error(`${field} is not a valid calendar date: ${raw}`);
+	}
+	let offsetMs = 0;
+	if (m[8] !== 'Z') {
+		const sign = m[9] === '+' ? 1 : -1;
+		const tzH = Number(m[10]);
+		const tzM = Number(m[11]);
+		if (tzH > 23 || tzM > 59) {
+			throw new Error(`${field} has invalid timezone offset: ${raw}`);
+		}
+		offsetMs = sign * (tzH * 60 + tzM) * 60 * 1000;
+	}
+	const utcMs = check.getTime() - offsetMs;
+	return new Date(utcMs).toISOString();
 }
 
 function mapLabelsToPriority(labelNames) {
@@ -133,20 +192,23 @@ function handleTrackerPollIssues(params) {
 			: 50;
 	const limit = Math.max(1, Math.min(200, Math.trunc(rawLimit)));
 
-	// Limit-independent resumable cursor:
-	// `{ since?: ISO, page: number >= 1, skip_in_page: number >= 0, max_seen_updated_at?: ISO }`
-	// Always fetches upstream at fixed `per_page = 100` (`sort=updated&direction=asc`) so changing
-	// caller `limit`, filtered pages, or equal-timestamp boundaries NEVER skip or stall!
+	// Limit-independent, mutation-safe resumable cursor:
+	// `{ since?: UTC-ISO, page: number >= 1, skip_in_page: number >= 0, anchor_number?: number, max_seen_updated_at?: UTC-ISO }`
+	// Always fetches upstream at fixed `per_page = 100` (`sort=updated&direction=asc`).
+	// When resuming mid-page (`skip_in_page > 0`), verifies `list[skip_in_page - 1].number === anchor_number`;
+	// if upstream shifted (e.g., an earlier issue was closed/removed), restarts safely from `idx = 0`
+	// (or from `since = max_seen_updated_at, page = 1` when `page > 1`) so ZERO issues are ever skipped!
 	let sinceIso = null;
 	let page = 1;
 	let skipInPage = 0;
+	let anchorNumber = null;
 	let maxSeenUpdatedAt = null;
 	if (typeof params?.cursor_json === 'string' && params.cursor_json.trim().length > 0) {
 		const parsedCursor = JSON.parse(params.cursor_json);
 		if (parsedCursor && typeof parsedCursor === 'object') {
 			const rawSince = parsedCursor.since ?? parsedCursor.last_updated_at ?? null;
 			if (rawSince !== null) {
-				sinceIso = validateIsoTimestamp(rawSince, 'cursor.since');
+				sinceIso = validateAndNormalizeIsoTimestamp(rawSince, 'cursor.since');
 			}
 			if (Number.isSafeInteger(parsedCursor.page) && parsedCursor.page >= 1) {
 				page = parsedCursor.page;
@@ -154,8 +216,11 @@ function handleTrackerPollIssues(params) {
 			if (Number.isSafeInteger(parsedCursor.skip_in_page) && parsedCursor.skip_in_page >= 0) {
 				skipInPage = parsedCursor.skip_in_page;
 			}
+			if (Number.isSafeInteger(parsedCursor.anchor_number) && parsedCursor.anchor_number > 0) {
+				anchorNumber = parsedCursor.anchor_number;
+			}
 			if (parsedCursor.max_seen_updated_at != null) {
-				maxSeenUpdatedAt = validateIsoTimestamp(
+				maxSeenUpdatedAt = validateAndNormalizeIsoTimestamp(
 					parsedCursor.max_seen_updated_at,
 					'cursor.max_seen_updated_at'
 				);
@@ -227,12 +292,31 @@ function handleTrackerPollIssues(params) {
 			throw new Error('gh api repos/:owner/:repo/issues returned non-array JSON');
 		}
 
+		// Pass 3 P1 #1: Verify mid-page boundary anchor before trusting `skipInPage`!
+		// If upstream items shifted/closed between polls, safely restart scan so ZERO issues are skipped!
+		if (skipInPage > 0) {
+			const boundaryMatches =
+				anchorNumber !== null &&
+				skipInPage <= list.length &&
+				list[skipInPage - 1]?.number === anchorNumber;
+			if (!boundaryMatches) {
+				skipInPage = 0;
+				anchorNumber = null;
+				if (page > 1) {
+					// Restart safely from watermark at page 1 on next iteration
+					sinceIso = maxSeenUpdatedAt || sinceIso;
+					page = 1;
+					continue;
+				}
+			}
+		}
+
 		for (let idx = skipInPage; idx < list.length; idx++) {
 			const item = list[idx];
 			if (!item || typeof item !== 'object' || Array.isArray(item)) {
 				throw new Error('gh api returned malformed non-object issue record');
 			}
-			// Validate strict JSON number & ISO-8601 timestamp BEFORE advancing watermark!
+			// Validate strict JSON number & calendar-valid UTC ISO-8601 timestamp BEFORE advancing watermark!
 			if (
 				typeof item.number !== 'number' ||
 				!Number.isSafeInteger(item.number) ||
@@ -242,7 +326,10 @@ function handleTrackerPollIssues(params) {
 					`gh api returned invalid issue number: ${JSON.stringify(item.number)}`
 				);
 			}
-			const updatedAt = validateIsoTimestamp(item.updated_at, `issue #${item.number}.updated_at`);
+			const updatedAt = validateAndNormalizeIsoTimestamp(
+				item.updated_at,
+				`issue #${item.number}.updated_at`
+			);
 
 			// GitHub REST `/issues` includes PR objects; track watermark and skip PR items
 			if (item.pull_request) {
@@ -259,8 +346,9 @@ function handleTrackerPollIssues(params) {
 			}
 
 			if (issues.length >= limit) {
-				// Exact unconsumed position preserved for next poll (limit-independent!)
+				// Exact unconsumed position + boundary anchor preserved for mutation-safe resume!
 				skipInPage = idx;
+				anchorNumber = idx > 0 ? list[idx - 1].number : null;
 				hitLimitMidPage = true;
 				break;
 			}
@@ -317,6 +405,7 @@ function handleTrackerPollIssues(params) {
 			break;
 		}
 		skipInPage = 0;
+		anchorNumber = null;
 		if (list.length < FIXED_UPSTREAM_PER_PAGE) {
 			reachedEndOfStream = true;
 			break;
@@ -330,12 +419,13 @@ function handleTrackerPollIssues(params) {
 			? { since: maxSeenUpdatedAt, page: 1, skip_in_page: 0 }
 			: {};
 	} else {
-		// Resumable mid-stream continuation (preserves exact `since`, `page`, `skip_in_page`, and
-		// `max_seen_updated_at` whether stopped by `limit` OR by `MAX_PAGES_PER_POLL` filtered pages!)
+		// Resumable mid-stream continuation (preserves exact `since`, `page`, `skip_in_page`,
+		// `anchor_number`, and `max_seen_updated_at` cleanly!)
 		nextCursorObj = {
 			since: sinceIso,
 			page,
 			skip_in_page: skipInPage,
+			anchor_number: anchorNumber,
 			max_seen_updated_at: maxSeenUpdatedAt
 		};
 	}

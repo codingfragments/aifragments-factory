@@ -183,7 +183,7 @@ async fn rfc006_phase4_security_concurrency_dry_run_and_trusted_discovery() {
     assert!(!discovered.contains_key("escaped-dir"));
     assert!(!discovered.contains_key("escaped-file"));
 
-    // Pass 2 P1 #2: A symlinked discovery root itself MUST also be rejected!
+    // Pass 2 P1 #2 & Pass 3 P1 #3: A symlinked discovery root (bare OR with trailing `/`) MUST be rejected!
     #[cfg(unix)]
     {
         let symlinked_root = base.join("symlinked-plugins-root");
@@ -194,6 +194,15 @@ async fn rfc006_phase4_security_concurrency_dry_run_and_trusted_discovery() {
             &mut from_symlink_root,
         );
         assert!(from_symlink_root.is_empty());
+
+        let symlinked_root_with_slash =
+            std::path::PathBuf::from(format!("{}/", symlinked_root.display()));
+        let mut from_slash_root = BTreeMap::new();
+        factory_daemon::state::scan_trusted_tracker_plugins_dir(
+            &symlinked_root_with_slash,
+            &mut from_slash_root,
+        );
+        assert!(from_slash_root.is_empty());
     }
 
     let store = FactoryStore::open_in_memory().unwrap();
