@@ -546,7 +546,7 @@ async fn post_launch_stage(
         trust_project_pi: effective_trust,
     };
 
-    let spawn_result: ApiResult<MuxHandle> = async {
+    let prep_result: ApiResult<(String, SpawnSpec)> = async {
         let prepared = state
             .harness
             .prepare_env(state.transport.as_ref(), &launch_cfg, "")
@@ -563,23 +563,12 @@ async fn post_launch_stage(
             .mux
             .ensure_session(&session_label, &workspace.active_cwd)
             .await?;
-        // P0 #1: Persist `spawn_started_at_ms` BEFORE invoking `mux.spawn_block`!
-        {
-            let store = state
-                .store
-                .lock()
-                .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-            store.mark_harness_spawn_started_atomic(
-                &attempt_id,
-                chrono::Utc::now().timestamp_millis(),
-            )?;
-        }
-        Ok(state.mux.spawn_block(&rex_session_id, spawn_spec).await?)
+        Ok((rex_session_id, spawn_spec))
     }
     .await;
 
-    let mux_handle = match spawn_result {
-        Ok(handle) => handle,
+    let (rex_session_id, spawn_spec) = match prep_result {
+        Ok(pair) => pair,
         Err(err) => {
             let fail_ts = chrono::Utc::now().timestamp_millis();
             if let Ok(store) = state.store.lock() {
@@ -597,6 +586,45 @@ async fn post_launch_stage(
         }
     };
 
+    // P0 #1: Persist `spawn_started_at_ms` immediately BEFORE invoking `mux.spawn_block`.
+    // Any error from `spawn_block` (e.g. Rex `InvalidJson` after creating a live block) MUST
+    // quarantine Attempt + Run as `NeedsIntervention` while RETAINING `admitted_at_ms`!
+    {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        if let Err(err) = store
+            .mark_harness_spawn_started_atomic(&attempt_id, chrono::Utc::now().timestamp_millis())
+        {
+            let _ = store.cleanup_manual_launch_atomic(
+                &req_record.id,
+                &run_id,
+                &attempt_id,
+                StageAttemptStatus::Failed,
+                RunStatus::Failed,
+                RequirementStatus::Archived,
+                chrono::Utc::now().timestamp_millis(),
+            );
+            return Err(err.into());
+        }
+    }
+
+    let mux_handle = match state.mux.spawn_block(&rex_session_id, spawn_spec).await {
+        Ok(handle) => handle,
+        Err(err) => {
+            if let Ok(store) = state.store.lock() {
+                let _ = store.quarantine_post_spawn_failure_atomic(
+                    &run_id,
+                    &attempt_id,
+                    None,
+                    chrono::Utc::now().timestamp_millis(),
+                );
+            }
+            return Err(err.into());
+        }
+    };
+
     let started_ts = chrono::Utc::now().timestamp_millis();
     let finalize_res = {
         let store = state
@@ -610,9 +638,9 @@ async fn post_launch_stage(
         // P0 #1: Never release `admitted_at_ms` after a live mux handle was spawned!
         let _ = state.mux.kill_block(&mux_handle).await;
         if let Ok(store) = state.store.lock() {
-            let _ = store.update_run_status(
+            let _ = store.quarantine_post_spawn_failure_atomic(
                 &run_id,
-                RunStatus::NeedsIntervention,
+                &attempt_id,
                 None,
                 chrono::Utc::now().timestamp_millis(),
             );

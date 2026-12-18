@@ -618,7 +618,7 @@ impl FactoryStore {
                AND stage_kind = 'harness'
                AND (
                  status IN ('running', 'waiting_for_human', 'paused_for_takeover')
-                 OR (status IN ('queued', 'needs_intervention') AND admitted_at_ms IS NOT NULL)
+                 OR (status IN ('queued', 'needs_intervention') AND admitted_at_ms IS NOT NULL AND mux_handle_json IS NULL)
                )
                AND (?2 IS NULL OR id != ?2)",
             params![node_id, exclude_attempt_id],
@@ -1047,18 +1047,27 @@ impl FactoryStore {
     }
 
     /// Atomically quarantine BOTH the Run AND its Change (when Change-scoped) as
-    /// `NeedsIntervention` on a post-spawn `finalize_stage_launch` failure WITHOUT releasing
-    /// `admitted_at_ms` so neither reconciliation nor startup recovery can ever overwrite the
+    /// Atomically quarantine Attempt, Run, AND Change (when Change-scoped) as `NeedsIntervention`
+    /// on an ambiguous `spawn_block` or post-spawn `finalize_stage_launch` failure WITHOUT
+    /// releasing `admitted_at_ms` so neither reconciliation nor startup recovery can ever overwrite
     /// quarantine or double-spawn a duplicate harness session (P0 #1).
     pub fn quarantine_post_spawn_failure_atomic(
         &self,
         run_id: &str,
+        attempt_id: &str,
         change_id: Option<&str>,
         now_ms: i64,
     ) -> StoreResult<()> {
+        let att_ni = encode_enum(&StageAttemptStatus::NeedsIntervention)?;
         let run_ni = encode_enum(&RunStatus::NeedsIntervention)?;
         let ch_ni = encode_enum(&ChangeStatus::NeedsIntervention)?;
         self.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE stage_attempts
+                 SET status = ?1, ended_at_ms = COALESCE(ended_at_ms, ?2)
+                 WHERE id = ?3 AND run_id = ?4",
+                params![att_ni, now_ms, attempt_id, run_id],
+            )?;
             tx.execute(
                 "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
                 params![run_ni, now_ms, run_id],
@@ -3218,9 +3227,14 @@ impl FactoryStore {
         let running_att = encode_enum(&StageAttemptStatus::Running)?;
         let running_run = encode_enum(&RunStatus::Running)?;
         self.with_write_tx(|tx| {
+            // P1: Clear pre-spawn reservation markers once `mux_handle_json` & `Running` status
+            // are durably committed, so a subsequent confirmed `Exited`/`Missing` escalation to
+            // `NeedsIntervention` immediately frees the Node capacity slot!
             let affected = tx.execute(
                 "UPDATE stage_attempts
                  SET mux_handle_json = ?1,
+                     admitted_at_ms = NULL,
+                     spawn_started_at_ms = NULL,
                      status = CASE WHEN status = 'queued' THEN ?2 ELSE status END
                  WHERE id = ?3 AND run_id = ?4",
                 params![mux_json, running_att, attempt_id, run_id],

@@ -1403,7 +1403,7 @@ stages:
             1
         );
         // Simulate post-spawn `finalize_stage_launch` failure quarantine!
-        s.quarantine_post_spawn_failure_atomic("run-fifo", Some("ch-c"), 40)
+        s.quarantine_post_spawn_failure_atomic("run-fifo", "att-c", Some("ch-c"), 40)
             .unwrap();
         // `commit_change_loop_fanout_atomic` MUST authoritatively reject overwriting the quarantined Run!
         let plan_fifo = s
@@ -2283,4 +2283,548 @@ stages:
                 .any(|e| e.mem_key == "control/pending_action/schedule_loop")
         );
     }
+}
+
+#[tokio::test]
+async fn phase3_pass6_ambiguous_mux_invalid_json_quarantines_change_and_confirmed_exit_frees_slot()
+{
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use factory_mux::{BlockStatus, MultiplexerAdapter, MuxError, MuxHealth, MuxResult};
+
+    struct AmbiguousInvalidJsonMux {
+        spawn_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl MultiplexerAdapter for AmbiguousInvalidJsonMux {
+        fn kind(&self) -> MuxKind {
+            MuxKind::Rex
+        }
+        async fn check_available(&self) -> MuxResult<MuxHealth> {
+            Ok(MuxHealth {
+                kind: MuxKind::Rex,
+                available: true,
+                version: Some("mock".into()),
+                message: None,
+            })
+        }
+        async fn ensure_session(&self, label: &str, _cwd: &str) -> MuxResult<String> {
+            Ok(format!("sess-{label}"))
+        }
+        async fn spawn_block(&self, _session_id: &str, _spec: SpawnSpec) -> MuxResult<MuxHandle> {
+            // Simulate `rex window new` succeeding in creating a live block, then returning corrupt JSON!
+            self.spawn_calls.fetch_add(1, Ordering::SeqCst);
+            Err(MuxError::InvalidJson {
+                command: "rex window new".into(),
+                message: "truncated stdout after window creation".into(),
+            })
+        }
+        async fn block_status(&self, _handle: &MuxHandle) -> MuxResult<BlockStatus> {
+            Ok(BlockStatus::Running)
+        }
+        async fn capture(
+            &self,
+            _handle: &MuxHandle,
+            _format: CaptureFormat,
+            _trim: bool,
+        ) -> MuxResult<String> {
+            Ok(String::new())
+        }
+        async fn send_input(
+            &self,
+            _handle: &MuxHandle,
+            _text: &str,
+            _submit: bool,
+        ) -> MuxResult<()> {
+            Ok(())
+        }
+        async fn send_key(&self, _handle: &MuxHandle, _key: &str) -> MuxResult<()> {
+            Ok(())
+        }
+        async fn kill_block(&self, _handle: &MuxHandle) -> MuxResult<()> {
+            Ok(())
+        }
+        async fn kill_session(&self, _session_id: &str) -> MuxResult<()> {
+            Ok(())
+        }
+        async fn focus_client(
+            &self,
+            _client_id: Option<&str>,
+            _handle: &MuxHandle,
+        ) -> MuxResult<FocusOutcome> {
+            Ok(FocusOutcome::ManualHint {
+                reason: "mock".into(),
+                cli_command: "rex attach".into(),
+            })
+        }
+    }
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "factory-phase3-p6-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let work_repo = base_dir.join("repo-api");
+    let mem_dir = base_dir.join("mem");
+    std::fs::create_dir_all(&work_repo).unwrap();
+    std::fs::create_dir_all(&mem_dir).unwrap();
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.email", "test@factory.local"][..],
+        &["config", "user.name", "Factory Test"][..],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&work_repo)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    std::fs::write(work_repo.join("README.md"), "# api\n").unwrap();
+    for args in [&["add", "."][..], &["commit", "-m", "init"][..]] {
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&work_repo)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    let store = Mutex::new(FactoryStore::open_in_memory().unwrap());
+    let ws = RequirementWorkspace::new(
+        base_dir.to_string_lossy(),
+        vec![RepoWorktree {
+            repo_id: "repo-p6".into(),
+            slug: "api".into(),
+            path: work_repo.to_string_lossy().into_owned(),
+            branch: "factory/p6".into(),
+            base_ref: "main".into(),
+        }],
+    )
+    .unwrap();
+
+    const P6_WF: &str = r#"version: 2
+id: p6-fault-v2
+name: P6 Fault Injection
+workflow_family: bmad-agile
+entry: execute_changes
+delivery:
+  branch_strategy: rebase_on_main
+  merge_mode: squash
+stages:
+  - id: execute_changes
+    label: "Execute Changes"
+    kind: change_loop
+    board_column: implement
+    execution: dependency_dag
+    max_concurrent_changes: 1
+    stages:
+      - id: implement
+        label: "Implement"
+        kind: harness
+        board_column: implement
+        persona: careful-implementer
+        max_retries: 1
+        transitions:
+          pass: $change_done
+    transitions:
+      all_merged: $completed
+"#;
+
+    {
+        let s = store.lock().unwrap();
+        s.upsert_node(&Node {
+            id: NodeId::local(),
+            label: "local".into(),
+            transport_kind: TransportKind::Local,
+            mux_kind: MuxKind::Rex,
+            ssh_host: None,
+            work_root: base_dir.to_string_lossy().into_owned(),
+            projects_root: None,
+            max_concurrent_stages: Some(1),
+            health: NodeHealth {
+                status: NodeStatus::Online,
+                message: None,
+                git_available: true,
+                mux_available: true,
+                harness_available: true,
+                checked_at_ms: 1,
+            },
+        })
+        .unwrap();
+        s.upsert_persona(&ResolvedPersona {
+            id: "careful-implementer".into(),
+            name: "careful-implementer".into(),
+            role: "role".into(),
+            system_instructions: "inst".into(),
+            models: vec![ModelSpec {
+                provider: "openai".into(),
+                id: "gpt-6.3-astra".into(),
+                thinking: ThinkingLevel::Low,
+            }],
+            max_transient_errors_before_failover: 2,
+            stage_budget_cap_usd: None,
+            skills: vec![],
+            extensions: vec![],
+            mcp_allowlist: McpAllowlist::default(),
+        })
+        .unwrap();
+        s.create_project_with_repositories(
+            &Project {
+                id: "proj-p6".into(),
+                slug: "p6".into(),
+                name: "P6".into(),
+                workflow_id: "p6-fault-v2".into(),
+                memory_root: mem_dir.to_string_lossy().into_owned(),
+                trust_project_pi: false,
+                trust_project_workflows: false,
+                strict_arch_blocking: false,
+                created_at_ms: 1,
+            },
+            &[Repository {
+                id: "repo-p6".into(),
+                project_id: "proj-p6".into(),
+                slug: "api".into(),
+                local_path: work_repo.to_string_lossy().into_owned(),
+                git_url: None,
+                rel_path: None,
+                default_branch: "main".into(),
+                arch_role: "backend".into(),
+                in_repo_memory_paths: vec![],
+            }],
+        )
+        .unwrap();
+        s.upsert_requirement(&Requirement {
+            id: "req-p6".into(),
+            project_id: "proj-p6".into(),
+            slug: "req-p6".into(),
+            title: "P6 Fault".into(),
+            description: "desc".into(),
+            target_repo_ids: vec!["repo-p6".into()],
+            workflow_family: "bmad-agile".into(),
+            status: RequirementStatus::Active,
+            external_ref: None,
+            priority: RequirementPriority::Normal,
+            labels: vec![],
+            preferred_workflow_id: None,
+            external_metadata_json: None,
+            created_at_ms: 1,
+        })
+        .unwrap();
+        s.upsert_run(&Run {
+            id: "run-p6".into(),
+            requirement_id: "req-p6".into(),
+            workflow_id: "p6-fault-v2".into(),
+            workflow_yaml: P6_WF.into(),
+            status: RunStatus::Running,
+            current_stage: "execute_changes".into(),
+            workspace: ws.clone(),
+            workspace_materialized: true,
+            pr_set: vec![],
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        })
+        .unwrap();
+        s.upsert_plan(&Plan {
+            id: "plan-p6".into(),
+            run_id: "run-p6".into(),
+            version: 1,
+            implicit: false,
+            status: PlanStatus::Active,
+            summary: "P6".into(),
+            plan_yaml: "plan_version: 1\nsummary: p6\nchanges:\n  - id: ch-p6\n    title: Ch P6\n    target_repos: [api]\n".into(),
+            delivery_override_json: None,
+            created_at_ms: 1,
+            approved_at_ms: Some(1),
+        })
+        .unwrap();
+        s.upsert_change(&Change {
+            id: "ch-p6".into(),
+            run_id: "run-p6".into(),
+            plan_id: "plan-p6".into(),
+            slug: "ch-p6".into(),
+            title: "Ch P6".into(),
+            target_repos: vec!["repo-p6".into()],
+            depends_on: vec![],
+            acceptance_criteria: vec![],
+            workspace: ws.clone(),
+            branch_strategy: BranchStrategy::RebaseOnMain,
+            status: ChangeStatus::Queued,
+            current_stage: Some("implement".into()),
+            review_cycle_count: 0,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            merged_at_ms: None,
+        })
+        .unwrap();
+        s.upsert_stage_attempt(&StageAttempt {
+            id: "att-p6".into(),
+            run_id: "run-p6".into(),
+            change_id: Some("ch-p6".into()),
+            stage_id: "implement".into(),
+            stage_kind: StageKind::Harness,
+            board_column: SemanticBoardColumn::Implement,
+            stage_label: Some("Implement".into()),
+            attempt_no: 1,
+            parent_attempt_id: None,
+            transition_reason: None,
+            node_id: Some(NodeId::local()),
+            persona_id: Some("careful-implementer".into()),
+            mux_handle: None,
+            last_event_offset: 0,
+            status: StageAttemptStatus::Queued,
+            verdict: None,
+            outcome_transition: None,
+            started_at_ms: 10,
+            ended_at_ms: None,
+        })
+        .unwrap();
+    }
+
+    let spawn_calls = Arc::new(AtomicUsize::new(0));
+    let transport: Arc<dyn factory_transport::NodeTransport> =
+        Arc::new(factory_transport::LocalTransport::new(NodeId::local()));
+    let mux: Arc<dyn MultiplexerAdapter> = Arc::new(AmbiguousInvalidJsonMux {
+        spawn_calls: spawn_calls.clone(),
+    });
+    let harness = Arc::new(factory_harness::PiHarnessAdapter::new());
+    let engine = FactoryEngine::new(transport, mux, harness, base_dir.clone(), None);
+
+    // 1. P0: Ambiguous `MuxError::InvalidJson` after crossing `spawn_block` MUST quarantine
+    //    Attempt + Run + Change as `NeedsIntervention` while RETAINING Node occupancy (zero retry)!
+    let res = engine
+        .launch_queued_v2_attempt(&store, "run-p6", "att-p6")
+        .await;
+    let err = res.expect_err("expected InvalidJson mux error");
+    assert_eq!(
+        spawn_calls.load(Ordering::SeqCst),
+        1,
+        "spawn_block was not reached; got error: {err:?}"
+    );
+    {
+        let s = store.lock().unwrap();
+        let att = s
+            .list_stage_attempts(Some("run-p6"))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == "att-p6")
+            .unwrap();
+        assert_eq!(att.status, StageAttemptStatus::NeedsIntervention);
+        let run = s
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == "run-p6")
+            .unwrap();
+        assert_eq!(run.status, RunStatus::NeedsIntervention);
+        let ch = s
+            .list_changes(Some("run-p6"), None)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == "ch-p6")
+            .unwrap();
+        assert_eq!(ch.status, ChangeStatus::NeedsIntervention);
+        // Occupied Node slot MUST remain 1 AND survive startup `clear_stale_harness_admissions()`!
+        assert_eq!(
+            s.count_active_harness_attempts_on_node(NodeId::local().as_str(), None)
+                .unwrap(),
+            1
+        );
+        assert_eq!(s.clear_stale_harness_admissions().unwrap(), 0);
+        assert_eq!(
+            s.count_active_harness_attempts_on_node(NodeId::local().as_str(), None)
+                .unwrap(),
+            1
+        );
+        assert!(
+            !s.list_eligible_queued_harness_attempts_fifo()
+                .unwrap()
+                .iter()
+                .any(|a| a.id == "att-p6")
+        );
+    }
+
+    // 2. P1: Confirmed exited/missing harness (after `finalize_stage_launch` succeeded!) MUST
+    //    immediately release Node capacity under `max_concurrent_stages = 1` so unrelated Run B admits!
+    let store2 = Mutex::new(FactoryStore::open_in_memory().unwrap());
+    {
+        let s = store2.lock().unwrap();
+        s.upsert_node(&Node {
+            id: NodeId::local(),
+            label: "local".into(),
+            transport_kind: TransportKind::Local,
+            mux_kind: MuxKind::Rex,
+            ssh_host: None,
+            work_root: base_dir.to_string_lossy().into_owned(),
+            projects_root: None,
+            max_concurrent_stages: Some(1),
+            health: NodeHealth {
+                status: NodeStatus::Online,
+                message: None,
+                git_available: true,
+                mux_available: true,
+                harness_available: true,
+                checked_at_ms: 1,
+            },
+        })
+        .unwrap();
+        s.upsert_persona(&ResolvedPersona {
+            id: "careful-implementer".into(),
+            name: "careful-implementer".into(),
+            role: "role".into(),
+            system_instructions: "inst".into(),
+            models: vec![ModelSpec {
+                provider: "openai".into(),
+                id: "gpt-6.3-astra".into(),
+                thinking: ThinkingLevel::Low,
+            }],
+            max_transient_errors_before_failover: 2,
+            stage_budget_cap_usd: None,
+            skills: vec![],
+            extensions: vec!["factory-bridge.ts".into()],
+            mcp_allowlist: McpAllowlist::default(),
+        })
+        .unwrap();
+        s.create_project_with_repositories(
+            &Project {
+                id: "proj-exit".into(),
+                slug: "exit".into(),
+                name: "Exit".into(),
+                workflow_id: "p6-fault-v2".into(),
+                memory_root: mem_dir.to_string_lossy().into_owned(),
+                trust_project_pi: false,
+                trust_project_workflows: false,
+                strict_arch_blocking: false,
+                created_at_ms: 1,
+            },
+            &[Repository {
+                id: "repo-exit".into(),
+                project_id: "proj-exit".into(),
+                slug: "api".into(),
+                local_path: work_repo.to_string_lossy().into_owned(),
+                git_url: None,
+                rel_path: None,
+                default_branch: "main".into(),
+                arch_role: "backend".into(),
+                in_repo_memory_paths: vec![],
+            }],
+        )
+        .unwrap();
+        for (req_id, run_id, att_id, started) in [
+            ("req-ex-1", "run-ex-1", "att-ex-1", 10i64),
+            ("req-ex-2", "run-ex-2", "att-ex-2", 20i64),
+        ] {
+            s.upsert_requirement(&Requirement {
+                id: req_id.into(),
+                project_id: "proj-exit".into(),
+                slug: req_id.into(),
+                title: req_id.into(),
+                description: "desc".into(),
+                target_repo_ids: vec!["repo-exit".into()],
+                workflow_family: "bmad-agile".into(),
+                status: RequirementStatus::Active,
+                external_ref: None,
+                priority: RequirementPriority::Normal,
+                labels: vec![],
+                preferred_workflow_id: None,
+                external_metadata_json: None,
+                created_at_ms: started,
+            })
+            .unwrap();
+            s.upsert_run(&Run {
+                id: run_id.into(),
+                requirement_id: req_id.into(),
+                workflow_id: "p6-fault-v2".into(),
+                workflow_yaml: P6_WF.into(),
+                status: RunStatus::Queued,
+                current_stage: "implement".into(),
+                workspace: ws.clone(),
+                workspace_materialized: true,
+                pr_set: vec![],
+                created_at_ms: started,
+                updated_at_ms: started,
+            })
+            .unwrap();
+            s.upsert_stage_attempt(&StageAttempt {
+                id: att_id.into(),
+                run_id: run_id.into(),
+                change_id: None,
+                stage_id: "implement".into(),
+                stage_kind: StageKind::Harness,
+                board_column: SemanticBoardColumn::Implement,
+                stage_label: Some("Implement".into()),
+                attempt_no: 1,
+                parent_attempt_id: None,
+                transition_reason: None,
+                node_id: Some(NodeId::local()),
+                persona_id: Some("careful-implementer".into()),
+                mux_handle: None,
+                last_event_offset: 0,
+                status: StageAttemptStatus::Queued,
+                verdict: None,
+                outcome_transition: None,
+                started_at_ms: started,
+                ended_at_ms: None,
+            })
+            .unwrap();
+        }
+    }
+    assert_eq!(
+        StageAdmissionController::admit_or_park(&store2, "run-ex-1", "att-ex-1", 30).unwrap(),
+        AdmissionDecision::Admitted
+    );
+    {
+        let s = store2.lock().unwrap();
+        // Finalize launch (clears `admitted_at_ms`, attaches `mux_handle`, sets `Running`)!
+        s.finalize_stage_launch(
+            "run-ex-1",
+            "att-ex-1",
+            &MuxHandle {
+                node_id: NodeId::local(),
+                mux_kind: MuxKind::Rex,
+                session_id: "sess-ex".into(),
+                window_id: "win-ex".into(),
+                block_id: "blk-ex".into(),
+                session_label: "ex".into(),
+            },
+            31,
+        )
+        .unwrap();
+        assert_eq!(
+            s.count_active_harness_attempts_on_node(NodeId::local().as_str(), None)
+                .unwrap(),
+            1
+        );
+        // Simulate watcher `mark_unexpected_exit` after Rex confirms `BlockStatus::Exited`!
+        let mut att1 = s
+            .list_stage_attempts(Some("run-ex-1"))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == "att-ex-1")
+            .unwrap();
+        att1.status = StageAttemptStatus::NeedsIntervention;
+        att1.ended_at_ms = Some(35);
+        s.upsert_stage_attempt(&att1).unwrap();
+        s.update_run_status("run-ex-1", RunStatus::NeedsIntervention, None, 35)
+            .unwrap();
+        // Confirmed-exited harness MUST NOT leak its Node slot!
+        assert_eq!(
+            s.count_active_harness_attempts_on_node(NodeId::local().as_str(), None)
+                .unwrap(),
+            0
+        );
+    }
+    // Unrelated Run 2 MUST be admitted immediately under `max_concurrent_stages = 1`!
+    assert_eq!(
+        StageAdmissionController::admit_or_park(&store2, "run-ex-2", "att-ex-2", 40).unwrap(),
+        AdmissionDecision::Admitted
+    );
+
+    let _ = std::fs::remove_dir_all(&base_dir);
 }

@@ -954,7 +954,7 @@ impl FactoryEngine {
             }
         }
 
-        let pre_spawn_res: EngineResult<(MuxHandle, String)> = async {
+        let pre_spawn_res: EngineResult<(String, SpawnSpec, String)> = async {
             let (all_docs, fts_hits) = with_store(store, |s| {
             let all_docs = s.list_memory_docs()?;
             let combined_query_text = format!("{} {}", requirement.title, requirement.description);
@@ -1276,31 +1276,52 @@ impl FactoryEngine {
             .mux
             .ensure_session(&session_label, &active_workspace.active_cwd)
             .await?;
-        // P0 #1: Persist `spawn_started_at_ms` BEFORE invoking `mux.spawn_block` so a crash
-        // between spawn and `finalize_stage_launch` is quarantined fail-closed on restart!
-        with_store(store, |s| {
-            s.mark_harness_spawn_started_atomic(
-                &attempt.id,
-                chrono::Utc::now().timestamp_millis(),
-            )?;
-            Ok(())
-        })?;
-        let mux_handle = self.mux.spawn_block(&mux_session, spawn_spec).await?;
-        Ok((mux_handle, published.bundle_hash))
+        Ok((mux_session, spawn_spec, published.bundle_hash))
         }
         .await;
 
-        // P0 #1: Release `admitted_at_ms` STRICTLY on pre-spawn failure (BEFORE any live mux
-        // handle exists!). Once `spawn_block` returns `Ok(mux_handle)`, NEVER release the
-        // reservation back to the ordinary dispatch queue!
-        let (mux_handle, bundle_hash) = match pre_spawn_res {
-            Ok(pair) => pair,
+        // P0 #1: Release `admitted_at_ms` STRICTLY on pre-spawn preparation errors (BEFORE
+        // `mark_harness_spawn_started_atomic` / `mux.spawn_block` is ever entered!).
+        let (mux_session, spawn_spec, bundle_hash) = match pre_spawn_res {
+            Ok(triple) => triple,
             Err(err) => {
                 let _ = crate::admission::StageAdmissionController::release_reservation(
                     store,
                     &attempt.id,
                 );
                 return Err(err);
+            }
+        };
+
+        // P0 #1: Persist `spawn_started_at_ms` immediately BEFORE invoking `mux.spawn_block`.
+        // Once we cross this boundary, ANY error from `spawn_block` (e.g. Rex `InvalidJson`
+        // after `rex window new` already created a live block!) MUST fail closed by quarantining
+        // Attempt + Run + Change as `NeedsIntervention` while RETAINING `admitted_at_ms`!
+        if let Err(err) = with_store(store, |s| {
+            s.mark_harness_spawn_started_atomic(
+                &attempt.id,
+                chrono::Utc::now().timestamp_millis(),
+            )?;
+            Ok(())
+        }) {
+            let _ =
+                crate::admission::StageAdmissionController::release_reservation(store, &attempt.id);
+            return Err(err);
+        }
+
+        let mux_handle = match self.mux.spawn_block(&mux_session, spawn_spec).await {
+            Ok(handle) => handle,
+            Err(err) => {
+                let _ = with_store(store, |s| {
+                    let _ = s.quarantine_post_spawn_failure_atomic(
+                        &run.id,
+                        &attempt.id,
+                        attempt.change_id.as_deref(),
+                        chrono::Utc::now().timestamp_millis(),
+                    );
+                    Ok(())
+                });
+                return Err(err.into());
             }
         };
 
@@ -1322,14 +1343,13 @@ impl FactoryEngine {
             Ok(finalized) => Ok((finalized, bundle_hash)),
             Err(err) => {
                 // P0 #1: Post-spawn DB persistence failed AFTER a live mux handle was created!
-                // Best-effort terminate the orphaned block AND fail closed by quarantining BOTH
-                // the Run AND its Change (`NeedsIntervention`) WITHOUT releasing `admitted_at_ms`
-                // so neither reconciliation nor startup recovery can ever overwrite quarantine or
-                // double-spawn a duplicate live harness session!
+                // Best-effort terminate the orphaned block AND fail closed by quarantining
+                // Attempt + Run + Change (`NeedsIntervention`) WITHOUT releasing `admitted_at_ms`!
                 let _ = self.mux.kill_block(&mux_handle).await;
                 let _ = with_store(store, |s| {
                     let _ = s.quarantine_post_spawn_failure_atomic(
                         &run.id,
+                        &attempt.id,
                         attempt.change_id.as_deref(),
                         chrono::Utc::now().timestamp_millis(),
                     );
