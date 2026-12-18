@@ -86,12 +86,25 @@ function validateSafeHttpsUrl(rawUrl, field) {
 		throw new Error(`${field} must not contain userinfo or empty authority`);
 	}
 	const colonIdx = authority.lastIndexOf(':');
+	let host = authority;
 	if (colonIdx !== -1 && !authority.endsWith(']')) {
+		host = authority.slice(0, colonIdx);
 		const portStr = authority.slice(colonIdx + 1);
 		const portNum = Number(portStr);
 		if (!/^\d+$/.test(portStr) || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
 			throw new Error(`${field} has invalid port '${portStr}'`);
 		}
+	}
+	// Exact parity with Rust `is_valid_credential_free_http_url` hostname label validation:
+	// ASCII alphanumeric + hyphen labels (1..=63 chars), no leading/trailing hyphen, no trailing dot or `..`
+	if (
+		!host ||
+		host.startsWith('.') ||
+		host.endsWith('.') ||
+		host.includes('..') ||
+		!host.split('.').every((lbl) => /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(lbl))
+	) {
+		throw new Error(`${field} has invalid hostname '${host}'`);
 	}
 	let parsed;
 	try {
@@ -192,44 +205,42 @@ function handleTrackerPollIssues(params) {
 			: 50;
 	const limit = Math.max(1, Math.min(200, Math.trunc(rawLimit)));
 
-	// Limit-independent, mutation-safe resumable cursor:
-	// `{ since?: UTC-ISO, page: number >= 1, skip_in_page: number >= 0, anchor_number?: number, max_seen_updated_at?: UTC-ISO }`
-	// Always fetches upstream at fixed `per_page = 100` (`sort=updated&direction=asc`).
-	// When resuming mid-page (`skip_in_page > 0`), verifies `list[skip_in_page - 1].number === anchor_number`;
-	// if upstream shifted (e.g., an earlier issue was closed/removed), restarts safely from `idx = 0`
-	// (or from `since = max_seen_updated_at, page = 1` when `page > 1`) so ZERO issues are ever skipped!
-	let sinceIso = null;
-	let page = 1;
-	let skipInPage = 0;
-	let anchorNumber = null;
-	let maxSeenUpdatedAt = null;
+	// Mutation-proof, limit-independent timestamp-bucket cursor (ZERO positional offsets!):
+	// `{ since?: UTC-ISO, seen_at_since: number[] }`
+	// - Always polls upstream from `page = 1` with `sort=updated&direction=asc&per_page=100` + `since`.
+	// - Deduplicates only exact `(updated_at === since && seen_at_since.includes(number))` records,
+	//   so ANY upstream closure, deletion, insertion, or equal-timestamp reorder (mid-page OR across
+	//   page boundaries!) can NEVER silently skip an eligible issue!
+	// - Automatically budgets `Math.floor(seen_at_since.length / 100) + MAX_PAGES_PER_POLL` pages so
+	//   even 10+ full pages of same-second filtered records advance cleanly without stalling!
+	let curSince = null;
+	let curSeen = new Set();
 	if (typeof params?.cursor_json === 'string' && params.cursor_json.trim().length > 0) {
 		const parsedCursor = JSON.parse(params.cursor_json);
 		if (parsedCursor && typeof parsedCursor === 'object') {
 			const rawSince = parsedCursor.since ?? parsedCursor.last_updated_at ?? null;
 			if (rawSince !== null) {
-				sinceIso = validateAndNormalizeIsoTimestamp(rawSince, 'cursor.since');
+				curSince = validateAndNormalizeIsoTimestamp(rawSince, 'cursor.since');
 			}
-			if (Number.isSafeInteger(parsedCursor.page) && parsedCursor.page >= 1) {
-				page = parsedCursor.page;
-			}
-			if (Number.isSafeInteger(parsedCursor.skip_in_page) && parsedCursor.skip_in_page >= 0) {
-				skipInPage = parsedCursor.skip_in_page;
-			}
-			if (Number.isSafeInteger(parsedCursor.anchor_number) && parsedCursor.anchor_number > 0) {
-				anchorNumber = parsedCursor.anchor_number;
-			}
-			if (parsedCursor.max_seen_updated_at != null) {
-				maxSeenUpdatedAt = validateAndNormalizeIsoTimestamp(
-					parsedCursor.max_seen_updated_at,
-					'cursor.max_seen_updated_at'
-				);
+			if (Array.isArray(parsedCursor.seen_at_since)) {
+				for (const num of parsedCursor.seen_at_since) {
+					if (typeof num === 'number' && Number.isSafeInteger(num) && num > 0) {
+						curSeen.add(num);
+					}
+				}
 			}
 		}
 	}
-	if (!maxSeenUpdatedAt && sinceIso) {
-		maxSeenUpdatedAt = sinceIso;
-	}
+
+	const requestSince = curSince;
+	const advanceWatermark = (updatedAt, issueNumber) => {
+		if (!curSince || updatedAt > curSince) {
+			curSince = updatedAt;
+			curSeen = new Set([issueNumber]);
+		} else if (updatedAt === curSince) {
+			curSeen.add(issueNumber);
+		}
+	};
 
 	const labelFilters = [];
 	if (Array.isArray(cfg.labels)) {
@@ -256,10 +267,10 @@ function handleTrackerPollIssues(params) {
 			: null;
 
 	const issues = [];
-	let reachedEndOfStream = false;
-	let hitLimitMidPage = false;
+	const maxPagesThisPoll = Math.floor(curSeen.size / FIXED_UPSTREAM_PER_PAGE) + MAX_PAGES_PER_POLL;
+	let hitLimit = false;
 
-	for (let p = 0; p < MAX_PAGES_PER_POLL; p++) {
+	for (let page = 1; page <= maxPagesThisPoll; page++) {
 		const apiArgs = [
 			'api',
 			'-X',
@@ -276,8 +287,8 @@ function handleTrackerPollIssues(params) {
 			'-f',
 			`page=${page}`
 		];
-		if (sinceIso) {
-			apiArgs.push('-f', `since=${sinceIso}`);
+		if (requestSince) {
+			apiArgs.push('-f', `since=${requestSince}`);
 		}
 		if (labelFilters.length > 0) {
 			apiArgs.push('-f', `labels=${labelFilters.join(',')}`);
@@ -292,26 +303,7 @@ function handleTrackerPollIssues(params) {
 			throw new Error('gh api repos/:owner/:repo/issues returned non-array JSON');
 		}
 
-		// Pass 3 P1 #1: Verify mid-page boundary anchor before trusting `skipInPage`!
-		// If upstream items shifted/closed between polls, safely restart scan so ZERO issues are skipped!
-		if (skipInPage > 0) {
-			const boundaryMatches =
-				anchorNumber !== null &&
-				skipInPage <= list.length &&
-				list[skipInPage - 1]?.number === anchorNumber;
-			if (!boundaryMatches) {
-				skipInPage = 0;
-				anchorNumber = null;
-				if (page > 1) {
-					// Restart safely from watermark at page 1 on next iteration
-					sinceIso = maxSeenUpdatedAt || sinceIso;
-					page = 1;
-					continue;
-				}
-			}
-		}
-
-		for (let idx = skipInPage; idx < list.length; idx++) {
+		for (let idx = 0; idx < list.length; idx++) {
 			const item = list[idx];
 			if (!item || typeof item !== 'object' || Array.isArray(item)) {
 				throw new Error('gh api returned malformed non-object issue record');
@@ -331,31 +323,27 @@ function handleTrackerPollIssues(params) {
 				`issue #${item.number}.updated_at`
 			);
 
+			// Skip records strictly older than `curSince` OR already consumed in the `curSince` bucket
+			if (curSince && (updatedAt < curSince || (updatedAt === curSince && curSeen.has(item.number)))) {
+				continue;
+			}
+
 			// GitHub REST `/issues` includes PR objects; track watermark and skip PR items
 			if (item.pull_request) {
-				if (!maxSeenUpdatedAt || updatedAt > maxSeenUpdatedAt) {
-					maxSeenUpdatedAt = updatedAt;
-				}
+				advanceWatermark(updatedAt, item.number);
 				continue;
 			}
 			if (milestoneFilter && item.milestone?.title !== milestoneFilter) {
-				if (!maxSeenUpdatedAt || updatedAt > maxSeenUpdatedAt) {
-					maxSeenUpdatedAt = updatedAt;
-				}
+				advanceWatermark(updatedAt, item.number);
 				continue;
 			}
 
 			if (issues.length >= limit) {
-				// Exact unconsumed position + boundary anchor preserved for mutation-safe resume!
-				skipInPage = idx;
-				anchorNumber = idx > 0 ? list[idx - 1].number : null;
-				hitLimitMidPage = true;
+				hitLimit = true;
 				break;
 			}
 
-			if (!maxSeenUpdatedAt || updatedAt > maxSeenUpdatedAt) {
-				maxSeenUpdatedAt = updatedAt;
-			}
+			advanceWatermark(updatedAt, item.number);
 
 			const issueNumber = item.number;
 			const urlStr = typeof item.html_url === 'string' ? item.html_url : null;
@@ -401,34 +389,14 @@ function handleTrackerPollIssues(params) {
 			});
 		}
 
-		if (hitLimitMidPage) {
+		if (hitLimit || list.length < FIXED_UPSTREAM_PER_PAGE) {
 			break;
 		}
-		skipInPage = 0;
-		anchorNumber = null;
-		if (list.length < FIXED_UPSTREAM_PER_PAGE) {
-			reachedEndOfStream = true;
-			break;
-		}
-		page += 1;
 	}
 
-	let nextCursorObj;
-	if (reachedEndOfStream) {
-		nextCursorObj = maxSeenUpdatedAt
-			? { since: maxSeenUpdatedAt, page: 1, skip_in_page: 0 }
-			: {};
-	} else {
-		// Resumable mid-stream continuation (preserves exact `since`, `page`, `skip_in_page`,
-		// `anchor_number`, and `max_seen_updated_at` cleanly!)
-		nextCursorObj = {
-			since: sinceIso,
-			page,
-			skip_in_page: skipInPage,
-			anchor_number: anchorNumber,
-			max_seen_updated_at: maxSeenUpdatedAt
-		};
-	}
+	const nextCursorObj = curSince
+		? { since: curSince, seen_at_since: Array.from(curSeen).sort((a, b) => a - b) }
+		: {};
 
 	return {
 		issues,

@@ -73,10 +73,41 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 				]));
 				process.exit(0);
 			}
-
+			if (mode === 'reordered_tied_prefix') {
+				// Equal-timestamp reorder where #12 ('C') moves ahead of unchanged #11 ('B'): [C, B, A, D, E]!
+				process.stdout.write(JSON.stringify([
+					{ number: 12, node_id: 'I_12', title: 'C', body: 'Body C', html_url: 'https://github.com/Acme/API/issues/12', labels: [{ name: 'factory-intake' }], milestone: { title: 'M2b' }, state: 'open', updated_at: '2026-12-10T10:00:00Z' },
+					{ number: 11, node_id: 'I_11', title: 'B', body: 'Body B', html_url: 'https://github.com/Acme/API/issues/11', labels: [{ name: 'factory-intake' }], milestone: { title: 'M2b' }, state: 'open', updated_at: '2026-12-10T10:00:00Z' },
+					{ number: 10, node_id: 'I_10', title: 'A', body: 'Body A', html_url: 'https://github.com/Acme/API/issues/10', labels: [{ name: 'factory-intake' }], milestone: { title: 'M2b' }, state: 'open', updated_at: '2026-12-10T10:00:00Z' },
+					{ number: 13, node_id: 'I_13', title: 'D', body: 'Body D', html_url: 'https://github.com/Acme/API/issues/13', labels: [{ name: 'factory-intake' }], milestone: { title: 'M2b' }, state: 'open', updated_at: '2026-12-10T10:00:00Z' },
+					{ number: 14, node_id: 'I_14', title: 'E', body: 'Body E', html_url: 'https://github.com/Acme/API/issues/14', labels: [{ name: 'factory-intake' }], milestone: { title: 'M2b' }, state: 'open', updated_at: '2026-12-15T12:00:00Z' }
+				]));
+				process.exit(0);
+			}
 			const since = field('since=');
 			const page = Number(field('page=') || '1');
 			const perPage = Number(field('per_page=') || '100');
+			if (mode === 'two_pages_102_initial' || mode === 'two_pages_102_closed_1') {
+				// 102 issues with distinct ascending timestamps; after issue #1 closes, #101 shifts onto page 1!
+				const items = [];
+				const startNum = mode === 'two_pages_102_closed_1' ? 2 : 1;
+				for (let n = startNum; n <= 102; n++) {
+					const ts = new Date(Date.UTC(2026, 11, 1, 0, 0, n)).toISOString();
+					items.push({
+						number: n,
+						node_id: 'I_' + n,
+						title: 'Issue ' + n,
+						body: '',
+						html_url: 'https://github.com/acme/api/issues/' + n,
+						labels: [],
+						state: 'open',
+						updated_at: ts
+					});
+				}
+				const filtered = since ? items.filter((x) => x.updated_at >= since) : items;
+				process.stdout.write(JSON.stringify(filtered.slice((page - 1) * perPage, page * perPage)));
+				process.exit(0);
+			}
 
 			if (mode === 'ten_filtered_pages') {
 				// 10 full pages of 100 PR objects (1000 records), then 1 eligible issue on page 11!
@@ -228,12 +259,11 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 			]);
 			expect(JSON.parse(p3.result.next_cursor_json)).toEqual({
 				since: '2026-12-15T12:00:00.000Z',
-				page: 1,
-				skip_in_page: 0
+				seen_at_since: [14]
 			});
 
-			// 1b. Pass 3 P1 #1: Mutable upstream — issue #10 closed between polls (`[A,B,C,D]` -> `[B,C,D]`)!
-			//     Anchor mismatch (`list[1]` is #12 != anchor #11) triggers safe rescan so #12 ('C') is NEVER skipped!
+			// 1b. Pass 3 & Pass 4 P1: Mutable upstream — issue #10 closed (`[B,C,D]`) AND equal-timestamp
+			//     reorder `[C, B, A, D, E]` where #12 ('C') moves ahead of #11 ('B') -> ZERO skipped issues!
 			const mut = invokePlugin(
 				{
 					jsonrpc: '2.0',
@@ -249,8 +279,61 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 				{ GH_MODE: 'mutated_closed_a' }
 			);
 			expect(mut.error).toBeUndefined();
-			expect(mut.result.issues.map((i) => i.external_id)).toContain('github:issue:acme/api#12');
-			expect(mut.result.issues.map((i) => i.external_id)).toContain('github:issue:acme/api#13');
+			expect(mut.result.issues.map((i) => i.external_id)).toEqual([
+				'github:issue:acme/api#12',
+				'github:issue:acme/api#13'
+			]);
+
+			const reord = invokePlugin(
+				{
+					jsonrpc: '2.0',
+					id: 310,
+					method: 'tracker.poll_issues',
+					params: {
+						cursor_json: p1.result.next_cursor_json,
+						limit: 10,
+						config: { repo: 'acme/api', labels: ['factory-intake'], milestone: 'M2b' }
+					}
+				},
+				fakeDir,
+				{ GH_MODE: 'reordered_tied_prefix' }
+			);
+			expect(reord.error).toBeUndefined();
+			expect(reord.result.issues.map((i) => i.external_id)).toEqual([
+				'github:issue:acme/api#12',
+				'github:issue:acme/api#13',
+				'github:issue:acme/api#14'
+			]);
+
+			// 1d. Pass 4 P1: 102 issues across 2 pages (limit=100), then issue #1 closes before poll 2!
+			//     Issue #101 shifts onto page 1 — timestamp-bucket cursor MUST still import #101 and #102!
+			const tp1 = invokePlugin(
+				{
+					jsonrpc: '2.0',
+					id: 311,
+					method: 'tracker.poll_issues',
+					params: { cursor_json: '', limit: 100, config: { repo: 'acme/api' } }
+				},
+				fakeDir,
+				{ GH_MODE: 'two_pages_102_initial' }
+			);
+			expect(tp1.error).toBeUndefined();
+			expect(tp1.result.issues).toHaveLength(100);
+			const tp2 = invokePlugin(
+				{
+					jsonrpc: '2.0',
+					id: 312,
+					method: 'tracker.poll_issues',
+					params: { cursor_json: tp1.result.next_cursor_json, limit: 100, config: { repo: 'acme/api' } }
+				},
+				fakeDir,
+				{ GH_MODE: 'two_pages_102_closed_1' }
+			);
+			expect(tp2.error).toBeUndefined();
+			expect(tp2.result.issues.map((i) => i.external_id)).toEqual([
+				'github:issue:acme/api#101',
+				'github:issue:acme/api#102'
+			]);
 
 			// 1c. Pass 3 P1 #2: Timezone offset normalization picks chronologically greater UTC 12:00Z over 13:00+02:00 (11:00Z)!
 			const tz = invokePlugin(
@@ -279,7 +362,7 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 			);
 			expect(f1.error).toBeUndefined();
 			expect(f1.result.issues).toHaveLength(0);
-			expect(JSON.parse(f1.result.next_cursor_json).page).toBe(11);
+			expect(JSON.parse(f1.result.next_cursor_json).seen_at_since).toHaveLength(1000);
 
 			const f2 = invokePlugin(
 				{
@@ -395,8 +478,15 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 			expect(first.error).toBeUndefined();
 			expect(first.result.commented).toBe(true);
 
-			// 4. Reject empty `?`, empty `#`, empty userinfo `@`, missing `//`, port 0, credential, query, fragment, and >400-byte URLs!
+			// 4. Reject invalid hostnames (underscore, trailing dot, `..`, leading/trailing hyphen),
+			//    port 0 / 65536, empty `?`, empty `#`, empty userinfo `@`, missing `//`, credential, query, fragment, and >400-byte URLs!
 			for (const bad of [
+				'https://bad_host.example/acme/api/pull/99',
+				'https://github.com./acme/api/pull/99',
+				'https://a..b.example/acme/api/pull/99',
+				'https://-bad.example/acme/api/pull/99',
+				'https://bad-.example/acme/api/pull/99',
+				'https://github.com:65536/acme/api/pull/99',
 				'https://tok@github.com/acme/api/pull/99',
 				'https://@github.com/acme/api/pull/99',
 				'https:github.com/acme/api/pull/99',
