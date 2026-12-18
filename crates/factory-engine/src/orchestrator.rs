@@ -4910,6 +4910,52 @@ impl FactoryEngine {
                 })
             }
             StageKind::ChangeLoop => {
+                // P1 (Pass 11): Enforce `concurrency_policy: block_on_overlap` on direct
+                // `Harness -> ChangeLoop` activation BEFORE materializing worktrees or Changes!
+                if next_stage.concurrency_policy == ConcurrencyPolicy::BlockOnOverlap {
+                    let maybe_plan_and_repos = with_store(store, |s| {
+                        let plan_opt = s.list_plans(Some(&run.id))?.into_iter().rev().find(|p| {
+                            p.status == PlanStatus::Draft || p.status == PlanStatus::Active
+                        });
+                        let repos: Vec<Repository> = s
+                            .list_repositories()?
+                            .into_iter()
+                            .filter(|r| r.project_id == project.id)
+                            .collect();
+                        Ok((plan_opt, repos))
+                    })?;
+                    if let (Some(plan_row), proj_repos) = maybe_plan_and_repos {
+                        let plan_spec = parse_and_validate_plan_yaml(&plan_row.plan_yaml)?;
+                        let topology = load_optional_topology(project)?;
+                        let exec_mode = next_stage
+                            .execution
+                            .unwrap_or(ChangeExecutionMode::Sequential);
+                        let report = crate::plan_v2::analyze_plan_concurrency(
+                            &plan_spec,
+                            &proj_repos,
+                            topology.as_ref(),
+                            next_stage.max_concurrent_changes,
+                            exec_mode,
+                        );
+                        let blockers: Vec<&PlanConcurrencyFinding> = report
+                            .findings
+                            .iter()
+                            .filter(|f| f.severity == ConcurrencyFindingSeverity::Blocker)
+                            .collect();
+                        if !blockers.is_empty() {
+                            let summary = blockers
+                                .iter()
+                                .map(|b| b.detail.as_str())
+                                .collect::<Vec<_>>()
+                                .join("; ");
+                            return Err(EngineError::InvalidState(format!(
+                                "direct Harness -> ChangeLoop entry into `{}` blocked by concurrency_policy=block_on_overlap ({} Blocker finding(s): {summary}) — resolve overlap in plan.yaml or route through a human plan_signoff gate",
+                                next_stage.id,
+                                blockers.len()
+                            )));
+                        }
+                    }
+                }
                 // P0 #2 & #4: Single-transaction Harness -> ChangeLoop activation + fan-out!
                 let (plan_to_activate, materialized_changes, fanout_attempts) = self
                     .prepare_change_loop_entry(

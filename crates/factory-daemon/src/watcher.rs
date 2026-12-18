@@ -149,9 +149,11 @@ pub fn reconcile_stranded_launch_intents(state: &AppState) -> Result<usize, Stri
             .store
             .lock()
             .map_err(|_| "store mutex poisoned".to_string())?;
-        // P0 #1: Reclaim any interrupted pre-spawn `admitted_at_ms` reservations on startup so
-        // an abrupt daemon crash between admission and spawn can NEVER permanently leak capacity!
-        let _ = store.clear_stale_harness_admissions();
+        // P0 #1: Reclaim any interrupted pre-spawn `admitted_at_ms` reservations on startup and
+        // quarantine ambiguous spawn-boundary crashes; fail closed if recovery errors!
+        store
+            .clear_stale_harness_admissions()
+            .map_err(|e| e.to_string())?;
         // P1 #3 & P0 #1: ONLY unowned manual M0 launch intents (`transition_reason = "manual_m0_launch"`)
         // belonging to NON-quarantined Runs are escalated as stranded on startup; normal engine-owned
         // v1 AND v2 `Queued` attempts stay `Queued` for FIFO dispatch, and post-spawn quarantined

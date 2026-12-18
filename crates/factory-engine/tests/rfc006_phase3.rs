@@ -3669,5 +3669,149 @@ stages:
         assert_eq!(run_term.status, RunStatus::Cancelled);
     }
 
+    // 9. P1 (Pass 11): Direct `Harness -> ChangeLoop` transition MUST enforce
+    //    `concurrency_policy: block_on_overlap` BEFORE materializing any Changes or worktrees!
+    const DIRECT_BLOCK_WF: &str = r#"version: 2
+id: direct-block-v2
+name: Direct Harness->ChangeLoop Block
+workflow_family: bmad-agile
+entry: plan
+delivery:
+  branch_strategy: rebase_on_main
+  merge_mode: squash
+stages:
+  - id: plan
+    label: "Plan"
+    kind: harness
+    board_column: plan
+    persona: careful-implementer
+    max_retries: 1
+    transitions:
+      pass: execute_changes
+  - id: execute_changes
+    label: "Execute Changes"
+    kind: change_loop
+    board_column: implement
+    execution: dependency_dag
+    max_concurrent_changes: 2
+    concurrency_policy: block_on_overlap
+    stages:
+      - id: implement
+        label: "Implement"
+        kind: harness
+        board_column: implement
+        persona: careful-implementer
+        max_retries: 1
+        transitions:
+          pass: $change_done
+    transitions:
+      all_merged: $completed
+"#;
+    {
+        let s = store3.lock().unwrap();
+        s.upsert_requirement(&Requirement {
+            id: "req-direct-blk".into(),
+            project_id: "proj-drop".into(),
+            slug: "req-direct-blk".into(),
+            title: "Direct Block".into(),
+            description: "desc".into(),
+            target_repo_ids: vec!["repo-drop".into()],
+            workflow_family: "bmad-agile".into(),
+            status: RequirementStatus::Active,
+            external_ref: None,
+            priority: RequirementPriority::Normal,
+            labels: vec![],
+            preferred_workflow_id: None,
+            external_metadata_json: None,
+            created_at_ms: 100,
+        })
+        .unwrap();
+        s.upsert_run(&Run {
+            id: "run-direct-blk".into(),
+            requirement_id: "req-direct-blk".into(),
+            workflow_id: "direct-block-v2".into(),
+            workflow_yaml: DIRECT_BLOCK_WF.into(),
+            status: RunStatus::Running,
+            current_stage: "plan".into(),
+            workspace: ws.clone(),
+            workspace_materialized: true,
+            pr_set: vec![],
+            created_at_ms: 100,
+            updated_at_ms: 100,
+        })
+        .unwrap();
+        s.upsert_plan(&Plan {
+            id: "plan-direct-blk".into(),
+            run_id: "run-direct-blk".into(),
+            version: 1,
+            implicit: false,
+            status: PlanStatus::Draft,
+            summary: "Overlapping migrations".into(),
+            plan_yaml: r#"plan_version: 1
+summary: Overlapping migrations
+changes:
+  - id: m1
+    title: Migration 1
+    target_repos: [api]
+    touched_paths: ["api:migrations/001.sql"]
+  - id: m2
+    title: Migration 2
+    target_repos: [api]
+    touched_paths: ["api:migrations/002.sql"]
+"#
+            .into(),
+            delivery_override_json: None,
+            created_at_ms: 100,
+            approved_at_ms: None,
+        })
+        .unwrap();
+        s.upsert_stage_attempt(&StageAttempt {
+            id: "att-direct-plan".into(),
+            run_id: "run-direct-blk".into(),
+            change_id: None,
+            stage_id: "plan".into(),
+            stage_kind: StageKind::Harness,
+            board_column: SemanticBoardColumn::Plan,
+            stage_label: Some("Plan".into()),
+            attempt_no: 1,
+            parent_attempt_id: None,
+            transition_reason: None,
+            node_id: Some(NodeId::local()),
+            persona_id: Some("careful-implementer".into()),
+            mux_handle: None,
+            last_event_offset: 0,
+            status: StageAttemptStatus::Succeeded,
+            verdict: Some(StageVerdict::Pass),
+            outcome_transition: Some("pass".into()),
+            started_at_ms: 100,
+            ended_at_ms: Some(105),
+        })
+        .unwrap();
+    }
+    let direct_err = drop_engine
+        .advance_after_stage_completion(
+            &store3,
+            "run-direct-blk",
+            "att-direct-plan",
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect_err("direct Harness -> ChangeLoop with overlapping migrations must be blocked");
+    assert!(
+        direct_err.to_string().contains("block_on_overlap"),
+        "unexpected error: {direct_err}"
+    );
+    {
+        let s = store3.lock().unwrap();
+        // Zero Changes materialized or persisted when blocked!
+        assert!(
+            s.list_changes(Some("run-direct-blk"), None)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     let _ = std::fs::remove_dir_all(&base_dir);
 }

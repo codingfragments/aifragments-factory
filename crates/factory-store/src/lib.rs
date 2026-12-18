@@ -907,9 +907,11 @@ impl FactoryStore {
     ///    (`admitted_at_ms IS NOT NULL AND spawn_started_at_ms IS NOT NULL AND mux_handle_json IS NULL`):
     ///    fail closed by quarantining Attempt, Run, AND Change as `NeedsIntervention` while
     ///    RETAINING `admitted_at_ms` so its Node slot remains occupied and NO duplicate session can spawn!
-    /// 2. Demonstrably pre-spawn crash (`admitted_at_ms IS NOT NULL AND spawn_started_at_ms IS NULL
-    ///    AND mux_handle_json IS NULL`) on non-intervention/non-terminal Runs: safely reclaim
-    ///    `admitted_at_ms = NULL` and return the reclaimed count!
+    /// 2. Demonstrably pre-spawn crash (`status = 'queued'`, `admitted_at_ms IS NOT NULL`,
+    ///    `spawn_started_at_ms IS NULL`, `mux_handle_json IS NULL`): safely reclaim
+    ///    `admitted_at_ms = NULL` across all Runs (including Runs that entered `NeedsIntervention`
+    ///    or terminal status during async pre-spawn preparation, preserving Run status) and return
+    ///    the reclaimed count!
     pub fn clear_stale_harness_admissions(&self) -> StoreResult<usize> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let ni_att = encode_enum(&StageAttemptStatus::NeedsIntervention)?;
