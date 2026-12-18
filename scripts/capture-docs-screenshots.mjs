@@ -91,13 +91,15 @@ async function waitForHttp(url, timeoutMs = 15_000, procRef = null) {
 		if (remaining <= 0) break;
 		try {
 			const resp = await fetch(url, {
-				signal: AbortSignal.timeout(Math.max(100, Math.min(2000, remaining)))
+				signal: AbortSignal.timeout(Math.min(2000, remaining))
 			});
 			if (resp.ok) return;
 		} catch {
 			// retry until overall deadline
 		}
-		await new Promise((r) => setTimeout(r, 150));
+		const sleepMs = Math.min(150, deadline - Date.now());
+		if (sleepMs <= 0) break;
+		await new Promise((r) => setTimeout(r, sleepMs));
 	}
 	throw new Error(`Timed out waiting for ${url}`);
 }
@@ -241,7 +243,7 @@ async function launchCdp(chromeBin, userDataDir) {
 			if (remaining <= 0) break;
 			try {
 				const resp = await fetch(`http://127.0.0.1:${debugPort}/json/list`, {
-					signal: AbortSignal.timeout(Math.max(100, Math.min(2000, remaining)))
+					signal: AbortSignal.timeout(Math.min(2000, remaining))
 				});
 				const pages = await resp.json();
 				const page = pages.find((p) => p.type === 'page');
@@ -252,7 +254,9 @@ async function launchCdp(chromeBin, userDataDir) {
 			} catch {
 				// wait for CDP
 			}
-			await new Promise((r) => setTimeout(r, 150));
+			const sleepMs = Math.min(150, deadline - Date.now());
+			if (sleepMs <= 0) break;
+			await new Promise((r) => setTimeout(r, sleepMs));
 		}
 		if (!wsUrl) {
 			throw new Error('Headless Chrome CDP did not expose a page target before timeout');
@@ -418,6 +422,7 @@ async function main() {
 			await waitForBodyText(spec.waitForText);
 
 			if (spec.action) {
+				await waitForLiveConnected();
 				await cdp.evalJs(spec.action);
 				if (spec.postActionText) {
 					await waitForBodyText(spec.postActionText);
@@ -438,8 +443,10 @@ async function main() {
 			});
 
 			for (const theme of ['macchiato', 'latte']) {
+				await waitForLiveConnected();
 				await setThemeViaUiButton(theme);
 				await new Promise((r) => setTimeout(r, 150));
+				await waitForLiveConnected();
 				const shot = await cdp.send('Page.captureScreenshot', {
 					format: 'png',
 					captureBeyondViewport: true
