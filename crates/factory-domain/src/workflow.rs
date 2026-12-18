@@ -357,8 +357,15 @@ pub struct WorkflowSpecV2 {
     pub id: String,
     pub version: u32,
     pub workflow_family: String,
+    /// Short one-line summary for workflow pickers, catalog cards, and CLI listings.
+    #[serde(default)]
+    pub summary: Option<String>,
+    /// Detailed longer description of the methodology, stage pipeline, and trade-offs.
     #[serde(default)]
     pub description: Option<String>,
+    /// Concise guidance on when this workflow is the best choice.
+    #[serde(default)]
+    pub best_use: Option<String>,
     #[serde(default)]
     pub memory_defaults: MemoryDefaultsConfig,
     #[serde(default)]

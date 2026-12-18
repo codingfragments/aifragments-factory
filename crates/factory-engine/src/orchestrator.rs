@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use factory_domain::*;
 use factory_harness::HarnessAdapter;
 use factory_memory::{
-    DEFAULT_MEMORY_SLICE_MAX_CHARS, MemoryRepository, ScopeRef, TopologyConfig,
-    compile_memory_slice, sha256_hex,
+    DEFAULT_MEMORY_SLICE_MAX_CHARS, MemoryRepository, MemorySliceContextV2, ScopeRef,
+    SlicedDocProvenance, TopologyConfig, compile_memory_slice, compile_memory_slice_v2, sha256_hex,
 };
 use factory_mux::MultiplexerAdapter;
 use factory_plugins::{PrMergeRequest, PrPollRequest, PrSensorPlugin};
@@ -37,7 +37,8 @@ use crate::v2_runtime::{
     find_stage_v2, resolve_attempt_v2_transition_target, resolve_transition_target_from_key,
 };
 use crate::workflow_v2::{
-    is_legacy_v1_yaml, parse_and_validate_workflow_v2, workflow_needs_implicit_singleton_change,
+    is_legacy_v1_yaml, is_safe_workflow_task_memory_key, parse_and_validate_workflow_v2,
+    workflow_needs_implicit_singleton_change,
 };
 use crate::worktrees::{WorktreeManager, validate_safe_slug};
 
@@ -878,7 +879,7 @@ impl FactoryEngine {
 
         // P1 #2 & P1 #5: Resolve Change-isolated workspace AND materialize real git worktrees on disk
         // if missing (e.g. lazy stacked materialization or replacement Changes from `auto_replan_v2`)!
-        let (active_workspace, change_slug_opt) = if let Some(ref cid) = attempt.change_id {
+        let (active_workspace, active_change_opt) = if let Some(ref cid) = attempt.change_id {
             let ch_opt = with_store(store, |s| {
                 Ok(s.list_changes(Some(&run.id), None)?
                     .into_iter()
@@ -888,12 +889,22 @@ impl FactoryEngine {
                 let materialized = self
                     .ensure_change_worktrees_materialized(store, project, requirement, ch)
                     .await?;
-                (materialized.workspace, Some(materialized.slug))
+                let ws = materialized.workspace.clone();
+                (ws, Some(materialized))
             } else {
                 (run.workspace.clone(), None)
             }
         } else {
             (run.workspace.clone(), None)
+        };
+        let change_slug_opt = active_change_opt.as_ref().map(|c| c.slug.clone());
+
+        // For Change-scoped stages, append the authoritative assigned Change identity & acceptance
+        // criteria so parallel workers always know their exact assignment (never ambiguous).
+        let effective_stage_prompt = if let Some(ref ch) = active_change_opt {
+            append_change_assignment_to_prompt(stage_prompt, ch)
+        } else {
+            stage_prompt.to_string()
         };
 
         let repo_scopes: Vec<ScopeRef> = active_workspace
@@ -901,23 +912,137 @@ impl FactoryEngine {
             .iter()
             .map(|wt| ScopeRef::new(&wt.repo_id, &wt.slug))
             .collect();
-        let mem_slice = compile_memory_slice(
-            &all_docs,
-            &ScopeRef::new(&project.id, &project.slug),
-            &repo_scopes,
-            &fts_hits,
-            DEFAULT_MEMORY_SLICE_MAX_CHARS,
-        );
+        let project_scope = ScopeRef::new(&project.id, &project.slug);
+        let is_v2_workflow = !is_legacy_v1_yaml(&run.workflow_yaml);
+        let v2_mem_target = if is_v2_workflow
+            && let Ok(wf_v2) = parse_and_validate_workflow_v2(&run.workflow_yaml)
+        {
+            let in_loop = attempt.change_id.is_some()
+                && stage_is_inside_change_loop(&wf_v2, &attempt.stage_id);
+            find_stage_v2(&wf_v2, &attempt.stage_id, in_loop)
+                .ok()
+                .and_then(|st| st.memory.clone())
+                .filter(|m| !m.read.is_empty())
+                .map(|mem_cfg| (wf_v2, in_loop, mem_cfg))
+        } else {
+            None
+        };
+        let (mem_slice_markdown, mem_provenance_json) =
+            if let Some((wf_v2, in_loop, mem_cfg)) = v2_mem_target {
+                let effective_change_id = if in_loop {
+                    attempt.change_id.clone()
+                } else {
+                    None
+                };
+                let (raw_task_entries, active_plan_opt) = with_store(store, |s| {
+                    let entries =
+                        s.list_task_memory_entries(&run.id, effective_change_id.as_deref())?;
+                    let active_plan = s
+                        .list_plans(Some(&run.id))?
+                        .into_iter()
+                        .find(|p| p.status == PlanStatus::Active);
+                    Ok((entries, active_plan))
+                })?;
+                // Strip coordinator-internal keys (`control/...`, `conflict/...`) so workers only ever
+                // see declared workflow-owned task memory entries.
+                let mut task_entries: Vec<TaskMemoryEntry> = raw_task_entries
+                    .into_iter()
+                    .filter(|te| is_safe_workflow_task_memory_key(&te.mem_key))
+                    .collect();
+                // Always bind `plan.yaml`-backed initiative keys to the authoritative Active Plan YAML
+                // so operator edits at `plan_signoff` (`allow_plan_edit: true`) or `auto_replan_v2`
+                // supersessions can NEVER be shadowed by a stale pre-approval draft!
+                if let Some(active_plan) = active_plan_opt {
+                    let plan_sha = sha256_hex(active_plan.plan_yaml.as_bytes());
+                    for decl in &wf_v2.task_memory.initiative {
+                        if decl.file == "plan.yaml" {
+                            task_entries.retain(|te| {
+                                !(te.scope_kind == TaskMemoryScopeKind::Initiative
+                                    && te.change_id.is_none()
+                                    && te.mem_key == decl.key)
+                            });
+                            task_entries.push(TaskMemoryEntry {
+                                id: format!("tm-{}-active-plan-{}", run.id, decl.key),
+                                run_id: run.id.clone(),
+                                change_id: None,
+                                scope_kind: TaskMemoryScopeKind::Initiative,
+                                mem_key: decl.key.clone(),
+                                revision: active_plan.version,
+                                content: active_plan.plan_yaml.clone(),
+                                content_sha256: plan_sha.clone(),
+                                updated_at_ms: active_plan
+                                    .approved_at_ms
+                                    .unwrap_or(active_plan.created_at_ms),
+                            });
+                        }
+                    }
+                }
+                let ctx = MemorySliceContextV2 {
+                    run_id: run.id.clone(),
+                    change_id: effective_change_id,
+                    project: project_scope,
+                    repos: repo_scopes,
+                    workflow_family: wf_v2.workflow_family.clone(),
+                    persona_id: Some(persona.id.clone()),
+                };
+                let compiled = compile_memory_slice_v2(
+                    &all_docs,
+                    &task_entries,
+                    &ctx,
+                    &mem_cfg.read,
+                    wf_v2.memory_defaults.task_max_bytes,
+                );
+                let prov_json = serde_json::to_string_pretty(&serde_json::json!({
+                    "docs": compiled.docs,
+                    "task_entries": compiled.task_entries,
+                    "total_bytes": compiled.total_bytes,
+                }))
+                .ok();
+                (compiled.markdown, prov_json)
+            } else {
+                let compiled = compile_memory_slice(
+                    &all_docs,
+                    &project_scope,
+                    &repo_scopes,
+                    &fts_hits,
+                    DEFAULT_MEMORY_SLICE_MAX_CHARS,
+                );
+                let prov_json = if is_v2_workflow {
+                    let doc_prov: Vec<SlicedDocProvenance> = compiled
+                        .included_doc_ids
+                        .iter()
+                        .filter_map(|id| all_docs.iter().find(|d| &d.id == id))
+                        .map(|d| SlicedDocProvenance {
+                            doc_id: d.id.clone(),
+                            layer: d.layer,
+                            source_kind: d.source_kind,
+                            rel_path: d.rel_path.clone(),
+                            content_sha256: d.content_sha256.clone(),
+                            truncated: compiled.truncated_doc_ids.iter().any(|tid| tid == &d.id),
+                        })
+                        .collect();
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "docs": doc_prov,
+                        "task_entries": Vec::<serde_json::Value>::new(),
+                        "total_bytes": compiled.markdown.len(),
+                    }))
+                    .ok()
+                } else {
+                    None
+                };
+                (compiled.markdown, prov_json)
+            };
 
         let bundle_builder =
             BundleBuilder::new(self.work_root.clone(), self.local_registry_root.clone());
         let published = bundle_builder
-            .build_and_publish(
+            .build_and_publish_with_provenance(
                 self.transport.as_ref(),
                 persona,
-                &mem_slice.markdown,
+                &mem_slice_markdown,
+                mem_provenance_json.as_deref(),
                 &attempt.stage_id,
-                stage_prompt,
+                &effective_stage_prompt,
             )
             .await?;
 
@@ -1039,7 +1164,7 @@ impl FactoryEngine {
             stage_dir: stage_dir.to_string_lossy().into_owned(),
             session_id: format!("pi-{}", attempt.id),
             persona: persona.clone(),
-            initial_prompt: stage_prompt.to_string(),
+            initial_prompt: effective_stage_prompt,
             budget_cap_usd: persona.stage_budget_cap_usd,
             trust_project_pi: project.trust_project_pi,
         };
@@ -1052,7 +1177,7 @@ impl FactoryEngine {
 
         let prepared = self
             .harness
-            .prepare_env(self.transport.as_ref(), &launch_cfg, &mem_slice.markdown)
+            .prepare_env(self.transport.as_ref(), &launch_cfg, &mem_slice_markdown)
             .await?;
         let spawn_spec =
             self.harness
@@ -1314,7 +1439,7 @@ impl FactoryEngine {
         })?;
 
         if let Some(persona) = first_persona_opt {
-            let prompt = build_v2_stage_prompt(&requirement, &first_stage.id, None);
+            let prompt = build_v2_stage_prompt(&requirement, &first_stage, None);
             let (finalized_attempt, bundle_hash) = self
                 .launch_stage_attempt(
                     store,
@@ -1635,7 +1760,7 @@ impl FactoryEngine {
                             }
                         }
                     }
-                    if let Ok(plan_stage) = find_stage_v2(&workflow, "plan", false) {
+                    if let Ok(plan_stage) = resolve_replan_stage_v2(&workflow) {
                         return self
                             .transition_to_v2_stage(
                                 store,
@@ -2445,7 +2570,7 @@ impl FactoryEngine {
 
                         let prompt = build_v2_stage_prompt(
                             &requirement,
-                            &next_stage.id,
+                            next_stage,
                             Some(&format!("human:{chosen_transition}")),
                         );
                         let (launched, _) = self
@@ -3284,7 +3409,7 @@ impl FactoryEngine {
                     // P1 #4 & P1 #7: Atomically consume `replan` control intent AND insert ONE
                     // `plan` attempt in ONE transaction (100% replay-idempotent, takeover-safe)!
                     if workflow.delivery.on_plan_invalidated == PlanInvalidationPolicy::AutoReplanV2
-                        && let Ok(plan_stage) = find_stage_v2(&workflow, "plan", false)
+                        && let Ok(plan_stage) = resolve_replan_stage_v2(&workflow)
                     {
                         let maybe_aid = with_store(store, |s| {
                             let prior = s.list_stage_attempts(Some(run_id))?;
@@ -3715,11 +3840,22 @@ impl FactoryEngine {
         let Some((project, requirement, run, attempt, persona)) = maybe_ctx else {
             return Ok(false);
         };
-        let prompt = build_v2_stage_prompt(
-            &requirement,
-            &attempt.stage_id,
-            attempt.transition_reason.as_deref(),
-        );
+        let prompt = if let Ok(wf_v2) = parse_and_validate_workflow_v2(&run.workflow_yaml)
+            && let Ok(stage_spec) =
+                find_stage_v2(&wf_v2, &attempt.stage_id, attempt.change_id.is_some())
+        {
+            build_v2_stage_prompt(
+                &requirement,
+                stage_spec,
+                attempt.transition_reason.as_deref(),
+            )
+        } else {
+            build_v2_stage_prompt_fallback(
+                &requirement,
+                &attempt.stage_id,
+                attempt.transition_reason.as_deref(),
+            )
+        };
         let _ = self
             .launch_stage_attempt(
                 store,
@@ -3816,7 +3952,7 @@ impl FactoryEngine {
                     )?;
                 }
 
-                let prompt = build_v2_stage_prompt(requirement, &next_stage.id, Some(reason));
+                let prompt = build_v2_stage_prompt(requirement, next_stage, Some(reason));
                 let (launched, _) = self
                     .launch_stage_attempt(
                         store,
@@ -5415,6 +5551,117 @@ impl FactoryEngine {
             ingested_draft_plan = Some((draft_id, yaml_str));
         }
 
+        // 1b. Ingest workflow-declared `stage.memory.write` task-memory handoff artifacts into
+        //     coordinator SQLite (`task_memory_entries`), strictly enforcing scope ownership
+        //     (outer -> initiative only; inner change_loop -> change only — determined by actual
+        //     `change_loop` membership so flat singleton workflows with an implicit Change ID still
+        //     persist outer initiative writes cleanly!), workflow-owned key namespace safety,
+        //     fail-closed truncation rejection, and replay idempotency (skipping unchanged SHA-256).
+        let is_inner_change_stage = completed_attempt.change_id.is_some()
+            && stage_is_inside_change_loop(workflow, &completed_attempt.stage_id);
+        if let Ok(stage_spec) =
+            find_stage_v2(workflow, &completed_attempt.stage_id, is_inner_change_stage)
+            && let Some(mem_cfg) = stage_spec.memory.as_ref()
+        {
+            for write_spec in &mem_cfg.write {
+                let normalized = write_spec.strip_prefix("task.").unwrap_or(write_spec);
+                let (scope_kind, key, file_opt, target_change_id) =
+                    if let Some(k) = normalized.strip_prefix("initiative.") {
+                        // Outer stages ONLY may write initiative-scoped memory!
+                        if is_inner_change_stage || !is_safe_workflow_task_memory_key(k) {
+                            continue;
+                        }
+                        let f = workflow
+                            .task_memory
+                            .initiative
+                            .iter()
+                            .find(|d| d.key == k)
+                            .map(|d| d.file.as_str());
+                        (TaskMemoryScopeKind::Initiative, k, f, None)
+                    } else if let Some(k) = normalized.strip_prefix("change.") {
+                        // Inner change_loop stages ONLY may write change-scoped memory!
+                        if !is_inner_change_stage || !is_safe_workflow_task_memory_key(k) {
+                            continue;
+                        }
+                        let f = workflow
+                            .task_memory
+                            .change
+                            .iter()
+                            .find(|d| d.key == k)
+                            .map(|d| d.file.as_str());
+                        (
+                            TaskMemoryScopeKind::Change,
+                            k,
+                            f,
+                            completed_attempt.change_id.clone(),
+                        )
+                    } else {
+                        continue;
+                    };
+                let Some(rel_file) = file_opt else {
+                    continue;
+                };
+                if !self
+                    .transport
+                    .path_exists(&artifacts_root.join(rel_file))
+                    .await
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let Some((bytes, truncated)) = self
+                    .transport
+                    .read_bounded_contained_file(&artifacts_root, rel_file, 256 * 1024)
+                    .await?
+                else {
+                    continue;
+                };
+                if truncated {
+                    return Err(EngineError::InvalidState(format!(
+                        "task memory artifact `{rel_file}` exceeded maximum size (256 KiB)"
+                    )));
+                }
+                let content = String::from_utf8(bytes).map_err(|_| {
+                    EngineError::InvalidState(format!(
+                        "task memory artifact `{rel_file}` is not valid UTF-8"
+                    ))
+                })?;
+                let content_sha256 = sha256_hex(content.as_bytes());
+                let entry_id = match target_change_id.as_deref() {
+                    Some(cid) => format!("tm-{}-{cid}-{key}", run.id),
+                    None => format!("tm-{}-init-{key}", run.id),
+                };
+                with_store(store, |s| {
+                    // Replay-idempotency guard: if the latest persisted entry for `(run_id, change_id, key)`
+                    // already carries the exact same content hash, do NOT bump `revision` on replay!
+                    let existing_same_hash = s
+                        .list_task_memory_entries(&run.id, target_change_id.as_deref())?
+                        .into_iter()
+                        .any(|e| {
+                            e.scope_kind == scope_kind
+                                && e.change_id == target_change_id
+                                && e.mem_key == key
+                                && e.content_sha256 == content_sha256
+                        });
+                    if existing_same_hash {
+                        return Ok(());
+                    }
+                    s.upsert_task_memory_entry(&TaskMemoryEntry {
+                        id: entry_id,
+                        run_id: run.id.clone(),
+                        change_id: target_change_id,
+                        scope_kind,
+                        mem_key: key.to_string(),
+                        revision: 1,
+                        content,
+                        content_sha256,
+                        updated_at_ms: now_ms,
+                    })?;
+                    Ok(())
+                })?;
+            }
+        }
+
         // 2. P1 #2: Restrict mutable `pr-result.json` ingestion strictly to PASSING publication
         //    stages (`push_pr` or a stage declaring `pr-result.json` in `outputs`) so non-publication
         //    stages (`conflict_resolve`, `implement`, `merge_verify`) or non-passing `push_pr`
@@ -6103,7 +6350,46 @@ fn workflow_has_pr_delivery(wf: &WorkflowSpecV2) -> bool {
         .any(|s| check_stage(s) || s.stages.iter().any(check_stage))
 }
 
-fn build_v2_stage_prompt(req: &Requirement, stage_id: &str, reason: Option<&str>) -> String {
+fn stage_is_inside_change_loop(workflow: &WorkflowSpecV2, stage_id: &str) -> bool {
+    workflow.stages.iter().any(|s| {
+        s.kind == StageKind::ChangeLoop && s.stages.iter().any(|inner| inner.id == stage_id)
+    })
+}
+
+fn append_change_assignment_to_prompt(base_prompt: &str, change: &Change) -> String {
+    let mut out = String::from(base_prompt);
+    out.push_str(&format!(
+        "\n\n## Assigned Change\n- **Slug:** `{}` (id: `{}`)\n- **Title:** {}\n- **Target Repos:** {}",
+        change.slug,
+        change.id,
+        change.title,
+        change.target_repos.join(", "),
+    ));
+    if !change.acceptance_criteria.is_empty() {
+        out.push_str("\n- **Acceptance Criteria:**");
+        for criterion in &change.acceptance_criteria {
+            out.push_str(&format!("\n  - {criterion}"));
+        }
+    }
+    out
+}
+
+fn resolve_replan_stage_v2(workflow: &WorkflowSpecV2) -> EngineResult<&WorkflowStageSpecV2> {
+    let target_id = workflow
+        .stages
+        .iter()
+        .find(|s| s.kind == StageKind::ChangeLoop)
+        .and_then(|s| s.transitions.get("plan_invalidated"))
+        .map(String::as_str)
+        .unwrap_or("plan");
+    find_stage_v2(workflow, target_id, false)
+}
+
+fn build_v2_stage_prompt_fallback(
+    req: &Requirement,
+    stage_id: &str,
+    reason: Option<&str>,
+) -> String {
     match reason {
         Some(r) => format!(
             "Execute stage `{stage_id}` (transition: {r}) for requirement `{}`: {}\n\n{}",
@@ -6114,6 +6400,66 @@ fn build_v2_stage_prompt(req: &Requirement, stage_id: &str, reason: Option<&str>
             req.slug, req.title, req.description
         ),
     }
+}
+
+fn build_v2_stage_prompt(
+    req: &Requirement,
+    stage: &WorkflowStageSpecV2,
+    reason: Option<&str>,
+) -> String {
+    let stage_header = match stage
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+    {
+        Some(lbl) if lbl != stage.id => format!("`{}` ({lbl})", stage.id),
+        _ => format!("`{}`", stage.id),
+    };
+    let mut out = match reason {
+        Some(r) => format!(
+            "Execute stage {stage_header} (transition: {r}) for requirement `{}`: {}\n\n{}",
+            req.slug, req.title, req.description
+        ),
+        None => format!(
+            "Execute stage {stage_header} for requirement `{}`: {}\n\n{}",
+            req.slug, req.title, req.description
+        ),
+    };
+    if let Some(prompt) = stage
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        out.push_str("\n\n## Stage Instructions\n");
+        out.push_str(prompt);
+    }
+    if !stage.outputs.is_empty() {
+        out.push_str(
+            "\n\n## Expected Artifacts\nWrite under this stage's `artifacts/` directory: ",
+        );
+        out.push_str(
+            &stage
+                .outputs
+                .iter()
+                .map(|o| format!("`{o}`"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+    }
+    if !stage.interactive_tools.is_empty() {
+        out.push_str("\n\n## Interactive Tools\nEnabled human gate tools: ");
+        out.push_str(
+            &stage
+                .interactive_tools
+                .iter()
+                .map(|t| format!("`factory_{t}`"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+    }
+    out
 }
 
 fn load_run_context(

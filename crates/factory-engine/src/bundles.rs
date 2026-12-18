@@ -63,6 +63,26 @@ impl BundleBuilder {
         stage_id: &str,
         stage_prompt: &str,
     ) -> EngineResult<PublishedBundle> {
+        self.build_and_publish_with_provenance(
+            transport,
+            persona,
+            memory_slice_markdown,
+            None,
+            stage_id,
+            stage_prompt,
+        )
+        .await
+    }
+
+    pub async fn build_and_publish_with_provenance(
+        &self,
+        transport: &dyn NodeTransport,
+        persona: &ResolvedPersona,
+        memory_slice_markdown: &str,
+        memory_provenance_json: Option<&str>,
+        stage_id: &str,
+        stage_prompt: &str,
+    ) -> EngineResult<PublishedBundle> {
         crate::worktrees::validate_safe_slug("stage_id", stage_id)?;
 
         let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
@@ -74,6 +94,9 @@ impl BundleBuilder {
             "memory-slice.md".into(),
             memory_slice_markdown.as_bytes().to_vec(),
         );
+        if let Some(prov) = memory_provenance_json {
+            files.insert("memory-provenance.json".into(), prov.as_bytes().to_vec());
+        }
         files.insert(
             format!("prompts/{stage_id}.md"),
             stage_prompt.as_bytes().to_vec(),

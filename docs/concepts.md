@@ -66,7 +66,7 @@ flowchart LR
 ```
 
 ### Semantic Kanban Columns & Mixed Workflows
-Projects routinely run mixed workflows (`feature-sdlc-v2`, `refactor-stacked-v2`, `bugfix-fast-v2`, `research-spike-v2`, `doc-sync-v2`) side by side. Every stage declares a global **Semantic Board Column** (`intake`, `discover`, `plan`, `implement`, `verify`, `pr_and_merge`, `done`) structuring the unified 7-column Swimlane Kanban, while each card visibly shows **both** its workflow's private stage label (e.g., `Pre-PR Sign-Off`, `PR Awaiting Review`) and its semantic column.
+Projects routinely run mixed workflows side by side—spanning both the 5 core playbooks (`feature-sdlc-v2`, `bugfix-fast-v2`, `refactor-stacked-v2`, `research-spike-v2`, `doc-sync-v2`) and the 5 methodology playbooks (`gsd-waves-v2`, `superpowers-tdd-v2`, `openspec-brownfield-v2`, `ralph-oracle-v2`, `bmad-agile-v2`)—documented in full in the **[Workflow v2 Playbook Catalog](workflows/README.md)**. Every stage declares a global **Semantic Board Column** (`intake`, `discover`, `plan`, `implement`, `verify`, `pr_and_merge`, `done`) structuring the unified 7-column Swimlane Kanban, while each card visibly shows **both** its workflow's private stage label (e.g., `Pre-PR Sign-Off`, `PR Awaiting Review`) and its semantic column. Every playbook also declares `summary`, `description`, and `best_use` metadata displayed wherever workflows are selected or browsed.
 
 ### Branch Delivery Strategies (`rebase_on_main` vs. `stacked`)
 Multi-Change Plans configure delivery per **Workflow** (`delivery.branch_strategy`), with optional per-**Plan** `branch_strategy` override (`delivery_override_json`):
@@ -134,7 +134,7 @@ Institutional knowledge is organized along **three orthogonal axes (six dimensio
 | **Working (THIS)** | **Task** | Workflow-configured scratchpads (`initiative` & `change`) | Coordinator-local SQLite (`task_memory_entries`) | Ephemeral per Run/Change; promoted explicitly |
 
 - **Live FTS5 Search vs. Task Storage:** SQLite FTS5 (`memory_docs` / `memory_fts`) indexes the **5 durable Git-backed dimensions** plus configured `in_repo_memory_paths` (read from each repo's `default_branch`). Ephemeral Task entries persist separately in `task_memory_entries`.
-- **Stage Bundle Compiler Status:** Live stage-bundle construction currently calls `compile_memory_slice` (Global, Project, Repository); `compile_memory_slice_v2` (all 6 dimensions + per-scope `task_max_bytes` budgets) is implemented in `factory-memory` and tracked for live bundle wiring.
+- **Stage Bundle Compiler Status:** Live Workflow v2 stage launches declaring `stage.memory.read` compile all 6 orthogonal dimensions via `compile_memory_slice_v2` (including Change-isolated `task_memory_entries` ingested from `stage.memory.write` outputs and per-scope `task_max_bytes` budgets); legacy v1 runs and v2 stages without `memory.read` rules continue using `compile_memory_slice` (Global, Project, Repository).
 - **Crash-Safe Awareness Feed (`auto_with_awareness`):** Tier-3 promotions commit atomically to the Factory Memory Git Repo via a crash-recoverable journal (`memory_awareness_events`) and surface in `/hub?tab=memory` and `factory memory awareness` with 1-click **Acknowledge** and **Revert** (returning `revert_conflict` safely without clobbering if the block was modified).
 
 ---
@@ -169,4 +169,4 @@ Institutional knowledge is organized along **three orthogonal axes (six dimensio
 | **Run** | Concrete execution of a `Requirement` pinned to an immutable `workflow_yaml` snapshot. |
 | **Semantic Board Column** | One of 7 canonical Kanban columns (`intake`, `discover`, `plan`, `implement`, `verify`, `pr_and_merge`, `done`) unifying mixed workflows on one Swimlane Board. |
 | **StageAttempt** | Single execution or retry of an outer or Change-scoped Stage — one node in the branching Task-History DAG. |
-| **Workflow** | Reusable, versioned YAML playbook (`WorkflowSpecV2`) defining stages, executor kinds, semantic columns, transitions, delivery strategy, conflict policy, and memory defaults. |
+| **Workflow** | Reusable, versioned YAML playbook (`WorkflowSpecV2`) defining `summary`, longer `description`, `best_use` guidance, stages, executor kinds, semantic columns, transitions, delivery strategy, conflict policy, and memory defaults. See [Workflow v2 Catalog](workflows/README.md). |

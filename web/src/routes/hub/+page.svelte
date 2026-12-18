@@ -17,6 +17,7 @@
 		emptyMcpServerDraft,
 		emptyPersonaFormDraft,
 		filterMemoryDocs,
+		getWorkflowDisplayMeta,
 		isAwarenessUnacknowledged,
 		isBuiltinPersonaId,
 		MEMORY_DIMENSIONS,
@@ -557,10 +558,11 @@
 				</div>
 			{/if}
 
-			<div class="grid lg:grid-cols-[290px_1fr] gap-4 items-start">
+			<div class="grid lg:grid-cols-[320px_1fr] gap-4 items-start">
 				<div class="space-y-2">
 					{#each effectiveWorkflows as wf (wf.id)}
-						{@const summary = summarizeWorkflowStages(wf)}
+						{@const stageSummary = summarizeWorkflowStages(wf)}
+						{@const meta = getWorkflowDisplayMeta(wf)}
 						{@const isSelected = selectedWorkflow?.id === wf.id}
 						<button
 							type="button"
@@ -575,17 +577,24 @@
 									{wf.delivery.branch_strategy}
 								</span>
 							</div>
-							{#if wf.description}
-								<p class="text-[11px] text-ctp-subtext1 leading-snug">{wf.description}</p>
+							<p class="text-[11px] text-ctp-text leading-snug">{meta.summary}</p>
+							{#if meta.bestUse}
+								<p class="text-[10px] text-ctp-subtext1 leading-snug">
+									<span class="font-semibold text-ctp-teal">Best use:</span>
+									{meta.bestUse}
+								</p>
 							{/if}
 							<div class="flex flex-wrap gap-1.5 pt-1 text-[10px] font-mono text-ctp-subtext0">
-								<span>{summary.outerCount} outer</span>
-								{#if summary.changeLoopCount > 0}
-									<span>· {summary.changeLoopCount} change-loop</span>
+								<span>{stageSummary.outerCount} outer</span>
+								{#if stageSummary.changeLoopCount > 0}
+									<span>· {stageSummary.changeLoopCount} change-loop</span>
 								{/if}
-								<span>· {summary.humanGateCount} gate{summary.humanGateCount === 1 ? '' : 's'}</span>
-								{#if summary.waitSensorCount > 0}
-									<span>· {summary.waitSensorCount} sensor</span>
+								{#if stageSummary.changeExecutionMode}
+									<span>· {stageSummary.changeExecutionMode}</span>
+								{/if}
+								<span>· {stageSummary.humanGateCount} gate{stageSummary.humanGateCount === 1 ? '' : 's'}</span>
+								{#if stageSummary.waitSensorCount > 0}
+									<span>· {stageSummary.waitSensorCount} sensor</span>
 								{/if}
 							</div>
 						</button>
@@ -593,10 +602,11 @@
 				</div>
 
 				{#if selectedWorkflow}
+					{@const selectedMeta = getWorkflowDisplayMeta(selectedWorkflow)}
 					<div class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-5 space-y-4 text-xs">
 						<div class="flex flex-wrap items-start justify-between gap-3 border-b border-ctp-surface0 pb-3">
-							<div class="space-y-1">
-								<div class="flex items-center gap-2">
+							<div class="space-y-2 w-full">
+								<div class="flex flex-wrap items-center gap-2">
 									<h2 class="text-base font-semibold text-ctp-text font-mono">
 										{selectedWorkflow.id}
 									</h2>
@@ -604,8 +614,17 @@
 										v{selectedWorkflow.version} · {selectedWorkflow.workflow_family}
 									</span>
 								</div>
-								{#if selectedWorkflow.description}
-									<p class="text-ctp-subtext1">{selectedWorkflow.description}</p>
+								<p class="text-xs font-medium text-ctp-text leading-relaxed">
+									{selectedMeta.summary}
+								</p>
+								{#if selectedMeta.bestUse}
+									<div class="rounded-lg border border-ctp-teal/35 bg-ctp-teal/10 px-3 py-2 text-xs text-ctp-text leading-relaxed">
+										<span class="font-semibold text-ctp-teal">Best use:</span>
+										{selectedMeta.bestUse}
+									</div>
+								{/if}
+								{#if selectedMeta.description && selectedMeta.description !== selectedMeta.summary}
+									<p class="text-ctp-subtext1 leading-relaxed">{selectedMeta.description}</p>
 								{/if}
 							</div>
 						</div>

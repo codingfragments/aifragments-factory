@@ -102,7 +102,7 @@ Deep-link directly to any pillar via `/hub?tab=personas|workflows|skills|memory|
    </picture>
 
 2. **Workflows (`/hub?tab=workflows`):**
-   - Interactive catalog of all 5 built-in Workflow v2 playbooks (`feature-sdlc-v2`, `refactor-stacked-v2`, `bugfix-fast-v2`, `research-spike-v2`, `doc-sync-v2`), displaying delivery policy (`branch_strategy`, `merge_mode`, `on_plan_invalidated`, `max_plan_revisions`, `conflict_policy`), `task_max_bytes`, outer stages, sensor poll intervals (`pr-sensor 90s`), and nested 8-stage `Per-Change Loop` cards.
+   - Interactive catalog of all 10 built-in Workflow v2 playbooks—5 core (`feature-sdlc-v2`, `bugfix-fast-v2`, `refactor-stacked-v2`, `research-spike-v2`, `doc-sync-v2`) plus 5 methodology playbooks (`gsd-waves-v2`, `superpowers-tdd-v2`, `openspec-brownfield-v2`, `ralph-oracle-v2`, `bmad-agile-v2`)—showing each playbook's short `summary` and highlighted `best_use` guidance on catalog cards (and inside the Start New Requirement workflow selector), plus the longer `description`, delivery policy (`branch_strategy`, `merge_mode`, `on_plan_invalidated`, `max_plan_revisions`, `conflict_policy`), `task_max_bytes`, outer stages, sensor poll intervals (`pr-sensor 90s`), and nested `Per-Change Loop` cards. See the [Workflow v2 Catalog & Index](workflows/README.md) for per-workflow documentation.
 
    <picture>
      <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/web-hub-workflows-dark.png">

@@ -1,5 +1,5 @@
 //! Workflow v2 declarative YAML parser, versionless M1a v1 adapter, Kahn cycle-bound
-//! validator, and built-in 5-playbook catalog (RFC-004 §4).
+//! validator, and built-in 10-playbook catalog (RFC-004 §4 + methodology playbooks).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -11,7 +11,14 @@ use crate::error::{EngineError, EngineResult};
 pub const FEATURE_SDLC_V2_YAML: &str = r#"id: feature-sdlc-v2
 version: 2
 workflow_family: feature-sdlc
-description: Enqueue, discover, discuss, plan 1..N Changes, PR review/merge loop, and closing docs.
+summary: Full multi-PR feature pipeline with interactive discovery, human sign-offs, PR review wait, and closing docs.
+description: >-
+  End-to-end feature delivery playbook spanning triage, codebase discovery, interactive architecture discussion
+  (ask/brief/grill), versioned multi-Change planning with human plan sign-off, sequential per-Change implementation,
+  adversarial test/cross-architecture/living-docs verification, pre-PR human approval, zero-token external PR review
+  polling, head-bound merge confirmation, conflict resolution with semantic merge-verifier auditing, and closing
+  documentation plus memory distillation.
+best_use: Standard single- or multi-repo product features that benefit from upfront architectural alignment and clean sequential rebase-on-main PRs.
 memory_defaults:
   task_max_bytes: 8192
 delivery:
@@ -256,7 +263,13 @@ stages:
 pub const BUGFIX_FAST_V2_YAML: &str = r#"id: bugfix-fast-v2
 version: 2
 workflow_family: bugfix-fast
-description: Fast reproduction, fix, test/review, and PR review/merge loop (implicit singleton Change).
+summary: Streamlined bug reproduction, targeted fix, regression test, and PR loop for a single Change.
+description: >-
+  Low-ceremony bugfix playbook running as an implicit singleton Change without upfront multi-PR planning or pre-PR
+  gate friction. Reproduces the defect, implements a minimal fix with a regression test, verifies with automated tests
+  and cross-architecture checks, opens the PR, polls external review/CI at zero token cost, and confirms merge against
+  the exact reviewed head SHA.
+best_use: Urgent production bugs, regressions, and narrow well-scoped defects that need a single fast PR.
 stages:
   - id: reproduce
     label: "Reproduce Bug"
@@ -327,7 +340,13 @@ stages:
 pub const REFACTOR_STACKED_V2_YAML: &str = r#"id: refactor-stacked-v2
 version: 2
 workflow_family: refactor-stacked
-description: Stacked multi-PR refactor with strict Cross-Architecture enforcement.
+summary: Stacked multi-PR refactor with squash-safe restacking, merge-verifier audits, and strict Cross-Arch checks.
+description: >-
+  Architecture-focused refactoring playbook that decomposes large structural changes into a linear stack of small,
+  reviewable PRs. Each Change branches off its predecessor immediately after push_pr so human reviews stay unblocked;
+  when a parent squash-merges into main, the coordinator automatically runs squash-safe rebase --onto, retargets the
+  child PR base, and routes any conflicts through careful-implementer followed by semantic merge-verifier auditing.
+best_use: Large multi-PR refactors, module extractions, or cross-repo migrations where stacked PRs keep human review velocity high.
 delivery:
   branch_strategy: stacked
   on_plan_invalidated: auto_replan_v2
@@ -473,7 +492,12 @@ stages:
 pub const RESEARCH_SPIKE_V2_YAML: &str = r#"id: research-spike-v2
 version: 2
 workflow_family: research-spike
-description: Exploration, interactive briefing, and ADR/memory distillation (zero PRs).
+summary: Read-only exploration, interactive briefing/grill, and ADR/memory distillation with zero PRs.
+description: >-
+  Time-bounded technical investigation playbook that explores repositories, synthesizes trade-offs via interactive
+  ask/brief/grill gates, seeks human sign-off on recorded decisions, and distills findings into durable ADRs and
+  Factory Memory proposals without creating branches or pull requests.
+best_use: Technical spikes, feasibility studies, RFC prep, and architecture investigations before committing to code changes.
 stages:
   - id: discover
     label: "Explore & Prototype"
@@ -519,7 +543,12 @@ stages:
 pub const DOC_SYNC_V2_YAML: &str = r#"id: doc-sync-v2
 version: 2
 workflow_family: doc-sync
-description: Documentation audit and docs-only PR loop (implicit singleton Change).
+summary: Focused stale-doc audit, documentation updates, sign-off, and docs-only PR loop.
+description: >-
+  Lightweight documentation maintenance playbook running as an implicit singleton Change. Audits target repositories
+  for drift against current code and contracts, drafts cohesive documentation updates with docs-curator, gathers human
+  sign-off on the diff, and manages the PR through external review wait to merge.
+best_use: Documentation refreshes, README/manual catch-up passes, onboarding guide updates, and post-release doc alignment.
 stages:
   - id: discover
     label: "Audit Stale Docs"
@@ -575,7 +604,1181 @@ stages:
       merged_externally: $completed
 "#;
 
-/// Built-in 5-playbook Workflow v2 catalog (RFC-004 §4.4).
+pub const GSD_WAVES_V2_YAML: &str = r#"id: gsd-waves-v2
+version: 2
+workflow_family: gsd-waves
+summary: GSD spec-driven parallel waves with discuss-phase, dependency DAG fan-out, and UAT sign-off.
+description: >-
+  Get-Shit-Done (GSD) context-engineered delivery playbook built to prevent context rot. Locks down gray areas in an
+  interactive discuss-phase (context.md), decomposes work into atomic Changes grouped into dependency waves via
+  plan.yaml, fans out independent Changes concurrently using execution: dependency_dag in isolated git worktrees with
+  tight 6 KiB task memory budgets, verifies each Change goal-backwards against acceptance criteria, gates on human UAT,
+  and compounds lessons into durable Factory Memory.
+best_use: Medium-to-large greenfield features or milestone phases with multiple independent workstreams that benefit from parallel wave execution.
+memory_defaults:
+  task_max_bytes: 6144
+delivery:
+  branch_strategy: stacked
+  on_plan_invalidated: escalate_human
+  max_plan_revisions: 3
+  stacked:
+    start_next_after: push_pr
+    restack_timing: on_parent_merge
+    retarget_base: true
+    push_mode: force_with_lease_expected_sha
+  rebase_on_main:
+    auto_rebase_before_pr: true
+    auto_rebase_on_main_drift: on_merge
+  conflict_policy:
+    mode: harness_resolve
+    resolver_persona: careful-implementer
+    verifier_persona: merge-verifier
+    require_test_review: true
+  merge_mode: squash
+task_memory:
+  initiative:
+    - { key: research, file: research.md }
+    - { key: context, file: context.md }
+    - { key: phase_plan, file: plan.yaml }
+  change:
+    - { key: summary, file: summary.md }
+    - { key: verification, file: verification.md }
+    - { key: review_comments, file: review-comments.json }
+    - { key: conflict_summary, file: conflict-summary.md }
+stages:
+  - id: research_phase
+    label: "Phase Research"
+    kind: harness
+    board_column: discover
+    persona: staff-explorer
+    max_retries: 2
+    prompt: "Investigate affected code paths, constraints, and prior patterns; emit concise research.md."
+    memory:
+      read:
+        - { scope: global, max_bytes: 6144 }
+        - { scope: project, max_bytes: 12288 }
+        - { scope: repo, max_bytes: 10240 }
+        - { scope: workflow_type, max_bytes: 4096 }
+      write: [task.initiative.research]
+    outputs: [research.md]
+    transitions:
+      pass: discuss_phase
+  - id: discuss_phase
+    label: "Discuss Phase (CONTEXT)"
+    kind: harness
+    board_column: discover
+    persona: staff-architect
+    max_retries: 3
+    interactive_tools: [ask, brief, grill]
+    prompt: "Resolve ambiguities, edge cases, and non-goals interactively before planning; record locked decisions in context.md."
+    memory:
+      read:
+        - { scope: project, max_bytes: 12288 }
+        - { scope: repo, max_bytes: 8192 }
+        - { scope: task, keys: [initiative.research], max_bytes: 6144 }
+      write: [task.initiative.context]
+    outputs: [context.md]
+    transitions:
+      pass: plan_waves
+      re_research: research_phase
+  - id: plan_waves
+    label: "Plan Atomic Waves"
+    kind: harness
+    board_column: plan
+    persona: staff-architect
+    max_retries: 4
+    prompt: "Decompose the phase into small atomic Changes in plan.yaml using depends_on edges to form parallel execution waves with concrete acceptance_criteria."
+    memory:
+      read:
+        - { scope: global, max_bytes: 6144 }
+        - { scope: project, max_bytes: 12288 }
+        - { scope: repo, max_bytes: 10240 }
+        - { scope: workflow_type, max_bytes: 4096 }
+        - { scope: task, keys: [initiative.research, initiative.context], max_bytes: 8192 }
+      write: [task.initiative.phase_plan]
+    outputs: [plan.md, plan.yaml]
+    transitions:
+      pass: plan_signoff
+  - id: plan_signoff
+    label: "Verify & Approve Waves"
+    kind: human
+    board_column: plan
+    max_cycles: 4
+    prompt: "Review wave decomposition, depends_on edges, and acceptance criteria before launching parallel wave workers."
+    review_artifacts: [context.md, plan.md, plan.yaml]
+    allow_plan_edit: true
+    transitions:
+      approve: execute_waves
+      revise: plan_waves
+      back_to_discuss: discuss_phase
+      cancel: $cancelled
+  - id: execute_waves
+    label: "Parallel Wave Execution (DAG)"
+    kind: change_loop
+    board_column: implement
+    source: plan.yaml#changes
+    execution: dependency_dag
+    transitions:
+      all_merged: compound_docs
+      plan_invalidated: plan_waves
+    stages:
+      - id: implement
+        label: "Execute Atomic Plan"
+        kind: harness
+        board_column: implement
+        persona: careful-implementer
+        max_retries: 4
+        prompt: "Implement only this Change's scoped atomic plan in a fresh context, verify tests locally, and record summary.md."
+        memory:
+          read:
+            - { scope: global, max_bytes: 4096 }
+            - { scope: project, max_bytes: 8192 }
+            - { scope: repo, max_bytes: 10240 }
+            - { scope: persona, max_bytes: 4096 }
+            - { scope: task, keys: [initiative.context, initiative.phase_plan, change.review_comments], max_bytes: 8192 }
+          write: [task.change.summary]
+          in_repo_memory_editable: true
+        outputs: [summary.md]
+        transitions:
+          pass: test_review
+          plan_broken: $replan
+      - id: test_review
+        label: "Goal-Backward Verification"
+        kind: harness
+        board_column: verify
+        persona: test-verifier
+        max_retries: 4
+        checks: [tests, cross-arch, living-docs]
+        prompt: "Verify the implementation goal-backwards against every acceptance criterion and test suite; emit verification.md and test-report.json."
+        memory:
+          read:
+            - { scope: repo, max_bytes: 8192 }
+            - { scope: persona, max_bytes: 4096 }
+            - { scope: task, keys: [initiative.phase_plan, change.summary], max_bytes: 6144 }
+          write: [task.change.verification]
+        outputs: [verification.md, test-report.json]
+        transitions:
+          pass: uat_signoff
+          backtrack_implement: implement
+          backtrack_plan: $replan
+      - id: uat_signoff
+        label: "UAT & PR Sign-Off"
+        kind: human
+        board_column: pr_and_merge
+        max_cycles: 5
+        prompt: "Confirm user acceptance criteria and verification evidence before opening or updating the PR."
+        review_artifacts: [summary.md, verification.md, test-report.json]
+        transitions:
+          approve: push_pr
+          revise: implement
+      - id: push_pr
+        label: "Push & Open Wave PR"
+        kind: harness
+        board_column: pr_and_merge
+        persona: release-operator
+        max_retries: 3
+        outputs: [pr-result.json]
+        transitions:
+          pass: pr_review_wait
+      - id: pr_review_wait
+        label: "PR Awaiting Review"
+        kind: wait
+        board_column: pr_and_merge
+        max_cycles: 5
+        sensor:
+          plugin: pr-sensor
+          poll_interval_secs: 90
+          config: {}
+        transitions:
+          review_comment: implement
+          changes_requested: implement
+          ci_failed: implement
+          restack_conflict: conflict_resolve
+          closed_without_merge: $needs_intervention
+          approved_and_green: merge
+          merged_externally: $change_done
+      - id: merge
+        label: "Merge Wave PR"
+        kind: harness
+        board_column: pr_and_merge
+        persona: release-operator
+        max_retries: 2
+        require_human_confirm: true
+        outputs: [merge-result.json]
+        transitions:
+          pass: $change_done
+          conflict: $needs_intervention
+      - id: conflict_resolve
+        label: "Resolve Restack Conflict"
+        kind: harness
+        board_column: implement
+        persona: careful-implementer
+        max_retries: 6
+        artifact_inputs: [conflict-report.md, original.diff, parent-merge.diff]
+        memory:
+          read:
+            - { scope: repo, max_bytes: 8192 }
+            - { scope: task, keys: [initiative.phase_plan, change.conflict_summary], max_bytes: 8192 }
+        outputs: [conflict-resolution.md]
+        transitions:
+          pass: merge_verify
+      - id: merge_verify
+        label: "Verify Conflict Resolution"
+        kind: harness
+        board_column: verify
+        persona: merge-verifier
+        max_retries: 6
+        artifact_inputs: [conflict-report.md, original.diff, parent-merge.diff, resolved.diff]
+        outputs: [merge-verify.md]
+        transitions:
+          pass: test_review
+          fail: conflict_resolve
+  - id: compound_docs
+    label: "Phase Summary & Compound Memory"
+    kind: harness
+    board_column: done
+    persona: docs-curator
+    max_retries: 2
+    memory:
+      read:
+        - { scope: project, max_bytes: 12288 }
+        - { scope: repo, max_bytes: 10240 }
+        - { scope: task, keys: [initiative.context, initiative.phase_plan], max_bytes: 8192 }
+      propose_promotions: [project, repo, workflow_type, persona]
+      in_repo_memory_editable: false
+    outputs: [docs-summary.md, memory-proposals.json]
+    transitions:
+      pass: $completed
+"#;
+
+pub const SUPERPOWERS_TDD_V2_YAML: &str = r#"id: superpowers-tdd-v2
+version: 2
+workflow_family: superpowers-tdd
+summary: Superpowers brainstorm, strict test-first writer/implementer isolation, and two-stage spec + quality review.
+description: >-
+  High-assurance engineering playbook combining Obra Superpowers discipline with strict Test-First isolation. Starts
+  with interactive brainstorming and micro-planning before touching code, then enforces three separated execution
+  contexts per Change: (1) test-verifier authors failing tests strictly from the spec, (2) careful-implementer writes
+  production code to make them pass without weakening assertions, and (3) a two-stage verification gate checks Spec
+  Compliance first and cross-model Adversarial Code Quality + Cross-Architecture second.
+best_use: Security-sensitive code, core domain invariants, public APIs, and bug-prone modules where strict TDD and independent two-stage review matter most.
+memory_defaults:
+  task_max_bytes: 8192
+delivery:
+  branch_strategy: rebase_on_main
+  on_plan_invalidated: escalate_human
+  max_plan_revisions: 3
+  conflict_policy:
+    mode: harness_resolve
+    resolver_persona: careful-implementer
+    verifier_persona: merge-verifier
+    require_test_review: true
+  merge_mode: squash
+task_memory:
+  initiative:
+    - { key: design, file: design.md }
+    - { key: micro_plan, file: plan.yaml }
+  change:
+    - { key: failing_tests, file: failing-tests.md }
+    - { key: impl_notes, file: impl-notes.md }
+    - { key: spec_review, file: spec-review.md }
+    - { key: review_comments, file: review-comments.json }
+    - { key: conflict_summary, file: conflict-summary.md }
+stages:
+  - id: brainstorm
+    label: "Brainstorm & Spec Design"
+    kind: harness
+    board_column: discover
+    persona: staff-architect
+    max_retries: 3
+    interactive_tools: [ask, brief, grill]
+    prompt: "Pressure-test requirements, invariants, failure modes, and boundaries interactively; emit design.md."
+    memory:
+      read:
+        - { scope: global, max_bytes: 8192 }
+        - { scope: project, max_bytes: 16384 }
+        - { scope: repo, max_bytes: 12288 }
+        - { scope: workflow_type, max_bytes: 6144 }
+      write: [task.initiative.design]
+    outputs: [design.md]
+    transitions:
+      pass: micro_plan
+  - id: micro_plan
+    label: "Micro-Plan (TDD Tasks)"
+    kind: harness
+    board_column: plan
+    persona: staff-architect
+    max_retries: 4
+    prompt: "Break design.md into small, testable Changes in plan.yaml with explicit behavioral acceptance_criteria."
+    memory:
+      read:
+        - { scope: project, max_bytes: 16384 }
+        - { scope: repo, max_bytes: 12288 }
+        - { scope: task, keys: [initiative.design], max_bytes: 8192 }
+      write: [task.initiative.micro_plan]
+    outputs: [plan.md, plan.yaml]
+    transitions:
+      pass: plan_signoff
+  - id: plan_signoff
+    label: "Approve TDD Plan"
+    kind: human
+    board_column: plan
+    max_cycles: 4
+    prompt: "Verify design invariants and behavioral test criteria before starting Red-Green-Refactor execution."
+    review_artifacts: [design.md, plan.md, plan.yaml]
+    allow_plan_edit: true
+    transitions:
+      approve: execute_tdd
+      revise: micro_plan
+      back_to_brainstorm: brainstorm
+      cancel: $cancelled
+  - id: execute_tdd
+    label: "Strict TDD & Two-Stage Review Loop"
+    kind: change_loop
+    board_column: implement
+    source: plan.yaml#changes
+    execution: sequential
+    transitions:
+      all_merged: compound_docs
+      plan_invalidated: micro_plan
+    stages:
+      - id: write_failing_tests
+        label: "Red: Write Failing Tests"
+        kind: harness
+        board_column: implement
+        persona: test-verifier
+        max_retries: 3
+        prompt: "Author failing unit/integration tests directly from acceptance_criteria and design.md before any production implementation; confirm they fail for the expected reason and emit failing-tests.md."
+        memory:
+          read:
+            - { scope: global, max_bytes: 6144 }
+            - { scope: repo, max_bytes: 12288 }
+            - { scope: persona, max_bytes: 6144 }
+            - { scope: task, keys: [initiative.design, initiative.micro_plan], max_bytes: 10240 }
+          write: [task.change.failing_tests]
+        outputs: [failing-tests.md]
+        transitions:
+          pass: implement
+          plan_broken: $replan
+      - id: implement
+        label: "Green: Implement Without Gaming Tests"
+        kind: harness
+        board_column: implement
+        persona: careful-implementer
+        max_retries: 4
+        prompt: "Implement production code cleanly to make the failing test suite pass without weakening or deleting test assertions; refactor cleanly and record impl-notes.md."
+        memory:
+          read:
+            - { scope: global, max_bytes: 6144 }
+            - { scope: project, max_bytes: 12288 }
+            - { scope: repo, max_bytes: 12288 }
+            - { scope: persona, max_bytes: 6144 }
+            - { scope: task, keys: [initiative.micro_plan, change.failing_tests, change.review_comments], max_bytes: 12288 }
+          write: [task.change.impl_notes]
+          in_repo_memory_editable: true
+        outputs: [impl-notes.md]
+        transitions:
+          pass: test_review
+          plan_broken: $replan
+      - id: test_review
+        label: "Review Stage 1: Spec Compliance"
+        kind: harness
+        board_column: verify
+        persona: test-verifier
+        max_retries: 4
+        checks: [tests]
+        prompt: "Audit strictly for spec compliance: verify every acceptance criterion is satisfied, no test assertions were weakened, and no out-of-scope changes crept in; emit spec-review.md and test-report.json."
+        memory:
+          read:
+            - { scope: repo, max_bytes: 8192 }
+            - { scope: task, keys: [initiative.design, initiative.micro_plan, change.failing_tests, change.impl_notes], max_bytes: 10240 }
+          write: [task.change.spec_review]
+        outputs: [spec-review.md, test-report.json]
+        transitions:
+          pass: code_quality_review
+          backtrack_implement: implement
+          backtrack_plan: $replan
+      - id: code_quality_review
+        label: "Review Stage 2: Adversarial Code Quality"
+        kind: harness
+        board_column: verify
+        persona: adversarial-reviewer
+        max_retries: 4
+        checks: [tests, cross-arch, living-docs]
+        prompt: "Perform an independent adversarial review of architecture boundaries, edge cases, error handling, and living docs; emit review.md, arch-check.json, and docs-diff.md."
+        memory:
+          read:
+            - { scope: global, max_bytes: 6144 }
+            - { scope: project, max_bytes: 12288 }
+            - { scope: repo, max_bytes: 8192 }
+            - { scope: persona, max_bytes: 6144 }
+            - { scope: task, keys: [change.spec_review], max_bytes: 6144 }
+        outputs: [review.md, arch-check.json, docs-diff.md]
+        transitions:
+          pass: pr_signoff
+          backtrack_implement: implement
+          backtrack_plan: $replan
+      - id: pr_signoff
+        label: "Pre-PR Sign-Off"
+        kind: human
+        board_column: pr_and_merge
+        max_cycles: 5
+        review_artifacts: [failing-tests.md, spec-review.md, review.md, docs-diff.md]
+        transitions:
+          approve: push_pr
+          revise: implement
+      - id: push_pr
+        label: "Push & Open PR"
+        kind: harness
+        board_column: pr_and_merge
+        persona: release-operator
+        max_retries: 3
+        outputs: [pr-result.json]
+        transitions:
+          pass: pr_review_wait
+      - id: pr_review_wait
+        label: "PR Awaiting Review"
+        kind: wait
+        board_column: pr_and_merge
+        max_cycles: 5
+        sensor:
+          plugin: pr-sensor
+          poll_interval_secs: 90
+          config: {}
+        transitions:
+          review_comment: implement
+          changes_requested: implement
+          ci_failed: implement
+          restack_conflict: conflict_resolve
+          closed_without_merge: $needs_intervention
+          approved_and_green: merge
+          merged_externally: $change_done
+      - id: merge
+        label: "Merge Verified PR"
+        kind: harness
+        board_column: pr_and_merge
+        persona: release-operator
+        max_retries: 2
+        require_human_confirm: true
+        outputs: [merge-result.json]
+        transitions:
+          pass: $change_done
+          conflict: $needs_intervention
+      - id: conflict_resolve
+        label: "Resolve Rebase Conflict"
+        kind: harness
+        board_column: implement
+        persona: careful-implementer
+        max_retries: 6
+        artifact_inputs: [conflict-report.md, original.diff, parent-merge.diff]
+        outputs: [conflict-resolution.md]
+        transitions:
+          pass: merge_verify
+      - id: merge_verify
+        label: "Verify Conflict Resolution"
+        kind: harness
+        board_column: verify
+        persona: merge-verifier
+        max_retries: 6
+        artifact_inputs: [conflict-report.md, original.diff, parent-merge.diff, resolved.diff]
+        outputs: [merge-verify.md]
+        transitions:
+          pass: test_review
+          fail: conflict_resolve
+  - id: compound_docs
+    label: "Closing Docs & Compound Memory"
+    kind: harness
+    board_column: done
+    persona: docs-curator
+    max_retries: 2
+    memory:
+      read:
+        - { scope: project, max_bytes: 16384 }
+        - { scope: repo, max_bytes: 12288 }
+        - { scope: task, keys: [initiative.design, initiative.micro_plan], max_bytes: 10240 }
+      propose_promotions: [project, repo, workflow_type, persona]
+      in_repo_memory_editable: false
+    outputs: [docs-summary.md, memory-proposals.json]
+    transitions:
+      pass: $completed
+"#;
+
+pub const OPENSPEC_BROWNFIELD_V2_YAML: &str = r#"id: openspec-brownfield-v2
+version: 2
+workflow_family: openspec-brownfield
+summary: OpenSpec brownfield delta-spec workflow that updates living specs inside PRs and archives truth on merge.
+description: >-
+  Brownfield spec-driven workflow modeled on OpenSpec (Discover Living Specs -> Author Spec Delta -> Human Delta
+  Sign-Off -> Apply Changes with In-Repo Spec Updates -> Archive Spec Delta). Designed for mature, multi-repo
+  codebases where existing behavior is sacred: every requirement is authored as an explicit diff against current
+  specs and topology rules, applied cleanly across isolated Changes, and archived back into durable Factory Memory
+  once merged.
+best_use: Day-to-day feature evolution in mature production or multi-repo codebases where existing behavior and living documentation must stay accurate.
+memory_defaults:
+  task_max_bytes: 8192
+delivery:
+  branch_strategy: rebase_on_main
+  on_plan_invalidated: escalate_human
+  max_plan_revisions: 3
+  conflict_policy:
+    mode: harness_resolve
+    resolver_persona: careful-implementer
+    verifier_persona: merge-verifier
+    require_test_review: true
+  merge_mode: squash
+task_memory:
+  initiative:
+    - { key: current_specs, file: current-specs.md }
+    - { key: spec_delta, file: spec-delta.md }
+    - { key: delta_plan, file: plan.yaml }
+  change:
+    - { key: impl_notes, file: impl-notes.md }
+    - { key: review_comments, file: review-comments.json }
+    - { key: conflict_summary, file: conflict-summary.md }
+stages:
+  - id: discover_specs
+    label: "Discover Existing Specs"
+    kind: harness
+    board_column: discover
+    persona: staff-explorer
+    max_retries: 2
+    prompt: "Inventory current living specs, in-repo docs, topology boundaries, and affected code behavior; emit current-specs.md."
+    memory:
+      read:
+        - { scope: global, max_bytes: 8192 }
+        - { scope: project, max_bytes: 16384 }
+        - { scope: repo, max_bytes: 16384 }
+        - { scope: workflow_type, max_bytes: 6144 }
+      write: [task.initiative.current_specs]
+    outputs: [current-specs.md]
+    transitions:
+      pass: author_spec_delta
+  - id: author_spec_delta
+    label: "Author Spec Delta & Plan"
+    kind: harness
+    board_column: plan
+    persona: staff-architect
+    max_retries: 4
+    interactive_tools: [ask, brief, grill]
+    prompt: "Author an explicit ADDED/MODIFIED/REMOVED spec delta (spec-delta.md) against current-specs.md and decompose delivery into plan.md and plan.yaml."
+    memory:
+      read:
+        - { scope: global, max_bytes: 8192 }
+        - { scope: project, max_bytes: 16384 }
+        - { scope: repo, max_bytes: 12288 }
+        - { scope: task, keys: [initiative.current_specs], max_bytes: 10240 }
+      write: [task.initiative.spec_delta, task.initiative.delta_plan]
+    outputs: [spec-delta.md, plan.md, plan.yaml]
+    transitions:
+      pass: delta_signoff
+      re_discover: discover_specs
+  - id: delta_signoff
+    label: "Approve Spec Delta"
+    kind: human
+    board_column: plan
+    max_cycles: 4
+    prompt: "Review the proposed behavior delta against existing specs and approve or edit plan.yaml before implementation."
+    review_artifacts: [current-specs.md, spec-delta.md, plan.md, plan.yaml]
+    allow_plan_edit: true
+    transitions:
+      approve: apply_delta
+      revise: author_spec_delta
+      cancel: $cancelled
+  - id: apply_delta
+    label: "Apply Spec Delta Changes"
+    kind: change_loop
+    board_column: implement
+    source: plan.yaml#changes
+    execution: sequential
+    transitions:
+      all_merged: archive_spec_delta
+      plan_invalidated: author_spec_delta
+    stages:
+      - id: implement
+        label: "Implement & Update In-Repo Specs"
+        kind: harness
+        board_column: implement
+        persona: careful-implementer
+        max_retries: 4
+        prompt: "Apply this Change's code and in-repo living spec updates cleanly while preserving untouched existing behavior; emit impl-notes.md."
+        memory:
+          read:
+            - { scope: global, max_bytes: 6144 }
+            - { scope: project, max_bytes: 12288 }
+            - { scope: repo, max_bytes: 12288 }
+            - { scope: persona, max_bytes: 6144 }
+            - { scope: task, keys: [initiative.spec_delta, initiative.delta_plan, change.review_comments], max_bytes: 12288 }
+          write: [task.change.impl_notes]
+          in_repo_memory_editable: true
+        outputs: [impl-notes.md]
+        transitions:
+          pass: test_review
+          plan_broken: $replan
+      - id: test_review
+        label: "Verify Delta, Arch & Living Docs"
+        kind: harness
+        board_column: verify
+        persona: adversarial-reviewer
+        max_retries: 4
+        checks: [tests, cross-arch, living-docs]
+        prompt: "Verify tests, backward compatibility, cross-architecture rules, and living spec updates against spec-delta.md."
+        outputs: [test-report.json, review.md, arch-check.json, docs-diff.md]
+        transitions:
+          pass: pr_signoff
+          backtrack_implement: implement
+          backtrack_plan: $replan
+      - id: pr_signoff
+        label: "Pre-PR Sign-Off"
+        kind: human
+        board_column: pr_and_merge
+        max_cycles: 5
+        review_artifacts: [spec-delta.md, review.md, engine-arch-check.json, docs-diff.md]
+        transitions:
+          approve: push_pr
+          revise: implement
+      - id: push_pr
+        label: "Push & Open Delta PR"
+        kind: harness
+        board_column: pr_and_merge
+        persona: release-operator
+        max_retries: 3
+        outputs: [pr-result.json]
+        transitions:
+          pass: pr_review_wait
+      - id: pr_review_wait
+        label: "PR Awaiting Review"
+        kind: wait
+        board_column: pr_and_merge
+        max_cycles: 5
+        sensor:
+          plugin: pr-sensor
+          poll_interval_secs: 90
+          config: {}
+        transitions:
+          review_comment: implement
+          changes_requested: implement
+          ci_failed: implement
+          restack_conflict: conflict_resolve
+          closed_without_merge: $needs_intervention
+          approved_and_green: merge
+          merged_externally: $change_done
+      - id: merge
+        label: "Merge Delta PR"
+        kind: harness
+        board_column: pr_and_merge
+        persona: release-operator
+        max_retries: 2
+        require_human_confirm: true
+        outputs: [merge-result.json]
+        transitions:
+          pass: $change_done
+          conflict: $needs_intervention
+      - id: conflict_resolve
+        label: "Resolve Rebase Conflict"
+        kind: harness
+        board_column: implement
+        persona: careful-implementer
+        max_retries: 6
+        artifact_inputs: [conflict-report.md, original.diff, parent-merge.diff]
+        outputs: [conflict-resolution.md]
+        transitions:
+          pass: merge_verify
+      - id: merge_verify
+        label: "Verify Conflict Resolution"
+        kind: harness
+        board_column: verify
+        persona: merge-verifier
+        max_retries: 6
+        artifact_inputs: [conflict-report.md, original.diff, parent-merge.diff, resolved.diff]
+        outputs: [merge-verify.md]
+        transitions:
+          pass: test_review
+          fail: conflict_resolve
+  - id: archive_spec_delta
+    label: "Archive Delta & Compound Memory"
+    kind: harness
+    board_column: done
+    persona: docs-curator
+    max_retries: 2
+    prompt: "Archive merged spec-delta.md into canonical Project/Repository memory proposals and emit spec-archive.md plus memory-proposals.json."
+    memory:
+      read:
+        - { scope: project, max_bytes: 16384 }
+        - { scope: repo, max_bytes: 12288 }
+        - { scope: task, keys: [initiative.current_specs, initiative.spec_delta, initiative.delta_plan], max_bytes: 12288 }
+      propose_promotions: [project, repo, workflow_type, persona]
+      in_repo_memory_editable: false
+    outputs: [spec-archive.md, memory-proposals.json]
+    transitions:
+      pass: $completed
+"#;
+
+pub const RALPH_ORACLE_V2_YAML: &str = r#"id: ralph-oracle-v2
+version: 2
+workflow_family: ralph-oracle
+summary: Bounded autonomous fresh-context loop iterating against a deterministic test/build oracle with zero inner human gates.
+description: >-
+  Ralph-Wiggum-style autonomous iteration playbook built for verifiable batch work. After upfront checklist planning
+  and a single human plan approval, each Change runs in a fresh isolated worktree iterating between careful-implementer
+  and test-verifier (deterministic test/build/typecheck oracle) with zero inner human sign-off gates until green or
+  bounded retry/budget limits trigger intervention, then opens PRs and polls CI/review automatically.
+best_use: Mechanical migrations, SDK/dependency upgrades, lint or strict-typing sweeps, test backfills, and batch refactors with an unambiguous compiler/test oracle.
+memory_defaults:
+  task_max_bytes: 6144
+delivery:
+  branch_strategy: rebase_on_main
+  on_plan_invalidated: auto_replan_v2
+  max_plan_revisions: 3
+  conflict_policy:
+    mode: harness_resolve
+    resolver_persona: careful-implementer
+    verifier_persona: merge-verifier
+    require_test_review: true
+  merge_mode: squash
+task_memory:
+  initiative:
+    - { key: scope, file: scope.md }
+    - { key: checklist_plan, file: plan.yaml }
+  change:
+    - { key: oracle_notes, file: oracle-notes.md }
+    - { key: review_comments, file: review-comments.json }
+    - { key: conflict_summary, file: conflict-summary.md }
+stages:
+  - id: discover_scope
+    label: "Discover Oracle & Targets"
+    kind: harness
+    board_column: discover
+    persona: staff-explorer
+    max_retries: 2
+    prompt: "Identify all target files, build/test oracle commands, and deterministic pass criteria; emit scope.md."
+    memory:
+      read:
+        - { scope: project, max_bytes: 12288 }
+        - { scope: repo, max_bytes: 12288 }
+        - { scope: workflow_type, max_bytes: 4096 }
+      write: [task.initiative.scope]
+    outputs: [scope.md]
+    transitions:
+      pass: plan
+  - id: plan
+    label: "Plan Atomic Oracle Checklist"
+    kind: harness
+    board_column: plan
+    persona: staff-architect
+    max_retries: 3
+    prompt: "Generate an atomic, independently verifiable checklist of Changes in plan.yaml with explicit oracle commands in acceptance_criteria."
+    memory:
+      read:
+        - { scope: project, max_bytes: 12288 }
+        - { scope: repo, max_bytes: 12288 }
+        - { scope: task, keys: [initiative.scope], max_bytes: 6144 }
+      write: [task.initiative.checklist_plan]
+    outputs: [plan.md, plan.yaml]
+    transitions:
+      pass: plan_signoff
+  - id: plan_signoff
+    label: "Approve Autonomous Checklist"
+    kind: human
+    board_column: plan
+    max_cycles: 4
+    prompt: "Confirm scope, oracle pass criteria, and budget safety before launching hands-off autonomous iteration."
+    review_artifacts: [scope.md, plan.md, plan.yaml]
+    allow_plan_edit: true
+    transitions:
+      approve: oracle_loop
+      revise: plan
+      cancel: $cancelled
+  - id: oracle_loop
+    label: "Autonomous Oracle Loop"
+    kind: change_loop
+    board_column: implement
+    source: plan.yaml#changes
+    execution: dependency_dag
+    transitions:
+      all_merged: compound_docs
+      plan_invalidated: plan
+    stages:
+      - id: implement
+        label: "Iterate Against Oracle"
+        kind: harness
+        board_column: implement
+        persona: careful-implementer
+        max_retries: 6
+        prompt: "Execute this checklist Change cleanly in a fresh context, addressing any prior oracle failures recorded in oracle-notes.md."
+        memory:
+          read:
+            - { scope: repo, max_bytes: 10240 }
+            - { scope: persona, max_bytes: 4096 }
+            - { scope: task, keys: [change.oracle_notes, change.review_comments], max_bytes: 4096 }
+            - { scope: task, keys: [initiative.checklist_plan], max_bytes: 4096 }
+          write: [task.change.oracle_notes]
+          in_repo_memory_editable: true
+        outputs: [oracle-notes.md]
+        transitions:
+          pass: test_review
+          plan_broken: $replan
+      - id: test_review
+        label: "Run Deterministic Oracle"
+        kind: harness
+        board_column: verify
+        persona: test-verifier
+        max_retries: 6
+        checks: [tests]
+        prompt: "Run the exact deterministic build/typecheck/test oracle for this Change; emit test-report.json, record actionable failure diagnostics in oracle-notes.md when backtracking, and backtrack on any failure."
+        memory:
+          read:
+            - { scope: repo, max_bytes: 8192 }
+            - { scope: task, keys: [change.oracle_notes], max_bytes: 3072 }
+            - { scope: task, keys: [initiative.checklist_plan], max_bytes: 3072 }
+          write: [task.change.oracle_notes]
+        outputs: [test-report.json, oracle-notes.md]
+        transitions:
+          pass: push_pr
+          backtrack_implement: implement
+          backtrack_plan: $replan
+      - id: push_pr
+        label: "Push Verified PR"
+        kind: harness
+        board_column: pr_and_merge
+        persona: release-operator
+        max_retries: 3
+        outputs: [pr-result.json]
+        transitions:
+          pass: pr_review_wait
+      - id: pr_review_wait
+        label: "PR Awaiting Review & CI"
+        kind: wait
+        board_column: pr_and_merge
+        max_cycles: 5
+        sensor:
+          plugin: pr-sensor
+          poll_interval_secs: 90
+          config: {}
+        transitions:
+          review_comment: implement
+          changes_requested: implement
+          ci_failed: implement
+          restack_conflict: conflict_resolve
+          closed_without_merge: $needs_intervention
+          approved_and_green: merge
+          merged_externally: $change_done
+      - id: merge
+        label: "Merge Verified PR"
+        kind: harness
+        board_column: pr_and_merge
+        persona: release-operator
+        max_retries: 2
+        require_human_confirm: true
+        outputs: [merge-result.json]
+        transitions:
+          pass: $change_done
+          conflict: $needs_intervention
+      - id: conflict_resolve
+        label: "Resolve Rebase Conflict"
+        kind: harness
+        board_column: implement
+        persona: careful-implementer
+        max_retries: 6
+        artifact_inputs: [conflict-report.md, original.diff, parent-merge.diff]
+        outputs: [conflict-resolution.md]
+        transitions:
+          pass: merge_verify
+      - id: merge_verify
+        label: "Verify Conflict Resolution"
+        kind: harness
+        board_column: verify
+        persona: merge-verifier
+        max_retries: 6
+        artifact_inputs: [conflict-report.md, original.diff, parent-merge.diff, resolved.diff]
+        outputs: [merge-verify.md]
+        transitions:
+          pass: test_review
+          fail: conflict_resolve
+  - id: compound_docs
+    label: "Batch Summary & Compound Memory"
+    kind: harness
+    board_column: done
+    persona: docs-curator
+    max_retries: 2
+    memory:
+      read:
+        - { scope: project, max_bytes: 12288 }
+        - { scope: repo, max_bytes: 10240 }
+        - { scope: task, keys: [initiative.scope, initiative.checklist_plan], max_bytes: 8192 }
+      propose_promotions: [project, repo, workflow_type, persona]
+      in_repo_memory_editable: false
+    outputs: [docs-summary.md, memory-proposals.json]
+    transitions:
+      pass: $completed
+"#;
+
+pub const BMAD_AGILE_V2_YAML: &str = r#"id: bmad-agile-v2
+version: 2
+workflow_family: bmad-agile
+summary: BMAD multi-role agile handoffs (Analyst -> PM PRD -> Architect -> SM Story Sharding -> Dev -> QA).
+description: >-
+  Structured agile delivery playbook modeled on BMAD-METHOD. Separates upstream product and architectural specification
+  from story execution through distinct role phases—Analyst Brief, interactive PM PRD, Architecture Spec, human Spec
+  Sign-Off, Scrum Master Story Sharding into plan.yaml, human Backlog Sign-Off, sequential fresh-context Story Dev and
+  adversarial QA verification per Change, PR review wait, and a closing retrospective/documentation distillation stage.
+  Uses protected built-in personas out of the box and can be customized with dedicated bmad-* personas at any time.
+best_use: Ambiguous, high-stakes product initiatives or cross-team epics where PRD, architecture, and story sharding each merit separate rigor and human sign-off.
+memory_defaults:
+  task_max_bytes: 8192
+delivery:
+  branch_strategy: rebase_on_main
+  on_plan_invalidated: escalate_human
+  max_plan_revisions: 3
+  conflict_policy:
+    mode: harness_resolve
+    resolver_persona: careful-implementer
+    verifier_persona: merge-verifier
+    require_test_review: true
+  merge_mode: squash
+task_memory:
+  initiative:
+    - { key: brief, file: project-brief.md }
+    - { key: prd, file: prd.md }
+    - { key: architecture, file: architecture.md }
+    - { key: stories_plan, file: plan.yaml }
+  change:
+    - { key: dev_notes, file: dev-notes.md }
+    - { key: qa_report, file: qa-report.md }
+    - { key: review_comments, file: review-comments.json }
+    - { key: conflict_summary, file: conflict-summary.md }
+stages:
+  - id: analyst_brief
+    label: "Analyst: Project Brief"
+    kind: harness
+    board_column: discover
+    persona: staff-explorer
+    max_retries: 2
+    prompt: "Act as BMAD Analyst: map target repositories, user context, constraints, and open risks into project-brief.md."
+    memory:
+      read:
+        - { scope: global, max_bytes: 8192 }
+        - { scope: project, max_bytes: 16384 }
+        - { scope: repo, max_bytes: 12288 }
+        - { scope: workflow_type, max_bytes: 6144 }
+      write: [task.initiative.brief]
+    outputs: [project-brief.md]
+    transitions:
+      pass: pm_prd
+  - id: pm_prd
+    label: "PM: Product Requirements (PRD)"
+    kind: harness
+    board_column: discover
+    persona: staff-architect
+    max_retries: 3
+    interactive_tools: [ask, brief, grill]
+    prompt: "Act as BMAD Product Manager: refine goals, user journeys, non-goals, and functional/non-functional acceptance criteria interactively; emit prd.md."
+    memory:
+      read:
+        - { scope: project, max_bytes: 16384 }
+        - { scope: task, keys: [initiative.brief], max_bytes: 8192 }
+      write: [task.initiative.prd]
+    outputs: [prd.md]
+    transitions:
+      pass: architect_design
+      re_analyze: analyst_brief
+  - id: architect_design
+    label: "Architect: System Specification"
+    kind: harness
+    board_column: plan
+    persona: staff-architect
+    max_retries: 3
+    interactive_tools: [grill]
+    prompt: "Act as BMAD Architect: translate prd.md into concrete component boundaries, contracts, data models, and cross-repo topology rules in architecture.md."
+    memory:
+      read:
+        - { scope: global, max_bytes: 8192 }
+        - { scope: project, max_bytes: 16384 }
+        - { scope: repo, max_bytes: 12288 }
+        - { scope: task, keys: [initiative.brief, initiative.prd], max_bytes: 10240 }
+      write: [task.initiative.architecture]
+    outputs: [architecture.md]
+    transitions:
+      pass: spec_signoff
+      revise_prd: pm_prd
+  - id: spec_signoff
+    label: "Spec Sign-Off (PRD + Arch)"
+    kind: human
+    board_column: plan
+    max_cycles: 4
+    prompt: "Approve project-brief.md, prd.md, and architecture.md before sharding the epic into implementable stories."
+    review_artifacts: [project-brief.md, prd.md, architecture.md]
+    transitions:
+      approve: shard_stories
+      revise_prd: pm_prd
+      revise_arch: architect_design
+      cancel: $cancelled
+  - id: shard_stories
+    label: "SM: Shard Stories (plan.yaml)"
+    kind: harness
+    board_column: plan
+    persona: staff-architect
+    max_retries: 4
+    prompt: "Act as BMAD Scrum Master: shard prd.md and architecture.md into self-contained, ordered Story Changes in plan.yaml and plan.md with explicit acceptance_criteria."
+    memory:
+      read:
+        - { scope: project, max_bytes: 16384 }
+        - { scope: repo, max_bytes: 10240 }
+        - { scope: workflow_type, max_bytes: 6144 }
+        - { scope: task, keys: [initiative.prd, initiative.architecture], max_bytes: 12288 }
+      write: [task.initiative.stories_plan]
+    outputs: [plan.md, plan.yaml]
+    transitions:
+      pass: backlog_signoff
+  - id: backlog_signoff
+    label: "Approve Sharded Story Backlog"
+    kind: human
+    board_column: plan
+    max_cycles: 4
+    prompt: "Review and optionally edit the sharded Story sequence in plan.yaml before launching Dev workers."
+    review_artifacts: [plan.md, plan.yaml]
+    allow_plan_edit: true
+    transitions:
+      approve: execute_stories
+      revise: shard_stories
+      back_to_spec: architect_design
+      cancel: $cancelled
+  - id: execute_stories
+    label: "Story Sprint Loop (Dev -> QA)"
+    kind: change_loop
+    board_column: implement
+    source: plan.yaml#changes
+    execution: sequential
+    transitions:
+      all_merged: retro_docs
+      plan_invalidated: shard_stories
+    stages:
+      - id: implement
+        label: "Dev: Implement Sharded Story"
+        kind: harness
+        board_column: implement
+        persona: careful-implementer
+        max_retries: 4
+        prompt: "Act as BMAD Dev: implement only this sharded Story in its isolated worktree against architecture.md and acceptance_criteria; record dev-notes.md."
+        memory:
+          read:
+            - { scope: global, max_bytes: 6144 }
+            - { scope: project, max_bytes: 12288 }
+            - { scope: repo, max_bytes: 12288 }
+            - { scope: persona, max_bytes: 6144 }
+            - { scope: task, keys: [initiative.architecture, initiative.stories_plan, change.review_comments], max_bytes: 12288 }
+          write: [task.change.dev_notes]
+          in_repo_memory_editable: true
+        outputs: [dev-notes.md]
+        transitions:
+          pass: test_review
+          plan_broken: $replan
+      - id: test_review
+        label: "QA: Verify Story & Arch Gates"
+        kind: harness
+        board_column: verify
+        persona: adversarial-reviewer
+        max_retries: 4
+        checks: [tests, cross-arch, living-docs]
+        prompt: "Act as BMAD QA: independently verify acceptance criteria, edge cases, automated tests, cross-architecture boundaries, and living docs; emit qa-report.md."
+        memory:
+          read:
+            - { scope: project, max_bytes: 12288 }
+            - { scope: repo, max_bytes: 8192 }
+            - { scope: persona, max_bytes: 6144 }
+            - { scope: task, keys: [initiative.prd, initiative.architecture, change.dev_notes], max_bytes: 10240 }
+          write: [task.change.qa_report]
+        outputs: [qa-report.md, test-report.json, review.md, arch-check.json, docs-diff.md]
+        transitions:
+          pass: pr_signoff
+          backtrack_implement: implement
+          backtrack_plan: $replan
+      - id: pr_signoff
+        label: "Pre-PR Story Sign-Off"
+        kind: human
+        board_column: pr_and_merge
+        max_cycles: 5
+        review_artifacts: [dev-notes.md, qa-report.md, review.md, engine-arch-check.json, docs-diff.md]
+        transitions:
+          approve: push_pr
+          revise: implement
+      - id: push_pr
+        label: "Push & Open Story PR"
+        kind: harness
+        board_column: pr_and_merge
+        persona: release-operator
+        max_retries: 3
+        outputs: [pr-result.json]
+        transitions:
+          pass: pr_review_wait
+      - id: pr_review_wait
+        label: "Story PR Awaiting Review"
+        kind: wait
+        board_column: pr_and_merge
+        max_cycles: 5
+        sensor:
+          plugin: pr-sensor
+          poll_interval_secs: 90
+          config: {}
+        transitions:
+          review_comment: implement
+          changes_requested: implement
+          ci_failed: implement
+          restack_conflict: conflict_resolve
+          closed_without_merge: $needs_intervention
+          approved_and_green: merge
+          merged_externally: $change_done
+      - id: merge
+        label: "Merge Story PR"
+        kind: harness
+        board_column: pr_and_merge
+        persona: release-operator
+        max_retries: 2
+        require_human_confirm: true
+        outputs: [merge-result.json]
+        transitions:
+          pass: $change_done
+          conflict: $needs_intervention
+      - id: conflict_resolve
+        label: "Resolve Rebase Conflict"
+        kind: harness
+        board_column: implement
+        persona: careful-implementer
+        max_retries: 6
+        artifact_inputs: [conflict-report.md, original.diff, parent-merge.diff]
+        outputs: [conflict-resolution.md]
+        transitions:
+          pass: merge_verify
+      - id: merge_verify
+        label: "Verify Conflict Resolution"
+        kind: harness
+        board_column: verify
+        persona: merge-verifier
+        max_retries: 6
+        artifact_inputs: [conflict-report.md, original.diff, parent-merge.diff, resolved.diff]
+        outputs: [merge-verify.md]
+        transitions:
+          pass: test_review
+          fail: conflict_resolve
+  - id: retro_docs
+    label: "Retrospective Docs & Compound Memory"
+    kind: harness
+    board_column: done
+    persona: docs-curator
+    max_retries: 2
+    prompt: "Synthesize completed stories, update cross-cutting documentation, and propose durable WorkflowType/Persona/Project memory improvements."
+    memory:
+      read:
+        - { scope: project, max_bytes: 16384 }
+        - { scope: repo, max_bytes: 12288 }
+        - { scope: task, keys: [initiative.prd, initiative.architecture, initiative.stories_plan], max_bytes: 12288 }
+      propose_promotions: [project, repo, workflow_type, persona]
+      in_repo_memory_editable: false
+    outputs: [docs-summary.md, memory-proposals.json]
+    transitions:
+      pass: $completed
+"#;
+
+/// Built-in 10-playbook Workflow v2 catalog (5 core + 5 methodology playbooks).
 pub fn builtin_workflow_catalog() -> Vec<WorkflowSpecV2> {
     [
         FEATURE_SDLC_V2_YAML,
@@ -583,6 +1786,11 @@ pub fn builtin_workflow_catalog() -> Vec<WorkflowSpecV2> {
         REFACTOR_STACKED_V2_YAML,
         RESEARCH_SPIKE_V2_YAML,
         DOC_SYNC_V2_YAML,
+        GSD_WAVES_V2_YAML,
+        SUPERPOWERS_TDD_V2_YAML,
+        OPENSPEC_BROWNFIELD_V2_YAML,
+        RALPH_ORACLE_V2_YAML,
+        BMAD_AGILE_V2_YAML,
     ]
     .into_iter()
     .map(|raw| parse_and_validate_workflow_v2(raw).expect("built-in WorkflowSpecV2 must be valid"))
@@ -596,6 +1804,11 @@ pub fn load_builtin_workflow_yaml(id: &str) -> Option<&'static str> {
         "refactor-stacked-v2" => Some(REFACTOR_STACKED_V2_YAML),
         "research-spike-v2" => Some(RESEARCH_SPIKE_V2_YAML),
         "doc-sync-v2" => Some(DOC_SYNC_V2_YAML),
+        "gsd-waves-v2" => Some(GSD_WAVES_V2_YAML),
+        "superpowers-tdd-v2" => Some(SUPERPOWERS_TDD_V2_YAML),
+        "openspec-brownfield-v2" => Some(OPENSPEC_BROWNFIELD_V2_YAML),
+        "ralph-oracle-v2" => Some(RALPH_ORACLE_V2_YAML),
+        "bmad-agile-v2" => Some(BMAD_AGILE_V2_YAML),
         _ => None,
     }
 }
@@ -729,7 +1942,15 @@ pub fn adapt_v1_to_v2(v1: &WorkflowSpec) -> WorkflowSpecV2 {
         id: v1.id.clone(),
         version: 1,
         workflow_family: "feature-sdlc".into(),
-        description: Some("Adapted legacy M1a v1 workflow".into()),
+        summary: Some("Legacy M1a 6-stage linear SDLC pipeline (single-PR).".into()),
+        description: Some(
+            "Adapted versionless M1a v1 workflow preserving interactive plan and pre-PR approval gates as coordinator-only human stages."
+                .into(),
+        ),
+        best_use: Some(
+            "Backwards-compatible single-PR runs or validating legacy versionless M1a workflow YAML files."
+                .into(),
+        ),
         memory_defaults: MemoryDefaultsConfig::default(),
         delivery: DeliveryConfig::default(),
         task_memory: TaskMemoryConfig::default(),
@@ -786,11 +2007,15 @@ pub fn validate_workflow_v2(spec: &WorkflowSpecV2) -> EngineResult<()> {
         });
     }
 
+    let (init_keys, change_keys) = validate_task_memory_config(&spec.id, &spec.task_memory)?;
+
     validate_stage_scope(
         &spec.id,
         &spec.stages,
         false,
         spec.delivery.max_plan_revisions,
+        &init_keys,
+        &change_keys,
     )?;
 
     for s in &spec.stages {
@@ -810,11 +2035,96 @@ pub fn validate_workflow_v2(spec: &WorkflowSpecV2) -> EngineResult<()> {
                     reason: "nested `change_loop` inside `change_loop` is forbidden".into(),
                 });
             }
-            validate_stage_scope(&spec.id, &s.stages, true, spec.delivery.max_plan_revisions)?;
+            validate_stage_scope(
+                &spec.id,
+                &s.stages,
+                true,
+                spec.delivery.max_plan_revisions,
+                &init_keys,
+                &change_keys,
+            )?;
         }
     }
 
     Ok(())
+}
+
+pub fn is_safe_workflow_task_memory_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 64
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn is_safe_task_memory_filename(file: &str) -> bool {
+    !file.is_empty()
+        && file != "."
+        && file != ".."
+        && !file.contains('/')
+        && !file.contains('\\')
+        && !file.contains('\0')
+}
+
+fn validate_task_memory_config<'a>(
+    workflow_id: &str,
+    cfg: &'a TaskMemoryConfig,
+) -> EngineResult<(BTreeSet<&'a str>, BTreeSet<&'a str>)> {
+    let mut init_keys = BTreeSet::new();
+    for decl in &cfg.initiative {
+        if !is_safe_workflow_task_memory_key(&decl.key) {
+            return Err(EngineError::InvalidWorkflow {
+                workflow_id: workflow_id.into(),
+                reason: format!(
+                    "invalid task_memory.initiative key `{}` (must match [A-Za-z0-9_-]{{1,64}}; slashes and coordinator namespaces are forbidden)",
+                    decl.key
+                ),
+            });
+        }
+        if !is_safe_task_memory_filename(&decl.file) {
+            return Err(EngineError::InvalidWorkflow {
+                workflow_id: workflow_id.into(),
+                reason: format!(
+                    "invalid task_memory.initiative file `{}` for key `{}`",
+                    decl.file, decl.key
+                ),
+            });
+        }
+        if !init_keys.insert(decl.key.as_str()) {
+            return Err(EngineError::InvalidWorkflow {
+                workflow_id: workflow_id.into(),
+                reason: format!("duplicate task_memory.initiative key `{}`", decl.key),
+            });
+        }
+    }
+    let mut change_keys = BTreeSet::new();
+    for decl in &cfg.change {
+        if !is_safe_workflow_task_memory_key(&decl.key) {
+            return Err(EngineError::InvalidWorkflow {
+                workflow_id: workflow_id.into(),
+                reason: format!(
+                    "invalid task_memory.change key `{}` (must match [A-Za-z0-9_-]{{1,64}}; slashes and coordinator namespaces are forbidden)",
+                    decl.key
+                ),
+            });
+        }
+        if !is_safe_task_memory_filename(&decl.file) {
+            return Err(EngineError::InvalidWorkflow {
+                workflow_id: workflow_id.into(),
+                reason: format!(
+                    "invalid task_memory.change file `{}` for key `{}`",
+                    decl.file, decl.key
+                ),
+            });
+        }
+        if !change_keys.insert(decl.key.as_str()) {
+            return Err(EngineError::InvalidWorkflow {
+                workflow_id: workflow_id.into(),
+                reason: format!("duplicate task_memory.change key `{}`", decl.key),
+            });
+        }
+    }
+    Ok((init_keys, change_keys))
 }
 
 fn validate_stage_scope(
@@ -822,6 +2132,8 @@ fn validate_stage_scope(
     stages: &[WorkflowStageSpecV2],
     is_inner_change_loop: bool,
     max_plan_revisions: u32,
+    init_keys: &BTreeSet<&str>,
+    change_keys: &BTreeSet<&str>,
 ) -> EngineResult<()> {
     let mut stage_ids = BTreeSet::new();
     for stage in stages {
@@ -910,6 +2222,108 @@ fn validate_stage_scope(
                     stage.id
                 ),
             });
+        }
+
+        // Task-memory namespace & scope-ownership checks:
+        // - Workflows may only read/write declared workflow-owned task_memory keys (never coordinator namespaces).
+        // - Outer stages may only write `task.initiative.*`; inner change_loop stages may only write `task.change.*`.
+        if let Some(mem_cfg) = stage.memory.as_ref() {
+            for write_spec in &mem_cfg.write {
+                let normalized = write_spec.strip_prefix("task.").unwrap_or(write_spec);
+                if let Some(key) = normalized.strip_prefix("initiative.") {
+                    if is_inner_change_loop {
+                        return Err(EngineError::InvalidWorkflow {
+                            workflow_id: workflow_id.into(),
+                            reason: format!(
+                                "inner change_loop stage `{}` cannot write initiative-scoped task memory `{write_spec}`",
+                                stage.id
+                            ),
+                        });
+                    }
+                    if !init_keys.contains(key) {
+                        return Err(EngineError::InvalidWorkflow {
+                            workflow_id: workflow_id.into(),
+                            reason: format!(
+                                "stage `{}` writes undeclared task_memory.initiative key `{key}`",
+                                stage.id
+                            ),
+                        });
+                    }
+                } else if let Some(key) = normalized.strip_prefix("change.") {
+                    if !is_inner_change_loop {
+                        return Err(EngineError::InvalidWorkflow {
+                            workflow_id: workflow_id.into(),
+                            reason: format!(
+                                "outer stage `{}` cannot write change-scoped task memory `{write_spec}`",
+                                stage.id
+                            ),
+                        });
+                    }
+                    if !change_keys.contains(key) {
+                        return Err(EngineError::InvalidWorkflow {
+                            workflow_id: workflow_id.into(),
+                            reason: format!(
+                                "stage `{}` writes undeclared task_memory.change key `{key}`",
+                                stage.id
+                            ),
+                        });
+                    }
+                } else {
+                    return Err(EngineError::InvalidWorkflow {
+                        workflow_id: workflow_id.into(),
+                        reason: format!(
+                            "stage `{}` declares invalid task memory write `{write_spec}` (expected `task.initiative.<key>` or `task.change.<key>`)",
+                            stage.id
+                        ),
+                    });
+                }
+            }
+            for read_rule in &mem_cfg.read {
+                if read_rule.scope != MemoryLayer::Task {
+                    continue;
+                }
+                for key_spec in &read_rule.keys {
+                    let normalized = key_spec.strip_prefix("task.").unwrap_or(key_spec);
+                    if let Some(key) = normalized.strip_prefix("initiative.") {
+                        if !init_keys.contains(key) {
+                            return Err(EngineError::InvalidWorkflow {
+                                workflow_id: workflow_id.into(),
+                                reason: format!(
+                                    "stage `{}` reads undeclared task_memory.initiative key `{key}`",
+                                    stage.id
+                                ),
+                            });
+                        }
+                    } else if let Some(key) = normalized.strip_prefix("change.") {
+                        if !is_inner_change_loop {
+                            return Err(EngineError::InvalidWorkflow {
+                                workflow_id: workflow_id.into(),
+                                reason: format!(
+                                    "outer stage `{}` cannot read change-scoped task memory `{key_spec}`",
+                                    stage.id
+                                ),
+                            });
+                        }
+                        if !change_keys.contains(key) {
+                            return Err(EngineError::InvalidWorkflow {
+                                workflow_id: workflow_id.into(),
+                                reason: format!(
+                                    "stage `{}` reads undeclared task_memory.change key `{key}`",
+                                    stage.id
+                                ),
+                            });
+                        }
+                    } else {
+                        return Err(EngineError::InvalidWorkflow {
+                            workflow_id: workflow_id.into(),
+                            reason: format!(
+                                "stage `{}` declares invalid task memory read key `{key_spec}` (expected `initiative.<key>` or `change.<key>`)",
+                                stage.id
+                            ),
+                        });
+                    }
+                }
+            }
         }
     }
 

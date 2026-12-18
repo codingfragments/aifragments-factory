@@ -43,10 +43,11 @@ pub use v2_runtime::{
     resolve_transition_target_from_key,
 };
 pub use workflow_v2::{
-    BUGFIX_FAST_V2_YAML, DOC_SYNC_V2_YAML, FEATURE_SDLC_V2_YAML, REFACTOR_STACKED_V2_YAML,
-    RESEARCH_SPIKE_V2_YAML, adapt_v1_to_v2, builtin_workflow_catalog, is_legacy_v1_yaml,
-    load_builtin_workflow_yaml, parse_and_validate_workflow_v2, validate_workflow_v2,
-    workflow_needs_implicit_singleton_change,
+    BMAD_AGILE_V2_YAML, BUGFIX_FAST_V2_YAML, DOC_SYNC_V2_YAML, FEATURE_SDLC_V2_YAML,
+    GSD_WAVES_V2_YAML, OPENSPEC_BROWNFIELD_V2_YAML, RALPH_ORACLE_V2_YAML, REFACTOR_STACKED_V2_YAML,
+    RESEARCH_SPIKE_V2_YAML, SUPERPOWERS_TDD_V2_YAML, adapt_v1_to_v2, builtin_workflow_catalog,
+    is_legacy_v1_yaml, load_builtin_workflow_yaml, parse_and_validate_workflow_v2,
+    validate_workflow_v2, workflow_needs_implicit_singleton_change,
 };
 pub use worktrees::{
     ChangedPathEntry, ChangedPathKind, RepoDiffSnapshot, WorkspaceDiffReport, WorkspaceManifest,

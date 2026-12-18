@@ -3383,7 +3383,7 @@ mod tests {
                 "real daemon startup reconciliation MUST resume durable `re_discover` into `discover` attempt #2!"
             );
 
-            // Verify GET /api/workflows serves all 5 built-in Workflow v2 playbooks & 8 built-in personas!
+            // Verify GET /api/workflows serves all 10 built-in Workflow v2 playbooks & 8 built-in personas!
             let wf_resp = app
                 .clone()
                 .oneshot(Request::get("/api/workflows").body(Body::empty()).unwrap())
@@ -3396,7 +3396,12 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
-            assert_eq!(wf_body.workflows.len(), 5);
+            assert_eq!(wf_body.workflows.len(), 10);
+            assert!(wf_body.workflows.iter().all(|w| {
+                w.summary.as_deref().is_some_and(|s| !s.is_empty())
+                    && w.description.as_deref().is_some_and(|s| !s.is_empty())
+                    && w.best_use.as_deref().is_some_and(|s| !s.is_empty())
+            }));
             let personas = state.store.lock().unwrap().list_personas().unwrap();
             assert!(personas.iter().any(|p| p.id == "merge-verifier"));
             assert!(personas.iter().any(|p| p.id == "docs-curator"));

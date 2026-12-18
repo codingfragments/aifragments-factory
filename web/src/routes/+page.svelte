@@ -8,6 +8,11 @@
 		stageKindBadgeClasses,
 		statusBadgeClasses
 	} from '$lib/board';
+	import {
+		getWorkflowDisplayMeta,
+		LEGACY_V1_WORKFLOW_META,
+		summarizeWorkflowStages
+	} from '$lib/hub';
 	import { missionStore } from '$lib/store.svelte';
 
 	const swimlanes = $derived(buildProjectSwimlanes(missionStore.snapshot));
@@ -35,6 +40,16 @@
 	);
 	const selectedWorkflowSpec = $derived(
 		missionStore.workflows.find((w) => w.id === selectedWorkflowId)
+	);
+	const selectedWorkflowMeta = $derived(
+		selectedWorkflowId === 'default-sdlc-v1'
+			? LEGACY_V1_WORKFLOW_META
+			: selectedWorkflowSpec
+				? getWorkflowDisplayMeta(selectedWorkflowSpec)
+				: null
+	);
+	const selectedWorkflowStages = $derived(
+		selectedWorkflowSpec ? summarizeWorkflowStages(selectedWorkflowSpec) : null
 	);
 	// P1 #1: Require connected live session + fresh, error-free catalog load before submitting
 	// any v2 playbook so disconnect/reconnect races can never send a stale specification!
@@ -308,13 +323,13 @@
 
 {#if newReqOpen}
 	<div class="fixed inset-0 z-50 flex items-center justify-center bg-ctp-crust/80 backdrop-blur-xs p-4">
-		<div class="w-full max-w-lg rounded-xl border border-ctp-surface1 bg-ctp-mantle shadow-2xl">
+		<div class="w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-xl border border-ctp-surface1 bg-ctp-mantle shadow-2xl">
 			<div class="px-5 py-4 border-b border-ctp-surface0 flex items-center justify-between">
 				<div>
-					<h2 class="text-sm font-semibold text-ctp-text">Start New Requirement (6-Stage DAG)</h2>
+					<h2 class="text-sm font-semibold text-ctp-text">Start New Requirement</h2>
 					<p class="text-xs text-ctp-subtext0">
 						Creates isolated git worktrees (<code class="font-mono">factory/&lt;slug&gt;</code>) and runs
-						Discover → Plan → Implement → Test → Review/Arch/Docs → PR/Deploy.
+						the selected Workflow v2 playbook across your target repositories.
 					</p>
 				</div>
 				<button
@@ -347,22 +362,60 @@
 					</select>
 				</label>
 
-				<label class="space-y-1 block">
-					<span class="text-ctp-subtext0">Workflow Playbook</span>
-					<select
-						bind:value={selectedWorkflowId}
-						class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-ctp-text"
-					>
-						{#each missionStore.workflows as wf (wf.id)}
-							<option value={wf.id}>
-								{wf.id} ({wf.delivery.branch_strategy}) — {wf.description ?? wf.workflow_family}
+				<div class="space-y-2">
+					<label class="space-y-1 block">
+						<span class="text-ctp-subtext0">Workflow Playbook</span>
+						<select
+							bind:value={selectedWorkflowId}
+							class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-ctp-text"
+						>
+							{#each missionStore.workflows as wf (wf.id)}
+								{@const meta = getWorkflowDisplayMeta(wf)}
+								<option value={wf.id}>
+									{wf.id} ({wf.delivery.branch_strategy}) — {meta.summary}
+								</option>
+							{/each}
+							<option value="default-sdlc-v1">
+								default-sdlc-v1 — {LEGACY_V1_WORKFLOW_META.summary}
 							</option>
-						{/each}
-						<option value="default-sdlc-v1">
-							default-sdlc-v1 (legacy M1a 6-stage loop)
-						</option>
-					</select>
-				</label>
+						</select>
+					</label>
+
+					{#if selectedWorkflowMeta}
+						<div class="rounded-lg border border-ctp-surface1 bg-ctp-base/90 p-3 space-y-2">
+							<div class="flex flex-wrap items-center justify-between gap-2">
+								<span class="font-mono text-[11px] font-semibold text-ctp-lavender">
+									{selectedWorkflowId}
+								</span>
+								{#if selectedWorkflowSpec && selectedWorkflowStages}
+									<div class="flex flex-wrap items-center gap-1.5 text-[10px] font-mono text-ctp-subtext0">
+										<span class="rounded border border-ctp-surface1 bg-ctp-mantle px-1.5 py-0.5">
+											{selectedWorkflowSpec.delivery.branch_strategy}
+										</span>
+										{#if selectedWorkflowStages.changeExecutionMode}
+											<span class="rounded border border-ctp-surface1 bg-ctp-mantle px-1.5 py-0.5">
+												{selectedWorkflowStages.changeExecutionMode}
+											</span>
+										{/if}
+										<span>
+											{selectedWorkflowStages.outerCount} outer · {selectedWorkflowStages.humanGateCount} gate{selectedWorkflowStages.humanGateCount === 1 ? '' : 's'}
+										</span>
+									</div>
+								{/if}
+							</div>
+							<p class="text-[11px] text-ctp-text leading-snug">
+								<span class="font-semibold text-ctp-subtext0">Summary:</span>
+								{selectedWorkflowMeta.summary}
+							</p>
+							{#if selectedWorkflowMeta.bestUse}
+								<p class="rounded-md border border-ctp-teal/35 bg-ctp-teal/10 px-2.5 py-1.5 text-[11px] text-ctp-text leading-snug">
+									<span class="font-semibold text-ctp-teal">Best use:</span>
+									{selectedWorkflowMeta.bestUse}
+								</p>
+							{/if}
+						</div>
+					{/if}
+				</div>
 
 				<div class="space-y-1.5">
 					<span class="text-ctp-subtext0 block">Target Repositories (1..N isolated worktrees)</span>
