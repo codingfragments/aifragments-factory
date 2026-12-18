@@ -2510,15 +2510,26 @@ mod tests {
         assert!(alias_err.contains("must not alias"), "{alias_err}");
         assert_eq!(fs::read(&auth_file).unwrap(), before_auth_bytes);
 
-        // Also reject `<dir>/missing/../auth.db` (non-existent parent followed by `..`) and dangling symlinks!
+        // Also reject `<dir>/missing/../auth.db`, case-only differences (`AUTH.DB` vs `auth.db`),
+        // symlinked parent + `..`, and dangling symlinks!
         let missing_dotdot = alias_dir.join("missing").join("..").join("auth.db");
         assert!(
             crate::cli::ensure_distinct_state_and_auth_paths(&missing_dotdot, &auth_file).is_err()
         );
+        let case_dir_check = fresh_tmp_dir("case-alias-dbs");
+        fs::create_dir_all(&case_dir_check).unwrap();
+        assert!(
+            crate::cli::ensure_distinct_state_and_auth_paths(
+                &case_dir_check.join("AUTH.DB"),
+                &case_dir_check.join("auth.db"),
+            )
+            .is_err()
+        );
+        let _ = fs::remove_dir_all(&case_dir_check);
         #[cfg(unix)]
         {
             let dangling_dir = fresh_tmp_dir("dangling-auth-symlink");
-            fs::create_dir_all(&dangling_dir).unwrap();
+            fs::create_dir_all(dangling_dir.join("subdir")).unwrap();
             let future_state = dangling_dir.join("state.db");
             let dangling_auth = dangling_dir.join("auth.db");
             std::os::unix::fs::symlink(&future_state, &dangling_auth).unwrap();
@@ -2526,6 +2537,22 @@ mod tests {
                 crate::cli::ensure_distinct_state_and_auth_paths(&future_state, &dangling_auth)
                     .unwrap_err();
             assert!(err.contains("dangling symlink"), "{err}");
+
+            // Symlinked directory followed by `..` pointing at the dangling symlink MUST also be rejected!
+            let link_parent = fresh_tmp_dir("symlink-dotdot-parent");
+            fs::create_dir_all(&link_parent).unwrap();
+            let link_to_sub = link_parent.join("link");
+            std::os::unix::fs::symlink(dangling_dir.join("subdir"), &link_to_sub).unwrap();
+            let via_dotdot_state = link_to_sub.join("..").join("state.db");
+            let via_dotdot_auth = link_to_sub.join("..").join("auth.db");
+            assert!(
+                crate::cli::ensure_distinct_state_and_auth_paths(
+                    &via_dotdot_state,
+                    &via_dotdot_auth
+                )
+                .is_err()
+            );
+            let _ = fs::remove_dir_all(&link_parent);
             let _ = fs::remove_dir_all(&dangling_dir);
         }
 

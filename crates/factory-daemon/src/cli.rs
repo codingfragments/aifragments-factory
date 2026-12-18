@@ -507,24 +507,18 @@ pub fn resolve_pr_plugin_from_args(
 /// Reject any configuration where `state.db` and `auth.db` resolve to the same filesystem path
 /// (preserving strict credential/snapshot separation — RFC-006 §2.3, P1 #7).
 pub fn ensure_distinct_state_and_auth_paths(state_db: &Path, auth_db: &Path) -> Result<(), String> {
-    fn lexical_clean(p: &Path) -> PathBuf {
-        use std::path::Component;
-        let mut out = PathBuf::new();
-        for comp in p.components() {
-            match comp {
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    out.pop();
-                }
-                other => out.push(other.as_os_str()),
-            }
-        }
-        out
-    }
-
     fn normalize(p: &Path) -> Result<PathBuf, String> {
+        use std::path::Component;
         if let Ok(canon) = std::fs::canonicalize(p) {
             return Ok(canon);
+        }
+        // Reject unresolved paths containing `..` BEFORE any manipulation so neither missing
+        // directories nor symlinked ancestors preceding `..` can alter resolution semantics.
+        if p.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(format!(
+                "unresolved database path `{}` must not contain `..` components",
+                p.display()
+            ));
         }
         let abs = if p.is_absolute() {
             p.to_path_buf()
@@ -533,12 +527,15 @@ pub fn ensure_distinct_state_and_auth_paths(state_db: &Path, auth_db: &Path) -> 
                 .map(|cwd| cwd.join(p))
                 .unwrap_or_else(|_| p.to_path_buf())
         };
-        let cleaned = lexical_clean(&abs);
+        let cleaned: PathBuf = abs
+            .components()
+            .filter(|c| !matches!(c, Component::CurDir))
+            .collect();
         if let Ok(canon) = std::fs::canonicalize(&cleaned) {
             return Ok(canon);
         }
         // Walk up to the deepest existing ancestor to canonicalize symlinks (e.g. `/var` -> `/private/var`),
-        // rejecting any dangling symlink encountered along the path (which could later resolve to an alias!).
+        // rejecting any unresolved dangling symlink encountered along the path.
         let mut tail: Vec<std::ffi::OsString> = Vec::new();
         let mut cur = cleaned.as_path();
         while !cur.exists() {
@@ -568,7 +565,11 @@ pub fn ensure_distinct_state_and_auth_paths(state_db: &Path, auth_db: &Path) -> 
     }
     let norm_state = normalize(state_db)?;
     let norm_auth = normalize(auth_db)?;
-    if norm_state == norm_auth {
+    if norm_state == norm_auth
+        || norm_state
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&norm_auth.to_string_lossy())
+    {
         return Err(format!(
             "state database path `{}` must not alias auth database path `{}` (auth.db must remain isolated from state.db snapshots)",
             state_db.display(),
