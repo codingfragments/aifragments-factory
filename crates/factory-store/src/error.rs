@@ -50,6 +50,9 @@ pub enum StoreError {
 
     #[error("transition conflict: {0}")]
     TransitionConflict(String),
+
+    #[error("corrupt stored record: {0}")]
+    CorruptRecord(String),
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;

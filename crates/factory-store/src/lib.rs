@@ -96,16 +96,52 @@ impl FactoryStore {
         Ok(ver.unwrap_or(0))
     }
 
+    /// Open an existing SQLite file strictly read-only without creating WAL/SHM sidecars
+    /// when the database is quiescent (no `-wal` or `-shm` sidecar files present). When a live
+    /// WAL sidecar exists, uses normal `SQLITE_OPEN_READ_ONLY` so live uncommitted WAL frames
+    /// are still observed accurately.
+    fn open_readonly_filesystem_neutral(path: &Path) -> StoreResult<Connection> {
+        let mut wal_os = path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let mut shm_os = path.as_os_str().to_os_string();
+        shm_os.push("-shm");
+        let has_live_wal = Path::new(&wal_os).exists() || Path::new(&shm_os).exists();
+
+        if !has_live_wal {
+            // Percent-encode path for SQLite URI (`immutable=1` guarantees zero sidecar creation).
+            let raw = path.to_string_lossy();
+            let mut encoded = String::with_capacity(raw.len() + 16);
+            encoded.push_str("file:");
+            for b in raw.bytes() {
+                match b {
+                    b'?' => encoded.push_str("%3F"),
+                    b'#' => encoded.push_str("%23"),
+                    b'%' => encoded.push_str("%25"),
+                    _ => encoded.push(b as char),
+                }
+            }
+            encoded.push_str("?immutable=1");
+            return Ok(Connection::open_with_flags(
+                &encoded,
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_URI
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?);
+        }
+
+        Ok(Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?)
+    }
+
     /// Inspect an on-disk SQLite store's applied schema version strictly read-only without
-    /// creating the file or running migrations (`Ok(None)` if the database file does not exist).
+    /// creating the file, sidecars, or running migrations (`Ok(None)` if the file does not exist).
     pub fn inspect_schema_version_readonly(path: &Path) -> StoreResult<Option<i64>> {
         if !path.exists() {
             return Ok(None);
         }
-        let conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
+        let conn = Self::open_readonly_filesystem_neutral(path)?;
         let table_exists: i64 = conn.query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
             [],
@@ -124,15 +160,13 @@ impl FactoryStore {
     }
 
     /// Read existing personas from an on-disk SQLite store strictly read-only without creating
-    /// the database or running migrations (`Ok(vec![])` if the file or `personas` table is absent).
+    /// the database, sidecars, or running migrations (`Ok(vec![])` if file or table is absent).
+    /// Verifies that every row's primary-key `id` matches the embedded JSON `persona.id`.
     pub fn list_personas_readonly(path: &Path) -> StoreResult<Vec<ResolvedPersona>> {
         if !path.exists() {
             return Ok(Vec::new());
         }
-        let conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
+        let conn = Self::open_readonly_filesystem_neutral(path)?;
         let table_exists: i64 = conn.query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'personas'",
             [],
@@ -141,12 +175,20 @@ impl FactoryStore {
         if table_exists == 0 {
             return Ok(Vec::new());
         }
-        let mut stmt = conn.prepare("SELECT persona_json FROM personas ORDER BY id ASC")?;
+        let mut stmt = conn.prepare("SELECT id, persona_json FROM personas ORDER BY id ASC")?;
         let mut rows = stmt.query([])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
-            let raw: String = row.get(0)?;
-            out.push(serde_json::from_str(&raw)?);
+            let row_id: String = row.get(0)?;
+            let raw: String = row.get(1)?;
+            let parsed: ResolvedPersona = serde_json::from_str(&raw)?;
+            if parsed.id != row_id {
+                return Err(StoreError::CorruptRecord(format!(
+                    "personas row id `{row_id}` does not match embedded persona_json.id `{}`",
+                    parsed.id
+                )));
+            }
+            out.push(parsed);
         }
         Ok(out)
     }

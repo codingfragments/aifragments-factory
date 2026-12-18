@@ -110,6 +110,8 @@ pub struct AppState {
     config_dir: Mutex<Option<PathBuf>>,
     /// Workflows loaded strictly from `<config_dir>/workflows/*.yaml` when `config_dir` is set.
     loaded_workflows: Mutex<Option<Vec<(WorkflowSpecV2, String)>>>,
+    /// Serializes Persona CRUD mutations across SQLite and `<config_dir>/personas/*.yaml` write-through.
+    pub persona_crud_lock: Mutex<()>,
     inbox_seqs: Mutex<BTreeMap<String, u64>>,
     attempt_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     run_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
@@ -177,6 +179,7 @@ impl AppState {
             demo_mode,
             config_dir: Mutex::new(None),
             loaded_workflows: Mutex::new(None),
+            persona_crud_lock: Mutex::new(()),
             inbox_seqs: Mutex::new(BTreeMap::new()),
             attempt_locks: Mutex::new(BTreeMap::new()),
             run_locks: Mutex::new(BTreeMap::new()),

@@ -90,6 +90,7 @@ async fn get_health(State(state): State<Arc<AppState>>) -> ApiResult<Json<Health
         version: env!("CARGO_PKG_VERSION").to_string(),
         demo_mode: state.demo_mode,
         local_node,
+        config_dir: state.active_config_dir().map(|p| p.display().to_string()),
     }))
 }
 
@@ -1180,278 +1181,20 @@ async fn get_workflows(State(state): State<Arc<AppState>>) -> Json<WorkflowCatal
     })
 }
 
-fn is_valid_http_url(raw: &str) -> bool {
-    if raw.len() > 400 || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return false;
-    }
-    let rest = if let Some(r) = raw.strip_prefix("https://") {
-        r
-    } else if let Some(r) = raw.strip_prefix("http://") {
-        r
-    } else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        return false;
-    }
-    let port_opt = if let Some(bracketed) = authority.strip_prefix('[') {
-        let Some(end) = bracketed.find(']') else {
-            return false;
-        };
-        let ipv6_host = &bracketed[..end];
-        if ipv6_host.parse::<std::net::Ipv6Addr>().is_err() {
-            return false;
-        }
-        let after = &bracketed[end + 1..];
-        if after.is_empty() {
-            None
-        } else if let Some(p) = after.strip_prefix(':') {
-            Some(p)
-        } else {
-            return false;
-        }
-    } else {
-        let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
-            (h, Some(p))
-        } else {
-            (authority, None)
-        };
-        if host.is_empty()
-            || host.contains(':')
-            || !host
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
-            || host.starts_with('.')
-            || host.ends_with('.')
-            || host.contains("..")
-            || host
-                .split('.')
-                .any(|label| label.is_empty() || label.starts_with('-') || label.ends_with('-'))
-        {
-            return false;
-        }
-        port
-    };
-    if let Some(p) = port_opt
-        && (p.is_empty()
-            || !p.bytes().all(|b| b.is_ascii_digit())
-            || p.parse::<u16>().ok().filter(|&n| n > 0).is_none())
-    {
-        return false;
-    }
-    true
-}
-
-fn validate_and_normalize_persona(mut persona: ResolvedPersona) -> ApiResult<ResolvedPersona> {
-    persona.id = persona.id.trim().to_string();
-    validate_safe_id(&persona.id, "persona.id")?;
-
-    persona.name = persona.name.trim().to_string();
-    if persona.name.is_empty() || persona.name.len() > 120 {
-        return Err(ApiError::BadRequest(
-            "persona.name must be 1..=120 non-empty characters".into(),
-        ));
-    }
-
-    persona.role = persona.role.trim().to_string();
-    if persona.role.is_empty() || persona.role.len() > 400 {
-        return Err(ApiError::BadRequest(
-            "persona.role must be 1..=400 non-empty characters".into(),
-        ));
-    }
-
-    persona.system_instructions = persona.system_instructions.trim().to_string();
-    if persona.system_instructions.len() > 16_000 {
-        return Err(ApiError::BadRequest(
-            "persona.system_instructions exceeds 16000 characters".into(),
-        ));
-    }
-
-    if persona.models.is_empty() {
-        return Err(ApiError::BadRequest(
-            "persona.models must include at least one primary model".into(),
-        ));
-    }
-    for (idx, model) in persona.models.iter_mut().enumerate() {
-        model.provider = model.provider.trim().to_string();
-        model.id = model.id.trim().to_string();
-        if model.provider.is_empty()
-            || model.provider.len() > 80
-            || model
-                .provider
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control() || c == '/')
-        {
-            return Err(ApiError::BadRequest(format!(
-                "persona.models[{idx}].provider must be a non-empty identifier without whitespace or `/`"
-            )));
-        }
-        if model.id.is_empty()
-            || model.id.len() > 120
-            || model
-                .id
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control())
-        {
-            return Err(ApiError::BadRequest(format!(
-                "persona.models[{idx}].id must be a non-empty identifier without whitespace"
-            )));
-        }
-    }
-
-    if persona.max_transient_errors_before_failover == 0
-        || persona.max_transient_errors_before_failover > 20
-    {
-        return Err(ApiError::BadRequest(
-            "persona.max_transient_errors_before_failover must be between 1 and 20".into(),
-        ));
-    }
-
-    if let Some(cap) = persona.stage_budget_cap_usd
-        && (!cap.is_finite() || cap < 0.0)
-    {
-        return Err(ApiError::BadRequest(
-            "persona.stage_budget_cap_usd must be a finite non-negative number".into(),
-        ));
-    }
-
-    let validate_token_list = |items: &mut Vec<String>,
-                               field: &str,
-                               forbid_paths: bool|
-     -> ApiResult<()> {
-        let mut normalized = Vec::with_capacity(items.len());
-        for raw in items.iter() {
-            let v = raw.trim();
-            if v.is_empty() || v.len() > 120 || v.chars().any(|c| c.is_control()) {
-                return Err(ApiError::BadRequest(format!(
-                    "{field} entries must be 1..=120 non-control characters"
-                )));
-            }
-            if forbid_paths
-                && (v == "."
-                    || v.contains('/')
-                    || v.contains('\\')
-                    || v.contains("..")
-                    || v.contains(','))
-            {
-                return Err(ApiError::BadRequest(format!(
-                    "{field} entry `{v}` must not be `.` or contain `,`, path separators, or `..`"
-                )));
-            }
-            if !normalized.iter().any(|existing| existing == v) {
-                normalized.push(v.to_string());
-            }
-        }
-        *items = normalized;
-        Ok(())
-    };
-
-    validate_token_list(&mut persona.skills, "persona.skills", true)?;
-    validate_token_list(&mut persona.extensions, "persona.extensions", true)?;
-    let mut seen_servers = std::collections::BTreeSet::new();
-    for (idx, srv) in persona.mcp_allowlist.servers.iter_mut().enumerate() {
-        srv.name = srv.name.trim().to_string();
-        if srv.name.is_empty()
-            || srv.name.len() > 80
-            || srv
-                .name
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control())
-        {
-            return Err(ApiError::BadRequest(format!(
-                "persona.mcp_allowlist.servers[{idx}].name must be a non-empty identifier without whitespace"
-            )));
-        }
-        if !seen_servers.insert(srv.name.clone()) {
-            return Err(ApiError::BadRequest(format!(
-                "duplicate MCP server name `{}` in persona.mcp_allowlist.servers",
-                srv.name
-            )));
-        }
-        srv.command = srv
-            .command
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-        srv.url = srv
-            .url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-        match (&srv.command, &srv.url) {
-            (None, None) => {
-                return Err(ApiError::BadRequest(format!(
-                    "MCP server `{}` must specify either `command` or `url`",
-                    srv.name
-                )));
-            }
-            (Some(_), Some(_)) => {
-                return Err(ApiError::BadRequest(format!(
-                    "MCP server `{}` cannot specify both `command` and `url`",
-                    srv.name
-                )));
-            }
-            (Some(cmd), None) => {
-                if cmd.len() > 240 || cmd.chars().any(|c| c.is_control()) {
-                    return Err(ApiError::BadRequest(format!(
-                        "MCP server `{}` command is invalid",
-                        srv.name
-                    )));
-                }
-            }
-            (None, Some(url)) => {
-                if !is_valid_http_url(url) {
-                    return Err(ApiError::BadRequest(format!(
-                        "MCP server `{}` url must be a valid http:// or https:// URL with a host",
-                        srv.name
-                    )));
-                }
-                if !srv.args.is_empty() {
-                    return Err(ApiError::BadRequest(format!(
-                        "MCP server `{}` cannot include command `args` when using `url` transport",
-                        srv.name
-                    )));
-                }
-            }
-        }
-        for arg in &mut srv.args {
-            if arg.len() > 400 || arg.chars().any(|c| c.is_control()) {
-                return Err(ApiError::BadRequest(format!(
-                    "MCP server `{}` contains an invalid arg",
-                    srv.name
-                )));
-            }
-        }
-        validate_token_list(
-            &mut srv.env_passthrough,
-            &format!("persona.mcp_allowlist.servers[{idx}].env_passthrough"),
-            false,
-        )?;
-        for env_name in &srv.env_passthrough {
-            if !env_name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_')
-            {
-                return Err(ApiError::BadRequest(format!(
-                    "MCP server `{}` env_passthrough `{env_name}` must be an env var name (ASCII alphanumeric/_)",
-                    srv.name
-                )));
-            }
-        }
-    }
-
-    Ok(persona)
-}
-
 async fn post_create_persona(
     State(state): State<Arc<AppState>>,
     payload: Result<Json<ResolvedPersona>, JsonRejection>,
 ) -> ApiResult<Json<PersonaActionResponse>> {
     let Json(payload) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
-    let persona = validate_and_normalize_persona(payload)?;
+    let persona =
+        crate::config_dir::validate_and_normalize_persona(payload).map_err(ApiError::BadRequest)?;
+
+    // P1 #5: Serialize Persona CRUD mutations across SQLite + YAML write-through + compensation.
+    let _crud_guard = state
+        .persona_crud_lock
+        .lock()
+        .map_err(|_| ApiError::Internal("persona_crud_lock poisoned".into()))?;
+
     let inserted = {
         let store = state
             .store
@@ -1469,14 +1212,27 @@ async fn post_create_persona(
         && let Some(cfg_dir) = state.active_config_dir()
         && let Err(err) = crate::config_dir::write_persona_file_atomic(&cfg_dir, &persona)
     {
-        if let Ok(store) = state.store.lock() {
-            let empty_protected = std::collections::BTreeSet::new();
-            let _ = store.delete_persona_with_protected_ids(&persona.id, &empty_protected);
-        }
-        return Err(ApiError::Internal(format!(
-            "failed to persist persona `{}` YAML to config directory: {err}",
-            persona.id
-        )));
+        let rollback_err = match state.store.lock() {
+            Ok(store) => {
+                let empty_protected = std::collections::BTreeSet::new();
+                store
+                    .delete_persona_with_protected_ids(&persona.id, &empty_protected)
+                    .err()
+                    .map(|e| e.to_string())
+            }
+            Err(_) => Some("store mutex poisoned during rollback".into()),
+        };
+        let detail = match rollback_err {
+            Some(rb) => format!(
+                "failed to persist persona `{}` YAML to config directory ({err}); DB rollback also failed ({rb})",
+                persona.id
+            ),
+            None => format!(
+                "failed to persist persona `{}` YAML to config directory: {err}",
+                persona.id
+            ),
+        };
+        return Err(ApiError::Internal(detail));
     }
     state.broadcast(DaemonSseEvent::StateUpdated {
         reason: "persona_created".into(),
@@ -1492,13 +1248,21 @@ async fn put_update_persona(
 ) -> ApiResult<Json<PersonaActionResponse>> {
     validate_safe_id(&persona_id, "persona_id")?;
     let Json(payload) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
-    let persona = validate_and_normalize_persona(payload)?;
+    let persona =
+        crate::config_dir::validate_and_normalize_persona(payload).map_err(ApiError::BadRequest)?;
     if persona.id != persona_id {
         return Err(ApiError::BadRequest(format!(
             "path persona id `{persona_id}` does not match body id `{}`",
             persona.id
         )));
     }
+
+    // P1 #5: Serialize Persona CRUD mutations across SQLite + YAML write-through + compensation.
+    let _crud_guard = state
+        .persona_crud_lock
+        .lock()
+        .map_err(|_| ApiError::Internal("persona_crud_lock poisoned".into()))?;
+
     let (previous, updated) = {
         let store = state
             .store
@@ -1515,15 +1279,22 @@ async fn put_update_persona(
         && let Some(cfg_dir) = state.active_config_dir()
         && let Err(err) = crate::config_dir::write_persona_file_atomic(&cfg_dir, &persona)
     {
-        if let Some(prev) = previous
-            && let Ok(store) = state.store.lock()
-        {
-            let _ = store.upsert_persona(&prev);
-        }
-        return Err(ApiError::Internal(format!(
-            "failed to sync updated persona `{}` YAML to config directory: {err}",
-            persona.id
-        )));
+        let rollback_err = match (previous, state.store.lock()) {
+            (Some(prev), Ok(store)) => store.upsert_persona(&prev).err().map(|e| e.to_string()),
+            (None, _) => None,
+            (_, Err(_)) => Some("store mutex poisoned during rollback".into()),
+        };
+        let detail = match rollback_err {
+            Some(rb) => format!(
+                "failed to sync updated persona `{}` YAML to config directory ({err}); DB rollback also failed ({rb})",
+                persona.id
+            ),
+            None => format!(
+                "failed to sync updated persona `{}` YAML to config directory: {err}",
+                persona.id
+            ),
+        };
+        return Err(ApiError::Internal(detail));
     }
     state.broadcast(DaemonSseEvent::StateUpdated {
         reason: "persona_updated".into(),
@@ -1537,25 +1308,60 @@ async fn delete_persona(
     Path(persona_id): Path<String>,
 ) -> ApiResult<Json<DeletePersonaResponse>> {
     validate_safe_id(&persona_id, "persona_id")?;
+
+    // P1 #4 & #5: Serialize Persona DELETE across SQLite + recoverable staged file removal!
+    let _crud_guard = state
+        .persona_crud_lock
+        .lock()
+        .map_err(|_| ApiError::Internal("persona_crud_lock poisoned".into()))?;
+
     let protected_ids = state.referenced_workflow_persona_ids();
-    let outcome = {
+    let cfg_dir = if state.demo_mode {
+        None
+    } else {
+        state.active_config_dir()
+    };
+
+    // Snapshot previous persona row before deleting so disk failure can restore SQLite cleanly.
+    let (previous_row, outcome) = {
         let store = state
             .store
             .lock()
             .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-        match protected_ids {
+        let prev = store.get_persona(&persona_id)?;
+        let out = match protected_ids {
             Some(ref ids) => store.delete_persona_with_protected_ids(&persona_id, ids)?,
             None => store.delete_persona_if_unreferenced(&persona_id)?,
-        }
+        };
+        (prev, out)
     };
     match outcome {
         PersonaDeleteOutcome::Deleted => {
-            if !state.demo_mode
-                && let Some(cfg_dir) = state.active_config_dir()
-                && let Err(err) =
-                    crate::config_dir::remove_persona_file_if_exists(&cfg_dir, &persona_id)
-            {
-                tracing::warn!(persona_id = %persona_id, error = %err, "failed to remove persona YAML from config dir");
+            if let Some(dir) = cfg_dir {
+                match crate::config_dir::stage_remove_persona_file(&dir, &persona_id) {
+                    Ok(Some((_, staged))) => {
+                        crate::config_dir::finalize_staged_removal(&staged);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        let rollback_err = match (previous_row, state.store.lock()) {
+                            (Some(prev), Ok(store)) => {
+                                store.upsert_persona(&prev).err().map(|e| e.to_string())
+                            }
+                            (None, _) => None,
+                            (_, Err(_)) => Some("store mutex poisoned during rollback".into()),
+                        };
+                        let detail = match rollback_err {
+                            Some(rb) => format!(
+                                "failed to remove persona `{persona_id}` YAML from config directory ({err}); DB rollback also failed ({rb})"
+                            ),
+                            None => format!(
+                                "failed to remove persona `{persona_id}` YAML from config directory: {err}"
+                            ),
+                        };
+                        return Err(ApiError::Internal(detail));
+                    }
+                }
             }
             state.broadcast(DaemonSseEvent::StateUpdated {
                 reason: "persona_deleted".into(),

@@ -44,6 +44,10 @@ pub struct HealthResponse {
     pub version: String,
     pub demo_mode: bool,
     pub local_node: NodeHealth,
+    /// Active initialized local config directory served by this daemon, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub config_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

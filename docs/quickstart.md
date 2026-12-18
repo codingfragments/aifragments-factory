@@ -77,8 +77,7 @@ factory run rex $run_id
 
 Every subcommand accepts global flags:
 - `--url <URL>` *(env `FACTORY_URL`, default `http://127.0.0.1:4170`)* — target coordinator daemon
-- `--url <url>` (env: `FACTORY_URL`, default: `http://127.0.0.1:4170`) — Coordinator daemon URL
-- `--config-dir <dir>` (env: `FACTORY_CONFIG_DIR`, default: `~/.aifragments-factory`) — Local config/data directory (`config.yaml`, `workflows/`, `personas/`, `state.db`)
+- `--config-dir <dir>` *(env `FACTORY_CONFIG_DIR`, default `~/.aifragments-factory`)* — local config/data directory (`config.yaml`, `workflows/`, `personas/`, `state.db`)
 - `--json` — machine-readable JSON output for scripts and `jq`
 - `--no-color` — disable ANSI colors (also honors `NO_COLOR`)
 

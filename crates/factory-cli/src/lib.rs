@@ -1469,6 +1469,29 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                             "daemon at {target_url} is running in `{running_mode}` mode, but `{requested_mode}` mode was requested; stop it first (`factory daemon stop`) or target another --bind port"
                         ))));
                     }
+                    // P2 #12: When `--config-dir` (or FACTORY_CONFIG_DIR) was explicitly selected for
+                    // a live daemon, verify the already-running daemon serves that exact directory!
+                    if !args.demo
+                        && let Some(ref requested_raw) = global_config_dir
+                    {
+                        let requested_resolved = lifecycle::resolve_data_root(Some(requested_raw));
+                        let requested_canon = std::fs::canonicalize(&requested_resolved)
+                            .unwrap_or(requested_resolved);
+                        let running_canon = health.config_dir.as_deref().map(|s| {
+                            let p = PathBuf::from(s);
+                            std::fs::canonicalize(&p).unwrap_or(p)
+                        });
+                        if running_canon.as_ref() != Some(&requested_canon) {
+                            let running_desc = health
+                                .config_dir
+                                .as_deref()
+                                .unwrap_or("<legacy/uninitialized>");
+                            return Err(Box::new(CliError::Message(format!(
+                                "daemon at {target_url} is serving config_dir `{running_desc}`, but `{}` was requested; stop it first (`factory daemon stop`) or target another --bind port",
+                                requested_canon.display()
+                            ))));
+                        }
+                    }
                     target_url
                 }
                 _ => {
@@ -3095,6 +3118,57 @@ mcp_allowlist:
         assert!(bg_args.iter().any(|a| a == "--config-dir"));
         assert!(bg_args.iter().any(|a| a == dir.as_os_str()));
 
+        // 7. P2 #12: `factory up --config-dir <other>` rejects reusing a live daemon serving `<dir>`!
+        let other_dir = std::env::temp_dir().join(format!(
+            "factory-cli-other-cfg-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let store = factory_store::FactoryStore::open(dir.join("state.db")).unwrap();
+        let state = factory_daemon::AppState::new(
+            store,
+            std::sync::Arc::new(factory_transport::LocalTransport::local()),
+            std::sync::Arc::new(factory_mux::RexAdapter::local()),
+            std::sync::Arc::new(factory_harness::PiHarnessAdapter::new()),
+            dir.join("work"),
+            false,
+        );
+        state.configure_local_config_dir(dir.clone()).unwrap();
+        let app = factory_daemon::build_app(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let up_same = FactoryCli::try_parse_from([
+            "factory",
+            "--url",
+            &base_url,
+            "--config-dir",
+            dir_str,
+            "up",
+            "--no-open",
+        ])
+        .unwrap();
+        assert_eq!(dispatch(up_same).await.unwrap(), 0);
+
+        let up_mismatch = FactoryCli::try_parse_from([
+            "factory",
+            "--url",
+            &base_url,
+            "--config-dir",
+            other_dir.to_str().unwrap(),
+            "up",
+            "--no-open",
+        ])
+        .unwrap();
+        assert!(dispatch(up_mismatch).await.is_err());
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&other_dir);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

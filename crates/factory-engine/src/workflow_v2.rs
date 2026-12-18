@@ -1810,10 +1810,11 @@ pub fn load_builtin_workflow_yaml(id: &str) -> Option<&'static str> {
 }
 
 /// Load and strictly validate every `*.yaml` / `*.yml` workflow playbook from a directory
-/// in deterministic filename order, rejecting duplicate workflow IDs.
-pub fn load_workflows_from_dir(
+/// in deterministic filename order, rejecting duplicate workflow IDs and returning each
+/// workflow's source path alongside its parsed spec and raw YAML.
+pub fn load_workflows_with_paths(
     dir: &std::path::Path,
-) -> EngineResult<Vec<(WorkflowSpecV2, String)>> {
+) -> EngineResult<Vec<(WorkflowSpecV2, String, std::path::PathBuf)>> {
     if !dir.exists() {
         return Ok(Vec::new());
     }
@@ -1865,9 +1866,20 @@ pub fn load_workflows_from_dir(
                 reason: format!("duplicate workflow id found in `{}`", path.display()),
             });
         }
-        out.push((spec, raw));
+        out.push((spec, raw, path));
     }
     Ok(out)
+}
+
+/// Load and strictly validate every `*.yaml` / `*.yml` workflow playbook from a directory
+/// in deterministic filename order, rejecting duplicate workflow IDs.
+pub fn load_workflows_from_dir(
+    dir: &std::path::Path,
+) -> EngineResult<Vec<(WorkflowSpecV2, String)>> {
+    Ok(load_workflows_with_paths(dir)?
+        .into_iter()
+        .map(|(spec, raw, _)| (spec, raw))
+        .collect())
 }
 
 /// Collect every persona ID referenced by a validated Workflow v2 specification
