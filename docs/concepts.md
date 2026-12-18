@@ -32,7 +32,7 @@ A real engineering requirement rarely maps 1:1 to a single giant PR. Separating 
 
 ## 2. Generalized Workflows (Workflow v2) & Stage Executor Kinds
 
-Workflows are declarative YAML state-machine DAGs with **zero hardcoded stage names**. Every Run pins its full `workflow_yaml` at launch so editing a playbook later never corrupts in-flight work.
+Workflows are declarative YAML state-machine DAGs — you can compose custom stage sequences and transition graphs freely, while selected delivery, conflict-resolution, and merge hooks recognize conventional stage IDs (`push_pr`, `merge`, `merge_verify`, `test_review`). Every Run pins its full `workflow_yaml` at launch so editing a playbook later never corrupts in-flight work.
 
 ### Four Stage Executor Kinds
 1. **`kind: harness`** — Spawns an always-interactive coding agent (`pi.dev` today; future Claude Code / Codex or PTY fallback in M3) bound to a **Persona** inside a Rex pane (`discover`, `discuss`, `plan`, `implement`, `test_review`, `push_pr`, `conflict_resolve`, `merge_verify`, `merge`, `doc`).
@@ -69,7 +69,7 @@ flowchart LR
 Projects routinely run mixed workflows (`feature-sdlc-v2`, `refactor-stacked-v2`, `bugfix-fast-v2`, `research-spike-v2`, `doc-sync-v2`) side by side. Every stage declares a global **Semantic Board Column** (`intake`, `discover`, `plan`, `implement`, `verify`, `pr_and_merge`, `done`) structuring the unified 7-column Swimlane Kanban, while each card visibly shows **both** its workflow's private stage label (e.g., `Pre-PR Sign-Off`, `PR Awaiting Review`) and its semantic column.
 
 ### Branch Delivery Strategies (`rebase_on_main` vs. `stacked`)
-Multi-Change Plans support hierarchical delivery settings (**Global → Project → Workflow → Plan**):
+Multi-Change Plans configure delivery per **Workflow** (`delivery.branch_strategy`), with optional per-**Plan** `branch_strategy` override (`delivery_override_json`):
 - **`rebase_on_main` *(default)*:** Each Change branches cleanly off updated `origin/main` after its parent merges — zero cascading restack churn when PR reviews are quick.
 - **`stacked` *(opt-in)*:** Dependent Change N branches off Change N-1 right after Change N-1 pushes its PR, maximizing review throughput when human PR reviews take hours. When the parent PR squash-merges into `main`, the coordinator runs squash-safe **`git rebase --onto origin/main <old_parent_head_sha>`** and retargets the child PR base to `main` via `pr.retarget_base` (strictly paused during any active Human Takeover Lease).
 - **Logical `depends_on` vs. Git Stacking:** A Change can logically depend on another Change across different repositories (`depends_on`) without sharing a Git branch; true Git branch stacking (`parent_change_id` in `change_repo_prs`) applies strictly within the same repository. Both the Web SVG DAG and the TUI ASCII DAG render these two relationships distinctly.
@@ -115,7 +115,7 @@ A **Persona** is a harness-agnostic execution profile managed via Web Hub (`/hub
 - **Ordered Model Failover & Budget Caps:** Primary model plus ordered fallback chain (`provider/model-id:thinking`) with automatic failover after `max_transient_errors_before_failover` transient errors (`429`, `5xx`, timeouts) and hard per-stage USD budget caps (`stage_budget_cap_usd`).
 - **Security & Isolation Hygiene:**
   - **No Secret Leakage:** Secrets are never placed in CLI argv, `rex --env`, or Execution Bundles. MCP servers specify `env_passthrough` by **environment variable name only** (resolved on the worker at runtime).
-  - **3-Layer Opt-In MCP Allowlist (`Global -> Project -> Persona`):** Personal `~/.pi/agent/mcp.json` is **never** inherited silently. When the effective allowlist is empty, Pi launches with `--no-mcp`.
+  - **3-Layer Opt-In MCP Allowlist Contract (`Global -> Project -> Persona`):** Personal `~/.pi/agent/mcp.json` is **never** inherited silently. The domain contract defines deterministic 3-layer merging (`resolve_mcp_allowlist`); in `v0.1.0`, live stage launches apply the bound Persona's `mcp_allowlist` directly into the isolated Pi agent profile, passing `--no-mcp` whenever the allowlist is empty.
   - **Repo Trust Safety:** Pi launches with `--no-approve` by default unless a project explicitly opts into `trust_project_pi: true`.
 
 ---

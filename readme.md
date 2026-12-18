@@ -21,6 +21,7 @@ factory up --demo
 ### Alternative: `mise` (`github:` Backend)
 ```fish
 mise use -g github:codingfragments/aifragments-factory
+mkdir -p ~/.config/fish/completions
 factory completions fish > ~/.config/fish/completions/factory.fish
 factory up --demo
 ```
@@ -36,7 +37,7 @@ factory up --demo
 - **[Hands-On Tutorial](docs/tutorial.md)** — Step-by-step CLI walkthrough: 5-minute demo tour → onboarding your first local Git project (`factory project add`) → running a live Workflow v2 pipeline (`factory run start`).
 
 ### Deep Dives & Operator Manuals
-- **[Complete User Manual (Web UI, TUI, CLI & Advanced Settings)](docs/manual.md)** — Detailed guide to every Web Mission Control view, the 6-Pillar Factory Hub, the Ratatui TUI cockpit, every CLI option, project/persona/workflow policies, and tuning parameters.
+- **[Complete User Manual (Web UI, TUI, CLI & Advanced Settings)](docs/manual.md)** — Detailed guide to the Web Mission Control views, the 6-Pillar Factory Hub, the Ratatui TUI cockpit, principal CLI options, project/persona/workflow policies, and tuning parameters.
 - **[Core Concepts & Canonical Glossary](docs/concepts.md)** — Deep dive for ICs, Staff Architects, and Platform Engineers: entity hierarchy, Workflow v2 state machine, zero-harness `human`/`wait` stages, `rebase_on_main` vs. squash-safe `stacked` PRs + `merge-verifier`, Human Takeover Lease, 3-layer opt-in MCP isolation, 6-dimension Orthogonal Hybrid Memory, and A–Z Glossary.
 - **[System Architecture](docs/architecture.md)** — 11-crate acyclic Rust workspace, Coordinator daemon, dual thin clients, zero-inbound transport seam (`LocalTransport` now, one-way `SshTransport` in M2), `Rex`/`Herder` multiplexer seam, and two-tier `HarnessAdapter`.
 - **[Plugin Architecture](docs/plugins.md)** — Vendor-neutral JSON-RPC 2.0 stdio host (`factory-plugins`), shipped GitHub PR sensor/ops plugin (`pr.poll`, `pr.retarget_base`, `pr.merge`), and extension points.

@@ -18,7 +18,7 @@ flowchart TB
     subgraph Laptop["Your Notebook (127.0.0.1 loopback only)"]
         Daemon["factory daemon\n(SQLite WAL+FTS5 + Embedded Web UI)"]
         Plugin["Optional: factory-plugin-github.mjs\n(JSON-RPC stdio + gh CLI)"]
-        Mem[("Git Factory Memory Repo\n~/.aifragments-factory/memory")]
+        Mem[("Git Factory Memory Repo\n(custom --memory-root or ~/.aifragments-factory/work/memory)")]
         Rex["Rex.app / rex server\n(LocalTransport)"]
         WT1["Worktree A + pi + factory-bridge.ts"]
         WT2["Worktree B + pi + factory-bridge.ts"]
@@ -64,12 +64,12 @@ A lightweight local Git repo stores durable institutional knowledge across runs 
 mkdir -p ~/factory-memory/global ~/factory-memory/projects ~/factory-memory/repos ~/factory-memory/workflows ~/factory-memory/personas
 cd ~/factory-memory
 git init -b main
-cat << 'EOF' > global/standards.md
-# Global Engineering Standards
-- Explicit timeouts on all external I/O and subprocesses.
-- Never commit secrets or credentials into code, tests, or logs.
-- Add focused regression tests for every bugfix.
-EOF
+printf '%s\n' \
+  '# Global Engineering Standards' \
+  '- Explicit timeouts on all external I/O and subprocesses.' \
+  '- Never commit secrets or credentials into code, tests, or logs.' \
+  '- Add focused regression tests for every bugfix.' \
+  > global/standards.md
 git add .
 git commit -m "init: seed global factory memory"
 ```
@@ -125,7 +125,7 @@ factory project show atlas-commerce
 ```
 
 **Tip — Declaring Cross-Repo Architecture Rules:**
-Add `~/factory-memory/projects/atlas-commerce/topology.yaml` to codify cross-repo boundaries (used by Cross-Architecture checks and surfaced in FTS5 search). Commit it to `~/factory-memory`.
+Add `~/factory-memory/projects/atlas-commerce/topology.yaml` to codify cross-repo boundaries (stored as project policy configuration — automatic Cross-Architecture check execution currently runs on the legacy `default-sdlc-v1` path, while Workflow v2 stores the policy and displays emitted `arch-check.json` artifacts in the DAG inspector). Commit it to `~/factory-memory`.
 
 ---
 

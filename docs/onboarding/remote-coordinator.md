@@ -9,7 +9,7 @@ All shell examples use **fish** syntax on your laptop (with explicit POSIX/syste
 
 ## 1. Architecture: Loopback-Only Remote Coordinator + SSH Tunnel
 
-`factory daemon` binds strictly to `127.0.0.1` by design — **never expose port `4170` directly to the public internet** (the daemon intentionally has no built-in multi-user auth/TLS layer in M1). Instead, tunnel securely over SSH or Tailscale SSH:
+`factory daemon` defaults to **`127.0.0.1:4170`**, and keeping `--bind 127.0.0.1:4170` is **required for safe deployment** — **never bind to `0.0.0.0` or expose port `4170` directly to an untrusted network** (the daemon intentionally has no built-in multi-user auth/TLS layer in M1; while `factory up --bind` enforces loopback, `factory daemon run`/`start` accepts an explicit `SocketAddr`). Tunnel securely over SSH or Tailscale SSH instead:
 
 ```mermaid
 flowchart LR
@@ -43,7 +43,7 @@ flowchart LR
 
 **Why this topology shines:**
 - **Always-On Runs:** Close your laptop during long `implement` / `test_review` / `pr_review_wait` cycles — the remote coordinator keeps polling PR sensors, restacking child PRs, and advancing stages.
-- **Zero Public Attack Surface:** Port `4170` listens strictly on remote `127.0.0.1`; SSH keys/SSO govern 100% of access.
+- **Zero Public Attack Surface:** Keeping `--bind 127.0.0.1:4170` ensures port `4170` listens only on remote loopback so SSH keys/SSO govern access.
 - **Seamless M2 Fleet Hub:** When M2 `SshTransport` ships, this exact remote Coordinator can also dispatch stages outward to additional VPC worker nodes over low-latency private-network SSH!
 
 ---
@@ -130,13 +130,24 @@ factory tui
 ```
 *(Because the embedded Web UI uses same-origin `window.location.origin` in production builds, opening `http://127.0.0.1:14170` works on ANY forwarded local port with zero CORS configuration!)*
 
-### Step 3 — Attaching Rex to Remote Agent Panes
+### Step 3 — Focusing Remote Agent Panes via Rex
 When a run pauses or you want live interactive takeover on the remote coordinator's worker pane:
-- Run `factory run rex <run-id>` (or press `x` in `factory tui`) to view the session/block ID, then attach via Rex's remote SSH transport:
-  ```fish
-  rex -S ssh://remote-coord attach -s <session-id>
-  ```
-- Typing inside that remote Rex `pi` pane triggers the exact same `PausedForTakeover` lease; release it via `factory run handback <attempt-id>` or **Hand Back to Factory** in the Web UI.
+1. Retrieve the active stage attempt's `mux_handle` (`session_id` and `block_id`) from `GET /api/state` (or from `factory run rex` fallback output):
+   ```fish
+   set run_id "run-example-id"
+   # Inspect mux_handle.session_id and mux_handle.block_id from the daemon snapshot:
+   curl -sS "$FACTORY_URL/api/state" \
+     | jq --arg r "$run_id" \
+       '.stage_attempts[] | select(.run_id == $r and .mux_handle != null) | {id, status, mux_handle}'
+
+   # Focus your local Rex.app client on the remote pane using the verified remote Rex syntax:
+   set session_id "rex-sess-example"
+   set block_id "rex-blk-example"
+   rex -S ssh://remote-coord focus \
+     -s $session_id \
+     $block_id
+   ```
+2. Submitting interactive input inside that remote Rex `pi` pane triggers the exact same `PausedForTakeover` lease; release it via `factory run handback $attempt_id` or **Hand Back to Factory** in the Web UI.
 
 ---
 

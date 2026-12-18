@@ -160,25 +160,29 @@ Built-in playbooks you can pass to `--workflow`:
 `feature-sdlc-v2` begins at a zero-harness **`enqueue`** human gate so you can confirm scope before spending any tokens:
 ```fish
 factory gate list
-factory gate resolve <gate-id> --transition start
+# Copy the pending gate ID from `factory gate list`:
+set gate_id "gate-example-id"
+factory gate resolve $gate_id --transition start
 ```
 
 ### Step 3: Collaborate Through Interactive Gates & Live Takeover
-- **Interactive Discovery & Planning:** When the running `pi` agent calls `factory_ask`, `factory_brief`, or `factory_grill`, answer directly in the Web UI (`http://127.0.0.1:4170`), in `factory tui` (`g`), or via `factory gate resolve <id> --response-json answer.json`.
+- **Interactive Discovery & Planning:** When the running `pi` agent calls `factory_ask`, `factory_brief`, or `factory_grill`, answer directly in the Web UI (`http://127.0.0.1:4170`), in `factory tui` (`g`), or via `factory gate resolve $gate_id --response-json answer.json`.
 - **Plan Sign-Off (`HUMAN_STAGE_DECISION`):** Inspect emitted artifacts on the preceding harness node in the Task-History DAG, optionally override `plan.yaml` (`--plan-yaml ./edited-plan.yaml` when `allow_plan_edit: true`), and choose `approve` or `revise`.
 - **Mid-Run Steering & Human Takeover:**
   ```fish
-  factory run steer <attempt-id> "Prefer table-driven unit tests for error cases"
-  factory run rex <run-id>     # focus live Rex pane
+  set run_id "run-example-id"
+  set attempt_id "att-example-id"
+  factory run steer $attempt_id "Prefer table-driven unit tests for error cases"
+  factory run rex $run_id      # focus live Rex pane
   ```
   Submitting interactive input in the live Rex `pi` pane triggers `factory-bridge.ts` to emit a takeover event; once ingested by the watcher, the attempt enters a durable **`PausedForTakeover`** lease that freezes auto-advance, restacks, force-pushes, and merges until you hand back:
   ```fish
-  factory run handback <attempt-id> --note "Fixed edge case manually, continue verification"
+  factory run handback $attempt_id --note "Fixed edge case manually, continue verification"
   ```
   *(Or click **Hand Back to Factory** in the Web Run Detail view.)*
 
 ### Step 4: Inspect Progress & Curate Memory
-- Track live progress via `factory run dag <run-id>`, `factory tui`, or the Web UI (`http://127.0.0.1:4170`).
+- Track live progress via `factory run dag $run_id`, `factory tui`, or the Web UI (`http://127.0.0.1:4170`).
 - Review emitted artifacts (`plan.md`, `review.md`, `merge-verify.md`, and `arch-check.json` / `docs-diff.md` when emitted) in the Task-History DAG Node Inspector.
 - Curate any pending promotion proposals or Tier-3 Awareness Feed entries in `/hub?tab=memory` (or `factory memory proposals` / `factory memory awareness`).
 - Log friction or ideas anytime with `factory feedback add "Idea title" --kind idea` and export them with `factory feedback export -o feedback.md`.

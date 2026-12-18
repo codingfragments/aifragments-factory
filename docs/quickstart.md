@@ -21,6 +21,7 @@ brew install codingfragments/tap/aifragments-factory
 ### Alternative: `mise` (`github:` Backend)
 ```fish
 mise use -g github:codingfragments/aifragments-factory
+mkdir -p ~/.config/fish/completions
 factory completions fish > ~/.config/fish/completions/factory.fish
 ```
 
@@ -60,11 +61,14 @@ factory run start \
   --workflow feature-sdlc-v2
 
 # 5. Inspect runs, ASCII DAG, gates, and jump straight into Rex
+#    (copy the run/gate ID printed by `run start` / `gate list` into variables)
 factory run list --attention
-factory run dag <run-id>
-factory gate list
-factory gate resolve <gate-id> --transition start
-factory run rex <run-id>
+set run_id "run-example-id"
+factory run dag $run_id
+factory gate list --run $run_id
+set gate_id "gate-example-id"
+factory gate resolve $gate_id --transition start
+factory run rex $run_id
 ```
 
 ---
@@ -78,17 +82,18 @@ Every subcommand accepts global flags:
 
 | Category | Command | Purpose |
 |---|---|---|
-| **Quick Launch** | `factory up [--demo] [--tui \| --web \| --no-open] [--bind <addr>]` | Reuse or start loopback daemon + open Web UI or TUI |
+| **Quick Launch** | `factory up [--demo] [--tui \| --web \| --no-open] [--bind <addr>] [--web-dir <dir>]` | Reuse or start loopback daemon + open Web UI or TUI |
 | | `factory doctor [-v]` | Probe `git`, `rex`, `pi`, `gh`, data dir, and daemon health |
-| **Daemon** | `factory daemon run \| start \| stop \| status \| logs [-f] [-n 100]` | Foreground/background lifecycle and log tailing |
+| **Daemon** | `factory daemon run \| start [--bind] [--db] [--work-root] [--web-dir] [--pr-plugin] [--pr-plugin-arg] [--pr-plugin-id] [--demo] [--pid-file] [--log-file]` | Foreground or detached background daemon |
+| | `factory daemon stop \| status [--pid-file]` / `logs [-f] [-n 100] [--log-file]` | Stop, inspect health/PID, or tail daemon logs |
 | **Clients** | `factory tui [--demo] [--theme macchiato\|latte] [--poll-ms 5000]` | Launch native Ratatui cockpit (`>= 60×16`) |
 | | `factory web [--demo] [--no-open]` | Print and open Mission Control Web UI URL |
 | **Projects** | `factory project list \| show <slug\|id>` | Inspect registered projects and repos |
-| | `factory project add <path>... [--name] [--slug] [--memory-root] [--default-branch] [--in-repo-memory] [--trust-pi] [--strict-arch]` | Register a 1..N-repo Git project |
+| | `factory project add <path>... [--name] [--slug] [--memory-root] [--default-branch] [--in-repo-memory] [--arch-role] [--trust-pi] [--strict-arch]` | Register a 1..N-repo Git project |
 | **Runs** | `factory run start --project <p> --title <t> [--desc \| --desc-file] [--repo <r>]... [--workflow <id\|file.yaml>]` | Start a new Requirement pipeline |
 | | `factory run list [--project <p>] [--attention] [--column <col>]` | List runs (`intake\|discover\|plan\|implement\|verify\|pr_and_merge\|done`) |
 | | `factory run show <run-id>` / `factory run dag <run-id> [--all-plans]` | Inspect run details or print ASCII branching DAG |
-| | `factory run steer <attempt-id> <msg> [--follow-up]` / `abort` / `handback` / `rex <target>` | Steer, abort, hand back from takeover, or focus Rex pane |
+| | `factory run steer <attempt-id> <msg> [--follow-up]` / `abort <attempt-id>` / `handback <attempt-id> [--note <msg>]` / `rex <target> [--client <id>]` | Steer, abort, hand back from takeover, or focus Rex pane |
 | **Gates** | `factory gate list [--all] [--run <id>]` | List pending (or all) interactive gates |
 | | `factory gate resolve <gate-id> [--transition <k> \| --approve \| --revise \| --response-json <file>] [--note] [--plan-yaml <file>]` | Resolve any of the 5 gate types |
 | **Hub** | `factory persona list \| show <id> \| apply <file.yaml\|json> \| delete <id>` | Full Persona CRUD |
@@ -122,10 +127,12 @@ Both the embedded Web UI and `factory` CLI talk strictly to the loopback HTTP + 
 | `POST /api/personas`, `PUT/DELETE /api/personas/{id}` | Persona CRUD with validation & built-in/reference `409` protection |
 | `POST /api/projects`, `POST /api/requirements/start` | Project/repo onboarding & Requirement pipeline launch |
 | `GET /api/runs/{run_id}/events`, `GET /api/artifacts/{id}/content` | Persisted `HarnessEvent[]` history & bounded artifact viewer |
-| `POST /api/stages/launch`, `steer`, `handback`, `focus-rex` | Stage control, takeover handback & Rex client focus |
+| `POST /api/stages/launch` | Quick single-stage interactive `pi` launch inside Rex |
+| `POST /api/stages/{attempt_id}/steer`, `/handback`, `/focus-rex` | Stage steering/abort, takeover handback & Rex client focus |
 | `POST /api/gates/{gate_id}/resolve` | Replay-safe gate resolution for all 5 gate types |
-| `GET /api/memory/search?q=...`, `proposals/{id}/accept\|reject`, `awareness/{id}/acknowledge\|revert` | Durable 5-dimension FTS5 search, promotions & Awareness Feed |
-| `GET/POST /api/feedback`, `PATCH /api/feedback/{id}`, `GET /api/feedback/export.md` | Local feedback CRUD & Markdown export |
+| `GET /api/memory/search?q=...` | Durable 5-dimension + in-repo FTS5 search |
+| `POST /api/memory/proposals/{id}/accept\|reject`, `POST /api/memory/awareness/{id}/acknowledge\|revert` | Tier-2 promotion decisions & Tier-3 Awareness Feed actions |
+| `GET/POST /api/feedback`, `PATCH /api/feedback/{id}`, `GET /api/feedback/export.md` | Local feedback capture, listing, status triage & Markdown export |
 
 ---
 

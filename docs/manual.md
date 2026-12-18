@@ -8,15 +8,15 @@ All shell examples use **fish** syntax.
 
 ## 1. Web Mission Control UI (`http://127.0.0.1:4170`)
 
-When you install via Homebrew or `mise`, the SvelteKit Mission Control UI is **embedded directly inside the `factory` binary** — `factory up` (or `factory web`) serves it same-origin on whichever loopback `--bind` port the daemon uses (no Node or `pnpm` required).
+When you install via Homebrew or `mise`, the SvelteKit Mission Control UI is **embedded directly inside the `factory` binary** — `factory up` ensures the daemon is running and opens the UI same-origin on whichever loopback `--bind` port the daemon uses (no Node or `pnpm` required); `factory web` prints and opens the URL of an already-running daemon.
 
 ### 1.1 Global Navigation Bar & Persistent Controls
 Available across every page (`/`, `/runs/[id]`, `/hub`):
 - **Views:** **Swimlane Board** (`/`) and **Factory Hub** (`/hub`).
-- **Attention Pill (`N need attention`):** Real-time count of runs requiring human input (pending interactive gates, `PausedForTakeover`, `NeedsIntervention`, `Failed`, or restack/PR conflicts).
+- **Attention Pill (`N need attention`):** Real-time count of runs requiring human attention (`waiting_for_human`, `paused_for_takeover`, `needs_intervention`, pending interactive gates, or PR restack conflicts).
 - **Mode Switcher (`Live` | `Static Demo`):**
   - **`● Live`:** Connected via HTTP + Server-Sent Events (`GET /api/events`) to your running `factory` daemon. Automatically refreshes on state broadcasts and handles disconnect/reconnect resyncs.
-  - **`Static Demo` (`?demo=1`):** Runs completely in browser memory against deterministic fixtures (zero daemon required). All mutations (gates, Persona CRUD, Awareness acknowledge/revert, feedback) work interactively in memory for safe exploration.
+  - **`Static Demo` (`?demo=1`):** Runs completely in browser memory against deterministic fixtures (zero daemon required). Interactive demo mutations (resolving gates, Persona CRUD, memory proposals, Awareness acknowledge/revert, and local feedback) run in memory for safe exploration; launching live stages or requirements requires a live non-demo daemon.
 - **Theme Switcher (`☾ Macchiato` / `☀ Latte`):** Zero-FOUC toggle between **Catppuccin Macchiato (dark)** and **Catppuccin Latte (light)**, persisted in `localStorage` and verified to WCAG AA (`>= 4.5:1`) contrast.
 - **Global Local Feedback Button (`Feedback N`):** Opens a slide-over drawer on any page to log bugs, feature ideas, or UX polish directly into SQLite `feedback_items` (auto-capturing current route, project, run, and stage) with status triage (`new`, `triaged`, `promoted`, `done`, `dismissed`) and 1-click Markdown export (`GET /api/feedback/export.md`).
 
@@ -25,7 +25,7 @@ Available across every page (`/`, `/runs/[id]`, `/hub`):
   `INTAKE` · `DISCOVER` · `PLAN` · `IMPLEMENT` · `VERIFY` · `PR & MERGE` · `DONE`.
 - **Card Anatomy:**
   - Requirement title & private workflow stage label (e.g., `Pre-PR Sign-Off`, `Architecture Plan`, `implement`).
-  - Semantic column tag + status pill (`Running`, `Waiting for Human`, `Waiting for External`, `Human Takeover`, `Completed`, `Needs Intervention`).
+  - Semantic column tag + status pill (`Running`, `Waiting for Human`, `Awaiting External`, `Human Takeover`, `Completed`, `Needs Intervention`, `Failed`).
   - Stage-kind badge when applicable (`Human Gate`, `External Wait`), gate-type badge (`ASK`, `BRIEF`, `GRILL`, `STAGE_APPROVAL`, `SIGNOFF`), multi-repo count (`3 repos`), and Plan/Change progress (`Plan v2 · 1/3`).
   - Quick actions: **`Inspect →`** (opens `/runs/[id]`) and **`Switch Rex ↗`** (focuses the live Rex pane when the active attempt carries a mux handle).
 - **Launching Work From the Board:**
@@ -59,16 +59,18 @@ Deep-link directly to any pillar via `/hub?tab=personas|workflows|skills|memory|
 2. **Workflows (`/hub?tab=workflows`):**
    - Interactive catalog of all 5 built-in Workflow v2 playbooks (`feature-sdlc-v2`, `refactor-stacked-v2`, `bugfix-fast-v2`, `research-spike-v2`, `doc-sync-v2`), displaying delivery policy (`branch_strategy`, `merge_mode`, `on_plan_invalidated`, `max_plan_revisions`, `conflict_policy`), `task_max_bytes`, outer stages, sensor poll intervals (`pr-sensor 90s`), and nested 8-stage `Per-Change Loop` cards.
 3. **Skills & MCP (`/hub?tab=skills`):**
-   - Aggregated catalog of Persona-declared skills and extensions (`factory-bridge.ts`) plus the **Persona-Layer MCP Opt-In Declarations** audit table (showing persona additions alongside the reminder that effective launch merges `Global → Project → Persona` and never inherits `~/.pi/agent/mcp.json`).
+   - Aggregated catalog of Persona-declared skills and extensions (`factory-bridge.ts`) plus the **Persona-Layer MCP Opt-In Declarations** audit table. *(The domain contract defines deterministic 3-layer `Global → Project → Persona` merging via `resolve_mcp_allowlist`; in `v0.1.0`, live stage launches apply each Persona's declared `mcp_allowlist` directly into the isolated Pi profile, passing `--no-mcp` when empty and never inheriting `~/.pi/agent/mcp.json`.)*
 4. **Memory & Awareness (`/hub?tab=memory`):**
    - **Awareness Feed:** Tier-3 `auto_with_awareness` journal showing status pills (`Needs Review`, `Acknowledged`, `Reverted`, `Revert Conflict`), target layer, path, commit SHA, diff preview, and 1-click **`Acknowledge`** / **`Revert Commit`** (truthfully surfacing `revert_conflict` warnings).
    - **Memory Promotion Proposals:** Tier-2 `approval_gate` queue with **`Accept & Promote`** / **`Reject`**.
-   - **6-Dimension Orthogonal Memory Explorer:** Filter by dimension (`Global · Strict PR`, `Project · Approval Gate`, `Repository · Approval Gate`, `WorkflowType · Auto + Awareness`, `Persona · Auto + Awareness`, `Task · Ephemeral / Run`), filter by source (`Factory Memory Repo` vs. `In-Repo (Read-Only)`), and search via daemon SQLite FTS5 (content-based `memoryDocsRevision` preserves active search results across unrelated SSE refreshes).
+   - **6-Dimension Orthogonal Memory Explorer:** Filters `snapshot.memory_docs` by dimension (`Global · Strict PR`, `Project · Approval Gate`, `Repository · Approval Gate`, `WorkflowType · Auto + Awareness`, `Persona · Auto + Awareness`, `Task · Ephemeral / Run`) and source (`Factory Memory Repo` vs. `In-Repo (Read-Only)`).
+     - *Live vs. Demo Scope:* Live daemon FTS5 (`memory_docs`/`memory_fts`) indexes the **5 durable Git-backed dimensions** plus configured `in_repo_memory_paths` (read from `default_branch`); ephemeral Task scratchpads live separately in `task_memory_entries` (demo fixtures include a sample Task `MemoryDoc` so all 6 tabs render). Content-based `memoryDocsRevision` preserves active search results across unrelated SSE refreshes.
+     - *Stage Bundle Compiler Note:* Live stage-bundle construction currently calls `compile_memory_slice` (`DEFAULT_MEMORY_SLICE_MAX_CHARS`, Global/Project/Repository docs + FTS relevance hits); `compile_memory_slice_v2` (all 6 dimensions + per-scope `task_max_bytes`) is implemented in `factory-memory` and tracked for live bundle wiring.
 5. **Nodes & Plugins (`/hub?tab=nodes`):**
    - Compute worker node cards (`local` + M2 SSH hints) showing `id`, `transport_kind`, `mux_kind`, `work_root`, optional outbound `ssh_host`, and `✓ git` / `✓ mux/rex` / `✓ harness/pi` probes.
    - Built-in & JSON-RPC 2.0 stdio plugin registry with versions and capability chips.
 6. **Telemetry (`/hub?tab=telemetry`):**
-   - Aggregate KPI cards (**Total Cost USD**, **Input Tokens**, **Output Tokens**, **Cache Read**, **Failovers / Retries**) + per-run ledger linking directly to `/runs/[id]`.
+   - Aggregate KPI cards (**Total Cost**, **Input Tokens**, **Output Tokens**, **Cache Read**, **Failovers / Retries**) + per-run ledger linking directly to `/runs/[id]`.
 
 ---
 
@@ -129,9 +131,9 @@ Every gate modal starts with **zero pre-selected decisions** so accidental `Ente
 | Variable | Scope | Default | Description |
 |---|---|---|---|
 | `FACTORY_URL` | `factory` CLI | `http://127.0.0.1:4170` | Default coordinator base URL (overridden by `--url` or `up --bind`) |
-| `FACTORY_PR_PLUGIN_CMD` | Daemon | *(unset)* | Out-of-process JSON-RPC 2.0 PR sensor/ops executable (e.g., `node`); overridden by `--pr-plugin` |
-| `FACTORY_PR_PLUGIN_ARGS` | Daemon | *(unset)* | JSON string array or whitespace-separated args for `FACTORY_PR_PLUGIN_CMD`; overridden by `--pr-plugin-arg` |
-| `FACTORY_PR_PLUGIN_ID` | Daemon | `pr-sensor` | Logical plugin identifier; overridden by `--pr-plugin-id` |
+| `FACTORY_PR_PLUGIN_CMD` | Daemon | *(unset)* | Out-of-process JSON-RPC 2.0 PR sensor/ops executable (e.g., `node`). Passing CLI `--pr-plugin` replaces the entire `FACTORY_PR_PLUGIN_*` env configuration as a unit (omitted `--pr-plugin-arg` / `--pr-plugin-id` default to empty args and `pr-sensor`). |
+| `FACTORY_PR_PLUGIN_ARGS` | Daemon | *(unset)* | JSON string array or whitespace-separated args for `FACTORY_PR_PLUGIN_CMD` (ignored when CLI `--pr-plugin` is supplied) |
+| `FACTORY_PR_PLUGIN_ID` | Daemon | `pr-sensor` | Logical plugin identifier for `FACTORY_PR_PLUGIN_CMD` (ignored when CLI `--pr-plugin` is supplied) |
 | `NO_COLOR` | CLI & TUI | *(unset)* | Any non-empty value disables ANSI/RGB color output (monochrome TUI palette) |
 | `RUST_LOG` | Daemon | `factory_daemon=info,tower_http=info` | Standard `tracing_subscriber` log filter (e.g., `factory_engine=debug,factory_daemon=debug`) |
 | `VITE_FACTORY_API_URL` | Web dev/preview | *(auto)* | Overrides API origin in SvelteKit builds; embedded production builds default to same-origin `window.location.origin` |
@@ -140,7 +142,7 @@ Every gate modal starts with **zero pre-selected decisions** so accidental `Ente
 
 | Flag / Field | Default | Effect & Security Trade-Off |
 |---|---|---|
-| `--memory-root <dir>` | *(empty)* | Path to your Git Factory Memory Repo. Indexes durable Markdown from `global/`, `projects/`, `repos/`, `workflows/`, `personas/` into SQLite FTS5. |
+| `--memory-root <dir>` | `<work_root>/memory` (`~/.aifragments-factory/work/memory`) | Path to your Git Factory Memory Repo. Indexes durable Markdown from `global/`, `projects/`, `repos/`, `workflows/`, `personas/` into SQLite FTS5. |
 | `--in-repo-memory <path>` | `["AGENTS.md"]` if present | Relative paths read **strictly from each repo's `default_branch`** into FTS5 as read-only (`in_repo`) context. |
 | `--default-branch <name>` | Auto (`origin/HEAD` → `main`/`master` → `HEAD`) | Base branch used for isolated worktree creation, rebase/restack targets, and `in_repo_memory_paths` reads. |
 | `--trust-pi` (`trust_project_pi`) | `false` | When `false`, Pi runs with `--no-approve` so untrusted repo `.pi/` scripts cannot auto-execute. Enable only for repos you fully trust. |
@@ -176,13 +178,16 @@ mcp_allowlist:
         - SEC_AUDIT_TOKEN          # env var NAME only (never raw secret value!)
 ```
 
-### 3.5 Workflow v2 Delivery & Conflict Tuning (`factory workflow validate`)
-Every custom Workflow v2 YAML (`version: 2`) can tune its `delivery` block:
-- `branch_strategy`: `rebase_on_main` *(default)* or `stacked`
-- `merge_mode`: `squash` *(default)*, `merge`, or `rebase`
-- `on_plan_invalidated`: `escalate_human` *(default)* or `auto_replan_v2`
-- `max_plan_revisions`: bounded replanning ceiling (e.g., `3`)
-- `stacked`: `start_next_after` (`push_pr`), `restack_timing` (`on_parent_merge`), `retarget_base` (`true`), `push_mode` (`force_with_lease`)
-- `conflict_policy`: `mode` (`harness_resolve` | `human_gate`), `resolver_persona` (`careful-implementer`), `verifier_persona` (`merge-verifier`), `require_test_review` (`true`)
-- `memory_defaults.task_max_bytes`: byte cap for per-stage task memory slices (e.g., `8192` or `24576`)
-- Stage guards: `max_retries` on `harness` stages, `max_cycles` *(required >= 1 on cyclic `human`/`wait` stages)*, `allow_plan_edit` on `human` stages, `require_human_confirm` on `merge` stages, and `sensor.poll_interval_secs` on `wait` stages.
+### 3.5 Workflow v2 Schema & Runtime Tuning (`factory workflow validate`)
+Custom Workflow v2 YAML (`version: 2`) exposes three primary configuration levels:
+- **Top-level `delivery` block:**
+  - `branch_strategy`: `rebase_on_main` *(default)* or `stacked` *(enforced at runtime; overridable per Plan)*
+  - `merge_mode`: schema accepts `squash` *(default)*, `merge`, or `rebase` *(note: in `v0.1.0`, the automated merge executor currently sends `MergeMode::Squash`)*
+  - `on_plan_invalidated`: `escalate_human` *(default)* or `auto_replan_v2` *(enforced at runtime)*
+  - `max_plan_revisions`: bounded replanning ceiling (e.g., `3`)
+  - `stacked`: `start_next_after` (`push_pr`), `restack_timing` (`on_parent_merge`), `retarget_base` (`true`), `push_mode` *(default: `force_with_lease_expected_sha`, using exact expected-SHA lease during restack)*
+  - `conflict_policy`: `mode` (`harness_resolve` | `human_gate`), `resolver_persona` (`careful-implementer`), `verifier_persona` (`merge-verifier`), `require_test_review` (`true`)
+- **Top-level `memory_defaults` block (sibling of `delivery`):**
+  - `task_max_bytes`: per-stage task memory byte budget validated in schema and consumed by `compile_memory_slice_v2` *(not yet wired into live v0.1.0 bundle compilation, which uses `compile_memory_slice`)*
+- **Per-stage guards (inside `stages[]`):**
+  - `max_retries` on `harness` stages, `max_cycles` on cyclic `human`/`wait` stages *(the validator requires every cycle in the stage graph to be broken by bounded vertices — i.e., removing stages with `max_retries >= 1` or `max_cycles >= 1` must make the graph acyclic)*, `allow_plan_edit` on `human` stages, `require_human_confirm` on `merge` stages, and `sensor.poll_interval_secs` on `wait` stages.
