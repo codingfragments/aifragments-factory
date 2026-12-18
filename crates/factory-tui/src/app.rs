@@ -499,6 +499,7 @@ pub struct App {
     pub snapshot: FactorySnapshot,
     pub active_tab: ActiveTab,
     pub theme: ThemeKind,
+    pub no_color: bool,
     pub endpoint_label: String,
     pub sse_connected: bool,
     /// True strictly when running the local standalone in-memory `DemoTuiClient` (no daemon).
@@ -535,6 +536,7 @@ impl App {
             snapshot,
             active_tab: ActiveTab::Runs,
             theme,
+            no_color: false,
             endpoint_label,
             sse_connected: false,
             standalone_demo,
@@ -574,7 +576,11 @@ impl App {
     }
 
     pub fn palette(&self) -> ThemePalette {
-        self.theme.palette()
+        if self.no_color {
+            ThemePalette::monochrome()
+        } else {
+            self.theme.palette()
+        }
     }
 
     /// Deterministically sorted runs: attention-needing runs first, then newest updated_at_ms.

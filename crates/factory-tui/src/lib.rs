@@ -1,6 +1,7 @@
 pub mod app;
 pub mod client;
 pub mod dag;
+pub mod runner;
 pub mod theme;
 pub mod ui;
 
@@ -16,6 +17,7 @@ pub use dag::{
     DagLine, DagLineTone, active_plan_progress, build_ascii_dag_lines, focusable_attempt_for_run,
     latest_attempt_for_run, resolve_run_semantic_column, run_needs_attention,
 };
+pub use runner::{TuiRunOptions, run_tui};
 pub use theme::{ThemeKind, ThemePalette, contrast_ratio};
 pub use ui::{buffer_to_svg, exact_wrapped_rows, render};
 

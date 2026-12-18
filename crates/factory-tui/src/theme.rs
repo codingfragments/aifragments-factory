@@ -58,6 +58,33 @@ pub struct ThemePalette {
 }
 
 impl ThemePalette {
+    /// Monochrome ANSI-free palette used when `--no-color` or `NO_COLOR` is active.
+    pub const fn monochrome() -> Self {
+        Self {
+            kind: ThemeKind::Macchiato,
+            crust: Color::Reset,
+            mantle: Color::Reset,
+            base: Color::Reset,
+            surface0: Color::Reset,
+            surface1: Color::Reset,
+            text: Color::Reset,
+            subtext1: Color::Reset,
+            subtext0: Color::Reset,
+            overlay1: Color::Reset,
+            lavender: Color::Reset,
+            blue: Color::Reset,
+            sky: Color::Reset,
+            teal: Color::Reset,
+            peach: Color::Reset,
+            mauve: Color::Reset,
+            status_green: Color::Reset,
+            status_yellow: Color::Reset,
+            status_red: Color::Reset,
+            accent_fg: Color::Reset,
+            accent_bg: Color::Reset,
+        }
+    }
+
     /// Catppuccin Macchiato (dark) — WCAG AA verified on crust, mantle, base, and selected surface0.
     pub const fn macchiato() -> Self {
         Self {
