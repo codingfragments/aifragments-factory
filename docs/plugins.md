@@ -18,14 +18,30 @@
 | Interface | Responsibility | Core Built-Ins | Example External / Optional Plugins |
 |---|---|---|---|
 | **`ComputePlugin`** | Provision, discover, start/stop, and resolve SSH endpoints for worker nodes | `local`, `generic-ssh` | Datadog Workspaces, AWS EC2/SSM, GCP, DevPod, Tailscale SSH |
-| **`VcsAndTrackerPlugin`** | Fetch requirements/issues, create PRs, post status checks, trigger deployments | `git-local`, `github` (M2) | Linear, Jira, GitLab, Bitbucket, Buildkite |
+| **`VcsAndTrackerPlugin`** | Poll PR review/CI/merge state (`pr.poll`), retarget stacked PR bases (`pr.retarget_base`), execute ordered merges (`pr.merge`), and sync trackers | `git-local` (core) | **`plugins/factory-plugin-github/`** *(shipped external JSON-RPC plugin)*, Linear, Jira, GitLab, Bitbucket, Buildkite |
 | **`CliToolPlugin`** | Inject curated CLI tools, credentials hints, and tool schemas into stage bundles | — | `pup` CLI, internal deploy/migration CLIs, cloud CLIs |
 | **`TelemetryAndCostPlugin`** | Consume normalized run/stage/token/cost events for dashboards, alerts, and budgets | `sqlite-ledger` | OpenTelemetry (OTLP), Datadog LLM Observability & Cost Tracking, Prometheus |
 | **`HarnessPlugin`** | Drive additional coding-agent runtimes behind `HarnessAdapter` | `pi.dev`, `generic-pty` | Claude Code, OpenAI Codex CLI, OpenCode, Aider |
 
 ---
 
-## 3. Lifecycle & Protocol Contract (High-Level)
+## 3. Shipped JSON-RPC 2.0 Stdio Host & Reference Plugin
+
+The vendor-neutral plugin host lives in **`crates/factory-plugins`** (`JsonRpcStdioPrPlugin`), enforcing:
+- **Unified Post-Spawn Deadline:** Bounded timeout covering stdin request delivery, stdout/stderr draining, and child exit wait after spawning the plugin process.
+- **Bounded Output & Overflow Termination:** Enforces a strict stdout byte cap, immediately killing and reaping any child process that overflows the buffer.
+- **Zero Vendor Code in Core:** `crates/factory-*` has zero `gh` / GitHub / Linear / Datadog dependencies.
+
+The first external reference plugin ships at **`plugins/factory-plugin-github/factory-plugin-github.mjs`** (requires an installed, authenticated `gh` CLI) and implements:
+- `pr.poll` — Inspects PR state, review comments, strict check conclusions, `approved_and_green_for_head_and_base`, and external merge event detection, returning bounded cursor metadata (head SHA and timestamp).
+- `pr.retarget_base` — Updates a stacked child PR's base branch after its parent squash-merges.
+- `pr.merge` — Executes ordered squash/merge/rebase with `mergeCommit.oid` confirmation and head-matched `already_merged_externally` handling.
+
+Wire it into `factoryd` at the composition root via `FACTORY_PR_PLUGIN_CMD` and `FACTORY_PR_PLUGIN_ARGS` (see [Quickstart](quickstart.md)).
+
+---
+
+## 4. Lifecycle & Protocol Contract (High-Level)
 
 ```text
 Coordinator Daemon <--(JSON-RPC 2.0 over stdio)--> Plugin Process

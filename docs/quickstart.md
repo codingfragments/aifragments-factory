@@ -1,11 +1,13 @@
-# Quickstart & M0 Walking Skeleton Guide
+# Quickstart Guide
 
-`aifragments-factory` ships a standalone **Rust Coordinator Daemon (`factoryd`)** and a **themeable SvelteKit + Tailwind CSS v4 Mission Control UI (`web/`)** supporting **Catppuccin Macchiato** (dark) and **Catppuccin Latte** (light).
+`aifragments-factory` ships a standalone **Rust Coordinator Daemon (`factoryd`)**, a **themeable SvelteKit + Tailwind CSS v4 Mission Control Web UI (`web/`)**, and a **Native Ratatui TUI Cockpit (`factory-tui`)** — all supporting **Catppuccin Macchiato** (dark) and **Catppuccin Latte** (light) with verified WCAG AA contrast.
 
 It runs in three modes:
-1. **Standalone Static Demo Mode (Zero Backend):** Explore the Swimlane Kanban, interactive `Ask`/`Brief`/`Grill`/`StageApproval` gates, Factory Hub meaningful hints, and Local Feedback drawer directly in the browser with deterministic fixtures.
-2. **Backend Demo Mode (`factoryd run --demo` / `start --demo`):** Runs the real Axum + SQLite (in-memory) daemon seeded with realistic multi-project / multi-repo data without spawning live Rex/Pi processes.
-3. **Live Single-Node Mode (`factoryd run` / `start`):** Launches real interactive `pi.dev` sessions inside local **Rex** panes with `factory-bridge.ts`, live SSE streaming, steering via `inbox.jsonl`, Human Takeover Lease, and one-click Rex focus switching.
+1. **Standalone Demo Mode (Zero Backend):**
+   - **Browser (`?demo=1`):** Explore the 7-column semantic Swimlane Kanban, interactive branching Task-History DAG, all 5 gate types (`Ask`/`Brief`/`Grill`/`StageApproval`/`HumanStageDecision`), the 6-Pillar Factory Hub, and Global Local Feedback against deterministic fixtures.
+   - **Terminal (`mise run tui-demo`):** Explore the 7-column summary bar, Runs list + ASCII branching Task-History DAG, Pending Gates modals, compact Hub summary, and Global Local Feedback (`f`) using an in-memory SQLite demo store.
+2. **Backend Demo Mode (`factoryd run --demo` / `start --demo`):** Runs the real Axum + in-memory SQLite + FTS5 daemon seeded with multi-project / multi-repo Workflow v2 data (including stacked PRs, `merge-verifier`, 6-dimension memory, and Awareness Feed events) without spawning live Rex/Pi processes.
+3. **Live Single-Node Mode (`factoryd run` / `start`):** Runs against a persistent SQLite WAL + FTS5 database and launches real interactive `pi.dev` sessions inside isolated per-Change git worktrees and local **Rex** panes with `factory-bridge.ts`, live SSE streaming, steering via `inbox.jsonl`, Human Takeover Lease, one-click/one-key Rex focus switching, and optional out-of-process JSON-RPC PR sensors.
 
 ---
 
@@ -67,20 +69,32 @@ factoryd status [--pid-file <path>]
 | Method & Path | Purpose |
 |---|---|
 | `GET /api/health` | Daemon version, mode, and measured local `git`/`rex`/`pi` availability |
-| `GET /api/state` | Consistent single-revision WAL `FactorySnapshot` |
+| `GET /api/state` | Consistent single-revision WAL `FactorySnapshot` (including Workflow v2 Plans, Changes, PRs, Waits, Awareness Feed) |
+| `GET /api/workflows` | Built-in Workflow v2 playbook catalog (`feature-sdlc-v2`, `refactor-stacked-v2`, `bugfix-fast-v2`, `research-spike-v2`, `doc-sync-v2`) |
+| `POST /api/personas`, `PUT/DELETE /api/personas/{id}` | Full Persona CRUD with validation, built-in protection (`409`), and atomic reference guards |
 | `GET /api/events` | Server-Sent Events stream (`harness_event`, `gate_pending`, `gate_resolved`, `state_updated` incl. `stream_lag_resync`) |
 | `GET /api/runs/{run_id}/events` | Persisted `HarnessEvent[]` history for one run |
-| `POST /api/projects` | Register a Project with 1..N local Repositories & sync Layers 0–2 Memory into FTS5 |
-| `POST /api/requirements/start` | Prepare isolated 1..N repo git worktrees, push immutable bundle, and start the full 6-stage DAG |
-| `GET /api/artifacts/{id}/content` | Fetch bounded artifact content (`plan.md`, `arch-check.json`, `docs-diff.md`) for Gate review |
-| `GET /api/memory/search?q=...` | Search Git-backed Layers 0–2 Memory via SQLite FTS5 |
-| `POST /api/memory/proposals/{id}/accept\|reject` | Atomically promote accepted proposal into Git Layers 0–2 & re-index FTS5 (or reject) |
+| `POST /api/projects` | Register a Project with 1..N local Repositories & sync Orthogonal Memory into FTS5 |
+| `POST /api/requirements/start` | Prepare isolated 1..N repo git worktrees, push immutable bundle, and start a Workflow v2 (or legacy v1) DAG run |
+| `GET /api/artifacts/{id}/content` | Fetch bounded artifact content (`plan.md`, `arch-check.json`, `docs-diff.md`, `merge-verify.md`) for Gate/DAG inspection |
+| `GET /api/memory/search?q=...` | Search durable Git-backed Orthogonal Memory (5 durable dimensions + configured in-repo docs) via SQLite FTS5 |
+| `POST /api/memory/proposals/{id}/accept\|reject` | Atomically promote accepted proposal into Git Memory & re-index FTS5 (or reject) |
+| `POST /api/memory/awareness/{id}/acknowledge\|revert` | Acknowledge or crash-safely Git-revert Tier-3 `auto_with_awareness` memory promotions |
 | `POST /api/stages/launch` | Quick single-stage interactive `pi` + `factory-bridge.ts` launch inside Rex (disabled in `--demo`) |
 | `POST /api/stages/{attempt_id}/steer` | Serialized, crash-safe `steer` / `follow_up` / `abort` delivery via `inbox.jsonl` |
 | `POST /api/stages/{attempt_id}/handback` | Release `PausedForTakeover` lease via `resume_takeover` |
 | `POST /api/stages/{attempt_id}/focus-rex` | Focus connected Rex.app client on the stage's pane (or return copyable `ManualHint`) |
-| `POST /api/gates/{gate_id}/resolve` | Replay-safe gate decision + atomic `.res.json` delivery (auto-repaired on restart) |
+| `POST /api/gates/{gate_id}/resolve` | Replay-safe gate decision (`Ask`/`Brief`/`Grill`/`StageApproval`/`HumanStageDecision`) + atomic `.res.json` delivery for worker gates |
 | `GET/POST /api/feedback`, `PATCH /api/feedback/{id}`, `GET /api/feedback/export.md` | Global Local Feedback capture, triage, and Markdown export |
+
+### Optional External GitHub PR Sensor & Ops Plugin (Live Mode)
+To enable external `pr_review_wait` polling, stacked PR base retargeting, and ordered merges without coupling core crates to GitHub, ensure the GitHub CLI (`gh`) is installed and authenticated (`gh auth status`), then point `factoryd` at the out-of-process JSON-RPC 2.0 stdio plugin:
+
+```fish
+set -x FACTORY_PR_PLUGIN_CMD node
+set -x FACTORY_PR_PLUGIN_ARGS plugins/factory-plugin-github/factory-plugin-github.mjs
+mise run run
+```
 
 ---
 
