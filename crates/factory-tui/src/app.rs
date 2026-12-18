@@ -1255,6 +1255,7 @@ impl App {
             GatePayload::HumanStageDecision {
                 artifact_ids,
                 allow_plan_edit,
+                concurrency_review_required,
                 ..
             } => {
                 let has_conc_art = artifact_ids.iter().any(|aid| {
@@ -1263,7 +1264,7 @@ impl App {
                         .iter()
                         .any(|a| &a.id == aid && a.name == "plan-concurrency-report.json")
                 });
-                if has_conc_art || *allow_plan_edit {
+                if *concurrency_review_required || *allow_plan_edit || has_conc_art {
                     Some(AppCommand::LoadConcurrencyReport {
                         gate_id: gate.id.clone(),
                         run_id: gate.run_id.clone(),

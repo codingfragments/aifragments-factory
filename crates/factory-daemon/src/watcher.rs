@@ -152,14 +152,23 @@ pub fn reconcile_stranded_launch_intents(state: &AppState) -> Result<usize, Stri
         // P0 #1: Reclaim any interrupted pre-spawn `admitted_at_ms` reservations on startup so
         // an abrupt daemon crash between admission and spawn can NEVER permanently leak capacity!
         let _ = store.clear_stale_harness_admissions();
-        // P1 #3: ONLY unowned manual M0 launch intents (`transition_reason = "manual_m0_launch"`)
-        // are genuinely stranded on startup; normal engine-owned v1 AND v2 `Queued` attempts
-        // (including those legitimately parked by `Node.max_concurrent_stages`) MUST stay `Queued`
-        // so `reconcile_queued_v2_harness_attempts` dispatches them cleanly in FIFO order!
+        // P1 #3 & P0 #1: ONLY unowned manual M0 launch intents (`transition_reason = "manual_m0_launch"`)
+        // belonging to NON-quarantined Runs are escalated as stranded on startup; normal engine-owned
+        // v1 AND v2 `Queued` attempts stay `Queued` for FIFO dispatch, and post-spawn quarantined
+        // Runs (`NeedsIntervention`) stay untouched with their occupied reservation intact!
+        let quarantined_run_ids: BTreeSet<String> = store
+            .list_runs()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|r| r.status == RunStatus::NeedsIntervention)
+            .map(|r| r.id)
+            .collect();
         let attempts = store.list_stage_attempts(None).map_err(|e| e.to_string())?;
         let mut stranded = 0usize;
         for mut att in attempts {
-            if att.transition_reason.as_deref() != Some("manual_m0_launch") {
+            if att.transition_reason.as_deref() != Some("manual_m0_launch")
+                || quarantined_run_ids.contains(&att.run_id)
+            {
                 continue;
             }
             if att.status == StageAttemptStatus::Queued && att.mux_handle.is_none() {

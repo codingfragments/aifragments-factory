@@ -118,7 +118,10 @@
 						needsStructuredConcurrency = true;
 					}
 				}
-				if (g.request.type === 'human_stage_decision' && g.request.allow_plan_edit) {
+				if (
+					g.request.type === 'human_stage_decision' &&
+					(g.request.concurrency_review_required || g.request.allow_plan_edit)
+				) {
 					needsStructuredConcurrency = true;
 				}
 			}
@@ -723,7 +726,10 @@
 							{@const hasConcurrencyArtifact = linkedArts.some(
 								(a) => a.name === 'plan-concurrency-report.json'
 							)}
-							{@const gateRequiresConcurrency = hsd.allow_plan_edit || hasConcurrencyArtifact}
+							{@const gateRequiresConcurrency =
+								hsd.concurrency_review_required ||
+								hsd.allow_plan_edit ||
+								hasConcurrencyArtifact}
 							{@const runStructuredConc = gateRequiresConcurrency
 								? (structuredConcurrencyByRun[runId] ?? null)
 								: null}

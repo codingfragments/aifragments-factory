@@ -47,7 +47,7 @@ pub use sensor::{
 pub use v2_runtime::{
     V2TransitionTarget, build_human_stage_and_gate, build_wait_stage_and_external_wait,
     find_stage_v2, open_human_stage_decision, resolve_attempt_v2_transition_target,
-    resolve_transition_target_from_key,
+    resolve_transition_target_from_key, stage_requires_concurrency_review,
 };
 pub use workflow_v2::{
     BMAD_AGILE_V2_YAML, BUGFIX_FAST_V2_YAML, BUILTIN_WORKFLOW_YAMLS, DOC_SYNC_V2_YAML,

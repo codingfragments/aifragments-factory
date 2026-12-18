@@ -52,10 +52,26 @@ pub fn open_human_stage_decision(
         parent_attempt_id,
         transition_reason,
         artifact_ids,
+        stage.allow_plan_edit,
         now_ms,
     );
     s.open_human_stage_and_gate_atomic(&attempt, &gate, now_ms)?;
     Ok((attempt, gate))
+}
+
+/// Canonical predicate: true whenever a Human gate permits `plan.yaml` editing OR any of its
+/// transitions targets a `StageKind::ChangeLoop` stage (RFC-006 §5.2, P1 #5).
+pub fn stage_requires_concurrency_review(
+    workflow: &WorkflowSpecV2,
+    stage: &WorkflowStageSpecV2,
+) -> bool {
+    stage.allow_plan_edit
+        || stage.transitions.values().any(|tid| {
+            workflow
+                .stages
+                .iter()
+                .any(|s| s.id == *tid && s.kind == StageKind::ChangeLoop)
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -67,6 +83,7 @@ pub fn build_human_stage_and_gate(
     parent_attempt_id: Option<&str>,
     transition_reason: Option<&str>,
     artifact_ids: Vec<String>,
+    concurrency_review_required: bool,
     now_ms: i64,
 ) -> (StageAttempt, GateRecord) {
     let next_attempt_no = prior_attempts
@@ -113,6 +130,7 @@ pub fn build_human_stage_and_gate(
             artifact_ids,
             transitions,
             allow_plan_edit: stage.allow_plan_edit,
+            concurrency_review_required,
         },
         response: None,
         created_at_ms: now_ms,

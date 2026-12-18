@@ -1323,13 +1323,15 @@ impl FactoryStore {
     }
 
     /// Atomically consume a completed parent attempt AND open a `StageKind::Human` attempt +
-    /// `HumanStageDecision` gate in ONE `BEGIN IMMEDIATE` transaction (P0 #4).
+    /// `HumanStageDecision` gate (plus optional durable `control/pending_action/schedule_loop`
+    /// intent when entering a ChangeLoop-scoped Human stage frees a Change harness slot — P0 #4 & P1 #3).
     pub fn transition_completed_attempt_to_human_gate_atomic(
         &self,
         run_id: &str,
         parent_attempt_id: &str,
         next_attempt: &StageAttempt,
         gate: &GateRecord,
+        record_schedule_loop_intent: bool,
         now_ms: i64,
     ) -> StoreResult<()> {
         self.with_write_tx(|tx| {
@@ -1353,6 +1355,20 @@ impl FactoryStore {
                     "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
                     params![agg_s, now_ms, run_id],
                 )?;
+                if record_schedule_loop_intent {
+                    let payload = serde_json::json!({ "kind": "schedule_loop" }).to_string();
+                    self.upsert_task_memory_entry(&TaskMemoryEntry {
+                        id: format!("tm-sched-{}", run_id),
+                        run_id: run_id.to_string(),
+                        change_id: None,
+                        scope_kind: TaskMemoryScopeKind::Initiative,
+                        mem_key: "control/pending_action/schedule_loop".into(),
+                        revision: 1,
+                        content_sha256: format!("{:064x}", now_ms as u64),
+                        content: payload,
+                        updated_at_ms: now_ms,
+                    })?;
+                }
             } else {
                 let run_s = encode_enum(&RunStatus::WaitingForHuman)?;
                 tx.execute(
@@ -1553,6 +1569,70 @@ impl FactoryStore {
         max_plan_revisions: Option<u32>,
         fanout_changes: &[Change],
         fanout_attempts: &[StageAttempt],
+        now_ms: i64,
+    ) -> StoreResult<(String, String)> {
+        self.consume_human_stage_decision_and_transition_atomic_inner(
+            run_id,
+            gate_id,
+            next_attempt,
+            next_human_gate,
+            next_wait,
+            terminal_run_status,
+            updated_plan_yaml,
+            plan_to_activate,
+            max_plan_revisions,
+            fanout_changes,
+            fanout_attempts,
+            false,
+            now_ms,
+        )
+    }
+
+    /// Variant for `Human -> Wait` transitions that explicitly controls whether entering Wait
+    /// frees a ChangeLoop slot and should record `control/pending_action/schedule_loop` (P1 #4).
+    #[allow(clippy::too_many_arguments)]
+    pub fn consume_human_stage_decision_to_wait_atomic(
+        &self,
+        run_id: &str,
+        gate_id: &str,
+        next_attempt: &StageAttempt,
+        next_wait: &ExternalWait,
+        updated_plan_yaml: Option<&str>,
+        record_schedule_loop_intent: bool,
+        now_ms: i64,
+    ) -> StoreResult<(String, String)> {
+        self.consume_human_stage_decision_and_transition_atomic_inner(
+            run_id,
+            gate_id,
+            Some(next_attempt),
+            None,
+            Some(next_wait),
+            None,
+            updated_plan_yaml,
+            None,
+            None,
+            &[],
+            &[],
+            record_schedule_loop_intent,
+            now_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn consume_human_stage_decision_and_transition_atomic_inner(
+        &self,
+        run_id: &str,
+        gate_id: &str,
+        next_attempt: Option<&StageAttempt>,
+        next_human_gate: Option<&GateRecord>,
+        next_wait: Option<&ExternalWait>,
+        terminal_run_status: Option<RunStatus>,
+        updated_plan_yaml: Option<&str>,
+        plan_to_activate: Option<&Plan>,
+        max_plan_revisions: Option<u32>,
+        fanout_changes: &[Change],
+        fanout_attempts: &[StageAttempt],
+        record_schedule_loop_intent: bool,
         now_ms: i64,
     ) -> StoreResult<(String, String)> {
         self.with_write_tx(|tx| {
@@ -1885,10 +1965,10 @@ impl FactoryStore {
                 }
                 if let Some(nw) = next_wait {
                     self.upsert_external_wait(nw)?;
-                    // P1 #4: When a Change-scoped Human stage transitions into a zero-token Wait
-                    // stage, atomically persist a durable `schedule_loop` control intent so
-                    // replenishment is 100% crash-safe across BOTH Harness->Wait and Human->Wait!
-                    if next_att.change_id.is_some() {
+                    // P1 #4: Record durable `schedule_loop` intent STRICTLY when caller verified
+                    // the workflow has a `StageKind::ChangeLoop` AND entering Wait frees a slot
+                    // (never for flat workflows like `bugfix-fast-v2` / `doc-sync-v2`!).
+                    if record_schedule_loop_intent && next_att.change_id.is_some() {
                         let payload = serde_json::json!({ "kind": "schedule_loop" }).to_string();
                         self.upsert_task_memory_entry(&TaskMemoryEntry {
                             id: format!("tm-sched-{}", run_id),
@@ -2710,7 +2790,16 @@ impl FactoryStore {
                 |r| r.get(0),
             )?;
             let run_status: RunStatus = decode_enum("runs.status", &run_status_s)?;
-            if run_status == RunStatus::PausedForTakeover {
+            // P0 #2: Authoritatively reject consuming pending control actions (e.g. `replan`)
+            // while a Run holds `PausedForTakeover`, `NeedsIntervention`, or any terminal status!
+            if matches!(
+                run_status,
+                RunStatus::PausedForTakeover
+                    | RunStatus::NeedsIntervention
+                    | RunStatus::Completed
+                    | RunStatus::Failed
+                    | RunStatus::Cancelled
+            ) {
                 return Ok(false);
             }
             let deleted = tx.execute(

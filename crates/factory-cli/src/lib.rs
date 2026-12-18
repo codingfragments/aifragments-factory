@@ -3604,6 +3604,7 @@ mod tests {
                 artifact_ids: vec![],
                 transitions: vec!["approve".into(), "revise".into()],
                 allow_plan_edit: false,
+                concurrency_review_required: false,
             },
             response: None,
             created_at_ms: 1,

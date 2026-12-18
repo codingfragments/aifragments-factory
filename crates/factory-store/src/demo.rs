@@ -1708,6 +1708,7 @@ stages:
             artifact_ids: vec!["art-gw-web-review".into()],
             transitions: vec!["approve".into(), "revise".into()],
             allow_plan_edit: false,
+            concurrency_review_required: false,
         },
         response: None,
         created_at_ms: BASE_TS + 61_700,

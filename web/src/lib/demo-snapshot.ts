@@ -1384,7 +1384,8 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 						'Review Checkout UI Gateway v2 diff stacked on PR #102 before pushing the stacked PR.',
 					artifact_ids: ['art-gw-web-review'],
 					transitions: ['approve', 'revise'],
-					allow_plan_edit: false
+					allow_plan_edit: false,
+					concurrency_review_required: false
 				},
 				response: null,
 				created_at_ms: BASE + 61_700,

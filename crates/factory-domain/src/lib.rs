@@ -785,6 +785,7 @@ mod tests {
             artifact_ids: vec![],
             transitions: vec![],
             allow_plan_edit: false,
+            concurrency_review_required: false,
         };
         assert_eq!(
             bad_gate.validate(),

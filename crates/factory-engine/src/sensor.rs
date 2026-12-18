@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::error::{EngineError, EngineResult};
 use crate::v2_runtime::{
     V2TransitionTarget, build_human_stage_and_gate, build_wait_stage_and_external_wait,
-    find_stage_v2, resolve_transition_target_from_key,
+    find_stage_v2, resolve_transition_target_from_key, stage_requires_concurrency_review,
 };
 use crate::workflow_v2::{is_legacy_v1_yaml, parse_and_validate_workflow_v2};
 
@@ -919,6 +919,7 @@ pub fn evaluate_poll_batch_in_store_on_node(
                                     Some(attempt_id),
                                     Some(&format!("sensor:{transition_key}")),
                                     art_ids,
+                                    stage_requires_concurrency_review(&wf, next_stage),
                                     now_ms,
                                 );
                                 successor_attempt = Some(att);
@@ -1039,6 +1040,7 @@ pub fn evaluate_poll_batch_in_store_on_node(
                                             Some(attempt_id),
                                             Some("all_changes_merged"),
                                             art_ids,
+                                            stage_requires_concurrency_review(&wf, outer_stage),
                                             now_ms,
                                         );
                                         successor_attempt = Some(att);

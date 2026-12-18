@@ -731,6 +731,7 @@ changes:
                 transitions: vec!["approve".into(), "revise".into()],
                 artifact_ids: vec![],
                 allow_plan_edit: true,
+                concurrency_review_required: true,
             },
             response: None,
             created_at_ms: 65,
@@ -750,6 +751,7 @@ changes:
                 transitions: vec!["approve".into()],
                 artifact_ids: vec![],
                 allow_plan_edit: false,
+                concurrency_review_required: false,
             },
             response: None,
             created_at_ms: 66,
@@ -1421,6 +1423,68 @@ stages:
                 .unwrap(),
             1
         );
+        // P0 #1: Even if a legacy launch caller invokes `record_attempt_launch_failure` on a
+        // post-spawn quarantined reservation, its status stays `NeedsIntervention` with
+        // `admitted_at_ms` intact and STILL occupies its Node slot!
+        s.record_attempt_launch_failure("run-fifo", "att-c", 42)
+            .unwrap();
+        assert_eq!(
+            s.count_active_harness_attempts_on_node(NodeId::local().as_str(), None)
+                .unwrap(),
+            1
+        );
+        let att_c_after = s
+            .list_stage_attempts(Some("run-fifo"))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == "att-c")
+            .unwrap();
+        assert_eq!(att_c_after.status, StageAttemptStatus::NeedsIntervention);
+
+        // P0 #2: A pending `"replan"` control action on a quarantined `NeedsIntervention` Run MUST
+        // be rejected atomically by `consume_control_action_and_queue_attempt_atomic`!
+        s.upsert_task_memory_entry(&TaskMemoryEntry {
+            id: "tm-replan-q".into(),
+            run_id: "run-fifo".into(),
+            change_id: None,
+            scope_kind: TaskMemoryScopeKind::Initiative,
+            mem_key: "control/pending_action/replan".into(),
+            revision: 1,
+            content_sha256: "0".repeat(64),
+            content: r#"{"kind":"replan"}"#.into(),
+            updated_at_ms: 43,
+        })
+        .unwrap();
+        let replan_att = StageAttempt {
+            id: "att-replan-q".into(),
+            run_id: "run-fifo".into(),
+            change_id: None,
+            stage_id: "plan".into(),
+            stage_kind: StageKind::Harness,
+            board_column: SemanticBoardColumn::Plan,
+            stage_label: Some("Plan".into()),
+            attempt_no: 2,
+            parent_attempt_id: None,
+            transition_reason: Some("auto_replan_v2".into()),
+            node_id: Some(NodeId::local()),
+            persona_id: Some("careful-implementer".into()),
+            mux_handle: None,
+            last_event_offset: 0,
+            status: StageAttemptStatus::Queued,
+            verdict: None,
+            outcome_transition: None,
+            started_at_ms: 43,
+            ended_at_ms: None,
+        };
+        assert!(
+            !s.consume_control_action_and_queue_attempt_atomic(
+                "run-fifo",
+                "control/pending_action/replan",
+                &replan_att,
+                43,
+            )
+            .unwrap()
+        );
         let run_q = s
             .list_runs()
             .unwrap()
@@ -1428,6 +1492,12 @@ stages:
             .find(|r| r.id == "run-fifo")
             .unwrap();
         assert_eq!(run_q.status, RunStatus::NeedsIntervention);
+        assert!(
+            s.list_task_memory_entries("run-fifo", None)
+                .unwrap()
+                .iter()
+                .any(|e| e.mem_key == "control/pending_action/replan")
+        );
         let ch_q = s
             .list_changes(Some("run-fifo"), None)
             .unwrap()
@@ -1529,9 +1599,10 @@ stages:
         AdmissionDecision::Admitted
     );
 
-    // P1 #4: BOTH Harness->Wait (`transition_completed_attempt_to_external_wait_atomic`) AND
-    // Human->Wait (`consume_human_stage_decision_and_transition_atomic`) durably persist
-    // `control/pending_action/schedule_loop` inside the Wait commit transaction!
+    // P1 #3 & P1 #4: Verify ALL THREE replenishment persistence paths + flat-workflow guard:
+    // (a) Harness->Wait (`transition_completed_attempt_to_external_wait_atomic`) with `record_sched=true`,
+    // (b) Harness->Human (`transition_completed_attempt_to_human_gate_atomic`) with `record_sched=true`,
+    // (c) Human->Wait (`consume_human_stage_decision_to_wait_atomic`) with `record_sched=true` + flat-workflow check!
     {
         let s = store.lock().unwrap();
         // Reset `run-fifo` to Running and set `att-b` as unconsumed Succeeded for Harness->Wait
@@ -1586,6 +1657,156 @@ stages:
                 .unwrap()
                 .iter()
                 .any(|e| e.mem_key == "control/pending_action/schedule_loop")
+        );
+
+        // (b) Harness->Human replenishment (P1 #3): entering a Change-scoped Human stage also persists `schedule_loop`!
+        s.delete_task_memory_entry_by_key("run-fifo", None, "control/pending_action/schedule_loop")
+            .unwrap();
+        s.upsert_stage_attempt(&StageAttempt {
+            id: "att-b-impl2".into(),
+            run_id: "run-fifo".into(),
+            change_id: Some("ch-b".into()),
+            stage_id: "implement".into(),
+            stage_kind: StageKind::Harness,
+            board_column: SemanticBoardColumn::Implement,
+            stage_label: Some("Implement".into()),
+            attempt_no: 2,
+            parent_attempt_id: None,
+            transition_reason: None,
+            node_id: Some(NodeId::local()),
+            persona_id: Some("careful-implementer".into()),
+            mux_handle: None,
+            last_event_offset: 0,
+            status: StageAttemptStatus::Succeeded,
+            verdict: Some(StageVerdict::Pass),
+            outcome_transition: Some("pass".into()),
+            started_at_ms: 210,
+            ended_at_ms: Some(211),
+        })
+        .unwrap();
+        let hum_att = StageAttempt {
+            id: "att-b-hum".into(),
+            run_id: "run-fifo".into(),
+            change_id: Some("ch-b".into()),
+            stage_id: "pr_signoff".into(),
+            stage_kind: StageKind::Human,
+            board_column: SemanticBoardColumn::PrAndMerge,
+            stage_label: Some("PR Signoff".into()),
+            attempt_no: 1,
+            parent_attempt_id: Some("att-b-impl2".into()),
+            transition_reason: Some("pass".into()),
+            node_id: None,
+            persona_id: None,
+            mux_handle: None,
+            last_event_offset: 0,
+            status: StageAttemptStatus::WaitingForHuman,
+            verdict: None,
+            outcome_transition: None,
+            started_at_ms: 212,
+            ended_at_ms: None,
+        };
+        let hum_gate = GateRecord {
+            id: "gate-b-hum".into(),
+            run_id: "run-fifo".into(),
+            attempt_id: "att-b-hum".into(),
+            gate_type: GateType::HumanStageDecision,
+            status: GateStatus::Pending,
+            request: GatePayload::HumanStageDecision {
+                stage_id: "pr_signoff".into(),
+                stage_label: Some("PR Signoff".into()),
+                prompt: Some("Push PR?".into()),
+                artifact_ids: vec![],
+                transitions: vec!["approve".into()],
+                allow_plan_edit: false,
+                concurrency_review_required: false,
+            },
+            response: None,
+            created_at_ms: 212,
+            resolved_at_ms: None,
+        };
+        s.transition_completed_attempt_to_human_gate_atomic(
+            "run-fifo",
+            "att-b-impl2",
+            &hum_att,
+            &hum_gate,
+            true,
+            212,
+        )
+        .unwrap();
+        assert!(
+            s.list_task_memory_entries("run-fifo", None)
+                .unwrap()
+                .iter()
+                .any(|e| e.mem_key == "control/pending_action/schedule_loop")
+        );
+
+        // (c) Human->Wait (`consume_human_stage_decision_to_wait_atomic`) persists `schedule_loop` when true!
+        s.delete_task_memory_entry_by_key("run-fifo", None, "control/pending_action/schedule_loop")
+            .unwrap();
+        s.resolve_gate(
+            "gate-b-hum",
+            &serde_json::json!({ "transition": "approve" }),
+            215,
+        )
+        .unwrap();
+        let wait_att2 = StageAttempt {
+            id: "att-b-wait2".into(),
+            run_id: "run-fifo".into(),
+            change_id: Some("ch-b".into()),
+            stage_id: "pr_wait".into(),
+            stage_kind: StageKind::Wait,
+            board_column: SemanticBoardColumn::PrAndMerge,
+            stage_label: Some("PR Wait".into()),
+            attempt_no: 2,
+            parent_attempt_id: Some("att-b-hum".into()),
+            transition_reason: Some("human:approve".into()),
+            node_id: None,
+            persona_id: None,
+            mux_handle: None,
+            last_event_offset: 0,
+            status: StageAttemptStatus::WaitingForExternal,
+            verdict: None,
+            outcome_transition: None,
+            started_at_ms: 216,
+            ended_at_ms: None,
+        };
+        let ext_wait2 = ExternalWait {
+            id: "wait-b2".into(),
+            run_id: "run-fifo".into(),
+            attempt_id: "att-b-wait2".into(),
+            plugin_id: "pr-sensor".into(),
+            status: ExternalWaitStatus::Pending,
+            sensor_config_json: "{}".into(),
+            created_at_ms: 216,
+            resolved_at_ms: None,
+            consumed_at_ms: None,
+        };
+        s.consume_human_stage_decision_to_wait_atomic(
+            "run-fifo",
+            "gate-b-hum",
+            &wait_att2,
+            &ext_wait2,
+            None,
+            true,
+            216,
+        )
+        .unwrap();
+        assert!(
+            s.list_task_memory_entries("run-fifo", None)
+                .unwrap()
+                .iter()
+                .any(|e| e.mem_key == "control/pending_action/schedule_loop")
+        );
+
+        // Flat workflow check (`bugfix-fast-v2` has NO `StageKind::ChangeLoop` stage -> never schedules loop!)
+        let flat_wf =
+            factory_engine::parse_and_validate_workflow_v2(factory_engine::BUGFIX_FAST_V2_YAML)
+                .unwrap();
+        assert!(
+            !flat_wf
+                .stages
+                .iter()
+                .any(|st| st.kind == StageKind::ChangeLoop)
         );
     }
 }

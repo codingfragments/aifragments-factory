@@ -604,8 +604,9 @@ impl FactoryStore {
 
     /// Count active or admitted `kind: harness` stage attempts currently occupying execution slots
     /// on `node_id` summed across ALL Runs (`Running`, `WaitingForHuman`, `PausedForTakeover`, OR
-    /// `Queued` with an active `admitted_at_ms` reservation; excludes un-admitted `Queued` attempts,
-    /// zero-token `WaitingForExternal` waits, and terminal attempts).
+    /// `Queued`/`NeedsIntervention` with an active `admitted_at_ms` reservation — so a post-spawn
+    /// quarantined reservation NEVER loses its occupied Node slot; excludes un-admitted `Queued`
+    /// attempts, zero-token `WaitingForExternal` waits, and terminal attempts).
     pub fn count_active_harness_attempts_on_node(
         &self,
         node_id: &str,
@@ -617,7 +618,7 @@ impl FactoryStore {
                AND stage_kind = 'harness'
                AND (
                  status IN ('running', 'waiting_for_human', 'paused_for_takeover')
-                 OR (status = 'queued' AND admitted_at_ms IS NOT NULL)
+                 OR (status IN ('queued', 'needs_intervention') AND admitted_at_ms IS NOT NULL)
                )
                AND (?2 IS NULL OR id != ?2)",
             params![node_id, exclude_attempt_id],
@@ -2619,6 +2620,9 @@ impl FactoryStore {
     }
 
     /// Record a launch failure atomically if bundle/harness/mux fails before finalization (P0 #3).
+    /// P0 #1: If `admitted_at_ms IS NOT NULL` (meaning spawn succeeded and post-spawn quarantine
+    /// retained the reservation!), mark the attempt `NeedsIntervention` (preserving `admitted_at_ms`!)
+    /// instead of `Failed` so the occupied Node slot is NEVER silently lost!
     pub fn record_attempt_launch_failure(
         &self,
         run_id: &str,
@@ -2626,14 +2630,19 @@ impl FactoryStore {
         failed_at_ms: i64,
     ) -> StoreResult<()> {
         let failed_att = encode_enum(&StageAttemptStatus::Failed)?;
+        let ni_att = encode_enum(&StageAttemptStatus::NeedsIntervention)?;
         let failed_run = encode_enum(&RunStatus::NeedsIntervention)?;
         self.with_write_tx(|tx| {
             tx.execute(
                 "UPDATE stage_attempts
-                 SET status = CASE WHEN status = 'queued' THEN ?1 ELSE status END,
-                     ended_at_ms = COALESCE(ended_at_ms, ?2)
-                 WHERE id = ?3 AND run_id = ?4",
-                params![failed_att, failed_at_ms, attempt_id, run_id],
+                 SET status = CASE
+                     WHEN status = 'queued' AND admitted_at_ms IS NOT NULL THEN ?1
+                     WHEN status = 'queued' THEN ?2
+                     ELSE status
+                 END,
+                     ended_at_ms = COALESCE(ended_at_ms, ?3)
+                 WHERE id = ?4 AND run_id = ?5",
+                params![ni_att, failed_att, failed_at_ms, attempt_id, run_id],
             )?;
             tx.execute(
                 "UPDATE runs
@@ -5332,6 +5341,7 @@ mod tests {
                     artifact_ids: vec![],
                     transitions: vec!["approve".into(), "revise".into()],
                     allow_plan_edit: true,
+                    concurrency_review_required: true,
                 },
                 response: None,
                 created_at_ms: 260,

@@ -35,6 +35,7 @@ use crate::sensor::{SensorEvaluationOutcome, poll_and_evaluate_external_wait_on_
 use crate::v2_runtime::{
     V2TransitionTarget, build_human_stage_and_gate, build_wait_stage_and_external_wait,
     find_stage_v2, resolve_attempt_v2_transition_target, resolve_transition_target_from_key,
+    stage_requires_concurrency_review,
 };
 use crate::workflow_v2::{
     FEATURE_SDLC_V2_YAML, is_legacy_v1_yaml, is_safe_workflow_task_memory_key,
@@ -1682,6 +1683,7 @@ impl FactoryEngine {
                     None,
                     Some("initial_v2"),
                     vec![],
+                    stage_requires_concurrency_review(&workflow, &first_stage),
                     now_ms,
                 );
                 (att, Some(gate), None)
@@ -3317,6 +3319,7 @@ impl FactoryEngine {
                             Some(&gated_attempt.id),
                             Some(&format!("human:{chosen_transition}")),
                             gate_artifact_ids,
+                            stage_requires_concurrency_review(&workflow, next_stage),
                             now_ms,
                         );
                         with_store(store, |s| {
@@ -3358,26 +3361,28 @@ impl FactoryEngine {
                             Some(&format!("human:{chosen_transition}")),
                             now_ms,
                         )?;
+                        // P1 #4: Record `schedule_loop` replenishment intent STRICTLY for
+                        // ChangeLoop-scoped workflows (NEVER flat workflows without a `change_loop`!)
+                        // whose `count_external_waits_toward_cap` is false!
+                        let cl_stage = workflow
+                            .stages
+                            .iter()
+                            .find(|s| s.kind == StageKind::ChangeLoop);
+                        let record_sched_intent = gated_attempt.change_id.is_some()
+                            && cl_stage.is_some_and(|s| !s.count_external_waits_toward_cap);
                         with_store(store, |s| {
-                            s.consume_human_stage_decision_and_transition_atomic(
+                            s.consume_human_stage_decision_to_wait_atomic(
                                 run_id,
                                 gate_id,
-                                Some(&next_att),
-                                None,
-                                Some(&next_wait),
-                                None,
+                                &next_att,
+                                &next_wait,
                                 edited_plan_yaml.as_deref(),
-                                None,
-                                None,
-                                &[],
-                                &[],
+                                record_sched_intent,
                                 now_ms,
                             )?;
                             Ok(())
                         })?;
-                        // P1 #4: Replenish queued Changes / parked attempts via durable
-                        // `schedule_loop` intent (crash-safe even if immediate execution fails!).
-                        if gated_attempt.change_id.is_some() {
+                        if record_sched_intent {
                             let _ = self
                                 .reconcile_pending_v2_control_actions_for_run(store, run_id, now_ms)
                                 .await;
@@ -3956,15 +3961,26 @@ impl FactoryEngine {
             return Ok(0);
         };
 
-        // P1 #7: Global takeover guard — NEVER advance stages or mutate Run status while Run holds
-        // `PausedForTakeover` (RFC-004 line 22)!
-        let run_paused = with_store(store, |s| {
+        // P0 #2 & P1 #7: Global takeover / intervention / terminal guard — NEVER execute or
+        // consume ANY pending control action (including `replan`, `schedule_loop`, `post_merge`,
+        // `execute_merge`, `restack_change`) while the Run is `PausedForTakeover`, quarantined
+        // in `NeedsIntervention`, or terminal!
+        let run_blocked = with_store(store, |s| {
             Ok(s.list_runs()?
                 .into_iter()
                 .find(|r| r.id == run_id)
-                .is_some_and(|r| r.status == RunStatus::PausedForTakeover))
+                .is_some_and(|r| {
+                    matches!(
+                        r.status,
+                        RunStatus::PausedForTakeover
+                            | RunStatus::NeedsIntervention
+                            | RunStatus::Completed
+                            | RunStatus::Failed
+                            | RunStatus::Cancelled
+                    )
+                }))
         })?;
-        if run_paused {
+        if run_blocked {
             return Ok(0);
         }
 
@@ -4734,7 +4750,14 @@ impl FactoryEngine {
                     )
                     .await?;
 
-                // P0 #4: Single-transaction Harness -> Human transition + gate registration!
+                // P0 #4 & P1 #3: Single-transaction Harness -> Human transition + gate registration
+                // + durable `schedule_loop` replenishment intent whenever a ChangeLoop-scoped Change
+                // leaves a harness stage for a zero-harness Human stage (RFC-006 §5.1)!
+                let has_change_loop = workflow
+                    .stages
+                    .iter()
+                    .any(|s| s.kind == StageKind::ChangeLoop);
+                let record_sched_intent = change_id.is_some() && has_change_loop;
                 let (next_att, gate) = build_human_stage_and_gate(
                     prior_attempts,
                     &run.id,
@@ -4743,6 +4766,7 @@ impl FactoryEngine {
                     Some(&parent_attempt.id),
                     Some(reason),
                     gate_artifact_ids,
+                    stage_requires_concurrency_review(workflow, next_stage),
                     now_ms,
                 );
                 with_store(store, |s| {
@@ -4751,10 +4775,16 @@ impl FactoryEngine {
                         &parent_attempt.id,
                         &next_att,
                         &gate,
+                        record_sched_intent,
                         now_ms,
                     )?;
                     Ok(())
                 })?;
+                if record_sched_intent {
+                    let _ = self
+                        .reconcile_pending_v2_control_actions_for_run(store, &run.id, now_ms)
+                        .await;
+                }
                 Ok(StageAdvanceOutcome {
                     decision: DagDecision::AdvanceStage {
                         next_stage_id: next_stage.id.clone(),
@@ -4769,16 +4799,14 @@ impl FactoryEngine {
             }
             StageKind::Wait => {
                 // P0 #4 & P1 #4: Single-transaction Harness -> Wait transition + external_wait +
-                // durable `control/pending_action/schedule_loop` intent when entering Wait frees a
-                // Change concurrency slot (crash-safe & retryable by the daemon watcher!).
+                // durable `control/pending_action/schedule_loop` intent STRICTLY for ChangeLoop-scoped
+                // workflows whose `count_external_waits_toward_cap` is false (NEVER flat workflows!).
                 let cl_stage = workflow
                     .stages
                     .iter()
                     .find(|s| s.kind == StageKind::ChangeLoop);
-                let plan_frees_slot = cl_stage
-                    .map(|s| !s.count_external_waits_toward_cap)
-                    .unwrap_or(true);
-                let record_sched_intent = change_id.is_some() && plan_frees_slot;
+                let record_sched_intent = change_id.is_some()
+                    && cl_stage.is_some_and(|s| !s.count_external_waits_toward_cap);
                 let (next_att, wait) = build_wait_stage_and_external_wait(
                     prior_attempts,
                     &run.id,
@@ -5797,6 +5825,7 @@ impl FactoryEngine {
                                 None,
                                 Some("all_changes_merged"),
                                 art_ids,
+                                stage_requires_concurrency_review(workflow, outer_stage),
                                 now_ms,
                             );
                             s.open_human_stage_and_gate_atomic(&att, &gate, now_ms)?;
@@ -5955,6 +5984,7 @@ impl FactoryEngine {
                         Some(&gated_attempt.id),
                         Some("all_changes_merged"),
                         art_ids,
+                        stage_requires_concurrency_review(workflow, outer_stage),
                         now_ms,
                     );
                     (att, Some(g), None)
@@ -6129,6 +6159,7 @@ impl FactoryEngine {
                 transitions: vec!["confirm_merge".into(), "cancel_merge".into()],
                 artifact_ids: vec![],
                 allow_plan_edit: false,
+                concurrency_review_required: false,
             },
             response: None,
             created_at_ms: now_ms,
@@ -6140,6 +6171,7 @@ impl FactoryEngine {
                 &parent_attempt.id,
                 &next_att,
                 &gate,
+                false,
                 now_ms,
             )?;
             Ok(())
@@ -6213,6 +6245,7 @@ impl FactoryEngine {
                 transitions: vec!["confirm_merge".into(), "cancel_merge".into()],
                 artifact_ids: vec![],
                 allow_plan_edit: false,
+                concurrency_review_required: false,
             },
             response: None,
             created_at_ms: now_ms,
@@ -6304,6 +6337,7 @@ impl FactoryEngine {
                     transitions: vec!["confirm_merge".into(), "cancel_merge".into()],
                     artifact_ids: vec![],
                     allow_plan_edit: false,
+                    concurrency_review_required: false,
                 },
                 response: None,
                 created_at_ms: now_ms,
