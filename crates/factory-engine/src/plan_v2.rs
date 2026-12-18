@@ -609,18 +609,24 @@ where
 }
 
 fn hotspot_bucket(pattern: &str) -> Option<&'static str> {
-    let lower = pattern.to_ascii_lowercase();
-    if lower.contains("migrations/") || lower == "migrations" {
+    let lower = pattern.trim().to_ascii_lowercase();
+    let segs: Vec<&str> = lower
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segs.contains(&"migrations") {
         Some("migrations")
-    } else if lower.ends_with("cargo.lock")
-        || lower.ends_with("pnpm-lock.yaml")
-        || lower.ends_with("package-lock.json")
-        || lower.ends_with("yarn.lock")
-    {
+    } else if segs.last().is_some_and(|&s| {
+        matches!(
+            s,
+            "cargo.lock" | "pnpm-lock.yaml" | "package-lock.json" | "yarn.lock"
+        )
+    }) {
         Some("lockfile")
-    } else if lower.contains("generated/") {
+    } else if segs.contains(&"generated") {
         Some("generated")
-    } else if lower.contains("schema.") || lower.ends_with("schema.sql") {
+    } else if lower.contains("schema.") || segs.last() == Some(&"schema.sql") {
         Some("schema")
     } else {
         None

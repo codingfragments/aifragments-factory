@@ -911,6 +911,36 @@ changes:
         "expected Blocker finding for recursive dotted directory ancestor overlapping migration, got: {:?}",
         dotted_rec_report.findings
     );
+
+    // P1 (Pass 16): Bare, trailing-slash, and recursive `migrations` & `generated` hotspot
+    // directory segments MUST all escalate identically to `Blocker`!
+    for (p1, p2) in [
+        ("api:src/v1.0", "api:src/**/v1.0/migrations"),
+        ("api:src/v1.0", "api:src/**/v1.0/migrations/"),
+        ("api:src/v1.0", "api:src/v1.0/migrations"),
+        ("api:web/src/lib", "api:web/src/lib/generated"),
+        ("api:web/src/lib", "api:web/src/lib/generated/"),
+    ] {
+        let yaml = format!(
+            "plan_version: 1\nsummary: Hotspot dir\nchanges:\n  - id: h1\n    title: H1\n    target_repos: [api]\n    touched_paths: [\"{p1}\"]\n  - id: h2\n    title: H2\n    target_repos: [api]\n    touched_paths: [\"{p2}\"]\n"
+        );
+        let spec = parse_and_validate_plan_yaml(&yaml).unwrap();
+        let rep = analyze_plan_concurrency(
+            &spec,
+            &sample_repos(),
+            None,
+            None,
+            ChangeExecutionMode::DependencyDag,
+        );
+        assert!(
+            rep.findings
+                .iter()
+                .any(|f| f.severity == ConcurrencyFindingSeverity::Blocker
+                    && f.kind == ConcurrencyFindingKind::SameRepoPathOverlap),
+            "expected Blocker for ({p1}, {p2}), got: {:?}",
+            rep.findings
+        );
+    }
     let dotted_yaml = r#"plan_version: 1
 summary: Dotted dir migration overlap
 changes:
