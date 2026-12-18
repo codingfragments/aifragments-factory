@@ -36,6 +36,13 @@ Verify the top bar shows the green **`● Live`** pill (you can also click **`St
      ```fish
      factory run list --attention
      ```
+
+   <picture>
+     <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/web-board-dark.png">
+     <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/web-board-light.png">
+     <img alt="7-Column Semantic Swimlane Kanban" src="assets/screenshots/web-board-dark.png">
+   </picture>
+
 2. **Interactive Branching Task-History DAG (`/runs/run-atlas-stacked-v2`):**
    - Click **Inspect →** on `run-atlas-stacked-v2` (the stacked payment-gateway migration run).
    - Observe **Outer Stages** (`Refactor Discovery` → `Stacked Refactor Plan` → `Plan Sign-Off`), **Versioned Plans** (`Plan v1 (superseded)` → dashed `replan v2` → `Plan v2 (active)`), distinct logical **`depends on`** edges vs. actual same-repo Git stacking (**`stacked (sdk)`**), and the conflict chain (`Resolve Restack Conflict` → `Verify Conflict Resolution` `@merge-verifier` → `Push Stacked PR` → `PR Awaiting Review`).
@@ -49,6 +56,13 @@ Verify the top bar shows the green **`● Live`** pill (you can also click **`St
      factory gate list --run run-atlas-stacked-v2
      factory gate resolve gate-gw-web-pr-signoff --transition approve --note "Diff verified"
      ```
+
+   <picture>
+     <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/web-dag-dark.png">
+     <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/web-dag-light.png">
+     <img alt="Interactive Branching Task-History DAG and HUMAN_STAGE_DECISION Gate" src="assets/screenshots/web-dag-dark.png">
+   </picture>
+
 3. **6-Pillar Factory Hub (`/hub`) & CLI Parity:**
    - **Personas:** View all 8 built-in roles (`staff-explorer`, `staff-architect`, `careful-implementer`, `test-verifier`, `adversarial-reviewer`, `merge-verifier`, `release-operator`, `docs-curator`). Create, edit, and delete a custom persona in `/hub?tab=personas` (built-in personas are editable and protected from deletion with `409 Conflict`), or manage via CLI:
      ```fish
@@ -69,6 +83,12 @@ Verify the top bar shows the green **`● Live`** pill (you can also click **`St
      ```
    - **Nodes, Plugins & Telemetry:** Check `/hub?tab=nodes` (`✓ git`, `✓ mux/rex`, `✓ harness/pi`), `/hub?tab=skills`, and `/hub?tab=telemetry` (or `factory node list` & `factory plugin list`).
 
+   <picture>
+     <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/web-hub-memory-dark.png">
+     <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/web-hub-memory-light.png">
+     <img alt="Factory Hub — 6-Dimension Memory Explorer and Awareness Feed" src="assets/screenshots/web-hub-memory-dark.png">
+   </picture>
+
 ### Step 4: Try the Native Ratatui TUI Cockpit
 In a terminal at least **`60×16`** cells:
 ```fish
@@ -85,6 +105,12 @@ Keybindings to try:
 - `x` — one-key **Rex Focus Jump** on a run with a mux handle (select `run-m1b-tui` to view the copyable `rex focus -s ...` modal)
 - `f` — **Global Local Feedback** hotkey (stored in in-memory SQLite during demo mode)
 - `t` — toggle **Catppuccin Macchiato / Latte**; `s` — toggle superseded Plans; `?` — help; `q` — quit
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/tui-runs-dag-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/tui-runs-dag-light.png">
+  <img alt="Native Ratatui TUI Cockpit — Runs and ASCII Branching DAG" src="assets/screenshots/tui-runs-dag-dark.png">
+</picture>
 
 Stop the demo daemon cleanly when done:
 ```fish
