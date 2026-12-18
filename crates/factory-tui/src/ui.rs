@@ -1960,9 +1960,10 @@ pub fn buffer_to_svg(buf: &Buffer, palette: ThemePalette) -> String {
             if !run.trim().is_empty() {
                 let tx = pad_x + start_x as f64 * cell_w;
                 let ty = py + 13.0;
+                let run_w = (x - start_x) as f64 * cell_w;
                 let weight = if bold { " font-weight=\"700\"" } else { "" };
                 svg.push_str(&format!(
-                    "<text x=\"{tx:.1}\" y=\"{ty:.1}\" fill=\"{fg}\"{weight} xml:space=\"preserve\">{}</text>\n",
+                    "<text x=\"{tx:.1}\" y=\"{ty:.1}\" textLength=\"{run_w:.1}\" lengthAdjust=\"spacing\" fill=\"{fg}\"{weight} xml:space=\"preserve\">{}</text>\n",
                     xml_escape(&run)
                 ));
             }

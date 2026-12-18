@@ -311,8 +311,8 @@ Custom Workflow v2 YAML (`version: 2`) exposes three primary configuration level
 
 ## 4. Regenerating Documentation Screenshots (Contributors)
 
-Every dark/light screenshot in `docs/assets/screenshots/` is generated deterministically from `--demo` fixtures via:
+Screenshots in `docs/assets/screenshots/` are generated from deterministic `--demo` fixtures via:
 ```fish
 mise run docs-screenshots
 ```
-This runs `scripts/capture-docs-screenshots.mjs` against the embedded `factory daemon run --demo` (via headless Chrome/Chromium CDP) and `factory-tui`'s `TestBackend` SVG exporter, refreshing all 36 Retina 2× PNGs in place.
+Prerequisites: Node 22+ and Chrome/Chromium (override path with `set -x CHROME_BIN /path/to/chrome`). The task rebuilds `web/build` and `factory`, runs `scripts/capture-docs-screenshots.mjs` against `factory daemon run --demo --web-dir web/build` (via headless Chrome CDP) and `factory-tui`'s `TestBackend` SVG exporter, validates all 36 captures, and atomically replaces the PNGs in `docs/assets/screenshots/`.

@@ -42,8 +42,8 @@ description = "Build SvelteKit web UI and compile self-contained release factory
 run = ["mise run web-build", "cargo build --release -p factory-cli --features embed-web"]
 
 [tasks.docs-screenshots]
-description = "Regenerate all canonical dark+light Web UI & Ratatui TUI documentation screenshots into docs/assets/screenshots/"
-run = "node scripts/capture-docs-screenshots.mjs"
+description = "Rebuild Web UI & factory CLI, then regenerate all 36 canonical dark+light documentation screenshots into docs/assets/screenshots/"
+run = ["mise run web-build", "mise run build-cli", "node scripts/capture-docs-screenshots.mjs"]
 
 [tasks.tui]
 description = "Run the native Ratatui factory-tui cockpit against live factoryd"
