@@ -271,25 +271,35 @@ function handleTrackerPollIssues(params) {
 			: null;
 
 	const issues = [];
-	// Pass 5 & Pass 6 P1:
+	// Pass 5..Pass 10 P1:
 	// - Send a conservative 1-second overlap (`since = curSince - 1s`) so equal-timestamp items are
-	//   ALWAYS returned even under strict `updated_at > since` GitHub REST semantics!
+	//   ALWAYS returned even under strict `updated_at > since` GitHub REST semantics.
 	// - Rebase pagination back to `page = 1` whenever `curSince` advances during a page.
-	// - When pagination increments `page > 1` within a single timestamp bucket `T` (`traversedMultiPageBucket`),
-	//   if a later page encounters the first item with `updatedAt > T`, DO NOT advance `curSince`
-	//   yet: immediately reconcile bucket `T` from `page = 1` (`since = T - 1s`) so any issue at `T`
-	//   that shifted left onto page 1 when an earlier issue closed mid-poll is ALWAYS caught!
-	// Budget for BOTH initial traversal AND clean reconciliation pass of any persisted
-	// same-timestamp bucket (`2 * ceil(curSeen / 100) + MAX_PAGES_PER_POLL + 4`) so large
-	// same-timestamp buckets (e.g. 1,300+ filtered PRs) ALWAYS advance past T cleanly (Pass 7 P1)!
+	// - When pagination steps to `page > 1` within a single timestamp bucket `T`, NEVER advance past
+	//   `T` until TWO consecutive duplicate-free, unseen-free complete scans of bucket `T` from
+	//   `page = 1` produce the EXACT same ordered membership signature (`passBucketIds === prevStableSig`)!
+	//   Static buckets confirm in 2 passes (initial + 1 verification pass); ANY mid-poll closure,
+	//   edit, insertion, or reorder invalidates the signature and re-scans until stable (or retains
+	//   `T` if the bounded request budget expires, never skipping an issue!).
 	const bucketPages = Math.ceil(curSeen.size / FIXED_UPSTREAM_PER_PAGE);
-	const maxRequestsThisPoll = 2 * bucketPages + MAX_PAGES_PER_POLL + 4;
+	const maxRequestsThisPoll = 3 * bucketPages + MAX_PAGES_PER_POLL + 8;
 	let page = 1;
 	let pageSince = curSince ? subtractOneSecondIso(curSince) : null;
 	let hitLimit = false;
 	let traversedMultiPageBucket = false;
-	let reconciledBucketTs = null;
-	let reconcileSeenInPass = new Set();
+	let prevStableBucketTs = null;
+	let prevStableBucketSig = null;
+	let curPassBucketTs = curSince;
+	let curPassSeenNums = new Set();
+	let curPassBucketIds = [];
+	let curPassHadDupOrUnseen = false;
+
+	const resetPassTracking = (bucketTs) => {
+		curPassBucketTs = bucketTs;
+		curPassSeenNums = new Set();
+		curPassBucketIds = [];
+		curPassHadDupOrUnseen = false;
+	};
 
 	for (let reqNo = 0; reqNo < maxRequestsThisPoll; reqNo++) {
 		const sinceBeforePage = curSince;
@@ -326,10 +336,9 @@ function handleTrackerPollIssues(params) {
 			throw new Error('gh api repos/:owner/:repo/issues returned non-array JSON');
 		}
 
-		// Pass 9 P1: Preflight the ENTIRE reconciliation page for ANY duplicate issue ID across
-		// ALL timestamps (even if an issue was edited to T+1s AND even if a newer record precedes
-		// the duplicate on the page!) BEFORE any record on this page can advance the watermark!
-		if (reconciledBucketTs !== null) {
+		// Preflight the entire page for ANY duplicate issue ID across ALL timestamps within the
+		// current pass BEFORE any record on this page can advance the watermark!
+		if (curPassBucketTs !== null) {
 			const pageNums = new Set();
 			for (const item of list) {
 				if (
@@ -340,17 +349,15 @@ function handleTrackerPollIssues(params) {
 					Number.isSafeInteger(item.number) &&
 					item.number > 0
 				) {
-					if (reconcileSeenInPass.has(item.number) || pageNums.has(item.number)) {
-						reconciledBucketTs = null;
+					if (curPassSeenNums.has(item.number) || pageNums.has(item.number)) {
+						curPassHadDupOrUnseen = true;
 						break;
 					}
 					pageNums.add(item.number);
 				}
 			}
-			if (reconciledBucketTs !== null) {
-				for (const n of pageNums) {
-					reconcileSeenInPass.add(n);
-				}
+			for (const n of pageNums) {
+				curPassSeenNums.add(n);
 			}
 		}
 
@@ -374,27 +381,42 @@ function handleTrackerPollIssues(params) {
 				`issue #${item.number}.updated_at`
 			);
 
+			if (curPassBucketTs !== null && updatedAt === curPassBucketTs) {
+				curPassBucketIds.push(item.number);
+			}
+
 			// Skip records strictly older than `curSince` OR already consumed in the `curSince` bucket
 			if (curSince && (updatedAt < curSince || (updatedAt === curSince && curSeen.has(item.number)))) {
 				continue;
 			}
 
-			// Pass 6 & Pass 7 P1: Before advancing past a timestamp bucket `curSince` after stepping to
-			// `page > 1`, reconcile bucket `curSince` from `page = 1` until a clean pass discovers
-			// zero unseen records in `curSince`. Invalidate `reconciledBucketTs` IMMEDIATELY upon
-			// encountering an unseen record in `curSince` so a newer timestamp on the SAME page
-			// cannot prematurely advance the watermark!
-			if (
-				traversedMultiPageBucket &&
-				curSince &&
-				updatedAt > curSince &&
-				reconciledBucketTs !== curSince
-			) {
-				needBucketReconcile = true;
-				break;
+			// Pass 10 P1: Before advancing past a multi-page timestamp bucket `curSince`, require
+			// TWO consecutive duplicate-free, unseen-free complete scans of `curSince` with identical
+			// membership (`curSig === prevStableBucketSig`)!
+			if (traversedMultiPageBucket && curSince && updatedAt > curSince) {
+				const curSig = curPassBucketIds.join(',');
+				const passClean =
+					!curPassHadDupOrUnseen &&
+					curPassBucketTs === curSince &&
+					prevStableBucketTs === curSince &&
+					prevStableBucketSig === curSig;
+				if (!passClean) {
+					if (!curPassHadDupOrUnseen && curPassBucketTs === curSince) {
+						prevStableBucketTs = curSince;
+						prevStableBucketSig = curSig;
+					} else {
+						prevStableBucketTs = null;
+						prevStableBucketSig = null;
+					}
+					needBucketReconcile = true;
+					break;
+				}
 			}
-			if (curSince && updatedAt === curSince && reconciledBucketTs === curSince) {
-				reconciledBucketTs = null;
+
+			if (curSince && updatedAt === curSince) {
+				curPassHadDupOrUnseen = true;
+				prevStableBucketTs = null;
+				prevStableBucketSig = null;
 			}
 
 			// GitHub REST `/issues` includes PR objects; track watermark and skip PR items
@@ -462,8 +484,7 @@ function handleTrackerPollIssues(params) {
 			break;
 		}
 		if (needBucketReconcile) {
-			reconciledBucketTs = curSince;
-			reconcileSeenInPass = new Set();
+			resetPassTracking(curSince);
 			traversedMultiPageBucket = false;
 			page = 1;
 			pageSince = subtractOneSecondIso(curSince);
@@ -474,12 +495,16 @@ function handleTrackerPollIssues(params) {
 		}
 		if (curSince && curSince !== sinceBeforePage) {
 			// Watermark advanced -> rebase to page 1 with 1s conservative overlap (mutation-proof mid-poll!)
-			reconciledBucketTs = null;
-			reconcileSeenInPass = new Set();
+			prevStableBucketTs = null;
+			prevStableBucketSig = null;
+			resetPassTracking(curSince);
 			traversedMultiPageBucket = false;
 			page = 1;
 			pageSince = subtractOneSecondIso(curSince);
 		} else {
+			if (curPassBucketTs !== curSince) {
+				curPassBucketTs = curSince;
+			}
 			traversedMultiPageBucket = true;
 			page += 1;
 		}

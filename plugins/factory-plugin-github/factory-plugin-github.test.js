@@ -177,6 +177,47 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 				process.exit(0);
 			}
 
+			if (mode === 'reconcile_closure_during_pass') {
+				// Pass 10 P1 reproduction:
+				// Initial p1=#1..#100 at T; Initial p2=[#100(T), #102(T+1)];
+				// Reconcile p1=#1..#100 at T; #1 CLOSES (disappears completely, shifting #101 onto p1!);
+				// Reconcile p2=[#102(T+1)] (NO duplicate and NO unseen T record on p2!)
+				// Two-consecutive-stable-scan rule MUST catch #101 on the next scan before advancing to #102!
+				const fs = require('node:fs');
+				const callFile = process.env.GH_CALL_COUNT_FILE;
+				const calls = fs.existsSync(callFile) ? Number(fs.readFileSync(callFile, 'utf8')) : 0;
+				fs.writeFileSync(callFile, String(calls + 1), 'utf8');
+				const mk = (n, ts) => ({
+					number: n,
+					node_id: 'I_' + n,
+					title: 'CloseRec ' + n,
+					body: '',
+					html_url: 'https://github.com/acme/api/issues/' + n,
+					labels: [],
+					state: 'open',
+					updated_at: ts
+				});
+				const T = '2026-12-10T10:00:00Z';
+				const T1 = '2026-12-10T10:00:01Z';
+				let out = [];
+				if (calls === 0 || calls === 2) {
+					for (let n = 1; n <= 100; n++) out.push(mk(n, T));
+				} else if (calls === 1) {
+					out = [mk(100, T), mk(102, T1)];
+				} else if (calls === 3) {
+					// After #1 closes, p2 has ONLY #102(T+1) — zero duplicates, zero unseen T items!
+					out = [mk(102, T1)];
+				} else {
+					// Stable post-closure dataset: #2..#101 at T, #102 at T+1s
+					const full = [];
+					for (let n = 2; n <= 101; n++) full.push(mk(n, T));
+					full.push(mk(102, T1));
+					const filtered = applyStrictSince(full);
+					out = filtered.slice((page - 1) * perPage, page * perPage);
+				}
+				process.stdout.write(JSON.stringify(out));
+				process.exit(0);
+			}
 			if (
 				mode === 'reconcile_edited_dup_forward' ||
 				mode === 'reconcile_edited_dup_reversed'
@@ -661,17 +702,62 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 				expect(ids).toContain('github:issue:acme/api#102');
 			}
 
-			// 1g4. Pass 9 P2: Reject limit = 0 explicitly instead of silently clamping to 1!
-			const zeroLim = invokePlugin(
+			// 1g4. Pass 10 P1: Closure of #1 DURING reconciliation pass (p2 returns ONLY [#102(T+1)],
+			//      no duplicate and no unseen T item!) -> consecutive-scan stability check MUST still
+			//      discover & import #101 before advancing cursor to T+1s!
+			const closeRecCalls = join(fakeDir, 'reconcile-closure-calls.txt');
+			const closeRec = invokePlugin(
 				{
 					jsonrpc: '2.0',
-					id: 318,
+					id: 3170,
 					method: 'tracker.poll_issues',
-					params: { cursor_json: '', limit: 0, config: { repo: 'acme/api' } }
+					params: {
+						cursor_json: JSON.stringify({
+							since: '2026-12-10T10:00:00.000Z',
+							seen_at_since: [1]
+						}),
+						limit: 200,
+						config: { repo: 'acme/api' }
+					}
 				},
-				fakeDir
+				fakeDir,
+				{ GH_MODE: 'reconcile_closure_during_pass', GH_CALL_COUNT_FILE: closeRecCalls }
 			);
-			expect(zeroLim.error).toBeDefined();
+			expect(closeRec.error).toBeUndefined();
+			const closeRecIds = closeRec.result.issues.map((i) => i.external_id);
+			expect(closeRecIds).toContain('github:issue:acme/api#101');
+			expect(closeRecIds).toContain('github:issue:acme/api#102');
+			// Follow-up poll using returned cursor returns 0 duplicates & stays clean!
+			const closeRecNext = invokePlugin(
+				{
+					jsonrpc: '2.0',
+					id: 3171,
+					method: 'tracker.poll_issues',
+					params: {
+						cursor_json: closeRec.result.next_cursor_json,
+						limit: 200,
+						config: { repo: 'acme/api' }
+					}
+				},
+				fakeDir,
+				{ GH_MODE: 'reconcile_closure_during_pass', GH_CALL_COUNT_FILE: closeRecCalls }
+			);
+			expect(closeRecNext.error).toBeUndefined();
+			expect(closeRecNext.result.issues).toHaveLength(0);
+
+			// 1g5. Pass 9 & Pass 10 P2: Reject invalid limits (`0`, fractional `1.5`, `201`, `-1`)!
+			for (const badLim of [0, 1.5, 201, -1]) {
+				const badLimResp = invokePlugin(
+					{
+						jsonrpc: '2.0',
+						id: 318,
+						method: 'tracker.poll_issues',
+						params: { cursor_json: '', limit: badLim, config: { repo: 'acme/api' } }
+					},
+					fakeDir
+				);
+				expect(badLimResp.error).toBeDefined();
+			}
 
 			// 1h. Pass 7 Finding 2: 1,300 filtered PR records at T followed by eligible #1301 at T+1s
 			//     advances across repeated polls without permanently exhausting the request budget!

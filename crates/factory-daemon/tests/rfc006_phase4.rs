@@ -492,16 +492,116 @@ async fn rfc006_phase4_security_concurrency_dry_run_and_trusted_discovery() {
     .await;
     assert_eq!(st_unsafe, StatusCode::BAD_REQUEST);
 
-    // 7b. Pass 9 P2: limit=0 rejected cleanly with 400 Bad Request!
-    let (st_zero_lim, _) = send_json(
+    // 7b. Pass 9 & Pass 10 P2: Reject limit=0, limit=501, AND oversized plugin response (> requested limit)
+    //     without mutating requirements or sync cursors!
+    for bad_lim in [0u32, 501u32] {
+        let (st_lim, _) = send_json(
+            &app,
+            "POST",
+            "/api/requirements/sync-tracker",
+            None,
+            serde_json::json!({ "project_id": "atlas", "plugin_id": "mock-tracker", "limit": bad_lim }),
+        )
+        .await;
+        assert_eq!(st_lim, StatusCode::BAD_REQUEST);
+    }
+
+    struct OversizedMockPlugin;
+    #[async_trait]
+    impl TrackerPlugin for OversizedMockPlugin {
+        fn plugin_id(&self) -> &str {
+            "oversized-mock"
+        }
+        async fn poll_issues(
+            &self,
+            _req: &TrackerPollIssuesRequest,
+        ) -> PluginResult<TrackerPollIssuesResponse> {
+            Ok(TrackerPollIssuesResponse {
+                issues: vec![
+                    TrackerIssueItem {
+                        external_id: "ov:1".into(),
+                        external_key: "OV-1".into(),
+                        external_url: None,
+                        title: "One".into(),
+                        description: "d".into(),
+                        priority: None,
+                        labels: vec![],
+                        target_repo_slugs: vec![],
+                        preferred_workflow_id: None,
+                        metadata_json: None,
+                    },
+                    TrackerIssueItem {
+                        external_id: "ov:2".into(),
+                        external_key: "OV-2".into(),
+                        external_url: None,
+                        title: "Two".into(),
+                        description: "d".into(),
+                        priority: None,
+                        labels: vec![],
+                        target_repo_slugs: vec![],
+                        preferred_workflow_id: None,
+                        metadata_json: None,
+                    },
+                ],
+                next_cursor_json: r#"{"seq":999}"#.into(),
+            })
+        }
+        async fn comment_pr_link(
+            &self,
+            _req: &TrackerCommentPrLinkRequest,
+        ) -> PluginResult<TrackerCommentPrLinkResponse> {
+            Ok(TrackerCommentPrLinkResponse {
+                commented: false,
+                already_linked: false,
+                comment_url: None,
+            })
+        }
+    }
+    state.register_tracker_plugin(Arc::new(OversizedMockPlugin));
+    let reqs_before = state
+        .store
+        .lock()
+        .unwrap()
+        .list_requirements()
+        .unwrap()
+        .len();
+    let (st_over, _) = send_json(
         &app,
         "POST",
         "/api/requirements/sync-tracker",
         None,
-        serde_json::json!({ "project_id": "atlas", "plugin_id": "mock-tracker", "limit": 0 }),
+        serde_json::json!({
+            "project_id": "atlas",
+            "plugin_id": "oversized-mock",
+            "limit": 1
+        }),
     )
     .await;
-    assert_eq!(st_zero_lim, StatusCode::BAD_REQUEST);
+    assert_eq!(st_over, StatusCode::BAD_REQUEST);
+    // Neither requirements nor cursor were mutated!
+    assert_eq!(
+        state
+            .store
+            .lock()
+            .unwrap()
+            .list_requirements()
+            .unwrap()
+            .len(),
+        reqs_before
+    );
+    assert!(
+        state
+            .store
+            .lock()
+            .unwrap()
+            .get_tracker_sync_cursor(
+                "proj-atlas",
+                "oversized-mock",
+                &factory_memory::sha256_hex(b"null")
+            )
+            .unwrap()
+            .is_none()
+    );
 
     // 8. P1 #7: `<config_dir>/plugins/` takes precedence over `<cwd>/plugins/` for competing plugin IDs,
     //    and `configure_local_config_dir` rebuilds the tracker plugin registry cleanly!
