@@ -150,9 +150,9 @@ fn validate_manifest_path(raw: &str, field: &str) -> Result<(), String> {
         ));
     }
     let p = Path::new(trimmed);
-    if !p.is_absolute() && p.components().any(|c| matches!(c, Component::ParentDir)) {
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(format!(
-            "config.yaml relative `{field}` (`{trimmed}`) must not contain `..` traversal components"
+            "config.yaml `{field}` (`{trimmed}`) must not contain `..` traversal components"
         ));
     }
     Ok(())
@@ -2509,6 +2509,12 @@ mod tests {
         let alias_err = update_config_dir(&alias_dir, &ConfigUpdateOptions::default()).unwrap_err();
         assert!(alias_err.contains("must not alias"), "{alias_err}");
         assert_eq!(fs::read(&auth_file).unwrap(), before_auth_bytes);
+
+        // Also reject `<dir>/missing/../auth.db` (non-existent parent followed by `..`)!
+        let missing_dotdot = alias_dir.join("missing").join("..").join("auth.db");
+        assert!(
+            crate::cli::ensure_distinct_state_and_auth_paths(&missing_dotdot, &auth_file).is_err()
+        );
 
         let _ = fs::remove_dir_all(&alias_dir);
         let _ = fs::remove_dir_all(&case_dir);

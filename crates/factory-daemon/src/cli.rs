@@ -507,6 +507,21 @@ pub fn resolve_pr_plugin_from_args(
 /// Reject any configuration where `state.db` and `auth.db` resolve to the same filesystem path
 /// (preserving strict credential/snapshot separation — RFC-006 §2.3, P1 #7).
 pub fn ensure_distinct_state_and_auth_paths(state_db: &Path, auth_db: &Path) -> Result<(), String> {
+    fn lexical_clean(p: &Path) -> PathBuf {
+        use std::path::Component;
+        let mut out = PathBuf::new();
+        for comp in p.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    out.pop();
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    }
+
     fn normalize(p: &Path) -> PathBuf {
         if let Ok(canon) = std::fs::canonicalize(p) {
             return canon;
@@ -518,12 +533,29 @@ pub fn ensure_distinct_state_and_auth_paths(state_db: &Path, auth_db: &Path) -> 
                 .map(|cwd| cwd.join(p))
                 .unwrap_or_else(|_| p.to_path_buf())
         };
-        if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name())
-            && let Ok(canon_parent) = std::fs::canonicalize(parent)
-        {
-            return canon_parent.join(name);
+        let cleaned = lexical_clean(&abs);
+        if let Ok(canon) = std::fs::canonicalize(&cleaned) {
+            return canon;
         }
-        abs
+        // Walk up to the deepest existing ancestor to canonicalize symlinks (e.g. `/var` -> `/private/var`),
+        // then re-append the remaining non-existent normalized tail!
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        let mut cur = cleaned.as_path();
+        while !cur.exists() {
+            let Some(name) = cur.file_name() else {
+                break;
+            };
+            tail.push(name.to_os_string());
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            cur = parent;
+        }
+        let mut base = std::fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+        for seg in tail.into_iter().rev() {
+            base.push(seg);
+        }
+        base
     }
     let norm_state = normalize(state_db);
     let norm_auth = normalize(auth_db);
