@@ -2188,6 +2188,32 @@ mod tests {
                 "expected built-in workflow `{new_wf}` to resolve"
             );
         }
+        // Smoke-test parsing the documented `factory run start --workflow ... --desc ...` invocation
+        let parsed_doc_cmd = FactoryCli::try_parse_from([
+            "factory",
+            "run",
+            "start",
+            "--project",
+            "my-project",
+            "--workflow",
+            "gsd-waves-v2",
+            "--title",
+            "Implement webhook delivery pipeline",
+            "--desc",
+            "Add signed webhooks with retries, dead-letter queue, and dashboard view.",
+        ])
+        .expect("documented `factory run start` CLI command must parse cleanly");
+        match parsed_doc_cmd.command {
+            TopCommand::Run {
+                command: RunCommand::Start(args),
+            } => {
+                assert_eq!(args.project, "my-project");
+                assert_eq!(args.workflow, "gsd-waves-v2");
+                assert_eq!(args.title, "Implement webhook delivery pipeline");
+                assert!(args.desc.as_deref().unwrap().contains("signed webhooks"));
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
         assert!(
             resolve_workflow_yaml_arg(valid_yaml.to_str().unwrap())
                 .unwrap()

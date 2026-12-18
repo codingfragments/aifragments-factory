@@ -1,6 +1,8 @@
 # Workflow v2 Playbook Catalog — Summary & Index
 
-**aifragments-factory** ships **10 validated, declarative Workflow v2 playbooks** (`5 core playbooks` + `5 methodology playbooks`) out of the box. Every playbook carries three first-class metadata fields—**`summary`**, **`description`**, and **`best_use`**—surfaced directly in the Web Mission Control **Start New Requirement** modal, the **Factory Hub → Workflows** catalog, and `factory workflow list` / `factory workflow show`.
+**aifragments-factory** ships **10 validated, declarative Workflow v2 playbooks** (`5 core playbooks` + `5 methodology playbooks`) out of the box. Every playbook carries three first-class metadata fields—**`summary`**, **`description`**, and **`best_use`**:
+- **Workflow selectors & catalog lists** (Web **Start New Requirement** modal, **Factory Hub → Workflows** list cards, and `factory workflow list`) display the short **`summary`** and **`best_use`** guidance.
+- **Detail views** (**Factory Hub → Workflows** detail pane and `factory workflow show <id>`) display **`summary`**, **`best_use`**, and the full longer **`description`**.
 
 All 10 workflows map every stage onto the same **7 global Semantic Board Columns** (`intake`, `discover`, `plan`, `implement`, `verify`, `pr_and_merge`, `done`), so heterogeneous playbooks (e.g., `gsd-waves-v2`, `openspec-brownfield-v2`, and `bugfix-fast-v2`) run side-by-side on one Swimlane Kanban board. Every multi-change methodology playbook also closes with a **`docs-curator`** stage (`propose_promotions: [project, repo, workflow_type, persona]`) so institutional memory compounds automatically across runs.
 
@@ -62,7 +64,7 @@ factory run start \
   --project my-project \
   --workflow gsd-waves-v2 \
   --title "Implement webhook delivery pipeline" \
-  --description "Add signed webhooks with retries, dead-letter queue, and dashboard view."
+  --desc "Add signed webhooks with retries, dead-letter queue, and dashboard view."
 
 # Validate a custom or modified Workflow v2 YAML file completely offline
 factory workflow validate ./my-custom-workflow.yaml

@@ -1,0 +1,1132 @@
+//! End-to-end runtime verification for the 5 methodology Workflow v2 playbooks:
+//! - Stage prompt & expected-artifact delivery (`StageLaunchConfig.initial_prompt`)
+//! - Live 6-dimension `compile_memory_slice_v2` + `stage.memory.write` task-memory handoffs
+//!   with strict Change isolation and byte-budget caps
+//! - `ralph-oracle-v2` (and custom `plan_invalidated`) automatic replanning (`auto_replan_v2`)
+//!   on `backtrack_plan` without an attached replacement `plan.yaml` draft
+//! - Full conflict-recovery chain (`conflict_resolve` -> `merge_verify` -> `test_review`
+//!   -> backtrack to `implement` with revised commit -> automatic re-route through `merge_verify`
+//!   -> `test_review` -> human sign-off -> `push_pr` clearing conflict on the revised head).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use factory_domain::*;
+use factory_engine::*;
+use factory_harness::{HarnessAdapter, HarnessResult, PiHarnessAdapter, PreparedLaunch};
+use factory_memory::sha256_hex;
+use factory_mux::{BlockStatus, MultiplexerAdapter, MuxHealth, MuxResult};
+use factory_store::FactoryStore;
+use factory_transport::{LocalTransport, NodeTransport};
+use uuid::Uuid;
+
+struct FakeMux;
+
+impl FakeMux {
+    fn new() -> Arc<Self> {
+        Arc::new(Self)
+    }
+}
+
+#[async_trait]
+impl MultiplexerAdapter for FakeMux {
+    fn kind(&self) -> MuxKind {
+        MuxKind::Rex
+    }
+    async fn check_available(&self) -> MuxResult<MuxHealth> {
+        Ok(MuxHealth {
+            kind: MuxKind::Rex,
+            available: true,
+            version: Some("fake".into()),
+            message: None,
+        })
+    }
+    async fn ensure_session(&self, label: &str, _cwd: &str) -> MuxResult<String> {
+        Ok(format!("sess-{label}"))
+    }
+    async fn spawn_block(&self, session_id: &str, _spec: SpawnSpec) -> MuxResult<MuxHandle> {
+        Ok(MuxHandle {
+            node_id: NodeId::local(),
+            mux_kind: MuxKind::Rex,
+            session_id: session_id.to_string(),
+            session_label: session_id.to_string(),
+            window_id: "win-1".into(),
+            block_id: format!("blk-{}", Uuid::new_v4().simple()),
+        })
+    }
+    async fn block_status(&self, _handle: &MuxHandle) -> MuxResult<BlockStatus> {
+        Ok(BlockStatus::Running)
+    }
+    async fn capture(
+        &self,
+        _handle: &MuxHandle,
+        _format: CaptureFormat,
+        _trim: bool,
+    ) -> MuxResult<String> {
+        Ok(String::new())
+    }
+    async fn send_input(&self, _handle: &MuxHandle, _text: &str, _submit: bool) -> MuxResult<()> {
+        Ok(())
+    }
+    async fn send_key(&self, _handle: &MuxHandle, _key: &str) -> MuxResult<()> {
+        Ok(())
+    }
+    async fn kill_block(&self, _handle: &MuxHandle) -> MuxResult<()> {
+        Ok(())
+    }
+    async fn kill_session(&self, _session_id: &str) -> MuxResult<()> {
+        Ok(())
+    }
+    async fn focus_client(
+        &self,
+        _client_id: Option<&str>,
+        _handle: &MuxHandle,
+    ) -> MuxResult<FocusOutcome> {
+        Ok(FocusOutcome::Focused {
+            client_id: "fake-client".into(),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RecordedLaunch {
+    attempt_id: String,
+    persona_id: String,
+    initial_prompt: String,
+    memory_slice_markdown: String,
+}
+
+struct RecordingHarness {
+    inner: PiHarnessAdapter,
+    launches: Mutex<Vec<RecordedLaunch>>,
+}
+
+impl RecordingHarness {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: PiHarnessAdapter::new().with_host_agent_dir(None),
+            launches: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn take_launches(&self) -> Vec<RecordedLaunch> {
+        self.launches.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl HarnessAdapter for RecordingHarness {
+    fn id(&self) -> &'static str {
+        self.inner.id()
+    }
+    fn tier(&self) -> HarnessTier {
+        self.inner.tier()
+    }
+    async fn prepare_env(
+        &self,
+        transport: &dyn NodeTransport,
+        cfg: &StageLaunchConfig,
+        memory_slice_markdown: &str,
+    ) -> HarnessResult<PreparedLaunch> {
+        self.launches.lock().unwrap().push(RecordedLaunch {
+            attempt_id: cfg.stage_run_id.clone(),
+            persona_id: cfg.persona.id.clone(),
+            initial_prompt: cfg.initial_prompt.clone(),
+            memory_slice_markdown: memory_slice_markdown.to_string(),
+        });
+        self.inner
+            .prepare_env(transport, cfg, memory_slice_markdown)
+            .await
+    }
+    fn build_spawn_spec(
+        &self,
+        cfg: &StageLaunchConfig,
+        prepared: &PreparedLaunch,
+        session_label: &str,
+        window_label: &str,
+    ) -> HarnessResult<SpawnSpec> {
+        self.inner
+            .build_spawn_spec(cfg, prepared, session_label, window_label)
+    }
+    async fn send_command(
+        &self,
+        transport: &dyn NodeTransport,
+        mux: &dyn MultiplexerAdapter,
+        handle: &MuxHandle,
+        stage_dir: &Path,
+        envelope: &HarnessCommandEnvelope,
+    ) -> HarnessResult<()> {
+        self.inner
+            .send_command(transport, mux, handle, stage_dir, envelope)
+            .await
+    }
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("git invocation");
+    assert!(
+        out.status.success(),
+        "git {:?} in {} failed: {}",
+        args,
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn seed_builtin_personas(store: &FactoryStore) {
+    for &id in BUILTIN_PERSONA_IDS {
+        store
+            .upsert_persona(&ResolvedPersona {
+                id: id.into(),
+                name: id.into(),
+                role: format!("Role {id}"),
+                system_instructions: format!("Instructions for {id}"),
+                models: vec![ModelSpec {
+                    provider: "anthropic".into(),
+                    id: "claude-sonnet-4-6".into(),
+                    thinking: ThinkingLevel::Medium,
+                }],
+                max_transient_errors_before_failover: 2,
+                stage_budget_cap_usd: Some(2.0),
+                skills: vec![],
+                extensions: vec![],
+                mcp_allowlist: McpAllowlist::default(),
+            })
+            .unwrap();
+    }
+}
+
+struct TestEnv {
+    tmp: PathBuf,
+    work_root: PathBuf,
+    repo_dir: PathBuf,
+    store: Mutex<FactoryStore>,
+    harness: Arc<RecordingHarness>,
+    engine: FactoryEngine,
+}
+
+fn setup_env(tag: &str) -> TestEnv {
+    let tmp = std::env::temp_dir().join(format!("factory-meth-{tag}-{}", Uuid::new_v4().simple()));
+    let work_root = tmp.join("work");
+    let origin_dir = tmp.join("origin.git");
+    let repo_dir = tmp.join("repo-api");
+    fs::create_dir_all(&work_root).unwrap();
+    fs::create_dir_all(&origin_dir).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    run_git(&origin_dir, &["init", "--bare", "-b", "main"]);
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    run_git(&repo_dir, &["config", "user.email", "test@factory.local"]);
+    run_git(&repo_dir, &["config", "user.name", "Factory Test"]);
+    run_git(
+        &repo_dir,
+        &["remote", "add", "origin", origin_dir.to_str().unwrap()],
+    );
+    fs::write(repo_dir.join("README.md"), "initial\n").unwrap();
+    run_git(&repo_dir, &["add", "."]);
+    run_git(&repo_dir, &["commit", "-m", "init"]);
+    run_git(&repo_dir, &["push", "-u", "origin", "main"]);
+
+    let store_inner = FactoryStore::open_in_memory().unwrap();
+    store_inner
+        .upsert_node(&Node {
+            id: NodeId::local(),
+            label: "Local Node".into(),
+            transport_kind: TransportKind::Local,
+            mux_kind: MuxKind::Rex,
+            ssh_host: None,
+            work_root: work_root.to_string_lossy().into_owned(),
+            health: NodeHealth {
+                status: NodeStatus::Online,
+                git_available: true,
+                mux_available: true,
+                harness_available: true,
+                message: None,
+                checked_at_ms: 1,
+            },
+        })
+        .unwrap();
+    seed_builtin_personas(&store_inner);
+    store_inner
+        .upsert_project(&Project {
+            id: "proj-test".into(),
+            slug: "test-proj".into(),
+            name: "Test Project".into(),
+            workflow_id: "feature-sdlc-v2".into(),
+            memory_root: tmp.join("memory").to_string_lossy().into_owned(),
+            trust_project_pi: false,
+            trust_project_workflows: false,
+            strict_arch_blocking: false,
+            created_at_ms: 1,
+        })
+        .unwrap();
+    store_inner
+        .upsert_repository(&Repository {
+            id: "repo-api".into(),
+            project_id: "proj-test".into(),
+            slug: "api".into(),
+            local_path: repo_dir.to_string_lossy().into_owned(),
+            default_branch: "main".into(),
+            arch_role: "api-service".into(),
+            in_repo_memory_paths: vec![],
+        })
+        .unwrap();
+
+    let harness = RecordingHarness::new();
+    let engine = FactoryEngine::new(
+        Arc::new(LocalTransport::local()),
+        FakeMux::new(),
+        harness.clone(),
+        work_root.clone(),
+        None,
+    );
+
+    TestEnv {
+        tmp,
+        work_root,
+        repo_dir,
+        store: Mutex::new(store_inner),
+        harness,
+        engine,
+    }
+}
+
+fn write_stage_artifact(work_root: &Path, attempt_id: &str, name: &str, content: &str) {
+    let dir = work_root.join("stages").join(attempt_id).join("artifacts");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(name), content).unwrap();
+}
+
+fn mark_attempt_done(store: &Mutex<FactoryStore>, attempt_id: &str, verdict: StageVerdict) {
+    let s = store.lock().unwrap();
+    let mut att = s
+        .list_stage_attempts(None)
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == attempt_id)
+        .unwrap();
+    att.status = StageAttemptStatus::Succeeded;
+    att.verdict = Some(verdict);
+    att.ended_at_ms = Some(2000);
+    s.upsert_stage_attempt(&att).unwrap();
+}
+
+async fn resolve_human_gate(
+    env: &TestEnv,
+    run_id: &str,
+    gate_id: &str,
+    transition: &str,
+) -> StageAdvanceOutcome {
+    env.store
+        .lock()
+        .unwrap()
+        .resolve_gate(
+            gate_id,
+            &serde_json::json!({ "transition": transition }),
+            2100,
+        )
+        .unwrap();
+    env.engine
+        .advance_after_human_stage_decision(&env.store, run_id, gate_id)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn superpowers_tdd_delivers_stage_prompt_outputs_and_task_memory_handoffs() {
+    let env = setup_env("sp-tdd");
+    let started = env
+        .engine
+        .start_requirement(
+            &env.store,
+            StartRequirementInput {
+                project_id: "proj-test".into(),
+                title: "RBAC verification".into(),
+                description: "Verify token signatures strictly.".into(),
+                target_repo_ids: vec!["repo-api".into()],
+                workflow_yaml: Some(SUPERPOWERS_TDD_V2_YAML.into()),
+            },
+        )
+        .await
+        .unwrap();
+    let run_id = started.run.id.clone();
+
+    // 1. Brainstorm receives its configured prompt & outputs and writes `design.md` -> `task.initiative.design`
+    let bs_att = started.initial_attempt;
+    assert_eq!(bs_att.stage_id, "brainstorm");
+    write_stage_artifact(
+        &env.work_root,
+        &bs_att.id,
+        "design.md",
+        "INVARIANT: reject expired JWT tokens immediately.",
+    );
+    mark_attempt_done(&env.store, &bs_att.id, StageVerdict::Pass);
+    let adv_plan = env
+        .engine
+        .advance_after_stage_completion(&env.store, &run_id, &bs_att.id, None, None, None)
+        .await
+        .unwrap();
+    let plan_att = adv_plan.launched_attempt.unwrap();
+    assert_eq!(plan_att.stage_id, "micro_plan");
+
+    // Verify `micro_plan` received `task.initiative.design` via `compile_memory_slice_v2`!
+    let plan_launch = env
+        .harness
+        .take_launches()
+        .into_iter()
+        .find(|l| l.attempt_id == plan_att.id)
+        .unwrap();
+    assert!(
+        plan_launch
+            .memory_slice_markdown
+            .contains("INVARIANT: reject expired JWT tokens immediately."),
+        "micro_plan must receive ingested initiative.design task memory"
+    );
+
+    // 2. `micro_plan` emits `plan.yaml` -> `plan_signoff` -> approve -> `write_failing_tests` (Red phase)
+    let plan_yaml = r#"plan_version: 1
+summary: RBAC TDD plan
+changes:
+  - id: ch-rbac
+    title: RBAC verifier
+    target_repos: [api]
+    depends_on: []
+    acceptance_criteria:
+      - Reject expired tokens with 401
+"#;
+    write_stage_artifact(&env.work_root, &plan_att.id, "plan.yaml", plan_yaml);
+    mark_attempt_done(&env.store, &plan_att.id, StageVerdict::Pass);
+    let adv_signoff = env
+        .engine
+        .advance_after_stage_completion(&env.store, &run_id, &plan_att.id, None, None, None)
+        .await
+        .unwrap();
+    let gate = adv_signoff.opened_gate.unwrap();
+    let adv_red = resolve_human_gate(&env, &run_id, &gate.id, "approve").await;
+    let red_att = adv_red.launched_attempt.unwrap();
+    assert_eq!(red_att.stage_id, "write_failing_tests");
+
+    // Assert `StageLaunchConfig.initial_prompt` for Red phase includes Superpowers stage prompt + expected artifact!
+    let red_launch = env
+        .harness
+        .take_launches()
+        .into_iter()
+        .find(|l| l.attempt_id == red_att.id)
+        .unwrap();
+    assert_eq!(red_launch.persona_id, "test-verifier");
+    assert!(
+        red_launch
+            .initial_prompt
+            .contains("Author failing unit/integration tests directly from acceptance_criteria"),
+        "Superpowers Red stage must deliver stage.prompt in initial_prompt: {}",
+        red_launch.initial_prompt
+    );
+    assert!(
+        red_launch.initial_prompt.contains("`failing-tests.md`"),
+        "Superpowers Red stage must include expected outputs in initial_prompt"
+    );
+
+    // 3. Red writes `failing-tests.md` -> Green (`implement`) receives it -> `test_review` -> `code_quality_review`
+    write_stage_artifact(
+        &env.work_root,
+        &red_att.id,
+        "failing-tests.md",
+        "RED_TEST_MARKER: test_expired_jwt_returns_401",
+    );
+    mark_attempt_done(&env.store, &red_att.id, StageVerdict::Pass);
+    let adv_green = env
+        .engine
+        .advance_after_stage_completion(&env.store, &run_id, &red_att.id, None, None, None)
+        .await
+        .unwrap();
+    let green_att = adv_green.launched_attempt.unwrap();
+    assert_eq!(green_att.stage_id, "implement");
+    let green_launch = env
+        .harness
+        .take_launches()
+        .into_iter()
+        .find(|l| l.attempt_id == green_att.id)
+        .unwrap();
+    assert!(
+        green_launch
+            .memory_slice_markdown
+            .contains("RED_TEST_MARKER: test_expired_jwt_returns_401"),
+        "Green implement stage must receive change.failing_tests task memory"
+    );
+
+    let _ = fs::remove_dir_all(&env.tmp);
+}
+
+#[tokio::test]
+async fn gsd_waves_parallel_change_task_memory_isolation_and_budget_cap() {
+    let env = setup_env("gsd-mem");
+    let started = env
+        .engine
+        .start_requirement(
+            &env.store,
+            StartRequirementInput {
+                project_id: "proj-test".into(),
+                title: "Parallel Wave Phase".into(),
+                description:
+                    "Run two wave-1 Changes concurrently with strict task-memory isolation.".into(),
+                target_repo_ids: vec!["repo-api".into()],
+                workflow_yaml: Some(GSD_WAVES_V2_YAML.into()),
+            },
+        )
+        .await
+        .unwrap();
+    let run_id = started.run.id.clone();
+
+    // research_phase -> discuss_phase -> plan_waves -> plan_signoff -> execute_waves (2 concurrent wave-1 Changes)
+    write_stage_artifact(
+        &env.work_root,
+        &started.initial_attempt.id,
+        "research.md",
+        "RESEARCH_FINDING_X",
+    );
+    mark_attempt_done(&env.store, &started.initial_attempt.id, StageVerdict::Pass);
+    let disc_att = env
+        .engine
+        .advance_after_stage_completion(
+            &env.store,
+            &run_id,
+            &started.initial_attempt.id,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .launched_attempt
+        .unwrap();
+    write_stage_artifact(
+        &env.work_root,
+        &disc_att.id,
+        "context.md",
+        "SHARED_INITIATIVE_CONTEXT",
+    );
+    mark_attempt_done(&env.store, &disc_att.id, StageVerdict::Pass);
+    let plan_att = env
+        .engine
+        .advance_after_stage_completion(&env.store, &run_id, &disc_att.id, None, None, None)
+        .await
+        .unwrap()
+        .launched_attempt
+        .unwrap();
+    let plan_yaml = r#"plan_version: 1
+summary: Two parallel Wave-1 Changes
+changes:
+  - id: ch-wave-a
+    title: Wave A
+    target_repos: [api]
+    depends_on: []
+    acceptance_criteria: [Wave A passes]
+  - id: ch-wave-b
+    title: Wave B
+    target_repos: [api]
+    depends_on: []
+    acceptance_criteria: [Wave B passes]
+"#;
+    write_stage_artifact(&env.work_root, &plan_att.id, "plan.yaml", plan_yaml);
+    mark_attempt_done(&env.store, &plan_att.id, StageVerdict::Pass);
+    let gate = env
+        .engine
+        .advance_after_stage_completion(&env.store, &run_id, &plan_att.id, None, None, None)
+        .await
+        .unwrap()
+        .opened_gate
+        .unwrap();
+    let _ = resolve_human_gate(&env, &run_id, &gate.id, "approve").await;
+
+    // Both wave-1 Changes launched concurrently under `execution: dependency_dag`!
+    let changes = env
+        .store
+        .lock()
+        .unwrap()
+        .list_changes(Some(&run_id), None)
+        .unwrap();
+    let ch_a = changes.iter().find(|c| c.slug == "ch-wave-a").unwrap();
+    let ch_b = changes.iter().find(|c| c.slug == "ch-wave-b").unwrap();
+    let attempts = env
+        .store
+        .lock()
+        .unwrap()
+        .list_stage_attempts(Some(&run_id))
+        .unwrap();
+    let imp_a = attempts
+        .iter()
+        .find(|a| a.change_id.as_deref() == Some(ch_a.id.as_str()) && a.stage_id == "implement")
+        .expect("ch-wave-a must launch concurrently");
+    let imp_b = attempts
+        .iter()
+        .find(|a| a.change_id.as_deref() == Some(ch_b.id.as_str()) && a.stage_id == "implement")
+        .expect("ch-wave-b must launch concurrently");
+
+    // Write distinct Change-local summaries (>7 KiB on A to verify the 6144-byte cap on test_review!)
+    let big_a = format!("CHANGE_A_SECRET\n{}", "A".repeat(7500));
+    write_stage_artifact(&env.work_root, &imp_a.id, "summary.md", &big_a);
+    write_stage_artifact(
+        &env.work_root,
+        &imp_b.id,
+        "summary.md",
+        "CHANGE_B_ONLY_SECRET",
+    );
+
+    // Complete BOTH `implement` stages -> each advances to its own `test_review`
+    mark_attempt_done(&env.store, &imp_b.id, StageVerdict::Pass);
+    let _ = env
+        .engine
+        .advance_after_stage_completion(&env.store, &run_id, &imp_b.id, None, None, None)
+        .await
+        .unwrap();
+    mark_attempt_done(&env.store, &imp_a.id, StageVerdict::Pass);
+    let rev_a = env
+        .engine
+        .advance_after_stage_completion(&env.store, &run_id, &imp_a.id, None, None, None)
+        .await
+        .unwrap()
+        .launched_attempt
+        .unwrap();
+    assert_eq!(rev_a.stage_id, "test_review");
+
+    let rev_a_launch = env
+        .harness
+        .take_launches()
+        .into_iter()
+        .find(|l| l.attempt_id == rev_a.id)
+        .unwrap();
+    assert!(
+        rev_a_launch
+            .memory_slice_markdown
+            .contains("CHANGE_A_SECRET"),
+        "Change A test_review must see Change A's task.change.summary"
+    );
+    assert!(
+        !rev_a_launch
+            .memory_slice_markdown
+            .contains("CHANGE_B_ONLY_SECRET"),
+        "Change A test_review MUST NOT see Change B's task memory"
+    );
+    assert!(
+        rev_a_launch.memory_slice_markdown.len() < 7500,
+        "Change A task memory slice must enforce the configured 6144-byte task budget (got {} bytes)",
+        rev_a_launch.memory_slice_markdown.len()
+    );
+
+    let _ = fs::remove_dir_all(&env.tmp);
+}
+
+#[tokio::test]
+async fn ralph_oracle_delivers_prompt_and_auto_replans_without_replacement_draft() {
+    let env = setup_env("ralph-replan");
+    let started = env
+        .engine
+        .start_requirement(
+            &env.store,
+            StartRequirementInput {
+                project_id: "proj-test".into(),
+                title: "Strict typing sweep".into(),
+                description: "Migrate packages until oracle passes.".into(),
+                target_repo_ids: vec!["repo-api".into()],
+                workflow_yaml: Some(RALPH_ORACLE_V2_YAML.into()),
+            },
+        )
+        .await
+        .unwrap();
+    let run_id = started.run.id.clone();
+
+    // discover_scope -> plan -> plan_signoff -> implement -> test_review (oracle)
+    mark_attempt_done(&env.store, &started.initial_attempt.id, StageVerdict::Pass);
+    let plan_att = env
+        .engine
+        .advance_after_stage_completion(
+            &env.store,
+            &run_id,
+            &started.initial_attempt.id,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .launched_attempt
+        .unwrap();
+    assert_eq!(plan_att.stage_id, "plan");
+
+    let plan_yaml = r#"plan_version: 1
+summary: Oracle checklist
+changes:
+  - id: ch-pkg-1
+    title: Package 1
+    target_repos: [api]
+    depends_on: []
+    acceptance_criteria: [cargo test passes]
+"#;
+    write_stage_artifact(&env.work_root, &plan_att.id, "plan.yaml", plan_yaml);
+    mark_attempt_done(&env.store, &plan_att.id, StageVerdict::Pass);
+    let gate = env
+        .engine
+        .advance_after_stage_completion(&env.store, &run_id, &plan_att.id, None, None, None)
+        .await
+        .unwrap()
+        .opened_gate
+        .unwrap();
+    let imp_att = resolve_human_gate(&env, &run_id, &gate.id, "approve")
+        .await
+        .launched_attempt
+        .unwrap();
+    assert_eq!(imp_att.stage_id, "implement");
+
+    mark_attempt_done(&env.store, &imp_att.id, StageVerdict::Pass);
+    let oracle_att = env
+        .engine
+        .advance_after_stage_completion(&env.store, &run_id, &imp_att.id, None, None, None)
+        .await
+        .unwrap()
+        .launched_attempt
+        .unwrap();
+    assert_eq!(oracle_att.stage_id, "test_review");
+
+    let oracle_launch = env
+        .harness
+        .take_launches()
+        .into_iter()
+        .find(|l| l.attempt_id == oracle_att.id)
+        .unwrap();
+    assert!(
+        oracle_launch
+            .initial_prompt
+            .contains("Run the exact deterministic build/typecheck/test oracle"),
+        "Ralph oracle stage must deliver stage.prompt in initial_prompt"
+    );
+    assert!(oracle_launch.initial_prompt.contains("`test-report.json`"));
+
+    // Oracle requests `BacktrackPlan` (`$replan`) WITHOUT attaching a replacement `plan.yaml` draft!
+    mark_attempt_done(&env.store, &oracle_att.id, StageVerdict::BacktrackPlan);
+    let replan_adv = env
+        .engine
+        .advance_after_stage_completion(&env.store, &run_id, &oracle_att.id, None, None, None)
+        .await
+        .unwrap();
+    let replanned = replan_adv.launched_attempt.expect(
+        "Ralph auto_replan_v2 without draft must launch outer `plan`, not NeedsIntervention",
+    );
+    assert_eq!(replanned.stage_id, "plan");
+    assert!(replanned.change_id.is_none());
+
+    // Also verify custom non-`plan` `plan_invalidated` target resolves dynamically via `resolve_replan_stage_v2`!
+    let custom_yaml = RALPH_ORACLE_V2_YAML
+        .replace("id: ralph-oracle-v2", "id: ralph-custom-replan-v2")
+        .replace("pass: plan\n", "pass: custom_checklist_plan\n")
+        .replace("  - id: plan\n", "  - id: custom_checklist_plan\n")
+        .replace("revise: plan\n", "revise: custom_checklist_plan\n")
+        .replace(
+            "plan_invalidated: plan\n",
+            "plan_invalidated: custom_checklist_plan\n",
+        );
+    let started2 = env
+        .engine
+        .start_requirement(
+            &env.store,
+            StartRequirementInput {
+                project_id: "proj-test".into(),
+                title: "Custom replan target".into(),
+                description: "Verify dynamic plan_invalidated lookup.".into(),
+                target_repo_ids: vec!["repo-api".into()],
+                workflow_yaml: Some(custom_yaml),
+            },
+        )
+        .await
+        .unwrap();
+    let run2 = started2.run.id.clone();
+    mark_attempt_done(&env.store, &started2.initial_attempt.id, StageVerdict::Pass);
+    let p2 = env
+        .engine
+        .advance_after_stage_completion(
+            &env.store,
+            &run2,
+            &started2.initial_attempt.id,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .launched_attempt
+        .unwrap();
+    assert_eq!(p2.stage_id, "custom_checklist_plan");
+    write_stage_artifact(&env.work_root, &p2.id, "plan.yaml", plan_yaml);
+    mark_attempt_done(&env.store, &p2.id, StageVerdict::Pass);
+    let g2 = env
+        .engine
+        .advance_after_stage_completion(&env.store, &run2, &p2.id, None, None, None)
+        .await
+        .unwrap()
+        .opened_gate
+        .unwrap();
+    let imp2 = resolve_human_gate(&env, &run2, &g2.id, "approve")
+        .await
+        .launched_attempt
+        .unwrap();
+    mark_attempt_done(&env.store, &imp2.id, StageVerdict::Pass);
+    let orc2 = env
+        .engine
+        .advance_after_stage_completion(&env.store, &run2, &imp2.id, None, None, None)
+        .await
+        .unwrap()
+        .launched_attempt
+        .unwrap();
+    mark_attempt_done(&env.store, &orc2.id, StageVerdict::BacktrackPlan);
+    let rep2 = env
+        .engine
+        .advance_after_stage_completion(&env.store, &run2, &orc2.id, None, None, None)
+        .await
+        .unwrap()
+        .launched_attempt
+        .expect("custom plan_invalidated target must launch cleanly");
+    assert_eq!(rep2.stage_id, "custom_checklist_plan");
+
+    let _ = fs::remove_dir_all(&env.tmp);
+}
+
+#[tokio::test]
+async fn methodology_workflow_conflict_recovery_through_revision_reverify_and_publish() {
+    let env = setup_env("gsd-conflict");
+    let started = env
+        .engine
+        .start_requirement(
+            &env.store,
+            StartRequirementInput {
+                project_id: "proj-test".into(),
+                title: "GSD conflict recovery".into(),
+                description: "Verify full conflict_resolve -> merge_verify -> test_review -> revision -> re-verify -> publish."
+                    .into(),
+                target_repo_ids: vec!["repo-api".into()],
+                workflow_yaml: Some(GSD_WAVES_V2_YAML.into()),
+            },
+        )
+        .await
+        .unwrap();
+    let run_id = started.run.id.clone();
+
+    // Advance GSD outer stages to active Change `ch-conf`
+    mark_attempt_done(&env.store, &started.initial_attempt.id, StageVerdict::Pass);
+    let disc = env
+        .engine
+        .advance_after_stage_completion(
+            &env.store,
+            &run_id,
+            &started.initial_attempt.id,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .launched_attempt
+        .unwrap();
+    mark_attempt_done(&env.store, &disc.id, StageVerdict::Pass);
+    let plan_att = env
+        .engine
+        .advance_after_stage_completion(&env.store, &run_id, &disc.id, None, None, None)
+        .await
+        .unwrap()
+        .launched_attempt
+        .unwrap();
+    let plan_yaml = r#"plan_version: 1
+summary: Conflict recovery test
+changes:
+  - id: ch-conf
+    title: Conflicted Wave Change
+    target_repos: [api]
+    depends_on: []
+    acceptance_criteria: [Resolves conflict cleanly]
+"#;
+    write_stage_artifact(&env.work_root, &plan_att.id, "plan.yaml", plan_yaml);
+    mark_attempt_done(&env.store, &plan_att.id, StageVerdict::Pass);
+    let gate = env
+        .engine
+        .advance_after_stage_completion(&env.store, &run_id, &plan_att.id, None, None, None)
+        .await
+        .unwrap()
+        .opened_gate
+        .unwrap();
+    let imp0 = resolve_human_gate(&env, &run_id, &gate.id, "approve")
+        .await
+        .launched_attempt
+        .unwrap();
+    let change_id = imp0.change_id.clone().unwrap();
+    let change = env
+        .store
+        .lock()
+        .unwrap()
+        .list_changes(Some(&run_id), None)
+        .unwrap()
+        .into_iter()
+        .find(|c| c.id == change_id)
+        .unwrap();
+    let wt_path = PathBuf::from(&change.workspace.repos[0].path);
+    let wt_branch = change.workspace.repos[0].branch.clone();
+    let base_sha = run_git(&env.repo_dir, &["rev-parse", "main"]);
+
+    // Seed an open conflicted ChangeRepoPr + pinned restack conflict artifacts + conflict_resolve attempt
+    let conflict_dir = env
+        .work_root
+        .join("conflicts")
+        .join(&change_id)
+        .join("repo-api");
+    let conflict_inputs_dir = conflict_dir.join("inputs");
+    fs::create_dir_all(&conflict_inputs_dir).unwrap();
+    let mut files = BTreeMap::new();
+    for (fname, body) in [
+        ("conflict-report.md", "# Conflict report\n"),
+        ("original.diff", "diff --git a/f b/f\n"),
+        ("parent-merge.diff", "diff --git a/p b/p\n"),
+    ] {
+        fs::write(conflict_inputs_dir.join(fname), body).unwrap();
+        files.insert(fname.to_string(), sha256_hex(body.as_bytes()));
+    }
+    let manifest_json = serde_json::to_string_pretty(&ArtifactInputManifest { files }).unwrap();
+    fs::write(conflict_inputs_dir.join("manifest.json"), &manifest_json).unwrap();
+    let manifest_sha256 = sha256_hex(manifest_json.as_bytes());
+
+    let conflict_ctx = ConflictRepoContext {
+        repo_id: "repo-api".into(),
+        new_base_branch: "main".into(),
+        new_base_ref: "origin/main".into(),
+        conflict_dir: conflict_dir.to_string_lossy().into_owned(),
+        manifest_sha256,
+        verify_dir: None,
+        verify_manifest_sha256: None,
+        resolved_base_sha: Some(base_sha.clone()),
+        resolved_head_sha: None,
+        human_resolved: false,
+        merge_verified: false,
+        verified: false,
+    };
+    let conflict_ts = imp0.started_at_ms + 1000;
+    mark_attempt_done(&env.store, &imp0.id, StageVerdict::Pass);
+    let conflict_att = StageAttempt {
+        id: format!("att-{}", Uuid::new_v4().simple()),
+        run_id: run_id.clone(),
+        change_id: Some(change_id.clone()),
+        stage_id: "conflict_resolve".into(),
+        stage_label: Some("Resolve Restack Conflict".into()),
+        stage_kind: StageKind::Harness,
+        board_column: SemanticBoardColumn::Implement,
+        attempt_no: 1,
+        status: StageAttemptStatus::Running,
+        persona_id: Some("careful-implementer".into()),
+        node_id: Some(NodeId::local()),
+        parent_attempt_id: Some(imp0.id.clone()),
+        transition_reason: Some("restack_conflict:repo-api".into()),
+        verdict: None,
+        outcome_transition: None,
+        mux_handle: None,
+        last_event_offset: 0,
+        started_at_ms: conflict_ts,
+        ended_at_ms: None,
+    };
+    {
+        let s = env.store.lock().unwrap();
+        s.upsert_change_repo_pr(&ChangeRepoPr {
+            id: "pr-conf-1".into(),
+            run_id: run_id.clone(),
+            plan_id: change.plan_id.clone(),
+            change_id: change_id.clone(),
+            repo_id: "repo-api".into(),
+            repo_slug: "api".into(),
+            branch: wt_branch.clone(),
+            base_branch: "main".into(),
+            merge_order: 1,
+            pr_number: Some(42),
+            pr_url: Some("https://example.test/pr/42".into()),
+            expected_head_sha: Some(base_sha.clone()),
+            remote_head_sha: Some(base_sha.clone()),
+            pre_push_remote_sha: None,
+            pending_push_head_sha: None,
+            parent_change_id: None,
+            branch_point_sha: Some(base_sha.clone()),
+            restack_state: RestackState::Conflict,
+            merge_commit_sha: None,
+            state: ChangePrState::Open,
+            cursor_json: "{}".into(),
+            updated_at_ms: 3000,
+        })
+        .unwrap();
+        let ctx_json = serde_json::to_string(&conflict_ctx).unwrap();
+        s.upsert_task_memory_entry(&TaskMemoryEntry {
+            id: format!("tm-cctx-{change_id}-repo-api"),
+            run_id: run_id.clone(),
+            change_id: Some(change_id.clone()),
+            scope_kind: TaskMemoryScopeKind::Change,
+            mem_key: "conflict/repo/repo-api".into(),
+            revision: 1,
+            content_sha256: sha256_hex(ctx_json.as_bytes()),
+            content: ctx_json,
+            updated_at_ms: 3000,
+        })
+        .unwrap();
+        s.upsert_stage_attempt(&conflict_att).unwrap();
+    }
+
+    // 1. `conflict_resolve` commits resolution #1 -> advances to `merge_verify`
+    fs::write(wt_path.join("resolved.txt"), "resolution v1\n").unwrap();
+    run_git(&wt_path, &["add", "resolved.txt"]);
+    run_git(&wt_path, &["commit", "-m", "conflict resolve v1"]);
+    let head_v1 = run_git(&wt_path, &["rev-parse", "HEAD"]);
+    mark_attempt_done(&env.store, &conflict_att.id, StageVerdict::Pass);
+    let mv1 = env
+        .engine
+        .advance_after_stage_completion(&env.store, &run_id, &conflict_att.id, None, None, None)
+        .await
+        .unwrap()
+        .launched_attempt
+        .unwrap();
+    assert_eq!(mv1.stage_id, "merge_verify");
+
+    // 2. `merge_verify` passes -> advances to canonical `test_review` (Goal-Backward Verification)
+    mark_attempt_done(&env.store, &mv1.id, StageVerdict::Pass);
+    let tr1 = env
+        .engine
+        .advance_after_stage_completion(&env.store, &run_id, &mv1.id, None, None, None)
+        .await
+        .unwrap()
+        .launched_attempt
+        .unwrap();
+    assert_eq!(tr1.stage_id, "test_review");
+
+    // 3. `test_review` finds an issue and backtracks to `implement`!
+    mark_attempt_done(&env.store, &tr1.id, StageVerdict::BacktrackImplement);
+    let imp_rev = env
+        .engine
+        .advance_after_stage_completion(&env.store, &run_id, &tr1.id, None, None, None)
+        .await
+        .unwrap()
+        .launched_attempt
+        .unwrap();
+    assert_eq!(imp_rev.stage_id, "implement");
+
+    // Launching revised `implement` MUST have invalidated prior verification!
+    {
+        let entries = env
+            .store
+            .lock()
+            .unwrap()
+            .list_task_memory_entries(&run_id, Some(&change_id))
+            .unwrap();
+        let ctx: ConflictRepoContext = serde_json::from_str(
+            &entries
+                .iter()
+                .find(|e| e.mem_key == "conflict/repo/repo-api")
+                .unwrap()
+                .content,
+        )
+        .unwrap();
+        assert!(!ctx.merge_verified && !ctx.verified);
+    }
+
+    // 4. Revised `implement` commits v2 -> MUST automatically re-route through `merge_verify`!
+    fs::write(wt_path.join("resolved.txt"), "resolution v2 (fixed)\n").unwrap();
+    run_git(&wt_path, &["add", "resolved.txt"]);
+    run_git(&wt_path, &["commit", "-m", "conflict resolve v2"]);
+    let head_v2 = run_git(&wt_path, &["rev-parse", "HEAD"]);
+    assert_ne!(head_v1, head_v2);
+    mark_attempt_done(&env.store, &imp_rev.id, StageVerdict::Pass);
+    let mv2 = env
+        .engine
+        .advance_after_stage_completion(&env.store, &run_id, &imp_rev.id, None, None, None)
+        .await
+        .unwrap()
+        .launched_attempt
+        .unwrap();
+    assert_eq!(
+        mv2.stage_id, "merge_verify",
+        "revised implement in conflict chain must re-route through merge_verify"
+    );
+
+    // 5. `merge_verify` passes -> `test_review` passes (sets ctx.verified = true) -> `uat_signoff` -> `push_pr`
+    mark_attempt_done(&env.store, &mv2.id, StageVerdict::Pass);
+    let tr2 = env
+        .engine
+        .advance_after_stage_completion(&env.store, &run_id, &mv2.id, None, None, None)
+        .await
+        .unwrap()
+        .launched_attempt
+        .unwrap();
+    assert_eq!(tr2.stage_id, "test_review");
+    mark_attempt_done(&env.store, &tr2.id, StageVerdict::Pass);
+    let uat_gate = env
+        .engine
+        .advance_after_stage_completion(&env.store, &run_id, &tr2.id, None, None, None)
+        .await
+        .unwrap()
+        .opened_gate
+        .unwrap();
+    let push_att = resolve_human_gate(&env, &run_id, &uat_gate.id, "approve")
+        .await
+        .launched_attempt
+        .unwrap();
+    assert_eq!(push_att.stage_id, "push_pr");
+
+    // 6. Push branch to origin & emit `pr-result.json` with `head_v2` -> conflict clears cleanly!
+    run_git(&wt_path, &["push", "-u", "origin", &wt_branch]);
+    let pr_result = serde_json::json!({
+        "prs": [{
+            "repo_id": "repo-api",
+            "pr_number": 42,
+            "pr_url": "https://example.test/pr/42",
+            "head_sha": head_v2,
+            "base_branch": "main",
+            "branch": wt_branch
+        }]
+    });
+    write_stage_artifact(
+        &env.work_root,
+        &push_att.id,
+        "pr-result.json",
+        &pr_result.to_string(),
+    );
+    mark_attempt_done(&env.store, &push_att.id, StageVerdict::Pass);
+    let wait_adv = env
+        .engine
+        .advance_after_stage_completion(&env.store, &run_id, &push_att.id, None, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        wait_adv.decision,
+        DagDecision::AdvanceStage { ref next_stage_id, .. } if next_stage_id == "pr_review_wait"
+    ));
+
+    // Assert conflict cleared and PR head matches the verified revised commit `head_v2`!
+    let s = env.store.lock().unwrap();
+    let pr = s
+        .list_change_repo_prs(Some(&change_id))
+        .unwrap()
+        .into_iter()
+        .find(|p| p.repo_id == "repo-api")
+        .unwrap();
+    assert_eq!(pr.restack_state, RestackState::Idle);
+    assert_eq!(pr.expected_head_sha.as_deref(), Some(head_v2.as_str()));
+    let remaining_ctx = s
+        .list_task_memory_entries(&run_id, Some(&change_id))
+        .unwrap()
+        .into_iter()
+        .any(|e| e.mem_key == "conflict/repo/repo-api");
+    assert!(
+        !remaining_ctx,
+        "conflict/repo/repo-api must be cleared after verified publication"
+    );
+
+    drop(s);
+    let _ = fs::remove_dir_all(&env.tmp);
+}

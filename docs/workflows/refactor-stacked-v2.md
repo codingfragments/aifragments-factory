@@ -87,5 +87,5 @@ factory run start \
   --project my-project \
   --workflow refactor-stacked-v2 \
   --title "Extract billing storage adapter into dedicated crate" \
-  --description "Split storage traits, migrate callers, and remove legacy adapter in stacked PRs."
+  --desc "Split storage traits, migrate callers, and remove legacy adapter in stacked PRs."
 ```

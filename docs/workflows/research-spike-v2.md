@@ -54,5 +54,5 @@ factory run start \
   --project my-project \
   --workflow research-spike-v2 \
   --title "Evaluate SQLite vs. DuckDB for telemetry rollups" \
-  --description "Benchmark read/write patterns and summarize trade-offs into an ADR."
+  --desc "Benchmark read/write patterns and summarize trade-offs into an ADR."
 ```

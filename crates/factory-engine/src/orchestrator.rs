@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use factory_domain::*;
 use factory_harness::HarnessAdapter;
 use factory_memory::{
-    DEFAULT_MEMORY_SLICE_MAX_CHARS, MemoryRepository, ScopeRef, TopologyConfig,
-    compile_memory_slice, sha256_hex,
+    DEFAULT_MEMORY_SLICE_MAX_CHARS, MemoryRepository, MemorySliceContextV2, ScopeRef,
+    TopologyConfig, compile_memory_slice, compile_memory_slice_v2, sha256_hex,
 };
 use factory_mux::MultiplexerAdapter;
 use factory_plugins::{PrMergeRequest, PrPollRequest, PrSensorPlugin};
@@ -901,13 +901,43 @@ impl FactoryEngine {
             .iter()
             .map(|wt| ScopeRef::new(&wt.repo_id, &wt.slug))
             .collect();
-        let mem_slice = compile_memory_slice(
-            &all_docs,
-            &ScopeRef::new(&project.id, &project.slug),
-            &repo_scopes,
-            &fts_hits,
-            DEFAULT_MEMORY_SLICE_MAX_CHARS,
-        );
+        let project_scope = ScopeRef::new(&project.id, &project.slug);
+        let mem_slice_markdown = if !is_legacy_v1_yaml(&run.workflow_yaml)
+            && let Ok(wf_v2) = parse_and_validate_workflow_v2(&run.workflow_yaml)
+            && let Ok(stage_spec) =
+                find_stage_v2(&wf_v2, &attempt.stage_id, attempt.change_id.is_some())
+            && let Some(mem_cfg) = stage_spec.memory.as_ref()
+            && !mem_cfg.read.is_empty()
+        {
+            let task_entries = with_store(store, |s| {
+                Ok(s.list_task_memory_entries(&run.id, attempt.change_id.as_deref())?)
+            })?;
+            let ctx = MemorySliceContextV2 {
+                run_id: run.id.clone(),
+                change_id: attempt.change_id.clone(),
+                project: project_scope,
+                repos: repo_scopes,
+                workflow_family: wf_v2.workflow_family.clone(),
+                persona_id: Some(persona.id.clone()),
+            };
+            compile_memory_slice_v2(
+                &all_docs,
+                &task_entries,
+                &ctx,
+                &mem_cfg.read,
+                wf_v2.memory_defaults.task_max_bytes,
+            )
+            .markdown
+        } else {
+            compile_memory_slice(
+                &all_docs,
+                &project_scope,
+                &repo_scopes,
+                &fts_hits,
+                DEFAULT_MEMORY_SLICE_MAX_CHARS,
+            )
+            .markdown
+        };
 
         let bundle_builder =
             BundleBuilder::new(self.work_root.clone(), self.local_registry_root.clone());
@@ -915,7 +945,7 @@ impl FactoryEngine {
             .build_and_publish(
                 self.transport.as_ref(),
                 persona,
-                &mem_slice.markdown,
+                &mem_slice_markdown,
                 &attempt.stage_id,
                 stage_prompt,
             )
@@ -1052,7 +1082,7 @@ impl FactoryEngine {
 
         let prepared = self
             .harness
-            .prepare_env(self.transport.as_ref(), &launch_cfg, &mem_slice.markdown)
+            .prepare_env(self.transport.as_ref(), &launch_cfg, &mem_slice_markdown)
             .await?;
         let spawn_spec =
             self.harness
@@ -1314,7 +1344,7 @@ impl FactoryEngine {
         })?;
 
         if let Some(persona) = first_persona_opt {
-            let prompt = build_v2_stage_prompt(&requirement, &first_stage.id, None);
+            let prompt = build_v2_stage_prompt(&requirement, &first_stage, None);
             let (finalized_attempt, bundle_hash) = self
                 .launch_stage_attempt(
                     store,
@@ -1635,7 +1665,7 @@ impl FactoryEngine {
                             }
                         }
                     }
-                    if let Ok(plan_stage) = find_stage_v2(&workflow, "plan", false) {
+                    if let Ok(plan_stage) = resolve_replan_stage_v2(&workflow) {
                         return self
                             .transition_to_v2_stage(
                                 store,
@@ -2445,7 +2475,7 @@ impl FactoryEngine {
 
                         let prompt = build_v2_stage_prompt(
                             &requirement,
-                            &next_stage.id,
+                            next_stage,
                             Some(&format!("human:{chosen_transition}")),
                         );
                         let (launched, _) = self
@@ -3284,7 +3314,7 @@ impl FactoryEngine {
                     // P1 #4 & P1 #7: Atomically consume `replan` control intent AND insert ONE
                     // `plan` attempt in ONE transaction (100% replay-idempotent, takeover-safe)!
                     if workflow.delivery.on_plan_invalidated == PlanInvalidationPolicy::AutoReplanV2
-                        && let Ok(plan_stage) = find_stage_v2(&workflow, "plan", false)
+                        && let Ok(plan_stage) = resolve_replan_stage_v2(&workflow)
                     {
                         let maybe_aid = with_store(store, |s| {
                             let prior = s.list_stage_attempts(Some(run_id))?;
@@ -3715,11 +3745,22 @@ impl FactoryEngine {
         let Some((project, requirement, run, attempt, persona)) = maybe_ctx else {
             return Ok(false);
         };
-        let prompt = build_v2_stage_prompt(
-            &requirement,
-            &attempt.stage_id,
-            attempt.transition_reason.as_deref(),
-        );
+        let prompt = if let Ok(wf_v2) = parse_and_validate_workflow_v2(&run.workflow_yaml)
+            && let Ok(stage_spec) =
+                find_stage_v2(&wf_v2, &attempt.stage_id, attempt.change_id.is_some())
+        {
+            build_v2_stage_prompt(
+                &requirement,
+                stage_spec,
+                attempt.transition_reason.as_deref(),
+            )
+        } else {
+            build_v2_stage_prompt_fallback(
+                &requirement,
+                &attempt.stage_id,
+                attempt.transition_reason.as_deref(),
+            )
+        };
         let _ = self
             .launch_stage_attempt(
                 store,
@@ -3816,7 +3857,7 @@ impl FactoryEngine {
                     )?;
                 }
 
-                let prompt = build_v2_stage_prompt(requirement, &next_stage.id, Some(reason));
+                let prompt = build_v2_stage_prompt(requirement, next_stage, Some(reason));
                 let (launched, _) = self
                     .launch_stage_attempt(
                         store,
@@ -5415,6 +5456,85 @@ impl FactoryEngine {
             ingested_draft_plan = Some((draft_id, yaml_str));
         }
 
+        // 1b. Ingest workflow-declared `stage.memory.write` task-memory handoff artifacts into
+        //     coordinator SQLite (`task_memory_entries`), scoped strictly to Initiative (`change_id: None`)
+        //     or the completing Change (`change_id: Some(cid)`).
+        if let Ok(stage_spec) = find_stage_v2(
+            workflow,
+            &completed_attempt.stage_id,
+            completed_attempt.change_id.is_some(),
+        ) && let Some(mem_cfg) = stage_spec.memory.as_ref()
+        {
+            for write_spec in &mem_cfg.write {
+                let normalized = write_spec.strip_prefix("task.").unwrap_or(write_spec);
+                let (scope_kind, key, file_opt, target_change_id) =
+                    if let Some(k) = normalized.strip_prefix("initiative.") {
+                        let f = workflow
+                            .task_memory
+                            .initiative
+                            .iter()
+                            .find(|d| d.key == k)
+                            .map(|d| d.file.as_str());
+                        (TaskMemoryScopeKind::Initiative, k, f, None)
+                    } else if let Some(k) = normalized.strip_prefix("change.") {
+                        if completed_attempt.change_id.is_none() {
+                            continue;
+                        }
+                        let f = workflow
+                            .task_memory
+                            .change
+                            .iter()
+                            .find(|d| d.key == k)
+                            .map(|d| d.file.as_str());
+                        (
+                            TaskMemoryScopeKind::Change,
+                            k,
+                            f,
+                            completed_attempt.change_id.clone(),
+                        )
+                    } else {
+                        continue;
+                    };
+                let Some(rel_file) = file_opt else {
+                    continue;
+                };
+                if !self
+                    .transport
+                    .path_exists(&artifacts_root.join(rel_file))
+                    .await
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                if let Ok(Some((bytes, _truncated))) = self
+                    .transport
+                    .read_bounded_contained_file(&artifacts_root, rel_file, 256 * 1024)
+                    .await
+                    && let Ok(content) = String::from_utf8(bytes)
+                {
+                    let content_sha256 = sha256_hex(content.as_bytes());
+                    let entry_id = match target_change_id.as_deref() {
+                        Some(cid) => format!("tm-{}-{cid}-{key}", run.id),
+                        None => format!("tm-{}-init-{key}", run.id),
+                    };
+                    with_store(store, |s| {
+                        s.upsert_task_memory_entry(&TaskMemoryEntry {
+                            id: entry_id,
+                            run_id: run.id.clone(),
+                            change_id: target_change_id,
+                            scope_kind,
+                            mem_key: key.to_string(),
+                            revision: 1,
+                            content,
+                            content_sha256,
+                            updated_at_ms: now_ms,
+                        })?;
+                        Ok(())
+                    })?;
+                }
+            }
+        }
+
         // 2. P1 #2: Restrict mutable `pr-result.json` ingestion strictly to PASSING publication
         //    stages (`push_pr` or a stage declaring `pr-result.json` in `outputs`) so non-publication
         //    stages (`conflict_resolve`, `implement`, `merge_verify`) or non-passing `push_pr`
@@ -6103,7 +6223,22 @@ fn workflow_has_pr_delivery(wf: &WorkflowSpecV2) -> bool {
         .any(|s| check_stage(s) || s.stages.iter().any(check_stage))
 }
 
-fn build_v2_stage_prompt(req: &Requirement, stage_id: &str, reason: Option<&str>) -> String {
+fn resolve_replan_stage_v2(workflow: &WorkflowSpecV2) -> EngineResult<&WorkflowStageSpecV2> {
+    let target_id = workflow
+        .stages
+        .iter()
+        .find(|s| s.kind == StageKind::ChangeLoop)
+        .and_then(|s| s.transitions.get("plan_invalidated"))
+        .map(String::as_str)
+        .unwrap_or("plan");
+    find_stage_v2(workflow, target_id, false)
+}
+
+fn build_v2_stage_prompt_fallback(
+    req: &Requirement,
+    stage_id: &str,
+    reason: Option<&str>,
+) -> String {
     match reason {
         Some(r) => format!(
             "Execute stage `{stage_id}` (transition: {r}) for requirement `{}`: {}\n\n{}",
@@ -6114,6 +6249,66 @@ fn build_v2_stage_prompt(req: &Requirement, stage_id: &str, reason: Option<&str>
             req.slug, req.title, req.description
         ),
     }
+}
+
+fn build_v2_stage_prompt(
+    req: &Requirement,
+    stage: &WorkflowStageSpecV2,
+    reason: Option<&str>,
+) -> String {
+    let stage_header = match stage
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+    {
+        Some(lbl) if lbl != stage.id => format!("`{}` ({lbl})", stage.id),
+        _ => format!("`{}`", stage.id),
+    };
+    let mut out = match reason {
+        Some(r) => format!(
+            "Execute stage {stage_header} (transition: {r}) for requirement `{}`: {}\n\n{}",
+            req.slug, req.title, req.description
+        ),
+        None => format!(
+            "Execute stage {stage_header} for requirement `{}`: {}\n\n{}",
+            req.slug, req.title, req.description
+        ),
+    };
+    if let Some(prompt) = stage
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        out.push_str("\n\n## Stage Instructions\n");
+        out.push_str(prompt);
+    }
+    if !stage.outputs.is_empty() {
+        out.push_str(
+            "\n\n## Expected Artifacts\nWrite under this stage's `artifacts/` directory: ",
+        );
+        out.push_str(
+            &stage
+                .outputs
+                .iter()
+                .map(|o| format!("`{o}`"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+    }
+    if !stage.interactive_tools.is_empty() {
+        out.push_str("\n\n## Interactive Tools\nEnabled human gate tools: ");
+        out.push_str(
+            &stage
+                .interactive_tools
+                .iter()
+                .map(|t| format!("`factory_{t}`"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+    }
+    out
 }
 
 fn load_run_context(

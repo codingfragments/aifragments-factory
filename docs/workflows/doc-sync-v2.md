@@ -58,5 +58,5 @@ factory run start \
   --project my-project \
   --workflow doc-sync-v2 \
   --title "Sync CLI reference docs with v0.2 flags" \
-  --description "Audit docs/quickstart.md and docs/manual.md against current CLI options."
+  --desc "Audit docs/quickstart.md and docs/manual.md against current CLI options."
 ```

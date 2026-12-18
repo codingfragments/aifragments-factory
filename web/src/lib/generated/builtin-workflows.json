@@ -2003,7 +2003,7 @@
         "execution": "dependency_dag",
         "stages": [
           {
-            "id": "execute_task",
+            "id": "implement",
             "label": "Execute Atomic Plan",
             "kind": "harness",
             "board_column": "implement",
@@ -2063,12 +2063,12 @@
             "execution": null,
             "stages": [],
             "transitions": {
-              "pass": "verify_goal",
+              "pass": "test_review",
               "plan_broken": "$replan"
             }
           },
           {
-            "id": "verify_goal",
+            "id": "test_review",
             "label": "Goal-Backward Verification",
             "kind": "harness",
             "board_column": "verify",
@@ -2122,7 +2122,7 @@
             "execution": null,
             "stages": [],
             "transitions": {
-              "backtrack_implement": "execute_task",
+              "backtrack_implement": "implement",
               "backtrack_plan": "$replan",
               "pass": "uat_signoff"
             }
@@ -2154,7 +2154,7 @@
             "stages": [],
             "transitions": {
               "approve": "push_pr",
-              "revise": "execute_task"
+              "revise": "implement"
             }
           },
           {
@@ -2211,12 +2211,12 @@
             "stages": [],
             "transitions": {
               "approved_and_green": "merge",
-              "changes_requested": "execute_task",
-              "ci_failed": "execute_task",
+              "changes_requested": "implement",
+              "ci_failed": "implement",
               "closed_without_merge": "$needs_intervention",
               "merged_externally": "$change_done",
               "restack_conflict": "conflict_resolve",
-              "review_comment": "execute_task"
+              "review_comment": "implement"
             }
           },
           {
@@ -2243,7 +2243,7 @@
             "execution": null,
             "stages": [],
             "transitions": {
-              "conflict": "conflict_resolve",
+              "conflict": "$needs_intervention",
               "pass": "$change_done"
             }
           },
@@ -2327,7 +2327,7 @@
             "stages": [],
             "transitions": {
               "fail": "conflict_resolve",
-              "pass": "verify_goal"
+              "pass": "test_review"
             }
           }
         ],
@@ -2682,12 +2682,12 @@
             "execution": null,
             "stages": [],
             "transitions": {
-              "pass": "implement_to_green",
+              "pass": "implement",
               "plan_broken": "$replan"
             }
           },
           {
-            "id": "implement_to_green",
+            "id": "implement",
             "label": "Green: Implement Without Gaming Tests",
             "kind": "harness",
             "board_column": "implement",
@@ -2747,12 +2747,12 @@
             "execution": null,
             "stages": [],
             "transitions": {
-              "pass": "spec_compliance_review",
+              "pass": "test_review",
               "plan_broken": "$replan"
             }
           },
           {
-            "id": "spec_compliance_review",
+            "id": "test_review",
             "label": "Review Stage 1: Spec Compliance",
             "kind": "harness",
             "board_column": "verify",
@@ -2801,7 +2801,7 @@
             "execution": null,
             "stages": [],
             "transitions": {
-              "backtrack_implement": "implement_to_green",
+              "backtrack_implement": "implement",
               "backtrack_plan": "$replan",
               "pass": "code_quality_review"
             }
@@ -2869,7 +2869,7 @@
             "execution": null,
             "stages": [],
             "transitions": {
-              "backtrack_implement": "implement_to_green",
+              "backtrack_implement": "implement",
               "backtrack_plan": "$replan",
               "pass": "pr_signoff"
             }
@@ -2902,7 +2902,7 @@
             "stages": [],
             "transitions": {
               "approve": "push_pr",
-              "revise": "implement_to_green"
+              "revise": "implement"
             }
           },
           {
@@ -2959,12 +2959,12 @@
             "stages": [],
             "transitions": {
               "approved_and_green": "merge",
-              "changes_requested": "implement_to_green",
-              "ci_failed": "implement_to_green",
+              "changes_requested": "implement",
+              "ci_failed": "implement",
               "closed_without_merge": "$needs_intervention",
               "merged_externally": "$change_done",
               "restack_conflict": "conflict_resolve",
-              "review_comment": "implement_to_green"
+              "review_comment": "implement"
             }
           },
           {
@@ -2991,7 +2991,7 @@
             "execution": null,
             "stages": [],
             "transitions": {
-              "conflict": "conflict_resolve",
+              "conflict": "$needs_intervention",
               "pass": "$change_done"
             }
           },
@@ -3056,7 +3056,7 @@
             "stages": [],
             "transitions": {
               "fail": "conflict_resolve",
-              "pass": "spec_compliance_review"
+              "pass": "test_review"
             }
           }
         ],
@@ -3361,7 +3361,7 @@
         "execution": "sequential",
         "stages": [
           {
-            "id": "implement_delta",
+            "id": "implement",
             "label": "Implement & Update In-Repo Specs",
             "kind": "harness",
             "board_column": "implement",
@@ -3421,12 +3421,12 @@
             "execution": null,
             "stages": [],
             "transitions": {
-              "pass": "verify_delta",
+              "pass": "test_review",
               "plan_broken": "$replan"
             }
           },
           {
-            "id": "verify_delta",
+            "id": "test_review",
             "label": "Verify Delta, Arch & Living Docs",
             "kind": "harness",
             "board_column": "verify",
@@ -3456,7 +3456,7 @@
             "execution": null,
             "stages": [],
             "transitions": {
-              "backtrack_implement": "implement_delta",
+              "backtrack_implement": "implement",
               "backtrack_plan": "$replan",
               "pass": "pr_signoff"
             }
@@ -3489,7 +3489,7 @@
             "stages": [],
             "transitions": {
               "approve": "push_pr",
-              "revise": "implement_delta"
+              "revise": "implement"
             }
           },
           {
@@ -3546,12 +3546,12 @@
             "stages": [],
             "transitions": {
               "approved_and_green": "merge",
-              "changes_requested": "implement_delta",
-              "ci_failed": "implement_delta",
+              "changes_requested": "implement",
+              "ci_failed": "implement",
               "closed_without_merge": "$needs_intervention",
               "merged_externally": "$change_done",
               "restack_conflict": "conflict_resolve",
-              "review_comment": "implement_delta"
+              "review_comment": "implement"
             }
           },
           {
@@ -3578,7 +3578,7 @@
             "execution": null,
             "stages": [],
             "transitions": {
-              "conflict": "conflict_resolve",
+              "conflict": "$needs_intervention",
               "pass": "$change_done"
             }
           },
@@ -3643,7 +3643,7 @@
             "stages": [],
             "transitions": {
               "fail": "conflict_resolve",
-              "pass": "verify_delta"
+              "pass": "test_review"
             }
           }
         ],
@@ -3818,11 +3818,11 @@
         "execution": null,
         "stages": [],
         "transitions": {
-          "pass": "plan_checklist"
+          "pass": "plan"
         }
       },
       {
-        "id": "plan_checklist",
+        "id": "plan",
         "label": "Plan Atomic Oracle Checklist",
         "kind": "harness",
         "board_column": "plan",
@@ -3902,7 +3902,7 @@
         "transitions": {
           "approve": "oracle_loop",
           "cancel": "$cancelled",
-          "revise": "plan_checklist"
+          "revise": "plan"
         }
       },
       {
@@ -3927,7 +3927,7 @@
         "execution": "dependency_dag",
         "stages": [
           {
-            "id": "iterate_task",
+            "id": "implement",
             "label": "Iterate Against Oracle",
             "kind": "harness",
             "board_column": "implement",
@@ -3977,12 +3977,12 @@
             "execution": null,
             "stages": [],
             "transitions": {
-              "pass": "verify_oracle",
+              "pass": "test_review",
               "plan_broken": "$replan"
             }
           },
           {
-            "id": "verify_oracle",
+            "id": "test_review",
             "label": "Run Deterministic Oracle",
             "kind": "harness",
             "board_column": "verify",
@@ -4028,7 +4028,7 @@
             "execution": null,
             "stages": [],
             "transitions": {
-              "backtrack_implement": "iterate_task",
+              "backtrack_implement": "implement",
               "backtrack_plan": "$replan",
               "pass": "push_pr"
             }
@@ -4087,12 +4087,12 @@
             "stages": [],
             "transitions": {
               "approved_and_green": "merge",
-              "changes_requested": "iterate_task",
-              "ci_failed": "iterate_task",
+              "changes_requested": "implement",
+              "ci_failed": "implement",
               "closed_without_merge": "$needs_intervention",
               "merged_externally": "$change_done",
               "restack_conflict": "conflict_resolve",
-              "review_comment": "iterate_task"
+              "review_comment": "implement"
             }
           },
           {
@@ -4119,7 +4119,7 @@
             "execution": null,
             "stages": [],
             "transitions": {
-              "conflict": "conflict_resolve",
+              "conflict": "$needs_intervention",
               "pass": "$change_done"
             }
           },
@@ -4184,13 +4184,13 @@
             "stages": [],
             "transitions": {
               "fail": "conflict_resolve",
-              "pass": "verify_oracle"
+              "pass": "test_review"
             }
           }
         ],
         "transitions": {
           "all_merged": "compound_docs",
-          "plan_invalidated": "plan_checklist"
+          "plan_invalidated": "plan"
         }
       },
       {
@@ -4635,7 +4635,7 @@
         "execution": "sequential",
         "stages": [
           {
-            "id": "dev_story",
+            "id": "implement",
             "label": "Dev: Implement Sharded Story",
             "kind": "harness",
             "board_column": "implement",
@@ -4695,12 +4695,12 @@
             "execution": null,
             "stages": [],
             "transitions": {
-              "pass": "qa_verify",
+              "pass": "test_review",
               "plan_broken": "$replan"
             }
           },
           {
-            "id": "qa_verify",
+            "id": "test_review",
             "label": "QA: Verify Story & Arch Gates",
             "kind": "harness",
             "board_column": "verify",
@@ -4763,7 +4763,7 @@
             "execution": null,
             "stages": [],
             "transitions": {
-              "backtrack_implement": "dev_story",
+              "backtrack_implement": "implement",
               "backtrack_plan": "$replan",
               "pass": "pr_signoff"
             }
@@ -4797,7 +4797,7 @@
             "stages": [],
             "transitions": {
               "approve": "push_pr",
-              "revise": "dev_story"
+              "revise": "implement"
             }
           },
           {
@@ -4854,12 +4854,12 @@
             "stages": [],
             "transitions": {
               "approved_and_green": "merge",
-              "changes_requested": "dev_story",
-              "ci_failed": "dev_story",
+              "changes_requested": "implement",
+              "ci_failed": "implement",
               "closed_without_merge": "$needs_intervention",
               "merged_externally": "$change_done",
               "restack_conflict": "conflict_resolve",
-              "review_comment": "dev_story"
+              "review_comment": "implement"
             }
           },
           {
@@ -4886,7 +4886,7 @@
             "execution": null,
             "stages": [],
             "transitions": {
-              "conflict": "conflict_resolve",
+              "conflict": "$needs_intervention",
               "pass": "$change_done"
             }
           },
@@ -4951,7 +4951,7 @@
             "stages": [],
             "transitions": {
               "fail": "conflict_resolve",
-              "pass": "qa_verify"
+              "pass": "test_review"
             }
           }
         ],

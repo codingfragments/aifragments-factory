@@ -38,7 +38,7 @@ flowchart LR
     PS -- approve --> Loop
 
     subgraph Loop["execute_waves (change_loop · dependency_dag · stacked)"]
-        Exec["execute_task\n(careful-implementer)"] --> Ver["verify_goal\n(test-verifier)"]
+        Exec["implement\n(Execute Atomic Plan · careful-implementer)"] --> Ver["test_review\n(Goal-Backward Verification · test-verifier)"]
         Ver -- backtrack_implement --> Exec
         Ver --> UAT{"uat_signoff\n(human)"}
         UAT -- revise --> Exec
@@ -50,7 +50,7 @@ flowchart LR
         MV -- pass --> Ver
         MV -- fail --> CR
         Wait -- "approved_and_green" --> Mrg["merge\n(release-operator, confirm)"]
-        Mrg -- conflict --> CR
+        Mrg -- conflict --> Int(["$needs_intervention"])
     end
 
     Loop -- all_merged --> Doc["compound_docs\n(docs-curator)"]
@@ -78,14 +78,14 @@ In `plan_waves`, `staff-architect` structures `plan.yaml` so independent Changes
 ### Inner Change Loop (`execute_waves`)
 | Stage ID | Kind | Column | Persona | Key Outputs / Checks | Transitions |
 |---|---|---|---|---|---|
-| `execute_task` | `harness` | `implement` | `careful-implementer` | `summary.md`, `in_repo_memory_editable: true` | `pass -> verify_goal`, `plan_broken -> $replan` |
-| `verify_goal` | `harness` | `verify` | `test-verifier` | `tests`, `cross-arch`, `living-docs`, `verification.md`, `test-report.json` | `pass -> uat_signoff`, `backtrack_implement -> execute_task`, `backtrack_plan -> $replan` |
-| `uat_signoff` | `human` | `pr_and_merge` | — | Reviews `summary.md`, `verification.md`, `test-report.json` | `approve -> push_pr`, `revise -> execute_task` |
+| `implement` *(Execute Atomic Plan)* | `harness` | `implement` | `careful-implementer` | `summary.md`, `in_repo_memory_editable: true` | `pass -> test_review`, `plan_broken -> $replan` |
+| `test_review` *(Goal-Backward Verification)* | `harness` | `verify` | `test-verifier` | `tests`, `cross-arch`, `living-docs`, `verification.md`, `test-report.json` | `pass -> uat_signoff`, `backtrack_implement -> implement`, `backtrack_plan -> $replan` |
+| `uat_signoff` | `human` | `pr_and_merge` | — | Reviews `summary.md`, `verification.md`, `test-report.json` | `approve -> push_pr`, `revise -> implement` |
 | `push_pr` | `harness` | `pr_and_merge` | `release-operator` | `pr-result.json` | `pass -> pr_review_wait` |
-| `pr_review_wait` | `wait` | `pr_and_merge` | — | `pr-sensor` (90 s) | `approved_and_green -> merge`, `merged_externally -> $change_done`, `restack_conflict -> conflict_resolve`, feedback -> `execute_task` |
-| `merge` | `harness` | `pr_and_merge` | `release-operator` | `require_human_confirm: true` | `pass -> $change_done`, `conflict -> conflict_resolve` |
+| `pr_review_wait` | `wait` | `pr_and_merge` | — | `pr-sensor` (90 s) | `approved_and_green -> merge`, `merged_externally -> $change_done`, `restack_conflict -> conflict_resolve`, feedback -> `implement` |
+| `merge` | `harness` | `pr_and_merge` | `release-operator` | `require_human_confirm: true` | `pass -> $change_done`, `conflict -> $needs_intervention` |
 | `conflict_resolve` | `harness` | `implement` | `careful-implementer` | `conflict-resolution.md` | `pass -> merge_verify` |
-| `merge_verify` | `harness` | `verify` | `merge-verifier` | `merge-verify.md` | `pass -> verify_goal`, `fail -> conflict_resolve` |
+| `merge_verify` | `harness` | `verify` | `merge-verifier` | `merge-verify.md` | `pass -> test_review`, `fail -> conflict_resolve` |
 
 ---
 
@@ -102,5 +102,5 @@ factory run start \
   --project my-project \
   --workflow gsd-waves-v2 \
   --title "Phase 2: Event webhooks & delivery dashboard" \
-  --description "Split schema, dispatcher, signing SDK, and dashboard into parallel waves."
+  --desc "Split schema, dispatcher, signing SDK, and dashboard into parallel waves."
 ```

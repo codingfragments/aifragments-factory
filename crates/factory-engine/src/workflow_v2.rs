@@ -722,7 +722,7 @@ stages:
       all_merged: compound_docs
       plan_invalidated: plan_waves
     stages:
-      - id: execute_task
+      - id: implement
         label: "Execute Atomic Plan"
         kind: harness
         board_column: implement
@@ -740,9 +740,9 @@ stages:
           in_repo_memory_editable: true
         outputs: [summary.md]
         transitions:
-          pass: verify_goal
+          pass: test_review
           plan_broken: $replan
-      - id: verify_goal
+      - id: test_review
         label: "Goal-Backward Verification"
         kind: harness
         board_column: verify
@@ -759,7 +759,7 @@ stages:
         outputs: [verification.md, test-report.json]
         transitions:
           pass: uat_signoff
-          backtrack_implement: execute_task
+          backtrack_implement: implement
           backtrack_plan: $replan
       - id: uat_signoff
         label: "UAT & PR Sign-Off"
@@ -770,7 +770,7 @@ stages:
         review_artifacts: [summary.md, verification.md, test-report.json]
         transitions:
           approve: push_pr
-          revise: execute_task
+          revise: implement
       - id: push_pr
         label: "Push & Open Wave PR"
         kind: harness
@@ -790,9 +790,9 @@ stages:
           poll_interval_secs: 90
           config: {}
         transitions:
-          review_comment: execute_task
-          changes_requested: execute_task
-          ci_failed: execute_task
+          review_comment: implement
+          changes_requested: implement
+          ci_failed: implement
           restack_conflict: conflict_resolve
           closed_without_merge: $needs_intervention
           approved_and_green: merge
@@ -807,7 +807,7 @@ stages:
         outputs: [merge-result.json]
         transitions:
           pass: $change_done
-          conflict: conflict_resolve
+          conflict: $needs_intervention
       - id: conflict_resolve
         label: "Resolve Restack Conflict"
         kind: harness
@@ -831,7 +831,7 @@ stages:
         artifact_inputs: [conflict-report.md, original.diff, parent-merge.diff, resolved.diff]
         outputs: [merge-verify.md]
         transitions:
-          pass: verify_goal
+          pass: test_review
           fail: conflict_resolve
   - id: compound_docs
     label: "Phase Summary & Compound Memory"
@@ -958,9 +958,9 @@ stages:
           write: [task.change.failing_tests]
         outputs: [failing-tests.md]
         transitions:
-          pass: implement_to_green
+          pass: implement
           plan_broken: $replan
-      - id: implement_to_green
+      - id: implement
         label: "Green: Implement Without Gaming Tests"
         kind: harness
         board_column: implement
@@ -978,9 +978,9 @@ stages:
           in_repo_memory_editable: true
         outputs: [impl-notes.md]
         transitions:
-          pass: spec_compliance_review
+          pass: test_review
           plan_broken: $replan
-      - id: spec_compliance_review
+      - id: test_review
         label: "Review Stage 1: Spec Compliance"
         kind: harness
         board_column: verify
@@ -996,7 +996,7 @@ stages:
         outputs: [spec-review.md, test-report.json]
         transitions:
           pass: code_quality_review
-          backtrack_implement: implement_to_green
+          backtrack_implement: implement
           backtrack_plan: $replan
       - id: code_quality_review
         label: "Review Stage 2: Adversarial Code Quality"
@@ -1016,7 +1016,7 @@ stages:
         outputs: [review.md, arch-check.json, docs-diff.md]
         transitions:
           pass: pr_signoff
-          backtrack_implement: implement_to_green
+          backtrack_implement: implement
           backtrack_plan: $replan
       - id: pr_signoff
         label: "Pre-PR Sign-Off"
@@ -1026,7 +1026,7 @@ stages:
         review_artifacts: [failing-tests.md, spec-review.md, review.md, docs-diff.md]
         transitions:
           approve: push_pr
-          revise: implement_to_green
+          revise: implement
       - id: push_pr
         label: "Push & Open PR"
         kind: harness
@@ -1046,9 +1046,9 @@ stages:
           poll_interval_secs: 90
           config: {}
         transitions:
-          review_comment: implement_to_green
-          changes_requested: implement_to_green
-          ci_failed: implement_to_green
+          review_comment: implement
+          changes_requested: implement
+          ci_failed: implement
           restack_conflict: conflict_resolve
           closed_without_merge: $needs_intervention
           approved_and_green: merge
@@ -1063,7 +1063,7 @@ stages:
         outputs: [merge-result.json]
         transitions:
           pass: $change_done
-          conflict: conflict_resolve
+          conflict: $needs_intervention
       - id: conflict_resolve
         label: "Resolve Rebase Conflict"
         kind: harness
@@ -1083,7 +1083,7 @@ stages:
         artifact_inputs: [conflict-report.md, original.diff, parent-merge.diff, resolved.diff]
         outputs: [merge-verify.md]
         transitions:
-          pass: spec_compliance_review
+          pass: test_review
           fail: conflict_resolve
   - id: compound_docs
     label: "Closing Docs & Compound Memory"
@@ -1194,7 +1194,7 @@ stages:
       all_merged: archive_spec_delta
       plan_invalidated: author_spec_delta
     stages:
-      - id: implement_delta
+      - id: implement
         label: "Implement & Update In-Repo Specs"
         kind: harness
         board_column: implement
@@ -1212,9 +1212,9 @@ stages:
           in_repo_memory_editable: true
         outputs: [impl-notes.md]
         transitions:
-          pass: verify_delta
+          pass: test_review
           plan_broken: $replan
-      - id: verify_delta
+      - id: test_review
         label: "Verify Delta, Arch & Living Docs"
         kind: harness
         board_column: verify
@@ -1225,7 +1225,7 @@ stages:
         outputs: [test-report.json, review.md, arch-check.json, docs-diff.md]
         transitions:
           pass: pr_signoff
-          backtrack_implement: implement_delta
+          backtrack_implement: implement
           backtrack_plan: $replan
       - id: pr_signoff
         label: "Pre-PR Sign-Off"
@@ -1235,7 +1235,7 @@ stages:
         review_artifacts: [spec-delta.md, review.md, engine-arch-check.json, docs-diff.md]
         transitions:
           approve: push_pr
-          revise: implement_delta
+          revise: implement
       - id: push_pr
         label: "Push & Open Delta PR"
         kind: harness
@@ -1255,9 +1255,9 @@ stages:
           poll_interval_secs: 90
           config: {}
         transitions:
-          review_comment: implement_delta
-          changes_requested: implement_delta
-          ci_failed: implement_delta
+          review_comment: implement
+          changes_requested: implement
+          ci_failed: implement
           restack_conflict: conflict_resolve
           closed_without_merge: $needs_intervention
           approved_and_green: merge
@@ -1272,7 +1272,7 @@ stages:
         outputs: [merge-result.json]
         transitions:
           pass: $change_done
-          conflict: conflict_resolve
+          conflict: $needs_intervention
       - id: conflict_resolve
         label: "Resolve Rebase Conflict"
         kind: harness
@@ -1292,7 +1292,7 @@ stages:
         artifact_inputs: [conflict-report.md, original.diff, parent-merge.diff, resolved.diff]
         outputs: [merge-verify.md]
         transitions:
-          pass: verify_delta
+          pass: test_review
           fail: conflict_resolve
   - id: archive_spec_delta
     label: "Archive Delta & Compound Memory"
@@ -1359,8 +1359,8 @@ stages:
       write: [task.initiative.scope]
     outputs: [scope.md]
     transitions:
-      pass: plan_checklist
-  - id: plan_checklist
+      pass: plan
+  - id: plan
     label: "Plan Atomic Oracle Checklist"
     kind: harness
     board_column: plan
@@ -1386,7 +1386,7 @@ stages:
     allow_plan_edit: true
     transitions:
       approve: oracle_loop
-      revise: plan_checklist
+      revise: plan
       cancel: $cancelled
   - id: oracle_loop
     label: "Autonomous Oracle Loop"
@@ -1396,9 +1396,9 @@ stages:
     execution: dependency_dag
     transitions:
       all_merged: compound_docs
-      plan_invalidated: plan_checklist
+      plan_invalidated: plan
     stages:
-      - id: iterate_task
+      - id: implement
         label: "Iterate Against Oracle"
         kind: harness
         board_column: implement
@@ -1414,9 +1414,9 @@ stages:
           in_repo_memory_editable: true
         outputs: [oracle-notes.md]
         transitions:
-          pass: verify_oracle
+          pass: test_review
           plan_broken: $replan
-      - id: verify_oracle
+      - id: test_review
         label: "Run Deterministic Oracle"
         kind: harness
         board_column: verify
@@ -1432,7 +1432,7 @@ stages:
         outputs: [test-report.json]
         transitions:
           pass: push_pr
-          backtrack_implement: iterate_task
+          backtrack_implement: implement
           backtrack_plan: $replan
       - id: push_pr
         label: "Push Verified PR"
@@ -1453,9 +1453,9 @@ stages:
           poll_interval_secs: 90
           config: {}
         transitions:
-          review_comment: iterate_task
-          changes_requested: iterate_task
-          ci_failed: iterate_task
+          review_comment: implement
+          changes_requested: implement
+          ci_failed: implement
           restack_conflict: conflict_resolve
           closed_without_merge: $needs_intervention
           approved_and_green: merge
@@ -1470,7 +1470,7 @@ stages:
         outputs: [merge-result.json]
         transitions:
           pass: $change_done
-          conflict: conflict_resolve
+          conflict: $needs_intervention
       - id: conflict_resolve
         label: "Resolve Rebase Conflict"
         kind: harness
@@ -1490,7 +1490,7 @@ stages:
         artifact_inputs: [conflict-report.md, original.diff, parent-merge.diff, resolved.diff]
         outputs: [merge-verify.md]
         transitions:
-          pass: verify_oracle
+          pass: test_review
           fail: conflict_resolve
   - id: compound_docs
     label: "Batch Summary & Compound Memory"
@@ -1650,7 +1650,7 @@ stages:
       all_merged: retro_docs
       plan_invalidated: shard_stories
     stages:
-      - id: dev_story
+      - id: implement
         label: "Dev: Implement Sharded Story"
         kind: harness
         board_column: implement
@@ -1668,9 +1668,9 @@ stages:
           in_repo_memory_editable: true
         outputs: [dev-notes.md]
         transitions:
-          pass: qa_verify
+          pass: test_review
           plan_broken: $replan
-      - id: qa_verify
+      - id: test_review
         label: "QA: Verify Story & Arch Gates"
         kind: harness
         board_column: verify
@@ -1688,7 +1688,7 @@ stages:
         outputs: [qa-report.md, test-report.json, review.md, arch-check.json, docs-diff.md]
         transitions:
           pass: pr_signoff
-          backtrack_implement: dev_story
+          backtrack_implement: implement
           backtrack_plan: $replan
       - id: pr_signoff
         label: "Pre-PR Story Sign-Off"
@@ -1698,7 +1698,7 @@ stages:
         review_artifacts: [dev-notes.md, qa-report.md, review.md, engine-arch-check.json, docs-diff.md]
         transitions:
           approve: push_pr
-          revise: dev_story
+          revise: implement
       - id: push_pr
         label: "Push & Open Story PR"
         kind: harness
@@ -1718,9 +1718,9 @@ stages:
           poll_interval_secs: 90
           config: {}
         transitions:
-          review_comment: dev_story
-          changes_requested: dev_story
-          ci_failed: dev_story
+          review_comment: implement
+          changes_requested: implement
+          ci_failed: implement
           restack_conflict: conflict_resolve
           closed_without_merge: $needs_intervention
           approved_and_green: merge
@@ -1735,7 +1735,7 @@ stages:
         outputs: [merge-result.json]
         transitions:
           pass: $change_done
-          conflict: conflict_resolve
+          conflict: $needs_intervention
       - id: conflict_resolve
         label: "Resolve Rebase Conflict"
         kind: harness
@@ -1755,7 +1755,7 @@ stages:
         artifact_inputs: [conflict-report.md, original.diff, parent-merge.diff, resolved.diff]
         outputs: [merge-verify.md]
         transitions:
-          pass: qa_verify
+          pass: test_review
           fail: conflict_resolve
   - id: retro_docs
     label: "Retrospective Docs & Compound Memory"

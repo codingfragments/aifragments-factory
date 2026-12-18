@@ -179,13 +179,34 @@ fn workflow_v2_catalog_validation_kahn_cycles_and_v1_adapter() {
         .find(|s| s.kind == StageKind::ChangeLoop)
         .unwrap();
     assert!(sp_loop.stages.iter().any(|s| s.id == "write_failing_tests"));
-    assert!(
-        sp_loop
+    assert!(sp_loop.stages.iter().any(|s| s.id == "implement"));
+    assert!(sp_loop.stages.iter().any(|s| s.id == "test_review"));
+    assert!(sp_loop.stages.iter().any(|s| s.id == "code_quality_review"));
+
+    // Every new methodology workflow uses canonical `implement`/`test_review` inside its change_loop
+    // and routes ordinary merge conflicts safely to `$needs_intervention`.
+    for wf_id in [
+        "gsd-waves-v2",
+        "superpowers-tdd-v2",
+        "openspec-brownfield-v2",
+        "ralph-oracle-v2",
+        "bmad-agile-v2",
+    ] {
+        let wf = catalog.iter().find(|w| w.id == wf_id).unwrap();
+        let cl = wf
             .stages
             .iter()
-            .any(|s| s.id == "spec_compliance_review")
-    );
-    assert!(sp_loop.stages.iter().any(|s| s.id == "code_quality_review"));
+            .find(|s| s.kind == StageKind::ChangeLoop)
+            .unwrap();
+        assert!(cl.stages.iter().any(|s| s.id == "implement"), "{wf_id}");
+        assert!(cl.stages.iter().any(|s| s.id == "test_review"), "{wf_id}");
+        let merge_stage = cl.stages.iter().find(|s| s.id == "merge").unwrap();
+        assert_eq!(
+            merge_stage.transitions.get("conflict").map(String::as_str),
+            Some("$needs_intervention"),
+            "{wf_id} merge conflict must route to $needs_intervention"
+        );
+    }
 
     let os = catalog
         .iter()

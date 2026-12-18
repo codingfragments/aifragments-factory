@@ -134,7 +134,7 @@ Institutional knowledge is organized along **three orthogonal axes (six dimensio
 | **Working (THIS)** | **Task** | Workflow-configured scratchpads (`initiative` & `change`) | Coordinator-local SQLite (`task_memory_entries`) | Ephemeral per Run/Change; promoted explicitly |
 
 - **Live FTS5 Search vs. Task Storage:** SQLite FTS5 (`memory_docs` / `memory_fts`) indexes the **5 durable Git-backed dimensions** plus configured `in_repo_memory_paths` (read from each repo's `default_branch`). Ephemeral Task entries persist separately in `task_memory_entries`.
-- **Stage Bundle Compiler Status:** Live stage-bundle construction currently calls `compile_memory_slice` (Global, Project, Repository); `compile_memory_slice_v2` (all 6 dimensions + per-scope `task_max_bytes` budgets) is implemented in `factory-memory` and tracked for live bundle wiring.
+- **Stage Bundle Compiler Status:** Live Workflow v2 stage launches declaring `stage.memory.read` compile all 6 orthogonal dimensions via `compile_memory_slice_v2` (including Change-isolated `task_memory_entries` ingested from `stage.memory.write` outputs and per-scope `task_max_bytes` budgets); legacy v1 runs and v2 stages without `memory.read` rules continue using `compile_memory_slice` (Global, Project, Repository).
 - **Crash-Safe Awareness Feed (`auto_with_awareness`):** Tier-3 promotions commit atomically to the Factory Memory Git Repo via a crash-recoverable journal (`memory_awareness_events`) and surface in `/hub?tab=memory` and `factory memory awareness` with 1-click **Acknowledge** and **Revert** (returning `revert_conflict` safely without clobbering if the block was modified).
 
 ---

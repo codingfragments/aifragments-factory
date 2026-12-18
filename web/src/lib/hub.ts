@@ -1,4 +1,5 @@
 import type {
+	ChangeExecutionMode,
 	McpServerSpec,
 	MemoryAwarenessEvent,
 	MemoryDoc,
@@ -263,7 +264,7 @@ export interface WorkflowStageSummary {
 	changeLoopCount: number;
 	humanGateCount: number;
 	waitSensorCount: number;
-	changeExecutionMode: 'sequential' | 'dependency_dag' | null;
+	changeExecutionMode: ChangeExecutionMode | null;
 }
 
 export interface WorkflowDisplayMeta {
@@ -292,7 +293,7 @@ export function summarizeWorkflowStages(spec: WorkflowSpecV2): WorkflowStageSumm
 	let changeLoopCount = 0;
 	let humanGateCount = 0;
 	let waitSensorCount = 0;
-	let changeExecutionMode: 'sequential' | 'dependency_dag' | null = null;
+	let changeExecutionMode: ChangeExecutionMode | null = null;
 
 	const countStage = (stage: WorkflowStageSpecV2, insideLoop: boolean) => {
 		if (insideLoop) changeLoopCount += 1;

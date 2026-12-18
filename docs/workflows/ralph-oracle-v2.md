@@ -30,13 +30,13 @@ Ralph-Wiggum-style autonomous iteration playbook built for verifiable batch work
 
 ```mermaid
 flowchart LR
-    Scope["discover_scope\n(staff-explorer)"] --> Plan["plan_checklist\n(staff-architect -> plan.yaml)"]
+    Scope["discover_scope\n(staff-explorer)"] --> Plan["plan\n(Plan Atomic Oracle Checklist · staff-architect)"]
     Plan --> PS{"plan_signoff\n(human, allow_plan_edit)"}
     PS -- revise --> Plan
     PS -- approve --> Loop
 
     subgraph Loop["oracle_loop (change_loop · dependency_dag · 0 inner human gates)"]
-        Iter["iterate_task\n(careful-implementer, max_retries: 6)"] --> Oracle["verify_oracle\n(test-verifier, max_retries: 6)"]
+        Iter["implement\n(Iterate Against Oracle · careful-implementer, max_retries: 6)"] --> Oracle["test_review\n(Run Deterministic Oracle · test-verifier, max_retries: 6)"]
         Oracle -- backtrack_implement --> Iter
         Oracle -- pass --> Push["push_pr\n(release-operator)"]
         Push --> Wait["pr_review_wait\n(wait · pr-sensor)"]
@@ -46,7 +46,7 @@ flowchart LR
         MV -- pass --> Oracle
         MV -- fail --> CR
         Wait -- "approved_and_green" --> Mrg["merge\n(release-operator, confirm)"]
-        Mrg -- conflict --> CR
+        Mrg -- conflict --> Int(["$needs_intervention"])
     end
 
     Loop -- all_merged --> Doc["compound_docs\n(docs-curator)"]
@@ -68,22 +68,22 @@ Because `ralph-oracle-v2` removes inner pre-PR human gates to maximize hands-off
 ### Outer Stages
 | Stage ID | Kind | Column | Persona | Key Outputs | Transitions |
 |---|---|---|---|---|---|
-| `discover_scope` | `harness` | `discover` | `staff-explorer` | `scope.md` (targets + oracle commands) | `pass -> plan_checklist` |
-| `plan_checklist` | `harness` | `plan` | `staff-architect` | `plan.md`, `plan.yaml` | `pass -> plan_signoff` |
-| `plan_signoff` | `human` | `plan` | — | Reviews `scope.md`, `plan.md`, `plan.yaml` (`allow_plan_edit: true`) | `approve -> oracle_loop`, `revise -> plan_checklist`, `cancel -> $cancelled` |
-| `oracle_loop` | `change_loop` | `implement` | — | `source: plan.yaml#changes`, **`dependency_dag`** | `all_merged -> compound_docs`, `plan_invalidated -> plan_checklist` |
+| `discover_scope` | `harness` | `discover` | `staff-explorer` | `scope.md` (targets + oracle commands) | `pass -> plan` |
+| `plan` *(Plan Atomic Oracle Checklist)* | `harness` | `plan` | `staff-architect` | `plan.md`, `plan.yaml` | `pass -> plan_signoff` |
+| `plan_signoff` | `human` | `plan` | — | Reviews `scope.md`, `plan.md`, `plan.yaml` (`allow_plan_edit: true`) | `approve -> oracle_loop`, `revise -> plan`, `cancel -> $cancelled` |
+| `oracle_loop` | `change_loop` | `implement` | — | `source: plan.yaml#changes`, **`dependency_dag`** | `all_merged -> compound_docs`, `plan_invalidated -> plan` |
 | `compound_docs` | `harness` | `done` | `docs-curator` | `docs-summary.md`, `memory-proposals.json` | `pass -> $completed` |
 
 ### Inner Change Loop (`oracle_loop`)
 | Stage ID | Kind | Column | Persona | Key Outputs / Checks | Transitions |
 |---|---|---|---|---|---|
-| `iterate_task` | `harness` | `implement` | `careful-implementer` | `oracle-notes.md`, `max_retries: 6`, `in_repo_memory_editable: true` | `pass -> verify_oracle`, `plan_broken -> $replan` |
-| `verify_oracle` | `harness` | `verify` | `test-verifier` | `tests`, `test-report.json`, `max_retries: 6` | `pass -> push_pr`, `backtrack_implement -> iterate_task`, `backtrack_plan -> $replan` |
+| `implement` *(Iterate Against Oracle)* | `harness` | `implement` | `careful-implementer` | `oracle-notes.md`, `max_retries: 6`, `in_repo_memory_editable: true` | `pass -> test_review`, `plan_broken -> $replan` |
+| `test_review` *(Run Deterministic Oracle)* | `harness` | `verify` | `test-verifier` | `tests`, `test-report.json`, `max_retries: 6` | `pass -> push_pr`, `backtrack_implement -> implement`, `backtrack_plan -> $replan` |
 | `push_pr` | `harness` | `pr_and_merge` | `release-operator` | `pr-result.json` | `pass -> pr_review_wait` |
-| `pr_review_wait` | `wait` | `pr_and_merge` | — | `pr-sensor` (90 s) | `approved_and_green -> merge`, `merged_externally -> $change_done`, `restack_conflict -> conflict_resolve`, feedback -> `iterate_task` |
-| `merge` | `harness` | `pr_and_merge` | `release-operator` | `require_human_confirm: true` | `pass -> $change_done`, `conflict -> conflict_resolve` |
+| `pr_review_wait` | `wait` | `pr_and_merge` | — | `pr-sensor` (90 s) | `approved_and_green -> merge`, `merged_externally -> $change_done`, `restack_conflict -> conflict_resolve`, feedback -> `implement` |
+| `merge` | `harness` | `pr_and_merge` | `release-operator` | `require_human_confirm: true` | `pass -> $change_done`, `conflict -> $needs_intervention` |
 | `conflict_resolve` | `harness` | `implement` | `careful-implementer` | `conflict-resolution.md` | `pass -> merge_verify` |
-| `merge_verify` | `harness` | `verify` | `merge-verifier` | `merge-verify.md` | `pass -> verify_oracle`, `fail -> conflict_resolve` |
+| `merge_verify` | `harness` | `verify` | `merge-verifier` | `merge-verify.md` | `pass -> test_review`, `fail -> conflict_resolve` |
 
 ---
 
@@ -93,5 +93,5 @@ factory run start \
   --project my-project \
   --workflow ralph-oracle-v2 \
   --title "Migrate all Svelte stores to runes and pass strict svelte-check" \
-  --description "Split packages into atomic Changes; oracle is pnpm check && pnpm test && pnpm build."
+  --desc "Split packages into atomic Changes; oracle is pnpm check && pnpm test && pnpm build."
 ```

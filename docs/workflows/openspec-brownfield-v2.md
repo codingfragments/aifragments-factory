@@ -36,7 +36,7 @@ flowchart LR
     DS -- approve --> Loop
 
     subgraph Loop["apply_delta (change_loop · sequential)"]
-        Imp["implement_delta\n(careful-implementer · in-repo specs)"] --> Ver["verify_delta\n(adversarial-reviewer)"]
+        Imp["implement\n(Implement & Update In-Repo Specs · careful-implementer)"] --> Ver["test_review\n(Verify Delta, Arch & Living Docs · adversarial-reviewer)"]
         Ver -- backtrack_implement --> Imp
         Ver --> Sign{"pr_signoff\n(human)"}
         Sign -- revise --> Imp
@@ -48,7 +48,7 @@ flowchart LR
         MV -- pass --> Ver
         MV -- fail --> CR
         Wait -- "approved_and_green" --> Mrg["merge\n(release-operator, confirm)"]
-        Mrg -- conflict --> CR
+        Mrg -- conflict --> Int(["$needs_intervention"])
     end
 
     Loop -- all_merged --> Arch["archive_spec_delta\n(docs-curator -> memory archive)"]
@@ -70,14 +70,14 @@ flowchart LR
 ### Inner Change Loop (`apply_delta`)
 | Stage ID | Kind | Column | Persona | Key Outputs / Checks | Transitions |
 |---|---|---|---|---|---|
-| `implement_delta` | `harness` | `implement` | `careful-implementer` | `impl-notes.md`, `in_repo_memory_editable: true` | `pass -> verify_delta`, `plan_broken -> $replan` |
-| `verify_delta` | `harness` | `verify` | `adversarial-reviewer` | `tests`, `cross-arch`, `living-docs`, `review.md`, `arch-check.json`, `docs-diff.md` | `pass -> pr_signoff`, `backtrack_implement -> implement_delta`, `backtrack_plan -> $replan` |
-| `pr_signoff` | `human` | `pr_and_merge` | — | Reviews `spec-delta.md`, `review.md`, `engine-arch-check.json`, `docs-diff.md` | `approve -> push_pr`, `revise -> implement_delta` |
+| `implement` *(Implement & Update In-Repo Specs)* | `harness` | `implement` | `careful-implementer` | `impl-notes.md`, `in_repo_memory_editable: true` | `pass -> test_review`, `plan_broken -> $replan` |
+| `test_review` *(Verify Delta, Arch & Living Docs)* | `harness` | `verify` | `adversarial-reviewer` | `tests`, `cross-arch`, `living-docs`, `review.md`, `arch-check.json`, `docs-diff.md` | `pass -> pr_signoff`, `backtrack_implement -> implement`, `backtrack_plan -> $replan` |
+| `pr_signoff` | `human` | `pr_and_merge` | — | Reviews `spec-delta.md`, `review.md`, `engine-arch-check.json`, `docs-diff.md` | `approve -> push_pr`, `revise -> implement` |
 | `push_pr` | `harness` | `pr_and_merge` | `release-operator` | `pr-result.json` | `pass -> pr_review_wait` |
-| `pr_review_wait` | `wait` | `pr_and_merge` | — | `pr-sensor` (90 s) | `approved_and_green -> merge`, `merged_externally -> $change_done`, `restack_conflict -> conflict_resolve`, feedback -> `implement_delta` |
-| `merge` | `harness` | `pr_and_merge` | `release-operator` | `require_human_confirm: true` | `pass -> $change_done`, `conflict -> conflict_resolve` |
+| `pr_review_wait` | `wait` | `pr_and_merge` | — | `pr-sensor` (90 s) | `approved_and_green -> merge`, `merged_externally -> $change_done`, `restack_conflict -> conflict_resolve`, feedback -> `implement` |
+| `merge` | `harness` | `pr_and_merge` | `release-operator` | `require_human_confirm: true` | `pass -> $change_done`, `conflict -> $needs_intervention` |
 | `conflict_resolve` | `harness` | `implement` | `careful-implementer` | `conflict-resolution.md` | `pass -> merge_verify` |
-| `merge_verify` | `harness` | `verify` | `merge-verifier` | `merge-verify.md` | `pass -> verify_delta`, `fail -> conflict_resolve` |
+| `merge_verify` | `harness` | `verify` | `merge-verifier` | `merge-verify.md` | `pass -> test_review`, `fail -> conflict_resolve` |
 
 ---
 
@@ -94,5 +94,5 @@ factory run start \
   --project my-project \
   --workflow openspec-brownfield-v2 \
   --title "Add soft-delete support to billing invoices" \
-  --description "Preserve existing v1 API responses while introducing archived_at filtering and updating living API specs."
+  --desc "Preserve existing v1 API responses while introducing archived_at filtering and updating living API specs."
 ```

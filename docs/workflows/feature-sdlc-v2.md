@@ -99,5 +99,5 @@ factory run start \
   --project my-project \
   --workflow feature-sdlc-v2 \
   --title "Add idempotency keys across API and SDK" \
-  --description "Support Idempotency-Key header end-to-end with replay-safe storage."
+  --desc "Support Idempotency-Key header end-to-end with replay-safe storage."
 ```

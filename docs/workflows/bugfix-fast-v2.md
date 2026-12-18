@@ -68,5 +68,5 @@ factory run start \
   --project my-project \
   --workflow bugfix-fast-v2 \
   --title "Fix panic on empty pagination cursor" \
-  --description "Reproduce 500 on GET /items?cursor= and add regression test."
+  --desc "Reproduce 500 on GET /items?cursor= and add regression test."
 ```

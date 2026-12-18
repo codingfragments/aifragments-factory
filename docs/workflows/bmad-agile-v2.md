@@ -45,7 +45,7 @@ flowchart LR
     BackG -- approve --> Loop
 
     subgraph Loop["execute_stories (change_loop · sequential)"]
-        Dev["dev_story\n(Dev · careful-implementer)"] --> QA["qa_verify\n(QA · adversarial-reviewer)"]
+        Dev["implement\n(Dev: Implement Sharded Story · careful-implementer)"] --> QA["test_review\n(QA: Verify Story & Arch Gates · adversarial-reviewer)"]
         QA -- backtrack_implement --> Dev
         QA --> Sign{"pr_signoff\n(human)"}
         Sign -- revise --> Dev
@@ -57,7 +57,7 @@ flowchart LR
         MV -- pass --> QA
         MV -- fail --> CR
         Wait -- "approved_and_green" --> Mrg["merge\n(release-operator, confirm)"]
-        Mrg -- conflict --> CR
+        Mrg -- conflict --> Int(["$needs_intervention"])
     end
 
     Loop -- all_merged --> Retro["retro_docs\n(docs-curator)"]
@@ -82,14 +82,14 @@ flowchart LR
 ### Inner Change Loop (`execute_stories`)
 | Stage ID | Kind | Column | Persona | Key Outputs / Checks | Transitions |
 |---|---|---|---|---|---|
-| `dev_story` | `harness` | `implement` | `careful-implementer` | `dev-notes.md`, `in_repo_memory_editable: true` | `pass -> qa_verify`, `plan_broken -> $replan` |
-| `qa_verify` | `harness` | `verify` | `adversarial-reviewer` | `tests`, `cross-arch`, `living-docs`, `qa-report.md`, `review.md` | `pass -> pr_signoff`, `backtrack_implement -> dev_story`, `backtrack_plan -> $replan` |
-| `pr_signoff` | `human` | `pr_and_merge` | — | Reviews `dev-notes.md`, `qa-report.md`, `review.md`, `engine-arch-check.json`, `docs-diff.md` | `approve -> push_pr`, `revise -> dev_story` |
+| `implement` *(Dev: Implement Sharded Story)* | `harness` | `implement` | `careful-implementer` | `dev-notes.md`, `in_repo_memory_editable: true` | `pass -> test_review`, `plan_broken -> $replan` |
+| `test_review` *(QA: Verify Story & Arch Gates)* | `harness` | `verify` | `adversarial-reviewer` | `tests`, `cross-arch`, `living-docs`, `qa-report.md`, `review.md` | `pass -> pr_signoff`, `backtrack_implement -> implement`, `backtrack_plan -> $replan` |
+| `pr_signoff` | `human` | `pr_and_merge` | — | Reviews `dev-notes.md`, `qa-report.md`, `review.md`, `engine-arch-check.json`, `docs-diff.md` | `approve -> push_pr`, `revise -> implement` |
 | `push_pr` | `harness` | `pr_and_merge` | `release-operator` | `pr-result.json` | `pass -> pr_review_wait` |
-| `pr_review_wait` | `wait` | `pr_and_merge` | — | `pr-sensor` (90 s) | `approved_and_green -> merge`, `merged_externally -> $change_done`, `restack_conflict -> conflict_resolve`, feedback -> `dev_story` |
-| `merge` | `harness` | `pr_and_merge` | `release-operator` | `require_human_confirm: true` | `pass -> $change_done`, `conflict -> conflict_resolve` |
+| `pr_review_wait` | `wait` | `pr_and_merge` | — | `pr-sensor` (90 s) | `approved_and_green -> merge`, `merged_externally -> $change_done`, `restack_conflict -> conflict_resolve`, feedback -> `implement` |
+| `merge` | `harness` | `pr_and_merge` | `release-operator` | `require_human_confirm: true` | `pass -> $change_done`, `conflict -> $needs_intervention` |
 | `conflict_resolve` | `harness` | `implement` | `careful-implementer` | `conflict-resolution.md` | `pass -> merge_verify` |
-| `merge_verify` | `harness` | `verify` | `merge-verifier` | `merge-verify.md` | `pass -> qa_verify`, `fail -> conflict_resolve` |
+| `merge_verify` | `harness` | `verify` | `merge-verifier` | `merge-verify.md` | `pass -> test_review`, `fail -> conflict_resolve` |
 
 ---
 
@@ -106,5 +106,5 @@ factory run start \
   --project my-project \
   --workflow bmad-agile-v2 \
   --title "Multi-tenant organization workspaces & role permissions" \
-  --description "Define full PRD, system architecture, and sharded stories for tenant isolation across API and Web."
+  --desc "Define full PRD, system architecture, and sharded stories for tenant isolation across API and Web."
 ```
