@@ -861,6 +861,19 @@ fn glob_overlap_symmetric_multi_wildcard_and_dilworth_dag_width() {
         ".github",
         ".github/workflows/ci.yml"
     ));
+    // P1 (Pass 15): Recursive `**` glob matching zero segments with dotted/hidden directory ancestors!
+    assert!(factory_engine::glob_patterns_may_overlap(
+        "src/v1.0",
+        "src/**/v1.0/migrations/001.sql"
+    ));
+    assert!(factory_engine::glob_patterns_may_overlap(
+        "src/**/v1.0/migrations/001.sql",
+        "src/v1.0"
+    ));
+    assert!(factory_engine::glob_patterns_may_overlap(
+        ".github",
+        "**/.github/workflows/ci.yml"
+    ));
     assert!(!factory_engine::glob_patterns_may_overlap(
         "src/v1.0",
         "src/v1.00/migrations/001.sql"
@@ -869,6 +882,35 @@ fn glob_overlap_symmetric_multi_wildcard_and_dilworth_dag_width() {
         "src/foo.rs",
         "src/**/*.sql"
     ));
+    let dotted_recursive_yaml = r#"plan_version: 1
+summary: Recursive dotted dir migration overlap
+changes:
+  - id: r1
+    title: V1 dir edit
+    target_repos: [api]
+    touched_paths: ["api:src/v1.0"]
+  - id: r2
+    title: Recursive V1 migration
+    target_repos: [api]
+    touched_paths: ["api:src/**/v1.0/migrations/001.sql"]
+"#;
+    let dotted_rec_spec = parse_and_validate_plan_yaml(dotted_recursive_yaml).unwrap();
+    let dotted_rec_report = analyze_plan_concurrency(
+        &dotted_rec_spec,
+        &sample_repos(),
+        None,
+        None,
+        ChangeExecutionMode::DependencyDag,
+    );
+    assert!(
+        dotted_rec_report
+            .findings
+            .iter()
+            .any(|f| f.severity == ConcurrencyFindingSeverity::Blocker
+                && f.kind == ConcurrencyFindingKind::SameRepoPathOverlap),
+        "expected Blocker finding for recursive dotted directory ancestor overlapping migration, got: {:?}",
+        dotted_rec_report.findings
+    );
     let dotted_yaml = r#"plan_version: 1
 summary: Dotted dir migration overlap
 changes:
@@ -4292,8 +4334,20 @@ stages:
             .is_ok()
         );
 
-        // (b2) P1 (Pass 14): Inner `review -> execute_changes` targets the INNER harness stage
-        //      sharing the outer ChangeLoop's ID — MUST NOT falsely trigger ChangeLoop blocker check!
+        // (b2) P1 (Pass 14 & Pass 15 P2): Inner `review -> execute_changes` targets the INNER
+        //      harness stage sharing the outer ChangeLoop's ID — MUST NOT falsely trigger ChangeLoop
+        //      blocker check OR classify a non-editable inner stage as requiring concurrency review!
+        let dup_wf = factory_engine::parse_and_validate_workflow_v2(DUP_SCOPE_WF).unwrap();
+        let mut nonedit_inner_stage = factory_engine::find_stage_v2(&dup_wf, "review", true)
+            .unwrap()
+            .clone();
+        nonedit_inner_stage.allow_plan_edit = false;
+        nonedit_inner_stage.transitions.remove("replan");
+        assert!(!factory_engine::stage_requires_concurrency_review(
+            &dup_wf,
+            &nonedit_inner_stage,
+            true
+        ));
         assert!(
             FactoryEngine::preflight_validate_human_stage_decision(
                 &s,

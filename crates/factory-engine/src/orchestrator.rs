@@ -1739,7 +1739,11 @@ impl FactoryEngine {
                     None,
                     Some("initial_v2"),
                     vec![],
-                    stage_requires_concurrency_review(&workflow, &first_stage),
+                    stage_requires_concurrency_review(
+                        &workflow,
+                        &first_stage,
+                        singleton_change_id.is_some(),
+                    ),
                     now_ms,
                 );
                 (att, Some(gate), None)
@@ -3395,7 +3399,11 @@ impl FactoryEngine {
                             Some(&gated_attempt.id),
                             Some(&format!("human:{chosen_transition}")),
                             gate_artifact_ids,
-                            stage_requires_concurrency_review(&workflow, next_stage),
+                            stage_requires_concurrency_review(
+                                &workflow,
+                                next_stage,
+                                gated_attempt.change_id.is_some(),
+                            ),
                             now_ms,
                         );
                         with_store(store, |s| {
@@ -4867,7 +4875,7 @@ impl FactoryEngine {
                     Some(&parent_attempt.id),
                     Some(reason),
                     gate_artifact_ids,
-                    stage_requires_concurrency_review(workflow, next_stage),
+                    stage_requires_concurrency_review(workflow, next_stage, change_id.is_some()),
                     now_ms,
                 );
                 with_store(store, |s| {
@@ -5686,17 +5694,26 @@ impl FactoryEngine {
             )
         })?;
 
-        // P1 #7: Generate pinned `plan-concurrency-report.json` for BOTH editable plan signoff
-        // gates (`allow_plan_edit: true`) AND non-editable gates whose transitions enter a
-        // `StageKind::ChangeLoop` stage!
+        // P1 #7 & Pass 15 P2: Resolve transition targets in `change_id.is_some()` scope so an
+        // inner non-editable Human stage targeting an inner Harness sharing the outer ChangeLoop's
+        // ID never generates an unrelated concurrency report!
+        let in_change_loop = change_id.is_some();
         let target_cl_stage = next_stage
             .transitions
             .values()
             .find_map(|tid| {
-                workflow
-                    .stages
-                    .iter()
-                    .find(|s| s.id == *tid && s.kind == StageKind::ChangeLoop)
+                if tid == "$replan"
+                    && workflow.delivery.on_plan_invalidated == PlanInvalidationPolicy::AutoReplanV2
+                {
+                    workflow
+                        .stages
+                        .iter()
+                        .find(|s| s.kind == StageKind::ChangeLoop)
+                } else {
+                    find_stage_v2(workflow, tid, in_change_loop)
+                        .ok()
+                        .filter(|s| s.kind == StageKind::ChangeLoop)
+                }
             })
             .or_else(|| {
                 if next_stage.allow_plan_edit {
@@ -5940,6 +5957,7 @@ impl FactoryEngine {
                                 run_id,
                                 workflow,
                                 outer_stage,
+                                false,
                                 &mut art_ids,
                             )?;
                             let (att, gate) = build_human_stage_and_gate(
@@ -5950,7 +5968,7 @@ impl FactoryEngine {
                                 None,
                                 Some("all_changes_merged"),
                                 art_ids,
-                                stage_requires_concurrency_review(workflow, outer_stage),
+                                stage_requires_concurrency_review(workflow, outer_stage, false),
                                 now_ms,
                             );
                             s.open_human_stage_and_gate_atomic(&att, &gate, now_ms)?;
@@ -6109,7 +6127,7 @@ impl FactoryEngine {
                         Some(&gated_attempt.id),
                         Some("all_changes_merged"),
                         art_ids,
-                        stage_requires_concurrency_review(workflow, outer_stage),
+                        stage_requires_concurrency_review(workflow, outer_stage, false),
                         now_ms,
                     );
                     (att, Some(g), None)
@@ -7845,16 +7863,10 @@ pub(crate) fn attach_existing_concurrency_artifact_if_needed(
     run_id: &str,
     workflow: &WorkflowSpecV2,
     stage: &WorkflowStageSpecV2,
+    in_change_loop: bool,
     art_ids: &mut Vec<String>,
 ) -> EngineResult<()> {
-    let enters_change_loop = stage.allow_plan_edit
-        || stage.transitions.values().any(|tid| {
-            workflow
-                .stages
-                .iter()
-                .any(|st| st.id == *tid && st.kind == StageKind::ChangeLoop)
-        });
-    if !enters_change_loop {
+    if !stage_requires_concurrency_review(workflow, stage, in_change_loop) {
         return Ok(());
     }
     let run_att_ids: std::collections::BTreeSet<String> = s

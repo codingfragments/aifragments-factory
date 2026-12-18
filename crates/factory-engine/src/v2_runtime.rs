@@ -51,7 +51,7 @@ pub fn open_human_stage_decision(
         .into_iter()
         .find(|r| r.id == run_id)
         .and_then(|r| crate::workflow_v2::parse_and_validate_workflow_v2(&r.workflow_yaml).ok())
-        .map(|wf| stage_requires_concurrency_review(&wf, stage))
+        .map(|wf| stage_requires_concurrency_review(&wf, stage, change_id.is_some()))
         .unwrap_or(stage.allow_plan_edit);
     let (attempt, gate) = build_human_stage_and_gate(
         &prior,
@@ -68,19 +68,21 @@ pub fn open_human_stage_decision(
     Ok((attempt, gate))
 }
 
-/// Canonical predicate: true whenever a Human gate permits `plan.yaml` editing OR any of its
-/// transitions targets a `StageKind::ChangeLoop` stage or `$replan` (RFC-006 §5.2, P1 #5).
+/// Canonical scope-aware predicate: true whenever a Human gate permits `plan.yaml` editing OR
+/// any of its transitions (resolved in `in_change_loop` scope!) targets a `StageKind::ChangeLoop`
+/// stage or `$replan` under `auto_replan_v2` (RFC-006 §5.2, P1 #5 & Pass 15 P2).
 pub fn stage_requires_concurrency_review(
     workflow: &WorkflowSpecV2,
     stage: &WorkflowStageSpecV2,
+    in_change_loop: bool,
 ) -> bool {
     stage.allow_plan_edit
         || stage.transitions.values().any(|tid| {
-            tid == "$replan"
-                || workflow
-                    .stages
-                    .iter()
-                    .any(|s| s.id == *tid && s.kind == StageKind::ChangeLoop)
+            (tid == "$replan"
+                && workflow.delivery.on_plan_invalidated == PlanInvalidationPolicy::AutoReplanV2)
+                || find_stage_v2(workflow, tid, in_change_loop)
+                    .ok()
+                    .is_some_and(|s| s.kind == StageKind::ChangeLoop)
         })
 }
 

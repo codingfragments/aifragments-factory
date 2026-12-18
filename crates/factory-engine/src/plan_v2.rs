@@ -718,18 +718,56 @@ pub fn glob_patterns_may_overlap(a: &str, b: &str) -> bool {
         dp[0][0]
     }
 
-    // P1 (Pass 14): Recognize exact segment-boundary literal ancestor relationships independently
-    // of filename-extension heuristics so dotted directories (`src/v1.0` vs `src/v1.0/migrations/001.sql`)
-    // and hidden directories (`.github` vs `.github/workflows/ci.yml`) ALWAYS detect overlap!
-    let is_literal_ancestor = |anc: &[&str], desc: &[&str]| -> bool {
-        anc.len() < desc.len()
-            && anc.iter().all(|s| !s.contains('*'))
-            && anc
-                .iter()
-                .zip(desc.iter())
-                .all(|(a_seg, d_seg)| *d_seg != "**" && seg_overlap(a_seg, d_seg))
+    fn seg_list_overlap(a: &[&str], b: &[&str]) -> bool {
+        fn dp(
+            a: &[&str],
+            b: &[&str],
+            i: usize,
+            j: usize,
+            memo: &mut BTreeMap<(usize, usize), bool>,
+        ) -> bool {
+            if let Some(&res) = memo.get(&(i, j)) {
+                return res;
+            }
+            let res = match (a.get(i).copied(), b.get(j).copied()) {
+                (None, None) => true,
+                (Some("**"), None) => dp(a, b, i + 1, j, memo),
+                (None, Some("**")) => dp(a, b, i, j + 1, memo),
+                (None, Some(_)) | (Some(_), None) => false,
+                (Some("**"), Some(_)) => dp(a, b, i + 1, j, memo) || dp(a, b, i, j + 1, memo),
+                (Some(_), Some("**")) => dp(a, b, i, j + 1, memo) || dp(a, b, i + 1, j, memo),
+                (Some(sa), Some(sb)) => seg_overlap(sa, sb) && dp(a, b, i + 1, j + 1, memo),
+            };
+            memo.insert((i, j), res);
+            res
+        }
+        let mut memo = BTreeMap::new();
+        dp(a, b, 0, 0, &mut memo)
+    }
+
+    // P1 (Pass 14 & Pass 15): Recognize literal directory ancestors (including dotted directories
+    // like `src/v1.0` and hidden directories like `.github`) even when the descendant pattern
+    // contains recursive `**` wildcards (e.g. `src/v1.0` vs `src/**/v1.0/migrations/001.sql`):
+    // `anc` is a literal ancestor of `desc` whenever its final segment overlaps a strict non-`**`
+    // directory segment `desc[k]` (`k + 1 < desc.len()`) AND `anc[..last]` overlaps `desc[..k]`!
+    // Preserves negative non-overlap for files like `src/foo.rs` vs `src/**/*.sql`.
+    let is_literal_dir_ancestor = |anc: &[&str], desc: &[&str]| -> bool {
+        if anc.is_empty() || desc.len() < 2 || anc.iter().any(|s| s.contains('*')) {
+            return false;
+        }
+        let last_anc = anc[anc.len() - 1];
+        let parent_anc = &anc[..anc.len() - 1];
+        for k in 0..(desc.len() - 1) {
+            if desc[k] != "**"
+                && seg_overlap(last_anc, desc[k])
+                && seg_list_overlap(parent_anc, &desc[..k])
+            {
+                return true;
+            }
+        }
+        false
     };
-    if is_literal_ancestor(&segs_a, &segs_b) || is_literal_ancestor(&segs_b, &segs_a) {
+    if is_literal_dir_ancestor(&segs_a, &segs_b) || is_literal_dir_ancestor(&segs_b, &segs_a) {
         return true;
     }
 
@@ -740,31 +778,7 @@ pub fn glob_patterns_may_overlap(a: &str, b: &str) -> bool {
         segs_b.push("**");
     }
 
-    fn dp(
-        a: &[&str],
-        b: &[&str],
-        i: usize,
-        j: usize,
-        memo: &mut BTreeMap<(usize, usize), bool>,
-    ) -> bool {
-        if let Some(&res) = memo.get(&(i, j)) {
-            return res;
-        }
-        let res = match (a.get(i).copied(), b.get(j).copied()) {
-            (None, None) => true,
-            (Some("**"), None) => dp(a, b, i + 1, j, memo),
-            (None, Some("**")) => dp(a, b, i, j + 1, memo),
-            (None, Some(_)) | (Some(_), None) => false,
-            (Some("**"), Some(_)) => dp(a, b, i + 1, j, memo) || dp(a, b, i, j + 1, memo),
-            (Some(_), Some("**")) => dp(a, b, i, j + 1, memo) || dp(a, b, i + 1, j, memo),
-            (Some(sa), Some(sb)) => seg_overlap(sa, sb) && dp(a, b, i + 1, j + 1, memo),
-        };
-        memo.insert((i, j), res);
-        res
-    }
-
-    let mut memo = BTreeMap::new();
-    dp(&segs_a, &segs_b, 0, 0, &mut memo)
+    seg_list_overlap(&segs_a, &segs_b)
 }
 
 /// Apply `plan.yaml#delivery_override` (`branch_strategy`, `execution`, `max_concurrent_changes`)

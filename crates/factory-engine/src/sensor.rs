@@ -909,6 +909,7 @@ pub fn evaluate_poll_batch_in_store_on_node(
                                     run_id,
                                     &wf,
                                     next_stage,
+                                    true,
                                     &mut art_ids,
                                 )?;
                                 let (att, gate) = build_human_stage_and_gate(
@@ -919,7 +920,7 @@ pub fn evaluate_poll_batch_in_store_on_node(
                                     Some(attempt_id),
                                     Some(&format!("sensor:{transition_key}")),
                                     art_ids,
-                                    stage_requires_concurrency_review(&wf, next_stage),
+                                    stage_requires_concurrency_review(&wf, next_stage, true),
                                     now_ms,
                                 );
                                 successor_attempt = Some(att);
@@ -1030,6 +1031,7 @@ pub fn evaluate_poll_batch_in_store_on_node(
                                             run_id,
                                             &wf,
                                             outer_stage,
+                                            false,
                                             &mut art_ids,
                                         )?;
                                         let (att, gate) = build_human_stage_and_gate(
@@ -1040,7 +1042,11 @@ pub fn evaluate_poll_batch_in_store_on_node(
                                             Some(attempt_id),
                                             Some("all_changes_merged"),
                                             art_ids,
-                                            stage_requires_concurrency_review(&wf, outer_stage),
+                                            stage_requires_concurrency_review(
+                                                &wf,
+                                                outer_stage,
+                                                false,
+                                            ),
                                             now_ms,
                                         );
                                         successor_attempt = Some(att);
