@@ -33,6 +33,7 @@ mise run check
 
 ### Core Docs (Evergreen / User-Facing Foundation)
 - [Hands-On Quickstart Tutorial](docs/tutorial.md) — Step-by-step walkthrough from the 5-minute demo tour to onboarding your local node/project and running your first live Workflow v2 pipeline.
+- [Installing & Releasing (`mise` & Homebrew)](docs/releasing.md) — Installing prebuilt `factory` releases via `mise use -g github:...` or `codingfragments/homebrew-tap`, and cutting multi-target releases.
 - [Quickstart & CLI/API Reference](docs/quickstart.md) — Running `factoryd` (`--demo` or live), SvelteKit UI, Native `factory-tui` cockpit, HTTP/SSE endpoints, external PR plugin wiring, and verification commands.
 - [Core Concepts](docs/concepts.md) — Work hierarchy (`Project → Requirement → Run → Plan → Change → StageAttempt`), Workflow v2 stage kinds (`harness`/`human`/`wait`/`change_loop`), interactive gates, stacked PRs + `merge-verifier`, Personas, and 6-dimension Orthogonal Hybrid Memory + Awareness Feed.
 - [System Architecture](docs/architecture.md) — 10-crate workspace topology, Coordinator daemon, Dual UI (SvelteKit + Native Ratatui TUI), zero-inbound transport seam (`LocalTransport` now, one-way `SshTransport` in M2), `Rex`/`Herder` multiplexer seam, and two-tier `HarnessAdapter` (`pi.dev` first).

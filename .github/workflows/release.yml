@@ -1,0 +1,338 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (dry run without publishing if tag does not exist on origin)"
+        required: true
+        type: string
+      publish:
+        description: "Publish GitHub Release and update Homebrew tap"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  preflight:
+    name: Preflight & Build SvelteKit Web Bundle
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve & validate release version against Cargo.toml
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            SHOULD_PUBLISH="true"
+          else
+            TAG="${{ inputs.tag }}"
+            SHOULD_PUBLISH="${{ inputs.publish }}"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "error: tag '$TAG' is not valid semver (expected vX.Y.Z)" >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          CARGO_VER=$(node -e '
+            const fs = require("fs");
+            const txt = fs.readFileSync("Cargo.toml", "utf8");
+            const m = txt.match(/\[workspace\.package\][\s\S]*?version\s*=\s*"([^"]+)"/);
+            if (!m) process.exit(1);
+            process.stdout.write(m[1]);
+          ')
+          if [ "$VERSION" != "$CARGO_VER" ]; then
+            echo "error: tag version ($VERSION) does not match Cargo.toml workspace.package.version ($CARGO_VER)" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "should_publish=$SHOULD_PUBLISH" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Node 22 & pnpm
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Run full verification gate
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+          bun test extensions/pi-factory-bridge/factory-bridge.test.ts
+          pnpm --dir web install --frozen-lockfile
+          pnpm --dir web check
+          pnpm --dir web test
+          pnpm --dir web build
+
+      - name: Upload SvelteKit web/build bundle for all target builds
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-build
+          path: web/build
+          if-no-files-found: error
+          retention-days: 1
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: preflight
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-14
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download prebuilt SvelteKit web/build
+        uses: actions/download-artifact@v4
+        with:
+          name: web-build
+          path: web/build
+
+      - name: Install Rust stable for target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build unified `factory` release binary (with embedded Web UI)
+        run: |
+          cargo build --release --locked \
+            -p factory-cli \
+            --features embed-web \
+            --target "${{ matrix.target }}"
+
+      - name: Package release archive & smoke-test layout (Homebrew + mise github:)
+        shell: bash
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          STAGE_NAME="aifragments-factory-${TAG}-${TARGET}"
+          STAGE_DIR="${RUNNER_TEMP}/${STAGE_NAME}"
+          rm -rf "$STAGE_DIR"
+          mkdir -p \
+            "${STAGE_DIR}/bin" \
+            "${STAGE_DIR}/share/aifragments-factory/extensions/pi-factory-bridge" \
+            "${STAGE_DIR}/share/aifragments-factory/plugins/factory-plugin-github" \
+            "${STAGE_DIR}/completions"
+
+          BIN="target/${TARGET}/release/factory"
+          cp "$BIN" "${STAGE_DIR}/bin/factory"
+          chmod +x "${STAGE_DIR}/bin/factory"
+
+          cp extensions/pi-factory-bridge/factory-bridge.ts \
+            "${STAGE_DIR}/share/aifragments-factory/extensions/pi-factory-bridge/factory-bridge.ts"
+          cp plugins/factory-plugin-github/factory-plugin-github.mjs \
+            "${STAGE_DIR}/share/aifragments-factory/plugins/factory-plugin-github/factory-plugin-github.mjs"
+          cp readme.md "${STAGE_DIR}/readme.md"
+          if [ -f LICENSE ]; then
+            cp LICENSE "${STAGE_DIR}/LICENSE"
+          fi
+
+          # Generate native shell completions from the freshly compiled binary
+          "${STAGE_DIR}/bin/factory" completions fish > "${STAGE_DIR}/completions/factory.fish"
+          "${STAGE_DIR}/bin/factory" completions zsh  > "${STAGE_DIR}/completions/_factory"
+          "${STAGE_DIR}/bin/factory" completions bash > "${STAGE_DIR}/completions/factory.bash"
+
+          # Smoke-test version & archive extraction layout expected by mise github: and Homebrew
+          "${STAGE_DIR}/bin/factory" version | grep -F "factory ${TAG#v}"
+
+          mkdir -p dist
+          TARBALL="dist/${STAGE_NAME}.tar.gz"
+          tar -C "${RUNNER_TEMP}" -czf "$TARBALL" "$STAGE_NAME"
+
+          # Verify extracted archive contains bin/factory at the expected relative path
+          tar -tzf "$TARBALL" | grep -E "^${STAGE_NAME}/bin/factory$"
+
+      - name: Upload target tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/aifragments-factory-*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    name: Publish GitHub Release & SLSA Provenance
+    needs: [preflight, build]
+    if: needs.preflight.outputs.should_publish == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all target tarballs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+
+      - name: Compute canonical SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          LC_ALL=C sha256sum aifragments-factory-*.tar.gz | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload SHA256SUMS.txt for Homebrew tap job
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/aifragments-factory-*.tar.gz dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" \
+              dist/aifragments-factory-*.tar.gz \
+              dist/SHA256SUMS.txt \
+              --title "aifragments-factory ${TAG}" \
+              --generate-notes
+          fi
+
+      - name: Attest build provenance (SLSA)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/aifragments-factory-*.tar.gz
+            dist/SHA256SUMS.txt
+
+  update-homebrew-tap:
+    name: Update Homebrew Tap Formula
+    needs: [preflight, release]
+    if: needs.preflight.outputs.should_publish == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Check tap configuration
+        id: tap_cfg
+        shell: bash
+        env:
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO }}
+          HAS_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAP_REPO" ] || [ "$HAS_TOKEN" != "true" ]; then
+            echo "Skipping Homebrew tap update: configure repository variable HOMEBREW_TAP_REPO and secret HOMEBREW_TAP_TOKEN."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout source (for formula renderer script)
+        if: steps.tap_cfg.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          path: src
+
+      - name: Download SHA256SUMS.txt
+        if: steps.tap_cfg.outputs.enabled == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: release-checksums
+          path: checksums
+
+      - name: Checkout Homebrew tap repository
+        if: steps.tap_cfg.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.HOMEBREW_TAP_REPO }}
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+
+      - name: Setup Node 22
+        if: steps.tap_cfg.outputs.enabled == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Render & syntax-check Formula/aifragments-factory.rb
+        if: steps.tap_cfg.outputs.enabled == 'true'
+        shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          SOURCE_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          node src/scripts/render-homebrew-formula.mjs \
+            --version "$VERSION" \
+            --repo "$SOURCE_REPO" \
+            --checksums checksums/SHA256SUMS.txt \
+            --output tap/Formula/aifragments-factory.rb
+          ruby -c tap/Formula/aifragments-factory.rb
+
+      - name: Commit & push Formula update to tap main
+        if: steps.tap_cfg.outputs.enabled == 'true'
+        shell: bash
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/aifragments-factory.rb
+          if git diff --cached --quiet; then
+            echo "Formula/aifragments-factory.rb already up to date for ${TAG}"
+            exit 0
+          fi
+          git commit -m "chore(formula): update aifragments-factory to ${TAG}"
+          git push origin HEAD:main
