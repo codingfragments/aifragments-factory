@@ -7,8 +7,10 @@ import {
 	dimensionMetaFor,
 	emptyPersonaFormDraft,
 	filterMemoryDocs,
+	getWorkflowDisplayMeta,
 	isBuiltinPersonaId,
 	isValidHttpUrl,
+	LEGACY_V1_WORKFLOW_META,
 	MEMORY_DIMENSIONS,
 	memoryDocsRevision,
 	parsePersonaFormDraft,
@@ -279,7 +281,19 @@ describe('Factory Hub view-model helpers (M1b PR 2)', () => {
 		}
 	});
 
-	it('uses exact Rust-exported Workflow v2 catalog fixture (P1-9 parity)', () => {
+	it('uses exact Rust-exported Workflow v2 catalog fixture (10 playbooks + summary/description/best_use)', () => {
+		expect(STATIC_DEMO_WORKFLOWS).toHaveLength(10);
+		for (const wf of STATIC_DEMO_WORKFLOWS) {
+			const meta = getWorkflowDisplayMeta(wf);
+			expect(meta.summary.length).toBeGreaterThan(10);
+			expect(meta.description && meta.description.length).toBeGreaterThanOrEqual(meta.summary.length);
+			expect(meta.bestUse && meta.bestUse.length).toBeGreaterThan(10);
+		}
+		expect(LEGACY_V1_WORKFLOW_META.summary.length).toBeGreaterThan(10);
+		expect(LEGACY_V1_WORKFLOW_META.bestUse && LEGACY_V1_WORKFLOW_META.bestUse.length).toBeGreaterThan(
+			10
+		);
+
 		const feature = STATIC_DEMO_WORKFLOWS.find((w) => w.id === 'feature-sdlc-v2')!;
 		expect(feature.memory_defaults.task_max_bytes).toBe(8192);
 		expect(feature.stages.find((s) => s.id === 'plan')?.max_retries).toBe(4);
@@ -297,6 +311,15 @@ describe('Factory Hub view-model helpers (M1b PR 2)', () => {
 		expect(summary.changeLoopCount).toBe(8);
 		expect(summary.humanGateCount).toBe(2);
 		expect(summary.waitSensorCount).toBe(1);
+		expect(summary.changeExecutionMode).toBe('sequential');
+
+		const gsd = STATIC_DEMO_WORKFLOWS.find((w) => w.id === 'gsd-waves-v2')!;
+		expect(summarizeWorkflowStages(gsd).changeExecutionMode).toBe('dependency_dag');
+
+		const ralph = STATIC_DEMO_WORKFLOWS.find((w) => w.id === 'ralph-oracle-v2')!;
+		const ralphSummary = summarizeWorkflowStages(ralph);
+		expect(ralphSummary.changeExecutionMode).toBe('dependency_dag');
+		expect(ralphSummary.humanGateCount).toBe(1);
 	});
 
 	it('produces stable memoryDocsRevision across equivalent replacement snapshots and changes on actual edits', () => {

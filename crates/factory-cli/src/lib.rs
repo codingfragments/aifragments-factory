@@ -312,7 +312,7 @@ pub struct RunStartArgs {
     #[arg(long = "repo")]
     pub repos: Vec<String>,
 
-    /// Workflow v2 playbook ID (`feature-sdlc-v2`, `refactor-stacked-v2`, `bugfix-fast-v2`, `research-spike-v2`, `doc-sync-v2`), `default-sdlc-v1`, or path to a custom `.yaml` file.
+    /// Workflow v2 playbook ID (`feature-sdlc-v2`, `bugfix-fast-v2`, `refactor-stacked-v2`, `research-spike-v2`, `doc-sync-v2`, `gsd-waves-v2`, `superpowers-tdd-v2`, `openspec-brownfield-v2`, `ralph-oracle-v2`, `bmad-agile-v2`), `default-sdlc-v1`, or path to a custom `.yaml` file.
     #[arg(long, default_value = "feature-sdlc-v2")]
     pub workflow: String,
 }
@@ -896,7 +896,7 @@ pub fn resolve_workflow_yaml_arg(raw: &str) -> CliResult<Option<String>> {
         return Ok(Some(yaml));
     }
     Err(CliError::Message(format!(
-        "unknown workflow `{trimmed}`: expected one of feature-sdlc-v2, refactor-stacked-v2, bugfix-fast-v2, research-spike-v2, doc-sync-v2, default-sdlc-v1, or an existing .yaml file path"
+        "unknown workflow `{trimmed}`: expected one of feature-sdlc-v2, bugfix-fast-v2, refactor-stacked-v2, research-spike-v2, doc-sync-v2, gsd-waves-v2, superpowers-tdd-v2, openspec-brownfield-v2, ralph-oracle-v2, bmad-agile-v2, default-sdlc-v1, or an existing .yaml file path"
     )))
 }
 
@@ -1761,12 +1761,18 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                 } else {
                     for wf in &resp.workflows {
                         println!(
-                            "{:<22} family={:<18} strategy={:?}  stages={}",
+                            "{:<24} family={:<20} strategy={:?}  stages={}",
                             wf.id,
                             wf.workflow_family,
                             wf.delivery.branch_strategy,
                             wf.stages.len()
                         );
+                        if let Some(summary) = wf.summary.as_deref().or(wf.description.as_deref()) {
+                            println!("  Summary:  {summary}");
+                        }
+                        if let Some(best_use) = wf.best_use.as_deref() {
+                            println!("  Best use: {best_use}");
+                        }
                     }
                 }
                 Ok(0)
@@ -1786,8 +1792,14 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                         "{} (v{}, family={}, strategy={:?})",
                         wf.id, wf.version, wf.workflow_family, wf.delivery.branch_strategy
                     );
+                    if let Some(summary) = wf.summary {
+                        println!("Summary:  {summary}");
+                    }
+                    if let Some(best_use) = wf.best_use {
+                        println!("Best use: {best_use}");
+                    }
                     if let Some(desc) = wf.description {
-                        println!("{desc}");
+                        println!("Details:  {desc}");
                     }
                     for s in &wf.stages {
                         println!(
@@ -2164,6 +2176,18 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+        for new_wf in [
+            "gsd-waves-v2",
+            "superpowers-tdd-v2",
+            "openspec-brownfield-v2",
+            "ralph-oracle-v2",
+            "bmad-agile-v2",
+        ] {
+            assert!(
+                resolve_workflow_yaml_arg(new_wf).unwrap().is_some(),
+                "expected built-in workflow `{new_wf}` to resolve"
+            );
+        }
         assert!(
             resolve_workflow_yaml_arg(valid_yaml.to_str().unwrap())
                 .unwrap()

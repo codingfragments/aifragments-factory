@@ -7,4 +7,16 @@ import type { WorkflowStageSpecV2 } from "./WorkflowStageSpecV2";
 /**
  * Declarative Workflow v2 playbook (RFC-004 §4.3).
  */
-export type WorkflowSpecV2 = { id: string, version: number, workflow_family: string, description: string | null, memory_defaults: MemoryDefaultsConfig, delivery: DeliveryConfig, task_memory: TaskMemoryConfig, stages: Array<WorkflowStageSpecV2>, };
+export type WorkflowSpecV2 = { id: string, version: number, workflow_family: string, 
+/**
+ * Short one-line summary for workflow pickers, catalog cards, and CLI listings.
+ */
+summary: string | null, 
+/**
+ * Detailed longer description of the methodology, stage pipeline, and trade-offs.
+ */
+description: string | null, 
+/**
+ * Concise guidance on when this workflow is the best choice.
+ */
+best_use: string | null, memory_defaults: MemoryDefaultsConfig, delivery: DeliveryConfig, task_memory: TaskMemoryConfig, stages: Array<WorkflowStageSpecV2>, };

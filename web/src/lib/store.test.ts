@@ -279,7 +279,9 @@ describe('FactoryMissionStore mode isolation, SSE reconnect resync & static gate
 									id: 'feature-sdlc-v2',
 									version: 2,
 									workflow_family: 'feature-sdlc',
-									description: 'Live v2',
+									summary: 'Live v2 short summary',
+									description: 'Live v2 detailed description',
+									best_use: 'Standard product features',
 									delivery: {
 										branch_strategy: 'rebase_on_main',
 										on_plan_invalidated: 'escalate_human',
@@ -391,7 +393,9 @@ describe('FactoryMissionStore mode isolation, SSE reconnect resync & static gate
 							id: 'stale-v2',
 							version: 2,
 							workflow_family: 'feature-sdlc',
+							summary: 'Stale summary',
 							description: 'Stale',
+							best_use: 'Stale test fixture',
 							delivery: {
 								branch_strategy: 'rebase_on_main',
 								on_plan_invalidated: 'escalate_human',
@@ -529,7 +533,7 @@ describe('FactoryMissionStore mode isolation, SSE reconnect resync & static gate
 		await fallbackStore.connectLive();
 		expect(fallbackStore.staticMode).toBe(true);
 		expect(fallbackStore.workflowsLoaded).toBe(true);
-		expect(fallbackStore.workflows.length).toBe(5);
+		expect(fallbackStore.workflows.length).toBe(10);
 
 		// 2. Live revert_conflict returns false and surfaces warn notice instead of success (P1-3)
 		const liveSnap = createStaticDemoSnapshot();

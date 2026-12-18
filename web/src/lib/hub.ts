@@ -263,6 +263,28 @@ export interface WorkflowStageSummary {
 	changeLoopCount: number;
 	humanGateCount: number;
 	waitSensorCount: number;
+	changeExecutionMode: 'sequential' | 'dependency_dag' | null;
+}
+
+export interface WorkflowDisplayMeta {
+	summary: string;
+	description: string | null;
+	bestUse: string | null;
+}
+
+export const LEGACY_V1_WORKFLOW_META: WorkflowDisplayMeta = {
+	summary: 'Legacy M1a 6-stage linear SDLC pipeline (single-PR).',
+	description:
+		'Versionless M1a single-PR workflow running Discover → Plan → Implement → Test → Review/Arch/Docs → PR/Deploy with interactive plan and pre-PR approval gates.',
+	bestUse: 'Backwards-compatible single-PR runs or validating legacy M1a workflow behavior.'
+};
+
+export function getWorkflowDisplayMeta(spec: WorkflowSpecV2): WorkflowDisplayMeta {
+	const summary =
+		spec.summary?.trim() || spec.description?.trim() || spec.workflow_family || spec.id;
+	const description = spec.description?.trim() || null;
+	const bestUse = spec.best_use?.trim() || null;
+	return { summary, description, bestUse };
 }
 
 export function summarizeWorkflowStages(spec: WorkflowSpecV2): WorkflowStageSummary {
@@ -270,12 +292,16 @@ export function summarizeWorkflowStages(spec: WorkflowSpecV2): WorkflowStageSumm
 	let changeLoopCount = 0;
 	let humanGateCount = 0;
 	let waitSensorCount = 0;
+	let changeExecutionMode: 'sequential' | 'dependency_dag' | null = null;
 
 	const countStage = (stage: WorkflowStageSpecV2, insideLoop: boolean) => {
 		if (insideLoop) changeLoopCount += 1;
 		else outerCount += 1;
 		if (stage.kind === 'human') humanGateCount += 1;
 		if (stage.kind === 'wait') waitSensorCount += 1;
+		if (stage.kind === 'change_loop') {
+			changeExecutionMode = stage.execution ?? 'sequential';
+		}
 		for (const child of stage.stages) {
 			countStage(child, true);
 		}
@@ -285,7 +311,7 @@ export function summarizeWorkflowStages(spec: WorkflowSpecV2): WorkflowStageSumm
 		countStage(s, false);
 	}
 
-	return { outerCount, changeLoopCount, humanGateCount, waitSensorCount };
+	return { outerCount, changeLoopCount, humanGateCount, waitSensorCount, changeExecutionMode };
 }
 
 /**

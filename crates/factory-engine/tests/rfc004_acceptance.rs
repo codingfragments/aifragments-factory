@@ -112,9 +112,109 @@ fn mk_tmp(tag: &str) -> PathBuf {
 
 #[test]
 fn workflow_v2_catalog_validation_kahn_cycles_and_v1_adapter() {
-    // All 5 built-in playbooks validate cleanly!
+    // All 10 built-in playbooks (5 core + 5 methodology) validate cleanly!
     let catalog = builtin_workflow_catalog();
-    assert_eq!(catalog.len(), 5);
+    assert_eq!(catalog.len(), 10);
+    for wf in &catalog {
+        assert!(
+            wf.summary.as_deref().is_some_and(|s| !s.trim().is_empty()),
+            "built-in workflow `{}` must declare non-empty `summary`",
+            wf.id
+        );
+        assert!(
+            wf.description
+                .as_deref()
+                .is_some_and(|s| s.trim().len() >= wf.summary.as_deref().unwrap_or("").len()),
+            "built-in workflow `{}` must declare a detailed `description` at least as long as `summary`",
+            wf.id
+        );
+        assert!(
+            wf.best_use.as_deref().is_some_and(|s| !s.trim().is_empty()),
+            "built-in workflow `{}` must declare non-empty `best_use`",
+            wf.id
+        );
+        // Every harness stage across all built-in playbooks must resolve to a protected built-in persona!
+        let mut check_personas = |stages: &[WorkflowStageSpecV2]| {
+            for s in stages {
+                if let Some(pid) = s.persona.as_deref() {
+                    assert!(
+                        is_builtin_persona_id(pid),
+                        "built-in workflow `{}` stage `{}` references unknown persona `{pid}`",
+                        wf.id,
+                        s.id
+                    );
+                }
+            }
+        };
+        check_personas(&wf.stages);
+        for s in &wf.stages {
+            check_personas(&s.stages);
+        }
+        assert!(
+            load_builtin_workflow_yaml(&wf.id).is_some(),
+            "load_builtin_workflow_yaml must resolve `{}`",
+            wf.id
+        );
+    }
+
+    // Verify methodology-specific invariants on the 5 new built-in playbooks
+    let gsd = catalog.iter().find(|w| w.id == "gsd-waves-v2").unwrap();
+    assert_eq!(gsd.delivery.branch_strategy, BranchStrategy::Stacked);
+    assert_eq!(
+        gsd.stages
+            .iter()
+            .find(|s| s.kind == StageKind::ChangeLoop)
+            .unwrap()
+            .execution,
+        Some(ChangeExecutionMode::DependencyDag)
+    );
+
+    let sp = catalog
+        .iter()
+        .find(|w| w.id == "superpowers-tdd-v2")
+        .unwrap();
+    let sp_loop = sp
+        .stages
+        .iter()
+        .find(|s| s.kind == StageKind::ChangeLoop)
+        .unwrap();
+    assert!(sp_loop.stages.iter().any(|s| s.id == "write_failing_tests"));
+    assert!(
+        sp_loop
+            .stages
+            .iter()
+            .any(|s| s.id == "spec_compliance_review")
+    );
+    assert!(sp_loop.stages.iter().any(|s| s.id == "code_quality_review"));
+
+    let os = catalog
+        .iter()
+        .find(|w| w.id == "openspec-brownfield-v2")
+        .unwrap();
+    assert!(os.stages.iter().any(|s| s.id == "author_spec_delta"));
+    assert!(os.stages.iter().any(|s| s.id == "archive_spec_delta"));
+
+    let ralph = catalog.iter().find(|w| w.id == "ralph-oracle-v2").unwrap();
+    let ralph_loop = ralph
+        .stages
+        .iter()
+        .find(|s| s.kind == StageKind::ChangeLoop)
+        .unwrap();
+    assert_eq!(
+        ralph_loop.execution,
+        Some(ChangeExecutionMode::DependencyDag)
+    );
+    assert!(
+        !ralph_loop.stages.iter().any(|s| s.kind == StageKind::Human),
+        "ralph-oracle-v2 must have zero human gates inside its autonomous change_loop"
+    );
+
+    let bmad = catalog.iter().find(|w| w.id == "bmad-agile-v2").unwrap();
+    assert!(bmad.stages.iter().any(|s| s.id == "analyst_brief"));
+    assert!(bmad.stages.iter().any(|s| s.id == "pm_prd"));
+    assert!(bmad.stages.iter().any(|s| s.id == "architect_design"));
+    assert!(bmad.stages.iter().any(|s| s.id == "shard_stories"));
+
     assert!(workflow_needs_implicit_singleton_change(
         catalog.iter().find(|w| w.id == "bugfix-fast-v2").unwrap()
     ));
