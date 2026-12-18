@@ -1743,10 +1743,10 @@ async fn post_sync_tracker_requirements(
             .id
     };
 
-    // P1 #4: Serialize each `(project_id, plugin_id, scope_key)` sync end-to-end from cursor read
-    // through plugin poll, requirement upserts, and cursor persistence so concurrent syncs NEVER
-    // overwrite newer requirement data or regress the sync cursor!
-    let sync_lock_key = format!("{project_id}:{plugin_id}:{scope_key}");
+    // P1 #4 & Pass 6 P1: Serialize sync end-to-end at `(project_id, plugin_id)` granularity
+    // (while keeping per-config `scope_key` cursors in SQLite!) so even two overlapping filter
+    // scopes returning the same upstream issue NEVER overwrite a newer snapshot with a stale one!
+    let sync_lock_key = format!("{project_id}:{plugin_id}");
     let _sync_guard = state.tracker_sync_lock(&sync_lock_key)?.lock_owned().await;
 
     let prior_cursor = if req.reset_cursor {

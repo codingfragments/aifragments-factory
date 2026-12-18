@@ -267,21 +267,26 @@ function handleTrackerPollIssues(params) {
 			: null;
 
 	const issues = [];
-	// Pass 5 P1 #1 & #2:
+	// Pass 5 & Pass 6 P1:
 	// - Send a conservative 1-second overlap (`since = curSince - 1s`) so equal-timestamp items are
 	//   ALWAYS returned even under strict `updated_at > since` GitHub REST semantics!
-	// - Rebase pagination back to `page = 1` with updated `since = curSince - 1s` whenever `curSince`
-	//   advances during a page, so upstream closures/deletions between page 1 and page 2 within a
-	//   single poll NEVER skip issues! Only increment `page` when an entire 100-item page stays
-	//   within the exact same timestamp bucket!
+	// - Rebase pagination back to `page = 1` whenever `curSince` advances during a page.
+	// - When pagination increments `page > 1` within a single timestamp bucket `T` (`traversedMultiPageBucket`),
+	//   if a later page encounters the first item with `updatedAt > T`, DO NOT advance `curSince`
+	//   yet: immediately reconcile bucket `T` from `page = 1` (`since = T - 1s`) so any issue at `T`
+	//   that shifted left onto page 1 when an earlier issue closed mid-poll is ALWAYS caught!
 	const maxRequestsThisPoll =
-		Math.floor(curSeen.size / FIXED_UPSTREAM_PER_PAGE) + MAX_PAGES_PER_POLL + 1;
+		Math.floor(curSeen.size / FIXED_UPSTREAM_PER_PAGE) + MAX_PAGES_PER_POLL + 4;
 	let page = 1;
 	let pageSince = curSince ? subtractOneSecondIso(curSince) : null;
 	let hitLimit = false;
+	let traversedMultiPageBucket = false;
+	let reconciledBucketTs = null;
 
 	for (let reqNo = 0; reqNo < maxRequestsThisPoll; reqNo++) {
 		const sinceBeforePage = curSince;
+		let needBucketReconcile = false;
+		let discoveredNewInBucket = false;
 		const apiArgs = [
 			'api',
 			'-X',
@@ -337,6 +342,22 @@ function handleTrackerPollIssues(params) {
 			// Skip records strictly older than `curSince` OR already consumed in the `curSince` bucket
 			if (curSince && (updatedAt < curSince || (updatedAt === curSince && curSeen.has(item.number)))) {
 				continue;
+			}
+
+			// Pass 6 P1: Before advancing past a timestamp bucket `curSince` after stepping to
+			// `page > 1`, reconcile bucket `curSince` from `page = 1` until a pass discovers zero
+			// unseen records in `curSince`, so no shifted same-T issue can ever be silently lost!
+			if (
+				traversedMultiPageBucket &&
+				curSince &&
+				updatedAt > curSince &&
+				reconciledBucketTs !== curSince
+			) {
+				needBucketReconcile = true;
+				break;
+			}
+			if (curSince && updatedAt === curSince) {
+				discoveredNewInBucket = true;
 			}
 
 			// GitHub REST `/issues` includes PR objects; track watermark and skip PR items
@@ -400,14 +421,31 @@ function handleTrackerPollIssues(params) {
 			});
 		}
 
-		if (hitLimit || list.length < FIXED_UPSTREAM_PER_PAGE) {
+		if (hitLimit) {
+			break;
+		}
+		if (needBucketReconcile) {
+			reconciledBucketTs = curSince;
+			traversedMultiPageBucket = false;
+			page = 1;
+			pageSince = subtractOneSecondIso(curSince);
+			continue;
+		}
+		if (discoveredNewInBucket && reconciledBucketTs === curSince) {
+			// Found a previously-shifted item during reconciliation; require a clean pass before advancing!
+			reconciledBucketTs = null;
+		}
+		if (list.length < FIXED_UPSTREAM_PER_PAGE) {
 			break;
 		}
 		if (curSince && curSince !== sinceBeforePage) {
 			// Watermark advanced -> rebase to page 1 with 1s conservative overlap (mutation-proof mid-poll!)
+			reconciledBucketTs = null;
+			traversedMultiPageBucket = false;
 			page = 1;
 			pageSince = subtractOneSecondIso(curSince);
 		} else {
+			traversedMultiPageBucket = true;
 			page += 1;
 		}
 	}

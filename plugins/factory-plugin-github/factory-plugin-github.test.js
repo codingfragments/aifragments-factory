@@ -40,6 +40,16 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 				return null;
 			};
 			const mode = process.env.GH_MODE || 'ties';
+			const since = field('since=');
+			const page = Number(field('page=') || '1');
+			const perPage = Number(field('per_page=') || '100');
+			// Shared chronological strict-greater filter (Date.parse(updated_at) > Date.parse(since))
+			// so all fixtures enforce true instant comparison (Pass 6 P2)!
+			const applyStrictSince = (arr) =>
+				since ? arr.filter((x) => Date.parse(x.updated_at) > Date.parse(since)) : arr;
+			if (process.env.GH_SINCE_LOG) {
+				require('node:fs').appendFileSync(process.env.GH_SINCE_LOG, (since || '') + '\\n');
+			}
 			if (mode === 'bad_bool') {
 				process.stdout.write(JSON.stringify([{ number: true, title: 'Bool', updated_at: '2026-12-20T00:00:00Z' }]));
 				process.exit(0);
@@ -66,27 +76,60 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 			}
 			if (mode === 'mutated_closed_a') {
 				// Issue #10 ('A') was closed between polls -> page shifted to [B (#11), C (#12), D (#13)]!
-				process.stdout.write(JSON.stringify([
+				const arr = applyStrictSince([
 					{ number: 11, node_id: 'I_11', title: 'B', body: 'Body B', html_url: 'https://github.com/Acme/API/issues/11', labels: [{ name: 'factory-intake' }], milestone: { title: 'M2b' }, state: 'open', updated_at: '2026-12-10T10:00:00Z' },
 					{ number: 12, node_id: 'I_12', title: 'C', body: 'Body C', html_url: 'https://github.com/Acme/API/issues/12', labels: [{ name: 'factory-intake' }], milestone: { title: 'M2b' }, state: 'open', updated_at: '2026-12-10T10:00:00Z' },
 					{ number: 13, node_id: 'I_13', title: 'D', body: 'Body D', html_url: 'https://github.com/Acme/API/issues/13', labels: [{ name: 'factory-intake' }], milestone: { title: 'M2b' }, state: 'open', updated_at: '2026-12-10T10:00:00Z' }
-				]));
+				]);
+				process.stdout.write(JSON.stringify(arr));
 				process.exit(0);
 			}
 			if (mode === 'reordered_tied_prefix') {
 				// Equal-timestamp reorder where #12 ('C') moves ahead of unchanged #11 ('B'): [C, B, A, D, E]!
-				process.stdout.write(JSON.stringify([
+				const arr = applyStrictSince([
 					{ number: 12, node_id: 'I_12', title: 'C', body: 'Body C', html_url: 'https://github.com/Acme/API/issues/12', labels: [{ name: 'factory-intake' }], milestone: { title: 'M2b' }, state: 'open', updated_at: '2026-12-10T10:00:00Z' },
 					{ number: 11, node_id: 'I_11', title: 'B', body: 'Body B', html_url: 'https://github.com/Acme/API/issues/11', labels: [{ name: 'factory-intake' }], milestone: { title: 'M2b' }, state: 'open', updated_at: '2026-12-10T10:00:00Z' },
 					{ number: 10, node_id: 'I_10', title: 'A', body: 'Body A', html_url: 'https://github.com/Acme/API/issues/10', labels: [{ name: 'factory-intake' }], milestone: { title: 'M2b' }, state: 'open', updated_at: '2026-12-10T10:00:00Z' },
 					{ number: 13, node_id: 'I_13', title: 'D', body: 'Body D', html_url: 'https://github.com/Acme/API/issues/13', labels: [{ name: 'factory-intake' }], milestone: { title: 'M2b' }, state: 'open', updated_at: '2026-12-10T10:00:00Z' },
 					{ number: 14, node_id: 'I_14', title: 'E', body: 'Body E', html_url: 'https://github.com/Acme/API/issues/14', labels: [{ name: 'factory-intake' }], milestone: { title: 'M2b' }, state: 'open', updated_at: '2026-12-15T12:00:00Z' }
-				]));
+				]);
+				process.stdout.write(JSON.stringify(arr));
 				process.exit(0);
 			}
-			const since = field('since=');
-			const page = Number(field('page=') || '1');
-			const perPage = Number(field('per_page=') || '100');
+			if (mode === 'same_ts_mid_poll_closure') {
+				// Pass 6 P1 reproduction: #1..#101 all at T, #102 at T+1s; #1 closes after request 1!
+				const fs = require('node:fs');
+				const callFile = process.env.GH_CALL_COUNT_FILE;
+				const calls = fs.existsSync(callFile) ? Number(fs.readFileSync(callFile, 'utf8')) : 0;
+				fs.writeFileSync(callFile, String(calls + 1), 'utf8');
+				const items = [];
+				const startNum = calls >= 1 ? 2 : 1;
+				for (let n = startNum; n <= 101; n++) {
+					items.push({
+						number: n,
+						node_id: 'I_' + n,
+						title: 'SameT ' + n,
+						body: '',
+						html_url: 'https://github.com/acme/api/issues/' + n,
+						labels: [],
+						state: 'open',
+						updated_at: '2026-12-10T10:00:00Z'
+					});
+				}
+				items.push({
+					number: 102,
+					node_id: 'I_102',
+					title: 'NextT 102',
+					body: '',
+					html_url: 'https://github.com/acme/api/issues/102',
+					labels: [],
+					state: 'open',
+					updated_at: '2026-12-10T10:00:01Z'
+				});
+				const filtered = applyStrictSince(items);
+				process.stdout.write(JSON.stringify(filtered.slice((page - 1) * perPage, page * perPage)));
+				process.exit(0);
+			}
 			if (mode === 'mid_poll_closure') {
 				// Simulate issue #1 closing AFTER the 1st gh api request WITHIN THE SAME single poll!
 				const fs = require('node:fs');
@@ -108,8 +151,7 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 						updated_at: ts
 					});
 				}
-				// Use STRICT > upstream since semantics too!
-				const filtered = since ? items.filter((x) => x.updated_at > since) : items;
+				const filtered = applyStrictSince(items);
 				process.stdout.write(JSON.stringify(filtered.slice((page - 1) * perPage, page * perPage)));
 				process.exit(0);
 			}
@@ -130,7 +172,7 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 						updated_at: ts
 					});
 				}
-				const filtered = since ? items.filter((x) => x.updated_at > since) : items;
+				const filtered = applyStrictSince(items);
 				process.stdout.write(JSON.stringify(filtered.slice((page - 1) * perPage, page * perPage)));
 				process.exit(0);
 			}
@@ -222,8 +264,8 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 					updated_at: '2026-12-15T12:00:00Z'
 				}
 			];
-			// Use STRICT > upstream since semantics to prove 1-second overlap preserves equal-timestamp ties!
-			const filtered = since ? all.filter((x) => x.updated_at > since) : all;
+			// Use STRICT chronological Date.parse comparison to prove 1-second overlap preserves equal-timestamp ties!
+			const filtered = applyStrictSince(all);
 			const slice = filtered.slice((page - 1) * perPage, page * perPage);
 			process.stdout.write(JSON.stringify(slice));
 		`);
@@ -379,6 +421,40 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 			expect(mp.result.issues).toHaveLength(102);
 			expect(mp.result.issues.map((i) => i.external_id)).toContain('github:issue:acme/api#101');
 			expect(mp.result.issues.map((i) => i.external_id)).toContain('github:issue:acme/api#102');
+
+			// 1f. Pass 6 P1: Same-timestamp page mutation (#1..#101 all at T, #102 at T+1s; #1 closes
+			//     between page 1 and page 2!) -> bucket reconciliation catches #101 AND #102, AND
+			//     outgoing `since` is verified as `T - 1s` (`2026-12-10T09:59:59.000Z`)!
+			const sameTsCalls = join(fakeDir, 'same-ts-calls.txt');
+			const sinceLog = join(fakeDir, 'since-log.txt');
+			const st = invokePlugin(
+				{
+					jsonrpc: '2.0',
+					id: 314,
+					method: 'tracker.poll_issues',
+					params: {
+						cursor_json: JSON.stringify({
+							since: '2026-12-10T10:00:00.000Z',
+							seen_at_since: [1]
+						}),
+						limit: 200,
+						config: { repo: 'acme/api' }
+					}
+				},
+				fakeDir,
+				{
+					GH_MODE: 'same_ts_mid_poll_closure',
+					GH_CALL_COUNT_FILE: sameTsCalls,
+					GH_SINCE_LOG: sinceLog
+				}
+			);
+			expect(st.error).toBeUndefined();
+			const stIds = st.result.issues.map((i) => i.external_id);
+			expect(stIds).toHaveLength(101); // #2..#102
+			expect(stIds).toContain('github:issue:acme/api#101');
+			expect(stIds).toContain('github:issue:acme/api#102');
+			const loggedSinces = require('node:fs').readFileSync(sinceLog, 'utf8').trim().split('\n');
+			expect(loggedSinces[0]).toBe('2026-12-10T09:59:59.000Z');
 
 			// 1c. Pass 3 P1 #2: Timezone offset normalization picks chronologically greater UTC 12:00Z over 13:00+02:00 (11:00Z)!
 			const tz = invokePlugin(

@@ -32,6 +32,8 @@ struct NeutralMockTrackerPlugin {
     id: String,
     received_cursors: Arc<StdMutex<Vec<String>>>,
     delay_first_poll: Arc<AtomicBool>,
+    in_flight_polls: Arc<AtomicUsize>,
+    max_in_flight_polls: Arc<AtomicUsize>,
     comment_posted: Arc<AtomicBool>,
     comment_writes: Arc<AtomicUsize>,
 }
@@ -46,6 +48,8 @@ impl TrackerPlugin for NeutralMockTrackerPlugin {
         &self,
         req: &TrackerPollIssuesRequest,
     ) -> PluginResult<TrackerPollIssuesResponse> {
+        let cur = self.in_flight_polls.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_in_flight_polls.fetch_max(cur, Ordering::SeqCst);
         self.received_cursors
             .lock()
             .unwrap()
@@ -53,6 +57,7 @@ impl TrackerPlugin for NeutralMockTrackerPlugin {
         if self.delay_first_poll.swap(false, Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(80)).await;
         }
+        self.in_flight_polls.fetch_sub(1, Ordering::SeqCst);
         if req.cursor_json.contains("\"seq\":") {
             Ok(TrackerPollIssuesResponse {
                 issues: vec![TrackerIssueItem {
@@ -251,12 +256,16 @@ async fn rfc006_phase4_security_concurrency_dry_run_and_trusted_discovery() {
 
     let received_cursors = Arc::new(StdMutex::new(Vec::new()));
     let delay_first_poll = Arc::new(AtomicBool::new(false));
+    let in_flight_polls = Arc::new(AtomicUsize::new(0));
+    let max_in_flight_polls = Arc::new(AtomicUsize::new(0));
     let comment_posted = Arc::new(AtomicBool::new(false));
     let comment_writes = Arc::new(AtomicUsize::new(0));
     state.register_tracker_plugin(Arc::new(NeutralMockTrackerPlugin {
         id: "mock-tracker".into(),
         received_cursors: received_cursors.clone(),
         delay_first_poll: delay_first_poll.clone(),
+        in_flight_polls: in_flight_polls.clone(),
+        max_in_flight_polls: max_in_flight_polls.clone(),
         comment_posted: comment_posted.clone(),
         comment_writes: comment_writes.clone(),
     }));
@@ -372,6 +381,44 @@ async fn rfc006_phase4_security_concurrency_dry_run_and_trusted_discovery() {
     assert_eq!(dry2.updated, 0);
     assert_eq!(dry2.skipped, 1);
     assert_eq!(dry2.items[0].target_repo_ids, vec!["repo-api".to_string()]);
+
+    // 4b. Pass 6 P1: Overlapping filter scopes on the SAME `(project_id, plugin_id)` (`labels=["intake"]`
+    //     vs `{}`) MUST serialize strictly end-to-end (`max_in_flight_polls == 1`)!
+    max_in_flight_polls.store(0, Ordering::SeqCst);
+    delay_first_poll.store(true, Ordering::SeqCst);
+    let (ov1, ov2) = tokio::join!(
+        send_json(
+            &app1,
+            "POST",
+            "/api/requirements/sync-tracker",
+            None,
+            serde_json::json!({
+                "project_id": "atlas",
+                "plugin_id": "mock-tracker",
+                "config": { "scope": "PROJ", "labels": ["intake"] },
+                "dry_run": false
+            })
+        ),
+        send_json(
+            &app2,
+            "POST",
+            "/api/requirements/sync-tracker",
+            None,
+            serde_json::json!({
+                "project_id": "atlas",
+                "plugin_id": "mock-tracker",
+                "config": { "scope": "PROJ" },
+                "dry_run": false
+            })
+        )
+    );
+    assert_eq!(ov1.0, StatusCode::OK);
+    assert_eq!(ov2.0, StatusCode::OK);
+    assert_eq!(
+        max_in_flight_polls.load(Ordering::SeqCst),
+        1,
+        "overlapping scopes on the same (project_id, plugin_id) must never poll concurrently"
+    );
 
     // 5. Scoped `intake:write` token is FORBIDDEN (403) on PR-link commenting!
     let (st_forbid, _) = send_json(
