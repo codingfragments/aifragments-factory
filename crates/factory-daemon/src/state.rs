@@ -1124,6 +1124,7 @@ impl AppState {
             mux_kind: MuxKind::Rex,
             ssh_host: None,
             work_root: self.work_root.to_string_lossy().into_owned(),
+            projects_root: None,
             health: health.clone(),
         });
         node.health = health;
@@ -1149,6 +1150,7 @@ impl AppState {
                 mux_kind: MuxKind::Rex,
                 ssh_host: None,
                 work_root: self.work_root.to_string_lossy().into_owned(),
+                projects_root: None,
                 health: NodeHealth {
                     status: NodeStatus::Offline,
                     message: Some("Unmeasured — awaiting initial health probe".into()),

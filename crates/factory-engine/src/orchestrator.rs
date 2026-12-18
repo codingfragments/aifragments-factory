@@ -1495,9 +1495,9 @@ impl FactoryEngine {
         };
 
         let wt_mgr = WorktreeManager::new(self.work_root.clone());
-        // RFC-006 §2.1: Defer outer git worktree materialization when parking at an initial
-        // `kind: human` stage (such as `enqueue`), persisting a valid planned workspace descriptor
-        // with `workspace_materialized = false` until leaving `enqueue`.
+        // RFC-006 §2.1 & §3.3: Defer outer git worktree materialization when parking at an initial
+        // `kind: human` stage (`enqueue`), otherwise resolve every repository via unified 5-tier
+        // `NodeRepoResolver` (incl. managed bare mirror clone + explicit refspec fetch) on the target node!
         let (workspace, workspace_materialized, newly_created_worktrees) =
             if first_stage.kind == StageKind::Human {
                 let planned = wt_mgr.plan_workspace_descriptor(
@@ -1508,14 +1508,47 @@ impl FactoryEngine {
                 )?;
                 (planned, false, Vec::new())
             } else {
+                let (node_rec, proj_roots, repo_overrides) = with_store(store, |s| {
+                    let node_id = self.transport.node_id();
+                    let node = s
+                        .list_nodes()?
+                        .into_iter()
+                        .find(|n| &n.id == node_id)
+                        .unwrap_or_else(|| Node {
+                            id: node_id.clone(),
+                            label: node_id.0.clone(),
+                            transport_kind: TransportKind::Local,
+                            mux_kind: MuxKind::Rex,
+                            ssh_host: None,
+                            work_root: self.work_root.to_string_lossy().into_owned(),
+                            projects_root: None,
+                            health: NodeHealth {
+                                status: NodeStatus::Online,
+                                message: None,
+                                git_available: true,
+                                mux_available: true,
+                                harness_available: true,
+                                checked_at_ms: now_ms,
+                            },
+                        });
+                    Ok((
+                        node,
+                        s.list_node_project_roots()?,
+                        s.list_node_repo_overrides()?,
+                    ))
+                })?;
                 let (materialized, newly_created) = wt_mgr
-                    .prepare_workspace_tracked(
+                    .prepare_workspace_on_node(
                         self.transport.as_ref(),
-                        &project.slug,
+                        &node_rec,
+                        &project,
                         &req_id,
                         &req_slug,
                         &target_repos,
+                        &proj_roots,
+                        &repo_overrides,
                         topology.as_ref(),
+                        &std::collections::BTreeMap::new(),
                     )
                     .await?;
                 (materialized, true, newly_created)

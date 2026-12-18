@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod demo;
 pub mod error;
+pub mod portability;
 pub mod v2;
 
 use std::collections::BTreeSet;
@@ -64,6 +65,11 @@ const MIGRATIONS: &[MigrationSpec] = &[
     MigrationSpec {
         version: 5,
         sql: include_str!("../migrations/0005_intake_backlog_lazy_workspace.sql"),
+        requires_fk_rebuild: false,
+    },
+    MigrationSpec {
+        version: 6,
+        sql: include_str!("../migrations/0006_multinode_repos_portability.sql"),
         requires_fk_rebuild: false,
     },
 ];
@@ -433,13 +439,21 @@ impl FactoryStore {
     }
 
     pub fn upsert_repository(&self, repo: &Repository) -> StoreResult<()> {
+        if let Some(ref url) = repo.git_url {
+            validate_credential_free_git_url(url)?;
+        }
+        if let Some(ref rel) = repo.rel_path {
+            validate_portable_rel_path(rel)?;
+        }
         let in_repo_json = serde_json::to_string(&repo.in_repo_memory_paths)?;
         self.conn.execute(
-            "INSERT INTO repositories (id, project_id, slug, local_path, default_branch, arch_role, in_repo_memory_paths_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO repositories (id, project_id, slug, git_url, rel_path, local_path, default_branch, arch_role, in_repo_memory_paths_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(id) DO UPDATE SET
                project_id = excluded.project_id,
                slug = excluded.slug,
+               git_url = excluded.git_url,
+               rel_path = excluded.rel_path,
                local_path = excluded.local_path,
                default_branch = excluded.default_branch,
                arch_role = excluded.arch_role,
@@ -448,6 +462,8 @@ impl FactoryStore {
                 repo.id,
                 repo.project_id,
                 repo.slug,
+                repo.git_url,
+                repo.rel_path,
                 repo.local_path,
                 repo.default_branch,
                 repo.arch_role,
@@ -459,7 +475,7 @@ impl FactoryStore {
 
     pub fn list_repositories(&self) -> StoreResult<Vec<Repository>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, project_id, slug, local_path, default_branch, arch_role, in_repo_memory_paths_json
+            "SELECT id, project_id, slug, git_url, rel_path, local_path, default_branch, arch_role, in_repo_memory_paths_json
              FROM repositories ORDER BY project_id ASC, slug ASC",
         )?;
         let raw = collect_rows(stmt.query_map([], |row| {
@@ -467,18 +483,33 @@ impl FactoryStore {
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
                 row.get::<_, String>(5)?,
                 row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
             ))
         })?)?;
         let mut out = Vec::with_capacity(raw.len());
-        for (id, project_id, slug, local_path, default_branch, arch_role, paths_s) in raw {
+        for (
+            id,
+            project_id,
+            slug,
+            git_url,
+            rel_path,
+            local_path,
+            default_branch,
+            arch_role,
+            paths_s,
+        ) in raw
+        {
             out.push(Repository {
                 id,
                 project_id,
                 slug,
+                git_url,
+                rel_path,
                 local_path,
                 default_branch,
                 arch_role,
@@ -495,14 +526,15 @@ impl FactoryStore {
         let mux_kind = encode_enum(&node.mux_kind)?;
         let health_json = serde_json::to_string(&node.health)?;
         self.conn.execute(
-            "INSERT INTO nodes (id, label, transport_kind, mux_kind, ssh_host, work_root, health_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO nodes (id, label, transport_kind, mux_kind, ssh_host, work_root, projects_root, health_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(id) DO UPDATE SET
                label = excluded.label,
                transport_kind = excluded.transport_kind,
                mux_kind = excluded.mux_kind,
                ssh_host = excluded.ssh_host,
                work_root = excluded.work_root,
+               projects_root = excluded.projects_root,
                health_json = excluded.health_json",
             params![
                 node.id.as_str(),
@@ -511,6 +543,7 @@ impl FactoryStore {
                 mux_kind,
                 node.ssh_host,
                 node.work_root,
+                node.projects_root,
                 health_json,
             ],
         )?;
@@ -519,7 +552,7 @@ impl FactoryStore {
 
     pub fn list_nodes(&self) -> StoreResult<Vec<Node>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, label, transport_kind, mux_kind, ssh_host, work_root, health_json
+            "SELECT id, label, transport_kind, mux_kind, ssh_host, work_root, projects_root, health_json
              FROM nodes ORDER BY id ASC",
         )?;
         let mut rows = stmt.query([])?;
@@ -527,7 +560,7 @@ impl FactoryStore {
         while let Some(row) = rows.next()? {
             let transport_s: String = row.get(2)?;
             let mux_s: String = row.get(3)?;
-            let health_s: String = row.get(6)?;
+            let health_s: String = row.get(7)?;
             out.push(Node {
                 id: NodeId(row.get(0)?),
                 label: row.get(1)?,
@@ -535,7 +568,74 @@ impl FactoryStore {
                 mux_kind: decode_enum("nodes.mux_kind", &mux_s)?,
                 ssh_host: row.get(4)?,
                 work_root: row.get(5)?,
+                projects_root: row.get(6)?,
                 health: serde_json::from_str(&health_s)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_node_project_root(&self, mapping: &NodeProjectRoot) -> StoreResult<()> {
+        if mapping.root_path.trim().is_empty() {
+            return Err(StoreError::CorruptRecord(
+                "node_project_roots.root_path must not be empty".into(),
+            ));
+        }
+        self.conn.execute(
+            "INSERT INTO node_project_roots (node_id, project_id, root_path)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(node_id, project_id) DO UPDATE SET root_path = excluded.root_path",
+            params![
+                mapping.node_id.as_str(),
+                mapping.project_id,
+                mapping.root_path
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_node_project_roots(&self) -> StoreResult<Vec<NodeProjectRoot>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT node_id, project_id, root_path FROM node_project_roots ORDER BY node_id ASC, project_id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(NodeProjectRoot {
+                node_id: NodeId(row.get(0)?),
+                project_id: row.get(1)?,
+                root_path: row.get(2)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_node_repo_override(&self, mapping: &NodeRepoOverride) -> StoreResult<()> {
+        if mapping.repo_path.trim().is_empty() {
+            return Err(StoreError::CorruptRecord(
+                "node_repo_overrides.repo_path must not be empty".into(),
+            ));
+        }
+        self.conn.execute(
+            "INSERT INTO node_repo_overrides (node_id, repo_id, repo_path)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(node_id, repo_id) DO UPDATE SET repo_path = excluded.repo_path",
+            params![mapping.node_id.as_str(), mapping.repo_id, mapping.repo_path],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_node_repo_overrides(&self) -> StoreResult<Vec<NodeRepoOverride>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT node_id, repo_id, repo_path FROM node_repo_overrides ORDER BY node_id ASC, repo_id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(NodeRepoOverride {
+                node_id: NodeId(row.get(0)?),
+                repo_id: row.get(1)?,
+                repo_path: row.get(2)?,
             });
         }
         Ok(out)
@@ -1836,14 +1936,22 @@ impl FactoryStore {
                 ],
             )?;
             for repo in repositories {
+                if let Some(ref url) = repo.git_url {
+                    validate_credential_free_git_url(url)?;
+                }
+                if let Some(ref rel) = repo.rel_path {
+                    validate_portable_rel_path(rel)?;
+                }
                 let paths_json = serde_json::to_string(&repo.in_repo_memory_paths)?;
                 tx.execute(
-                    "INSERT INTO repositories (id, project_id, slug, local_path, default_branch, arch_role, in_repo_memory_paths_json)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    "INSERT INTO repositories (id, project_id, slug, git_url, rel_path, local_path, default_branch, arch_role, in_repo_memory_paths_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                     params![
                         repo.id,
                         repo.project_id,
                         repo.slug,
+                        repo.git_url,
+                        repo.rel_path,
                         repo.local_path,
                         repo.default_branch,
                         repo.arch_role,

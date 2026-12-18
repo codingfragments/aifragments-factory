@@ -28,6 +28,150 @@ pub enum WorkspaceError {
         path: String,
         root: String,
     },
+    #[error(
+        "invalid portable rel_path `{0}`: must be relative without leading slash, Windows drive prefix, control bytes, or `..`"
+    )]
+    InvalidPortableRelPath(String),
+    #[error("invalid or credential-bearing git_url `{0}`: {1}")]
+    InvalidGitUrl(String, String),
+}
+
+/// Pure validator for `Repository.rel_path` (RFC-006 §3.4):
+/// must be non-empty, relative (no leading `/` or `\`, no Windows drive prefix like `C:`),
+/// no `..` traversal components, no NUL/control bytes.
+pub fn validate_portable_rel_path(raw: &str) -> Result<(), WorkspaceError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 240
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(WorkspaceError::InvalidPortableRelPath(raw.to_string()));
+    }
+    // Reject Windows drive prefix (e.g. `C:\...` or `C:...`).
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(WorkspaceError::InvalidPortableRelPath(raw.to_string()));
+    }
+    for seg in trimmed.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(WorkspaceError::InvalidPortableRelPath(raw.to_string()));
+        }
+    }
+    Ok(())
+}
+
+/// Pure validator for credential-free `Repository.git_url` (RFC-006 §3.4):
+/// - Rejects empty strings, whitespace/control bytes, and leading `-` (Git option injection).
+/// - Rejects embedded credentials on ALL URL schemes:
+///   - `http://` / `https://`: ANY `@` in authority (userinfo/token/password) is strictly forbidden.
+///   - `ssh://` / `git://`: password (`user:pass@host`) is forbidden; username-only (`ssh://git@host/org/repo.git`) is permitted.
+///   - SCP-style (`git@host:org/repo.git`): password (`user:pass@host:org/repo.git`) is forbidden.
+///   - Local filesystem paths / `file://` URLs are rejected for `git_url` (use `local_path` / `rel_path` instead).
+pub fn validate_credential_free_git_url(raw: &str) -> Result<(), WorkspaceError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return Err(WorkspaceError::InvalidGitUrl(
+            raw.to_string(),
+            "must be 1..=512 characters".into(),
+        ));
+    }
+    if trimmed.starts_with('-') {
+        return Err(WorkspaceError::InvalidGitUrl(
+            raw.to_string(),
+            "must not start with `-`".into(),
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(WorkspaceError::InvalidGitUrl(
+            raw.to_string(),
+            "must not contain whitespace or control characters".into(),
+        ));
+    }
+
+    if let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+    {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() {
+            return Err(WorkspaceError::InvalidGitUrl(
+                raw.to_string(),
+                "missing host in HTTP(S) git_url".into(),
+            ));
+        }
+        if authority.contains('@') {
+            return Err(WorkspaceError::InvalidGitUrl(
+                raw.to_string(),
+                "embedded credentials/userinfo are strictly forbidden in http(s) git_url".into(),
+            ));
+        }
+        return Ok(());
+    }
+
+    if let Some(rest) = trimmed
+        .strip_prefix("ssh://")
+        .or_else(|| trimmed.strip_prefix("git://"))
+    {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() {
+            return Err(WorkspaceError::InvalidGitUrl(
+                raw.to_string(),
+                "missing host in ssh/git URL".into(),
+            ));
+        }
+        if let Some((userinfo, host)) = authority.rsplit_once('@') {
+            if host.is_empty() {
+                return Err(WorkspaceError::InvalidGitUrl(
+                    raw.to_string(),
+                    "missing host after `@`".into(),
+                ));
+            }
+            if userinfo.is_empty() || userinfo.contains(':') || userinfo.contains('@') {
+                return Err(WorkspaceError::InvalidGitUrl(
+                    raw.to_string(),
+                    "embedded password or malformed userinfo is forbidden in git_url".into(),
+                ));
+            }
+        }
+        return Ok(());
+    }
+
+    if trimmed.contains("://") {
+        return Err(WorkspaceError::InvalidGitUrl(
+            raw.to_string(),
+            "unsupported git_url scheme (expected https://, http://, ssh://, git://, or SCP-style user@host:org/repo.git)".into(),
+        ));
+    }
+
+    // SCP-style remote: `<user>@<host>:<path>` (no `:` before `@`, non-empty host and repo path).
+    if let Some((left, repo_path)) = trimmed.split_once(':') {
+        if repo_path.is_empty() || repo_path.starts_with('/') {
+            return Err(WorkspaceError::InvalidGitUrl(
+                raw.to_string(),
+                "SCP-style git_url must have a non-empty relative repository path after `:`".into(),
+            ));
+        }
+        if let Some((userinfo, host)) = left.rsplit_once('@') {
+            if userinfo.is_empty()
+                || userinfo.contains(':')
+                || userinfo.contains('@')
+                || host.is_empty()
+            {
+                return Err(WorkspaceError::InvalidGitUrl(
+                    raw.to_string(),
+                    "embedded password or invalid user@host in SCP-style git_url".into(),
+                ));
+            }
+            return Ok(());
+        }
+    }
+
+    Err(WorkspaceError::InvalidGitUrl(
+        raw.to_string(),
+        "expected a credential-free remote Git URL (https://, ssh://, git://, or git@host:org/repo.git)".into(),
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -54,6 +198,17 @@ pub struct Repository {
     pub id: String,
     pub project_id: String,
     pub slug: String,
+    /// Portable credential-free Git remote URL (e.g. `git@github.com:org/api.git`).
+    /// Enables zero-setup managed bare mirror clones on remote worker nodes (RFC-006 §3.2).
+    #[serde(default)]
+    pub git_url: Option<String>,
+    /// Portable path relative to a Project root directory (e.g. `api` or `services/api`),
+    /// validated to forbid absolute paths and `..` traversal components (RFC-006 §3.2).
+    #[serde(default)]
+    pub rel_path: Option<String>,
+    /// Legacy M1 single-node absolute checkout path (local fallback only; omitted when exporting
+    /// with `--redact-paths`).
+    #[serde(default)]
     pub local_path: String,
     pub default_branch: String,
     pub arch_role: String,
@@ -93,7 +248,28 @@ pub struct Node {
     pub mux_kind: MuxKind,
     pub ssh_host: Option<String>,
     pub work_root: String,
+    /// Optional default root directory containing Project checkouts on this Node (RFC-006 §3.2).
+    #[serde(default)]
+    pub projects_root: Option<String>,
     pub health: NodeHealth,
+}
+
+/// Explicit per-(Node, Project) root directory mapping (RFC-006 §3.2, Tier 2 resolution).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct NodeProjectRoot {
+    pub node_id: NodeId,
+    pub project_id: String,
+    pub root_path: String,
+}
+
+/// Explicit per-(Node, Repository) checkout override (RFC-006 §3.2, Tier 1 resolution).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct NodeRepoOverride {
+    pub node_id: NodeId,
+    pub repo_id: String,
+    pub repo_path: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]

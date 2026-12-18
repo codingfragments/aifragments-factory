@@ -4,6 +4,7 @@ pub mod dag;
 pub mod error;
 pub mod orchestrator;
 pub mod plan_v2;
+pub mod repo_resolver;
 pub mod restack;
 pub mod sensor;
 pub mod v2_runtime;
@@ -27,6 +28,7 @@ pub use plan_v2::{
     select_ready_changes, supersede_active_plan_for_replan,
     supersede_active_plan_with_optional_draft,
 };
+pub use repo_resolver::{MIRROR_FETCH_REFSPEC, NodeRepoResolver, ResolvedNodeRepo};
 pub use restack::{
     ArtifactInputManifest, ConflictRepoContext, PinnedArtifactInputs, RestackOutcome,
     conflict_repo_id_from_attempt_chain, materialize_resolved_diff_for_merge_verifier,
@@ -235,6 +237,8 @@ mod tests {
             id: "r-api".into(),
             project_id: "p-atlas".into(),
             slug: "api".into(),
+            git_url: None,
+            rel_path: None,
             local_path: repo_api_dir.to_string_lossy().into_owned(),
             default_branch: "main".into(),
             arch_role: "backend".into(),
@@ -244,6 +248,8 @@ mod tests {
             id: "r-sdk".into(),
             project_id: "p-atlas".into(),
             slug: "sdk".into(),
+            git_url: None,
+            rel_path: None,
             local_path: repo_sdk_dir.to_string_lossy().into_owned(),
             default_branch: "main".into(),
             arch_role: "client".into(),
@@ -270,6 +276,8 @@ mod tests {
             id: "r-bad".into(),
             project_id: "p-atlas".into(),
             slug: "bad".into(),
+            git_url: None,
+            rel_path: None,
             local_path: tmp
                 .join("origin/nonexistent")
                 .to_string_lossy()
@@ -600,6 +608,8 @@ stages:
                 id: "repo-factory".into(),
                 project_id: "proj-factory".into(),
                 slug: "aifragments-factory".into(),
+                git_url: None,
+                rel_path: None,
                 local_path: repo_dir.to_string_lossy().into_owned(),
                 default_branch: "main".into(),
                 arch_role: "monorepo-core".into(),

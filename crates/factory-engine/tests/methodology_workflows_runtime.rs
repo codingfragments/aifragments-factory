@@ -247,6 +247,7 @@ fn setup_env(tag: &str) -> TestEnv {
             mux_kind: MuxKind::Rex,
             ssh_host: None,
             work_root: work_root.to_string_lossy().into_owned(),
+            projects_root: None,
             health: NodeHealth {
                 status: NodeStatus::Online,
                 git_available: true,
@@ -276,6 +277,8 @@ fn setup_env(tag: &str) -> TestEnv {
             id: "repo-api".into(),
             project_id: "proj-test".into(),
             slug: "api".into(),
+            git_url: None,
+            rel_path: None,
             local_path: repo_dir.to_string_lossy().into_owned(),
             default_branch: "main".into(),
             arch_role: "api-service".into(),
