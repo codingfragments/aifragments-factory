@@ -141,13 +141,14 @@ When a run pauses or you want live interactive takeover on the remote coordinato
        '.stage_attempts[] | select(.run_id == $r and .mux_handle != null) | {id, status, mux_handle}'
 
    # Focus your local Rex.app client on the remote pane using the verified remote Rex syntax:
+   set attempt_id "att-example-id"   # from stage_attempts[].id above
    set session_id "rex-sess-example"
    set block_id "rex-blk-example"
    rex -S ssh://remote-coord focus \
      -s $session_id \
      $block_id
    ```
-2. Submitting interactive input inside that remote Rex `pi` pane triggers the exact same `PausedForTakeover` lease; release it via `factory run handback $attempt_id` or **Hand Back to Factory** in the Web UI.
+2. Submitting interactive input inside that remote Rex `pi` pane triggers the exact same `PausedForTakeover` lease; release it via `factory run handback $attempt_id` (using `stage_attempts[].id`) or **Hand Back to Factory** in the Web UI.
 
 ---
 
