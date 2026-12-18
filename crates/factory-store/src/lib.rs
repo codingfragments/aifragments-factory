@@ -819,11 +819,11 @@ impl FactoryStore {
                 || att_paused > 0
                 || ch_paused > 0
             {
-                // Still pre-spawn (`spawn_started_at_ms` NOT set) — release `admitted_at_ms` safely!
+                // Still demonstrably pre-spawn (`spawn_started_at_ms IS NULL`) — release `admitted_at_ms` safely!
                 tx.execute(
                     "UPDATE stage_attempts
                      SET admitted_at_ms = NULL
-                     WHERE id = ?1 AND status = 'queued' AND mux_handle_json IS NULL",
+                     WHERE id = ?1 AND status = 'queued' AND spawn_started_at_ms IS NULL AND mux_handle_json IS NULL",
                     params![attempt_id],
                 )?;
                 return Ok(SpawnStartOutcome::DeferredForTakeover);
@@ -833,6 +833,13 @@ impl FactoryStore {
                 run_status.as_deref(),
                 None | Some("completed" | "failed" | "cancelled" | "needs_intervention")
             ) {
+                // P1 #1: Release demonstrably pre-spawn reservation so ineligible Runs never leak capacity!
+                tx.execute(
+                    "UPDATE stage_attempts
+                     SET admitted_at_ms = NULL
+                     WHERE id = ?1 AND status = 'queued' AND spawn_started_at_ms IS NULL AND mux_handle_json IS NULL",
+                    params![attempt_id],
+                )?;
                 return Ok(SpawnStartOutcome::ReservationLost);
             }
 
@@ -847,15 +854,23 @@ impl FactoryStore {
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?;
-                let Some((c_status, p_status)) = ch_and_plan else {
-                    return Ok(SpawnStartOutcome::ReservationLost);
+                let ineligible = match ch_and_plan {
+                    None => true,
+                    Some((c_status, p_status)) => {
+                        p_status != "active"
+                            || matches!(
+                                c_status.as_str(),
+                                "merged" | "superseded" | "cancelled" | "needs_intervention"
+                            )
+                    }
                 };
-                if p_status != "active"
-                    || matches!(
-                        c_status.as_str(),
-                        "merged" | "superseded" | "cancelled" | "needs_intervention"
-                    )
-                {
+                if ineligible {
+                    tx.execute(
+                        "UPDATE stage_attempts
+                         SET admitted_at_ms = NULL
+                         WHERE id = ?1 AND status = 'queued' AND spawn_started_at_ms IS NULL AND mux_handle_json IS NULL",
+                        params![attempt_id],
+                    )?;
                     return Ok(SpawnStartOutcome::ReservationLost);
                 }
             }
@@ -921,14 +936,30 @@ impl FactoryStore {
                      WHERE id = ?3",
                     params![ni_att, now_ms, att_id],
                 )?;
-                tx.execute(
-                    "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
-                    params![ni_run, now_ms, run_id],
-                )?;
+                // P1 #2: Preserve sibling `paused_for_takeover` and terminal Run states while
+                // recording durable `NeedsIntervention` on the owning Change!
                 if let Some(cid) = ch_id {
                     tx.execute(
-                        "UPDATE changes SET status = ?1, updated_at_ms = ?2 WHERE id = ?3 AND run_id = ?4",
+                        "UPDATE changes SET status = ?1, updated_at_ms = ?2
+                         WHERE id = ?3 AND run_id = ?4
+                           AND status NOT IN ('merged', 'superseded', 'cancelled', 'paused_for_takeover')",
                         params![ni_ch, now_ms, cid, run_id],
+                    )?;
+                    let all_chs = self.list_changes(Some(&run_id), None)?;
+                    let agg = aggregate_run_status_from_changes(&all_chs);
+                    let agg_s = encode_enum(&agg)?;
+                    tx.execute(
+                        "UPDATE runs SET status = ?1, updated_at_ms = ?2
+                         WHERE id = ?3
+                           AND status NOT IN ('paused_for_takeover', 'completed', 'failed', 'cancelled')",
+                        params![agg_s, now_ms, run_id],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE runs SET status = ?1, updated_at_ms = ?2
+                         WHERE id = ?3
+                           AND status NOT IN ('paused_for_takeover', 'completed', 'failed', 'cancelled')",
+                        params![ni_run, now_ms, run_id],
                     )?;
                 }
             }
@@ -1208,14 +1239,30 @@ impl FactoryStore {
                  WHERE id = ?3 AND run_id = ?4",
                 params![att_ni, now_ms, attempt_id, run_id],
             )?;
-            tx.execute(
-                "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
-                params![run_ni, now_ms, run_id],
-            )?;
+            // P1 #2: Preserve sibling `paused_for_takeover` and terminal Run states while marking
+            // the owning Change `NeedsIntervention` so post-handback aggregation exposes it!
             if let Some(cid) = change_id {
                 tx.execute(
-                    "UPDATE changes SET status = ?1, updated_at_ms = ?2 WHERE id = ?3 AND run_id = ?4",
+                    "UPDATE changes SET status = ?1, updated_at_ms = ?2
+                     WHERE id = ?3 AND run_id = ?4
+                       AND status NOT IN ('merged', 'superseded', 'cancelled', 'paused_for_takeover')",
                     params![ch_ni, now_ms, cid, run_id],
+                )?;
+                let all_chs = self.list_changes(Some(run_id), None)?;
+                let agg = aggregate_run_status_from_changes(&all_chs);
+                let agg_s = encode_enum(&agg)?;
+                tx.execute(
+                    "UPDATE runs SET status = ?1, updated_at_ms = ?2
+                     WHERE id = ?3
+                       AND status NOT IN ('paused_for_takeover', 'completed', 'failed', 'cancelled')",
+                    params![agg_s, now_ms, run_id],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE runs SET status = ?1, updated_at_ms = ?2
+                     WHERE id = ?3
+                       AND status NOT IN ('paused_for_takeover', 'completed', 'failed', 'cancelled')",
+                    params![run_ni, now_ms, run_id],
                 )?;
             }
             Ok(())

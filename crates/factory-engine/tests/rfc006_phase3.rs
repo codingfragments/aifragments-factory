@@ -3345,6 +3345,141 @@ stages:
             aggregate_run_status_from_changes(&all_chs),
             RunStatus::NeedsIntervention
         );
+
+        // 6. P1 #2 (Pass 9): `quarantine_post_spawn_failure_atomic` AND `clear_stale_harness_admissions`
+        //    MUST ALSO preserve sibling `PausedForTakeover` while recording Change `NeedsIntervention`!
+        ch_sib.status = ChangeStatus::PausedForTakeover;
+        s.upsert_change(&ch_sib).unwrap();
+        s.update_run_status("run-p6", RunStatus::PausedForTakeover, None, 70)
+            .unwrap();
+        s.quarantine_post_spawn_failure_atomic("run-p6", "att-p6", Some("ch-p6"), 71)
+            .unwrap();
+        let run_q_tk = s
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == "run-p6")
+            .unwrap();
+        assert_eq!(run_q_tk.status, RunStatus::PausedForTakeover);
+    }
+
+    // 7. P1 #1 (Pass 9): Run enters `NeedsIntervention` DURING async `ensure_session` ->
+    //    `mark_harness_spawn_started_atomic` releases demonstrably pre-spawn `admitted_at_ms`
+    //    so Node capacity drops back to 0 (no permanent leak!) and zero spawns occur!
+    {
+        let s = store3.lock().unwrap();
+        s.update_run_status("run-drop", RunStatus::Running, None, 80)
+            .unwrap();
+    }
+    struct InterventionDuringPrepMux {
+        store_ref: Arc<Mutex<FactoryStore>>,
+        run_id: String,
+        spawn_calls: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl MultiplexerAdapter for InterventionDuringPrepMux {
+        fn kind(&self) -> MuxKind {
+            MuxKind::Rex
+        }
+        async fn check_available(&self) -> MuxResult<MuxHealth> {
+            Ok(MuxHealth {
+                kind: MuxKind::Rex,
+                available: true,
+                version: Some("mock".into()),
+                message: None,
+            })
+        }
+        async fn ensure_session(&self, label: &str, _cwd: &str) -> MuxResult<String> {
+            let s = self.store_ref.lock().unwrap();
+            s.update_run_status(&self.run_id, RunStatus::NeedsIntervention, None, 85)
+                .unwrap();
+            Ok(format!("sess-{label}"))
+        }
+        async fn spawn_block(&self, _session_id: &str, _spec: SpawnSpec) -> MuxResult<MuxHandle> {
+            self.spawn_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(MuxHandle {
+                node_id: NodeId::local(),
+                mux_kind: MuxKind::Rex,
+                session_id: "s".into(),
+                window_id: "w".into(),
+                block_id: "b".into(),
+                session_label: "lbl".into(),
+            })
+        }
+        async fn block_status(&self, _handle: &MuxHandle) -> MuxResult<BlockStatus> {
+            Ok(BlockStatus::Running)
+        }
+        async fn capture(
+            &self,
+            _handle: &MuxHandle,
+            _format: CaptureFormat,
+            _trim: bool,
+        ) -> MuxResult<String> {
+            Ok(String::new())
+        }
+        async fn send_input(
+            &self,
+            _handle: &MuxHandle,
+            _text: &str,
+            _submit: bool,
+        ) -> MuxResult<()> {
+            Ok(())
+        }
+        async fn send_key(&self, _handle: &MuxHandle, _key: &str) -> MuxResult<()> {
+            Ok(())
+        }
+        async fn kill_block(&self, _handle: &MuxHandle) -> MuxResult<()> {
+            Ok(())
+        }
+        async fn kill_session(&self, _session_id: &str) -> MuxResult<()> {
+            Ok(())
+        }
+        async fn focus_client(
+            &self,
+            _client_id: Option<&str>,
+            _handle: &MuxHandle,
+        ) -> MuxResult<FocusOutcome> {
+            Ok(FocusOutcome::ManualHint {
+                reason: "mock".into(),
+                cli_command: "rex attach".into(),
+            })
+        }
+    }
+    let ni_spawns = Arc::new(AtomicUsize::new(0));
+    let ni_engine = FactoryEngine::new(
+        Arc::new(factory_transport::LocalTransport::new(NodeId::local())),
+        Arc::new(InterventionDuringPrepMux {
+            store_ref: store3.clone(),
+            run_id: "run-drop".into(),
+            spawn_calls: ni_spawns.clone(),
+        }),
+        Arc::new(factory_harness::PiHarnessAdapter::new()),
+        base_dir.clone(),
+        None,
+    );
+    let ni_res = ni_engine
+        .launch_queued_v2_attempt(&store3, "run-drop", "att-drop")
+        .await;
+    assert!(matches!(
+        ni_res,
+        Err(factory_engine::EngineError::ReservationLost { .. })
+    ));
+    assert_eq!(ni_spawns.load(Ordering::SeqCst), 0);
+    {
+        let s = store3.lock().unwrap();
+        // Demonstrably pre-spawn reservation was released cleanly (Node active == 0, Run stays NeedsIntervention)!
+        assert_eq!(
+            s.count_active_harness_attempts_on_node(NodeId::local().as_str(), None)
+                .unwrap(),
+            0
+        );
+        let run_ni = s
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == "run-drop")
+            .unwrap();
+        assert_eq!(run_ni.status, RunStatus::NeedsIntervention);
     }
 
     let _ = std::fs::remove_dir_all(&base_dir);
