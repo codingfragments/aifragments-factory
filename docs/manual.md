@@ -20,6 +20,12 @@ Available across every page (`/`, `/runs/[id]`, `/hub`):
 - **Theme Switcher (`☾ Macchiato` / `☀ Latte`):** Zero-FOUC toggle between **Catppuccin Macchiato (dark)** and **Catppuccin Latte (light)**, persisted in `localStorage` and verified to WCAG AA (`>= 4.5:1`) contrast.
 - **Global Local Feedback Button (`Feedback N`):** Opens a slide-over drawer on any page to log bugs, feature ideas, or UX polish directly into SQLite `feedback_items` (auto-capturing current route, project, run, and stage) with status triage (`new`, `triaged`, `promoted`, `done`, `dismissed`) and 1-click Markdown export (`GET /api/feedback/export.md`).
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/web-feedback-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/web-feedback-light.png">
+  <img alt="Global Local Feedback Drawer" src="assets/screenshots/web-feedback-dark.png">
+</picture>
+
 ### 1.2 Seven-Column Semantic Swimlane Kanban (`/`)
 - **Project Swimlanes:** One horizontal swimlane per registered Project, grouped into the 7 canonical RFC-004 columns:
   `INTAKE` · `DISCOVER` · `PLAN` · `IMPLEMENT` · `VERIFY` · `PR & MERGE` · `DONE`.
@@ -32,6 +38,18 @@ Available across every page (`/`, `/runs/[id]`, `/hub`):
   - **`+ New Requirement (6-Stage DAG)`:** Opens the full pipeline launcher — select Project, target repositories, title/description, and a **Workflow v2 Playbook** from the live `GET /api/workflows` catalog (or legacy `default-sdlc-v1`), then click **`Start Pipeline`**.
   - **`Quick Single Stage`:** Launches a standalone interactive `pi` + `factory-bridge.ts` stage directly on a local repository path (disabled in `--demo` mode).
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/web-board-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/web-board-light.png">
+  <img alt="7-Column Semantic Swimlane Kanban" src="assets/screenshots/web-board-dark.png">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/web-new-requirement-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/web-new-requirement-light.png">
+  <img alt="Start New Requirement Workflow v2 Launcher Modal" src="assets/screenshots/web-new-requirement-dark.png">
+</picture>
+
 ### 1.3 Run Detail, Interactive Branching DAG & Gate Workspace (`/runs/[id]`)
 - **Pending Interactive Gates Panel (Top):**
   - **`ASK`:** 1–4 structured questions (2–4 options each, single- or multi-select, recommended badge, custom text answer). Requires an explicit answer for every question before submitting.
@@ -39,12 +57,32 @@ Available across every page (`/`, `/runs/[id]`, `/hub`):
   - **`GRILL`:** Round-by-round adversarial pre-mortem showing prior decisions and requiring an explicit choice or custom answer.
   - **`STAGE_APPROVAL`:** Approve / Revise gate showing linked artifacts (`plan.md`, `arch-check.json`, `docs-diff.md`) and memory proposals.
   - **`HUMAN_STAGE_DECISION`:** Zero-harness v2 stage decision presenting linked artifacts (when attached), an optional **`plan.yaml` override editor** when `allow_plan_edit: true` (validated for DAG & project repo membership before resolving), and buttons for every declared transition (`start`, `approve`, `revise`, `cancel`).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/web-gates-brief-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/web-gates-brief-light.png">
+  <img alt="Interactive BRIEF Gate Card with Context Tray and Structured Decision" src="assets/screenshots/web-gates-brief-dark.png">
+</picture>
+
 - **Interactive Branching Task-History DAG (`DAG Graph View` | `Compact List` toggle):**
   - Renders `Requirement → Run → Outer Stages → Plans (v1..vN) → Changes → StageAttempts` as a clean horizontal swimlane SVG graph.
   - **Legend & Visual Encoding:**
     - **Forward transitions** (`blue`/`lavender`), **Backtrack / Conflict arcs** (`peach` dashed curve), **Git Stacked PR lineage** (`teal`, from `change_repo_prs.parent_change_id`), **Logical `depends on`** (`sky`, from `change.depends_on`), **Human Gate** (`yellow` border), **External Wait / Replan** (`lavender` dashed curve).
     - **Show superseded plans** checkbox toggles historical Plans (`Plan v1`) without shifting chronological attribution.
   - **Synchronized Node Inspector & Inline Artifact Viewer:** Clicking any Run, Plan, Change, or StageAttempt node updates the inspector panel directly beneath the graph — displaying status, persona, node, verdict/transition, per-repo PR table (branch, base, PR #, restack state), inline Markdown artifacts (`merge-verify.md`, `review.md`, `docs-diff.md`), and structured **Cross-Architecture Report cards** (`arch-check.json` with `HardBlocker` vs. `Advisory` badges).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/web-dag-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/web-dag-light.png">
+  <img alt="Interactive Branching Task-History DAG — Plan v1 to v2 Replan and Stacked PR Lineage" src="assets/screenshots/web-dag-dark.png">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/web-dag-conflict-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/web-dag-conflict-light.png">
+  <img alt="Conflict-Resolution Backtrack Chain and Inline merge-verify.md Artifact Inspector" src="assets/screenshots/web-dag-conflict-dark.png">
+</picture>
+
 - **Live Steering, Takeover & Event Stream:**
   - Send **`Steer`** or **`Follow-up`** messages mid-turn (`POST /api/stages/{attempt_id}/steer`), stop an active turn with **`Abort Turn`**, jump into the terminal pane via **`Switch Rex to Agent ↗`**, and release a `PausedForTakeover` lease with **`Hand Back to Factory`**.
   - Live normalized `HarnessEvent` stream displays turns, tool calls, model failovers, token usage, cost, and takeover transitions.
@@ -56,21 +94,62 @@ Deep-link directly to any pillar via `/hub?tab=personas|workflows|skills|memory|
    - Cards for all 8 built-in personas + custom personas showing ordered model failover chain (`primary` + `fallback #N`), transient-error threshold, skills/extensions chips, Persona MCP badge, and USD budget cap.
    - **`+ New Persona`** / **`Edit`** opens a native focus-trapped `<dialog>` with UTF-8 byte-length validation matching the daemon 1:1 and a **lossless structured MCP Server editor** (explicit `Command (stdio)` vs. `HTTP(S) URL` transport, individual exact argument rows preserving spaces/pipes/empty strings, and env-var-name-only `env_passthrough`).
    - **`Delete`** is disabled for built-in personas and returns `409 Conflict` if any `stage_attempts` row references the persona.
+
+   <picture>
+     <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/web-hub-personas-dark.png">
+     <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/web-hub-personas-light.png">
+     <img alt="Factory Hub — Personas Pillar" src="assets/screenshots/web-hub-personas-dark.png">
+   </picture>
+
 2. **Workflows (`/hub?tab=workflows`):**
    - Interactive catalog of all 5 built-in Workflow v2 playbooks (`feature-sdlc-v2`, `refactor-stacked-v2`, `bugfix-fast-v2`, `research-spike-v2`, `doc-sync-v2`), displaying delivery policy (`branch_strategy`, `merge_mode`, `on_plan_invalidated`, `max_plan_revisions`, `conflict_policy`), `task_max_bytes`, outer stages, sensor poll intervals (`pr-sensor 90s`), and nested 8-stage `Per-Change Loop` cards.
+
+   <picture>
+     <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/web-hub-workflows-dark.png">
+     <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/web-hub-workflows-light.png">
+     <img alt="Factory Hub — Workflow v2 Playbook Catalog" src="assets/screenshots/web-hub-workflows-dark.png">
+   </picture>
+
 3. **Skills & MCP (`/hub?tab=skills`):**
    - Aggregated catalog of Persona-declared skills and extensions (`factory-bridge.ts`) plus the **Persona-Layer MCP Opt-In Declarations** audit table. *(The domain contract defines deterministic 3-layer `Global → Project → Persona` merging via `resolve_mcp_allowlist`; in `v0.1.0`, live stage launches apply each Persona's declared `mcp_allowlist` directly into the isolated Pi profile, passing `--no-mcp` when empty and never inheriting `~/.pi/agent/mcp.json`.)*
+
+   <picture>
+     <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/web-hub-skills-dark.png">
+     <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/web-hub-skills-light.png">
+     <img alt="Factory Hub — Skills, Extensions and Persona-Layer MCP Declarations" src="assets/screenshots/web-hub-skills-dark.png">
+   </picture>
+
 4. **Memory & Awareness (`/hub?tab=memory`):**
    - **Awareness Feed:** Tier-3 `auto_with_awareness` journal showing status pills (`Needs Review`, `Acknowledged`, `Reverted`, `Revert Conflict`), target layer, path, commit SHA, diff preview, and 1-click **`Acknowledge`** / **`Revert Commit`** (truthfully surfacing `revert_conflict` warnings).
    - **Memory Promotion Proposals:** Tier-2 `approval_gate` queue with **`Accept & Promote`** / **`Reject`**.
    - **6-Dimension Orthogonal Memory Explorer:** Filters `snapshot.memory_docs` by dimension (`Global · Strict PR`, `Project · Approval Gate`, `Repository · Approval Gate`, `WorkflowType · Auto + Awareness`, `Persona · Auto + Awareness`, `Task · Ephemeral / Run`) and source (`Factory Memory Repo` vs. `In-Repo (Read-Only)`).
      - *Live vs. Demo Scope:* Live daemon FTS5 (`memory_docs`/`memory_fts`) indexes the **5 durable Git-backed dimensions** plus configured `in_repo_memory_paths` (read from `default_branch`); ephemeral Task scratchpads live separately in `task_memory_entries` (demo fixtures include a sample Task `MemoryDoc` so all 6 tabs render). Content-based `memoryDocsRevision` preserves active search results across unrelated SSE refreshes.
      - *Stage Bundle Compiler Note:* Live stage-bundle construction currently calls `compile_memory_slice` (`DEFAULT_MEMORY_SLICE_MAX_CHARS`, Global/Project/Repository docs + FTS relevance hits); `compile_memory_slice_v2` (all 6 dimensions + per-scope `task_max_bytes`) is implemented in `factory-memory` and tracked for live bundle wiring.
+
+   <picture>
+     <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/web-hub-memory-dark.png">
+     <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/web-hub-memory-light.png">
+     <img alt="Factory Hub — 6-Dimension Memory Explorer and Awareness Feed" src="assets/screenshots/web-hub-memory-dark.png">
+   </picture>
+
 5. **Nodes & Plugins (`/hub?tab=nodes`):**
    - Compute worker node cards (`local` + M2 SSH hints) showing `id`, `transport_kind`, `mux_kind`, `work_root`, optional outbound `ssh_host`, and `✓ git` / `✓ mux/rex` / `✓ harness/pi` probes.
    - Built-in & JSON-RPC 2.0 stdio plugin registry with versions and capability chips.
+
+   <picture>
+     <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/web-hub-nodes-dark.png">
+     <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/web-hub-nodes-light.png">
+     <img alt="Factory Hub — Compute Worker Nodes and Vendor-Neutral Plugins" src="assets/screenshots/web-hub-nodes-dark.png">
+   </picture>
+
 6. **Telemetry (`/hub?tab=telemetry`):**
    - Aggregate KPI cards (**Total Cost**, **Input Tokens**, **Output Tokens**, **Cache Read**, **Failovers / Retries**) + per-run ledger linking directly to `/runs/[id]`.
+
+   <picture>
+     <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/web-hub-telemetry-dark.png">
+     <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/web-hub-telemetry-light.png">
+     <img alt="Factory Hub — Telemetry and Cost Rollup" src="assets/screenshots/web-hub-telemetry-dark.png">
+   </picture>
 
 ---
 
@@ -88,6 +167,24 @@ Designed for keyboard-first operators working inside terminal multiplexers (`>= 
 - **View 1 (`1:Runs`):** Stateful scrolling Runs list (left) + scrollable **ASCII Branching Task-History DAG** (right), separating logical `depends_on` from Git `git stacked-on`, marking `↩` conflict/backtrack attempts and `ACTIVE BLOCKERS`.
 - **View 2 (`2:Gates`):** Stateful scrolling Pending Gates queue + structured Gate Preview.
 - **View 3 (`3:Hub`):** Compact scrollable overview of Personas, 6-Dimension Memory + Awareness counts, Nodes (`git`/`mux`/`pi`), Plugins, Telemetry totals, and Feedback count.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/tui-runs-dag-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/tui-runs-dag-light.png">
+  <img alt="Ratatui TUI — Runs List and ASCII Branching Task-History DAG" src="assets/screenshots/tui-runs-dag-dark.png">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/tui-gates-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/tui-gates-light.png">
+  <img alt="Ratatui TUI — Pending Gates Queue and Preview" src="assets/screenshots/tui-gates-dark.png">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/tui-hub-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/tui-hub-light.png">
+  <img alt="Ratatui TUI — Compact Factory Hub Summary" src="assets/screenshots/tui-hub-dark.png">
+</picture>
 
 ### 2.2 Complete TUI Keybinding Reference
 
@@ -112,6 +209,24 @@ Every gate modal starts with **zero pre-selected decisions** so accidental `Ente
 - **`HumanStageDecision`:** Move with `↑`/`↓`, press `Space` to confirm transition selection, optionally `Tab` for a note, then `Enter`.
 - **`Ask` / `Grill`:** Move with `↑`/`↓`, press `Space` to select (or deselect single-select for a custom-only answer), `Tab` for custom answer / next question, then `Enter`.
 - **`Brief`:** Two-pane layout — top pane scrolls full Brief content (`title`, `goal`, `main_point`, `purpose`, `key_points`, `details`, `remember`, and full question prompts) with `↑`/`↓` or `PgUp`/`PgDn`; press `Space` on Chunks to acknowledge a questionless Brief, or `Tab` through structured questions and `Notes`, then `Enter`.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/tui-gate-modal-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/tui-gate-modal-light.png">
+  <img alt="Ratatui TUI — Interactive HumanStageDecision Gate Modal" src="assets/screenshots/tui-gate-modal-dark.png">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/tui-rex-fallback-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/tui-rex-fallback-light.png">
+  <img alt="Ratatui TUI — Dedicated Copyable Rex Focus Command Modal" src="assets/screenshots/tui-rex-fallback-dark.png">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/tui-feedback-modal-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/tui-feedback-modal-light.png">
+  <img alt="Ratatui TUI — Global Local Feedback Modal" src="assets/screenshots/tui-feedback-modal-dark.png">
+</picture>
 
 ---
 
@@ -191,3 +306,13 @@ Custom Workflow v2 YAML (`version: 2`) exposes three primary configuration level
   - `task_max_bytes`: per-stage task memory byte budget validated in schema and consumed by `compile_memory_slice_v2` *(not yet wired into live v0.1.0 bundle compilation, which uses `compile_memory_slice`)*
 - **Per-stage guards (inside `stages[]`):**
   - `max_retries` on `harness` stages, `max_cycles` on cyclic `human`/`wait` stages *(the validator requires every cycle in the stage graph to be broken by bounded vertices — i.e., removing stages with `max_retries >= 1`, `max_cycles >= 1`, or `change_loop` stages when `delivery.max_plan_revisions >= 1` must make the graph acyclic)*, `allow_plan_edit` on `human` stages, `require_human_confirm` on `merge` stages, and `sensor.poll_interval_secs` on `wait` stages.
+
+---
+
+## 4. Regenerating Documentation Screenshots (Contributors)
+
+Every dark/light screenshot in `docs/assets/screenshots/` is generated deterministically from `--demo` fixtures via:
+```fish
+mise run docs-screenshots
+```
+This runs `scripts/capture-docs-screenshots.mjs` against the embedded `factory daemon run --demo` (via headless Chrome/Chromium CDP) and `factory-tui`'s `TestBackend` SVG exporter, refreshing all 36 Retina 2× PNGs in place.

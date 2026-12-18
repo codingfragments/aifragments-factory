@@ -903,47 +903,68 @@ mod tests {
         let out = std::path::PathBuf::from(dir);
         std::fs::create_dir_all(&out).unwrap();
         let fresh = client.fetch_state().await.unwrap();
+        let mut term = Terminal::new(TestBackend::new(146, 44)).unwrap();
+
+        let export_pair = |term: &mut Terminal<TestBackend>, app: &mut App, stem: &str| {
+            app.theme = ThemeKind::Macchiato;
+            term.draw(|f| render(f, app)).unwrap();
+            std::fs::write(
+                out.join(format!("{stem}-dark.svg")),
+                buffer_to_svg(term.backend().buffer(), app.palette()),
+            )
+            .unwrap();
+
+            app.theme = ThemeKind::Latte;
+            term.draw(|f| render(f, app)).unwrap();
+            std::fs::write(
+                out.join(format!("{stem}-light.svg")),
+                buffer_to_svg(term.backend().buffer(), app.palette()),
+            )
+            .unwrap();
+        };
+
+        // 1. Runs + ASCII Branching Task-History DAG
         let mut vis = App::new(
-            fresh,
+            fresh.clone(),
             ThemeKind::Macchiato,
             true,
             "standalone --demo".into(),
         );
         vis.selected_run_id = Some("run-atlas-stacked-v2".into());
-        let mut term = Terminal::new(TestBackend::new(146, 44)).unwrap();
+        export_pair(&mut term, &mut vis, "tui-runs-dag");
 
-        term.draw(|f| render(f, &vis)).unwrap();
-        std::fs::write(
-            out.join("tui-runs-dag-dark.svg"),
-            buffer_to_svg(term.backend().buffer(), vis.palette()),
-        )
-        .unwrap();
+        // 2. Pending Gates Queue + Preview
+        vis.active_tab = ActiveTab::Gates;
+        export_pair(&mut term, &mut vis, "tui-gates");
 
-        vis.theme = ThemeKind::Latte;
-        term.draw(|f| render(f, &vis)).unwrap();
-        std::fs::write(
-            out.join("tui-runs-dag-light.svg"),
-            buffer_to_svg(term.backend().buffer(), vis.palette()),
-        )
-        .unwrap();
-
-        vis.theme = ThemeKind::Macchiato;
+        // 3. Interactive HumanStageDecision Gate Modal (with explicit selection)
+        vis.active_tab = ActiveTab::Runs;
+        vis.selected_run_id = Some("run-atlas-stacked-v2".into());
         vis.handle_key(key(KeyCode::Char('g')));
-        vis.handle_key(key(KeyCode::Char(' '))); // show explicit selection state
-        term.draw(|f| render(f, &vis)).unwrap();
-        std::fs::write(
-            out.join("tui-gate-modal-dark.svg"),
-            buffer_to_svg(term.backend().buffer(), vis.palette()),
-        )
-        .unwrap();
-
+        vis.handle_key(key(KeyCode::Char(' ')));
+        export_pair(&mut term, &mut vis, "tui-gate-modal");
         vis.modal = None;
+
+        // 4. Global Local Feedback Modal (`f`)
+        vis.selected_run_id = Some("run-m1b-tui".into());
+        vis.handle_key(key(KeyCode::Char('f')));
+        for ch in "Add keyboard filter on Runs list".chars() {
+            vis.handle_key(key(KeyCode::Char(ch)));
+        }
+        export_pair(&mut term, &mut vis, "tui-feedback-modal");
+        vis.modal = None;
+
+        // 5. Copyable RexFallback Modal (`x` on run-m1b-tui)
+        let focus_res = client.focus_rex("att-m1b-tui-impl-1", None).await;
+        vis.apply_command_result(CommandResult::RexFocused {
+            attempt_id: "att-m1b-tui-impl-1".into(),
+            result: focus_res.map_err(|e| e.to_string()),
+        });
+        export_pair(&mut term, &mut vis, "tui-rex-fallback");
+        vis.modal = None;
+
+        // 6. Compact Factory Hub Summary
         vis.active_tab = ActiveTab::Hub;
-        term.draw(|f| render(f, &vis)).unwrap();
-        std::fs::write(
-            out.join("tui-hub-dark.svg"),
-            buffer_to_svg(term.backend().buffer(), vis.palette()),
-        )
-        .unwrap();
+        export_pair(&mut term, &mut vis, "tui-hub");
     }
 }

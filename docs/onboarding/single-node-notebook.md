@@ -52,7 +52,13 @@ Everything stays on `127.0.0.1` — zero inbound network ports, zero cloud SaaS 
    ```fish
    factory doctor --verbose
    ```
-   Every required check (`git`, `rex`, `pi`) must show `✓`.
+   Every required check (`git`, `rex`, `pi`) must show `✓`. Once the daemon starts, you can also confirm readiness visually in `/hub?tab=nodes`:
+
+   <picture>
+     <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/web-hub-nodes-dark.png">
+     <source media="(prefers-color-scheme: light)" srcset="../assets/screenshots/web-hub-nodes-light.png">
+     <img alt="Factory Hub — Local Compute Node Readiness Probes" src="../assets/screenshots/web-hub-nodes-dark.png">
+   </picture>
 
 ---
 

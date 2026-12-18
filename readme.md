@@ -28,6 +28,18 @@ factory up --demo
 
 `factory up --demo` starts the background coordinator in isolated demo mode and opens the embedded Mission Control Web UI at `http://127.0.0.1:4170` (or pass `factory up --demo --tui` for the native terminal cockpit). Stop it anytime with `factory daemon stop`.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshots/web-board-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/screenshots/web-board-light.png">
+  <img alt="aifragments-factory — 7-Column Semantic Swimlane Kanban (Catppuccin Macchiato / Latte)" src="docs/assets/screenshots/web-board-dark.png">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshots/tui-runs-dag-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/screenshots/tui-runs-dag-light.png">
+  <img alt="aifragments-factory — Native Ratatui TUI Cockpit with ASCII Branching Task-History DAG" src="docs/assets/screenshots/tui-runs-dag-dark.png">
+</picture>
+
 ---
 
 ## Documentation Map (By Role & Goal)
