@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { resolveDefaultApiBase } from './api';
 import { createStaticDemoSnapshot } from './demo-snapshot';
 import { FactoryMissionStore } from './store.svelte';
 
@@ -576,5 +577,26 @@ describe('FactoryMissionStore mode isolation, SSE reconnect resync & static gate
 		expect(ok).toBe(false);
 		expect(liveStore.notice?.tone).toBe('warn');
 		expect(liveStore.notice?.title).toContain('Revert conflict');
+	});
+
+	it('RFC-005: resolveDefaultApiBase prefers env override, uses same-origin in production on ANY port (incl. 5173/4173), and falls back in Vite DEV/SSR', () => {
+		expect(resolveDefaultApiBase('http://127.0.0.1:9999/', false, 'http://127.0.0.1:5555')).toBe(
+			'http://127.0.0.1:9999'
+		);
+		expect(resolveDefaultApiBase(undefined, false, 'http://127.0.0.1:5555')).toBe(
+			'http://127.0.0.1:5555'
+		);
+		// Production embedded daemon bound on 5173 or 4173 MUST still talk same-origin (never cross-daemon to 4170!)
+		expect(resolveDefaultApiBase(undefined, false, 'http://127.0.0.1:5173')).toBe(
+			'http://127.0.0.1:5173'
+		);
+		expect(resolveDefaultApiBase(undefined, false, 'http://127.0.0.1:4173')).toBe(
+			'http://127.0.0.1:4173'
+		);
+		// Vite dev server (`DEV === true`) defaults to daemon on 4170 unless VITE_FACTORY_API_URL overrides
+		expect(resolveDefaultApiBase(undefined, true, 'http://localhost:5173')).toBe(
+			'http://127.0.0.1:4170'
+		);
+		expect(resolveDefaultApiBase(undefined, false, undefined)).toBe('http://127.0.0.1:4170');
 	});
 });

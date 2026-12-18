@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -376,15 +377,72 @@ pub struct StartBackgroundOptions {
     pub bind: SocketAddr,
     pub db: Option<PathBuf>,
     pub work_root: Option<PathBuf>,
+    pub web_dir: Option<PathBuf>,
+    pub pr_plugin: Option<String>,
+    pub pr_plugin_args: Vec<String>,
+    pub pr_plugin_id: Option<String>,
     pub demo: bool,
     pub pid_file: PathBuf,
     pub log_file: PathBuf,
+    /// Optional leading subcommand(s) before `run` (e.g. `["daemon"]` for unified `factory` CLI).
+    pub subcommand_prefix: Vec<String>,
     pub startup_timeout: Duration,
 }
 
-/// Spawn `factoryd run ...` detached in the background and wait until its published bound address
-/// responds healthy on `/api/health` (supports ephemeral `--bind 127.0.0.1:0` natively, P1 #5).
+/// Construct deterministic child argv for `start_background` (independently testable).
+/// Uses equals form (`--pr-plugin-arg=<val>`) so hyphen-prefixed plugin arguments like
+/// `--no-warnings` or values containing spaces always round-trip intact (P1 #2).
+pub fn build_background_args(opts: &StartBackgroundOptions) -> Vec<OsString> {
+    let mut args = Vec::new();
+    for seg in &opts.subcommand_prefix {
+        args.push(OsString::from(seg));
+    }
+    args.push(OsString::from("run"));
+    args.push(OsString::from("--bind"));
+    args.push(OsString::from(opts.bind.to_string()));
+    args.push(OsString::from("--pid-file"));
+    args.push(opts.pid_file.as_os_str().to_os_string());
+    args.push(OsString::from("--log-file"));
+    args.push(opts.log_file.as_os_str().to_os_string());
+    if let Some(db) = &opts.db {
+        args.push(OsString::from("--db"));
+        args.push(db.as_os_str().to_os_string());
+    }
+    if let Some(work_root) = &opts.work_root {
+        args.push(OsString::from("--work-root"));
+        args.push(work_root.as_os_str().to_os_string());
+    }
+    if let Some(web_dir) = &opts.web_dir {
+        args.push(OsString::from("--web-dir"));
+        args.push(web_dir.as_os_str().to_os_string());
+    }
+    if let Some(pr_plugin) = &opts.pr_plugin {
+        args.push(OsString::from("--pr-plugin"));
+        args.push(OsString::from(pr_plugin));
+        for arg in &opts.pr_plugin_args {
+            let mut kv = OsString::from("--pr-plugin-arg=");
+            kv.push(arg);
+            args.push(kv);
+        }
+        if let Some(id) = &opts.pr_plugin_id {
+            args.push(OsString::from("--pr-plugin-id"));
+            args.push(OsString::from(id));
+        }
+    }
+    if opts.demo {
+        args.push(OsString::from("--demo"));
+    }
+    args
+}
+
+/// Spawn `<current_exe> [prefix...] run ...` detached in the background and wait until its published
+/// bound address responds healthy on `/api/health` (supports ephemeral `--bind 127.0.0.1:0`, P1 #5).
 pub async fn start_background(opts: StartBackgroundOptions) -> Result<DaemonPidInfo, String> {
+    if let Some(ref plugin) = opts.pr_plugin
+        && plugin.trim().is_empty()
+    {
+        return Err("--pr-plugin command must not be empty or whitespace".into());
+    }
     match check_status(&opts.pid_file).await? {
         DaemonStatus::Running { info, .. } => {
             return Err(format!(
@@ -414,22 +472,7 @@ pub async fn start_background(opts: StartBackgroundOptions) -> Result<DaemonPidI
         .map_err(|e| format!("failed to resolve current factoryd binary: {e}"))?;
 
     let mut cmd = Command::new(&exe);
-    cmd.arg("run")
-        .arg("--bind")
-        .arg(opts.bind.to_string())
-        .arg("--pid-file")
-        .arg(&opts.pid_file)
-        .arg("--log-file")
-        .arg(&opts.log_file);
-    if let Some(db) = &opts.db {
-        cmd.arg("--db").arg(db);
-    }
-    if let Some(work_root) = &opts.work_root {
-        cmd.arg("--work-root").arg(work_root);
-    }
-    if opts.demo {
-        cmd.arg("--demo");
-    }
+    cmd.args(build_background_args(&opts));
 
     cmd.stdin(Stdio::null())
         .stdout(Stdio::from(log_out))

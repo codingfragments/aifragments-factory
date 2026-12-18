@@ -1,8 +1,10 @@
+pub mod cli;
 pub mod error;
 pub mod lifecycle;
 pub mod routes;
 pub mod state;
 pub mod watcher;
+pub mod web_assets;
 
 use std::sync::Arc;
 
@@ -13,9 +15,15 @@ use tower_http::trace::TraceLayer;
 
 pub use factory_domain::DaemonSseEvent;
 pub use state::AppState;
+pub use web_assets::WebAssetsConfig;
 
-/// Build the full Axum application router with strict localhost-only CORS.
+/// Build the full Axum application router with strict localhost-only CORS and embedded Web UI (when compiled with `--features embed-web`).
 pub fn build_app(state: Arc<AppState>) -> Router {
+    build_app_with_web(state, WebAssetsConfig::embedded_default())
+}
+
+/// Build the full Axum application router with an explicit `WebAssetsConfig` (embedded, on-disk `--web-dir`, or disabled).
+pub fn build_app_with_web(state: Arc<AppState>, web_assets: WebAssetsConfig) -> Router {
     let allowed_origins = [
         HeaderValue::from_static("http://localhost:5173"),
         HeaderValue::from_static("http://127.0.0.1:5173"),
@@ -37,7 +45,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         ])
         .allow_headers([header::CONTENT_TYPE, header::ACCEPT]);
 
-    routes::api_router(state)
+    web_assets::attach_web_assets(routes::api_router(state), web_assets)
         .layer(cors)
         .layer(TraceLayer::new_for_http())
 }
@@ -10533,5 +10541,493 @@ if (req.method === 'pr.poll') {{
             .await
             .unwrap();
         assert_eq!(rev_again.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn rfc005_web_assets_embedded_disk_spa_api_isolation_and_traversal_guards() {
+        static TEST_TABLE: &[(&str, &[u8])] = &[
+            ("_app/immutable/app.js", b"console.log('factory');"),
+            ("index.html", b"<!doctype html><title>Factory</title>"),
+        ];
+
+        let store = FactoryStore::open_in_memory().unwrap();
+        factory_store::demo::seed_demo(&store).unwrap();
+        let state = AppState::new(
+            store,
+            Arc::new(LocalTransport::new(NodeId::local())),
+            Arc::new(FakeMux::new()),
+            Arc::new(PiHarnessAdapter::new()),
+            std::env::temp_dir().join("factory-web-assets-test"),
+            true,
+        );
+        let app = build_app_with_web(state.clone(), WebAssetsConfig::StaticTable(TEST_TABLE));
+
+        // 1. Root & extensionless SPA routes serve index.html with no-cache + nosniff
+        for uri in ["/", "/hub", "/runs/run-atlas-stacked-v2"] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "expected 200 for {uri}");
+            assert_eq!(
+                resp.headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("text/html; charset=utf-8")
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-cache")
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::X_CONTENT_TYPE_OPTIONS)
+                    .and_then(|v| v.to_str().ok()),
+                Some("nosniff")
+            );
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert!(String::from_utf8_lossy(&bytes).contains("<title>Factory</title>"));
+        }
+
+        // 2. Immutable asset serves with JS MIME + immutable cache header
+        let js_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_app/immutable/app.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(js_resp.status(), StatusCode::OK);
+        assert_eq!(
+            js_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/javascript; charset=utf-8")
+        );
+        assert!(
+            js_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.contains("immutable"))
+        );
+
+        // 3. Missing asset with file extension returns 404 (never index.html!)
+        let missing_js = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_app/immutable/missing.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_js.status(), StatusCode::NOT_FOUND);
+
+        // 4. Unknown /api/* route returns structured JSON 404 (NEVER SPA HTML!)
+        let api_404 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/does-not-exist")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(api_404.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            api_404
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let api_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(api_404.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(api_body["code"], "not_found");
+
+        // 5. Existing /api/health still routes cleanly ahead of fallback
+        let health = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+
+        // 6. HEAD returns 200 with empty body; POST on UI route returns 405
+        let head_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("HEAD")
+                    .uri("/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(head_resp.status(), StatusCode::OK);
+        assert!(
+            axum::body::to_bytes(head_resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let post_ui = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/hub")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_ui.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            post_ui
+                .headers()
+                .get(header::ALLOW)
+                .and_then(|v| v.to_str().ok()),
+            Some("GET, HEAD"),
+            "405 on static UI fallback must include Allow: GET, HEAD"
+        );
+
+        // 6b. Disabled-build HEAD preserves exact GET Content-Length (P2 #7)
+        let disabled_app = build_app_with_web(state.clone(), WebAssetsConfig::Disabled);
+        let dis_get = disabled_app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let dis_get_len = axum::body::to_bytes(dis_get.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .len();
+        let dis_head = disabled_app
+            .oneshot(
+                Request::builder()
+                    .method("HEAD")
+                    .uri("/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dis_head.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            dis_head
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some(dis_get_len.to_string().as_str())
+        );
+        assert!(
+            axum::body::to_bytes(dis_head.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // 7. Literal traversal, encoded traversal (%2e%2e), encoded slash (%2f), and malformed %ZZ rejected with 400
+        for bad_uri in [
+            "/../etc/passwd",
+            "/%2e%2e/etc/passwd",
+            "/a%2fb.js",
+            "/%ZZbad.js",
+            "/trunc%2",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(bad_uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for malformed/traversal URI `{bad_uri}`"
+            );
+        }
+
+        // 8. On-disk --web-dir serving (incl. percent-encoded filename & HEAD metadata-only) + symlink escape rejection
+        let tmp = std::env::temp_dir().join(format!("factory-web-disk-{}", uuid::Uuid::new_v4()));
+        let web_dir = tmp.join("web");
+        let outside = tmp.join("secret.txt");
+        std::fs::create_dir_all(&web_dir).unwrap();
+        std::fs::write(web_dir.join("index.html"), "<html>DiskUI</html>").unwrap();
+        std::fs::write(web_dir.join("hello world.js"), "export const x = 1;").unwrap();
+        std::fs::write(&outside, "TOP_SECRET").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, web_dir.join("escape.txt")).unwrap();
+
+        let disk_app = build_app_with_web(state.clone(), WebAssetsConfig::Disk(web_dir.clone()));
+        let encoded_js = disk_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/hello%20world.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(encoded_js.status(), StatusCode::OK);
+        assert_eq!(
+            axum::body::to_bytes(encoded_js.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"export const x = 1;"
+        );
+        let encoded_head = disk_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("HEAD")
+                    .uri("/hello%20world.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(encoded_head.status(), StatusCode::OK);
+        assert_eq!(
+            encoded_head
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("19")
+        );
+        assert!(
+            axum::body::to_bytes(encoded_head.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let ok_disk = disk_app
+            .clone()
+            .oneshot(Request::builder().uri("/hub").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(ok_disk.status(), StatusCode::OK);
+        assert!(
+            String::from_utf8_lossy(
+                &axum::body::to_bytes(ok_disk.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+            )
+            .contains("DiskUI")
+        );
+
+        #[cfg(unix)]
+        {
+            let escaped = disk_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/escape.txt")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                escaped.status(),
+                StatusCode::NOT_FOUND,
+                "symlink escaping --web-dir MUST be rejected"
+            );
+        }
+
+        // 9. When compiled with `--features embed-web`, real `web/build` index.html is embedded!
+        #[cfg(feature = "embed-web")]
+        {
+            let emb_app = build_app(state);
+            let emb_resp = emb_app
+                .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(emb_resp.status(), StatusCode::OK);
+            let html = String::from_utf8_lossy(
+                &axum::body::to_bytes(emb_resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .into_owned();
+            assert!(html.contains("aifragments-factory"));
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rfc005_cli_plugin_forwarding_validation_and_log_tailer_edge_cases() {
+        use clap::Parser;
+        use std::io::Write;
+
+        #[derive(Debug, Parser)]
+        struct TestFactorydCli {
+            #[command(subcommand)]
+            cmd: cli::DaemonCommand,
+        }
+
+        #[derive(Debug, Parser)]
+        struct TestUnifiedCli {
+            #[command(subcommand)]
+            top: TestTop,
+        }
+        #[derive(Debug, clap::Subcommand)]
+        enum TestTop {
+            Daemon {
+                #[command(subcommand)]
+                cmd: cli::DaemonCommand,
+            },
+        }
+
+        // 1. P2 #6: Orphaned --pr-plugin-arg / --pr-plugin-id rejected by Clap; blank --pr-plugin rejected!
+        assert!(
+            TestFactorydCli::try_parse_from(["factoryd", "run", "--pr-plugin-arg", "foo.mjs"])
+                .is_err()
+        );
+        assert!(
+            TestFactorydCli::try_parse_from(["factoryd", "start", "--pr-plugin-id", "gh"]).is_err()
+        );
+        let blank_parsed =
+            TestFactorydCli::try_parse_from(["factoryd", "run", "--pr-plugin", "   "]).unwrap();
+        let cli::DaemonCommand::Run(blank_args) = blank_parsed.cmd else {
+            unreachable!()
+        };
+        assert!(cli::resolve_pr_plugin_from_args(&blank_args).is_err());
+
+        // 2. P1 #2 & P2 #9: Background argv preserves hyphen-prefixed args, spaces, repeated args, and subcommand prefix!
+        let opts_standalone = lifecycle::StartBackgroundOptions {
+            bind: "127.0.0.1:4170".parse().unwrap(),
+            db: None,
+            work_root: None,
+            web_dir: None,
+            pr_plugin: Some("node".into()),
+            pr_plugin_args: vec![
+                "--no-warnings".into(),
+                "path with spaces/plugin.mjs".into(),
+                "-v".into(),
+            ],
+            pr_plugin_id: Some("github".into()),
+            demo: true,
+            pid_file: std::path::PathBuf::from("/tmp/p.pid"),
+            log_file: std::path::PathBuf::from("/tmp/p.log"),
+            subcommand_prefix: vec![],
+            startup_timeout: std::time::Duration::from_secs(5),
+        };
+        let mut standalone_argv = vec![std::ffi::OsString::from("factoryd")];
+        standalone_argv.extend(lifecycle::build_background_args(&opts_standalone));
+        let parsed_standalone = TestFactorydCli::try_parse_from(&standalone_argv).unwrap();
+        let cli::DaemonCommand::Run(run_standalone) = parsed_standalone.cmd else {
+            unreachable!()
+        };
+        assert_eq!(run_standalone.pr_plugin.as_deref(), Some("node"));
+        assert_eq!(
+            run_standalone.pr_plugin_args,
+            vec!["--no-warnings", "path with spaces/plugin.mjs", "-v"]
+        );
+        assert_eq!(run_standalone.pr_plugin_id.as_deref(), Some("github"));
+        assert!(
+            cli::resolve_pr_plugin_from_args(&run_standalone)
+                .unwrap()
+                .is_some()
+        );
+
+        let mut opts_prefixed = opts_standalone.clone();
+        opts_prefixed.subcommand_prefix = vec!["daemon".into()];
+        let mut prefixed_argv = vec![std::ffi::OsString::from("factory")];
+        prefixed_argv.extend(lifecycle::build_background_args(&opts_prefixed));
+        let parsed_prefixed = TestUnifiedCli::try_parse_from(&prefixed_argv).unwrap();
+        let TestTop::Daemon {
+            cmd: cli::DaemonCommand::Run(run_prefixed),
+        } = parsed_prefixed.top
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            run_prefixed.pr_plugin_args,
+            vec!["--no-warnings", "path with spaces/plugin.mjs", "-v"]
+        );
+
+        // 3. P1 #3 & P2 #8: LogTailer (-n 0, empty file, missing trailing newline, non-UTF-8, append, truncation, rotation)
+        let tmp = std::env::temp_dir().join(format!("factory-log-tail-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let log_path = tmp.join("factoryd.log");
+
+        // Empty file
+        std::fs::write(&log_path, b"").unwrap();
+        let (mut empty_tailer, empty_init) =
+            cli::LogTailer::open_with_tail(log_path.clone(), 10).unwrap();
+        assert!(empty_init.is_empty());
+        assert!(empty_tailer.poll_appended().unwrap().is_empty());
+
+        // Non-UTF-8 + missing trailing newline + -n 0 vs -n 2
+        std::fs::write(&log_path, b"line1\nline2-\xff\xfe\nline3-no-nl").unwrap();
+        let (_, zero_init) = cli::LogTailer::open_with_tail(log_path.clone(), 0).unwrap();
+        assert!(zero_init.is_empty());
+
+        let (mut tailer, two_init) = cli::LogTailer::open_with_tail(log_path.clone(), 2).unwrap();
+        assert_eq!(two_init, b"line2-\xff\xfe\nline3-no-nl");
+
+        // Append immediately after open -> zero skipped bytes, zero duplicate bytes!
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&log_path)
+                .unwrap();
+            f.write_all(b"\nline4\n").unwrap();
+        }
+        assert_eq!(tailer.poll_appended().unwrap(), b"\nline4\n");
+        assert!(tailer.poll_appended().unwrap().is_empty());
+
+        // Truncation resets offset to 0
+        std::fs::write(&log_path, b"short\n").unwrap();
+        assert_eq!(tailer.poll_appended().unwrap(), b"short\n");
+
+        // Unix replacement rotation with unread trailing bytes on the old descriptor AND a larger replacement file!
+        #[cfg(unix)]
+        {
+            {
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&log_path)
+                    .unwrap();
+                f.write_all(b"last-before-rotation\n").unwrap();
+            }
+            let rotated = tmp.join("factoryd.log.new");
+            std::fs::write(&rotated, b"first-after-rotation-bigger-than-before\n").unwrap();
+            std::fs::rename(&rotated, &log_path).unwrap();
+            assert_eq!(
+                tailer.poll_appended().unwrap(),
+                b"last-before-rotation\nfirst-after-rotation-bigger-than-before\n"
+            );
+            assert!(tailer.poll_appended().unwrap().is_empty());
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
