@@ -185,11 +185,12 @@ async fn enforce_scoped_token_auth(
     let path = req.uri().path();
     let allowed = match *method {
         Method::GET | Method::HEAD => verified.has_scope(TokenScope::Read),
-        Method::POST
-            if path == "/api/requirements"
-                || path == "/api/requirements/import"
-                || path == "/api/requirements/sync-tracker" =>
-        {
+        // P0 #1 (RFC-006 §2.3): Scoped `intake:write` tokens may ONLY push caller-supplied tickets
+        // (`POST /api/requirements`, `POST /api/requirements/import`, `PATCH /api/requirements/{id}`).
+        // Outbound coordinator-credentialed tracker sync (`/sync-tracker`) and PR commenting
+        // (`/comment-pr-link`) remain strictly loopback-only so scoped tokens can never use
+        // coordinator credentials to read arbitrary upstream repositories!
+        Method::POST if path == "/api/requirements" || path == "/api/requirements/import" => {
             verified.has_scope(TokenScope::IntakeWrite)
         }
         Method::PATCH if is_single_requirement_path(path) => {
@@ -1728,25 +1729,36 @@ async fn post_sync_tracker_requirements(
     })?;
 
     let scope_key = factory_memory::sha256_hex(canonical_json_string(&req.config).as_bytes());
-    let (project_id, prior_cursor) = {
+    let project_id = {
         let store = state
             .store
             .lock()
             .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
         let proj_sel = req.project_id.trim();
-        let proj = store
+        store
             .list_projects()?
             .into_iter()
             .find(|p| p.id == proj_sel || p.slug == proj_sel)
-            .ok_or_else(|| ApiError::NotFound(format!("project `{proj_sel}`")))?;
-        let cursor = if req.reset_cursor {
-            String::new()
-        } else {
-            store
-                .get_tracker_sync_cursor(&proj.id, &plugin_id, &scope_key)?
-                .unwrap_or_default()
-        };
-        (proj.id, cursor)
+            .ok_or_else(|| ApiError::NotFound(format!("project `{proj_sel}`")))?
+            .id
+    };
+
+    // P1 #4: Serialize each `(project_id, plugin_id, scope_key)` sync end-to-end from cursor read
+    // through plugin poll, requirement upserts, and cursor persistence so concurrent syncs NEVER
+    // overwrite newer requirement data or regress the sync cursor!
+    let sync_lock_key = format!("{project_id}:{plugin_id}:{scope_key}");
+    let _sync_guard = state.tracker_sync_lock(&sync_lock_key)?.lock_owned().await;
+
+    let prior_cursor = if req.reset_cursor {
+        String::new()
+    } else {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store
+            .get_tracker_sync_cursor(&project_id, &plugin_id, &scope_key)?
+            .unwrap_or_default()
     };
 
     let poll_resp = plugin
@@ -1846,50 +1858,43 @@ async fn post_sync_tracker_requirements(
         }
 
         if req.dry_run {
-            let existing_reqs = store.list_requirements()?;
+            // P2 #9: Use the EXACT shared `merge_requirement_for_upsert` helper AND overlay map
+            // so dry-run previews match live upsert semantics 1:1 (including omitted optional
+            // fields, `external_ref` URL/key changes, and duplicate `external_id`s within one poll!).
+            let mut by_ext: std::collections::BTreeMap<(String, String), Requirement> = store
+                .list_requirements()?
+                .into_iter()
+                .filter(|r| r.project_id == project_id)
+                .filter_map(|r| {
+                    let er = r.external_ref.as_ref()?;
+                    Some(((er.source_plugin.clone(), er.external_id.clone()), r))
+                })
+                .collect();
             for cand in candidates {
-                let matched = cand.external_ref.as_ref().and_then(|er| {
-                    existing_reqs.iter().find(|r| {
-                        r.project_id == cand.project_id
-                            && r.external_ref.as_ref().is_some_and(|e| {
-                                e.source_plugin == er.source_plugin
-                                    && e.external_id == er.external_id
-                            })
-                    })
-                });
-                match matched {
-                    None => {
-                        created += 1;
-                        out_items.push(cand);
-                    }
-                    Some(ex) if ex.status == RequirementStatus::Queued => {
-                        let changed = ex.title != cand.title
-                            || ex.description != cand.description
-                            || ex.priority != cand.priority
-                            || ex.labels != cand.labels
-                            || ex.target_repo_ids != cand.target_repo_ids
-                            || ex.preferred_workflow_id != cand.preferred_workflow_id
-                            || ex.external_metadata_json != cand.external_metadata_json;
+                let key_opt = cand
+                    .external_ref
+                    .as_ref()
+                    .map(|er| (er.source_plugin.clone(), er.external_id.clone()));
+                if let Some(key) = key_opt {
+                    if let Some(ex) = by_ext.get(&key) {
+                        let (merged, changed) =
+                            factory_store::merge_requirement_for_upsert(ex, &cand, false);
                         if changed {
                             updated += 1;
-                            let mut preview = ex.clone();
-                            preview.title = cand.title;
-                            preview.description = cand.description;
-                            preview.priority = cand.priority;
-                            preview.labels = cand.labels;
-                            preview.target_repo_ids = cand.target_repo_ids;
-                            preview.preferred_workflow_id = cand.preferred_workflow_id;
-                            preview.external_metadata_json = cand.external_metadata_json;
-                            out_items.push(preview);
+                            by_ext.insert(key, merged.clone());
+                            out_items.push(merged);
                         } else {
                             skipped += 1;
                             out_items.push(ex.clone());
                         }
+                    } else {
+                        created += 1;
+                        by_ext.insert(key, cand.clone());
+                        out_items.push(cand);
                     }
-                    Some(ex) => {
-                        skipped += 1;
-                        out_items.push(ex.clone());
-                    }
+                } else {
+                    created += 1;
+                    out_items.push(cand);
                 }
             }
         } else {
@@ -1980,6 +1985,14 @@ async fn post_comment_tracker_pr_link(
             "tracker plugin `{plugin_id}` is not installed or configured on this coordinator"
         ))
     })?;
+
+    // P1 #5: Serialize PR-link comments per `(plugin_id, external_id, pr_url)` around the entire
+    // read-marker + post-comment cycle so concurrent identical requests NEVER post duplicate comments!
+    let comment_lock_key = format!("{plugin_id}:{}:{pr_url}", ext_ref.external_id);
+    let _comment_guard = state
+        .tracker_comment_lock(&comment_lock_key)?
+        .lock_owned()
+        .await;
 
     let resp = plugin
         .comment_pr_link(&factory_plugins::TrackerCommentPrLinkRequest {

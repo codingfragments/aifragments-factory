@@ -38,12 +38,12 @@ The first external reference plugin ships at **`plugins/factory-plugin-github/fa
   - `pr.retarget_base` — Updates a stacked child PR's base branch after its parent squash-merges.
   - `pr.merge` — Executes ordered squash/merge/rebase with `mergeCommit.oid` confirmation and head-matched `already_merged_externally` handling.
 - **External Issue Tracker (`TrackerPlugin`, RFC-006 Phase 4):**
-  - `tracker.poll_issues` — Polls GitHub Issues filtered by `config.repo` (`owner/repo`), `config.labels` (e.g. `["factory-intake"]`), `config.milestone`, `config.assignee`, and `config.state`, mapping priority labels (`priority:urgent`/`p0`, `priority:high`/`p1`, `priority:low`/`p3`) and returning deterministic `external_id` (`github:issue:owner/repo#N`), `external_key` (`owner/repo#N`), and incremental `next_cursor_json`.
-  - `tracker.comment_pr_link` — Posts an idempotent PR link comment back to the originating GitHub Issue via `gh issue comment --body-file -`, deduplicated with an embedded HTML marker (`<!-- aifragments-factory:pr-link:<url> -->`).
+  - `tracker.poll_issues` — Paginates GitHub Issues ascending by `updated_at` (`sort=updated&direction=asc` + `since` + `page`) via `gh api`, filtered by `config.repo` (`owner/repo`), `config.labels` (e.g. `["factory-intake"]`), `config.milestone`, `config.assignee`, and `config.state`, mapping priority labels (`priority:urgent`/`p0`, `priority:high`/`p1`, `priority:low`/`p3`) and returning case-normalized `external_id` (`github:issue:<lowercase-owner/repo>#N`), display `external_key` (`owner/repo#N`), and resumable `next_cursor_json`.
+  - `tracker.comment_pr_link` — Checks the complete paginated comment history (`gh api --paginate --slurp`) for an embedded HTML marker (`<!-- aifragments-factory:pr-link:<url> -->`), validates a credential-free HTTPS URL without query/fragment, and posts once via `gh issue comment --body-file -` on stdin.
 
 ### Discovering & Running External Tracker Plugins
 
-The coordinator discovers installed tracker plugins strictly on the local host (HTTP callers select only pre-registered `plugin_id` slugs, never arbitrary executable paths):
+The coordinator discovers installed tracker plugins strictly on the local host (rejecting symlinked plugin folders/executables escaping the trusted plugin directory; HTTP callers select only pre-registered `plugin_id` slugs and both `/api/requirements/sync-tracker` and `/api/requirements/{id}/comment-pr-link` are loopback-only, never callable by scoped `intake:write` tokens):
 1. Explicit env override: `FACTORY_TRACKER_PLUGIN_ID` + `FACTORY_TRACKER_PLUGIN_CMD` (+ optional `FACTORY_TRACKER_PLUGIN_ARGS`)
 2. `FACTORY_PLUGINS_DIR/factory-plugin-<id>/factory-plugin-<id>.mjs`
 3. `<config_dir>/plugins/factory-plugin-<id>/factory-plugin-<id>.mjs`

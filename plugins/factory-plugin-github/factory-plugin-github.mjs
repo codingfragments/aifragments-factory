@@ -70,8 +70,14 @@ function validateSafeHttpsUrl(rawUrl, field) {
 	} catch {
 		throw new Error(`${field} is not a valid URL`);
 	}
-	if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
-		throw new Error(`${field} must be a credential-free https:// URL`);
+	if (
+		parsed.protocol !== 'https:' ||
+		parsed.username ||
+		parsed.password ||
+		parsed.search ||
+		parsed.hash
+	) {
+		throw new Error(`${field} must be a credential-free https:// URL without query or fragment`);
 	}
 	return rawUrl;
 }
@@ -88,10 +94,17 @@ function mapLabelsToPriority(labelNames) {
 
 function handleTrackerPollIssues(params) {
 	const cfg = (params && params.config && typeof params.config === 'object') ? params.config : {};
-	const repoSlug = cfg.repo ? validateGhRepo(cfg.repo) : null;
+	let repoSlug = cfg.repo ? validateGhRepo(cfg.repo) : null;
 	const repoPath = cfg.repo_path ? validateSafeArg(cfg.repo_path, 'config.repo_path') : null;
 	if (!repoSlug && !repoPath) {
 		throw new Error('tracker.poll_issues requires config.repo ("owner/repo") or config.repo_path');
+	}
+	if (!repoSlug && repoPath) {
+		const resolved = runGh(
+			['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'],
+			repoPath
+		).trim();
+		repoSlug = validateGhRepo(resolved);
 	}
 
 	const rawState = cfg.state ? validateSafeArg(cfg.state, 'config.state').toLowerCase() : 'open';
@@ -107,46 +120,33 @@ function handleTrackerPollIssues(params) {
 	const limit = Math.max(1, Math.min(200, Math.trunc(rawLimit)));
 
 	let cursorLastUpdated = null;
+	let startPage = 1;
 	if (typeof params?.cursor_json === 'string' && params.cursor_json.trim().length > 0) {
 		const parsedCursor = JSON.parse(params.cursor_json);
 		if (parsedCursor && typeof parsedCursor.last_updated_at === 'string') {
-			cursorLastUpdated = parsedCursor.last_updated_at;
+			cursorLastUpdated = validateSafeArg(parsedCursor.last_updated_at, 'cursor.last_updated_at');
+		}
+		if (parsedCursor && Number.isInteger(parsedCursor.page) && parsedCursor.page >= 1) {
+			startPage = parsedCursor.page;
 		}
 	}
 
-	const args = [
-		'issue',
-		'list',
-		'--state',
-		rawState,
-		'--limit',
-		String(limit),
-		'--json',
-		'number,id,title,body,url,labels,milestone,assignees,state,createdAt,updatedAt'
-	];
-	if (repoSlug) {
-		args.push('--repo', repoSlug);
-	}
+	const labelFilters = [];
 	if (Array.isArray(cfg.labels)) {
 		for (const lbl of cfg.labels) {
-			args.push('--label', validateSafeArg(lbl, 'config.labels[]'));
+			labelFilters.push(validateSafeArg(lbl, 'config.labels[]'));
 		}
 	} else if (typeof cfg.label === 'string' && cfg.label.trim().length > 0) {
-		args.push('--label', validateSafeArg(cfg.label, 'config.label'));
+		labelFilters.push(validateSafeArg(cfg.label, 'config.label'));
 	}
-	if (typeof cfg.milestone === 'string' && cfg.milestone.trim().length > 0) {
-		args.push('--milestone', validateSafeArg(cfg.milestone, 'config.milestone'));
-	}
-	if (typeof cfg.assignee === 'string' && cfg.assignee.trim().length > 0) {
-		args.push('--assignee', validateSafeArg(cfg.assignee, 'config.assignee'));
-	}
-
-	const raw = runGh(args, repoPath);
-	const list = JSON.parse(raw);
-	if (!Array.isArray(list)) {
-		throw new Error('gh issue list returned non-array JSON');
-	}
-
+	const milestoneFilter =
+		typeof cfg.milestone === 'string' && cfg.milestone.trim().length > 0
+			? validateSafeArg(cfg.milestone, 'config.milestone')
+			: null;
+	const assigneeFilter =
+		typeof cfg.assignee === 'string' && cfg.assignee.trim().length > 0
+			? validateSafeArg(cfg.assignee, 'config.assignee')
+			: null;
 	const targetRepoSlugs = Array.isArray(cfg.target_repo_slugs)
 		? cfg.target_repo_slugs.map((s) => validateSafeArg(s, 'config.target_repo_slugs[]'))
 		: [];
@@ -155,70 +155,147 @@ function handleTrackerPollIssues(params) {
 			? validateSafeArg(cfg.preferred_workflow_id, 'config.preferred_workflow_id')
 			: null;
 
-	let maxUpdatedAt = cursorLastUpdated;
+	// P1 #3 & P1 #6: Paginated ascending (`sort=updated&direction=asc`) REST polling with `since`
+	// guarantees ZERO skipped issues across >1 pages, equal-timestamp boundaries, and updates to
+	// older issues! Never advance the watermark past unreturned or malformed items.
+	const perPage = Math.min(100, limit);
+	const maxPages = 10;
 	const issues = [];
-	for (const item of list) {
-		const updatedAt = typeof item.updatedAt === 'string' ? item.updatedAt : null;
-		if (updatedAt && (!maxUpdatedAt || updatedAt > maxUpdatedAt)) {
-			maxUpdatedAt = updatedAt;
+	let page = startPage;
+	let hasMore = false;
+	let lastReturnedUpdatedAt = null;
+	let allReturnedEqualCursor = true;
+
+	for (let p = 0; p < maxPages && issues.length < limit; p++) {
+		const apiArgs = [
+			'api',
+			'-X',
+			'GET',
+			`repos/${repoSlug}/issues`,
+			'-f',
+			`state=${rawState}`,
+			'-f',
+			'sort=updated',
+			'-f',
+			'direction=asc',
+			'-f',
+			`per_page=${perPage}`,
+			'-f',
+			`page=${page}`
+		];
+		if (cursorLastUpdated) {
+			apiArgs.push('-f', `since=${cursorLastUpdated}`);
 		}
-		// Tie-safe incremental cutoff (`>=`) — SQLite deduplication prevents duplicates on equal timestamps!
-		if (cursorLastUpdated && updatedAt && updatedAt < cursorLastUpdated) {
-			continue;
+		if (labelFilters.length > 0) {
+			apiArgs.push('-f', `labels=${labelFilters.join(',')}`);
+		}
+		if (assigneeFilter) {
+			apiArgs.push('-f', `assignee=${assigneeFilter}`);
 		}
 
-		const issueNumber = Number(item.number);
-		if (!Number.isInteger(issueNumber) || issueNumber <= 0) continue;
-
-		const urlStr = typeof item.url === 'string' ? item.url : null;
-		let resolvedRepo = repoSlug;
-		if (!resolvedRepo && urlStr) {
-			const m = urlStr.match(GH_ISSUE_URL_RE);
-			if (m) resolvedRepo = m[1];
-		}
-		if (!resolvedRepo) {
-			throw new Error(`unable to determine owner/repo for issue #${issueNumber}`);
+		const raw = runGh(apiArgs, repoPath);
+		const list = JSON.parse(raw);
+		if (!Array.isArray(list)) {
+			throw new Error('gh api repos/:owner/:repo/issues returned non-array JSON');
 		}
 
-		const labels = Array.isArray(item.labels)
-			? item.labels
-					.map((l) => (typeof l === 'string' ? l : l?.name))
-					.filter((n) => typeof n === 'string' && n.trim().length > 0)
-			: [];
-		const assignees = Array.isArray(item.assignees)
-			? item.assignees
-					.map((a) => (typeof a === 'string' ? a : a?.login))
-					.filter((n) => typeof n === 'string' && n.trim().length > 0)
-			: [];
-
-		const externalKey = `${resolvedRepo}#${issueNumber}`;
-		issues.push({
-			external_id: `github:issue:${externalKey}`,
-			external_key: externalKey,
-			external_url: urlStr,
-			title: String(item.title || `Issue #${issueNumber}`).trim(),
-			description: String(item.body || '').trim(),
-			priority: mapLabelsToPriority(labels),
-			labels,
-			target_repo_slugs: targetRepoSlugs,
-			preferred_workflow_id: preferredWorkflowId,
-			metadata_json: {
-				number: issueNumber,
-				node_id: item.id || null,
-				repo: resolvedRepo,
-				state: item.state || null,
-				milestone: item.milestone?.title || null,
-				assignees,
-				created_at: item.createdAt || null,
-				updated_at: updatedAt
+		for (let idx = 0; idx < list.length; idx++) {
+			const item = list[idx];
+			if (!item || typeof item !== 'object') {
+				throw new Error('gh api returned malformed non-object issue record');
 			}
-		});
+			// GitHub REST `/issues` includes pull requests; skip PR objects cleanly
+			if (item.pull_request) continue;
+
+			const issueNumber = Number(item.number);
+			if (!Number.isInteger(issueNumber) || issueNumber <= 0) {
+				throw new Error(`gh api returned invalid issue number: ${JSON.stringify(item.number)}`);
+			}
+			const updatedAt = typeof item.updated_at === 'string' ? item.updated_at : null;
+			if (!updatedAt) {
+				throw new Error(`issue #${issueNumber} missing valid updated_at timestamp`);
+			}
+			if (milestoneFilter && item.milestone?.title !== milestoneFilter) {
+				continue;
+			}
+
+			if (issues.length >= limit) {
+				hasMore = true;
+				break;
+			}
+
+			const urlStr = typeof item.html_url === 'string' ? item.html_url : null;
+			let resolvedRepo = repoSlug;
+			if (urlStr) {
+				const m = urlStr.match(GH_ISSUE_URL_RE);
+				if (m) resolvedRepo = m[1];
+			}
+			// P1 #8: Normalize repo identity to lowercase for stable case-insensitive `external_id` dedup!
+			const canonicalRepo = resolvedRepo.toLowerCase();
+			const externalKey = `${resolvedRepo}#${issueNumber}`;
+
+			const labels = Array.isArray(item.labels)
+				? item.labels
+						.map((l) => (typeof l === 'string' ? l : l?.name))
+						.filter((n) => typeof n === 'string' && n.trim().length > 0)
+				: [];
+			const assignees = Array.isArray(item.assignees)
+				? item.assignees
+						.map((a) => (typeof a === 'string' ? a : a?.login))
+						.filter((n) => typeof n === 'string' && n.trim().length > 0)
+				: [];
+
+			issues.push({
+				external_id: `github:issue:${canonicalRepo}#${issueNumber}`,
+				external_key: externalKey,
+				external_url: urlStr,
+				title: String(item.title || `Issue #${issueNumber}`).trim(),
+				description: String(item.body || '').trim(),
+				priority: mapLabelsToPriority(labels),
+				labels,
+				target_repo_slugs: targetRepoSlugs,
+				preferred_workflow_id: preferredWorkflowId,
+				metadata_json: {
+					number: issueNumber,
+					node_id: item.node_id || null,
+					repo: canonicalRepo,
+					state: item.state || null,
+					milestone: item.milestone?.title || null,
+					assignees,
+					created_at: item.created_at || null,
+					updated_at: updatedAt
+				}
+			});
+
+			lastReturnedUpdatedAt = updatedAt;
+			if (cursorLastUpdated && updatedAt !== cursorLastUpdated) {
+				allReturnedEqualCursor = false;
+			}
+		}
+
+		if (list.length < perPage) {
+			break;
+		}
+		if (issues.length >= limit) {
+			hasMore = true;
+			break;
+		}
+		page += 1;
 	}
 
-	const nextCursor = maxUpdatedAt ? JSON.stringify({ last_updated_at: maxUpdatedAt }) : '{}';
+	let nextCursorObj = {};
+	if (hasMore && cursorLastUpdated && allReturnedEqualCursor && issues.length > 0) {
+		// Entire page shared the exact same `updated_at` timestamp — advance `page` without losing ties!
+		nextCursorObj = { last_updated_at: cursorLastUpdated, page: page + 1 };
+	} else if (lastReturnedUpdatedAt) {
+		nextCursorObj = { last_updated_at: lastReturnedUpdatedAt, page: 1 };
+	} else if (cursorLastUpdated) {
+		nextCursorObj = { last_updated_at: cursorLastUpdated, page: 1 };
+	}
+
 	return {
 		issues,
-		next_cursor_json: nextCursor
+		next_cursor_json: JSON.stringify(nextCursorObj)
 	};
 }
 
@@ -238,16 +315,28 @@ function handleTrackerCommentPrLink(params) {
 	const issueNumber = match[2];
 
 	const marker = `<!-- aifragments-factory:pr-link:${prUrl} -->`;
-	const viewArgs = ['issue', 'view', issueNumber, '--repo', repoSlug, '--json', 'comments'];
-	const viewRaw = runGh(viewArgs, repoPath);
-	const view = JSON.parse(viewRaw);
-	const existingComments = Array.isArray(view.comments) ? view.comments : [];
+	// P1 #5: Fetch COMPLETE paginated comment history via `gh api --paginate --slurp` and fail
+	// closed if the upstream response is malformed (never silently treating bad JSON as empty!).
+	const viewRaw = runGh(
+		['api', '--paginate', '--slurp', `repos/${repoSlug}/issues/${issueNumber}/comments`],
+		repoPath
+	);
+	const parsedComments = JSON.parse(viewRaw);
+	if (!Array.isArray(parsedComments)) {
+		throw new Error('gh api comments response must be a JSON array');
+	}
+	const existingComments = parsedComments.flatMap((chunk) =>
+		Array.isArray(chunk) ? chunk : [chunk]
+	);
 	for (const c of existingComments) {
-		if (typeof c?.body === 'string' && c.body.includes(marker)) {
+		if (!c || typeof c !== 'object') {
+			throw new Error('malformed comment record in gh api comments response');
+		}
+		if (typeof c.body === 'string' && c.body.includes(marker)) {
 			return {
 				commented: false,
 				already_linked: true,
-				comment_url: typeof c.url === 'string' ? c.url : null
+				comment_url: typeof c.html_url === 'string' ? c.html_url : typeof c.url === 'string' ? c.url : null
 			};
 		}
 	}

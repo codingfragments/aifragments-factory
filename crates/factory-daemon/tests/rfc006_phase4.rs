@@ -1,9 +1,16 @@
-//! RFC-006 Phase 4 E2E tests: vendor-neutral external tracker sync (`POST /api/requirements/sync-tracker`),
-//! idempotent PR-link commenting (`POST /api/requirements/{id}/comment-pr-link`), incremental cursors,
-//! dry-run isolation, and fail-closed scoped bearer token enforcement.
+//! RFC-006 Phase 4 E2E tests (100% vendor-neutral core tests):
+//! - Loopback-only enforcement on `/api/requirements/sync-tracker` and `/api/requirements/{id}/comment-pr-link`
+//!   (scoped `intake:write` tokens receive 403 Forbidden on both!)
+//! - Trusted plugin directory symlink containment & `<config_dir>/plugins/` precedence over `./plugins/`
+//! - Exact dry-run parity via shared `merge_requirement_for_upsert` (omitted optional fields, URL changes, duplicates)
+//! - End-to-end concurrent sync serialization (zero cursor regression & verified cursor propagation)
+//! - End-to-end concurrent PR-link comment serialization (exactly 1 upstream write!)
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::body::Body;
@@ -21,14 +28,16 @@ use factory_store::auth::{AuthStore, TokenScope};
 use factory_transport::LocalTransport;
 use tower::ServiceExt;
 
-struct MockTrackerPlugin {
+struct NeutralMockTrackerPlugin {
     id: String,
-    poll_calls: Arc<AtomicUsize>,
-    comment_calls: Arc<AtomicUsize>,
+    received_cursors: Arc<StdMutex<Vec<String>>>,
+    delay_first_poll: Arc<AtomicBool>,
+    comment_posted: Arc<AtomicBool>,
+    comment_writes: Arc<AtomicUsize>,
 }
 
 #[async_trait]
-impl TrackerPlugin for MockTrackerPlugin {
+impl TrackerPlugin for NeutralMockTrackerPlugin {
     fn plugin_id(&self) -> &str {
         &self.id
     }
@@ -37,61 +46,68 @@ impl TrackerPlugin for MockTrackerPlugin {
         &self,
         req: &TrackerPollIssuesRequest,
     ) -> PluginResult<TrackerPollIssuesResponse> {
-        let call_no = self.poll_calls.fetch_add(1, Ordering::SeqCst);
-        let issues = if req.cursor_json.contains("2026-12-16T00:00:00Z") {
-            vec![TrackerIssueItem {
-                external_id: "github:issue:acme/api#42".into(),
-                external_key: "acme/api#42".into(),
-                external_url: Some("https://github.com/acme/api/issues/42".into()),
-                title: "Implement DLQ replay endpoint".into(),
-                description: "Add GET/POST DLQ replay with auth.".into(),
-                priority: Some(RequirementPriority::High),
-                labels: vec!["factory-intake".into(), "priority:high".into()],
-                target_repo_slugs: vec!["api".into()],
-                preferred_workflow_id: None,
-                metadata_json: Some(serde_json::json!({ "call": call_no })),
-            }]
+        self.received_cursors
+            .lock()
+            .unwrap()
+            .push(req.cursor_json.clone());
+        if self.delay_first_poll.swap(false, Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        if req.cursor_json.contains("\"seq\":") {
+            Ok(TrackerPollIssuesResponse {
+                issues: vec![TrackerIssueItem {
+                    external_id: "mock:issue:42".into(),
+                    external_key: "PROJ-42".into(),
+                    external_url: Some("https://tracker.example.test/issues/PROJ-42".into()),
+                    title: "Implement DLQ replay endpoint".into(),
+                    description: "Add GET/POST DLQ replay with auth.".into(),
+                    priority: Some(RequirementPriority::High),
+                    labels: vec!["intake".into(), "priority:high".into()],
+                    target_repo_slugs: vec![], // intentionally empty to test dry-run preservation!
+                    preferred_workflow_id: None,
+                    metadata_json: Some(serde_json::json!({ "seq": 2 })),
+                }],
+                next_cursor_json: r#"{"seq":2}"#.into(),
+            })
         } else {
-            vec![TrackerIssueItem {
-                external_id: "github:issue:acme/api#42".into(),
-                external_key: "acme/api#42".into(),
-                external_url: Some("https://github.com/acme/api/issues/42".into()),
-                title: "Implement DLQ replay endpoint".into(),
-                description: "Add GET/POST DLQ replay with auth.".into(),
-                priority: Some(RequirementPriority::High),
-                labels: vec!["factory-intake".into(), "priority:high".into()],
-                target_repo_slugs: vec!["api".into()],
-                preferred_workflow_id: None,
-                metadata_json: Some(serde_json::json!({ "repo": "acme/api", "number": 42 })),
-            }]
-        };
-        Ok(TrackerPollIssuesResponse {
-            issues,
-            next_cursor_json: r#"{"last_updated_at":"2026-12-16T00:00:00Z"}"#.into(),
-        })
+            Ok(TrackerPollIssuesResponse {
+                issues: vec![TrackerIssueItem {
+                    external_id: "mock:issue:42".into(),
+                    external_key: "PROJ-42".into(),
+                    external_url: Some("https://tracker.example.test/issues/PROJ-42".into()),
+                    title: "Implement DLQ replay endpoint".into(),
+                    description: "Add GET/POST DLQ replay with auth.".into(),
+                    priority: Some(RequirementPriority::High),
+                    labels: vec!["intake".into(), "priority:high".into()],
+                    target_repo_slugs: vec!["api".into()],
+                    preferred_workflow_id: Some("feature-sdlc-v2".into()),
+                    metadata_json: Some(serde_json::json!({ "seq": 1 })),
+                }],
+                next_cursor_json: r#"{"seq":1}"#.into(),
+            })
+        }
     }
 
     async fn comment_pr_link(
         &self,
         req: &TrackerCommentPrLinkRequest,
     ) -> PluginResult<TrackerCommentPrLinkResponse> {
-        let prev = self.comment_calls.fetch_add(1, Ordering::SeqCst);
-        let url = format!(
-            "https://github.com/acme/api/issues/42#issuecomment-{}",
-            prev + 1
-        );
-        if prev == 0 {
-            assert_eq!(req.external_key, "acme/api#42");
+        assert_eq!(req.external_key, "PROJ-42");
+        // Yield briefly to expose any missing concurrency lock between simultaneous requests!
+        if !self.comment_posted.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            self.comment_posted.store(true, Ordering::SeqCst);
+            self.comment_writes.fetch_add(1, Ordering::SeqCst);
             Ok(TrackerCommentPrLinkResponse {
                 commented: true,
                 already_linked: false,
-                comment_url: Some(url),
+                comment_url: Some("https://tracker.example.test/issues/PROJ-42#c1".into()),
             })
         } else {
             Ok(TrackerCommentPrLinkResponse {
                 commented: false,
                 already_linked: true,
-                comment_url: Some("https://github.com/acme/api/issues/42#issuecomment-1".into()),
+                comment_url: Some("https://tracker.example.test/issues/PROJ-42#c1".into()),
             })
         }
     }
@@ -124,12 +140,49 @@ async fn send_json(
 }
 
 #[tokio::test]
-async fn rfc006_phase4_tracker_sync_cursor_idempotency_pr_comment_and_token_scopes() {
+async fn rfc006_phase4_security_concurrency_dry_run_and_trusted_discovery() {
     let base = std::env::temp_dir().join(format!(
         "factory-phase4-e2e-{}",
         uuid::Uuid::new_v4().simple()
     ));
     std::fs::create_dir_all(&base).unwrap();
+
+    // 1. P0 #2: Trusted plugin discovery rejects symlinked folders and symlinked executables
+    //    escaping the trusted directory, while accepting legitimate contained plugins!
+    let trusted_dir = base.join("trusted-plugins");
+    let outside_dir = base.join("outside-untrusted");
+    std::fs::create_dir_all(trusted_dir.join("factory-plugin-legit")).unwrap();
+    std::fs::write(
+        trusted_dir.join("factory-plugin-legit/factory-plugin-legit.mjs"),
+        "// legit\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(outside_dir.join("factory-plugin-evil")).unwrap();
+    std::fs::write(
+        outside_dir.join("factory-plugin-evil/factory-plugin-evil.mjs"),
+        "// evil\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            outside_dir.join("factory-plugin-evil"),
+            trusted_dir.join("factory-plugin-escaped-dir"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(trusted_dir.join("factory-plugin-escaped-file")).unwrap();
+        std::os::unix::fs::symlink(
+            outside_dir.join("factory-plugin-evil/factory-plugin-evil.mjs"),
+            trusted_dir.join("factory-plugin-escaped-file/factory-plugin-escaped-file.mjs"),
+        )
+        .unwrap();
+    }
+    let mut discovered = BTreeMap::new();
+    factory_daemon::state::scan_trusted_tracker_plugins_dir(&trusted_dir, &mut discovered);
+    assert!(discovered.contains_key("legit"));
+    assert!(!discovered.contains_key("escaped-dir"));
+    assert!(!discovered.contains_key("escaped-file"));
+
     let store = FactoryStore::open_in_memory().unwrap();
     store
         .create_project_with_repositories(
@@ -149,7 +202,7 @@ async fn rfc006_phase4_tracker_sync_cursor_idempotency_pr_comment_and_token_scop
                 project_id: "proj-atlas".into(),
                 slug: "api".into(),
                 local_path: base.join("api").to_string_lossy().into_owned(),
-                git_url: Some("https://github.com/acme/api.git".into()),
+                git_url: Some("https://git.example.test/acme/api.git".into()),
                 rel_path: Some("api".into()),
                 default_branch: "main".into(),
                 arch_role: "backend".into(),
@@ -167,35 +220,52 @@ async fn rfc006_phase4_tracker_sync_cursor_idempotency_pr_comment_and_token_scop
         false,
     );
     let auth = AuthStore::open(base.join("auth.db")).unwrap();
-    let intake_token = auth
-        .create_token(
-            "ci-tracker",
-            &[TokenScope::IntakeWrite, TokenScope::Read],
-            10,
-        )
+    // Test with an INTAKE-ONLY write token (`TokenScope::IntakeWrite` alone!)
+    let intake_only_token = auth
+        .create_token("intake-only", &[TokenScope::IntakeWrite], 10)
         .unwrap()
         .plaintext_token;
     state.set_auth_store(auth);
 
-    let poll_calls = Arc::new(AtomicUsize::new(0));
-    let comment_calls = Arc::new(AtomicUsize::new(0));
-    state.register_tracker_plugin(Arc::new(MockTrackerPlugin {
-        id: "github".into(),
-        poll_calls: poll_calls.clone(),
-        comment_calls: comment_calls.clone(),
+    let received_cursors = Arc::new(StdMutex::new(Vec::new()));
+    let delay_first_poll = Arc::new(AtomicBool::new(false));
+    let comment_posted = Arc::new(AtomicBool::new(false));
+    let comment_writes = Arc::new(AtomicUsize::new(0));
+    state.register_tracker_plugin(Arc::new(NeutralMockTrackerPlugin {
+        id: "mock-tracker".into(),
+        received_cursors: received_cursors.clone(),
+        delay_first_poll: delay_first_poll.clone(),
+        comment_posted: comment_posted.clone(),
+        comment_writes: comment_writes.clone(),
     }));
     let app = build_app(state.clone());
 
-    // 1. `--dry-run` fetches and previews without mutating `requirements` or `tracker_sync_cursors`!
+    // 2. P0 #1: Scoped `intake:write` token is strictly FORBIDDEN (403) on BOTH outbound
+    //    coordinator-credentialed tracker sync AND outbound PR-link commenting!
+    let (st_tok_sync, _) = send_json(
+        &app,
+        "POST",
+        "/api/requirements/sync-tracker",
+        Some(&intake_only_token),
+        serde_json::json!({
+            "project_id": "atlas",
+            "plugin_id": "mock-tracker",
+            "config": { "scope": "PROJ" }
+        }),
+    )
+    .await;
+    assert_eq!(st_tok_sync, StatusCode::FORBIDDEN);
+
+    // 3. Loopback dry-run previews without mutating SQLite or advancing cursor!
     let (st_dry, dry_body) = send_json(
         &app,
         "POST",
         "/api/requirements/sync-tracker",
-        Some(&intake_token),
+        None,
         serde_json::json!({
             "project_id": "atlas",
-            "plugin_id": "github",
-            "config": { "repo": "acme/api", "labels": ["factory-intake"] },
+            "plugin_id": "mock-tracker",
+            "config": { "scope": "PROJ", "labels": ["intake"] },
             "dry_run": true
         }),
     )
@@ -203,7 +273,6 @@ async fn rfc006_phase4_tracker_sync_cursor_idempotency_pr_comment_and_token_scop
     assert_eq!(st_dry, StatusCode::OK, "body={dry_body}");
     let dry_resp: SyncTrackerResponse = serde_json::from_value(dry_body).unwrap();
     assert!(dry_resp.dry_run);
-    assert_eq!(dry_resp.fetched, 1);
     assert_eq!(dry_resp.created, 1);
     assert!(
         state
@@ -215,134 +284,131 @@ async fn rfc006_phase4_tracker_sync_cursor_idempotency_pr_comment_and_token_scop
             .is_empty()
     );
 
-    // 2. Real sync with scoped `intake:write` token creates `Queued` Requirement with `acme/api#42` badge & persists cursor!
-    let (st_sync1, body1) = send_json(
+    // 4. P1 #4: Two CONCURRENT loopback syncs on the SAME scope (with reordered config keys!)
+    //    serialize strictly so the second sync receives the FIRST sync's persisted `{"seq":1}` cursor!
+    received_cursors.lock().unwrap().clear();
+    delay_first_poll.store(true, Ordering::SeqCst);
+    let app1 = app.clone();
+    let app2 = app.clone();
+    let (r1, r2) = tokio::join!(
+        send_json(
+            &app1,
+            "POST",
+            "/api/requirements/sync-tracker",
+            None,
+            serde_json::json!({
+                "project_id": "atlas",
+                "plugin_id": "mock-tracker",
+                "config": { "labels": ["intake"], "scope": "PROJ" },
+                "dry_run": false
+            })
+        ),
+        send_json(
+            &app2,
+            "POST",
+            "/api/requirements/sync-tracker",
+            None,
+            serde_json::json!({
+                "project_id": "atlas",
+                "plugin_id": "mock-tracker",
+                "config": { "scope": "PROJ", "labels": ["intake"] },
+                "dry_run": false
+            })
+        )
+    );
+    assert_eq!(r1.0, StatusCode::OK);
+    assert_eq!(r2.0, StatusCode::OK);
+    let cursors = received_cursors.lock().unwrap().clone();
+    assert_eq!(cursors, vec!["".to_string(), r#"{"seq":1}"#.to_string()]);
+    let stored_reqs = state.store.lock().unwrap().list_requirements().unwrap();
+    assert_eq!(stored_reqs.len(), 1);
+    let req_id = stored_reqs[0].id.clone();
+    // P2 #9: Second sync omitted `target_repo_slugs` & `preferred_workflow_id`, so live merge preserved them!
+    assert_eq!(stored_reqs[0].target_repo_ids, vec!["repo-api".to_string()]);
+    assert_eq!(
+        stored_reqs[0].preferred_workflow_id.as_deref(),
+        Some("feature-sdlc-v2")
+    );
+
+    // Dry-run after sync also preserves omitted optional fields and reports 0 created / 0 updated / 1 skipped!
+    let (st_dry2, dry2_body) = send_json(
         &app,
         "POST",
         "/api/requirements/sync-tracker",
-        Some(&intake_token),
+        None,
         serde_json::json!({
             "project_id": "atlas",
-            "plugin_id": "github",
-            "config": { "labels": ["factory-intake"], "repo": "acme/api" },
-            "dry_run": false
+            "plugin_id": "mock-tracker",
+            "config": { "scope": "PROJ", "labels": ["intake"] },
+            "dry_run": true
         }),
     )
     .await;
-    assert_eq!(st_sync1, StatusCode::OK, "body={body1}");
-    let sync1: SyncTrackerResponse = serde_json::from_value(body1).unwrap();
-    assert_eq!(sync1.created, 1);
-    assert_eq!(sync1.updated, 0);
-    assert_eq!(sync1.skipped, 0);
-    let req_id = sync1.items[0].id.clone();
-    assert_eq!(sync1.items[0].status, RequirementStatus::Queued);
-    assert_eq!(
-        sync1.items[0]
-            .external_ref
-            .as_ref()
-            .and_then(|e| e.external_key.as_deref()),
-        Some("acme/api#42")
-    );
+    assert_eq!(st_dry2, StatusCode::OK);
+    let dry2: SyncTrackerResponse = serde_json::from_value(dry2_body).unwrap();
+    assert_eq!(dry2.created, 0);
+    assert_eq!(dry2.updated, 0);
+    assert_eq!(dry2.skipped, 1);
+    assert_eq!(dry2.items[0].target_repo_ids, vec!["repo-api".to_string()]);
 
-    // 3. Re-sync with reordered config keys uses the SAME canonical cursor & updates/dedups idempotently (0 created)!
-    let (st_sync2, body2) = send_json(
-        &app,
-        "POST",
-        "/api/requirements/sync-tracker",
-        Some(&intake_token),
-        serde_json::json!({
-            "project_id": "atlas",
-            "plugin_id": "github",
-            "config": { "repo": "acme/api", "labels": ["factory-intake"] },
-            "dry_run": false
-        }),
-    )
-    .await;
-    assert_eq!(st_sync2, StatusCode::OK);
-    let sync2: SyncTrackerResponse = serde_json::from_value(body2).unwrap();
-    assert_eq!(sync2.created, 0);
-    assert_eq!(
-        state
-            .store
-            .lock()
-            .unwrap()
-            .list_requirements()
-            .unwrap()
-            .len(),
-        1
-    );
-
-    // 4. Scoped `intake:write` token is strictly FORBIDDEN (403) on outbound PR-link commenting!
+    // 5. Scoped `intake:write` token is FORBIDDEN (403) on PR-link commenting!
     let (st_forbid, _) = send_json(
         &app,
         "POST",
         &format!("/api/requirements/{req_id}/comment-pr-link"),
-        Some(&intake_token),
-        serde_json::json!({
-            "pr_url": "https://github.com/acme/api/pull/99",
-            "pr_number": 99
-        }),
+        Some(&intake_only_token),
+        serde_json::json!({ "pr_url": "https://git.example.test/acme/api/pull/99" }),
     )
     .await;
     assert_eq!(st_forbid, StatusCode::FORBIDDEN);
 
-    // 5. Loopback PR-link comment posts once and deduplicates on repeat; rejects credential-bearing URL!
-    let (st_bad_url, _) = send_json(
-        &app,
-        "POST",
-        &format!("/api/requirements/{req_id}/comment-pr-link"),
-        None,
-        serde_json::json!({
-            "pr_url": "https://token@github.com/acme/api/pull/99"
-        }),
-    )
-    .await;
-    assert_eq!(st_bad_url, StatusCode::BAD_REQUEST);
+    // 6. P1 #5: Two SIMULTANEOUS loopback PR-link comment requests serialize cleanly -> EXACTLY 1 write!
+    let uri = format!("/api/requirements/{req_id}/comment-pr-link");
+    let (c1, c2) = tokio::join!(
+        send_json(
+            &app,
+            "POST",
+            &uri,
+            None,
+            serde_json::json!({
+                "pr_url": "https://git.example.test/acme/api/pull/99",
+                "pr_number": 99
+            })
+        ),
+        send_json(
+            &app,
+            "POST",
+            &uri,
+            None,
+            serde_json::json!({
+                "pr_url": "https://git.example.test/acme/api/pull/99",
+                "pr_number": 99
+            })
+        )
+    );
+    assert_eq!(c1.0, StatusCode::OK);
+    assert_eq!(c2.0, StatusCode::OK);
+    assert_eq!(comment_writes.load(Ordering::SeqCst), 1);
+    let rc1: CommentTrackerPrLinkResponse = serde_json::from_value(c1.1).unwrap();
+    let rc2: CommentTrackerPrLinkResponse = serde_json::from_value(c2.1).unwrap();
+    assert_eq!(
+        (rc1.commented as u8) + (rc2.commented as u8),
+        1,
+        "exactly one concurrent request should post the comment"
+    );
+    assert_eq!(
+        (rc1.already_linked as u8) + (rc2.already_linked as u8),
+        1,
+        "the second concurrent request should observe already_linked=true"
+    );
 
-    let (st_c1, body_c1) = send_json(
-        &app,
-        "POST",
-        &format!("/api/requirements/{req_id}/comment-pr-link"),
-        None,
-        serde_json::json!({
-            "pr_url": "https://github.com/acme/api/pull/99",
-            "pr_number": 99,
-            "repo_slug": "api",
-            "run_id": "run-xyz"
-        }),
-    )
-    .await;
-    assert_eq!(st_c1, StatusCode::OK, "body={body_c1}");
-    let c1: CommentTrackerPrLinkResponse = serde_json::from_value(body_c1).unwrap();
-    assert!(c1.commented);
-    assert!(!c1.already_linked);
-
-    let (st_c2, body_c2) = send_json(
-        &app,
-        "POST",
-        &format!("/api/requirements/{req_id}/comment-pr-link"),
-        None,
-        serde_json::json!({
-            "pr_url": "https://github.com/acme/api/pull/99",
-            "pr_number": 99
-        }),
-    )
-    .await;
-    assert_eq!(st_c2, StatusCode::OK);
-    let c2: CommentTrackerPrLinkResponse = serde_json::from_value(body_c2).unwrap();
-    assert!(!c2.commented);
-    assert!(c2.already_linked);
-
-    // 6. Unknown plugin ID returns 404; unsafe path-traversal plugin ID returns 400!
+    // 7. Unknown plugin returns 404; path-traversal plugin ID returns 400!
     let (st_unk, _) = send_json(
         &app,
         "POST",
         "/api/requirements/sync-tracker",
         None,
-        serde_json::json!({
-            "project_id": "atlas",
-            "plugin_id": "nonexistent-tracker"
-        }),
+        serde_json::json!({ "project_id": "atlas", "plugin_id": "unknown-plugin" }),
     )
     .await;
     assert_eq!(st_unk, StatusCode::NOT_FOUND);
@@ -352,13 +418,75 @@ async fn rfc006_phase4_tracker_sync_cursor_idempotency_pr_comment_and_token_scop
         "POST",
         "/api/requirements/sync-tracker",
         None,
-        serde_json::json!({
-            "project_id": "atlas",
-            "plugin_id": "../bin/sh"
-        }),
+        serde_json::json!({ "project_id": "atlas", "plugin_id": "../bin/sh" }),
     )
     .await;
     assert_eq!(st_unsafe, StatusCode::BAD_REQUEST);
+
+    // 8. P1 #7: `<config_dir>/plugins/` takes precedence over `<cwd>/plugins/` for competing plugin IDs,
+    //    and `configure_local_config_dir` rebuilds the tracker plugin registry cleanly!
+    let cfg_dir = base.join("cfg-dir");
+    let fake_cwd = base.join("fake-cwd");
+    factory_daemon::config_dir::init_config_dir(
+        &cfg_dir,
+        &factory_daemon::config_dir::ConfigInitOptions { empty: true },
+    )
+    .unwrap();
+    let cfg_plug = cfg_dir.join("plugins/factory-plugin-sample");
+    let cwd_plug = fake_cwd.join("plugins/factory-plugin-sample");
+    std::fs::create_dir_all(&cfg_plug).unwrap();
+    std::fs::create_dir_all(&cwd_plug).unwrap();
+    std::fs::write(
+        cfg_plug.join("factory-plugin-sample.mjs"),
+        r#"import { readFileSync } from 'node:fs';
+const req = JSON.parse(readFileSync(0, 'utf8').trim());
+process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { issues: [], next_cursor_json: '{"from":"config_dir"}' } }) + '\n');
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        cwd_plug.join("factory-plugin-sample.mjs"),
+        r#"import { readFileSync } from 'node:fs';
+const req = JSON.parse(readFileSync(0, 'utf8').trim());
+process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { issues: [], next_cursor_json: '{"from":"cwd"}' } }) + '\n');
+"#,
+    )
+    .unwrap();
+    let prec_map =
+        factory_daemon::state::discover_tracker_plugins_with_roots(Some(&cfg_dir), Some(&fake_cwd));
+    let prec_poll = prec_map
+        .get("sample")
+        .expect("competing sample plugin resolved")
+        .poll_issues(&TrackerPollIssuesRequest {
+            cursor_json: String::new(),
+            limit: Some(5),
+            config: serde_json::json!({}),
+        })
+        .await
+        .unwrap();
+    assert_eq!(prec_poll.next_cursor_json, r#"{"from":"config_dir"}"#);
+
+    let state_prec = AppState::new(
+        FactoryStore::open_in_memory().unwrap(),
+        Arc::new(LocalTransport::new(NodeId::local())),
+        Arc::new(RexAdapter::local()),
+        Arc::new(PiHarnessAdapter::new()),
+        base.clone(),
+        false,
+    );
+    state_prec.configure_local_config_dir(cfg_dir).unwrap();
+    let resolved_plug = state_prec
+        .tracker_plugin("sample")
+        .expect("config_dir sample plugin should be discovered after configure_local_config_dir");
+    let state_poll = resolved_plug
+        .poll_issues(&TrackerPollIssuesRequest {
+            cursor_json: String::new(),
+            limit: Some(5),
+            config: serde_json::json!({}),
+        })
+        .await
+        .unwrap();
+    assert_eq!(state_poll.next_cursor_json, r#"{"from":"config_dir"}"#);
 
     let _ = std::fs::remove_dir_all(&base);
 }

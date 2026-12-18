@@ -403,7 +403,8 @@ pub struct TrackerIssueItem {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrackerPollIssuesResponse {
-    #[serde(default)]
+    /// Explicit issue list required in every successful poll response (never silently defaulted
+    /// to empty on malformed payloads — P1 #6).
     pub issues: Vec<TrackerIssueItem>,
     #[serde(default)]
     pub next_cursor_json: String,
@@ -683,78 +684,101 @@ esac
     }
 
     #[tokio::test]
-    async fn json_rpc_stdio_tracker_plugin_exercises_real_github_plugin_poll_and_comment() {
-        let tmp =
-            std::env::temp_dir().join(format!("factory-gh-tracker-test-{}", std::process::id()));
+    async fn json_rpc_stdio_tracker_plugin_handles_poll_comment_and_malformed_envelope() {
+        let tmp = std::env::temp_dir().join(format!(
+            "factory-generic-tracker-test-{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
-        let state_file = tmp.join("comments.txt");
-        let fake_gh = tmp.join("gh");
-        let gh_script = format!(
-            r#"#!/bin/sh
-case "$*" in
-  *"issue list"*)
-    printf '[{{"number":42,"id":"I_42","title":"Support webhook DLQ","body":"Implement DLQ replay.","url":"https://github.com/acme/api/issues/42","labels":[{{"name":"factory-intake"}},{{"name":"priority:urgent"}}],"milestone":{{"title":"M2b"}},"assignees":[{{"login":"alice"}}],"state":"OPEN","createdAt":"2026-12-10T10:00:00Z","updatedAt":"2026-12-15T11:00:00Z"}}]\n'
-    ;;
-  *"issue view 42"*)
-    if [ -f "{sf}" ]; then
-      printf '{{"comments":[{{"body":"Linked <!-- aifragments-factory:pr-link:https://github.com/acme/api/pull/77 -->","url":"https://github.com/acme/api/issues/42#issuecomment-1"}}]}}\n'
-    else
-      printf '{{"comments":[]}}\n'
-    fi
-    ;;
-  *"issue comment 42"*)
-    cat > "{sf}"
-    printf 'https://github.com/acme/api/issues/42#issuecomment-1\n'
-    ;;
-  *)
-    printf '[]\n'
-    ;;
-esac
+        let state_file = tmp.join("linked.flag");
+        let mock_plugin = tmp.join("mock-tracker.mjs");
+        let script = format!(
+            r#"import {{ existsSync, readFileSync, writeFileSync }} from 'node:fs';
+const req = JSON.parse(readFileSync(0, 'utf8').trim());
+if (req.method === 'tracker.poll_issues') {{
+  if (req.params?.config?.emit_missing_issues) {{
+    process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result: {{ next_cursor_json: '{{"seq":9}}' }} }}) + '\n');
+    process.exit(0);
+  }}
+  process.stdout.write(JSON.stringify({{
+    jsonrpc: '2.0',
+    id: req.id,
+    result: {{
+      issues: [{{
+        external_id: 'mock:issue:42',
+        external_key: 'PROJ-42',
+        external_url: 'https://tracker.example.test/issues/PROJ-42',
+        title: 'Support webhook DLQ',
+        description: 'Implement DLQ replay.',
+        priority: 'urgent',
+        labels: ['intake'],
+        target_repo_slugs: ['api'],
+        metadata_json: {{ key: 'PROJ-42' }}
+      }}],
+      next_cursor_json: '{{"seq":42}}'
+    }}
+  }}) + '\n');
+}} else if (req.method === 'tracker.comment_pr_link') {{
+  const flag = {sf};
+  if (existsSync(flag)) {{
+    process.stdout.write(JSON.stringify({{
+      jsonrpc: '2.0',
+      id: req.id,
+      result: {{ commented: false, already_linked: true, comment_url: 'https://tracker.example.test/comments/1' }}
+    }}) + '\n');
+  }} else {{
+    writeFileSync(flag, req.params.pr_url, 'utf8');
+    process.stdout.write(JSON.stringify({{
+      jsonrpc: '2.0',
+      id: req.id,
+      result: {{ commented: true, already_linked: false, comment_url: 'https://tracker.example.test/comments/1' }}
+    }}) + '\n');
+  }}
+}} else {{
+  process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, error: {{ code: -32601, message: 'unknown' }} }}) + '\n');
+}}
 "#,
-            sf = state_file.display()
+            sf = serde_json::to_string(&state_file.to_string_lossy().into_owned()).unwrap()
         );
-        fs::write(&fake_gh, gh_script).unwrap();
-        #[cfg(unix)]
-        fs::set_permissions(&fake_gh, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&mock_plugin, script).unwrap();
 
-        let plugin_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../plugins/factory-plugin-github/factory-plugin-github.mjs");
-        let path_env = format!(
-            "{}:{}",
-            tmp.display(),
-            std::env::var("PATH").unwrap_or_default()
+        let tracker = JsonRpcStdioTrackerPlugin::new(
+            "mock-tracker",
+            "node",
+            vec![mock_plugin.to_string_lossy().into_owned()],
         );
-        let wrapper = format!(
-            "PATH=\"{path_env}\" exec node \"{}\"",
-            plugin_path.display()
-        );
-        let tracker = JsonRpcStdioTrackerPlugin::new("github", "sh", vec!["-c".into(), wrapper]);
 
         let poll = tracker
             .poll_issues(&TrackerPollIssuesRequest {
                 cursor_json: String::new(),
                 limit: Some(10),
-                config: serde_json::json!({
-                    "repo": "acme/api",
-                    "labels": ["factory-intake"],
-                    "target_repo_slugs": ["api"]
-                }),
+                config: serde_json::json!({ "scope": "PROJ" }),
             })
             .await
             .unwrap();
         assert_eq!(poll.issues.len(), 1);
-        assert_eq!(poll.issues[0].external_id, "github:issue:acme/api#42");
-        assert_eq!(poll.issues[0].external_key, "acme/api#42");
+        assert_eq!(poll.issues[0].external_id, "mock:issue:42");
+        assert_eq!(poll.issues[0].external_key, "PROJ-42");
         assert_eq!(poll.issues[0].priority, Some(RequirementPriority::Urgent));
-        assert!(poll.next_cursor_json.contains("2026-12-15T11:00:00Z"));
+        assert_eq!(poll.next_cursor_json, r#"{"seq":42}"#);
 
-        // First PR-link comment posts cleanly
+        // Missing `issues` field in result MUST fail closed with `PluginError::Protocol` (P1 #6)!
+        let malformed = tracker
+            .poll_issues(&TrackerPollIssuesRequest {
+                cursor_json: String::new(),
+                limit: Some(10),
+                config: serde_json::json!({ "emit_missing_issues": true }),
+            })
+            .await;
+        assert!(matches!(malformed, Err(PluginError::Protocol { .. })));
+
+        // First PR-link comment posts cleanly, second deduplicates
         let c1 = tracker
             .comment_pr_link(&TrackerCommentPrLinkRequest {
-                external_id: "github:issue:acme/api#42".into(),
-                external_key: "acme/api#42".into(),
-                pr_url: "https://github.com/acme/api/pull/77".into(),
+                external_id: "mock:issue:42".into(),
+                external_key: "PROJ-42".into(),
+                pr_url: "https://git.example.test/org/api/pull/77".into(),
                 pr_number: Some(77),
                 repo_slug: Some("api".into()),
                 run_id: Some("run-1".into()),
@@ -766,12 +790,11 @@ esac
         assert!(c1.commented);
         assert!(!c1.already_linked);
 
-        // Second identical PR-link comment is idempotently deduplicated
         let c2 = tracker
             .comment_pr_link(&TrackerCommentPrLinkRequest {
-                external_id: "github:issue:acme/api#42".into(),
-                external_key: "acme/api#42".into(),
-                pr_url: "https://github.com/acme/api/pull/77".into(),
+                external_id: "mock:issue:42".into(),
+                external_key: "PROJ-42".into(),
+                pr_url: "https://git.example.test/org/api/pull/77".into(),
                 pr_number: Some(77),
                 repo_slug: Some("api".into()),
                 run_id: Some("run-1".into()),

@@ -1778,58 +1778,18 @@ impl FactoryStore {
                     )
                     .optional()?;
                 if let Some(eid) = existing_id {
-                    let mut existing =
+                    let existing =
                         self.get_requirement(&eid)?
                             .ok_or_else(|| StoreError::NotFound {
                                 entity: "requirement",
                                 id: eid.clone(),
                             })?;
-                    if existing.status != RequirementStatus::Queued && !force_update_non_queued {
-                        return Ok((existing, true, false));
-                    }
-                    let mut changed = false;
-                    if existing.title != incoming.title {
-                        existing.title = incoming.title.clone();
-                        changed = true;
-                    }
-                    if existing.description != incoming.description {
-                        existing.description = incoming.description.clone();
-                        changed = true;
-                    }
-                    if !incoming.target_repo_ids.is_empty()
-                        && existing.target_repo_ids != incoming.target_repo_ids
-                    {
-                        existing.target_repo_ids = incoming.target_repo_ids.clone();
-                        changed = true;
-                    }
-                    if existing.priority != incoming.priority {
-                        existing.priority = incoming.priority;
-                        changed = true;
-                    }
-                    if existing.labels != incoming.labels {
-                        existing.labels = incoming.labels.clone();
-                        changed = true;
-                    }
-                    if incoming.preferred_workflow_id.is_some()
-                        && existing.preferred_workflow_id != incoming.preferred_workflow_id
-                    {
-                        existing.preferred_workflow_id = incoming.preferred_workflow_id.clone();
-                        changed = true;
-                    }
-                    if existing.external_ref != incoming.external_ref {
-                        existing.external_ref = incoming.external_ref.clone();
-                        changed = true;
-                    }
-                    if incoming.external_metadata_json.is_some()
-                        && existing.external_metadata_json != incoming.external_metadata_json
-                    {
-                        existing.external_metadata_json = incoming.external_metadata_json.clone();
-                        changed = true;
-                    }
+                    let (merged, changed) =
+                        merge_requirement_for_upsert(&existing, incoming, force_update_non_queued);
                     if changed {
-                        self.upsert_requirement(&existing)?;
+                        self.upsert_requirement(&merged)?;
                     }
-                    return Ok((existing, true, changed));
+                    return Ok((merged, true, changed));
                 }
             }
 
@@ -4694,6 +4654,57 @@ fn collect_rows<T>(
         out.push(item?);
     }
     Ok(out)
+}
+
+/// Pure Requirement upsert-merge decision shared identically by live
+/// `FactoryStore::enqueue_or_upsert_requirement_atomic` AND `--dry-run` tracker previews (P2 #9).
+pub fn merge_requirement_for_upsert(
+    existing: &Requirement,
+    incoming: &Requirement,
+    force_update_non_queued: bool,
+) -> (Requirement, bool) {
+    if existing.status != RequirementStatus::Queued && !force_update_non_queued {
+        return (existing.clone(), false);
+    }
+    let mut merged = existing.clone();
+    let mut changed = false;
+    if merged.title != incoming.title {
+        merged.title = incoming.title.clone();
+        changed = true;
+    }
+    if merged.description != incoming.description {
+        merged.description = incoming.description.clone();
+        changed = true;
+    }
+    if !incoming.target_repo_ids.is_empty() && merged.target_repo_ids != incoming.target_repo_ids {
+        merged.target_repo_ids = incoming.target_repo_ids.clone();
+        changed = true;
+    }
+    if merged.priority != incoming.priority {
+        merged.priority = incoming.priority;
+        changed = true;
+    }
+    if merged.labels != incoming.labels {
+        merged.labels = incoming.labels.clone();
+        changed = true;
+    }
+    if incoming.preferred_workflow_id.is_some()
+        && merged.preferred_workflow_id != incoming.preferred_workflow_id
+    {
+        merged.preferred_workflow_id = incoming.preferred_workflow_id.clone();
+        changed = true;
+    }
+    if merged.external_ref != incoming.external_ref {
+        merged.external_ref = incoming.external_ref.clone();
+        changed = true;
+    }
+    if incoming.external_metadata_json.is_some()
+        && merged.external_metadata_json != incoming.external_metadata_json
+    {
+        merged.external_metadata_json = incoming.external_metadata_json.clone();
+        changed = true;
+    }
+    (merged, changed)
 }
 
 fn encode_enum<T: serde::Serialize>(value: &T) -> StoreResult<String> {

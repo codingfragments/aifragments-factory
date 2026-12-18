@@ -134,6 +134,12 @@ pub struct AppState {
     /// (`FACTORY_TRACKER_PLUGIN_*`, `FACTORY_PLUGINS_DIR`, `<config_dir>/plugins/`, or `./plugins/`).
     /// HTTP callers select ONLY pre-registered `plugin_id`s (never arbitrary executable paths!).
     tracker_plugins: Mutex<BTreeMap<String, Arc<dyn TrackerPlugin>>>,
+    /// Explicit programmatically registered tracker plugins (take priority across config reloads).
+    explicit_tracker_plugins: Mutex<BTreeMap<String, Arc<dyn TrackerPlugin>>>,
+    /// Per-`(project_id, plugin_id, scope_key)` locks serializing cursor read -> poll -> upsert -> cursor write (P1 #4).
+    tracker_sync_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
+    /// Per-`(plugin_id, external_id, pr_url)` locks serializing read-marker + post-comment (P1 #5).
+    tracker_comment_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     pub memory_sync_lock: Arc<AsyncRwLock<()>>,
 }
 
@@ -212,6 +218,9 @@ impl AppState {
             proposal_locks: Mutex::new(BTreeMap::new()),
             memory_target_locks: Mutex::new(BTreeMap::new()),
             tracker_plugins: Mutex::new(discovered_trackers),
+            explicit_tracker_plugins: Mutex::new(BTreeMap::new()),
+            tracker_sync_locks: Mutex::new(BTreeMap::new()),
+            tracker_comment_locks: Mutex::new(BTreeMap::new()),
             memory_sync_lock: Arc::new(AsyncRwLock::new(())),
         })
     }
@@ -1234,11 +1243,24 @@ impl AppState {
         *self
             .config_dir
             .lock()
-            .map_err(|_| "config_dir mutex poisoned".to_string())? = Some(dir);
+            .map_err(|_| "config_dir mutex poisoned".to_string())? = Some(dir.clone());
         *self
             .loaded_workflows
             .lock()
             .map_err(|_| "loaded_workflows mutex poisoned".to_string())? = Some(workflows);
+        // P1 #7: Rebuild discovered tracker plugins WITH the active `config_dir` so
+        // `<config_dir>/plugins/` strictly takes documented precedence over `./plugins/`!
+        if !self.demo_mode {
+            let mut rebuilt = discover_configured_tracker_plugins(Some(&dir));
+            if let Ok(explicit) = self.explicit_tracker_plugins.lock() {
+                for (k, v) in explicit.iter() {
+                    rebuilt.insert(k.clone(), v.clone());
+                }
+            }
+            if let Ok(mut map) = self.tracker_plugins.lock() {
+                *map = rebuilt;
+            }
+        }
         Ok(())
     }
 
@@ -1248,30 +1270,20 @@ impl AppState {
 
     /// Register or override a vendor-neutral `TrackerPlugin` by validated ID (also used by tests).
     pub fn register_tracker_plugin(&self, plugin: Arc<dyn TrackerPlugin>) {
+        if let Ok(mut exp) = self.explicit_tracker_plugins.lock() {
+            exp.insert(plugin.plugin_id().to_string(), plugin.clone());
+        }
         if let Ok(mut map) = self.tracker_plugins.lock() {
             map.insert(plugin.plugin_id().to_string(), plugin);
         }
     }
 
-    /// Look up a pre-registered `TrackerPlugin` by ID (re-scanning `<config_dir>/plugins/` if set).
+    /// Look up a pre-registered `TrackerPlugin` by ID.
     pub fn tracker_plugin(&self, plugin_id: &str) -> Option<Arc<dyn TrackerPlugin>> {
-        if let Ok(map) = self.tracker_plugins.lock()
-            && let Some(p) = map.get(plugin_id)
-        {
-            return Some(p.clone());
-        }
-        if !self.demo_mode
-            && let Some(cfg_dir) = self.active_config_dir()
-        {
-            let extra = discover_configured_tracker_plugins(Some(&cfg_dir));
-            if let Ok(mut map) = self.tracker_plugins.lock() {
-                for (k, v) in extra {
-                    map.entry(k).or_insert(v);
-                }
-                return map.get(plugin_id).cloned();
-            }
-        }
-        None
+        self.tracker_plugins
+            .lock()
+            .ok()
+            .and_then(|m| m.get(plugin_id).cloned())
     }
 
     pub fn list_tracker_plugin_ids(&self) -> Vec<String> {
@@ -1279,6 +1291,28 @@ impl AppState {
             .lock()
             .map(|m| m.keys().cloned().collect())
             .unwrap_or_default()
+    }
+
+    pub fn tracker_sync_lock(&self, scope_lock_key: &str) -> ApiResult<Arc<AsyncMutex<()>>> {
+        let mut map = self
+            .tracker_sync_locks
+            .lock()
+            .map_err(|_| ApiError::Internal("tracker_sync_locks mutex poisoned".into()))?;
+        Ok(map
+            .entry(scope_lock_key.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone())
+    }
+
+    pub fn tracker_comment_lock(&self, comment_lock_key: &str) -> ApiResult<Arc<AsyncMutex<()>>> {
+        let mut map = self
+            .tracker_comment_locks
+            .lock()
+            .map_err(|_| ApiError::Internal("tracker_comment_locks mutex poisoned".into()))?;
+        Ok(map
+            .entry(comment_lock_key.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone())
     }
 
     pub fn set_auth_store(&self, auth: AuthStore) {
@@ -1564,13 +1598,30 @@ fn is_valid_plugin_id(id: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
 }
 
-fn scan_plugins_dir_into(dir: &Path, out: &mut BTreeMap<String, Arc<dyn TrackerPlugin>>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+/// Scan a trusted plugin directory for `factory-plugin-<id>` entries while strictly rejecting
+/// symlinked plugin folders, symlinked executables, and any canonical path escaping `dir` (P0 #2).
+pub fn scan_trusted_tracker_plugins_dir(
+    dir: &Path,
+    out: &mut BTreeMap<String, Arc<dyn TrackerPlugin>>,
+) {
+    let Ok(canon_dir) = std::fs::canonicalize(dir) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(&canon_dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_dir() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let Ok(canon_folder) = std::fs::canonicalize(&path) else {
+            continue;
+        };
+        if !canon_folder.starts_with(&canon_dir) {
             continue;
         }
         let Some(folder_name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -1582,9 +1633,12 @@ fn scan_plugins_dir_into(dir: &Path, out: &mut BTreeMap<String, Arc<dyn TrackerP
         if !is_valid_plugin_id(plugin_id) || out.contains_key(plugin_id) {
             continue;
         }
-        let mjs_path = path.join(format!("{folder_name}.mjs"));
-        if mjs_path.is_file()
+        let mjs_path = canon_folder.join(format!("{folder_name}.mjs"));
+        if let Ok(m_meta) = std::fs::symlink_metadata(&mjs_path)
+            && !m_meta.file_type().is_symlink()
+            && m_meta.is_file()
             && let Ok(canon) = std::fs::canonicalize(&mjs_path)
+            && canon.starts_with(&canon_dir)
         {
             out.insert(
                 plugin_id.to_string(),
@@ -1596,9 +1650,12 @@ fn scan_plugins_dir_into(dir: &Path, out: &mut BTreeMap<String, Arc<dyn TrackerP
             );
             continue;
         }
-        let bin_path = path.join(folder_name);
-        if bin_path.is_file()
+        let bin_path = canon_folder.join(folder_name);
+        if let Ok(b_meta) = std::fs::symlink_metadata(&bin_path)
+            && !b_meta.file_type().is_symlink()
+            && b_meta.is_file()
             && let Ok(canon) = std::fs::canonicalize(&bin_path)
+            && canon.starts_with(&canon_dir)
         {
             out.insert(
                 plugin_id.to_string(),
@@ -1608,11 +1665,17 @@ fn scan_plugins_dir_into(dir: &Path, out: &mut BTreeMap<String, Arc<dyn TrackerP
     }
 }
 
-/// Vendor-neutral tracker plugin discovery on the coordinator host (RFC-006 §2.5).
+/// Vendor-neutral tracker plugin discovery on the coordinator host (RFC-006 §2.5 & P0 #2 / P1 #7).
 /// Zero vendor names are hardcoded in `crates/factory-*`: plugins are discovered strictly by
-/// directory naming (`factory-plugin-<id>/factory-plugin-<id>.mjs`) or explicit coordinator env vars.
-fn discover_configured_tracker_plugins(
+/// directory naming (`factory-plugin-<id>/factory-plugin-<id>.mjs`) with strict symlink &
+/// containment enforcement, in exact precedence order:
+/// 1. Explicit env override (`FACTORY_TRACKER_PLUGIN_CMD`)
+/// 2. `FACTORY_PLUGINS_DIR`
+/// 3. `<config_dir>/plugins/`
+/// 4. `./plugins/`
+pub fn discover_tracker_plugins_with_roots(
     config_dir: Option<&Path>,
+    cwd_override: Option<&Path>,
 ) -> BTreeMap<String, Arc<dyn TrackerPlugin>> {
     let mut out: BTreeMap<String, Arc<dyn TrackerPlugin>> = BTreeMap::new();
 
@@ -1640,18 +1703,26 @@ fn discover_configured_tracker_plugins(
     if let Ok(env_dir) = std::env::var("FACTORY_PLUGINS_DIR")
         && !env_dir.trim().is_empty()
     {
-        scan_plugins_dir_into(Path::new(env_dir.trim()), &mut out);
+        scan_trusted_tracker_plugins_dir(Path::new(env_dir.trim()), &mut out);
     }
 
     // 3. Active local config directory: <config_dir>/plugins/
     if let Some(cfg) = config_dir {
-        scan_plugins_dir_into(&cfg.join("plugins"), &mut out);
+        scan_trusted_tracker_plugins_dir(&cfg.join("plugins"), &mut out);
     }
 
     // 4. Relative `./plugins/` directory (development checkout / co-located bundle)
-    if let Ok(cwd) = std::env::current_dir() {
-        scan_plugins_dir_into(&cwd.join("plugins"), &mut out);
+    if let Some(cwd) = cwd_override {
+        scan_trusted_tracker_plugins_dir(&cwd.join("plugins"), &mut out);
+    } else if let Ok(cwd) = std::env::current_dir() {
+        scan_trusted_tracker_plugins_dir(&cwd.join("plugins"), &mut out);
     }
 
     out
+}
+
+fn discover_configured_tracker_plugins(
+    config_dir: Option<&Path>,
+) -> BTreeMap<String, Arc<dyn TrackerPlugin>> {
+    discover_tracker_plugins_with_roots(config_dir, None)
 }
