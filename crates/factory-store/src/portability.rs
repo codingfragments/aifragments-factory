@@ -975,14 +975,24 @@ impl FactoryStore {
                     req.id, existing_req.project_id
                 )));
             }
-            let resolved_req_id = if existing_req_ids.contains(&req.id) {
-                req.id.clone()
-            } else {
-                existing_reqs_by_slug
-                    .get(&(expected_pid, req.slug.clone()))
-                    .cloned()
-                    .unwrap_or_else(|| req.id.clone())
-            };
+            let by_id = existing_req_ids
+                .contains(&req.id)
+                .then_some(req.id.as_str());
+            let by_slug = existing_reqs_by_slug
+                .get(&(expected_pid, req.slug.clone()))
+                .map(String::as_str);
+            if let (Some(id_match), Some(slug_match)) = (by_id, by_slug)
+                && id_match != slug_match
+            {
+                return Err(StoreError::TransitionConflict(format!(
+                    "incoming requirement `{}` (slug `{}`) conflicts with two distinct destination requirements (`{id_match}` and `{slug_match}`)",
+                    req.id, req.slug
+                )));
+            }
+            let resolved_req_id = by_id
+                .or(by_slug)
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| req.id.clone());
             if !seen_resolved_req_ids.insert(resolved_req_id.clone()) {
                 return Err(StoreError::TransitionConflict(format!(
                     "multiple incoming requirements resolve to the same destination requirement `{resolved_req_id}`"

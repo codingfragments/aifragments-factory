@@ -1229,6 +1229,55 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         ));
     }
 
+    // P1 (Pass 7): Requirement split ID/slug conflict (`req-1` with slug of sibling `req-atlas-2`) -> TransitionConflict!
+    dest.upsert_requirement(&Requirement {
+        id: "req-atlas-2".into(),
+        project_id: "proj-atlas".into(),
+        slug: "atlas-second".into(),
+        title: "Second Atlas req".into(),
+        description: "desc".into(),
+        target_repo_ids: vec!["repo-api".into()],
+        workflow_family: "feature-sdlc".into(),
+        status: RequirementStatus::Queued,
+        external_ref: None,
+        priority: RequirementPriority::Normal,
+        labels: vec![],
+        preferred_workflow_id: None,
+        external_metadata_json: None,
+        created_at_ms: 711,
+    })
+    .unwrap();
+    let mut split_req_bundle = cfg_only_bundle.clone();
+    split_req_bundle.data.requirements.push(Requirement {
+        id: "req-1".into(),
+        project_id: "proj-atlas".into(),
+        slug: "atlas-second".into(),
+        title: "Split collision".into(),
+        description: "desc".into(),
+        target_repo_ids: vec![],
+        workflow_family: "feature-sdlc".into(),
+        status: RequirementStatus::Queued,
+        external_ref: None,
+        priority: RequirementPriority::Normal,
+        labels: vec![],
+        preferred_workflow_id: None,
+        external_metadata_json: None,
+        created_at_ms: 712,
+    });
+    for dry_run in [true, false] {
+        assert!(matches!(
+            dest.import_bundle(
+                &split_req_bundle,
+                &ImportBundleOptions {
+                    dry_run,
+                    mode: ImportMode::Merge,
+                    remap_nodes: BTreeMap::new(),
+                },
+            ),
+            Err(factory_store::StoreError::TransitionConflict(_))
+        ));
+    }
+
     // P1 (Pass 5): Duplicate incoming project IDs in a bundle -> rejected with CorruptRecord!
     let mut dup_proj_bundle = cfg_only_bundle.clone();
     let dup_p = dup_proj_bundle.data.projects[0].clone();
