@@ -964,17 +964,17 @@ impl FactoryStore {
                 }
             }
 
-            // Step 2: Reclaim ONLY demonstrably pre-spawn (`spawn_started_at_ms IS NULL`) reservations!
+            // Step 2: Reclaim ALL demonstrably pre-spawn (`spawn_started_at_ms IS NULL`)
+            // reservations on still-`Queued` handle-less attempts (including Runs that entered
+            // `NeedsIntervention` or terminal status during async pre-spawn preparation, since
+            // Step 1 already quarantined every `spawn_started_at_ms IS NOT NULL` row!).
             let cleared = tx.execute(
                 "UPDATE stage_attempts
                  SET admitted_at_ms = NULL
                  WHERE status = 'queued'
                    AND mux_handle_json IS NULL
                    AND admitted_at_ms IS NOT NULL
-                   AND spawn_started_at_ms IS NULL
-                   AND run_id NOT IN (
-                     SELECT id FROM runs WHERE status IN ('needs_intervention', 'cancelled', 'failed', 'completed')
-                   )",
+                   AND spawn_started_at_ms IS NULL",
                 [],
             )?;
             Ok(cleared)

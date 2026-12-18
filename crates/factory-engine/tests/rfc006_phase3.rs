@@ -3346,8 +3346,10 @@ stages:
             RunStatus::NeedsIntervention
         );
 
-        // 6. P1 #2 (Pass 9): `quarantine_post_spawn_failure_atomic` AND `clear_stale_harness_admissions`
-        //    MUST ALSO preserve sibling `PausedForTakeover` while recording Change `NeedsIntervention`!
+        // 6. P1 #2 (Pass 9 & Pass 10): `quarantine_post_spawn_failure_atomic` AND
+        //    `clear_stale_harness_admissions` BOTH preserve sibling `PausedForTakeover` & terminal
+        //    Run states while transitioning a fresh owning Change to `NeedsIntervention` and
+        //    retaining occupied Node slots!
         ch_sib.status = ChangeStatus::PausedForTakeover;
         s.upsert_change(&ch_sib).unwrap();
         s.update_run_status("run-p6", RunStatus::PausedForTakeover, None, 70)
@@ -3361,6 +3363,117 @@ stages:
             .find(|r| r.id == "run-p6")
             .unwrap();
         assert_eq!(run_q_tk.status, RunStatus::PausedForTakeover);
+
+        // Fresh Change `ch-p6-ambig` with ambiguous `spawn_started_at_ms` crash during sibling takeover:
+        s.upsert_change(&Change {
+            id: "ch-p6-ambig".into(),
+            run_id: "run-p6".into(),
+            plan_id: "plan-p6".into(),
+            slug: "ch-p6-ambig".into(),
+            title: "Ambiguous Crash".into(),
+            target_repos: vec!["repo-p6".into()],
+            depends_on: vec![],
+            acceptance_criteria: vec![],
+            workspace: ws.clone(),
+            branch_strategy: BranchStrategy::RebaseOnMain,
+            status: ChangeStatus::Queued,
+            current_stage: Some("implement".into()),
+            review_cycle_count: 0,
+            created_at_ms: 72,
+            updated_at_ms: 72,
+            merged_at_ms: None,
+        })
+        .unwrap();
+        s.upsert_stage_attempt(&StageAttempt {
+            id: "att-p6-ambig".into(),
+            run_id: "run-p6".into(),
+            change_id: Some("ch-p6-ambig".into()),
+            stage_id: "implement".into(),
+            stage_kind: StageKind::Harness,
+            board_column: SemanticBoardColumn::Implement,
+            stage_label: Some("Implement".into()),
+            attempt_no: 1,
+            parent_attempt_id: None,
+            transition_reason: None,
+            node_id: Some(NodeId::local()),
+            persona_id: Some("careful-implementer".into()),
+            mux_handle: None,
+            last_event_offset: 0,
+            status: StageAttemptStatus::Queued,
+            verdict: None,
+            outcome_transition: None,
+            started_at_ms: 72,
+            ended_at_ms: None,
+        })
+        .unwrap();
+        // Temporarily lift takeover just to admit & cross spawn marker, then re-enter takeover before crash!
+        s.update_run_status("run-p6", RunStatus::Running, None, 73)
+            .unwrap();
+        ch_sib.status = ChangeStatus::Running;
+        s.upsert_change(&ch_sib).unwrap();
+    }
+    {
+        // Raise node cap temporarily so `att-p6-ambig` can be admitted alongside existing slots
+        let s = store.lock().unwrap();
+        let mut node = s.list_nodes().unwrap().pop().unwrap();
+        node.max_concurrent_stages = Some(10);
+        s.upsert_node(&node).unwrap();
+        // Temporarily mark plan cap unbounded on run-p6 or test directly via store admission
+        let outcome = s
+            .try_admit_harness_attempt_atomic(
+                "run-p6",
+                "att-p6-ambig",
+                NodeId::local().as_str(),
+                Some(10),
+                Some("plan-p6"),
+                Some("ch-p6-ambig"),
+                Some(10),
+                false,
+                &[],
+                74,
+            )
+            .unwrap();
+        assert_eq!(outcome, factory_store::HarnessAdmissionOutcome::Admitted);
+        assert_eq!(
+            s.mark_harness_spawn_started_atomic("run-p6", "att-p6-ambig", 75)
+                .unwrap(),
+            factory_store::SpawnStartOutcome::Marked
+        );
+        // Sibling enters takeover AFTER spawn marker was written, then daemon crashes!
+        let mut ch_sib = s
+            .list_changes(Some("run-p6"), None)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == "ch-p6-sib")
+            .unwrap();
+        ch_sib.status = ChangeStatus::PausedForTakeover;
+        s.upsert_change(&ch_sib).unwrap();
+        s.update_run_status("run-p6", RunStatus::PausedForTakeover, None, 76)
+            .unwrap();
+        let active_before = s
+            .count_active_harness_attempts_on_node(NodeId::local().as_str(), None)
+            .unwrap();
+        assert_eq!(s.clear_stale_harness_admissions().unwrap(), 0);
+        assert_eq!(
+            s.count_active_harness_attempts_on_node(NodeId::local().as_str(), None)
+                .unwrap(),
+            active_before
+        );
+        // Run preserves `PausedForTakeover` while fresh `ch-p6-ambig` transitions `Queued -> NeedsIntervention`!
+        let run_tk = s
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == "run-p6")
+            .unwrap();
+        assert_eq!(run_tk.status, RunStatus::PausedForTakeover);
+        let ch_ambig = s
+            .list_changes(Some("run-p6"), None)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == "ch-p6-ambig")
+            .unwrap();
+        assert_eq!(ch_ambig.status, ChangeStatus::NeedsIntervention);
     }
 
     // 7. P1 #1 (Pass 9): Run enters `NeedsIntervention` DURING async `ensure_session` ->
@@ -3480,6 +3593,80 @@ stages:
             .find(|r| r.id == "run-drop")
             .unwrap();
         assert_eq!(run_ni.status, RunStatus::NeedsIntervention);
+    }
+
+    // 8. P1 (Pass 10): Startup crash recovery (`clear_stale_harness_admissions`) reclaims
+    //    demonstrably pre-spawn (`spawn_started_at_ms IS NULL`) reservations even if the Run
+    //    entered `NeedsIntervention` or terminal `Cancelled` before the crash (no capacity leak!),
+    //    while preserving the protected Run status!
+    {
+        let s = store3.lock().unwrap();
+        s.update_run_status("run-drop", RunStatus::Running, None, 90)
+            .unwrap();
+    }
+    assert_eq!(
+        StageAdmissionController::admit_or_park(&store3, "run-drop", "att-drop", 91).unwrap(),
+        AdmissionDecision::Admitted
+    );
+    {
+        let s = store3.lock().unwrap();
+        // Run enters `NeedsIntervention` BEFORE `mark_harness_spawn_started_atomic` -> daemon crashes!
+        s.update_run_status("run-drop", RunStatus::NeedsIntervention, None, 92)
+            .unwrap();
+        assert_eq!(
+            s.count_active_harness_attempts_on_node(NodeId::local().as_str(), None)
+                .unwrap(),
+            1
+        );
+        // Startup recovery reclaims the demonstrably pre-spawn reservation & preserves `NeedsIntervention`!
+        assert_eq!(s.clear_stale_harness_admissions().unwrap(), 1);
+        assert_eq!(
+            s.count_active_harness_attempts_on_node(NodeId::local().as_str(), None)
+                .unwrap(),
+            0
+        );
+        let run_after = s
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == "run-drop")
+            .unwrap();
+        assert_eq!(run_after.status, RunStatus::NeedsIntervention);
+    }
+
+    // Also verify terminal `Cancelled` Run preserves `Cancelled` on ambiguous spawn-marker crash!
+    {
+        let s = store3.lock().unwrap();
+        s.update_run_status("run-drop", RunStatus::Running, None, 95)
+            .unwrap();
+    }
+    assert_eq!(
+        StageAdmissionController::admit_or_park(&store3, "run-drop", "att-drop", 96).unwrap(),
+        AdmissionDecision::Admitted
+    );
+    {
+        let s = store3.lock().unwrap();
+        assert_eq!(
+            s.mark_harness_spawn_started_atomic("run-drop", "att-drop", 97)
+                .unwrap(),
+            factory_store::SpawnStartOutcome::Marked
+        );
+        s.update_run_status("run-drop", RunStatus::Cancelled, None, 98)
+            .unwrap();
+        assert_eq!(s.clear_stale_harness_admissions().unwrap(), 0);
+        // Ambiguous post-spawn-marker reservation remains occupied & Run preserves `Cancelled`!
+        assert_eq!(
+            s.count_active_harness_attempts_on_node(NodeId::local().as_str(), None)
+                .unwrap(),
+            1
+        );
+        let run_term = s
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == "run-drop")
+            .unwrap();
+        assert_eq!(run_term.status, RunStatus::Cancelled);
     }
 
     let _ = std::fs::remove_dir_all(&base_dir);
