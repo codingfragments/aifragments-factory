@@ -1276,6 +1276,15 @@ impl FactoryEngine {
             .mux
             .ensure_session(&session_label, &active_workspace.active_cwd)
             .await?;
+        // P0 #1: Persist `spawn_started_at_ms` BEFORE invoking `mux.spawn_block` so a crash
+        // between spawn and `finalize_stage_launch` is quarantined fail-closed on restart!
+        with_store(store, |s| {
+            s.mark_harness_spawn_started_atomic(
+                &attempt.id,
+                chrono::Utc::now().timestamp_millis(),
+            )?;
+            Ok(())
+        })?;
         let mux_handle = self.mux.spawn_block(&mux_session, spawn_spec).await?;
         Ok((mux_handle, published.bundle_hash))
         }
@@ -1977,16 +1986,19 @@ impl FactoryEngine {
                             fingerprint,
                             summary,
                         } => {
-                            return self.open_merge_confirm_gate_from_attempt(
-                                store,
-                                &run.id,
-                                cid,
-                                completed_attempt,
-                                prior_attempts,
-                                &fingerprint,
-                                &summary,
-                                now_ms,
-                            );
+                            return self
+                                .open_merge_confirm_gate_from_attempt(
+                                    store,
+                                    &run.id,
+                                    cid,
+                                    &workflow,
+                                    completed_attempt,
+                                    prior_attempts,
+                                    &fingerprint,
+                                    &summary,
+                                    now_ms,
+                                )
+                                .await;
                         }
                         MergeCompletionCheck::DeferredForTakeover => {
                             return Ok(StageAdvanceOutcome {
@@ -2214,16 +2226,19 @@ impl FactoryEngine {
                             fingerprint,
                             summary,
                         } => {
-                            return self.open_merge_confirm_gate_from_attempt(
-                                store,
-                                &run.id,
-                                cid,
-                                completed_attempt,
-                                prior_attempts,
-                                &fingerprint,
-                                &summary,
-                                now_ms,
-                            );
+                            return self
+                                .open_merge_confirm_gate_from_attempt(
+                                    store,
+                                    &run.id,
+                                    cid,
+                                    &workflow,
+                                    completed_attempt,
+                                    prior_attempts,
+                                    &fingerprint,
+                                    &summary,
+                                    now_ms,
+                                )
+                                .await;
                         }
                         MergeCompletionCheck::DeferredForTakeover => {
                             return Ok(StageAdvanceOutcome {
@@ -6105,11 +6120,12 @@ impl FactoryEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn open_merge_confirm_gate_from_attempt(
+    async fn open_merge_confirm_gate_from_attempt(
         &self,
         store: &Mutex<FactoryStore>,
         run_id: &str,
         change_id: &str,
+        workflow: &WorkflowSpecV2,
         parent_attempt: &StageAttempt,
         prior_attempts: &[StageAttempt],
         fingerprint: &str,
@@ -6165,17 +6181,28 @@ impl FactoryEngine {
             created_at_ms: now_ms,
             resolved_at_ms: None,
         };
+        // P1 #2: Entering a synthetic ChangeLoop-scoped merge-confirmation Human gate frees a
+        // Change harness slot -> persist `schedule_loop` atomically and reconcile immediately!
+        let record_sched_intent = workflow
+            .stages
+            .iter()
+            .any(|s| s.kind == StageKind::ChangeLoop);
         with_store(store, |s| {
             s.transition_completed_attempt_to_human_gate_atomic(
                 run_id,
                 &parent_attempt.id,
                 &next_att,
                 &gate,
-                false,
+                record_sched_intent,
                 now_ms,
             )?;
             Ok(())
         })?;
+        if record_sched_intent {
+            let _ = self
+                .reconcile_pending_v2_control_actions_for_run(store, run_id, now_ms)
+                .await;
+        }
         Ok(StageAdvanceOutcome {
             decision: DagDecision::AdvanceStage {
                 next_stage_id: confirm_stage_id,

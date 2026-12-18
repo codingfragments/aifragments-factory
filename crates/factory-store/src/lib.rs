@@ -718,33 +718,96 @@ impl FactoryStore {
             .collect())
     }
 
-    /// Release an un-spawned admission reservation (`admitted_at_ms = NULL`) on pre-spawn error (P0 #1).
+    /// Persist a durable spawn-in-progress marker immediately BEFORE calling `mux.spawn_block`
+    /// so startup recovery can distinguish demonstrably pre-spawn crashes (`spawn_started_at_ms IS NULL`)
+    /// from ambiguous crashes across the spawn/finalize boundary (`spawn_started_at_ms IS NOT NULL` — P0 #1).
+    pub fn mark_harness_spawn_started_atomic(
+        &self,
+        attempt_id: &str,
+        now_ms: i64,
+    ) -> StoreResult<bool> {
+        let updated = self.conn.execute(
+            "UPDATE stage_attempts
+             SET spawn_started_at_ms = ?1
+             WHERE id = ?2 AND status = 'queued' AND admitted_at_ms IS NOT NULL AND mux_handle_json IS NULL",
+            params![now_ms, attempt_id],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// Release an un-spawned admission reservation (`admitted_at_ms = NULL, spawn_started_at_ms = NULL`)
+    /// on pre-spawn error (P0 #1).
     pub fn release_harness_admission_atomic(&self, attempt_id: &str) -> StoreResult<bool> {
         let updated = self.conn.execute(
             "UPDATE stage_attempts
-             SET admitted_at_ms = NULL
+             SET admitted_at_ms = NULL, spawn_started_at_ms = NULL
              WHERE id = ?1 AND status = 'queued' AND mux_handle_json IS NULL AND admitted_at_ms IS NOT NULL",
             params![attempt_id],
         )?;
         Ok(updated > 0)
     }
 
-    /// Startup crash recovery: clear any interrupted pre-spawn `admitted_at_ms` reservations on
-    /// still-`Queued` attempts lacking a `mux_handle` for non-intervention Runs so capacity is
-    /// reclaimed safely without ever re-dispatching a post-spawn quarantined Run (P0 #1).
+    /// Startup crash recovery (P0 #1):
+    /// 1. Ambiguous crash DURING/AFTER `mux.spawn_block` before `finalize_stage_launch`
+    ///    (`admitted_at_ms IS NOT NULL AND spawn_started_at_ms IS NOT NULL AND mux_handle_json IS NULL`):
+    ///    fail closed by quarantining Attempt, Run, AND Change as `NeedsIntervention` while
+    ///    RETAINING `admitted_at_ms` so its Node slot remains occupied and NO duplicate session can spawn!
+    /// 2. Demonstrably pre-spawn crash (`admitted_at_ms IS NOT NULL AND spawn_started_at_ms IS NULL
+    ///    AND mux_handle_json IS NULL`) on non-intervention/non-terminal Runs: safely reclaim
+    ///    `admitted_at_ms = NULL` and return the reclaimed count!
     pub fn clear_stale_harness_admissions(&self) -> StoreResult<usize> {
-        let cleared = self.conn.execute(
-            "UPDATE stage_attempts
-             SET admitted_at_ms = NULL
-             WHERE status = 'queued'
-               AND mux_handle_json IS NULL
-               AND admitted_at_ms IS NOT NULL
-               AND run_id NOT IN (
-                 SELECT id FROM runs WHERE status IN ('needs_intervention', 'cancelled', 'failed', 'completed')
-               )",
-            [],
-        )?;
-        Ok(cleared)
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let ni_att = encode_enum(&StageAttemptStatus::NeedsIntervention)?;
+        let ni_run = encode_enum(&RunStatus::NeedsIntervention)?;
+        let ni_ch = encode_enum(&ChangeStatus::NeedsIntervention)?;
+        self.with_write_tx(|tx| {
+            // Step 1: Quarantine ambiguous spawn-in-progress rows WITHOUT clearing `admitted_at_ms`!
+            let mut stmt = tx.prepare(
+                "SELECT id, run_id, change_id
+                 FROM stage_attempts
+                 WHERE status = 'queued'
+                   AND mux_handle_json IS NULL
+                   AND admitted_at_ms IS NOT NULL
+                   AND spawn_started_at_ms IS NOT NULL",
+            )?;
+            let ambiguous: Vec<(String, String, Option<String>)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+            for (att_id, run_id, ch_id) in ambiguous {
+                tx.execute(
+                    "UPDATE stage_attempts
+                     SET status = ?1, ended_at_ms = COALESCE(ended_at_ms, ?2)
+                     WHERE id = ?3",
+                    params![ni_att, now_ms, att_id],
+                )?;
+                tx.execute(
+                    "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                    params![ni_run, now_ms, run_id],
+                )?;
+                if let Some(cid) = ch_id {
+                    tx.execute(
+                        "UPDATE changes SET status = ?1, updated_at_ms = ?2 WHERE id = ?3 AND run_id = ?4",
+                        params![ni_ch, now_ms, cid, run_id],
+                    )?;
+                }
+            }
+
+            // Step 2: Reclaim ONLY demonstrably pre-spawn (`spawn_started_at_ms IS NULL`) reservations!
+            let cleared = tx.execute(
+                "UPDATE stage_attempts
+                 SET admitted_at_ms = NULL
+                 WHERE status = 'queued'
+                   AND mux_handle_json IS NULL
+                   AND admitted_at_ms IS NOT NULL
+                   AND spawn_started_at_ms IS NULL
+                   AND run_id NOT IN (
+                     SELECT id FROM runs WHERE status IN ('needs_intervention', 'cancelled', 'failed', 'completed')
+                   )",
+                [],
+            )?;
+            Ok(cleared)
+        })
     }
 
     /// Atomically verify Run/Plan/Change lifecycle eligibility, strict `PausedForTakeover` veto,

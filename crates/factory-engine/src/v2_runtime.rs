@@ -44,6 +44,15 @@ pub fn open_human_stage_decision(
         .lock()
         .map_err(|_| EngineError::InvalidState("store mutex poisoned".into()))?;
     let prior = s.list_stage_attempts(Some(run_id))?;
+    // P1 #3: Resolve the Run's Workflow v2 spec so `open_human_stage_decision` computes the exact
+    // canonical `concurrency_review_required` flag (never bypassing `stage_requires_concurrency_review`!).
+    let conc_required = s
+        .list_runs()?
+        .into_iter()
+        .find(|r| r.id == run_id)
+        .and_then(|r| crate::workflow_v2::parse_and_validate_workflow_v2(&r.workflow_yaml).ok())
+        .map(|wf| stage_requires_concurrency_review(&wf, stage))
+        .unwrap_or(stage.allow_plan_edit);
     let (attempt, gate) = build_human_stage_and_gate(
         &prior,
         run_id,
@@ -52,7 +61,7 @@ pub fn open_human_stage_decision(
         parent_attempt_id,
         transition_reason,
         artifact_ids,
-        stage.allow_plan_edit,
+        conc_required,
         now_ms,
     );
     s.open_human_stage_and_gate_atomic(&attempt, &gate, now_ms)?;

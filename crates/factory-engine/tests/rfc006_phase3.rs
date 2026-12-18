@@ -1810,3 +1810,477 @@ stages:
         );
     }
 }
+
+#[tokio::test]
+async fn phase3_pass5_spawn_crash_boundary_open_human_predicate_and_flat_workflows() {
+    use std::sync::Arc;
+
+    let store = Mutex::new(FactoryStore::open_in_memory().unwrap());
+    let ws = RequirementWorkspace::new(
+        "/work/p/p5",
+        vec![RepoWorktree {
+            repo_id: "repo-p5".into(),
+            slug: "api".into(),
+            path: "/work/p/p5/repos/api".into(),
+            branch: "factory/p5".into(),
+            base_ref: "main".into(),
+        }],
+    )
+    .unwrap();
+
+    const NONEDIT_LOOP_WF: &str = r#"version: 2
+id: nonedit-loop-v2
+name: Non-editable ChangeLoop Signoff
+workflow_family: bmad-agile
+entry: gate_before_loop
+delivery:
+  branch_strategy: rebase_on_main
+  merge_mode: squash
+stages:
+  - id: gate_before_loop
+    label: "Signoff (Non-editable)"
+    kind: human
+    board_column: plan
+    allow_plan_edit: false
+    transitions:
+      approve: execute_changes
+      cancel: $cancelled
+  - id: execute_changes
+    label: "Execute Changes"
+    kind: change_loop
+    board_column: implement
+    execution: dependency_dag
+    max_concurrent_changes: 1
+    concurrency_policy: block_on_overlap
+    stages:
+      - id: implement
+        label: "Implement"
+        kind: harness
+        board_column: implement
+        persona: careful-implementer
+        max_retries: 1
+        transitions:
+          pass: $change_done
+    transitions:
+      all_merged: $completed
+"#;
+
+    // 1. P0 #1: Distinguish demonstrably pre-spawn crash (`spawn_started_at_ms = NULL`) from
+    //    ambiguous crash across the `spawn_block` / `finalize_stage_launch` boundary (`spawn_started_at_ms IS NOT NULL`)!
+    {
+        let s = store.lock().unwrap();
+        s.upsert_node(&Node {
+            id: NodeId::local(),
+            label: "local".into(),
+            transport_kind: TransportKind::Local,
+            mux_kind: MuxKind::Rex,
+            ssh_host: None,
+            work_root: "/work".into(),
+            projects_root: None,
+            max_concurrent_stages: Some(4),
+            health: NodeHealth {
+                status: NodeStatus::Online,
+                message: None,
+                git_available: true,
+                mux_available: true,
+                harness_available: true,
+                checked_at_ms: 1,
+            },
+        })
+        .unwrap();
+        s.upsert_persona(&ResolvedPersona {
+            id: "careful-implementer".into(),
+            name: "careful-implementer".into(),
+            role: "role".into(),
+            system_instructions: "inst".into(),
+            models: vec![ModelSpec {
+                provider: "openai".into(),
+                id: "gpt-6.3-astra".into(),
+                thinking: ThinkingLevel::Low,
+            }],
+            max_transient_errors_before_failover: 2,
+            stage_budget_cap_usd: None,
+            skills: vec![],
+            extensions: vec!["factory-bridge.ts".into()],
+            mcp_allowlist: McpAllowlist::default(),
+        })
+        .unwrap();
+        s.create_project_with_repositories(
+            &Project {
+                id: "proj-p5".into(),
+                slug: "p5".into(),
+                name: "P5".into(),
+                workflow_id: "nonedit-loop-v2".into(),
+                memory_root: "/mem".into(),
+                trust_project_pi: false,
+                trust_project_workflows: false,
+                strict_arch_blocking: false,
+                created_at_ms: 1,
+            },
+            &[Repository {
+                id: "repo-p5".into(),
+                project_id: "proj-p5".into(),
+                slug: "api".into(),
+                local_path: "/tmp/api".into(),
+                git_url: None,
+                rel_path: None,
+                default_branch: "main".into(),
+                arch_role: "backend".into(),
+                in_repo_memory_paths: vec![],
+            }],
+        )
+        .unwrap();
+        for (req_id, run_id, wf_id, wf_yaml, att_id) in [
+            (
+                "req-pre",
+                "run-pre",
+                "nonedit-loop-v2",
+                NONEDIT_LOOP_WF,
+                "att-pre",
+            ),
+            (
+                "req-mid",
+                "run-mid",
+                "nonedit-loop-v2",
+                NONEDIT_LOOP_WF,
+                "att-mid",
+            ),
+        ] {
+            s.upsert_requirement(&Requirement {
+                id: req_id.into(),
+                project_id: "proj-p5".into(),
+                slug: req_id.into(),
+                title: req_id.into(),
+                description: "desc".into(),
+                target_repo_ids: vec!["repo-p5".into()],
+                workflow_family: "bmad-agile".into(),
+                status: RequirementStatus::Active,
+                external_ref: None,
+                priority: RequirementPriority::Normal,
+                labels: vec![],
+                preferred_workflow_id: None,
+                external_metadata_json: None,
+                created_at_ms: 10,
+            })
+            .unwrap();
+            s.upsert_run(&Run {
+                id: run_id.into(),
+                requirement_id: req_id.into(),
+                workflow_id: wf_id.into(),
+                workflow_yaml: wf_yaml.into(),
+                status: RunStatus::Running,
+                current_stage: "implement".into(),
+                workspace: ws.clone(),
+                workspace_materialized: true,
+                pr_set: vec![],
+                created_at_ms: 10,
+                updated_at_ms: 10,
+            })
+            .unwrap();
+            s.upsert_stage_attempt(&StageAttempt {
+                id: att_id.into(),
+                run_id: run_id.into(),
+                change_id: None,
+                stage_id: "implement".into(),
+                stage_kind: StageKind::Harness,
+                board_column: SemanticBoardColumn::Implement,
+                stage_label: Some("Implement".into()),
+                attempt_no: 1,
+                parent_attempt_id: None,
+                transition_reason: None,
+                node_id: Some(NodeId::local()),
+                persona_id: Some("careful-implementer".into()),
+                mux_handle: None,
+                last_event_offset: 0,
+                status: StageAttemptStatus::Queued,
+                verdict: None,
+                outcome_transition: None,
+                started_at_ms: 10,
+                ended_at_ms: None,
+            })
+            .unwrap();
+        }
+    }
+    assert_eq!(
+        StageAdmissionController::admit_or_park(&store, "run-pre", "att-pre", 20).unwrap(),
+        AdmissionDecision::Admitted
+    );
+    assert_eq!(
+        StageAdmissionController::admit_or_park(&store, "run-mid", "att-mid", 21).unwrap(),
+        AdmissionDecision::Admitted
+    );
+    {
+        let s = store.lock().unwrap();
+        // Only `att-mid` crossed the spawn boundary (`mark_harness_spawn_started_atomic`), then crashed BEFORE `finalize_stage_launch`!
+        assert!(s.mark_harness_spawn_started_atomic("att-mid", 22).unwrap());
+        assert_eq!(
+            s.count_active_harness_attempts_on_node(NodeId::local().as_str(), None)
+                .unwrap(),
+            2
+        );
+
+        // Simulated daemon restart!
+        // - `att-pre` (`spawn_started_at_ms IS NULL`) is cleanly reclaimed (count = 1),
+        // - `att-mid` (`spawn_started_at_ms IS NOT NULL`) is quarantined fail-closed (`NeedsIntervention`)
+        //   AND retains its occupied Node slot so NO duplicate Rex block can EVER be spawned!
+        assert_eq!(s.clear_stale_harness_admissions().unwrap(), 1);
+        assert_eq!(
+            s.count_active_harness_attempts_on_node(NodeId::local().as_str(), None)
+                .unwrap(),
+            1
+        );
+        let mid_run = s
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == "run-mid")
+            .unwrap();
+        assert_eq!(mid_run.status, RunStatus::NeedsIntervention);
+        let mid_att = s
+            .list_stage_attempts(Some("run-mid"))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == "att-mid")
+            .unwrap();
+        assert_eq!(mid_att.status, StageAttemptStatus::NeedsIntervention);
+        // `att-pre` stays eligible in FIFO queue while `att-mid` is completely excluded!
+        let fifo = s.list_eligible_queued_harness_attempts_fifo().unwrap();
+        assert!(fifo.iter().any(|a| a.id == "att-pre"));
+        assert!(!fifo.iter().any(|a| a.id == "att-mid"));
+    }
+
+    // 2. P1 #3: Exported `open_human_stage_decision` computes canonical `concurrency_review_required = true`
+    //    on a non-editable (`allow_plan_edit: false`) Human stage entering a `ChangeLoop` with ZERO artifacts!
+    let nonedit_wf = factory_engine::parse_and_validate_workflow_v2(NONEDIT_LOOP_WF).unwrap();
+    let gate_stage = nonedit_wf
+        .stages
+        .iter()
+        .find(|st| st.id == "gate_before_loop")
+        .unwrap();
+    let (_att_ne, gate_ne) = factory_engine::open_human_stage_decision(
+        &store,
+        "run-pre",
+        None,
+        gate_stage,
+        None,
+        Some("signoff"),
+        vec![],
+        50,
+    )
+    .unwrap();
+    match gate_ne.request {
+        GatePayload::HumanStageDecision {
+            allow_plan_edit,
+            concurrency_review_required,
+            ..
+        } => {
+            assert!(!allow_plan_edit);
+            assert!(concurrency_review_required);
+        }
+        other => panic!("expected HumanStageDecision, got {other:?}"),
+    }
+
+    // 3. P2 #4: Real engine transitions (`FactoryEngine::advance_after_human_stage_decision`) on
+    //    BOTH flat workflows (`bugfix-fast-v2` and `doc-sync-v2`) entering Wait MUST NOT enqueue
+    //    an impossible `control/pending_action/schedule_loop` intent!
+    let base_dir = std::env::temp_dir().join(format!(
+        "factory-phase3-flat-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let transport: Arc<dyn factory_transport::NodeTransport> =
+        Arc::new(factory_transport::LocalTransport::new(NodeId::local()));
+    let mux: Arc<dyn factory_mux::MultiplexerAdapter> = Arc::new(factory_mux::RexAdapter::local());
+    let harness = Arc::new(factory_harness::PiHarnessAdapter::new());
+    let engine = FactoryEngine::new(
+        transport,
+        mux,
+        harness,
+        base_dir.clone(),
+        Some(base_dir.join("bridge.ts")),
+    );
+
+    for (idx, (wf_id, wf_yaml, human_stage, wait_transition)) in [
+        (
+            "bugfix-fast-v2",
+            factory_engine::BUGFIX_FAST_V2_YAML,
+            "pr_signoff",
+            "approve",
+        ),
+        (
+            "doc-sync-v2",
+            factory_engine::DOC_SYNC_V2_YAML,
+            "pr_signoff",
+            "approve",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let wf_spec = factory_engine::parse_and_validate_workflow_v2(wf_yaml).unwrap();
+        // Add a custom synthetic flat workflow variant where a Human stage transitions straight into `pr_wait`
+        // (matching the exact `Human -> Wait` engine path in `advance_after_human_stage_decision`)!
+        let flat_human_to_wait_yaml = format!(
+            r#"version: 2
+id: {wf_id}-humwait
+name: Flat Human->Wait ({wf_id})
+workflow_family: {}
+entry: {human_stage}
+delivery:
+  branch_strategy: rebase_on_main
+  merge_mode: squash
+stages:
+  - id: {human_stage}
+    label: "PR Signoff"
+    kind: human
+    board_column: pr_and_merge
+    transitions:
+      {wait_transition}: pr_wait
+  - id: pr_wait
+    label: "PR Wait"
+    kind: wait
+    board_column: pr_and_merge
+    max_cycles: 3
+    sensor:
+      plugin: pr-sensor
+      poll_interval_secs: 60
+      config: {{}}
+    transitions:
+      merged_externally: $completed
+"#,
+            wf_spec.workflow_family
+        );
+        let run_id = format!("run-flat-{idx}");
+        let req_id = format!("req-flat-{idx}");
+        let plan_id = format!("plan-flat-{idx}");
+        let ch_id = format!("ch-flat-{idx}");
+        let att_id = format!("att-flat-hum-{idx}");
+        let gate_id = format!("gate-flat-hum-{idx}");
+        {
+            let s = store.lock().unwrap();
+            s.upsert_requirement(&Requirement {
+                id: req_id.clone(),
+                project_id: "proj-p5".into(),
+                slug: req_id.clone(),
+                title: req_id.clone(),
+                description: "flat desc".into(),
+                target_repo_ids: vec!["repo-p5".into()],
+                workflow_family: wf_spec.workflow_family.clone(),
+                status: RequirementStatus::Active,
+                external_ref: None,
+                priority: RequirementPriority::Normal,
+                labels: vec![],
+                preferred_workflow_id: None,
+                external_metadata_json: None,
+                created_at_ms: 100,
+            })
+            .unwrap();
+            s.upsert_run(&Run {
+                id: run_id.clone(),
+                requirement_id: req_id,
+                workflow_id: format!("{wf_id}-humwait"),
+                workflow_yaml: flat_human_to_wait_yaml,
+                status: RunStatus::WaitingForHuman,
+                current_stage: human_stage.into(),
+                workspace: ws.clone(),
+                workspace_materialized: true,
+                pr_set: vec![],
+                created_at_ms: 100,
+                updated_at_ms: 100,
+            })
+            .unwrap();
+            s.upsert_plan(&Plan {
+                id: plan_id.clone(),
+                run_id: run_id.clone(),
+                version: 1,
+                implicit: true,
+                status: PlanStatus::Active,
+                summary: "Implicit singleton".into(),
+                plan_yaml: "plan_version: 1\nsummary: flat\nchanges:\n  - id: ch-flat\n    title: Flat\n    target_repos: [api]\n".into(),
+                delivery_override_json: None,
+                created_at_ms: 100,
+                approved_at_ms: Some(100),
+            })
+            .unwrap();
+            s.upsert_change(&Change {
+                id: ch_id.clone(),
+                run_id: run_id.clone(),
+                plan_id,
+                slug: "ch-flat".into(),
+                title: "Flat".into(),
+                target_repos: vec!["repo-p5".into()],
+                depends_on: vec![],
+                acceptance_criteria: vec![],
+                workspace: ws.clone(),
+                branch_strategy: BranchStrategy::RebaseOnMain,
+                status: ChangeStatus::WaitingForHuman,
+                current_stage: Some(human_stage.into()),
+                review_cycle_count: 0,
+                created_at_ms: 100,
+                updated_at_ms: 100,
+                merged_at_ms: None,
+            })
+            .unwrap();
+            s.upsert_stage_attempt(&StageAttempt {
+                id: att_id.clone(),
+                run_id: run_id.clone(),
+                change_id: Some(ch_id),
+                stage_id: human_stage.into(),
+                stage_kind: StageKind::Human,
+                board_column: SemanticBoardColumn::PrAndMerge,
+                stage_label: Some("PR Signoff".into()),
+                attempt_no: 1,
+                parent_attempt_id: None,
+                transition_reason: None,
+                node_id: None,
+                persona_id: None,
+                mux_handle: None,
+                last_event_offset: 0,
+                status: StageAttemptStatus::WaitingForHuman,
+                verdict: None,
+                outcome_transition: None,
+                started_at_ms: 100,
+                ended_at_ms: None,
+            })
+            .unwrap();
+            s.register_gate_request(&GateRecord {
+                id: gate_id.clone(),
+                run_id: run_id.clone(),
+                attempt_id: att_id,
+                gate_type: GateType::HumanStageDecision,
+                status: GateStatus::Pending,
+                request: GatePayload::HumanStageDecision {
+                    stage_id: human_stage.into(),
+                    stage_label: Some("PR Signoff".into()),
+                    prompt: Some("Wait for PR?".into()),
+                    artifact_ids: vec![],
+                    transitions: vec![wait_transition.into()],
+                    allow_plan_edit: false,
+                    concurrency_review_required: false,
+                },
+                response: None,
+                created_at_ms: 100,
+                resolved_at_ms: None,
+            })
+            .unwrap();
+            s.resolve_gate(
+                &gate_id,
+                &serde_json::json!({ "transition": wait_transition }),
+                105,
+            )
+            .unwrap();
+        }
+        let outcome = engine
+            .advance_after_human_stage_decision(&store, &run_id, &gate_id)
+            .await
+            .unwrap();
+        assert_eq!(outcome.launched_attempt.unwrap().stage_id, "pr_wait");
+        // Flat workflow MUST NOT persist an impossible `control/pending_action/schedule_loop`!
+        let s = store.lock().unwrap();
+        assert!(
+            !s.list_task_memory_entries(&run_id, None)
+                .unwrap()
+                .iter()
+                .any(|e| e.mem_key == "control/pending_action/schedule_loop")
+        );
+    }
+}

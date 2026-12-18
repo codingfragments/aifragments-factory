@@ -563,6 +563,17 @@ async fn post_launch_stage(
             .mux
             .ensure_session(&session_label, &workspace.active_cwd)
             .await?;
+        // P0 #1: Persist `spawn_started_at_ms` BEFORE invoking `mux.spawn_block`!
+        {
+            let store = state
+                .store
+                .lock()
+                .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+            store.mark_harness_spawn_started_atomic(
+                &attempt_id,
+                chrono::Utc::now().timestamp_millis(),
+            )?;
+        }
         Ok(state.mux.spawn_block(&rex_session_id, spawn_spec).await?)
     }
     .await;
