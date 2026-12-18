@@ -279,12 +279,15 @@ impl LogTailer {
     /// Automatically detects file replacement (Unix dev/inode change) and truncation, and advances
     /// `offset` strictly by the exact number of bytes read so no byte is ever skipped or duplicated.
     pub fn poll_appended(&mut self) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
         // Check if path was replaced (rotation) or truncated
         if let Ok(path_meta) = std::fs::metadata(&self.path) {
             let path_id = FileIdentity::from_meta(&path_meta);
             if path_id != self.identity {
-                // Drain any final bytes still on the old rotated descriptor before switching?
-                // Even cleaner: reopen the new file from offset 0 so its beginning is never lost!
+                // Drain any unread bytes from the previous rotated descriptor BEFORE switching!
+                self.file.seek(SeekFrom::Start(self.offset))?;
+                let _ = self.file.read_to_end(&mut out)?;
+
                 let new_file = File::open(&self.path)?;
                 let new_meta = new_file.metadata()?;
                 self.file = new_file;
@@ -297,9 +300,10 @@ impl LogTailer {
         }
 
         self.file.seek(SeekFrom::Start(self.offset))?;
-        let mut out = Vec::new();
-        let n = self.file.read_to_end(&mut out)?;
+        let mut fresh = Vec::new();
+        let n = self.file.read_to_end(&mut fresh)?;
         self.offset = self.offset.saturating_add(n as u64);
+        out.extend_from_slice(&fresh);
         Ok(out)
     }
 }

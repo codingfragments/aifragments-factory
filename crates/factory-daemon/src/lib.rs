@@ -11008,16 +11008,24 @@ if (req.method === 'pr.poll') {{
         std::fs::write(&log_path, b"short\n").unwrap();
         assert_eq!(tailer.poll_appended().unwrap(), b"short\n");
 
-        // Unix replacement rotation with a LARGER file (same or greater size than previous offset!)
+        // Unix replacement rotation with unread trailing bytes on the old descriptor AND a larger replacement file!
         #[cfg(unix)]
         {
+            {
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&log_path)
+                    .unwrap();
+                f.write_all(b"last-before-rotation\n").unwrap();
+            }
             let rotated = tmp.join("factoryd.log.new");
-            std::fs::write(&rotated, b"brand-new-rotated-file-bigger-than-before\n").unwrap();
+            std::fs::write(&rotated, b"first-after-rotation-bigger-than-before\n").unwrap();
             std::fs::rename(&rotated, &log_path).unwrap();
             assert_eq!(
                 tailer.poll_appended().unwrap(),
-                b"brand-new-rotated-file-bigger-than-before\n"
+                b"last-before-rotation\nfirst-after-rotation-bigger-than-before\n"
             );
+            assert!(tailer.poll_appended().unwrap().is_empty());
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
