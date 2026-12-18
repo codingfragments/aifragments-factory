@@ -685,15 +685,28 @@ fn verify_git_repo_root(dir: &Path) -> CliResult<PathBuf> {
             dir.display()
         )));
     }
-    let root = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let raw_stdout = std::str::from_utf8(&out.stdout).map_err(|_| {
+        CliError::Message(format!(
+            "Git worktree root for `{}` is not valid UTF-8 and cannot be represented in API payloads",
+            dir.display()
+        ))
+    })?;
+    let root = raw_stdout.trim_end_matches(['\r', '\n']);
     if root.is_empty() {
         return Err(CliError::Message(format!(
             "`{}` did not return a Git worktree root",
             dir.display()
         )));
     }
-    std::fs::canonicalize(&root)
-        .map_err(|e| CliError::Message(format!("cannot canonicalize Git root `{root}`: {e}")))
+    let canonical = std::fs::canonicalize(root)
+        .map_err(|e| CliError::Message(format!("cannot canonicalize Git root `{root}`: {e}")))?;
+    if canonical.to_str().is_none() {
+        return Err(CliError::Message(format!(
+            "canonical Git root for `{}` is not valid UTF-8",
+            dir.display()
+        )));
+    }
+    Ok(canonical)
 }
 
 /// Resolve the repository's default branch without misidentifying an active feature branch:
@@ -1030,23 +1043,36 @@ pub fn resolve_no_color(cli_no_color: bool) -> bool {
     cli_no_color || std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
 }
 
-/// Resolve the target URL and optional local bind address for `factory up`.
-/// Explicit `--bind` takes precedence over `--url`/`FACTORY_URL`.
+/// Resolve the target URL and optional local auto-spawn bind address for `factory up`.
+/// - Explicit `--bind` takes precedence over `--url`/`FACTORY_URL` and MUST be a loopback IP.
+/// - Auto-spawning a local daemon is permitted ONLY for loopback `http://` URLs with an empty/root base path
+///   (HTTPS and path-prefixed URLs are still probed for reuse, but fail clearly if unreachable).
 pub fn resolve_up_target(
     cli_url: &str,
     bind_override: Option<SocketAddr>,
 ) -> CliResult<(String, Option<SocketAddr>)> {
     if let Some(addr) = bind_override {
+        if !addr.ip().is_loopback() {
+            return Err(CliError::Message(format!(
+                "--bind `{addr}` must use a loopback address (e.g. 127.0.0.1:4170 or [::1]:4170)"
+            )));
+        }
         return Ok((format!("http://{addr}"), Some(addr)));
     }
     let parsed =
         normalize_daemon_url(cli_url).map_err(|_| CliError::InvalidUrl(cli_url.to_string()))?;
+    let is_plain_root_http =
+        parsed.scheme() == "http" && (parsed.path().is_empty() || parsed.path() == "/");
     let host = parsed.host_str().unwrap_or("");
     let port = parsed.port_or_known_default().unwrap_or(4170);
-    let local_bind = match host {
-        "127.0.0.1" | "localhost" => Some(SocketAddr::from(([127, 0, 0, 1], port))),
-        "::1" | "[::1]" => Some(SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port))),
-        _ => None,
+    let local_bind = if is_plain_root_http {
+        match host {
+            "127.0.0.1" | "localhost" => Some(SocketAddr::from(([127, 0, 0, 1], port))),
+            "::1" | "[::1]" => Some(SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port))),
+            _ => None,
+        }
+    } else {
+        None
     };
     Ok((
         parsed.as_str().trim_end_matches('/').to_string(),
@@ -1112,7 +1138,7 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                 _ => {
                     let Some(bind_addr) = local_bind else {
                         return Err(Box::new(CliError::Message(format!(
-                            "remote daemon at {target_url} is unreachable (refusing to auto-start a local daemon for non-loopback --url)"
+                            "daemon at {target_url} is unreachable (auto-start is restricted to loopback http:// URLs without a path prefix)"
                         ))));
                     };
                     let pid_file = lifecycle::default_pid_file();
@@ -1895,7 +1921,8 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                             resp.event.id,
                             resp.event.revert_commit_sha.as_deref().unwrap_or("none")
                         );
-                    } else {
+                    }
+                    if !succeeded {
                         eprintln!(
                             "error: awareness event `{}` could not be reverted cleanly (status={:?}); inspect `{}` manually",
                             resp.event.id, resp.event.status, resp.event.rel_path
@@ -2084,6 +2111,39 @@ mod tests {
         assert_eq!(b2, Some("127.0.0.1:6000".parse().unwrap()));
         let (_, remote_bind) = resolve_up_target("https://factory.example.com", None).unwrap();
         assert!(remote_bind.is_none());
+
+        // P1 #1: Explicit `--bind` MUST reject wildcard and non-loopback addresses, while accepting IPv4 & IPv6 loopback!
+        assert!(
+            resolve_up_target(
+                "http://127.0.0.1:4170",
+                Some("0.0.0.0:4170".parse().unwrap())
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_up_target("http://127.0.0.1:4170", Some("[::]:4170".parse().unwrap())).is_err()
+        );
+        assert!(
+            resolve_up_target(
+                "http://127.0.0.1:4170",
+                Some("192.168.1.5:4170".parse().unwrap())
+            )
+            .is_err()
+        );
+        let (v6_url, v6_bind) =
+            resolve_up_target("http://127.0.0.1:4170", Some("[::1]:5170".parse().unwrap()))
+                .unwrap();
+        assert_eq!(v6_url, "http://[::1]:5170");
+        assert_eq!(v6_bind, Some("[::1]:5170".parse().unwrap()));
+
+        // P1 #2: HTTPS loopback & path-prefixed loopback URLs stay probeable but MUST NOT auto-spawn plaintext root daemon!
+        let (https_url, https_bind) = resolve_up_target("https://127.0.0.1:8443", None).unwrap();
+        assert_eq!(https_url, "https://127.0.0.1:8443");
+        assert!(https_bind.is_none());
+        let (prefixed_url, prefixed_bind) =
+            resolve_up_target("http://localhost:4170/factory", None).unwrap();
+        assert_eq!(prefixed_url, "http://localhost:4170/factory");
+        assert!(prefixed_bind.is_none());
 
         // Offline workflow validation accepts built-in v2 YAML and rejects invalid YAML
         let tmp = std::env::temp_dir().join(format!("factory-cli-wf-{}", uuid::Uuid::new_v4()));
