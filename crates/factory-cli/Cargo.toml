@@ -1,0 +1,37 @@
+[package]
+name = "factory-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "factory"
+path = "src/main.rs"
+
+[features]
+default = []
+# Propagates `embed-web` to `factory-daemon` so release `factory` embeds the SvelteKit Web UI.
+embed-web = ["factory-daemon/embed-web"]
+
+[dependencies]
+clap.workspace = true
+clap_complete.workspace = true
+factory-daemon = { path = "../factory-daemon" }
+factory-domain = { path = "../factory-domain" }
+factory-engine = { path = "../factory-engine" }
+factory-tui = { path = "../factory-tui" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+factory-harness = { path = "../factory-harness" }
+factory-mux = { path = "../factory-mux" }
+factory-store = { path = "../factory-store" }
+factory-transport = { path = "../factory-transport" }
+uuid.workspace = true

@@ -33,6 +33,14 @@ run = "cargo build -p factory-daemon"
 description = "Compile the native Ratatui factory-tui cockpit binary"
 run = "cargo build -p factory-tui"
 
+[tasks.build-cli]
+description = "Compile the unified factory CLI binary"
+run = "cargo build -p factory-cli"
+
+[tasks.build-release-embedded]
+description = "Build SvelteKit web UI and compile self-contained release factory binary with embedded Web UI"
+run = ["mise run web-build", "cargo build --release -p factory-cli --features embed-web"]
+
 [tasks.tui]
 description = "Run the native Ratatui factory-tui cockpit against live factoryd"
 depends = ["build-tui"]
@@ -64,8 +72,8 @@ description = "Run SvelteKit dev server on http://localhost:5173"
 run = "pnpm --dir web dev"
 
 [tasks.build]
-description = "Build factoryd, factory-tui, and the SvelteKit web UI"
-depends = ["build-daemon", "build-tui", "web-build"]
+description = "Build factoryd, factory-tui, factory CLI, and the SvelteKit web UI"
+depends = ["build-daemon", "build-tui", "build-cli", "web-build"]
 
 [tasks.test]
 description = "Run Rust, Pi bridge, and frontend test suites"
