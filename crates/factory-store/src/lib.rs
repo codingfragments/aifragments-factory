@@ -692,6 +692,7 @@ impl FactoryStore {
                AND a.status = 'queued'
                AND a.mux_handle_json IS NULL
                AND a.admitted_at_ms IS NULL
+               AND COALESCE(a.transition_reason, '') != 'manual_m0_launch'
                AND r.status NOT IN ('completed', 'failed', 'cancelled', 'needs_intervention', 'paused_for_takeover')
                AND (a.change_id IS NULL OR (
                  c.status NOT IN ('merged', 'superseded', 'cancelled', 'paused_for_takeover', 'needs_intervention')
@@ -728,21 +729,28 @@ impl FactoryStore {
     }
 
     /// Startup crash recovery: clear any interrupted pre-spawn `admitted_at_ms` reservations on
-    /// still-`Queued` attempts lacking a `mux_handle` so capacity is never permanently leaked (P0 #1).
+    /// still-`Queued` attempts lacking a `mux_handle` for non-intervention Runs so capacity is
+    /// reclaimed safely without ever re-dispatching a post-spawn quarantined Run (P0 #1).
     pub fn clear_stale_harness_admissions(&self) -> StoreResult<usize> {
         let cleared = self.conn.execute(
             "UPDATE stage_attempts
              SET admitted_at_ms = NULL
-             WHERE status = 'queued' AND mux_handle_json IS NULL AND admitted_at_ms IS NOT NULL",
+             WHERE status = 'queued'
+               AND mux_handle_json IS NULL
+               AND admitted_at_ms IS NOT NULL
+               AND run_id NOT IN (
+                 SELECT id FROM runs WHERE status IN ('needs_intervention', 'cancelled', 'failed', 'completed')
+               )",
             [],
         )?;
         Ok(cleared)
     }
 
     /// Atomically verify Run/Plan/Change lifecycle eligibility, strict `PausedForTakeover` veto,
-    /// per-Node cap, and per-Plan Change cap, then reserve the slot (`admitted_at_ms = now_ms`,
-    /// keeping `status = 'queued'` until `finalize_stage_launch` attaches `mux_handle`) inside ONE
-    /// `BEGIN IMMEDIATE` transaction (RFC-006 §5.1, P0 #1 & P0 #2)!
+    /// per-Node cap + Node FIFO precedence, and per-Plan Change cap + same-Plan FIFO precedence,
+    /// then reserve the slot (`admitted_at_ms = now_ms`, keeping `status = 'queued'` AND
+    /// `changes.status` untouched until `finalize_stage_launch` commits `mux_handle`) inside ONE
+    /// `BEGIN IMMEDIATE` transaction (RFC-006 §5.1, P0 #1, P0 #2 & P1 #3)!
     #[allow(clippy::too_many_arguments)]
     pub fn try_admit_harness_attempt_atomic(
         &self,
@@ -754,6 +762,7 @@ impl FactoryStore {
         change_id: Option<&str>,
         plan_cap: Option<u32>,
         count_external_waits: bool,
+        blocked_plan_ids: &[String],
         now_ms: i64,
     ) -> StoreResult<HarnessAdmissionOutcome> {
         self.with_write_tx(|tx| {
@@ -826,21 +835,49 @@ impl FactoryStore {
             }
 
             // 3. Verify target attempt is still un-admitted `Queued` with no `mux_handle`!
-            let att_row: Option<(String, Option<i64>, Option<String>)> = tx
+            struct AttemptAdmissionRow {
+                status: String,
+                admitted_at_ms: Option<i64>,
+                mux_handle_json: Option<String>,
+                started_at_ms: i64,
+                rowid: i64,
+                transition_reason: Option<String>,
+            }
+            let att_row: Option<AttemptAdmissionRow> = tx
                 .query_row(
-                    "SELECT status, admitted_at_ms, mux_handle_json FROM stage_attempts WHERE id = ?1",
+                    "SELECT status, admitted_at_ms, mux_handle_json, started_at_ms, rowid, transition_reason
+                     FROM stage_attempts WHERE id = ?1",
                     params![attempt_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| {
+                        Ok(AttemptAdmissionRow {
+                            status: r.get(0)?,
+                            admitted_at_ms: r.get(1)?,
+                            mux_handle_json: r.get(2)?,
+                            started_at_ms: r.get(3)?,
+                            rowid: r.get(4)?,
+                            transition_reason: r.get(5)?,
+                        })
+                    },
                 )
                 .optional()?;
-            let Some((cur_status, cur_admitted, cur_mux)) = att_row else {
+            let Some(AttemptAdmissionRow {
+                status: cur_status,
+                admitted_at_ms: cur_admitted,
+                mux_handle_json: cur_mux,
+                started_at_ms: cur_started,
+                rowid: cur_rowid,
+                transition_reason: cur_reason,
+            }) = att_row
+            else {
                 return Ok(HarnessAdmissionOutcome::AlreadyNotQueued);
             };
             if cur_status != "queued" || cur_admitted.is_some() || cur_mux.is_some() {
                 return Ok(HarnessAdmissionOutcome::AlreadyNotQueued);
             }
+            let is_manual = cur_reason.as_deref() == Some("manual_m0_launch");
 
-            // 4. Enforce per-Node cap summed across ALL active/admitted Runs on `node_id`!
+            // 4. Enforce per-Node cap summed across ALL active/admitted Runs on `node_id`, PLUS
+            //    strict Node FIFO precedence across eligible non-plan-capped older attempts (P1 #3)!
             if let Some(cap) = node_cap {
                 let active_node =
                     self.count_active_harness_attempts_on_node(node_id, Some(attempt_id))?;
@@ -850,9 +887,55 @@ impl FactoryStore {
                         cap: cap as usize,
                     });
                 }
+                if !is_manual {
+                    let remaining_slots = (cap as usize).saturating_sub(active_node);
+                    let mut older_stmt = tx.prepare(
+                        "SELECT c.plan_id
+                         FROM stage_attempts a
+                         JOIN runs r ON r.id = a.run_id
+                         LEFT JOIN changes c ON c.id = a.change_id
+                         LEFT JOIN plans p ON p.id = c.plan_id
+                         WHERE COALESCE(a.node_id, 'local') = ?1
+                           AND a.id != ?2
+                           AND a.status = 'queued'
+                           AND a.stage_kind = 'harness'
+                           AND a.admitted_at_ms IS NULL
+                           AND a.mux_handle_json IS NULL
+                           AND COALESCE(a.transition_reason, '') != 'manual_m0_launch'
+                           AND r.status IN ('queued', 'running', 'waiting_for_external', 'waiting_for_human')
+                           AND (
+                             a.change_id IS NULL
+                             OR (
+                               p.status = 'active'
+                               AND c.status IN ('queued', 'running', 'waiting_for_external', 'waiting_for_human')
+                             )
+                           )
+                           AND (a.started_at_ms < ?3 OR (a.started_at_ms = ?3 AND a.rowid < ?4))",
+                    )?;
+                    let older_eligible = older_stmt
+                        .query_map(
+                            params![node_id, attempt_id, cur_started, cur_rowid],
+                            |r| r.get::<_, Option<String>>(0),
+                        )?
+                        .filter_map(|r| r.ok())
+                        .filter(|pid_opt| {
+                            pid_opt
+                                .as_ref()
+                                .map(|pid| !blocked_plan_ids.iter().any(|b| b == pid))
+                                .unwrap_or(true)
+                        })
+                        .count();
+                    if older_eligible >= remaining_slots {
+                        return Ok(HarnessAdmissionOutcome::ParkedNodeCap {
+                            active: active_node,
+                            cap: cap as usize,
+                        });
+                    }
+                }
             }
 
-            // 5. Enforce per-Plan Change cap (enforced EVEN when `node_cap > plan_cap`, e.g. 8 > 2)!
+            // 5. Enforce per-Plan Change cap AND strict same-Plan FIFO precedence (P1 #3):
+            //    newly scheduled Changes NEVER jump ahead of older parked attempts in the same Plan!
             if let (Some(pid), Some(cap)) = (plan_id, plan_cap) {
                 let active_plan = self.count_active_changes_in_plan(
                     pid,
@@ -860,6 +943,28 @@ impl FactoryStore {
                     change_id,
                 )?;
                 if active_plan >= cap as usize {
+                    return Ok(HarnessAdmissionOutcome::ParkedPlanCap {
+                        active: active_plan,
+                        cap: cap as usize,
+                    });
+                }
+                let remaining_plan_slots = (cap as usize).saturating_sub(active_plan);
+                let older_in_plan: i64 = tx.query_row(
+                    "SELECT COUNT(DISTINCT a.change_id)
+                     FROM stage_attempts a
+                     JOIN changes c ON c.id = a.change_id
+                     WHERE c.plan_id = ?1
+                       AND (?2 IS NULL OR a.change_id != ?2)
+                       AND a.status = 'queued'
+                       AND a.stage_kind = 'harness'
+                       AND a.admitted_at_ms IS NULL
+                       AND a.mux_handle_json IS NULL
+                       AND c.status IN ('queued', 'running', 'waiting_for_external', 'waiting_for_human')
+                       AND (a.started_at_ms < ?3 OR (a.started_at_ms = ?3 AND a.rowid < ?4))",
+                    params![pid, change_id, cur_started, cur_rowid],
+                    |r| r.get(0),
+                )?;
+                if usize::try_from(older_in_plan).unwrap_or(0) >= remaining_plan_slots {
                     return Ok(HarnessAdmissionOutcome::ParkedPlanCap {
                         active: active_plan,
                         cap: cap as usize,
@@ -879,6 +984,41 @@ impl FactoryStore {
                 return Ok(HarnessAdmissionOutcome::AlreadyNotQueued);
             }
             Ok(HarnessAdmissionOutcome::Admitted)
+        })
+    }
+
+    /// Atomically clean up a rejected or failed manual M0 launch across Attempt, Run, AND
+    /// Requirement in ONE transaction so no active orphan Requirement remains (P2 #10).
+    #[allow(clippy::too_many_arguments)]
+    pub fn cleanup_manual_launch_atomic(
+        &self,
+        requirement_id: &str,
+        run_id: &str,
+        attempt_id: &str,
+        attempt_status: StageAttemptStatus,
+        run_status: RunStatus,
+        req_status: RequirementStatus,
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        let att_s = encode_enum(&attempt_status)?;
+        let run_s = encode_enum(&run_status)?;
+        let req_s = encode_enum(&req_status)?;
+        self.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE stage_attempts
+                 SET status = ?1, admitted_at_ms = NULL, ended_at_ms = COALESCE(ended_at_ms, ?2)
+                 WHERE id = ?3 AND run_id = ?4",
+                params![att_s, now_ms, attempt_id, run_id],
+            )?;
+            tx.execute(
+                "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                params![run_s, now_ms, run_id],
+            )?;
+            tx.execute(
+                "UPDATE requirements SET status = ?1 WHERE id = ?2",
+                params![req_s, requirement_id],
+            )?;
+            Ok(())
         })
     }
 
@@ -2999,12 +3139,14 @@ impl FactoryStore {
             }
             tx.execute(
                 "UPDATE runs
-                 SET status = CASE WHEN status = 'queued' THEN ?1 ELSE status END,
+                 SET status = CASE WHEN status IN ('queued', 'waiting_for_external') THEN ?1 ELSE status END,
                      updated_at_ms = ?2
                  WHERE id = ?3",
                 params![running_run, started_at_ms, run_id],
             )?;
-            // P0 #1: Transition Change status -> `running` strictly when spawn succeeds (never at reservation time!)
+            // P0 #1 & P2 #11: Transition Change status -> `running` strictly when spawn succeeds
+            // (and promote `RunStatus::WaitingForExternal` -> `Running` inside the SAME tx while
+            // strictly preserving `paused_for_takeover`, `needs_intervention`, `waiting_for_human`!).
             tx.execute(
                 "UPDATE changes
                  SET status = 'running', updated_at_ms = ?1

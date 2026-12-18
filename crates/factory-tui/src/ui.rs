@@ -1306,6 +1306,7 @@ fn render_gate_modal(
             cursor,
             selected_idx,
             concurrency_report,
+            concurrency_error,
             acknowledge_blockers,
             note,
             editing_note,
@@ -1321,6 +1322,13 @@ fn render_gate_modal(
                     Style::default().fg(p.subtext1),
                 )));
             }
+            if let Some(err) = concurrency_error {
+                body.push(Line::raw(""));
+                body.push(Line::from(Span::styled(
+                    format!("Concurrency report load error: {err}"),
+                    Style::default().fg(p.status_red),
+                )));
+            }
             if let Some(conc) = concurrency_report {
                 body.push(Line::raw(""));
                 body.push(Line::from(Span::styled(
@@ -1333,11 +1341,30 @@ fn render_gate_modal(
                     ),
                     Style::default().fg(p.teal).add_modifier(Modifier::BOLD),
                 )));
-                for f in conc.findings.iter().take(4) {
+                // P2 #12: ALWAYS render ALL `Blocker` findings FIRST (never clipped behind advisories!),
+                // followed by up to 3 Warning/Advisory findings + explicit overflow count!
+                let blockers: Vec<&PlanConcurrencyFinding> = conc
+                    .findings
+                    .iter()
+                    .filter(|f| f.severity == ConcurrencyFindingSeverity::Blocker)
+                    .collect();
+                let non_blockers: Vec<&PlanConcurrencyFinding> = conc
+                    .findings
+                    .iter()
+                    .filter(|f| f.severity != ConcurrencyFindingSeverity::Blocker)
+                    .collect();
+                for f in &blockers {
+                    body.push(Line::from(Span::styled(
+                        format!("  [Blocker] {}: {}", f.change_ids.join(","), f.detail),
+                        Style::default()
+                            .fg(p.status_red)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                }
+                for f in non_blockers.iter().take(3) {
                     let sev_color = match f.severity {
-                        ConcurrencyFindingSeverity::Blocker => p.status_red,
                         ConcurrencyFindingSeverity::Warning => p.status_yellow,
-                        ConcurrencyFindingSeverity::Advisory => p.subtext1,
+                        _ => p.subtext1,
                     };
                     body.push(Line::from(Span::styled(
                         format!(
@@ -1349,15 +1376,21 @@ fn render_gate_modal(
                         Style::default().fg(sev_color),
                     )));
                 }
-                if conc
-                    .findings
-                    .iter()
-                    .any(|f| f.severity == ConcurrencyFindingSeverity::Blocker)
-                {
+                if non_blockers.len() > 3 {
                     body.push(Line::from(Span::styled(
                         format!(
-                            "  [{}] Acknowledge concurrency blocker(s) (press 'b' to toggle)",
-                            if *acknowledge_blockers { "x" } else { " " }
+                            "  … +{} additional warning/advisory finding(s)",
+                            non_blockers.len() - 3
+                        ),
+                        Style::default().fg(p.subtext0),
+                    )));
+                }
+                if !blockers.is_empty() {
+                    body.push(Line::from(Span::styled(
+                        format!(
+                            "  [{}] Acknowledge {} concurrency blocker(s) (press 'b' to toggle)",
+                            if *acknowledge_blockers { "x" } else { " " },
+                            blockers.len()
                         ),
                         Style::default().fg(if *acknowledge_blockers {
                             p.status_green

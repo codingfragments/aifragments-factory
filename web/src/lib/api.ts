@@ -361,6 +361,17 @@ export const factoryApi = {
 		);
 	},
 
+	async getRunConcurrencyReport(
+		runId: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<PlanConcurrencyReport> {
+		return fetchJson<PlanConcurrencyReport>(
+			`${base}/api/runs/${encodeURIComponent(runId)}/concurrency-report`,
+			{ signal }
+		);
+	},
+
 	async analyzeRunPlan(
 		runId: string,
 		planYaml: string,

@@ -79,7 +79,7 @@ pub enum AppCommand {
     },
     LoadConcurrencyReport {
         gate_id: String,
-        artifact_id: String,
+        run_id: String,
     },
     Quit,
 }
@@ -198,6 +198,8 @@ pub enum GateModalKind {
         selected_idx: Option<usize>,
         /// Optional pinned BMAD `plan-concurrency-report.json` loaded for `plan_signoff` (RFC-006 §5.2).
         concurrency_report: Option<PlanConcurrencyReport>,
+        /// Visible error if structured concurrency report failed to load (never silently ignored — P1 #9).
+        concurrency_error: Option<String>,
         /// Explicit operator acknowledgment toggle (`b`) for `Blocker` findings under `block_on_overlap`.
         acknowledge_blockers: bool,
         note: String,
@@ -260,6 +262,7 @@ impl GateModalState {
                 cursor: 0,
                 selected_idx: None,
                 concurrency_report: None,
+                concurrency_error: None,
                 acknowledge_blockers: false,
                 note: String::new(),
                 editing_note: false,
@@ -893,11 +896,20 @@ impl App {
                     && gm.gate_id == gate_id
                     && let GateModalKind::HumanStageDecision {
                         ref mut concurrency_report,
+                        ref mut concurrency_error,
                         ..
                     } = gm.kind
-                    && let Ok(report) = result
                 {
-                    *concurrency_report = Some(report);
+                    match result {
+                        Ok(report) => {
+                            *concurrency_report = Some(report);
+                            *concurrency_error = None;
+                        }
+                        Err(err) => {
+                            *concurrency_report = None;
+                            *concurrency_error = Some(err);
+                        }
+                    }
                 }
                 None
             }
@@ -1237,18 +1249,26 @@ impl App {
             }
         };
         let conc_cmd = match &gate.request {
-            GatePayload::HumanStageDecision { artifact_ids, .. } => artifact_ids
-                .iter()
-                .find(|aid| {
+            GatePayload::HumanStageDecision {
+                artifact_ids,
+                allow_plan_edit,
+                ..
+            } => {
+                let has_conc_art = artifact_ids.iter().any(|aid| {
                     self.snapshot
                         .artifacts
                         .iter()
-                        .any(|a| &a.id == *aid && a.name == "plan-concurrency-report.json")
-                })
-                .map(|aid| AppCommand::LoadConcurrencyReport {
-                    gate_id: gate.id.clone(),
-                    artifact_id: aid.clone(),
-                }),
+                        .any(|a| &a.id == aid && a.name == "plan-concurrency-report.json")
+                });
+                if has_conc_art || *allow_plan_edit {
+                    Some(AppCommand::LoadConcurrencyReport {
+                        gate_id: gate.id.clone(),
+                        run_id: gate.run_id.clone(),
+                    })
+                } else {
+                    None
+                }
+            }
             _ => None,
         };
         self.modal = Some(ActiveModal::Gate(GateModalState::from_gate(&gate)));

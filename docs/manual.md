@@ -324,8 +324,15 @@ Custom Workflow v2 YAML (`version: 2`) exposes three primary configuration level
   - `conflict_policy`: `mode` (`harness_resolve` | `human_gate`), `resolver_persona` (`careful-implementer`), `verifier_persona` (`merge-verifier`), `require_test_review` (`true`)
 - **Top-level `memory_defaults` block (sibling of `delivery`):**
   - `task_max_bytes`: per-stage task memory byte budget validated in schema and consumed by `compile_memory_slice_v2` *(not yet wired into live v0.1.0 bundle compilation, which uses `compile_memory_slice`)*
-- **Per-stage guards (inside `stages[]`):**
+- **Per-stage guards & BMAD concurrency controls (inside `stages[]`):**
   - `max_retries` on `harness` stages, `max_cycles` on cyclic `human`/`wait` stages *(the validator requires every cycle in the stage graph to be broken by bounded vertices — i.e., removing stages with `max_retries >= 1`, `max_cycles >= 1`, or `change_loop` stages when `delivery.max_plan_revisions >= 1` must make the graph acyclic)*, `allow_plan_edit` on `human` stages, `require_human_confirm` on `merge` stages, and `sensor.poll_interval_secs` on `wait` stages.
+  - On `kind: change_loop` stages:
+    - `max_concurrent_changes`: optional per-Plan cap on simultaneously active Changes (e.g., `2` for BMAD story execution), overridable downward via `plan.yaml#delivery_override.max_concurrent_changes`.
+    - `concurrency_policy`: `warn` *(default)* or `block_on_overlap` *(blocks transitions entering `change_loop` whenever `analyze_plan_concurrency` reports `Blocker` findings unless resolved in `plan.yaml` or explicitly acknowledged via `acknowledge_blockers: true`)*.
+    - `count_external_waits_toward_cap`: `false` *(default — zero-token `WaitingForExternal` PR waits free a Change slot)* or `true`.
+  - Per-Node global ceiling: `Node.max_concurrent_stages` bounds total simultaneously active/admitted `kind: harness` stages across all Runs on a Node (`StageAdmissionController` enforces both per-Node and per-Plan caps plus strict FIFO ordering and `PausedForTakeover` veto atomically in SQLite).
+  - `plan.yaml` concurrency metadata: `changes[].touched_paths` (repo-prefixed paths/globs, e.g. `api:migrations/*.sql`), `changes[].shared_resources` (logical mutexes like `db:users-schema`), and `delivery_override` (`branch_strategy`, `execution`, `max_concurrent_changes`).
+  - Daemon inspection endpoints: `GET /api/runs/{run_id}/concurrency-report` returns the untruncated `PlanConcurrencyReport` (findings sorted `Blocker` → `Warning` → `Advisory`), and `POST /api/runs/{run_id}/analyze-plan` runs live concurrency analysis against an edited `plan.yaml` draft before signoff.
 
 ---
 

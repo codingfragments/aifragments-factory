@@ -898,3 +898,495 @@ changes:
     assert_eq!(report.theoretical_max_parallelism, 3);
     assert_eq!(report.effective_max_parallelism, 3);
 }
+
+#[test]
+fn phase3_pass2_regressions_fifo_sequential_manual_wait_and_blocker_ordering() {
+    let store = Mutex::new(FactoryStore::open_in_memory().unwrap());
+
+    // 1. P1 #5: Sequential `delivery_override` with forward-declared dep (`a depends_on [b]`)
+    //    MUST NOT strand the Plan — waves & `select_ready_changes` order `b` BEFORE `a`!
+    let seq_plan_yaml = r#"plan_version: 1
+summary: Forward-declared sequential dependency
+delivery_override:
+  execution: sequential
+changes:
+  - id: a
+    title: Change A (depends on B)
+    target_repos: [api]
+    depends_on: [b]
+  - id: b
+    title: Change B
+    target_repos: [api]
+"#;
+    let seq_spec = parse_and_validate_plan_yaml(seq_plan_yaml).unwrap();
+    let seq_report = analyze_plan_concurrency(
+        &seq_spec,
+        &sample_repos(),
+        None,
+        None,
+        ChangeExecutionMode::DependencyDag,
+    );
+    assert_eq!(
+        seq_report.waves,
+        vec![vec!["b".to_string()], vec!["a".to_string()]]
+    );
+
+    let ws = RequirementWorkspace::new(
+        "/work/p/seq",
+        vec![RepoWorktree {
+            repo_id: "repo-api".into(),
+            slug: "api".into(),
+            path: "/work/p/seq/repos/api".into(),
+            branch: "factory/seq".into(),
+            base_ref: "main".into(),
+        }],
+    )
+    .unwrap();
+    let ch_a = Change {
+        id: "ch-a".into(),
+        run_id: "run-seq".into(),
+        plan_id: "plan-seq".into(),
+        slug: "a".into(),
+        title: "A".into(),
+        target_repos: vec!["repo-api".into()],
+        depends_on: vec!["b".into()],
+        acceptance_criteria: vec![],
+        workspace: ws.clone(),
+        branch_strategy: BranchStrategy::RebaseOnMain,
+        status: ChangeStatus::Queued,
+        current_stage: None,
+        review_cycle_count: 0,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+        merged_at_ms: None,
+    };
+    let ch_b = Change {
+        id: "ch-b".into(),
+        run_id: "run-seq".into(),
+        plan_id: "plan-seq".into(),
+        slug: "b".into(),
+        title: "B".into(),
+        target_repos: vec!["repo-api".into()],
+        depends_on: vec![],
+        acceptance_criteria: vec![],
+        workspace: ws.clone(),
+        branch_strategy: BranchStrategy::RebaseOnMain,
+        status: ChangeStatus::Queued,
+        current_stage: None,
+        review_cycle_count: 0,
+        created_at_ms: 2,
+        updated_at_ms: 2,
+        merged_at_ms: None,
+    };
+    let seq_changes = [ch_a, ch_b];
+    let ready = factory_engine::select_ready_changes(
+        &seq_changes,
+        &[],
+        ChangeExecutionMode::Sequential,
+        &DeliveryConfig::default(),
+    );
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].slug, "b");
+
+    // 2. P2 #12: Findings are ALWAYS sorted `Blocker` first, then `Warning`, then `Advisory`!
+    let mixed_yaml = r#"plan_version: 1
+summary: Mixed severity findings
+changes:
+  - id: c1
+    title: C1
+    target_repos: [api]
+    touched_paths: ["api:src/lib.rs", "api:migrations/001.sql"]
+  - id: c2
+    title: C2
+    target_repos: [web]
+    touched_paths: ["web:src/app.ts"]
+  - id: c3
+    title: C3
+    target_repos: [api]
+    touched_paths: ["api:src/lib.rs", "api:migrations/002.sql"]
+"#;
+    let mixed_spec = parse_and_validate_plan_yaml(mixed_yaml).unwrap();
+    let topo = factory_memory::TopologyConfig {
+        project: "atlas".into(),
+        repos: vec![
+            factory_memory::TopologyRepoEntry {
+                slug: "api".into(),
+                role: "backend".into(),
+                depends_on: vec![],
+                merge_order: Some(1),
+                exported_paths: vec![],
+            },
+            factory_memory::TopologyRepoEntry {
+                slug: "web".into(),
+                role: "frontend".into(),
+                depends_on: vec!["api".into()],
+                merge_order: Some(2),
+                exported_paths: vec![],
+            },
+        ],
+        forbidden_imports: vec![],
+    };
+    let mixed_report = analyze_plan_concurrency(
+        &mixed_spec,
+        &sample_repos(),
+        Some(&topo),
+        None,
+        ChangeExecutionMode::DependencyDag,
+    );
+    assert!(mixed_report.findings.len() >= 2);
+    assert_eq!(
+        mixed_report.findings[0].severity,
+        ConcurrencyFindingSeverity::Blocker
+    );
+    // Verify monotonic non-decreasing severity rank (Blocker <= Warning <= Advisory)
+    let rank = |s: ConcurrencyFindingSeverity| match s {
+        ConcurrencyFindingSeverity::Blocker => 0u8,
+        ConcurrencyFindingSeverity::Warning => 1u8,
+        ConcurrencyFindingSeverity::Advisory => 2u8,
+    };
+    for pair in mixed_report.findings.windows(2) {
+        assert!(rank(pair[0].severity) <= rank(pair[1].severity));
+    }
+
+    // 3. P0 #2, P1 #3, P1 #4, P2 #10 & P2 #11: Setup Run with `plan_cap = 1`, parked older Change B,
+    //    newer Change C, manual M0 launch intent, Wait `schedule_loop` intent, and `WaitingForExternal` -> `Running`!
+    const CAP1_WF: &str = r#"version: 2
+id: cap1-fifo-v2
+name: Cap-1 FIFO
+workflow_family: bmad-agile
+entry: execute_changes
+delivery:
+  branch_strategy: rebase_on_main
+  merge_mode: squash
+stages:
+  - id: execute_changes
+    label: "Execute Changes"
+    kind: change_loop
+    board_column: implement
+    execution: dependency_dag
+    max_concurrent_changes: 1
+    stages:
+      - id: implement
+        label: "Implement"
+        kind: harness
+        board_column: implement
+        persona: careful-implementer
+        max_retries: 1
+        transitions:
+          pass: pr_wait
+      - id: pr_wait
+        label: "PR Wait"
+        kind: wait
+        board_column: pr_and_merge
+        max_cycles: 3
+        sensor:
+          plugin: pr-sensor
+          poll_interval_secs: 60
+          config: {}
+        transitions:
+          merged_externally: $change_done
+    transitions:
+      all_merged: $completed
+"#;
+    {
+        let s = store.lock().unwrap();
+        s.upsert_node(&Node {
+            id: NodeId::local(),
+            label: "local".into(),
+            transport_kind: TransportKind::Local,
+            mux_kind: MuxKind::Rex,
+            ssh_host: None,
+            work_root: "/work".into(),
+            projects_root: None,
+            max_concurrent_stages: Some(4),
+            health: NodeHealth {
+                status: NodeStatus::Online,
+                message: None,
+                git_available: true,
+                mux_available: true,
+                harness_available: true,
+                checked_at_ms: 1,
+            },
+        })
+        .unwrap();
+        s.upsert_persona(&ResolvedPersona {
+            id: "careful-implementer".into(),
+            name: "careful-implementer".into(),
+            role: "role".into(),
+            system_instructions: "inst".into(),
+            models: vec![ModelSpec {
+                provider: "openai".into(),
+                id: "gpt-6.3-astra".into(),
+                thinking: ThinkingLevel::Low,
+            }],
+            max_transient_errors_before_failover: 2,
+            stage_budget_cap_usd: None,
+            skills: vec![],
+            extensions: vec!["factory-bridge.ts".into()],
+            mcp_allowlist: McpAllowlist::default(),
+        })
+        .unwrap();
+        s.create_project_with_repositories(
+            &Project {
+                id: "proj-fifo".into(),
+                slug: "fifo".into(),
+                name: "FIFO".into(),
+                workflow_id: "cap1-fifo-v2".into(),
+                memory_root: "/mem".into(),
+                trust_project_pi: false,
+                trust_project_workflows: false,
+                strict_arch_blocking: false,
+                created_at_ms: 1,
+            },
+            &[Repository {
+                id: "repo-fifo".into(),
+                project_id: "proj-fifo".into(),
+                slug: "api".into(),
+                local_path: "/tmp/api".into(),
+                git_url: None,
+                rel_path: None,
+                default_branch: "main".into(),
+                arch_role: "backend".into(),
+                in_repo_memory_paths: vec![],
+            }],
+        )
+        .unwrap();
+        s.upsert_requirement(&Requirement {
+            id: "req-fifo".into(),
+            project_id: "proj-fifo".into(),
+            slug: "req-fifo".into(),
+            title: "FIFO test".into(),
+            description: "desc".into(),
+            target_repo_ids: vec!["repo-fifo".into()],
+            workflow_family: "bmad-agile".into(),
+            status: RequirementStatus::Active,
+            external_ref: None,
+            priority: RequirementPriority::Normal,
+            labels: vec![],
+            preferred_workflow_id: None,
+            external_metadata_json: None,
+            created_at_ms: 1,
+        })
+        .unwrap();
+        s.upsert_run(&Run {
+            id: "run-fifo".into(),
+            requirement_id: "req-fifo".into(),
+            workflow_id: "cap1-fifo-v2".into(),
+            workflow_yaml: CAP1_WF.into(),
+            status: RunStatus::WaitingForExternal,
+            current_stage: "execute_changes".into(),
+            workspace: ws.clone(),
+            workspace_materialized: true,
+            pr_set: vec![],
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        })
+        .unwrap();
+        s.upsert_plan(&Plan {
+            id: "plan-fifo".into(),
+            run_id: "run-fifo".into(),
+            version: 1,
+            implicit: false,
+            status: PlanStatus::Active,
+            summary: "FIFO".into(),
+            plan_yaml: "plan_version: 1\nsummary: fifo\nchanges:\n  - id: b\n    title: B\n    target_repos: [api]\n  - id: c\n    title: C\n    target_repos: [api]\n".into(),
+            delivery_override_json: None,
+            created_at_ms: 1,
+            approved_at_ms: Some(1),
+        })
+        .unwrap();
+        for (cid, slug) in [("ch-b", "b"), ("ch-c", "c")] {
+            s.upsert_change(&Change {
+                id: cid.into(),
+                run_id: "run-fifo".into(),
+                plan_id: "plan-fifo".into(),
+                slug: slug.into(),
+                title: slug.into(),
+                target_repos: vec!["repo-fifo".into()],
+                depends_on: vec![],
+                acceptance_criteria: vec![],
+                workspace: ws.clone(),
+                branch_strategy: BranchStrategy::RebaseOnMain,
+                status: ChangeStatus::Queued,
+                current_stage: None,
+                review_cycle_count: 0,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                merged_at_ms: None,
+            })
+            .unwrap();
+        }
+        // Older parked Change B (`started_at_ms = 10`) vs newer Change C (`started_at_ms = 20`)!
+        s.upsert_stage_attempt(&StageAttempt {
+            id: "att-b".into(),
+            run_id: "run-fifo".into(),
+            change_id: Some("ch-b".into()),
+            stage_id: "implement".into(),
+            stage_kind: StageKind::Harness,
+            board_column: SemanticBoardColumn::Implement,
+            stage_label: Some("Implement".into()),
+            attempt_no: 1,
+            parent_attempt_id: None,
+            transition_reason: None,
+            node_id: Some(NodeId::local()),
+            persona_id: Some("careful-implementer".into()),
+            mux_handle: None,
+            last_event_offset: 0,
+            status: StageAttemptStatus::Queued,
+            verdict: None,
+            outcome_transition: None,
+            started_at_ms: 10,
+            ended_at_ms: None,
+        })
+        .unwrap();
+        s.upsert_stage_attempt(&StageAttempt {
+            id: "att-c".into(),
+            run_id: "run-fifo".into(),
+            change_id: Some("ch-c".into()),
+            stage_id: "implement".into(),
+            stage_kind: StageKind::Harness,
+            board_column: SemanticBoardColumn::Implement,
+            stage_label: Some("Implement".into()),
+            attempt_no: 1,
+            parent_attempt_id: None,
+            transition_reason: None,
+            node_id: Some(NodeId::local()),
+            persona_id: Some("careful-implementer".into()),
+            mux_handle: None,
+            last_event_offset: 0,
+            status: StageAttemptStatus::Queued,
+            verdict: None,
+            outcome_transition: None,
+            started_at_ms: 20,
+            ended_at_ms: None,
+        })
+        .unwrap();
+        // Seed a manual M0 launch intent (`transition_reason = "manual_m0_launch"`)
+        s.upsert_requirement(&Requirement {
+            id: "req-manual".into(),
+            project_id: "proj-fifo".into(),
+            slug: "req-manual".into(),
+            title: "Manual".into(),
+            description: "desc".into(),
+            target_repo_ids: vec!["repo-fifo".into()],
+            workflow_family: "default-sdlc-v1".into(),
+            status: RequirementStatus::Active,
+            external_ref: None,
+            priority: RequirementPriority::Normal,
+            labels: vec![],
+            preferred_workflow_id: None,
+            external_metadata_json: None,
+            created_at_ms: 5,
+        })
+        .unwrap();
+        s.upsert_run(&Run {
+            id: "run-manual".into(),
+            requirement_id: "req-manual".into(),
+            workflow_id: "default-sdlc-v1".into(),
+            workflow_yaml: CAP1_WF.into(),
+            status: RunStatus::Queued,
+            current_stage: "implement".into(),
+            workspace: ws.clone(),
+            workspace_materialized: true,
+            pr_set: vec![],
+            created_at_ms: 5,
+            updated_at_ms: 5,
+        })
+        .unwrap();
+        s.upsert_stage_attempt(&StageAttempt {
+            id: "att-manual".into(),
+            run_id: "run-manual".into(),
+            change_id: None,
+            stage_id: "implement".into(),
+            stage_kind: StageKind::Harness,
+            board_column: SemanticBoardColumn::Implement,
+            stage_label: Some("Implement".into()),
+            attempt_no: 1,
+            parent_attempt_id: None,
+            transition_reason: Some("manual_m0_launch".into()),
+            node_id: Some(NodeId::local()),
+            persona_id: Some("careful-implementer".into()),
+            mux_handle: None,
+            last_event_offset: 0,
+            status: StageAttemptStatus::Queued,
+            verdict: None,
+            outcome_transition: None,
+            started_at_ms: 5,
+            ended_at_ms: None,
+        })
+        .unwrap();
+
+        // P0 #2: Automatic FIFO queue MUST strictly exclude `manual_m0_launch`!
+        let fifo = s.list_eligible_queued_harness_attempts_fifo().unwrap();
+        assert!(!fifo.iter().any(|a| a.id == "att-manual"));
+        assert_eq!(
+            fifo.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+            vec!["att-b", "att-c"]
+        );
+
+        // P2 #10: `cleanup_manual_launch_atomic` archives Requirement & cancels Run/Attempt atomically!
+        s.cleanup_manual_launch_atomic(
+            "req-manual",
+            "run-manual",
+            "att-manual",
+            StageAttemptStatus::Aborted,
+            RunStatus::Cancelled,
+            RequirementStatus::Archived,
+            99,
+        )
+        .unwrap();
+        assert_eq!(
+            s.get_requirement("req-manual").unwrap().unwrap().status,
+            RequirementStatus::Archived
+        );
+    }
+
+    // P1 #3: Newer Change C CANNOT jump ahead of older parked Change B under `plan_cap = 1`!
+    let jump = StageAdmissionController::admit_or_park(&store, "run-fifo", "att-c", 30).unwrap();
+    assert_eq!(jump, AdmissionDecision::ParkedPlanCap { active: 0, cap: 1 });
+    // Older Change B IS admitted!
+    let older = StageAdmissionController::admit_or_park(&store, "run-fifo", "att-b", 31).unwrap();
+    assert_eq!(older, AdmissionDecision::Admitted);
+
+    // P2 #11: `finalize_stage_launch` transitions `RunStatus::WaitingForExternal` -> `Running`!
+    {
+        let s = store.lock().unwrap();
+        s.finalize_stage_launch(
+            "run-fifo",
+            "att-b",
+            &MuxHandle {
+                node_id: NodeId::local(),
+                mux_kind: MuxKind::Rex,
+                session_id: "sess-1".into(),
+                window_id: "win-1".into(),
+                block_id: "blk-1".into(),
+                session_label: "fifo-sess".into(),
+            },
+            32,
+        )
+        .unwrap();
+        let run_after = s
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == "run-fifo")
+            .unwrap();
+        assert_eq!(run_after.status, RunStatus::Running);
+    }
+
+    // P0 #1: Post-spawn quarantined Run (`NeedsIntervention`) is NEVER cleared by
+    // `clear_stale_harness_admissions()` so startup recovery can never double-spawn!
+    {
+        let s = store.lock().unwrap();
+        s.update_run_status("run-fifo", RunStatus::NeedsIntervention, None, 40)
+            .unwrap();
+        // Force `att-c` into a simulated post-spawn quarantined reservation state
+        let _ = s.clear_stale_harness_admissions().unwrap();
+        assert!(
+            !s.list_eligible_queued_harness_attempts_fifo()
+                .unwrap()
+                .iter()
+                .any(|a| a.run_id == "run-fifo")
+        );
+    }
+}

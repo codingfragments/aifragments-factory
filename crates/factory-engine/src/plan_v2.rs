@@ -226,29 +226,45 @@ pub fn analyze_plan_concurrency(
         .collect();
 
     // 1. Compute topological depth (wave index) for every Change.
-    let mut depth = vec![0usize; n];
+    //    P1 #5: Under `Sequential` mode, order waves via deterministic Kahn topological order
+    //    (tie-broken by original YAML declaration index) so `a depends_on [b]` reports `[b]`, `[a]`!
     if effective_mode == ChangeExecutionMode::Sequential {
-        for (i, d) in depth.iter_mut().enumerate() {
-            *d = i;
-        }
-    } else {
-        // Relax DAG depths up to `n` iterations (plan is already Kahn-validated acyclic).
-        for _ in 0..n {
-            let mut changed = false;
-            for (i, ch) in plan.changes.iter().enumerate() {
-                for dep in &ch.depends_on {
-                    if let Some(&dep_idx) = idx_by_id.get(dep.as_str()) {
-                        let cand = depth[dep_idx] + 1;
-                        if cand > depth[i] {
-                            depth[i] = cand;
-                            changed = true;
-                        }
+        let topo_order = topological_order_by_index(n, |i| {
+            plan.changes[i]
+                .depends_on
+                .iter()
+                .filter_map(|dep| idx_by_id.get(dep.as_str()).copied())
+                .collect()
+        });
+        let waves: Vec<Vec<String>> = topo_order
+            .into_iter()
+            .map(|i| vec![plan.changes[i].id.clone()])
+            .collect();
+        return PlanConcurrencyReport {
+            waves,
+            theoretical_max_parallelism: 1,
+            effective_max_parallelism: 1,
+            findings: Vec::new(),
+        };
+    }
+
+    let mut depth = vec![0usize; n];
+    // Relax DAG depths up to `n` iterations (plan is already Kahn-validated acyclic).
+    for _ in 0..n {
+        let mut changed = false;
+        for (i, ch) in plan.changes.iter().enumerate() {
+            for dep in &ch.depends_on {
+                if let Some(&dep_idx) = idx_by_id.get(dep.as_str()) {
+                    let cand = depth[dep_idx] + 1;
+                    if cand > depth[i] {
+                        depth[i] = cand;
+                        changed = true;
                     }
                 }
             }
-            if !changed {
-                break;
-            }
+        }
+        if !changed {
+            break;
         }
     }
 
@@ -256,15 +272,6 @@ pub fn analyze_plan_concurrency(
     let mut waves: Vec<Vec<String>> = vec![Vec::new(); max_depth + 1];
     for (i, ch) in plan.changes.iter().enumerate() {
         waves[depth[i]].push(ch.id.clone());
-    }
-
-    if effective_mode == ChangeExecutionMode::Sequential {
-        return PlanConcurrencyReport {
-            waves,
-            theoretical_max_parallelism: 1,
-            effective_max_parallelism: 1,
-            findings: Vec::new(),
-        };
     }
 
     // 2. Transitive reachability: `reaches[u][v] == true` means `u` is a transitive dependency of `v`
@@ -532,12 +539,73 @@ pub fn analyze_plan_concurrency(
         }
     }
 
+    // P2 #12: Sort findings deterministically with `Blocker` FIRST, then `Warning`, then `Advisory`
+    // so Web UI and TUI NEVER bury Blockers behind earlier advisories!
+    findings.sort_by(|a, b| {
+        let rank = |s: ConcurrencyFindingSeverity| match s {
+            ConcurrencyFindingSeverity::Blocker => 0u8,
+            ConcurrencyFindingSeverity::Warning => 1u8,
+            ConcurrencyFindingSeverity::Advisory => 2u8,
+        };
+        rank(a.severity)
+            .cmp(&rank(b.severity))
+            .then_with(|| a.change_ids.cmp(&b.change_ids))
+            .then_with(|| a.detail.cmp(&b.detail))
+    });
+
     PlanConcurrencyReport {
         waves,
         theoretical_max_parallelism: theoretical_max,
         effective_max_parallelism: effective_max,
         findings,
     }
+}
+
+/// Deterministic Kahn topological ordering breaking ties by original index `0..n` (P1 #5).
+/// When dependencies already go forward in declaration order, this returns `0..n` identically;
+/// when an earlier-declared Change depends on a later-declared one (`a depends_on [b]`), this
+/// places `b` before `a` so Sequential execution NEVER deadlocks or strands the Plan!
+fn topological_order_by_index<F>(n: usize, deps_of: F) -> Vec<usize>
+where
+    F: Fn(usize) -> Vec<usize>,
+{
+    let mut indeg = vec![0usize; n];
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, deg) in indeg.iter_mut().enumerate().take(n) {
+        let mut seen = BTreeSet::new();
+        for dep in deps_of(i) {
+            if dep < n && dep != i && seen.insert(dep) {
+                adj[dep].push(i);
+                *deg += 1;
+            }
+        }
+    }
+    let mut ready = BTreeSet::new();
+    for (i, &d) in indeg.iter().enumerate() {
+        if d == 0 {
+            ready.insert(i);
+        }
+    }
+    let mut order = Vec::with_capacity(n);
+    while let Some(u) = ready.pop_first() {
+        order.push(u);
+        for &v in &adj[u] {
+            indeg[v] = indeg[v].saturating_sub(1);
+            if indeg[v] == 0 {
+                ready.insert(v);
+            }
+        }
+    }
+    // Defensive fallback for any cyclic input: preserve original index order for remaining nodes
+    if order.len() < n {
+        let placed: BTreeSet<usize> = order.iter().copied().collect();
+        for i in 0..n {
+            if !placed.contains(&i) {
+                order.push(i);
+            }
+        }
+    }
+    order
 }
 
 fn hotspot_bucket(pattern: &str) -> Option<&'static str> {
@@ -739,9 +807,34 @@ pub fn select_ready_changes<'a>(
     let by_id: BTreeMap<&str, &Change> = changes.iter().map(|c| (c.id.as_str(), c)).collect();
 
     if execution_mode == ChangeExecutionMode::Sequential {
-        // Under Sequential mode, NEVER start a later Change while an earlier Change is still
-        // actively running, paused, waiting for human, or needing intervention!
-        for ch in changes {
+        // P1 #5: Traverse Changes in deterministic dependency-respecting topological order
+        // (tie-broken by Plan declaration index) so a valid `delivery_override: { execution: sequential }`
+        // with forward-declared dependencies (`a depends_on [b]`) runs `b` then `a` cleanly instead
+        // of permanently stranding the Plan!
+        let idx_by_slug: BTreeMap<&str, usize> = changes
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.slug.as_str(), i))
+            .collect();
+        let idx_by_id: BTreeMap<&str, usize> = changes
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.id.as_str(), i))
+            .collect();
+        let topo_indices = topological_order_by_index(changes.len(), |i| {
+            changes[i]
+                .depends_on
+                .iter()
+                .filter_map(|dep| {
+                    idx_by_slug
+                        .get(dep.as_str())
+                        .or_else(|| idx_by_id.get(dep.as_str()))
+                        .copied()
+                })
+                .collect()
+        });
+        for idx in topo_indices {
+            let ch = &changes[idx];
             if matches!(
                 ch.status,
                 ChangeStatus::Superseded | ChangeStatus::Cancelled
@@ -752,7 +845,7 @@ pub fn select_ready_changes<'a>(
                 continue;
             }
             if ch.status == ChangeStatus::Queued {
-                // Only this FIRST non-merged Queued Change can be considered in Sequential mode!
+                // Only this FIRST non-merged Queued Change in topological declaration order can start!
                 return if dependencies_satisfied(ch, &by_slug, &by_id, repo_prs, delivery) {
                     vec![ch]
                 } else {

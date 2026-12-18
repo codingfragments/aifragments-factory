@@ -953,7 +953,7 @@ impl FactoryEngine {
             }
         }
 
-        let launch_res: EngineResult<(StageAttempt, String)> = async {
+        let pre_spawn_res: EngineResult<(MuxHandle, String)> = async {
             let (all_docs, fts_hits) = with_store(store, |s| {
             let all_docs = s.list_memory_docs()?;
             let combined_query_text = format!("{} {}", requirement.title, requirement.description);
@@ -1276,30 +1276,58 @@ impl FactoryEngine {
             .ensure_session(&session_label, &active_workspace.active_cwd)
             .await?;
         let mux_handle = self.mux.spawn_block(&mux_session, spawn_spec).await?;
+        Ok((mux_handle, published.bundle_hash))
+        }
+        .await;
+
+        // P0 #1: Release `admitted_at_ms` STRICTLY on pre-spawn failure (BEFORE any live mux
+        // handle exists!). Once `spawn_block` returns `Ok(mux_handle)`, NEVER release the
+        // reservation back to the ordinary dispatch queue!
+        let (mux_handle, bundle_hash) = match pre_spawn_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = crate::admission::StageAdmissionController::release_reservation(
+                    store,
+                    &attempt.id,
+                );
+                return Err(err);
+            }
+        };
 
         let started_ts = chrono::Utc::now().timestamp_millis();
-        let finalized = with_store(store, |s| {
+        let finalize_res = with_store(store, |s| {
             s.finalize_stage_launch(&run.id, &attempt.id, &mux_handle, started_ts)?;
             Ok(s.list_stage_attempts(Some(&run.id))?
                 .into_iter()
                 .find(|a| a.id == attempt.id)
                 .unwrap_or_else(|| {
                     let mut a = attempt.clone();
-                    a.mux_handle = Some(mux_handle);
+                    a.mux_handle = Some(mux_handle.clone());
                     a.status = StageAttemptStatus::Running;
                     a
                 }))
-        })?;
+        });
 
-        Ok((finalized, published.bundle_hash))
+        match finalize_res {
+            Ok(finalized) => Ok((finalized, bundle_hash)),
+            Err(err) => {
+                // P0 #1: Post-spawn DB persistence failed AFTER a live mux handle was created!
+                // Best-effort terminate the orphaned block AND fail closed by quarantining the
+                // Run (`NeedsIntervention`) WITHOUT releasing `admitted_at_ms` so NO watcher or
+                // startup recovery can ever double-spawn a duplicate live harness session!
+                let _ = self.mux.kill_block(&mux_handle).await;
+                let _ = with_store(store, |s| {
+                    let _ = s.update_run_status(
+                        &run.id,
+                        RunStatus::NeedsIntervention,
+                        None,
+                        chrono::Utc::now().timestamp_millis(),
+                    );
+                    Ok(())
+                });
+                Err(err)
+            }
         }
-        .await;
-
-        if launch_res.is_err() {
-            let _ =
-                crate::admission::StageAdmissionController::release_reservation(store, &attempt.id);
-        }
-        launch_res
     }
 
     // ---- RFC-004 Production Workflow v2 Execution, Human-Stage Dispatch, Sensor Polling & Merge ----
@@ -3265,6 +3293,22 @@ impl FactoryEngine {
                         })
                     }
                     StageKind::Human => {
+                        // P1 #6 & P1 #7: Resolve ALL declared `review_artifacts` across earlier
+                        // successful producer stages in this Run/Change scope PLUS pinned
+                        // `plan-concurrency-report.json` for ANY `allow_plan_edit` OR
+                        // `ChangeLoop`-entering signoff gate!
+                        let gate_artifact_ids = self
+                            .collect_human_gate_artifact_ids(
+                                store,
+                                &project,
+                                &run,
+                                &workflow,
+                                next_stage,
+                                &gated_attempt.id,
+                                gated_attempt.change_id.as_deref(),
+                                now_ms,
+                            )
+                            .await?;
                         let (next_att, next_gate) = build_human_stage_and_gate(
                             &prior_attempts,
                             run_id,
@@ -3272,7 +3316,7 @@ impl FactoryEngine {
                             next_stage,
                             Some(&gated_attempt.id),
                             Some(&format!("human:{chosen_transition}")),
-                            vec![],
+                            gate_artifact_ids,
                             now_ms,
                         );
                         with_store(store, |s| {
@@ -3331,6 +3375,13 @@ impl FactoryEngine {
                             )?;
                             Ok(())
                         })?;
+                        // P1 #4: Replenish queued Changes / parked attempts via durable
+                        // `schedule_loop` intent (crash-safe even if immediate execution fails!).
+                        if gated_attempt.change_id.is_some() {
+                            let _ = self
+                                .reconcile_pending_v2_control_actions_for_run(store, run_id, now_ms)
+                                .await;
+                        }
                         Ok(StageAdvanceOutcome {
                             decision: DagDecision::AdvanceStage {
                                 next_stage_id: next_stage.id.clone(),
@@ -3968,6 +4019,11 @@ impl FactoryEngine {
                     })?;
                     if let Some(((project, requirement), run)) = ctx_opt {
                         if run.status != RunStatus::PausedForTakeover {
+                            // P1 #3: Drain older parked eligible attempts FIRST so newly scheduled
+                            // Changes NEVER jump ahead of older queued work!
+                            let _ = self
+                                .drain_eligible_queued_attempts_for_run(store, run_id)
+                                .await?;
                             let _ = self
                                 .schedule_ready_changes_in_loop(
                                     store,
@@ -4650,79 +4706,22 @@ impl FactoryEngine {
                 })
             }
             StageKind::Human => {
-                // RFC-006 §5.2 (P1 #10 & P2 #3): Attach declared `review_artifacts` from `parent_attempt`
-                // PLUS a pinned `plan-concurrency-report.json` artifact for `allow_plan_edit` gates,
-                // propagating I/O & DB errors cleanly instead of silently discarding them!
-                let mut gate_artifact_ids: Vec<String> = with_store(store, |s| {
-                    let parent_arts = s.list_artifacts()?;
-                    let mut ids = Vec::new();
-                    for art in parent_arts {
-                        if art.attempt_id == parent_attempt.id
-                            && (next_stage.review_artifacts.is_empty()
-                                || next_stage.review_artifacts.iter().any(|ra| ra == &art.name))
-                        {
-                            ids.push(art.id);
-                        }
-                    }
-                    Ok(ids)
-                })?;
-
-                if next_stage.allow_plan_edit
-                    && let Some(cl_stage) = workflow
-                        .stages
-                        .iter()
-                        .find(|s| s.kind == StageKind::ChangeLoop)
-                {
-                    let maybe_plan_and_repos = with_store(store, |s| {
-                        let plan_opt = s.list_plans(Some(&run.id))?.into_iter().rev().find(|p| {
-                            p.status == PlanStatus::Draft || p.status == PlanStatus::Active
-                        });
-                        let repos: Vec<Repository> = s
-                            .list_repositories()?
-                            .into_iter()
-                            .filter(|r| r.project_id == project.id)
-                            .collect();
-                        Ok((plan_opt, repos))
-                    })?;
-                    if let (Some(plan_row), proj_repos) = maybe_plan_and_repos {
-                        let plan_spec = parse_and_validate_plan_yaml(&plan_row.plan_yaml)?;
-                        let topology = load_optional_topology(project)?;
-                        let exec_mode = cl_stage
-                            .execution
-                            .unwrap_or(ChangeExecutionMode::Sequential);
-                        let report = crate::plan_v2::analyze_plan_concurrency(
-                            &plan_spec,
-                            &proj_repos,
-                            topology.as_ref(),
-                            cl_stage.max_concurrent_changes,
-                            exec_mode,
-                        );
-                        let bytes = serde_json::to_vec_pretty(&report)?;
-                        let art_dir = self
-                            .work_root
-                            .join("stages")
-                            .join(&parent_attempt.id)
-                            .join("artifacts");
-                        self.transport.ensure_dir(&art_dir).await?;
-                        let art_path = art_dir.join("plan-concurrency-report.json");
-                        self.transport.write_file_atomic(&art_path, &bytes).await?;
-                        let art_id = format!("art-{}", Uuid::new_v4().simple());
-                        let art_record = ArtifactRecord {
-                            id: art_id.clone(),
-                            attempt_id: parent_attempt.id.clone(),
-                            name: "plan-concurrency-report.json".into(),
-                            sha256: factory_memory::sha256_hex(&bytes),
-                            rel_path: "artifacts/plan-concurrency-report.json".into(),
-                            mime_type: "application/json".into(),
-                            created_at_ms: now_ms,
-                        };
-                        with_store(store, |s| {
-                            s.upsert_artifact(&art_record)?;
-                            Ok(())
-                        })?;
-                        gate_artifact_ids.push(art_id);
-                    }
-                }
+                // RFC-006 §5.2 (P1 #6, P1 #7, P1 #10 & P2 #3): Resolve ALL declared `review_artifacts`
+                // from the latest successful producer stages across this Run/Change scope PLUS a
+                // pinned `plan-concurrency-report.json` for ANY `allow_plan_edit` OR
+                // `ChangeLoop`-entering signoff gate!
+                let gate_artifact_ids = self
+                    .collect_human_gate_artifact_ids(
+                        store,
+                        project,
+                        run,
+                        workflow,
+                        next_stage,
+                        &parent_attempt.id,
+                        change_id,
+                        now_ms,
+                    )
+                    .await?;
 
                 // P0 #4: Single-transaction Harness -> Human transition + gate registration!
                 let (next_att, gate) = build_human_stage_and_gate(
@@ -4758,7 +4757,17 @@ impl FactoryEngine {
                 })
             }
             StageKind::Wait => {
-                // P0 #4: Single-transaction Harness -> Wait transition + external_wait registration!
+                // P0 #4 & P1 #4: Single-transaction Harness -> Wait transition + external_wait +
+                // durable `control/pending_action/schedule_loop` intent when entering Wait frees a
+                // Change concurrency slot (crash-safe & retryable by the daemon watcher!).
+                let cl_stage = workflow
+                    .stages
+                    .iter()
+                    .find(|s| s.kind == StageKind::ChangeLoop);
+                let plan_frees_slot = cl_stage
+                    .map(|s| !s.count_external_waits_toward_cap)
+                    .unwrap_or(true);
+                let record_sched_intent = change_id.is_some() && plan_frees_slot;
                 let (next_att, wait) = build_wait_stage_and_external_wait(
                     prior_attempts,
                     &run.id,
@@ -4774,34 +4783,17 @@ impl FactoryEngine {
                         &parent_attempt.id,
                         &next_att,
                         &wait,
+                        record_sched_intent,
                         now_ms,
                     )?;
                     Ok(())
                 })?;
-                // P1 #4 & P0 #1: Whenever a Change enters a zero-token Wait stage (`pr_review_wait`),
-                // immediately reevaluate `schedule_ready_changes_in_loop` (using effective Plan
-                // `delivery_override`!) so any remaining `Queued` Changes beyond `max_concurrent_changes`
-                // OR newly unblocked stacked children launch right away!
-                let cl_stage = workflow
-                    .stages
-                    .iter()
-                    .find(|s| s.kind == StageKind::ChangeLoop);
-                let plan_frees_slot = cl_stage
-                    .map(|s| !s.count_external_waits_toward_cap)
-                    .unwrap_or(true);
-                if change_id.is_some() && plan_frees_slot {
+                // Best-effort immediate execution of the durable `schedule_loop` intent (drains
+                // older parked attempts FIRST, then schedules newly ready Changes); if a transient
+                // worktree/I/O error occurs, the intent stays durably recorded for automatic retry!
+                if record_sched_intent {
                     let _ = self
-                        .schedule_ready_changes_in_loop(
-                            store,
-                            project,
-                            requirement,
-                            run,
-                            workflow,
-                            now_ms,
-                        )
-                        .await;
-                    let _ = self
-                        .drain_eligible_queued_attempts_for_run(store, &run.id)
+                        .reconcile_pending_v2_control_actions_for_run(store, &run.id, now_ms)
                         .await;
                 }
                 Ok(StageAdvanceOutcome {
@@ -5121,6 +5113,26 @@ impl FactoryEngine {
         .filter(|c| !started_change_ids.contains(&c.id))
         .map(|c| c.id.clone())
         .collect();
+        // P1 #5: Guard against activating a deadlocked Plan where unfinished `Queued` Changes
+        // exist yet ZERO Changes are ready and ZERO active Changes exist to unblock them!
+        let has_unfinished_queued = changes.iter().any(|c| c.status == ChangeStatus::Queued);
+        let has_any_active = changes.iter().any(|c| {
+            matches!(
+                c.status,
+                ChangeStatus::Running
+                    | ChangeStatus::WaitingForHuman
+                    | ChangeStatus::WaitingForExternal
+                    | ChangeStatus::PausedForTakeover
+                    | ChangeStatus::NeedsIntervention
+            )
+        });
+        if ready_candidates.is_empty() && has_unfinished_queued && !has_any_active {
+            return Err(EngineError::InvalidState(format!(
+                "plan `{}` has unfinished Queued Changes but zero runnable Changes under {:?} execution — check depends_on edges",
+                plan_to_activate.id, effective_exec_mode
+            )));
+        }
+
         // Bound initial Change fan-out by `effective_plan_cap` using admitted/active harness count
         // (same exact criterion as `StageAdmissionController` — never double-counting parked attempts!).
         let currently_active_changes = with_store(store, |s| {
@@ -5461,20 +5473,12 @@ impl FactoryEngine {
             Ok(())
         })?;
 
-        let mut first_launched = None;
-        for att in &fanout_attempts {
-            if self
-                .launch_queued_v2_attempt(store, &run.id, &att.id)
-                .await?
-                && first_launched.is_none()
-            {
-                first_launched = with_store(store, |s| {
-                    Ok(s.list_stage_attempts(Some(&run.id))?
-                        .into_iter()
-                        .find(|a| a.id == att.id))
-                })?;
-            }
-        }
+        // P1 #3: Dispatch through canonical FIFO draining so older parked attempts ALWAYS take
+        // precedence over newly materialized Changes (never jumping the queue!).
+        let launched = self
+            .drain_eligible_queued_attempts_for_run(store, &run.id)
+            .await?;
+        let first_launched = launched.into_iter().next();
 
         let next_stage_id = fanout_attempts[0].stage_id.clone();
         Ok(StageAdvanceOutcome {
@@ -5488,6 +5492,156 @@ impl FactoryEngine {
             arch_report: None,
             docs_summary: None,
         })
+    }
+
+    /// Reusable Human-gate artifact resolver (P1 #6 & P1 #7):
+    /// 1. For each declared `review_artifacts` name, resolves the latest artifact produced by any
+    ///    successful (or immediate parent) attempt in `(run_id, change_id)` scope — falling back
+    ///    to Run-level (`change_id: None`) producer stages when a Change-level gate reviews Run specs!
+    /// 2. Whenever `next_stage.allow_plan_edit` OR ANY transition of `next_stage` enters a
+    ///    `StageKind::ChangeLoop`, generates and attaches a pinned `plan-concurrency-report.json`!
+    #[allow(clippy::too_many_arguments)]
+    async fn collect_human_gate_artifact_ids(
+        &self,
+        store: &Mutex<FactoryStore>,
+        project: &Project,
+        run: &Run,
+        workflow: &WorkflowSpecV2,
+        next_stage: &WorkflowStageSpecV2,
+        parent_attempt_id: &str,
+        change_id: Option<&str>,
+        now_ms: i64,
+    ) -> EngineResult<Vec<String>> {
+        let mut gate_artifact_ids: Vec<String> = with_store(store, |s| {
+            let run_attempts = s.list_stage_attempts(Some(&run.id))?;
+            let all_arts = s.list_artifacts()?;
+            let mut ids = Vec::new();
+            if next_stage.review_artifacts.is_empty() {
+                for art in all_arts {
+                    if art.attempt_id == parent_attempt_id {
+                        ids.push(art.id);
+                    }
+                }
+            } else {
+                // Index eligible producer attempts in this Run (immediate parent + Succeeded attempts)
+                let attempt_by_id: std::collections::BTreeMap<&str, &StageAttempt> =
+                    run_attempts.iter().map(|a| (a.id.as_str(), a)).collect();
+                for wanted_name in &next_stage.review_artifacts {
+                    // Prefer same-scope (matching `change_id`), then Run-level (`change_id: None`)
+                    let mut best_same: Option<(&ArtifactRecord, i64, u32)> = None;
+                    let mut best_run: Option<(&ArtifactRecord, i64, u32)> = None;
+                    for art in &all_arts {
+                        if art.name != *wanted_name {
+                            continue;
+                        }
+                        let Some(att) = attempt_by_id.get(art.attempt_id.as_str()) else {
+                            continue;
+                        };
+                        let producer_ok = att.id == parent_attempt_id
+                            || att.status == StageAttemptStatus::Succeeded;
+                        if !producer_ok {
+                            continue;
+                        }
+                        let key = (art.created_at_ms, att.attempt_no);
+                        if att.change_id.as_deref() == change_id {
+                            if best_same.map(|b| key > (b.1, b.2)).unwrap_or(true) {
+                                best_same = Some((art, key.0, key.1));
+                            }
+                        } else if change_id.is_some()
+                            && att.change_id.is_none()
+                            && best_run.map(|b| key > (b.1, b.2)).unwrap_or(true)
+                        {
+                            best_run = Some((art, key.0, key.1));
+                        }
+                    }
+                    if let Some((art, _, _)) = best_same.or(best_run)
+                        && !ids.contains(&art.id)
+                    {
+                        ids.push(art.id.clone());
+                    }
+                }
+            }
+            Ok(ids)
+        })?;
+
+        // P1 #7: Generate pinned `plan-concurrency-report.json` for BOTH editable plan signoff
+        // gates (`allow_plan_edit: true`) AND non-editable gates whose transitions enter a
+        // `StageKind::ChangeLoop` stage!
+        let target_cl_stage = next_stage
+            .transitions
+            .values()
+            .find_map(|tid| {
+                workflow
+                    .stages
+                    .iter()
+                    .find(|s| s.id == *tid && s.kind == StageKind::ChangeLoop)
+            })
+            .or_else(|| {
+                if next_stage.allow_plan_edit {
+                    workflow
+                        .stages
+                        .iter()
+                        .find(|s| s.kind == StageKind::ChangeLoop)
+                } else {
+                    None
+                }
+            });
+
+        if let Some(cl_stage) = target_cl_stage {
+            let maybe_plan_and_repos = with_store(store, |s| {
+                let plan_opt = s
+                    .list_plans(Some(&run.id))?
+                    .into_iter()
+                    .rev()
+                    .find(|p| p.status == PlanStatus::Draft || p.status == PlanStatus::Active);
+                let repos: Vec<Repository> = s
+                    .list_repositories()?
+                    .into_iter()
+                    .filter(|r| r.project_id == project.id)
+                    .collect();
+                Ok((plan_opt, repos))
+            })?;
+            if let (Some(plan_row), proj_repos) = maybe_plan_and_repos {
+                let plan_spec = parse_and_validate_plan_yaml(&plan_row.plan_yaml)?;
+                let topology = load_optional_topology(project)?;
+                let exec_mode = cl_stage
+                    .execution
+                    .unwrap_or(ChangeExecutionMode::Sequential);
+                let report = crate::plan_v2::analyze_plan_concurrency(
+                    &plan_spec,
+                    &proj_repos,
+                    topology.as_ref(),
+                    cl_stage.max_concurrent_changes,
+                    exec_mode,
+                );
+                let bytes = serde_json::to_vec_pretty(&report)?;
+                let art_dir = self
+                    .work_root
+                    .join("stages")
+                    .join(parent_attempt_id)
+                    .join("artifacts");
+                self.transport.ensure_dir(&art_dir).await?;
+                let art_path = art_dir.join("plan-concurrency-report.json");
+                self.transport.write_file_atomic(&art_path, &bytes).await?;
+                let art_id = format!("art-{}", Uuid::new_v4().simple());
+                let art_record = ArtifactRecord {
+                    id: art_id.clone(),
+                    attempt_id: parent_attempt_id.to_string(),
+                    name: "plan-concurrency-report.json".into(),
+                    sha256: factory_memory::sha256_hex(&bytes),
+                    rel_path: "artifacts/plan-concurrency-report.json".into(),
+                    mime_type: "application/json".into(),
+                    created_at_ms: now_ms,
+                };
+                with_store(store, |s| {
+                    s.upsert_artifact(&art_record)?;
+                    Ok(())
+                })?;
+                gate_artifact_ids.push(art_id);
+            }
+        }
+
+        Ok(gate_artifact_ids)
     }
 
     /// Deterministically drain eligible parked `Queued` harness attempts belonging strictly to

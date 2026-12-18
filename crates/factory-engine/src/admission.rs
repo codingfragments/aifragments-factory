@@ -101,6 +101,40 @@ impl StageAdmissionController {
             (None, None, false)
         };
 
+        // P1 #3: When a Node cap is configured, compute which active Plans on `node_id` are
+        // already at their own `plan_cap` so SQL Node-FIFO precedence never lets a Plan-capped
+        // Run starve a genuinely runnable Run, while strictly preventing newer Runs from jumping
+        // ahead of older runnable Runs on the same Node!
+        let mut blocked_plan_ids = Vec::new();
+        if node_cap.is_some() {
+            let all_runs = s.list_runs()?;
+            let all_plans = s.list_plans(None)?;
+            for p in all_plans
+                .into_iter()
+                .filter(|p| p.status == PlanStatus::Active)
+            {
+                if let Some(r) = all_runs.iter().find(|r| r.id == p.run_id)
+                    && let Ok(wf) = parse_and_validate_workflow_v2(&r.workflow_yaml)
+                    && let Some(cl) = wf.stages.iter().find(|st| st.kind == StageKind::ChangeLoop)
+                {
+                    let ov_cap =
+                        extract_plan_delivery_override(&p).and_then(|ov| ov.max_concurrent_changes);
+                    if let Some(ecap) =
+                        effective_max_concurrent_changes(cl.max_concurrent_changes, ov_cap)
+                    {
+                        let active = s.count_active_changes_in_plan(
+                            &p.id,
+                            cl.count_external_waits_toward_cap,
+                            None,
+                        )?;
+                        if active >= ecap as usize {
+                            blocked_plan_ids.push(p.id);
+                        }
+                    }
+                }
+            }
+        }
+
         let outcome = s.try_admit_harness_attempt_atomic(
             run_id,
             attempt_id,
@@ -110,6 +144,7 @@ impl StageAdmissionController {
             attempt.change_id.as_deref(),
             plan_cap,
             count_external_waits,
+            &blocked_plan_ids,
             now_ms,
         )?;
 

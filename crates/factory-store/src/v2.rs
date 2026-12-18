@@ -1365,13 +1365,15 @@ impl FactoryStore {
     }
 
     /// Atomically consume a completed parent attempt AND open a `StageKind::Wait` attempt +
-    /// `ExternalWait` row in ONE `BEGIN IMMEDIATE` transaction (P0 #4).
+    /// `ExternalWait` row (plus optional durable `control/pending_action/schedule_loop` intent
+    /// when entering Wait frees a Change concurrency slot — P0 #4 & P1 #4).
     pub fn transition_completed_attempt_to_external_wait_atomic(
         &self,
         run_id: &str,
         parent_attempt_id: &str,
         next_attempt: &StageAttempt,
         wait: &ExternalWait,
+        record_schedule_loop_intent: bool,
         now_ms: i64,
     ) -> StoreResult<()> {
         self.with_write_tx(|tx| {
@@ -1395,6 +1397,20 @@ impl FactoryStore {
                     "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
                     params![agg_s, now_ms, run_id],
                 )?;
+                if record_schedule_loop_intent {
+                    let payload = serde_json::json!({ "kind": "schedule_loop" }).to_string();
+                    self.upsert_task_memory_entry(&TaskMemoryEntry {
+                        id: format!("tm-sched-{}", run_id),
+                        run_id: run_id.to_string(),
+                        change_id: None,
+                        scope_kind: TaskMemoryScopeKind::Initiative,
+                        mem_key: "control/pending_action/schedule_loop".into(),
+                        revision: 1,
+                        content_sha256: format!("{:064x}", now_ms as u64),
+                        content: payload,
+                        updated_at_ms: now_ms,
+                    })?;
+                }
             } else {
                 let run_s = encode_enum(&RunStatus::WaitingForExternal)?;
                 tx.execute(
@@ -1869,6 +1885,23 @@ impl FactoryStore {
                 }
                 if let Some(nw) = next_wait {
                     self.upsert_external_wait(nw)?;
+                    // P1 #4: When a Change-scoped Human stage transitions into a zero-token Wait
+                    // stage, atomically persist a durable `schedule_loop` control intent so
+                    // replenishment is 100% crash-safe across BOTH Harness->Wait and Human->Wait!
+                    if next_att.change_id.is_some() {
+                        let payload = serde_json::json!({ "kind": "schedule_loop" }).to_string();
+                        self.upsert_task_memory_entry(&TaskMemoryEntry {
+                            id: format!("tm-sched-{}", run_id),
+                            run_id: run_id.to_string(),
+                            change_id: None,
+                            scope_kind: TaskMemoryScopeKind::Initiative,
+                            mem_key: "control/pending_action/schedule_loop".into(),
+                            revision: 1,
+                            content_sha256: format!("{:064x}", now_ms as u64),
+                            content: payload,
+                            updated_at_ms: now_ms,
+                        })?;
+                    }
                 }
                 let next_rs = match next_att.stage_kind {
                     StageKind::Human => RunStatus::WaitingForHuman,
