@@ -5,6 +5,7 @@ pub mod ids;
 pub mod memory;
 pub mod persona;
 pub mod plan;
+pub mod portability;
 pub mod workflow;
 pub mod workspace;
 
@@ -18,6 +19,7 @@ pub use ids::*;
 pub use memory::*;
 pub use persona::*;
 pub use plan::*;
+pub use portability::*;
 pub use workflow::*;
 pub use workspace::*;
 
@@ -570,6 +572,10 @@ mod tests {
         PromoteFeedbackResponse::export_all_to(&out_dir).expect("export PromoteFeedbackResponse");
         ExternalRequirementRef::export_all_to(&out_dir).expect("export ExternalRequirementRef");
         RequirementPriority::export_all_to(&out_dir).expect("export RequirementPriority");
+        NodeProjectRoot::export_all_to(&out_dir).expect("export NodeProjectRoot");
+        NodeRepoOverride::export_all_to(&out_dir).expect("export NodeRepoOverride");
+        ExportBundleV1::export_all_to(&out_dir).expect("export ExportBundleV1");
+        ImportReport::export_all_to(&out_dir).expect("export ImportReport");
         ArtifactContentResponse::export_all_to(&out_dir).expect("export ArtifactContentResponse");
         MemoryProposalDecisionResponse::export_all_to(&out_dir)
             .expect("export MemoryProposalDecisionResponse");
@@ -610,6 +616,10 @@ mod tests {
             "DaemonSseEvent",
             "DeletePersonaResponse",
             "DeliveryConfig",
+            "ExportBundleData",
+            "ExportBundleScope",
+            "ExportBundleV1",
+            "ExportTelemetryEvent",
             "ExternalEvent",
             "ExternalEventLedgerEntry",
             "ExternalRequirementRef",
@@ -634,6 +644,9 @@ mod tests {
             "HarnessEvent",
             "HarnessTier",
             "HealthResponse",
+            "ImportEntityCounts",
+            "ImportMode",
+            "ImportReport",
             "ImportRequirementsRequest",
             "ImportRequirementsResponse",
             "LaunchStageRequest",
@@ -663,6 +676,8 @@ mod tests {
             "Node",
             "NodeHealth",
             "NodeId",
+            "NodeProjectRoot",
+            "NodeRepoOverride",
             "NodeStatus",
             "Plan",
             "PlanInvalidationPolicy",

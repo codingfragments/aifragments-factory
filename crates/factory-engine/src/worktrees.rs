@@ -2,7 +2,10 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use factory_domain::{RepoWorktree, Repository, RequirementWorkspace, WorkspaceError};
+use factory_domain::{
+    Node, NodeProjectRoot, NodeRepoOverride, Project, RepoWorktree, Repository,
+    RequirementWorkspace, WorkspaceError,
+};
 use factory_memory::{ChangedFileContent, TopologyConfig};
 use factory_transport::NodeTransport;
 use serde::{Deserialize, Serialize};
@@ -180,6 +183,40 @@ impl WorktreeManager {
         self.cleanup_workspace(transport, workspace, repos).await
     }
 
+    /// Clean up isolated git worktrees using unified 5-tier `NodeRepoResolver` resolution on `node`
+    /// so teardown/pruning targets the exact resolved `git_dir` (including managed bare mirrors — RFC-006 §3.3).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn cleanup_workspace_on_node(
+        &self,
+        transport: &dyn NodeTransport,
+        node: &Node,
+        project: &Project,
+        workspace: &RequirementWorkspace,
+        repos: &[Repository],
+        node_project_roots: &[NodeProjectRoot],
+        node_repo_overrides: &[NodeRepoOverride],
+        workspace_materialized: bool,
+    ) -> EngineResult<()> {
+        if !workspace_materialized {
+            return Ok(());
+        }
+        let mut resolved_repos = Vec::with_capacity(repos.len());
+        for repo in repos {
+            let resolved = crate::repo_resolver::NodeRepoResolver::resolve(
+                node,
+                project,
+                repo,
+                node_project_roots,
+                node_repo_overrides,
+            )?;
+            let mut eff = repo.clone();
+            eff.local_path = resolved.git_dir;
+            resolved_repos.push(eff);
+        }
+        self.cleanup_workspace(transport, workspace, &resolved_repos)
+            .await
+    }
+
     /// Create (or idempotently reuse) isolated per-repo git worktrees under:
     /// `<work_root>/worktrees/<project_slug>/<req_id>/repos/<repo_slug>/`
     /// on branch `factory/<req_slug>` off each repo's `default_branch`.
@@ -187,6 +224,60 @@ impl WorktreeManager {
     /// - Validates ALL repositories (slugs, refs, uniqueness) BEFORE mutating any repo (P1 #4).
     /// - Routes every subsequent error (git, transport, workspace validation, manifest write)
     ///   through rollback, removing newly created worktrees and surfacing cleanup errors.
+    ///
+    /// Prepare isolated git worktrees using unified 5-tier `NodeRepoResolver` resolution on `node`
+    /// (initializing & refreshing managed bare mirrors with explicit refspec when Tier 4 triggers — RFC-006 §3.3).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_workspace_on_node(
+        &self,
+        transport: &dyn NodeTransport,
+        node: &Node,
+        project: &Project,
+        req_id: &str,
+        req_slug: &str,
+        repos: &[Repository],
+        node_project_roots: &[NodeProjectRoot],
+        node_repo_overrides: &[NodeRepoOverride],
+        topology: Option<&TopologyConfig>,
+        base_ref_overrides: &std::collections::BTreeMap<String, String>,
+    ) -> EngineResult<(RequirementWorkspace, Vec<(String, PathBuf)>)> {
+        let mut resolved_repos = Vec::with_capacity(repos.len());
+        let mut effective_overrides = base_ref_overrides.clone();
+        for repo in repos {
+            let resolved = crate::repo_resolver::NodeRepoResolver::resolve(
+                node,
+                project,
+                repo,
+                node_project_roots,
+                node_repo_overrides,
+            )?;
+            let required_sha = base_ref_overrides.get(&repo.id).map(String::as_str);
+            crate::repo_resolver::NodeRepoResolver::ensure_mirror_ready(
+                transport,
+                &resolved,
+                required_sha,
+            )
+            .await?;
+            // For managed mirrors without an explicit stacked parent SHA override, branch off `refs/remotes/origin/<default_branch>`.
+            effective_overrides
+                .entry(repo.id.clone())
+                .or_insert_with(|| resolved.base_ref.clone());
+            let mut eff_repo = repo.clone();
+            eff_repo.local_path = resolved.git_dir;
+            resolved_repos.push(eff_repo);
+        }
+        self.prepare_workspace_with_base_overrides_tracked(
+            transport,
+            &project.slug,
+            req_id,
+            req_slug,
+            &resolved_repos,
+            topology,
+            &effective_overrides,
+        )
+        .await
+    }
+
     pub async fn prepare_workspace(
         &self,
         transport: &dyn NodeTransport,

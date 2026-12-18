@@ -177,6 +177,7 @@ fn failed_bind_does_not_mutate_existing_queued_launch_intent_in_live_db() {
                 mux_kind: MuxKind::Rex,
                 ssh_host: None,
                 work_root: tmp.to_string_lossy().into_owned(),
+                projects_root: None,
                 health: NodeHealth {
                     status: NodeStatus::Online,
                     message: None,
@@ -202,6 +203,8 @@ fn failed_bind_does_not_mutate_existing_queued_launch_intent_in_live_db() {
             id: "r1".into(),
             project_id: "p1".into(),
             slug: "r1".into(),
+            git_url: None,
+            rel_path: None,
             local_path: "/tmp/r1".into(),
             default_branch: "main".into(),
             arch_role: "workspace".into(),

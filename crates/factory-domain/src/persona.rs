@@ -107,6 +107,287 @@ pub struct ResolvedPersona {
     pub mcp_allowlist: McpAllowlist,
 }
 
+/// Pure safe identifier validator (`[A-Za-z0-9_-]{1,128}`) shared across domain, store, daemon, and CLI.
+pub fn validate_safe_domain_id(id: &str, field: &str) -> Result<(), String> {
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!(
+            "invalid {field} `{id}`: must match [A-Za-z0-9_-]{{1,128}}"
+        ));
+    }
+    Ok(())
+}
+
+/// Pure HTTP(S) URL validator (rejects embedded credentials/userinfo, query/fragment tokens, whitespace, and control chars).
+pub fn is_valid_credential_free_http_url(raw: &str) -> bool {
+    if raw.len() > 400 || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let rest = if let Some(r) = raw.strip_prefix("https://") {
+        r
+    } else if let Some(r) = raw.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    // P0 #4: Forbid query strings and fragments so secret tokens like `?token=...` can never pass into bundles!
+    if rest.contains('?') || rest.contains('#') {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let port_opt = if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some(end) = bracketed.find(']') else {
+            return false;
+        };
+        let ipv6_host = &bracketed[..end];
+        if ipv6_host.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        let after = &bracketed[end + 1..];
+        if after.is_empty() {
+            None
+        } else if let Some(p) = after.strip_prefix(':') {
+            Some(p)
+        } else {
+            return false;
+        }
+    } else {
+        let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
+            (h, Some(p))
+        } else {
+            (authority, None)
+        };
+        if host.is_empty()
+            || host.contains(':')
+            || !host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+            || host.starts_with('.')
+            || host.ends_with('.')
+            || host.contains("..")
+            || host
+                .split('.')
+                .any(|label| label.is_empty() || label.starts_with('-') || label.ends_with('-'))
+        {
+            return false;
+        }
+        port
+    };
+    if let Some(p) = port_opt
+        && (p.is_empty()
+            || !p.bytes().all(|b| b.is_ascii_digit())
+            || p.parse::<u16>().ok().filter(|&n| n > 0).is_none())
+    {
+        return false;
+    }
+    true
+}
+
+/// Canonical pure persona validation & normalization shared across HTTP CRUD, YAML loaders,
+/// and `factory import` (RFC-006 §4.3 — zero I/O).
+pub fn validate_and_normalize_persona_domain(
+    mut persona: ResolvedPersona,
+    allow_redacted_placeholders: bool,
+) -> Result<ResolvedPersona, String> {
+    persona.id = persona.id.trim().to_string();
+    validate_safe_domain_id(&persona.id, "persona.id")?;
+
+    persona.name = persona.name.trim().to_string();
+    if persona.name.is_empty() || persona.name.len() > 120 {
+        return Err("persona.name must be 1..=120 non-empty characters".into());
+    }
+
+    persona.role = persona.role.trim().to_string();
+    if persona.role.is_empty() || persona.role.len() > 400 {
+        return Err("persona.role must be 1..=400 non-empty characters".into());
+    }
+
+    persona.system_instructions = persona.system_instructions.trim().to_string();
+    if persona.system_instructions.len() > 16_000 {
+        return Err("persona.system_instructions exceeds 16000 characters".into());
+    }
+
+    if persona.models.is_empty() {
+        return Err("persona.models must include at least one primary model".into());
+    }
+    for (idx, model) in persona.models.iter_mut().enumerate() {
+        model.provider = model.provider.trim().to_string();
+        model.id = model.id.trim().to_string();
+        if model.provider.is_empty()
+            || model.provider.len() > 80
+            || model
+                .provider
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || c == '/')
+        {
+            return Err(format!(
+                "persona.models[{idx}].provider must be a non-empty identifier without whitespace or `/`"
+            ));
+        }
+        if model.id.is_empty()
+            || model.id.len() > 120
+            || model
+                .id
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(format!(
+                "persona.models[{idx}].id must be a non-empty identifier without whitespace"
+            ));
+        }
+    }
+
+    if persona.max_transient_errors_before_failover == 0
+        || persona.max_transient_errors_before_failover > 20
+    {
+        return Err("persona.max_transient_errors_before_failover must be between 1 and 20".into());
+    }
+
+    if let Some(cap) = persona.stage_budget_cap_usd
+        && (!cap.is_finite() || cap < 0.0)
+    {
+        return Err("persona.stage_budget_cap_usd must be a finite non-negative number".into());
+    }
+
+    let validate_token_list = |items: &mut Vec<String>,
+                               field: &str,
+                               forbid_paths: bool|
+     -> Result<(), String> {
+        let mut normalized = Vec::with_capacity(items.len());
+        for raw in items.iter() {
+            let v = raw.trim();
+            if v.is_empty() || v.len() > 120 || v.chars().any(|c| c.is_control()) {
+                return Err(format!(
+                    "{field} entries must be 1..=120 non-control characters"
+                ));
+            }
+            if allow_redacted_placeholders
+                && v == crate::portability::REDACTED_LOCAL_PATH_PLACEHOLDER
+            {
+                if !normalized.iter().any(|existing| existing == v) {
+                    normalized.push(v.to_string());
+                }
+                continue;
+            }
+            if forbid_paths
+                && (v == "."
+                    || v.contains('/')
+                    || v.contains('\\')
+                    || v.contains("..")
+                    || v.contains(','))
+            {
+                return Err(format!(
+                    "{field} entry `{v}` must not be `.` or contain `,`, path separators, or `..`"
+                ));
+            }
+            if !normalized.iter().any(|existing| existing == v) {
+                normalized.push(v.to_string());
+            }
+        }
+        *items = normalized;
+        Ok(())
+    };
+
+    validate_token_list(&mut persona.skills, "persona.skills", true)?;
+    validate_token_list(&mut persona.extensions, "persona.extensions", true)?;
+    let mut seen_servers = std::collections::BTreeSet::new();
+    for (idx, srv) in persona.mcp_allowlist.servers.iter_mut().enumerate() {
+        srv.name = srv.name.trim().to_string();
+        if srv.name.is_empty()
+            || srv.name.len() > 80
+            || srv
+                .name
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(format!(
+                "persona.mcp_allowlist.servers[{idx}].name must be a non-empty identifier without whitespace"
+            ));
+        }
+        if !seen_servers.insert(srv.name.clone()) {
+            return Err(format!(
+                "duplicate MCP server name `{}` in persona.mcp_allowlist.servers",
+                srv.name
+            ));
+        }
+        srv.command = srv
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        srv.url = srv
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        match (&srv.command, &srv.url) {
+            (None, None) => {
+                return Err(format!(
+                    "MCP server `{}` must specify either `command` or `url`",
+                    srv.name
+                ));
+            }
+            (Some(_), Some(_)) => {
+                return Err(format!(
+                    "MCP server `{}` cannot specify both `command` and `url`",
+                    srv.name
+                ));
+            }
+            (Some(cmd), None) => {
+                if cmd.len() > 240 || cmd.chars().any(|c| c.is_control()) {
+                    return Err(format!("MCP server `{}` command is invalid", srv.name));
+                }
+            }
+            (None, Some(url)) => {
+                if !is_valid_credential_free_http_url(url) {
+                    return Err(format!(
+                        "MCP server `{}` url must be a valid credential-free http:// or https:// URL",
+                        srv.name
+                    ));
+                }
+                if !srv.args.is_empty() {
+                    return Err(format!(
+                        "MCP server `{}` cannot include command `args` when using `url` transport",
+                        srv.name
+                    ));
+                }
+            }
+        }
+        for arg in &mut srv.args {
+            if arg.len() > 400 || arg.chars().any(|c| c.is_control()) {
+                return Err(format!("MCP server `{}` contains an invalid arg", srv.name));
+            }
+        }
+        validate_token_list(
+            &mut srv.env_passthrough,
+            &format!("persona.mcp_allowlist.servers[{idx}].env_passthrough"),
+            false,
+        )?;
+        for env_name in &srv.env_passthrough {
+            if !env_name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return Err(format!(
+                    "MCP server `{}` env_passthrough `{env_name}` must be an env var name (ASCII alphanumeric/_)",
+                    srv.name
+                ));
+            }
+        }
+    }
+
+    Ok(persona)
+}
+
 impl ResolvedPersona {
     pub fn primary_model(&self) -> Option<&ModelSpec> {
         self.models.first()

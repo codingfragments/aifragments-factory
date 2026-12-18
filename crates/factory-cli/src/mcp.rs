@@ -520,6 +520,8 @@ mod tests {
                     id: "repo-api".into(),
                     project_id: "proj-atlas".into(),
                     slug: "api".into(),
+                    git_url: None,
+                    rel_path: None,
                     local_path: dir.join("api").to_string_lossy().into_owned(),
                     default_branch: "main".into(),
                     arch_role: "api".into(),

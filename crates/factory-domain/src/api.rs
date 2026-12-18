@@ -170,6 +170,11 @@ pub struct UpdateFeedbackStatusResponse {
 #[ts(export)]
 pub struct CreateRepositoryInput {
     pub slug: String,
+    #[serde(default)]
+    pub git_url: Option<String>,
+    #[serde(default)]
+    pub rel_path: Option<String>,
+    #[serde(default)]
     pub local_path: String,
     pub default_branch: String,
     #[serde(default)]

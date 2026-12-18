@@ -409,6 +409,8 @@ async fn post_launch_stage(
         id: repo_id.clone(),
         project_id: project_id.clone(),
         slug: repo_slug,
+        git_url: None,
+        rel_path: None,
         local_path: req.repo_path.clone(),
         default_branch: "main".into(),
         arch_role: "workspace".into(),
@@ -951,7 +953,29 @@ async fn post_create_project(
                 repo.slug
             )));
         }
-        if !StdPath::new(&repo.local_path).is_absolute() {
+        let has_git_url = repo
+            .git_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty());
+        if let Some(ref url) = repo.git_url
+            && !url.trim().is_empty()
+        {
+            validate_credential_free_git_url(url)
+                .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+        }
+        if let Some(ref rel) = repo.rel_path
+            && !rel.trim().is_empty()
+        {
+            validate_portable_rel_path(rel).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+        }
+        if repo.local_path.trim().is_empty() {
+            if !has_git_url && repo.rel_path.as_deref().is_none_or(|r| r.trim().is_empty()) {
+                return Err(ApiError::BadRequest(format!(
+                    "repository `{}` must specify an absolute `local_path`, a portable `rel_path`, or a credential-free `git_url`",
+                    repo.slug
+                )));
+            }
+        } else if !StdPath::new(&repo.local_path).is_absolute() {
             return Err(ApiError::BadRequest(format!(
                 "repository `{}` local_path must be an absolute path",
                 repo.slug
@@ -1006,6 +1030,18 @@ async fn post_create_project(
             id: format!("repo-{}", Uuid::new_v4().simple()),
             project_id: project_id.clone(),
             slug: repo.slug,
+            git_url: repo
+                .git_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            rel_path: repo
+                .rel_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
             local_path: repo.local_path,
             default_branch: repo.default_branch,
             arch_role: if repo.arch_role.trim().is_empty() {
@@ -1042,9 +1078,9 @@ async fn post_create_project(
             })?;
 
     // P1 #12: Validate & scan opt-in `in_repo_memory_paths` strictly from each repository's
-    // configured `default_branch` Git tree BEFORE committing!
+    // configured `default_branch` Git tree BEFORE committing (skip URL-only repos without local checkout)!
     for repo in &repositories {
-        if repo.in_repo_memory_paths.is_empty() {
+        if repo.in_repo_memory_paths.is_empty() || repo.local_path.trim().is_empty() {
             continue;
         }
         let repo_docs = factory_memory::scan_in_repo_memory_paths_at_default_branch(

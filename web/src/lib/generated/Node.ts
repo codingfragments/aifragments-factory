@@ -4,4 +4,8 @@ import type { NodeHealth } from "./NodeHealth";
 import type { NodeId } from "./NodeId";
 import type { TransportKind } from "./TransportKind";
 
-export type Node = { id: NodeId, label: string, transport_kind: TransportKind, mux_kind: MuxKind, ssh_host: string | null, work_root: string, health: NodeHealth, };
+export type Node = { id: NodeId, label: string, transport_kind: TransportKind, mux_kind: MuxKind, ssh_host: string | null, work_root: string, 
+/**
+ * Optional default root directory containing Project checkouts on this Node (RFC-006 §3.2).
+ */
+projects_root: string | null, health: NodeHealth, };

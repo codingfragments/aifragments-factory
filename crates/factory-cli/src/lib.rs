@@ -131,6 +131,10 @@ pub enum TopCommand {
     },
     /// Run the coordinator-local stdio MCP server for safe Requirement intake & read-only status.
     Mcp,
+    /// Export SQLite state as a private online backup (`--format sqlite`) or sanitized bundle (`--format bundle`).
+    Export(ExportArgs),
+    /// Preview (`--dry-run`) or import a sanitized portable bundle into the local SQLite store.
+    Import(ImportArgs),
     /// Generate shell completions (`fish`, `zsh`, `bash`).
     Completions(CompletionsArgs),
     /// Print CLI binary version and connected daemon version.
@@ -772,6 +776,82 @@ pub enum FeedbackCommand {
     },
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliExportFormat {
+    Sqlite,
+    Bundle,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliImportMode {
+    Merge,
+    SkipExisting,
+    ReplaceProject,
+}
+
+impl From<CliImportMode> for ImportMode {
+    fn from(m: CliImportMode) -> Self {
+        match m {
+            CliImportMode::Merge => ImportMode::Merge,
+            CliImportMode::SkipExisting => ImportMode::SkipExisting,
+            CliImportMode::ReplaceProject => ImportMode::ReplaceProject,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ExportArgs {
+    /// Export format: `sqlite` (private online backup) or `bundle` (sanitized JSON/YAML).
+    #[arg(long, value_enum, default_value_t = CliExportFormat::Bundle)]
+    pub format: CliExportFormat,
+
+    /// Output file path (required for `--format sqlite`; prints to stdout if omitted for `bundle`).
+    #[arg(short = 'o', long)]
+    pub output: Option<PathBuf>,
+
+    /// Optional Project slug(s) or ID(s) to include (repeatable; all projects if omitted).
+    #[arg(long = "project")]
+    pub projects: Vec<String>,
+
+    /// Comma-separated or repeatable entities (`projects,repositories,nodes,personas,mcp,requirements,runs`).
+    #[arg(long = "entities")]
+    pub entities: Vec<String>,
+
+    /// Include full foreign-key closure automatically (default: true).
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub with_deps: bool,
+
+    /// Include historical Runs, Plans, Changes, StageAttempts, Artifacts, Gates, and Task Memory.
+    #[arg(long, default_value_t = false)]
+    pub include_runs: bool,
+
+    /// Include telemetry metadata flag in bundle scope.
+    #[arg(long, default_value_t = false)]
+    pub include_telemetry: bool,
+
+    /// Redact machine-local filesystem paths across projects, repos, nodes, workspaces, and personas.
+    #[arg(long, default_value_t = false)]
+    pub redact_paths: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ImportArgs {
+    /// Bundle JSON or YAML file path (`-` for stdin).
+    pub file: String,
+
+    /// Preview add/update/skip counts and redaction warnings without mutating SQLite.
+    #[arg(long, default_value_t = false)]
+    pub dry_run: bool,
+
+    /// Conflict resolution mode (`merge`, `skip-existing`, or `replace-project`).
+    #[arg(long, value_enum, default_value_t = CliImportMode::Merge)]
+    pub mode: CliImportMode,
+
+    /// Remap imported Node IDs (`old=new`, repeatable).
+    #[arg(long = "remap-node")]
+    pub remap_nodes: Vec<String>,
+}
+
 #[derive(Debug, Clone, Args)]
 pub struct CompletionsArgs {
     /// Target shell (`fish`, `zsh`, `bash`).
@@ -828,7 +908,8 @@ pub fn build_project_add_request(args: &ProjectAddArgs) -> CliResult<CreateProje
     let mut seen_slugs = BTreeSet::new();
     let mut first_dir_name = String::from("project");
 
-    for (idx, raw_path) in args.paths.iter().enumerate() {
+    let mut git_roots: Vec<PathBuf> = Vec::with_capacity(args.paths.len());
+    for raw_path in &args.paths {
         let canonical = std::fs::canonicalize(raw_path).map_err(|e| {
             CliError::Message(format!(
                 "repository path `{}` is not accessible: {e}",
@@ -849,6 +930,34 @@ pub fn build_project_add_request(args: &ProjectAddArgs) -> CliResult<CreateProje
                 "duplicate repository path `{canonical_str}`"
             )));
         }
+        git_roots.push(git_root);
+    }
+
+    // P2 #15: Compute longest common ancestor directory for multi-repo projects so nested
+    // subdirectories (`services/api`, `clients/web`) preserve their relative structure!
+    let common_root: Option<PathBuf> = if git_roots.len() > 1 {
+        let mut common = git_roots[0]
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        for root in &git_roots[1..] {
+            while !common.as_os_str().is_empty() && !root.starts_with(&common) {
+                if !common.pop() {
+                    break;
+                }
+            }
+        }
+        if common.components().count() > 1 {
+            Some(common)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    for (idx, git_root) in git_roots.iter().enumerate() {
+        let canonical_str = git_root.to_string_lossy().into_owned();
         let dir_name = git_root
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
@@ -875,7 +984,7 @@ pub fn build_project_add_request(args: &ProjectAddArgs) -> CliResult<CreateProje
             }
             b.to_string()
         } else {
-            detect_git_default_branch(&git_root).ok_or_else(|| {
+            detect_git_default_branch(git_root).ok_or_else(|| {
                 CliError::Message(format!(
                     "could not determine default branch for `{}`; pass --default-branch <name>",
                     git_root.display()
@@ -891,8 +1000,38 @@ pub fn build_project_add_request(args: &ProjectAddArgs) -> CliResult<CreateProje
             vec![]
         };
 
+        // RFC-006 §3.4: Auto-infer credential-free `git_url` from `origin` (never printing raw URL on rejection!).
+        let git_url = Command::new("git")
+            .args(["-C", &canonical_str, "remote", "get-url", "origin"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                let raw = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                if raw.is_empty() {
+                    return None;
+                }
+                match validate_credential_free_git_url(&raw) {
+                    Ok(()) => Some(raw),
+                    Err(err) => {
+                        eprintln!(
+                            "warning: ignoring `origin` remote for `{repo_slug}` ({err}); configure a credential-free git_url manually"
+                        );
+                        None
+                    }
+                }
+            });
+        let raw_rel = common_root
+            .as_ref()
+            .and_then(|cr| git_root.strip_prefix(cr).ok())
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or(dir_name);
+        let rel_path = validate_portable_rel_path(&raw_rel).ok().map(|()| raw_rel);
+
         repos.push(CreateRepositoryInput {
             slug: repo_slug,
+            git_url,
+            rel_path,
             local_path: canonical_str,
             default_branch,
             arch_role: args.arch_role.clone(),
@@ -1331,17 +1470,61 @@ pub async fn collect_doctor_report_with_config_dir(
 
     match FactoryClient::new(url) {
         Ok(client) => match client.health().await {
-            Ok(h) => checks.push(DoctorCheck {
-                name: "daemon".into(),
-                ok: h.ok,
-                required: false,
-                detail: format!(
-                    "reachable at {} (v{}, mode={})",
-                    client.base_url_str(),
-                    h.version,
-                    if h.demo_mode { "demo" } else { "live" }
-                ),
-            }),
+            Ok(h) => {
+                checks.push(DoctorCheck {
+                    name: "daemon".into(),
+                    ok: h.ok,
+                    required: false,
+                    detail: format!(
+                        "reachable at {} (v{}, mode={})",
+                        client.base_url_str(),
+                        h.version,
+                        if h.demo_mode { "demo" } else { "live" }
+                    ),
+                });
+                // RFC-006 §3.4 (P1 #7): Advisory origin-consistency check for local checkouts with `git_url`.
+                if !h.demo_mode
+                    && let Ok(snap) = client.state().await
+                {
+                    let mut mismatches = Vec::new();
+                    for repo in &snap.repositories {
+                        let Some(ref expected_url) = repo.git_url else {
+                            continue;
+                        };
+                        if repo.local_path.trim().is_empty()
+                            || !Path::new(&repo.local_path).is_dir()
+                        {
+                            continue;
+                        }
+                        if let Ok(out) = Command::new("git")
+                            .args(["-C", &repo.local_path, "remote", "get-url", "origin"])
+                            .output()
+                            && out.status.success()
+                        {
+                            let actual = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                            if validate_credential_free_git_url(&actual).is_ok()
+                                && factory_engine::normalize_git_remote_for_compare(&actual)
+                                    != factory_engine::normalize_git_remote_for_compare(
+                                        expected_url,
+                                    )
+                            {
+                                mismatches.push(format!(
+                                    "repo `{}` origin differs from configured git_url",
+                                    repo.slug
+                                ));
+                            }
+                        }
+                    }
+                    if !mismatches.is_empty() {
+                        checks.push(DoctorCheck {
+                            name: "repo_remotes".into(),
+                            ok: false,
+                            required: false,
+                            detail: mismatches.join("; "),
+                        });
+                    }
+                }
+            }
             Err(err) => checks.push(DoctorCheck {
                 name: "daemon".into(),
                 ok: false,
@@ -2825,6 +3008,224 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
         }
         TopCommand::Mcp => {
             mcp::run_stdio_mcp_server(&url).await?;
+            Ok(0)
+        }
+        TopCommand::Export(args) => {
+            let data_root = lifecycle::resolve_data_root(global_config_dir.as_deref());
+            let db_path = if is_initialized_config_dir(&data_root) {
+                factory_daemon::config_dir::load_manifest(&data_root)
+                    .and_then(|m| m.resolved_db_path(&data_root))
+                    .map_err(CliError::Message)?
+            } else {
+                data_root.join(factory_daemon::config_dir::DEFAULT_DB_FILENAME)
+            };
+            let auth_db_path = data_root.join(factory_store::auth::AUTH_DB_FILENAME);
+            // P0 #4: Enforce strict `state.db` vs `auth.db` separation BEFORE opening source DB!
+            factory_daemon::cli::ensure_distinct_state_and_auth_paths(&db_path, &auth_db_path)
+                .map_err(CliError::Message)?;
+            if let Some(ref dest) = args.output {
+                // P0 #3: Guard BOTH configured AND canonicalized database paths + their `-wal`/`-shm` sidecars
+                // so symlinked `state.db -> /data/actual.db` protects `/data/actual.db-wal` too!
+                let mut protected_bases = vec![db_path.clone(), auth_db_path.clone()];
+                for raw in [&db_path, &auth_db_path] {
+                    if let Ok(canon) = std::fs::canonicalize(raw)
+                        && !protected_bases.contains(&canon)
+                    {
+                        protected_bases.push(canon);
+                    }
+                }
+                for protected in &protected_bases {
+                    for suffix in ["", "-wal", "-shm"] {
+                        let mut os = protected.as_os_str().to_os_string();
+                        os.push(suffix);
+                        let p = PathBuf::from(os);
+                        factory_daemon::cli::ensure_distinct_state_and_auth_paths(dest, &p)
+                            .map_err(|_| {
+                                CliError::Message(format!(
+                                    "export output `{}` must not alias live database or sidecar `{}`",
+                                    dest.display(),
+                                    p.display()
+                                ))
+                            })?;
+                    }
+                }
+            }
+            if !db_path.is_file() {
+                return Err(Box::new(CliError::Message(format!(
+                    "SQLite store not found at {}",
+                    db_path.display()
+                ))));
+            }
+            let store = factory_store::FactoryStore::open(&db_path).map_err(|e| {
+                CliError::Message(format!("failed to open {}: {e}", db_path.display()))
+            })?;
+            match args.format {
+                CliExportFormat::Sqlite => {
+                    let Some(dest) = args.output else {
+                        return Err(Box::new(CliError::Message(
+                            "`--output <file>` is required for `--format sqlite`".into(),
+                        )));
+                    };
+                    store
+                        .export_sqlite_online_backup(&dest)
+                        .map_err(|e| CliError::Message(e.to_string()))?;
+                    if json {
+                        print_json(&serde_json::json!({
+                            "ok": true,
+                            "format": "sqlite",
+                            "output": dest.display().to_string(),
+                        }))?;
+                    } else {
+                        println!(
+                            "Exported private SQLite online backup to {}",
+                            dest.display()
+                        );
+                    }
+                }
+                CliExportFormat::Bundle => {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    let bundle = store
+                        .export_bundle(&factory_store::portability::ExportBundleOptions {
+                            projects: args.projects,
+                            entities: args.entities,
+                            with_deps: args.with_deps,
+                            include_runs: args.include_runs,
+                            include_telemetry: args.include_telemetry,
+                            redact_paths: args.redact_paths,
+                            factory_version: env!("CARGO_PKG_VERSION").to_string(),
+                            now_ms,
+                        })
+                        .map_err(|e| CliError::Message(e.to_string()))?;
+                    let encoded = serde_json::to_string_pretty(&bundle)
+                        .map_err(|e| CliError::Message(e.to_string()))?;
+                    if let Some(dest) = args.output {
+                        factory_daemon::config_dir::write_file_atomic(&dest, encoded.as_bytes())
+                            .map_err(CliError::Message)?;
+                        if json {
+                            print_json(&serde_json::json!({
+                                "ok": true,
+                                "format": "bundle",
+                                "output": dest.display().to_string(),
+                                "warnings": bundle.warnings,
+                            }))?;
+                        } else {
+                            println!(
+                                "Exported portable bundle to {} ({} project(s), {} repo(s), {} persona(s), {} requirement(s), {} run(s))",
+                                dest.display(),
+                                bundle.data.projects.len(),
+                                bundle.data.repositories.len(),
+                                bundle.data.personas.len(),
+                                bundle.data.requirements.len(),
+                                bundle.data.runs.len()
+                            );
+                        }
+                    } else {
+                        println!("{encoded}");
+                    }
+                }
+            }
+            Ok(0)
+        }
+        TopCommand::Import(args) => {
+            let raw = if args.file == "-" {
+                let mut buf = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
+                    .map_err(|e| CliError::Message(format!("stdin read failed: {e}")))?;
+                buf
+            } else {
+                std::fs::read_to_string(&args.file).map_err(|e| {
+                    CliError::Message(format!("failed to read `{}`: {e}", args.file))
+                })?
+            };
+            let bundle: ExportBundleV1 = serde_json::from_str(&raw)
+                .or_else(|_| serde_yaml::from_str(&raw))
+                .map_err(|e| CliError::Message(format!("failed to parse export bundle: {e}")))?;
+            let mut remap_nodes = std::collections::BTreeMap::new();
+            for entry in &args.remap_nodes {
+                let Some((old_id, new_id)) = entry.split_once('=') else {
+                    return Err(Box::new(CliError::Message(format!(
+                        "invalid `--remap-node` value `{entry}` (expected `old_id=new_id`)"
+                    ))));
+                };
+                let (old_t, new_t) = (old_id.trim(), new_id.trim());
+                if old_t.is_empty() || new_t.is_empty() {
+                    return Err(Box::new(CliError::Message(format!(
+                        "invalid `--remap-node` value `{entry}` (both IDs must be non-empty)"
+                    ))));
+                }
+                remap_nodes.insert(old_t.to_string(), new_t.to_string());
+            }
+
+            let data_root = lifecycle::resolve_data_root(global_config_dir.as_deref());
+            let db_path = if is_initialized_config_dir(&data_root) {
+                factory_daemon::config_dir::load_manifest(&data_root)
+                    .and_then(|m| m.resolved_db_path(&data_root))
+                    .map_err(CliError::Message)?
+            } else {
+                data_root.join(factory_daemon::config_dir::DEFAULT_DB_FILENAME)
+            };
+            let auth_db_path = data_root.join(factory_store::auth::AUTH_DB_FILENAME);
+            factory_daemon::cli::ensure_distinct_state_and_auth_paths(&db_path, &auth_db_path)
+                .map_err(CliError::Message)?;
+            // P1 #9: On `--dry-run`, NEVER create directories or SQLite files when `db_path` does not exist yet!
+            let store = if args.dry_run && !db_path.exists() {
+                factory_store::FactoryStore::open_in_memory()
+                    .map_err(|e| CliError::Message(format!("failed to open dry-run store: {e}")))?
+            } else {
+                if !args.dry_run
+                    && let Some(parent) = db_path.parent()
+                {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        CliError::Message(format!("failed to create {}: {e}", parent.display()))
+                    })?;
+                }
+                factory_store::FactoryStore::open(&db_path).map_err(|e| {
+                    CliError::Message(format!("failed to open {}: {e}", db_path.display()))
+                })?
+            };
+            let report = store
+                .import_bundle(
+                    &bundle,
+                    &factory_store::portability::ImportBundleOptions {
+                        dry_run: args.dry_run,
+                        mode: args.mode.into(),
+                        remap_nodes,
+                    },
+                )
+                .map_err(|e| CliError::Message(e.to_string()))?;
+            if json {
+                print_json(&report)?;
+            } else {
+                let prefix = if report.dry_run { "[dry-run] " } else { "" };
+                println!(
+                    "{prefix}Import ({:?}): projects +{}/~{}/-{}, repos +{}/~{}/-{}, nodes +{}/~{}/-{}, personas +{}/~{}/-{}, reqs +{}/~{}/-{}, runs +{}/~{}/-{}",
+                    report.mode,
+                    report.projects.added,
+                    report.projects.updated,
+                    report.projects.skipped,
+                    report.repositories.added,
+                    report.repositories.updated,
+                    report.repositories.skipped,
+                    report.nodes.added,
+                    report.nodes.updated,
+                    report.nodes.skipped,
+                    report.personas.added,
+                    report.personas.updated,
+                    report.personas.skipped,
+                    report.requirements.added,
+                    report.requirements.updated,
+                    report.requirements.skipped,
+                    report.runs.added,
+                    report.runs.updated,
+                    report.runs.skipped,
+                );
+                for w in &report.warnings {
+                    println!("  ! {w}");
+                }
+            }
             Ok(0)
         }
         TopCommand::Feedback { command } => {
