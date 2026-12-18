@@ -4,7 +4,7 @@
 - **Workflow selectors & catalog lists** (Web **Start New Requirement** modal, **Factory Hub → Workflows** list cards, and `factory workflow list`) display the short **`summary`** and **`best_use`** guidance.
 - **Detail views** (**Factory Hub → Workflows** detail pane and `factory workflow show <id>`) display **`summary`**, **`best_use`**, and the full longer **`description`**.
 
-All 10 workflows map every stage onto the same **7 global Semantic Board Columns** (`intake`, `discover`, `plan`, `implement`, `verify`, `pr_and_merge`, `done`), so heterogeneous playbooks (e.g., `gsd-waves-v2`, `openspec-brownfield-v2`, and `bugfix-fast-v2`) run side-by-side on one Swimlane Kanban board. Every multi-change methodology playbook also closes with a **`docs-curator`** stage (`propose_promotions: [project, repo, workflow_type, persona]`) so institutional memory compounds automatically across runs.
+All 10 workflows map every stage onto the same **7 global Semantic Board Columns** (`intake`, `discover`, `plan`, `implement`, `verify`, `pr_and_merge`, `done`), so heterogeneous playbooks (e.g., `gsd-waves-v2`, `openspec-brownfield-v2`, and `bugfix-fast-v2`) run side-by-side on one Swimlane Kanban board. Every multi-change methodology playbook also closes with a **`docs-curator`** stage (`propose_promotions: [project, repo, workflow_type, persona]`) that emits `docs-summary.md` and `memory-proposals.json` for review and durable memory ingestion.
 
 ---
 

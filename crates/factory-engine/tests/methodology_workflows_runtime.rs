@@ -96,6 +96,7 @@ impl MultiplexerAdapter for FakeMux {
 struct RecordedLaunch {
     attempt_id: String,
     persona_id: String,
+    bundle_dir: String,
     initial_prompt: String,
     memory_slice_markdown: String,
 }
@@ -135,6 +136,7 @@ impl HarnessAdapter for RecordingHarness {
         self.launches.lock().unwrap().push(RecordedLaunch {
             attempt_id: cfg.stage_run_id.clone(),
             persona_id: cfg.persona.id.clone(),
+            bundle_dir: cfg.bundle_dir.clone(),
             initial_prompt: cfg.initial_prompt.clone(),
             memory_slice_markdown: memory_slice_markdown.to_string(),
         });
@@ -571,8 +573,34 @@ changes:
         .find(|a| a.change_id.as_deref() == Some(ch_b.id.as_str()) && a.stage_id == "implement")
         .expect("ch-wave-b must launch concurrently");
 
+    // Verify each parallel worker's initial_prompt explicitly identifies its OWN assigned Change!
+    let all_launches = env.harness.take_launches();
+    let imp_a_launch = all_launches
+        .iter()
+        .find(|l| l.attempt_id == imp_a.id)
+        .unwrap();
+    let imp_b_launch = all_launches
+        .iter()
+        .find(|l| l.attempt_id == imp_b.id)
+        .unwrap();
+    assert!(
+        imp_a_launch.initial_prompt.contains("`ch-wave-a`")
+            && imp_a_launch.initial_prompt.contains("Wave A passes")
+            && !imp_a_launch.initial_prompt.contains("`ch-wave-b`"),
+        "Change A launch prompt must explicitly identify ch-wave-a only: {}",
+        imp_a_launch.initial_prompt
+    );
+    assert!(
+        imp_b_launch.initial_prompt.contains("`ch-wave-b`")
+            && imp_b_launch.initial_prompt.contains("Wave B passes")
+            && !imp_b_launch.initial_prompt.contains("`ch-wave-a`"),
+        "Change B launch prompt must explicitly identify ch-wave-b only: {}",
+        imp_b_launch.initial_prompt
+    );
+
     // Write distinct Change-local summaries (>7 KiB on A to verify the 6144-byte cap on test_review!)
     let big_a = format!("CHANGE_A_SECRET\n{}", "A".repeat(7500));
+    let big_a_sha = sha256_hex(big_a.as_bytes());
     write_stage_artifact(&env.work_root, &imp_a.id, "summary.md", &big_a);
     write_stage_artifact(
         &env.work_root,
@@ -616,11 +644,37 @@ changes:
             .contains("CHANGE_B_ONLY_SECRET"),
         "Change A test_review MUST NOT see Change B's task memory"
     );
+    // Exact 6144-byte task budget enforcement (no global/project/repo docs exist in this test,
+    // so total rendered slice must stay within the 6144-byte budget + tiny framing overhead)
     assert!(
-        rev_a_launch.memory_slice_markdown.len() < 7500,
+        rev_a_launch.memory_slice_markdown.len() <= 6144 + 256,
         "Change A task memory slice must enforce the configured 6144-byte task budget (got {} bytes)",
         rev_a_launch.memory_slice_markdown.len()
     );
+
+    // Verify `memory-provenance.json` is written into the immutable bundle & hashed in `manifest.json`
+    // with the full untruncated `summary.md` SHA-256, revision, and `truncated: true`!
+    let bundle_path = PathBuf::from(&rev_a_launch.bundle_dir);
+    let manifest_raw = fs::read_to_string(bundle_path.join("manifest.json")).unwrap();
+    let manifest: BundleManifest = serde_json::from_str(&manifest_raw).unwrap();
+    assert!(
+        manifest
+            .files
+            .iter()
+            .any(|f| f.path == "memory-provenance.json"),
+        "bundle manifest must hash memory-provenance.json"
+    );
+    let prov_raw = fs::read_to_string(bundle_path.join("memory-provenance.json")).unwrap();
+    let prov: serde_json::Value = serde_json::from_str(&prov_raw).unwrap();
+    let summary_prov = prov["task_entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["mem_key"] == "summary")
+        .expect("memory-provenance.json must record task_entries provenance for `summary`");
+    assert_eq!(summary_prov["revision"], 1);
+    assert_eq!(summary_prov["content_sha256"], big_a_sha);
+    assert_eq!(summary_prov["truncated"], true);
 
     let _ = fs::remove_dir_all(&env.tmp);
 }
@@ -669,7 +723,16 @@ changes:
     title: Package 1
     target_repos: [api]
     depends_on: []
-    acceptance_criteria: [cargo test passes]
+    acceptance_criteria: [ORIGINAL_STALE_ORACLE]
+"#;
+    let edited_plan_yaml = r#"plan_version: 1
+summary: Operator-edited oracle checklist
+changes:
+  - id: ch-pkg-1
+    title: Package 1
+    target_repos: [api]
+    depends_on: []
+    acceptance_criteria: ["EDITED_ORACLE_CMD: cargo test --all-features"]
 "#;
     write_stage_artifact(&env.work_root, &plan_att.id, "plan.yaml", plan_yaml);
     mark_attempt_done(&env.store, &plan_att.id, StageVerdict::Pass);
@@ -680,11 +743,51 @@ changes:
         .unwrap()
         .opened_gate
         .unwrap();
-    let imp_att = resolve_human_gate(&env, &run_id, &gate.id, "approve")
+    // Operator edits plan.yaml at `plan_signoff` (`allow_plan_edit: true`)!
+    env.store
+        .lock()
+        .unwrap()
+        .resolve_gate(
+            &gate.id,
+            &serde_json::json!({
+                "transition": "approve",
+                "plan_yaml": edited_plan_yaml,
+            }),
+            2100,
+        )
+        .unwrap();
+    let imp_att = env
+        .engine
+        .advance_after_human_stage_decision(&env.store, &run_id, &gate.id)
         .await
+        .unwrap()
         .launched_attempt
         .unwrap();
     assert_eq!(imp_att.stage_id, "implement");
+
+    // Verify `implement` receives the OPERATOR-EDITED plan (both in prompt and task memory), NOT the stale draft!
+    let imp_launch = env
+        .harness
+        .take_launches()
+        .into_iter()
+        .find(|l| l.attempt_id == imp_att.id)
+        .unwrap();
+    assert!(
+        imp_launch
+            .initial_prompt
+            .contains("EDITED_ORACLE_CMD: cargo test --all-features")
+            && !imp_launch.initial_prompt.contains("ORIGINAL_STALE_ORACLE"),
+        "implement prompt must carry operator-edited acceptance criteria"
+    );
+    assert!(
+        imp_launch
+            .memory_slice_markdown
+            .contains("EDITED_ORACLE_CMD: cargo test --all-features")
+            && !imp_launch
+                .memory_slice_markdown
+                .contains("ORIGINAL_STALE_ORACLE"),
+        "implement task memory (`checklist_plan`) must reflect authoritative Active Plan, not stale draft"
+    );
 
     mark_attempt_done(&env.store, &imp_att.id, StageVerdict::Pass);
     let oracle_att = env
@@ -709,12 +812,54 @@ changes:
         "Ralph oracle stage must deliver stage.prompt in initial_prompt"
     );
     assert!(oracle_launch.initial_prompt.contains("`test-report.json`"));
+    assert!(
+        oracle_launch.initial_prompt.contains("`oracle-notes.md`"),
+        "Ralph oracle stage must explicitly request oracle-notes.md output"
+    );
 
-    // Oracle requests `BacktrackPlan` (`$replan`) WITHOUT attaching a replacement `plan.yaml` draft!
-    mark_attempt_done(&env.store, &oracle_att.id, StageVerdict::BacktrackPlan);
-    let replan_adv = env
+    // 1. Exercise ordinary oracle failure handoff: `test_review -> BacktrackImplement -> implement`!
+    write_stage_artifact(
+        &env.work_root,
+        &oracle_att.id,
+        "oracle-notes.md",
+        "ORACLE_FAIL_LINE_42: mismatched trait bound in api::handler",
+    );
+    mark_attempt_done(&env.store, &oracle_att.id, StageVerdict::BacktrackImplement);
+    let imp_retry = env
         .engine
         .advance_after_stage_completion(&env.store, &run_id, &oracle_att.id, None, None, None)
+        .await
+        .unwrap()
+        .launched_attempt
+        .unwrap();
+    assert_eq!(imp_retry.stage_id, "implement");
+    let imp_retry_launch = env
+        .harness
+        .take_launches()
+        .into_iter()
+        .find(|l| l.attempt_id == imp_retry.id)
+        .unwrap();
+    assert!(
+        imp_retry_launch
+            .memory_slice_markdown
+            .contains("ORACLE_FAIL_LINE_42: mismatched trait bound in api::handler"),
+        "next implement retry must receive oracle verifier's oracle-notes.md diagnostics"
+    );
+
+    // Advance retry to oracle again, then trigger `BacktrackPlan` (`$replan`) WITHOUT replacement draft!
+    mark_attempt_done(&env.store, &imp_retry.id, StageVerdict::Pass);
+    let oracle_att2 = env
+        .engine
+        .advance_after_stage_completion(&env.store, &run_id, &imp_retry.id, None, None, None)
+        .await
+        .unwrap()
+        .launched_attempt
+        .unwrap();
+    assert_eq!(oracle_att2.stage_id, "test_review");
+    mark_attempt_done(&env.store, &oracle_att2.id, StageVerdict::BacktrackPlan);
+    let replan_adv = env
+        .engine
+        .advance_after_stage_completion(&env.store, &run_id, &oracle_att2.id, None, None, None)
         .await
         .unwrap();
     let replanned = replan_adv.launched_attempt.expect(
@@ -1128,5 +1273,154 @@ changes:
     );
 
     drop(s);
+    let _ = fs::remove_dir_all(&env.tmp);
+}
+
+#[tokio::test]
+async fn task_memory_validation_replay_idempotency_and_truncation_rejection() {
+    // 1. Validator MUST reject coordinator-reserved/slash keys, outer->change writes, and inner->initiative writes!
+    let bad_reserved_key = GSD_WAVES_V2_YAML.replace(
+        "{ key: research, file: research.md }",
+        "{ key: \"conflict/repo/r1\", file: research.md }",
+    );
+    assert!(
+        parse_and_validate_workflow_v2(&bad_reserved_key).is_err(),
+        "workflow declaring coordinator-style slash key MUST be rejected"
+    );
+
+    let bad_inner_init_write = GSD_WAVES_V2_YAML.replace(
+        "write: [task.change.summary]",
+        "write: [task.initiative.context]",
+    );
+    assert!(
+        parse_and_validate_workflow_v2(&bad_inner_init_write).is_err(),
+        "inner change_loop stage writing initiative task memory MUST be rejected"
+    );
+
+    let bad_outer_change_write = GSD_WAVES_V2_YAML.replace(
+        "write: [task.initiative.research]",
+        "write: [task.change.summary]",
+    );
+    assert!(
+        parse_and_validate_workflow_v2(&bad_outer_change_write).is_err(),
+        "outer stage writing change task memory MUST be rejected"
+    );
+
+    // 2. Oversized (> 256 KiB) task-memory artifact MUST fail closed (never silently persist partial UTF-8!)
+    let env = setup_env("tm-guard");
+    let started = env
+        .engine
+        .start_requirement(
+            &env.store,
+            StartRequirementInput {
+                project_id: "proj-test".into(),
+                title: "Task memory guard".into(),
+                description: "Verify truncation failure and replay idempotency.".into(),
+                target_repo_ids: vec!["repo-api".into()],
+                workflow_yaml: Some(GSD_WAVES_V2_YAML.into()),
+            },
+        )
+        .await
+        .unwrap();
+    let run_id = started.run.id.clone();
+    let att_id = started.initial_attempt.id.clone();
+
+    let huge = "X".repeat(300 * 1024);
+    write_stage_artifact(&env.work_root, &att_id, "research.md", &huge);
+    mark_attempt_done(&env.store, &att_id, StageVerdict::Pass);
+    let err = env
+        .engine
+        .advance_after_stage_completion(&env.store, &run_id, &att_id, None, None, None)
+        .await
+        .expect_err("oversized >256 KiB task-memory artifact must fail closed");
+    assert!(
+        err.to_string().contains("exceeded maximum size"),
+        "unexpected error: {err}"
+    );
+    // Nothing was persisted on failure
+    assert!(
+        env.store
+            .lock()
+            .unwrap()
+            .list_task_memory_entries(&run_id, None)
+            .unwrap()
+            .is_empty()
+    );
+
+    // 3. Replay-idempotency: replace with valid artifact, advance once (rev=1), then simulate a
+    //    crash-recovery replay of the SAME artifact content -> revision MUST stay 1!
+    write_stage_artifact(&env.work_root, &att_id, "research.md", "CLEAN_RESEARCH_V1");
+    let _ = env
+        .engine
+        .advance_after_stage_completion(&env.store, &run_id, &att_id, None, None, None)
+        .await
+        .unwrap();
+    let rev_after_first = env
+        .store
+        .lock()
+        .unwrap()
+        .list_task_memory_entries(&run_id, None)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.mem_key == "research")
+        .unwrap()
+        .revision;
+    assert_eq!(rev_after_first, 1);
+
+    // Simulate second attempt producing the exact same research.md content (e.g. re_research -> research_phase)
+    // and verify identical content does not inflate revision!
+    let disc_att = env
+        .store
+        .lock()
+        .unwrap()
+        .list_stage_attempts(Some(&run_id))
+        .unwrap()
+        .into_iter()
+        .find(|a| a.stage_id == "discuss_phase")
+        .unwrap();
+    {
+        let s = env.store.lock().unwrap();
+        let mut d = disc_att.clone();
+        d.status = StageAttemptStatus::Succeeded;
+        d.verdict = Some(StageVerdict::Pass);
+        d.outcome_transition = Some("re_research".into());
+        d.ended_at_ms = Some(2500);
+        s.upsert_stage_attempt(&d).unwrap();
+    }
+    let res_att2 = env
+        .engine
+        .advance_after_stage_completion(&env.store, &run_id, &disc_att.id, None, None, None)
+        .await
+        .unwrap()
+        .launched_attempt
+        .unwrap();
+    assert_eq!(res_att2.stage_id, "research_phase");
+    write_stage_artifact(
+        &env.work_root,
+        &res_att2.id,
+        "research.md",
+        "CLEAN_RESEARCH_V1",
+    );
+    mark_attempt_done(&env.store, &res_att2.id, StageVerdict::Pass);
+    let _ = env
+        .engine
+        .advance_after_stage_completion(&env.store, &run_id, &res_att2.id, None, None, None)
+        .await
+        .unwrap();
+    let rev_after_duplicate = env
+        .store
+        .lock()
+        .unwrap()
+        .list_task_memory_entries(&run_id, None)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.mem_key == "research")
+        .unwrap()
+        .revision;
+    assert_eq!(
+        rev_after_duplicate, 1,
+        "identical task-memory content MUST NOT inflate revision"
+    );
+
     let _ = fs::remove_dir_all(&env.tmp);
 }

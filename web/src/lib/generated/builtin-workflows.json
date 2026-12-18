@@ -3987,7 +3987,7 @@
             "kind": "harness",
             "board_column": "verify",
             "persona": "test-verifier",
-            "prompt": "Run the exact deterministic build/typecheck/test oracle for this Change; emit test-report.json and backtrack on any failure.",
+            "prompt": "Run the exact deterministic build/typecheck/test oracle for this Change; emit test-report.json, record actionable failure diagnostics in oracle-notes.md when backtracking, and backtrack on any failure.",
             "max_retries": 6,
             "max_cycles": null,
             "interactive_tools": [],
@@ -3995,7 +3995,8 @@
               "tests"
             ],
             "outputs": [
-              "test-report.json"
+              "test-report.json",
+              "oracle-notes.md"
             ],
             "artifact_inputs": [],
             "review_artifacts": [],

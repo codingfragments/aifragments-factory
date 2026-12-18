@@ -1423,13 +1423,13 @@ stages:
         persona: test-verifier
         max_retries: 6
         checks: [tests]
-        prompt: "Run the exact deterministic build/typecheck/test oracle for this Change; emit test-report.json and backtrack on any failure."
+        prompt: "Run the exact deterministic build/typecheck/test oracle for this Change; emit test-report.json, record actionable failure diagnostics in oracle-notes.md when backtracking, and backtrack on any failure."
         memory:
           read:
             - { scope: repo, max_bytes: 8192 }
             - { scope: task, keys: [initiative.checklist_plan, change.oracle_notes], max_bytes: 6144 }
           write: [task.change.oracle_notes]
-        outputs: [test-report.json]
+        outputs: [test-report.json, oracle-notes.md]
         transitions:
           pass: push_pr
           backtrack_implement: implement
@@ -2005,11 +2005,15 @@ pub fn validate_workflow_v2(spec: &WorkflowSpecV2) -> EngineResult<()> {
         });
     }
 
+    let (init_keys, change_keys) = validate_task_memory_config(&spec.id, &spec.task_memory)?;
+
     validate_stage_scope(
         &spec.id,
         &spec.stages,
         false,
         spec.delivery.max_plan_revisions,
+        &init_keys,
+        &change_keys,
     )?;
 
     for s in &spec.stages {
@@ -2029,11 +2033,96 @@ pub fn validate_workflow_v2(spec: &WorkflowSpecV2) -> EngineResult<()> {
                     reason: "nested `change_loop` inside `change_loop` is forbidden".into(),
                 });
             }
-            validate_stage_scope(&spec.id, &s.stages, true, spec.delivery.max_plan_revisions)?;
+            validate_stage_scope(
+                &spec.id,
+                &s.stages,
+                true,
+                spec.delivery.max_plan_revisions,
+                &init_keys,
+                &change_keys,
+            )?;
         }
     }
 
     Ok(())
+}
+
+pub fn is_safe_workflow_task_memory_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 64
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn is_safe_task_memory_filename(file: &str) -> bool {
+    !file.is_empty()
+        && file != "."
+        && file != ".."
+        && !file.contains('/')
+        && !file.contains('\\')
+        && !file.contains('\0')
+}
+
+fn validate_task_memory_config<'a>(
+    workflow_id: &str,
+    cfg: &'a TaskMemoryConfig,
+) -> EngineResult<(BTreeSet<&'a str>, BTreeSet<&'a str>)> {
+    let mut init_keys = BTreeSet::new();
+    for decl in &cfg.initiative {
+        if !is_safe_workflow_task_memory_key(&decl.key) {
+            return Err(EngineError::InvalidWorkflow {
+                workflow_id: workflow_id.into(),
+                reason: format!(
+                    "invalid task_memory.initiative key `{}` (must match [A-Za-z0-9_-]{{1,64}}; slashes and coordinator namespaces are forbidden)",
+                    decl.key
+                ),
+            });
+        }
+        if !is_safe_task_memory_filename(&decl.file) {
+            return Err(EngineError::InvalidWorkflow {
+                workflow_id: workflow_id.into(),
+                reason: format!(
+                    "invalid task_memory.initiative file `{}` for key `{}`",
+                    decl.file, decl.key
+                ),
+            });
+        }
+        if !init_keys.insert(decl.key.as_str()) {
+            return Err(EngineError::InvalidWorkflow {
+                workflow_id: workflow_id.into(),
+                reason: format!("duplicate task_memory.initiative key `{}`", decl.key),
+            });
+        }
+    }
+    let mut change_keys = BTreeSet::new();
+    for decl in &cfg.change {
+        if !is_safe_workflow_task_memory_key(&decl.key) {
+            return Err(EngineError::InvalidWorkflow {
+                workflow_id: workflow_id.into(),
+                reason: format!(
+                    "invalid task_memory.change key `{}` (must match [A-Za-z0-9_-]{{1,64}}; slashes and coordinator namespaces are forbidden)",
+                    decl.key
+                ),
+            });
+        }
+        if !is_safe_task_memory_filename(&decl.file) {
+            return Err(EngineError::InvalidWorkflow {
+                workflow_id: workflow_id.into(),
+                reason: format!(
+                    "invalid task_memory.change file `{}` for key `{}`",
+                    decl.file, decl.key
+                ),
+            });
+        }
+        if !change_keys.insert(decl.key.as_str()) {
+            return Err(EngineError::InvalidWorkflow {
+                workflow_id: workflow_id.into(),
+                reason: format!("duplicate task_memory.change key `{}`", decl.key),
+            });
+        }
+    }
+    Ok((init_keys, change_keys))
 }
 
 fn validate_stage_scope(
@@ -2041,6 +2130,8 @@ fn validate_stage_scope(
     stages: &[WorkflowStageSpecV2],
     is_inner_change_loop: bool,
     max_plan_revisions: u32,
+    init_keys: &BTreeSet<&str>,
+    change_keys: &BTreeSet<&str>,
 ) -> EngineResult<()> {
     let mut stage_ids = BTreeSet::new();
     for stage in stages {
@@ -2129,6 +2220,108 @@ fn validate_stage_scope(
                     stage.id
                 ),
             });
+        }
+
+        // Task-memory namespace & scope-ownership checks:
+        // - Workflows may only read/write declared workflow-owned task_memory keys (never coordinator namespaces).
+        // - Outer stages may only write `task.initiative.*`; inner change_loop stages may only write `task.change.*`.
+        if let Some(mem_cfg) = stage.memory.as_ref() {
+            for write_spec in &mem_cfg.write {
+                let normalized = write_spec.strip_prefix("task.").unwrap_or(write_spec);
+                if let Some(key) = normalized.strip_prefix("initiative.") {
+                    if is_inner_change_loop {
+                        return Err(EngineError::InvalidWorkflow {
+                            workflow_id: workflow_id.into(),
+                            reason: format!(
+                                "inner change_loop stage `{}` cannot write initiative-scoped task memory `{write_spec}`",
+                                stage.id
+                            ),
+                        });
+                    }
+                    if !init_keys.contains(key) {
+                        return Err(EngineError::InvalidWorkflow {
+                            workflow_id: workflow_id.into(),
+                            reason: format!(
+                                "stage `{}` writes undeclared task_memory.initiative key `{key}`",
+                                stage.id
+                            ),
+                        });
+                    }
+                } else if let Some(key) = normalized.strip_prefix("change.") {
+                    if !is_inner_change_loop {
+                        return Err(EngineError::InvalidWorkflow {
+                            workflow_id: workflow_id.into(),
+                            reason: format!(
+                                "outer stage `{}` cannot write change-scoped task memory `{write_spec}`",
+                                stage.id
+                            ),
+                        });
+                    }
+                    if !change_keys.contains(key) {
+                        return Err(EngineError::InvalidWorkflow {
+                            workflow_id: workflow_id.into(),
+                            reason: format!(
+                                "stage `{}` writes undeclared task_memory.change key `{key}`",
+                                stage.id
+                            ),
+                        });
+                    }
+                } else {
+                    return Err(EngineError::InvalidWorkflow {
+                        workflow_id: workflow_id.into(),
+                        reason: format!(
+                            "stage `{}` declares invalid task memory write `{write_spec}` (expected `task.initiative.<key>` or `task.change.<key>`)",
+                            stage.id
+                        ),
+                    });
+                }
+            }
+            for read_rule in &mem_cfg.read {
+                if read_rule.scope != MemoryLayer::Task {
+                    continue;
+                }
+                for key_spec in &read_rule.keys {
+                    let normalized = key_spec.strip_prefix("task.").unwrap_or(key_spec);
+                    if let Some(key) = normalized.strip_prefix("initiative.") {
+                        if !init_keys.contains(key) {
+                            return Err(EngineError::InvalidWorkflow {
+                                workflow_id: workflow_id.into(),
+                                reason: format!(
+                                    "stage `{}` reads undeclared task_memory.initiative key `{key}`",
+                                    stage.id
+                                ),
+                            });
+                        }
+                    } else if let Some(key) = normalized.strip_prefix("change.") {
+                        if !is_inner_change_loop {
+                            return Err(EngineError::InvalidWorkflow {
+                                workflow_id: workflow_id.into(),
+                                reason: format!(
+                                    "outer stage `{}` cannot read change-scoped task memory `{key_spec}`",
+                                    stage.id
+                                ),
+                            });
+                        }
+                        if !change_keys.contains(key) {
+                            return Err(EngineError::InvalidWorkflow {
+                                workflow_id: workflow_id.into(),
+                                reason: format!(
+                                    "stage `{}` reads undeclared task_memory.change key `{key}`",
+                                    stage.id
+                                ),
+                            });
+                        }
+                    } else {
+                        return Err(EngineError::InvalidWorkflow {
+                            workflow_id: workflow_id.into(),
+                            reason: format!(
+                                "stage `{}` declares invalid task memory read key `{key_spec}` (expected `initiative.<key>` or `change.<key>`)",
+                                stage.id
+                            ),
+                        });
+                    }
+                }
+            }
         }
     }
 

@@ -37,7 +37,8 @@ use crate::v2_runtime::{
     find_stage_v2, resolve_attempt_v2_transition_target, resolve_transition_target_from_key,
 };
 use crate::workflow_v2::{
-    is_legacy_v1_yaml, parse_and_validate_workflow_v2, workflow_needs_implicit_singleton_change,
+    is_legacy_v1_yaml, is_safe_workflow_task_memory_key, parse_and_validate_workflow_v2,
+    workflow_needs_implicit_singleton_change,
 };
 use crate::worktrees::{WorktreeManager, validate_safe_slug};
 
@@ -878,7 +879,7 @@ impl FactoryEngine {
 
         // P1 #2 & P1 #5: Resolve Change-isolated workspace AND materialize real git worktrees on disk
         // if missing (e.g. lazy stacked materialization or replacement Changes from `auto_replan_v2`)!
-        let (active_workspace, change_slug_opt) = if let Some(ref cid) = attempt.change_id {
+        let (active_workspace, active_change_opt) = if let Some(ref cid) = attempt.change_id {
             let ch_opt = with_store(store, |s| {
                 Ok(s.list_changes(Some(&run.id), None)?
                     .into_iter()
@@ -888,12 +889,22 @@ impl FactoryEngine {
                 let materialized = self
                     .ensure_change_worktrees_materialized(store, project, requirement, ch)
                     .await?;
-                (materialized.workspace, Some(materialized.slug))
+                let ws = materialized.workspace.clone();
+                (ws, Some(materialized))
             } else {
                 (run.workspace.clone(), None)
             }
         } else {
             (run.workspace.clone(), None)
+        };
+        let change_slug_opt = active_change_opt.as_ref().map(|c| c.slug.clone());
+
+        // For Change-scoped stages, append the authoritative assigned Change identity & acceptance
+        // criteria so parallel workers always know their exact assignment (never ambiguous).
+        let effective_stage_prompt = if let Some(ref ch) = active_change_opt {
+            append_change_assignment_to_prompt(stage_prompt, ch)
+        } else {
+            stage_prompt.to_string()
         };
 
         let repo_scopes: Vec<ScopeRef> = active_workspace
@@ -902,16 +913,55 @@ impl FactoryEngine {
             .map(|wt| ScopeRef::new(&wt.repo_id, &wt.slug))
             .collect();
         let project_scope = ScopeRef::new(&project.id, &project.slug);
-        let mem_slice_markdown = if !is_legacy_v1_yaml(&run.workflow_yaml)
+        let (mem_slice_markdown, mem_provenance_json) = if !is_legacy_v1_yaml(&run.workflow_yaml)
             && let Ok(wf_v2) = parse_and_validate_workflow_v2(&run.workflow_yaml)
             && let Ok(stage_spec) =
                 find_stage_v2(&wf_v2, &attempt.stage_id, attempt.change_id.is_some())
             && let Some(mem_cfg) = stage_spec.memory.as_ref()
             && !mem_cfg.read.is_empty()
         {
-            let task_entries = with_store(store, |s| {
-                Ok(s.list_task_memory_entries(&run.id, attempt.change_id.as_deref())?)
+            let (raw_task_entries, active_plan_opt) = with_store(store, |s| {
+                let entries = s.list_task_memory_entries(&run.id, attempt.change_id.as_deref())?;
+                let active_plan = s
+                    .list_plans(Some(&run.id))?
+                    .into_iter()
+                    .find(|p| p.status == PlanStatus::Active);
+                Ok((entries, active_plan))
             })?;
+            // Strip coordinator-internal keys (`control/...`, `conflict/...`) so workers only ever
+            // see declared workflow-owned task memory entries.
+            let mut task_entries: Vec<TaskMemoryEntry> = raw_task_entries
+                .into_iter()
+                .filter(|te| is_safe_workflow_task_memory_key(&te.mem_key))
+                .collect();
+            // Always bind `plan.yaml`-backed initiative keys to the authoritative Active Plan YAML
+            // so operator edits at `plan_signoff` (`allow_plan_edit: true`) or `auto_replan_v2`
+            // supersessions can NEVER be shadowed by a stale pre-approval draft!
+            if let Some(active_plan) = active_plan_opt {
+                let plan_sha = sha256_hex(active_plan.plan_yaml.as_bytes());
+                for decl in &wf_v2.task_memory.initiative {
+                    if decl.file == "plan.yaml" {
+                        task_entries.retain(|te| {
+                            !(te.scope_kind == TaskMemoryScopeKind::Initiative
+                                && te.change_id.is_none()
+                                && te.mem_key == decl.key)
+                        });
+                        task_entries.push(TaskMemoryEntry {
+                            id: format!("tm-{}-active-plan-{}", run.id, decl.key),
+                            run_id: run.id.clone(),
+                            change_id: None,
+                            scope_kind: TaskMemoryScopeKind::Initiative,
+                            mem_key: decl.key.clone(),
+                            revision: active_plan.version,
+                            content: active_plan.plan_yaml.clone(),
+                            content_sha256: plan_sha.clone(),
+                            updated_at_ms: active_plan
+                                .approved_at_ms
+                                .unwrap_or(active_plan.created_at_ms),
+                        });
+                    }
+                }
+            }
             let ctx = MemorySliceContextV2 {
                 run_id: run.id.clone(),
                 change_id: attempt.change_id.clone(),
@@ -920,34 +970,44 @@ impl FactoryEngine {
                 workflow_family: wf_v2.workflow_family.clone(),
                 persona_id: Some(persona.id.clone()),
             };
-            compile_memory_slice_v2(
+            let compiled = compile_memory_slice_v2(
                 &all_docs,
                 &task_entries,
                 &ctx,
                 &mem_cfg.read,
                 wf_v2.memory_defaults.task_max_bytes,
-            )
-            .markdown
+            );
+            let prov_json = serde_json::to_string_pretty(&serde_json::json!({
+                "docs": compiled.docs,
+                "task_entries": compiled.task_entries,
+                "total_bytes": compiled.total_bytes,
+            }))
+            .ok();
+            (compiled.markdown, prov_json)
         } else {
-            compile_memory_slice(
-                &all_docs,
-                &project_scope,
-                &repo_scopes,
-                &fts_hits,
-                DEFAULT_MEMORY_SLICE_MAX_CHARS,
+            (
+                compile_memory_slice(
+                    &all_docs,
+                    &project_scope,
+                    &repo_scopes,
+                    &fts_hits,
+                    DEFAULT_MEMORY_SLICE_MAX_CHARS,
+                )
+                .markdown,
+                None,
             )
-            .markdown
         };
 
         let bundle_builder =
             BundleBuilder::new(self.work_root.clone(), self.local_registry_root.clone());
         let published = bundle_builder
-            .build_and_publish(
+            .build_and_publish_with_provenance(
                 self.transport.as_ref(),
                 persona,
                 &mem_slice_markdown,
+                mem_provenance_json.as_deref(),
                 &attempt.stage_id,
-                stage_prompt,
+                &effective_stage_prompt,
             )
             .await?;
 
@@ -1069,7 +1129,7 @@ impl FactoryEngine {
             stage_dir: stage_dir.to_string_lossy().into_owned(),
             session_id: format!("pi-{}", attempt.id),
             persona: persona.clone(),
-            initial_prompt: stage_prompt.to_string(),
+            initial_prompt: effective_stage_prompt,
             budget_cap_usd: persona.stage_budget_cap_usd,
             trust_project_pi: project.trust_project_pi,
         };
@@ -5457,18 +5517,22 @@ impl FactoryEngine {
         }
 
         // 1b. Ingest workflow-declared `stage.memory.write` task-memory handoff artifacts into
-        //     coordinator SQLite (`task_memory_entries`), scoped strictly to Initiative (`change_id: None`)
-        //     or the completing Change (`change_id: Some(cid)`).
-        if let Ok(stage_spec) = find_stage_v2(
-            workflow,
-            &completed_attempt.stage_id,
-            completed_attempt.change_id.is_some(),
-        ) && let Some(mem_cfg) = stage_spec.memory.as_ref()
+        //     coordinator SQLite (`task_memory_entries`), strictly enforcing scope ownership
+        //     (outer -> initiative only; inner -> change only), workflow-owned key namespace safety,
+        //     fail-closed truncation rejection, and replay idempotency (skipping unchanged SHA-256).
+        let is_inner_change_stage = completed_attempt.change_id.is_some();
+        if let Ok(stage_spec) =
+            find_stage_v2(workflow, &completed_attempt.stage_id, is_inner_change_stage)
+            && let Some(mem_cfg) = stage_spec.memory.as_ref()
         {
             for write_spec in &mem_cfg.write {
                 let normalized = write_spec.strip_prefix("task.").unwrap_or(write_spec);
                 let (scope_kind, key, file_opt, target_change_id) =
                     if let Some(k) = normalized.strip_prefix("initiative.") {
+                        // Outer stages ONLY may write initiative-scoped memory!
+                        if is_inner_change_stage || !is_safe_workflow_task_memory_key(k) {
+                            continue;
+                        }
                         let f = workflow
                             .task_memory
                             .initiative
@@ -5477,7 +5541,8 @@ impl FactoryEngine {
                             .map(|d| d.file.as_str());
                         (TaskMemoryScopeKind::Initiative, k, f, None)
                     } else if let Some(k) = normalized.strip_prefix("change.") {
-                        if completed_attempt.change_id.is_none() {
+                        // Inner change_loop stages ONLY may write change-scoped memory!
+                        if !is_inner_change_stage || !is_safe_workflow_task_memory_key(k) {
                             continue;
                         }
                         let f = workflow
@@ -5506,32 +5571,56 @@ impl FactoryEngine {
                 {
                     continue;
                 }
-                if let Ok(Some((bytes, _truncated))) = self
+                let Some((bytes, truncated)) = self
                     .transport
                     .read_bounded_contained_file(&artifacts_root, rel_file, 256 * 1024)
-                    .await
-                    && let Ok(content) = String::from_utf8(bytes)
-                {
-                    let content_sha256 = sha256_hex(content.as_bytes());
-                    let entry_id = match target_change_id.as_deref() {
-                        Some(cid) => format!("tm-{}-{cid}-{key}", run.id),
-                        None => format!("tm-{}-init-{key}", run.id),
-                    };
-                    with_store(store, |s| {
-                        s.upsert_task_memory_entry(&TaskMemoryEntry {
-                            id: entry_id,
-                            run_id: run.id.clone(),
-                            change_id: target_change_id,
-                            scope_kind,
-                            mem_key: key.to_string(),
-                            revision: 1,
-                            content,
-                            content_sha256,
-                            updated_at_ms: now_ms,
-                        })?;
-                        Ok(())
-                    })?;
+                    .await?
+                else {
+                    continue;
+                };
+                if truncated {
+                    return Err(EngineError::InvalidState(format!(
+                        "task memory artifact `{rel_file}` exceeded maximum size (256 KiB)"
+                    )));
                 }
+                let content = String::from_utf8(bytes).map_err(|_| {
+                    EngineError::InvalidState(format!(
+                        "task memory artifact `{rel_file}` is not valid UTF-8"
+                    ))
+                })?;
+                let content_sha256 = sha256_hex(content.as_bytes());
+                let entry_id = match target_change_id.as_deref() {
+                    Some(cid) => format!("tm-{}-{cid}-{key}", run.id),
+                    None => format!("tm-{}-init-{key}", run.id),
+                };
+                with_store(store, |s| {
+                    // Replay-idempotency guard: if the latest persisted entry for `(run_id, change_id, key)`
+                    // already carries the exact same content hash, do NOT bump `revision` on replay!
+                    let existing_same_hash = s
+                        .list_task_memory_entries(&run.id, target_change_id.as_deref())?
+                        .into_iter()
+                        .any(|e| {
+                            e.scope_kind == scope_kind
+                                && e.change_id == target_change_id
+                                && e.mem_key == key
+                                && e.content_sha256 == content_sha256
+                        });
+                    if existing_same_hash {
+                        return Ok(());
+                    }
+                    s.upsert_task_memory_entry(&TaskMemoryEntry {
+                        id: entry_id,
+                        run_id: run.id.clone(),
+                        change_id: target_change_id,
+                        scope_kind,
+                        mem_key: key.to_string(),
+                        revision: 1,
+                        content,
+                        content_sha256,
+                        updated_at_ms: now_ms,
+                    })?;
+                    Ok(())
+                })?;
             }
         }
 
@@ -6221,6 +6310,24 @@ fn workflow_has_pr_delivery(wf: &WorkflowSpecV2) -> bool {
     wf.stages
         .iter()
         .any(|s| check_stage(s) || s.stages.iter().any(check_stage))
+}
+
+fn append_change_assignment_to_prompt(base_prompt: &str, change: &Change) -> String {
+    let mut out = String::from(base_prompt);
+    out.push_str(&format!(
+        "\n\n## Assigned Change\n- **Slug:** `{}` (id: `{}`)\n- **Title:** {}\n- **Target Repos:** {}",
+        change.slug,
+        change.id,
+        change.title,
+        change.target_repos.join(", "),
+    ));
+    if !change.acceptance_criteria.is_empty() {
+        out.push_str("\n- **Acceptance Criteria:**");
+        for criterion in &change.acceptance_criteria {
+            out.push_str(&format!("\n  - {criterion}"));
+        }
+    }
+    out
 }
 
 fn resolve_replan_stage_v2(workflow: &WorkflowSpecV2) -> EngineResult<&WorkflowStageSpecV2> {

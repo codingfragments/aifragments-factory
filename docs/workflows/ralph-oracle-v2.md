@@ -78,7 +78,7 @@ Because `ralph-oracle-v2` removes inner pre-PR human gates to maximize hands-off
 | Stage ID | Kind | Column | Persona | Key Outputs / Checks | Transitions |
 |---|---|---|---|---|---|
 | `implement` *(Iterate Against Oracle)* | `harness` | `implement` | `careful-implementer` | `oracle-notes.md`, `max_retries: 6`, `in_repo_memory_editable: true` | `pass -> test_review`, `plan_broken -> $replan` |
-| `test_review` *(Run Deterministic Oracle)* | `harness` | `verify` | `test-verifier` | `tests`, `test-report.json`, `max_retries: 6` | `pass -> push_pr`, `backtrack_implement -> implement`, `backtrack_plan -> $replan` |
+| `test_review` *(Run Deterministic Oracle)* | `harness` | `verify` | `test-verifier` | `tests`, `test-report.json`, `oracle-notes.md`, `max_retries: 6` | `pass -> push_pr`, `backtrack_implement -> implement`, `backtrack_plan -> $replan` |
 | `push_pr` | `harness` | `pr_and_merge` | `release-operator` | `pr-result.json` | `pass -> pr_review_wait` |
 | `pr_review_wait` | `wait` | `pr_and_merge` | — | `pr-sensor` (90 s) | `approved_and_green -> merge`, `merged_externally -> $change_done`, `restack_conflict -> conflict_resolve`, feedback -> `implement` |
 | `merge` | `harness` | `pr_and_merge` | `release-operator` | `require_human_confirm: true` | `pass -> $change_done`, `conflict -> $needs_intervention` |

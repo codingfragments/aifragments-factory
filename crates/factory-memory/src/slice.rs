@@ -4,6 +4,7 @@ use factory_domain::{
     MemoryDoc, MemoryLayer, MemorySourceKind, StageMemoryReadRule, TaskMemoryEntry,
     TaskMemoryScopeKind,
 };
+use serde::{Deserialize, Serialize};
 
 /// Default character budget for a compiled stage `memory-slice.md` (~6k tokens).
 pub const DEFAULT_MEMORY_SLICE_MAX_CHARS: usize = 24_000;
@@ -205,7 +206,7 @@ pub struct MemorySliceContextV2 {
 }
 
 /// Pinned provenance entry recorded in a stage bundle manifest.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlicedDocProvenance {
     pub doc_id: String,
     pub layer: MemoryLayer,
@@ -215,7 +216,7 @@ pub struct SlicedDocProvenance {
     pub truncated: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlicedTaskProvenance {
     pub scope_kind: TaskMemoryScopeKind,
     pub mem_key: String,
