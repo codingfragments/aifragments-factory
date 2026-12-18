@@ -1065,6 +1065,20 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         created_at_ms: 706,
     })
     .unwrap();
+    dest.upsert_run(&Run {
+        id: "run-beta-owned".into(),
+        requirement_id: "req-beta-owned".into(),
+        workflow_id: "feature-sdlc-v2".into(),
+        workflow_yaml: factory_engine::FEATURE_SDLC_V2_YAML.into(),
+        status: RunStatus::Completed,
+        current_stage: "discover".into(),
+        workspace: ws.clone(),
+        workspace_materialized: false,
+        pr_set: vec![],
+        created_at_ms: 706,
+        updated_at_ms: 706,
+    })
+    .unwrap();
 
     let mut hijack_bundle = cfg_only_bundle.clone();
     hijack_bundle.data.repositories.push(Repository {
@@ -1118,11 +1132,26 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
             repo_id: "repo-beta-owned".into(),
             repo_path: "/evil".into(),
         });
+    let mut masked_run_id_bundle = cfg_only_bundle.clone();
+    masked_run_id_bundle.data.runs.push(Run {
+        id: "run-beta-owned".into(),
+        requirement_id: "req-1".into(), // Atlas requirement ID trying to mask Beta's existing `run-beta-owned`!
+        workflow_id: "feature-sdlc-v2".into(),
+        workflow_yaml: factory_engine::FEATURE_SDLC_V2_YAML.into(),
+        status: RunStatus::Completed,
+        current_stage: "discover".into(),
+        workspace: ws.clone(),
+        workspace_materialized: false,
+        pr_set: vec![],
+        created_at_ms: 709,
+        updated_at_ms: 709,
+    });
     for dry_run in [true, false] {
         for bad_b in [
             &hijack_bundle,
             &foreign_req_bundle,
             &foreign_run_bundle,
+            &masked_run_id_bundle,
             &bad_ov_bundle,
         ] {
             assert!(matches!(
@@ -1147,7 +1176,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
             .project_id,
         "proj-beta"
     );
-    assert_eq!(dest.list_runs().unwrap().len(), 1);
+    assert_eq!(dest.list_runs().unwrap().len(), 2);
 
     // P0 #4 (Pass 2 & 3): Credential-bearing query string AND fragment in MCP URL are rejected!
     assert!(!is_valid_credential_free_http_url(

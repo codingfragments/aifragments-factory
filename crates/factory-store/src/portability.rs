@@ -1012,22 +1012,46 @@ impl FactoryStore {
             }
         }
 
-        // P1 #2 (Pass 3): In `ReplaceProject`, verify EVERY imported Run and referenced destination Run
-        // belongs strictly to the single resolved target project (never appending history to another project!).
-        if let Some(ref target_pid) = replace_target_pid {
-            let mut req_to_proj: BTreeMap<String, String> = existing_reqs
-                .iter()
-                .map(|r| (r.id.clone(), r.project_id.clone()))
-                .collect();
-            for r in &bundle.data.requirements {
-                req_to_proj.insert(r.id.clone(), preview_proj_id(&r.project_id));
+        // P1 #2 (Pass 3 & 4): Verify immutable destination Run->Project ownership (never masking a
+        // foreign destination Run with an incoming Run carrying the same ID!), AND in `ReplaceProject`
+        // verify EVERY imported Run and referenced destination Run belongs strictly to `target_pid`!
+        let mut req_to_proj: BTreeMap<String, String> = existing_reqs
+            .iter()
+            .map(|r| (r.id.clone(), r.project_id.clone()))
+            .collect();
+        for r in &bundle.data.requirements {
+            req_to_proj
+                .entry(r.id.clone())
+                .or_insert_with(|| preview_proj_id(&r.project_id));
+        }
+        let mut dest_run_to_proj: BTreeMap<String, String> = BTreeMap::new();
+        for run in existing_runs.values() {
+            if let Some(pid) = req_to_proj.get(&run.requirement_id) {
+                dest_run_to_proj.insert(run.id.clone(), pid.clone());
             }
-            let mut run_to_proj: BTreeMap<String, String> = BTreeMap::new();
-            for run in existing_runs.values() {
-                if let Some(pid) = req_to_proj.get(&run.requirement_id) {
-                    run_to_proj.insert(run.id.clone(), pid.clone());
+        }
+        for run in &bundle.data.runs {
+            if let Some(dest_pid) = dest_run_to_proj.get(&run.id) {
+                if let Some(incoming_pid) = req_to_proj.get(&run.requirement_id)
+                    && dest_pid != incoming_pid
+                {
+                    return Err(StoreError::TransitionConflict(format!(
+                        "run `{}` already belongs to destination project `{dest_pid}` (cannot reassign to `{incoming_pid}`)",
+                        run.id
+                    )));
+                }
+                if let Some(ref target_pid) = replace_target_pid
+                    && dest_pid != target_pid
+                {
+                    return Err(StoreError::TransitionConflict(format!(
+                        "`replace-project` run `{}` collides with destination run belonging to foreign project `{dest_pid}`",
+                        run.id
+                    )));
                 }
             }
+        }
+        if let Some(ref target_pid) = replace_target_pid {
+            let mut run_to_proj = dest_run_to_proj;
             for run in &bundle.data.runs {
                 let owner_pid = req_to_proj.get(&run.requirement_id).ok_or_else(|| {
                     StoreError::TransitionConflict(format!(
@@ -1041,7 +1065,9 @@ impl FactoryStore {
                         run.id, run.requirement_id
                     )));
                 }
-                run_to_proj.insert(run.id.clone(), owner_pid.clone());
+                run_to_proj
+                    .entry(run.id.clone())
+                    .or_insert_with(|| owner_pid.clone());
             }
             for rid in &referenced_run_ids {
                 if let Some(owner_pid) = run_to_proj.get(rid)
