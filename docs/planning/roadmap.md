@@ -52,3 +52,11 @@ All major architectural seams are locked under `docs/planning/rfcs/`, `docs/plan
 4. **[RFC-004](rfcs/RFC-004-workflow-v2-plans-stacked-prs-orthogonal-memory.md):** Workflow v2 (`harness`/`human`/`wait`/`change_loop`), First-Class `Plan` & `Change` Entities, External PR Review/Merge Sensors, Stacked PRs + `merge-verifier`, and Orthogonal 6-Dimension Hybrid Memory + Awareness Feed *(backed by [Briefing & Decision Record](decisions/2026-workflow-v2-plans-memory-briefing.md))*.
 5. **[RFC-005](rfcs/RFC-005-cli-packaging-release-homebrew.md):** Unified `factory` CLI, Embedded Web UI Assets, Cross-Platform Release Packaging & Homebrew Tap.
 6. **[RFC-006](rfcs/RFC-006-intake-config-portability-bmad-parallelism.md):** Pure `Queued` Intake Backlog, Integration API & `factory mcp`, Phased External Tracker Import (Generic API/CLI → GitHub Issues → Linear), Multi-Node Portable `Repository` Paths (`rel_path` + `git_url` mirrors), Full/Partial SQLite `export`/`import`, and BMAD `max_concurrent_changes` + Planning-Phase Concurrency Analysis *(backed by [Product Briefing 2026-12-18](productBriefs/2026-12-18-intake-config-parallel-bmad-brief.md))*.
+
+---
+
+## 5. Optional Future Workflow & Methodology Ideas
+
+All 10 shipped Workflow v2 playbooks (5 core + 5 methodology playbooks: GSD Waves, Superpowers TDD, OpenSpec Brownfield, Ralph Oracle, and BMAD Agile) are indexed in **[Workflow v2 Catalog & Index](../workflows/README.md)**.
+
+Additional methodologies and orchestration extensions—including **GitHub Spec Kit (`speckit-constitution-v2`)**, **Kiro-style EARS SDD**, **Agent OS Standards Packs**, **Scheduled Compound Engineering Retro Loops**, **Multi-Model Council / Tournament Fan-Out (`StageKind::Fanout`)**, and **Persistent Issue-Graph Trackers (Beads / Gas Town / Linear / GitHub Issues)**—are explicitly marked as optional future enhancements and documented in **[Optional Future Workflow Enhancements & Roadmap Ideas](../workflows/future-roadmap.md)**.
