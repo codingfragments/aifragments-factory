@@ -1409,7 +1409,8 @@ stages:
           read:
             - { scope: repo, max_bytes: 10240 }
             - { scope: persona, max_bytes: 4096 }
-            - { scope: task, keys: [initiative.checklist_plan, change.oracle_notes, change.review_comments], max_bytes: 8192 }
+            - { scope: task, keys: [change.oracle_notes, change.review_comments], max_bytes: 4096 }
+            - { scope: task, keys: [initiative.checklist_plan], max_bytes: 4096 }
           write: [task.change.oracle_notes]
           in_repo_memory_editable: true
         outputs: [oracle-notes.md]
@@ -1427,7 +1428,8 @@ stages:
         memory:
           read:
             - { scope: repo, max_bytes: 8192 }
-            - { scope: task, keys: [initiative.checklist_plan, change.oracle_notes], max_bytes: 6144 }
+            - { scope: task, keys: [change.oracle_notes], max_bytes: 3072 }
+            - { scope: task, keys: [initiative.checklist_plan], max_bytes: 3072 }
           write: [task.change.oracle_notes]
         outputs: [test-report.json, oracle-notes.md]
         transitions:

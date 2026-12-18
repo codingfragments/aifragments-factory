@@ -725,15 +725,31 @@ changes:
     depends_on: []
     acceptance_criteria: [ORIGINAL_STALE_ORACLE]
 "#;
-    let edited_plan_yaml = r#"plan_version: 1
-summary: Operator-edited oracle checklist
+    // Make the operator-edited plan > 9 KiB (larger than the old shared 8192-byte task budget)
+    // to prove `change.oracle_notes` has its own dedicated budget and is never starved by large checklists!
+    let mut padded_criteria = String::new();
+    for i in 1..=80 {
+        padded_criteria.push_str(&format!(
+            "      - \"Checklist requirement #{i:02}: ensure crate module_{i:02} passes strict clippy and unit tests without regressions\"\n"
+        ));
+    }
+    let edited_plan_yaml = format!(
+        r#"plan_version: 1
+summary: Operator-edited large oracle checklist
 changes:
   - id: ch-pkg-1
     title: Package 1
     target_repos: [api]
     depends_on: []
-    acceptance_criteria: ["EDITED_ORACLE_CMD: cargo test --all-features"]
-"#;
+    acceptance_criteria:
+      - "EDITED_ORACLE_CMD: cargo test --all-features"
+{padded_criteria}"#
+    );
+    assert!(
+        edited_plan_yaml.len() > 8192,
+        "test fixture must exceed 8192 bytes (got {})",
+        edited_plan_yaml.len()
+    );
     write_stage_artifact(&env.work_root, &plan_att.id, "plan.yaml", plan_yaml);
     mark_attempt_done(&env.store, &plan_att.id, StageVerdict::Pass);
     let gate = env
@@ -1420,6 +1436,146 @@ async fn task_memory_validation_replay_idempotency_and_truncation_rejection() {
     assert_eq!(
         rev_after_duplicate, 1,
         "identical task-memory content MUST NOT inflate revision"
+    );
+
+    let _ = fs::remove_dir_all(&env.tmp);
+}
+
+#[tokio::test]
+async fn flat_singleton_workflow_task_prefix_reads_and_fallback_provenance() {
+    let env = setup_env("flat-singleton");
+    let flat_yaml = r#"id: bugfix-mem-v2
+version: 2
+workflow_family: bugfix-fast
+summary: Flat singleton workflow with initiative task memory.
+description: Tests outer initiative writes on implicit singleton Change runs, `task.`-prefixed read keys, and fallback bundle provenance.
+best_use: Regression test for flat singleton workflows.
+task_memory:
+  initiative:
+    - { key: repro, file: repro.md }
+stages:
+  - id: reproduce
+    label: "Reproduce Bug"
+    kind: harness
+    board_column: discover
+    persona: staff-explorer
+    max_retries: 2
+    memory:
+      write: [task.initiative.repro]
+    outputs: [repro.md]
+    transitions:
+      pass: implement
+  - id: implement
+    label: "Fix Bug"
+    kind: harness
+    board_column: implement
+    persona: careful-implementer
+    max_retries: 3
+    memory:
+      read:
+        - { scope: task, keys: [task.initiative.repro], max_bytes: 4096 }
+    transitions:
+      pass: push_pr
+  - id: push_pr
+    label: "Push PR"
+    kind: harness
+    board_column: pr_and_merge
+    persona: release-operator
+    max_retries: 2
+    outputs: [pr-result.json]
+    transitions:
+      pass: pr_review_wait
+  - id: pr_review_wait
+    label: "PR Awaiting Review"
+    kind: wait
+    board_column: pr_and_merge
+    max_cycles: 3
+    sensor:
+      plugin: pr-sensor
+      poll_interval_secs: 90
+      config: {}
+    transitions:
+      merged_externally: $completed
+      closed_without_merge: $needs_intervention
+"#;
+    let started = env
+        .engine
+        .start_requirement(
+            &env.store,
+            StartRequirementInput {
+                project_id: "proj-test".into(),
+                title: "Singleton task memory test".into(),
+                description: "Verify initiative write on flat singleton workflow.".into(),
+                target_repo_ids: vec!["repo-api".into()],
+                workflow_yaml: Some(flat_yaml.into()),
+            },
+        )
+        .await
+        .unwrap();
+    let run_id = started.run.id.clone();
+    let repro_att = started.initial_attempt;
+    assert_eq!(repro_att.stage_id, "reproduce");
+    // Implicit singleton workflow assigns a Change ID even on top-level outer stages!
+    assert!(repro_att.change_id.is_some());
+
+    write_stage_artifact(
+        &env.work_root,
+        &repro_att.id,
+        "repro.md",
+        "SINGLETON_REPRO_MARKER: panic at line 99",
+    );
+    mark_attempt_done(&env.store, &repro_att.id, StageVerdict::Pass);
+    let imp_att = env
+        .engine
+        .advance_after_stage_completion(&env.store, &run_id, &repro_att.id, None, None, None)
+        .await
+        .unwrap()
+        .launched_attempt
+        .unwrap();
+    assert_eq!(imp_att.stage_id, "implement");
+
+    // 1. Verify `repro.md` was ingested as Initiative task memory and delivered via `task.initiative.repro`!
+    let imp_launch = env
+        .harness
+        .take_launches()
+        .into_iter()
+        .find(|l| l.attempt_id == imp_att.id)
+        .unwrap();
+    assert!(
+        imp_launch
+            .memory_slice_markdown
+            .contains("SINGLETON_REPRO_MARKER: panic at line 99"),
+        "flat singleton `implement` must receive initiative `repro` via `task.initiative.repro` key: {}",
+        imp_launch.memory_slice_markdown
+    );
+
+    // 2. Advance to `push_pr` (v2 stage with NO explicit `memory.read` rules) and verify fallback
+    //    bundle STILL carries manifest-hashed `memory-provenance.json`!
+    mark_attempt_done(&env.store, &imp_att.id, StageVerdict::Pass);
+    let push_att = env
+        .engine
+        .advance_after_stage_completion(&env.store, &run_id, &imp_att.id, None, None, None)
+        .await
+        .unwrap()
+        .launched_attempt
+        .unwrap();
+    assert_eq!(push_att.stage_id, "push_pr");
+    let push_launch = env
+        .harness
+        .take_launches()
+        .into_iter()
+        .find(|l| l.attempt_id == push_att.id)
+        .unwrap();
+    let push_bundle = PathBuf::from(&push_launch.bundle_dir);
+    let push_manifest: BundleManifest =
+        serde_json::from_str(&fs::read_to_string(push_bundle.join("manifest.json")).unwrap())
+            .unwrap();
+    assert!(
+        push_manifest
+            .files
+            .iter()
+            .any(|f| f.path == "memory-provenance.json"),
+        "v2 fallback bundle without explicit memory.read rules must still emit manifest-hashed memory-provenance.json"
     );
 
     let _ = fs::remove_dir_all(&env.tmp);

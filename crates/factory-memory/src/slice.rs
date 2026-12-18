@@ -412,12 +412,13 @@ enum AppendResult {
 }
 
 fn parse_task_key(raw: &str) -> (Option<TaskMemoryScopeKind>, &str) {
-    if let Some(rest) = raw.strip_prefix("initiative.") {
+    let normalized = raw.strip_prefix("task.").unwrap_or(raw);
+    if let Some(rest) = normalized.strip_prefix("initiative.") {
         (Some(TaskMemoryScopeKind::Initiative), rest)
-    } else if let Some(rest) = raw.strip_prefix("change.") {
+    } else if let Some(rest) = normalized.strip_prefix("change.") {
         (Some(TaskMemoryScopeKind::Change), rest)
     } else {
-        (None, raw)
+        (None, normalized)
     }
 }
 
@@ -485,5 +486,30 @@ fn append_bounded_section(
         markdown.push_str(suffix);
         *used_bytes = budget_bytes;
         AppendResult::Truncated
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_task_key_accepts_optional_task_prefix_for_initiative_and_change() {
+        assert_eq!(
+            parse_task_key("initiative.phase_plan"),
+            (Some(TaskMemoryScopeKind::Initiative), "phase_plan")
+        );
+        assert_eq!(
+            parse_task_key("task.initiative.phase_plan"),
+            (Some(TaskMemoryScopeKind::Initiative), "phase_plan")
+        );
+        assert_eq!(
+            parse_task_key("change.oracle_notes"),
+            (Some(TaskMemoryScopeKind::Change), "oracle_notes")
+        );
+        assert_eq!(
+            parse_task_key("task.change.oracle_notes"),
+            (Some(TaskMemoryScopeKind::Change), "oracle_notes")
+        );
     }
 }
