@@ -32,6 +32,7 @@ fn seed_nodes(store: &FactoryStore) -> StoreResult<()> {
         ssh_host: None,
         work_root: "~/.aifragments-factory/work".into(),
         projects_root: None,
+        max_concurrent_stages: None,
         health: NodeHealth {
             status: NodeStatus::Online,
             message: Some("Rex server connected; pi 1.8.0 ready".into()),
@@ -50,6 +51,7 @@ fn seed_nodes(store: &FactoryStore) -> StoreResult<()> {
         ssh_host: Some("ssh://devbox-eu-1".into()),
         work_root: "/home/dev/.aifragments-factory/work".into(),
         projects_root: Some("/home/dev/projects".into()),
+        max_concurrent_stages: None,
         health: NodeHealth {
             status: NodeStatus::Offline,
             message: Some("Configured for M2 outbound SSH fleet".into()),
@@ -1706,6 +1708,7 @@ stages:
             artifact_ids: vec!["art-gw-web-review".into()],
             transitions: vec!["approve".into(), "revise".into()],
             allow_plan_edit: false,
+            concurrency_review_required: false,
         },
         response: None,
         created_at_ms: BASE_TS + 61_700,

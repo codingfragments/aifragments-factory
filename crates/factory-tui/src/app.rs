@@ -77,6 +77,10 @@ pub enum AppCommand {
     StartQueuedRequirement {
         requirement_id: String,
     },
+    LoadConcurrencyReport {
+        gate_id: String,
+        run_id: String,
+    },
     Quit,
 }
 
@@ -99,6 +103,10 @@ pub enum CommandResult {
     QueuedRequirementStarted {
         requirement_id: String,
         result: Result<StartRequirementResponse, String>,
+    },
+    ConcurrencyReportLoaded {
+        gate_id: String,
+        result: Result<PlanConcurrencyReport, String>,
     },
 }
 
@@ -188,6 +196,14 @@ pub enum GateModalKind {
         cursor: usize,
         /// `None` until the operator explicitly selects a transition (`Space`/`a` or navigating + selecting).
         selected_idx: Option<usize>,
+        /// Optional pinned BMAD `plan-concurrency-report.json` loaded for `plan_signoff` (RFC-006 §5.2).
+        concurrency_report: Option<PlanConcurrencyReport>,
+        /// Visible error if structured concurrency report failed to load (never silently ignored — P1 #9).
+        concurrency_error: Option<String>,
+        /// Manual scroll position (`None` = auto-follow transition cursor; `Some(y)` = explicit report scroll — P1 #7).
+        report_scroll: Option<u16>,
+        /// Explicit operator acknowledgment toggle (`b`) for `Blocker` findings under `block_on_overlap`.
+        acknowledge_blockers: bool,
         note: String,
         editing_note: bool,
     },
@@ -247,6 +263,10 @@ impl GateModalState {
                 transitions: transitions.clone(),
                 cursor: 0,
                 selected_idx: None,
+                concurrency_report: None,
+                concurrency_error: None,
+                report_scroll: None,
+                acknowledge_blockers: false,
                 note: String::new(),
                 editing_note: false,
             },
@@ -365,6 +385,7 @@ impl GateModalState {
             GateModalKind::HumanStageDecision {
                 transitions,
                 selected_idx,
+                acknowledge_blockers,
                 note,
                 ..
             } => {
@@ -376,12 +397,16 @@ impl GateModalState {
                 let chosen = transitions
                     .get(*idx)
                     .ok_or_else(|| "no transition declared".to_string())?;
+                let mut obj = serde_json::Map::new();
+                obj.insert("transition".into(), serde_json::json!(chosen));
                 let trimmed = note.trim();
-                if trimmed.is_empty() {
-                    Ok(serde_json::json!({ "transition": chosen }))
-                } else {
-                    Ok(serde_json::json!({ "transition": chosen, "note": trimmed }))
+                if !trimmed.is_empty() {
+                    obj.insert("note".into(), serde_json::json!(trimmed));
                 }
+                if *acknowledge_blockers {
+                    obj.insert("acknowledge_blockers".into(), serde_json::json!(true));
+                }
+                Ok(serde_json::Value::Object(obj))
             }
             GateModalKind::Ask { questions, .. } => {
                 let mut answers = serde_json::Map::new();
@@ -869,6 +894,28 @@ impl App {
                     }
                 }
             }
+            CommandResult::ConcurrencyReportLoaded { gate_id, result } => {
+                if let Some(ActiveModal::Gate(ref mut gm)) = self.modal
+                    && gm.gate_id == gate_id
+                    && let GateModalKind::HumanStageDecision {
+                        ref mut concurrency_report,
+                        ref mut concurrency_error,
+                        ..
+                    } = gm.kind
+                {
+                    match result {
+                        Ok(report) => {
+                            *concurrency_report = Some(report);
+                            *concurrency_error = None;
+                        }
+                        Err(err) => {
+                            *concurrency_report = None;
+                            *concurrency_error = Some(err);
+                        }
+                    }
+                }
+                None
+            }
             CommandResult::QueuedRequirementStarted {
                 requirement_id,
                 result,
@@ -979,13 +1026,9 @@ impl App {
                 self.open_feedback_modal();
                 None
             }
-            KeyCode::Char('g') => {
-                self.open_gate_modal_for_context();
-                None
-            }
+            KeyCode::Char('g') => self.open_gate_modal_for_context(),
             KeyCode::Enter if self.active_tab == ActiveTab::Gates => {
-                self.open_gate_modal_for_context();
-                None
+                self.open_gate_modal_for_context()
             }
             KeyCode::Char('x') => self.trigger_rex_focus(),
             KeyCode::Char('S') => {
@@ -1174,19 +1217,20 @@ impl App {
     }
 
     /// P1-2: On Runs/Hub tabs, ONLY open a pending gate belonging to the selected run (never another run's gate).
-    fn open_gate_modal_for_context(&mut self) {
-        match self.active_tab {
+    fn open_gate_modal_for_context(&mut self) -> Option<AppCommand> {
+        let gate = match self.active_tab {
             ActiveTab::Gates => {
                 if let Some(gate) = self.selected_gate().cloned() {
-                    self.modal = Some(ActiveModal::Gate(GateModalState::from_gate(&gate)));
+                    gate
                 } else {
                     self.set_toast(ToastTone::Info, "No pending interactive gates to resolve.");
+                    return None;
                 }
             }
             _ => {
                 let Some(run) = self.selected_run() else {
                     self.set_toast(ToastTone::Info, "No run selected.");
-                    return;
+                    return None;
                 };
                 let run_id = run.id.clone();
                 if let Some(gate) = self
@@ -1195,7 +1239,7 @@ impl App {
                     .find(|g| g.run_id == run_id)
                     .cloned()
                 {
-                    self.modal = Some(ActiveModal::Gate(GateModalState::from_gate(&gate)));
+                    gate
                 } else {
                     self.set_toast(
                         ToastTone::Info,
@@ -1203,9 +1247,36 @@ impl App {
                             "Selected run `{run_id}` has no pending gates (press '2' for all Gates)."
                         ),
                     );
+                    return None;
                 }
             }
-        }
+        };
+        let conc_cmd = match &gate.request {
+            GatePayload::HumanStageDecision {
+                artifact_ids,
+                allow_plan_edit,
+                concurrency_review_required,
+                ..
+            } => {
+                let has_conc_art = artifact_ids.iter().any(|aid| {
+                    self.snapshot
+                        .artifacts
+                        .iter()
+                        .any(|a| &a.id == aid && a.name == "plan-concurrency-report.json")
+                });
+                if *concurrency_review_required || *allow_plan_edit || has_conc_art {
+                    Some(AppCommand::LoadConcurrencyReport {
+                        gate_id: gate.id.clone(),
+                        run_id: gate.run_id.clone(),
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        self.modal = Some(ActiveModal::Gate(GateModalState::from_gate(&gate)));
+        conc_cmd
     }
 
     /// P2-5: On Gates tab, resolve feedback metadata from the selected gate's run/attempt rather than `selected_run()`.
@@ -1443,21 +1514,50 @@ impl App {
                 transitions,
                 cursor,
                 selected_idx,
+                concurrency_report,
+                report_scroll,
+                acknowledge_blockers,
                 note,
                 editing_note,
                 ..
             } => match key.code {
                 KeyCode::Tab => {
                     *editing_note = !*editing_note;
+                    *report_scroll = None;
+                    None
+                }
+                KeyCode::PageUp | KeyCode::Char('[') if !*editing_note => {
+                    *report_scroll = Some(match *report_scroll {
+                        None => 0,
+                        Some(y) => y.saturating_sub(3),
+                    });
+                    None
+                }
+                KeyCode::PageDown | KeyCode::Char(']') if !*editing_note => {
+                    *report_scroll = Some(report_scroll.unwrap_or(0).saturating_add(3));
+                    None
+                }
+                KeyCode::Char('b') if !*editing_note => {
+                    // P1 #7: Only allow blocker acknowledgment when a loaded report actually has Blockers!
+                    let has_blockers = concurrency_report.as_ref().is_some_and(|r| {
+                        r.findings
+                            .iter()
+                            .any(|f| f.severity == ConcurrencyFindingSeverity::Blocker)
+                    });
+                    if has_blockers {
+                        *acknowledge_blockers = !*acknowledge_blockers;
+                    }
                     None
                 }
                 KeyCode::Up | KeyCode::Left | KeyCode::Char('k') if !*editing_note => {
+                    *report_scroll = None;
                     if *cursor > 0 {
                         *cursor -= 1;
                     }
                     None
                 }
                 KeyCode::Down | KeyCode::Right | KeyCode::Char('j') if !*editing_note => {
+                    *report_scroll = None;
                     if *cursor + 1 < transitions.len() {
                         *cursor += 1;
                     }

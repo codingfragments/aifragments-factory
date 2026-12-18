@@ -25,6 +25,7 @@ import type {
 	MemorySearchResponse,
 	PatchRequirementRequest,
 	PersonaActionResponse,
+	PlanConcurrencyReport,
 	PromoteFeedbackRequest,
 	PromoteFeedbackResponse,
 	Requirement,
@@ -357,6 +358,33 @@ export const factoryApi = {
 		return fetchJson<ArtifactContentResponse>(
 			`${base}/api/artifacts/${encodeURIComponent(artifactId)}/content`,
 			{ signal }
+		);
+	},
+
+	async getRunConcurrencyReport(
+		runId: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<PlanConcurrencyReport> {
+		return fetchJson<PlanConcurrencyReport>(
+			`${base}/api/runs/${encodeURIComponent(runId)}/concurrency-report`,
+			{ signal }
+		);
+	},
+
+	async analyzeRunPlan(
+		runId: string,
+		planYaml: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<PlanConcurrencyReport> {
+		return fetchJson<PlanConcurrencyReport>(
+			`${base}/api/runs/${encodeURIComponent(runId)}/analyze-plan`,
+			{
+				method: 'POST',
+				body: JSON.stringify({ plan_yaml: planYaml }),
+				signal
+			}
 		);
 	},
 

@@ -1072,4 +1072,106 @@ mod tests {
             "expected selected 12th overflow backlog item to be scrolled into view, rendered:\n{rendered}"
         );
     }
+
+    #[tokio::test]
+    async fn tui_human_stage_modal_scrolls_many_blockers_and_guards_acknowledgment_key() {
+        let client = DemoTuiClient::new().unwrap();
+        let mut snap = client.fetch_state().await.unwrap();
+        snap.gates.push(GateRecord {
+            id: "gate-conc-scroll".into(),
+            run_id: snap.runs[0].id.clone(),
+            attempt_id: snap.stage_attempts[0].id.clone(),
+            gate_type: GateType::HumanStageDecision,
+            status: GateStatus::Pending,
+            request: GatePayload::HumanStageDecision {
+                stage_id: "plan_signoff".into(),
+                stage_label: Some("Plan Signoff".into()),
+                prompt: Some("Review BMAD concurrency findings".into()),
+                artifact_ids: vec![],
+                transitions: vec!["approve".into(), "revise".into()],
+                allow_plan_edit: true,
+                concurrency_review_required: true,
+            },
+            response: None,
+            created_at_ms: 100,
+            resolved_at_ms: None,
+        });
+        let mut app = App::new(
+            snap,
+            ThemeKind::Macchiato,
+            false,
+            "http://127.0.0.1:4170".into(),
+        );
+        app.handle_key(key(KeyCode::Char('2')));
+        // Select the new pending gate & open modal
+        while app.selected_gate().map(|g| g.id.as_str()) != Some("gate-conc-scroll") {
+            app.handle_key(key(KeyCode::Char('j')));
+        }
+        let cmd = app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(
+            cmd,
+            Some(AppCommand::LoadConcurrencyReport { .. })
+        ));
+
+        // P1 #7: Pressing 'b' BEFORE report loads MUST NOT enable `acknowledge_blockers`!
+        app.handle_key(key(KeyCode::Char('b')));
+        if let Some(ActiveModal::Gate(ref gm)) = app.modal
+            && let crate::app::GateModalKind::HumanStageDecision {
+                acknowledge_blockers,
+                ..
+            } = gm.kind
+        {
+            assert!(!acknowledge_blockers);
+        } else {
+            panic!("expected HumanStageDecision modal");
+        }
+
+        // Deliver a report with 10 distinct Blockers (exceeds 18-row bounded terminal viewport!)
+        let findings: Vec<PlanConcurrencyFinding> = (1..=10)
+            .map(|i| PlanConcurrencyFinding {
+                severity: ConcurrencyFindingSeverity::Blocker,
+                kind: ConcurrencyFindingKind::SameRepoPathOverlap,
+                change_ids: vec![format!("ch-{i}"), format!("ch-{}", i + 1)],
+                detail: format!("Blocker-{i:02} overlaps migration file"),
+                suggested_action: "Add depends_on".into(),
+            })
+            .collect();
+        app.apply_command_result(CommandResult::ConcurrencyReportLoaded {
+            gate_id: "gate-conc-scroll".into(),
+            result: Ok(PlanConcurrencyReport {
+                waves: vec![vec!["ch-1".into(), "ch-2".into()]],
+                theoretical_max_parallelism: 2,
+                effective_max_parallelism: 2,
+                findings,
+            }),
+        });
+
+        // Press '[' (or PageUp) to scroll to top of modal & verify Blocker-01 is visible on 80x18 terminal!
+        app.handle_key(key(KeyCode::Char('[')));
+        let mut term = Terminal::new(TestBackend::new(80, 18)).unwrap();
+        term.draw(|f| render(f, &app)).unwrap();
+        let buf = term.backend().buffer();
+        let mut rendered = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                rendered.push_str(buf[(x, y)].symbol());
+            }
+            rendered.push('\n');
+        }
+        assert!(
+            rendered.contains("Blocker-01"),
+            "expected Blocker-01 visible after scrolling up in bounded 80x18 viewport:\n{rendered}"
+        );
+
+        // Now pressing 'b' DOES toggle `acknowledge_blockers` because loaded report has Blockers!
+        app.handle_key(key(KeyCode::Char('b')));
+        if let Some(ActiveModal::Gate(ref gm)) = app.modal
+            && let crate::app::GateModalKind::HumanStageDecision {
+                acknowledge_blockers,
+                ..
+            } = gm.kind
+        {
+            assert!(acknowledge_blockers);
+        }
+    }
 }

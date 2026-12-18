@@ -77,6 +77,9 @@ pub trait TuiBackend: Send + Sync {
         requirement_id: &str,
         req: StartQueuedRequirementRequest,
     ) -> TuiResult<StartRequirementResponse>;
+    async fn fetch_artifact_content(&self, artifact_id: &str)
+    -> TuiResult<ArtifactContentResponse>;
+    async fn fetch_run_concurrency_report(&self, run_id: &str) -> TuiResult<PlanConcurrencyReport>;
     /// True only when running the local standalone in-memory demo client (no daemon).
     fn is_standalone_demo(&self) -> bool;
     fn endpoint_label(&self) -> String;
@@ -345,6 +348,23 @@ impl TuiBackend for HttpTuiClient {
         Self::decode_json(resp).await
     }
 
+    async fn fetch_artifact_content(
+        &self,
+        artifact_id: &str,
+    ) -> TuiResult<ArtifactContentResponse> {
+        validate_safe_path_id(artifact_id)?;
+        let url = self.endpoint(&["api", "artifacts", artifact_id, "content"])?;
+        let resp = self.http.get(url).send().await?;
+        Self::decode_json(resp).await
+    }
+
+    async fn fetch_run_concurrency_report(&self, run_id: &str) -> TuiResult<PlanConcurrencyReport> {
+        validate_safe_path_id(run_id)?;
+        let url = self.endpoint(&["api", "runs", run_id, "concurrency-report"])?;
+        let resp = self.http.get(url).send().await?;
+        Self::decode_json(resp).await
+    }
+
     fn is_standalone_demo(&self) -> bool {
         false
     }
@@ -498,6 +518,27 @@ impl TuiBackend for DemoTuiClient {
         Err(TuiError::BadInput(format!(
             "Starting queued requirement `{requirement_id}` is disabled in standalone --demo mode."
         )))
+    }
+
+    async fn fetch_artifact_content(
+        &self,
+        artifact_id: &str,
+    ) -> TuiResult<ArtifactContentResponse> {
+        Err(TuiError::Api {
+            status: 404,
+            message: format!(
+                "artifact `{artifact_id}` content unavailable in standalone --demo mode"
+            ),
+        })
+    }
+
+    async fn fetch_run_concurrency_report(&self, run_id: &str) -> TuiResult<PlanConcurrencyReport> {
+        Err(TuiError::Api {
+            status: 404,
+            message: format!(
+                "concurrency report for `{run_id}` unavailable in standalone --demo mode"
+            ),
+        })
     }
 
     fn is_standalone_demo(&self) -> bool {

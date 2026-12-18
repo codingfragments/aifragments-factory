@@ -1618,7 +1618,7 @@ stages:
     board_column: plan
     persona: staff-architect
     max_retries: 4
-    prompt: "Act as BMAD Scrum Master: shard prd.md and architecture.md into self-contained, ordered Story Changes in plan.yaml and plan.md with explicit acceptance_criteria."
+    prompt: "Act as BMAD Scrum Master: shard prd.md and architecture.md into self-contained, ordered Story Changes in plan.yaml and plan.md with explicit acceptance_criteria, touched_paths (identifying migrations, lockfiles, generated bindings, schemas, and shared routes), shared_resources, and depends_on edges whenever two Changes cannot safely merge concurrently."
     memory:
       read:
         - { scope: project, max_bytes: 16384 }
@@ -2016,6 +2016,9 @@ pub fn adapt_v1_to_v2(v1: &WorkflowSpec) -> WorkflowSpecV2 {
             sensor: None,
             source: None,
             execution: None,
+            max_concurrent_changes: None,
+            concurrency_policy: ConcurrencyPolicy::Warn,
+            count_external_waits_toward_cap: false,
             stages: vec![],
             transitions,
         });
@@ -2052,6 +2055,9 @@ pub fn adapt_v1_to_v2(v1: &WorkflowSpec) -> WorkflowSpecV2 {
                 sensor: None,
                 source: None,
                 execution: None,
+                max_concurrent_changes: None,
+                concurrency_policy: ConcurrencyPolicy::Warn,
+                count_external_waits_toward_cap: false,
                 stages: vec![],
                 transitions: gate_transitions,
             });
@@ -2144,6 +2150,15 @@ pub fn validate_workflow_v2(spec: &WorkflowSpecV2) -> EngineResult<()> {
                 return Err(EngineError::InvalidWorkflow {
                     workflow_id: spec.id.clone(),
                     reason: format!("change_loop stage `{}` must declare inner stages", s.id),
+                });
+            }
+            if s.max_concurrent_changes == Some(0) {
+                return Err(EngineError::InvalidWorkflow {
+                    workflow_id: spec.id.clone(),
+                    reason: format!(
+                        "change_loop stage `{}` max_concurrent_changes must be >= 1 when specified",
+                        s.id
+                    ),
                 });
             }
             if s.stages

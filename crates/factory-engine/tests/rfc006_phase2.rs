@@ -230,6 +230,7 @@ fn rfc006_phase2_validates_credential_free_git_urls_without_secret_disclosure_an
         ssh_host: Some("ssh://devbox".into()),
         work_root: "/home/dev/work".into(),
         projects_root: Some("/home/dev/projects".into()),
+        max_concurrent_stages: None,
         health: NodeHealth {
             status: NodeStatus::Online,
             message: None,
@@ -331,6 +332,7 @@ async fn rfc006_phase2_production_bare_mirror_clone_refresh_and_origin_mismatch_
         ssh_host: None,
         work_root: work_root.to_string_lossy().into_owned(),
         projects_root: None,
+        max_concurrent_stages: None,
         health: NodeHealth {
             status: NodeStatus::Online,
             message: None,
@@ -473,6 +475,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         ssh_host: Some("ssh://alice@devbox.internal".into()),
         work_root: "/Users/alice/.aifragments-factory/work".into(),
         projects_root: Some("/Users/alice/code".into()),
+        max_concurrent_stages: None,
         health: NodeHealth {
             status: NodeStatus::Online,
             message: None,
@@ -765,6 +768,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         ssh_host: Some("ssh://prod-us-2".into()),
         work_root: "/srv/us-2/work".into(),
         projects_root: Some("/srv/us-2/projects".into()),
+        max_concurrent_stages: None,
         health: NodeHealth {
             status: NodeStatus::Online,
             message: Some("Healthy".into()),
@@ -1346,6 +1350,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
             ssh_host: Some("ssh://us2".into()),
             work_root: "/srv/us2/work".into(),
             projects_root: None,
+            max_concurrent_stages: None,
             health: NodeHealth {
                 status: NodeStatus::Online,
                 message: None,

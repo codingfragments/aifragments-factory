@@ -1,3 +1,4 @@
+pub mod admission;
 pub mod bundles;
 pub mod checks;
 pub mod dag;
@@ -11,6 +12,7 @@ pub mod v2_runtime;
 pub mod workflow_v2;
 pub mod worktrees;
 
+pub use admission::{AdmissionDecision, StageAdmissionController};
 pub use bundles::{BundleBuilder, BundleManifest, BundleManifestEntry, PublishedBundle};
 pub use checks::{
     DocsCheckStatus, DocsCheckSummary, evaluate_living_docs, parse_memory_proposals,
@@ -24,9 +26,10 @@ pub use error::{EngineError, EngineResult};
 pub use orchestrator::{FactoryEngine, StageAdvanceOutcome, StartRequirementInput, StartedRun};
 pub use plan_v2::{
     PlanChangeSpecYaml, PlanDeliveryOverrideYaml, PlanSpecYaml, ReplanOutcome,
-    build_change_workspace, order_changes_by_plan, parse_and_validate_plan_yaml,
-    select_ready_changes, supersede_active_plan_for_replan,
-    supersede_active_plan_with_optional_draft,
+    analyze_plan_concurrency, apply_plan_delivery_override, build_change_workspace,
+    effective_max_concurrent_changes, extract_plan_delivery_override, glob_patterns_may_overlap,
+    order_changes_by_plan, parse_and_validate_plan_yaml, select_ready_changes,
+    supersede_active_plan_for_replan, supersede_active_plan_with_optional_draft,
 };
 pub use repo_resolver::{
     MIRROR_FETCH_REFSPEC, NodeRepoResolver, ResolvedNodeRepo, normalize_git_remote_for_compare,
@@ -44,7 +47,7 @@ pub use sensor::{
 pub use v2_runtime::{
     V2TransitionTarget, build_human_stage_and_gate, build_wait_stage_and_external_wait,
     find_stage_v2, open_human_stage_decision, resolve_attempt_v2_transition_target,
-    resolve_transition_target_from_key,
+    resolve_transition_target_from_key, stage_requires_concurrency_review,
 };
 pub use workflow_v2::{
     BMAD_AGILE_V2_YAML, BUGFIX_FAST_V2_YAML, BUILTIN_WORKFLOW_YAMLS, DOC_SYNC_V2_YAML,

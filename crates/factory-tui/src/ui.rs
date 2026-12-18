@@ -1305,6 +1305,9 @@ fn render_gate_modal(
             transitions,
             cursor,
             selected_idx,
+            concurrency_report,
+            concurrency_error,
+            acknowledge_blockers,
             note,
             editing_note,
             ..
@@ -1318,6 +1321,84 @@ fn render_gate_modal(
                     pr.clone(),
                     Style::default().fg(p.subtext1),
                 )));
+            }
+            if let Some(err) = concurrency_error {
+                body.push(Line::raw(""));
+                body.push(Line::from(Span::styled(
+                    format!("Concurrency report load error: {err}"),
+                    Style::default().fg(p.status_red),
+                )));
+            }
+            if let Some(conc) = concurrency_report {
+                body.push(Line::raw(""));
+                body.push(Line::from(Span::styled(
+                    format!(
+                        "BMAD Concurrency: {} wave(s) · max parallel {}/{} · {} finding(s)  (PgUp/PgDn or [/] scroll)",
+                        conc.waves.len(),
+                        conc.effective_max_parallelism,
+                        conc.theoretical_max_parallelism,
+                        conc.findings.len()
+                    ),
+                    Style::default().fg(p.teal).add_modifier(Modifier::BOLD),
+                )));
+                // P2 #12: ALWAYS render ALL `Blocker` findings FIRST (never clipped behind advisories!),
+                // followed by up to 3 Warning/Advisory findings + explicit overflow count!
+                let blockers: Vec<&PlanConcurrencyFinding> = conc
+                    .findings
+                    .iter()
+                    .filter(|f| f.severity == ConcurrencyFindingSeverity::Blocker)
+                    .collect();
+                let non_blockers: Vec<&PlanConcurrencyFinding> = conc
+                    .findings
+                    .iter()
+                    .filter(|f| f.severity != ConcurrencyFindingSeverity::Blocker)
+                    .collect();
+                for f in &blockers {
+                    body.push(Line::from(Span::styled(
+                        format!("  [Blocker] {}: {}", f.change_ids.join(","), f.detail),
+                        Style::default()
+                            .fg(p.status_red)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                }
+                for f in non_blockers.iter().take(3) {
+                    let sev_color = match f.severity {
+                        ConcurrencyFindingSeverity::Warning => p.status_yellow,
+                        _ => p.subtext1,
+                    };
+                    body.push(Line::from(Span::styled(
+                        format!(
+                            "  [{:?}] {}: {}",
+                            f.severity,
+                            f.change_ids.join(","),
+                            f.detail
+                        ),
+                        Style::default().fg(sev_color),
+                    )));
+                }
+                if non_blockers.len() > 3 {
+                    body.push(Line::from(Span::styled(
+                        format!(
+                            "  … +{} additional warning/advisory finding(s)",
+                            non_blockers.len() - 3
+                        ),
+                        Style::default().fg(p.subtext0),
+                    )));
+                }
+                if !blockers.is_empty() {
+                    body.push(Line::from(Span::styled(
+                        format!(
+                            "  [{}] Acknowledge {} concurrency blocker(s) (press 'b' to toggle)",
+                            if *acknowledge_blockers { "x" } else { " " },
+                            blockers.len()
+                        ),
+                        Style::default().fg(if *acknowledge_blockers {
+                            p.status_green
+                        } else {
+                            p.status_red
+                        }),
+                    )));
+                }
             }
             body.push(Line::raw(""));
             body.push(Line::from(Span::styled(
@@ -1521,8 +1602,16 @@ fn render_gate_modal(
     let focus_end_slice = &body[..(focus_line_idx + 1).min(body.len())];
     let focus_end_row = exact_wrapped_rows(focus_end_slice, modal_rows[1].width);
     let total_body_rows = exact_wrapped_rows(&body, modal_rows[1].width);
-    let body_scroll =
-        scroll_to_keep_focus_end_visible(focus_end_row, total_body_rows, modal_rows[1].height);
+    let max_body_scroll =
+        u16::try_from(total_body_rows.saturating_sub(usize::from(modal_rows[1].height)))
+            .unwrap_or(u16::MAX);
+    let body_scroll = match &gm.kind {
+        GateModalKind::HumanStageDecision {
+            report_scroll: Some(y),
+            ..
+        } => (*y).min(max_body_scroll),
+        _ => scroll_to_keep_focus_end_visible(focus_end_row, total_body_rows, modal_rows[1].height),
+    };
 
     frame.render_widget(
         Paragraph::new(body)

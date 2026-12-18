@@ -194,6 +194,10 @@ pub enum GatePayload {
         transitions: Vec<String>,
         #[serde(default)]
         allow_plan_edit: bool,
+        /// Canonical indicator set whenever this gate allows editing `plan.yaml` OR any
+        /// transition targets a `StageKind::ChangeLoop` stage (RFC-006 §5.2).
+        #[serde(default)]
+        concurrency_review_required: bool,
     },
 }
 

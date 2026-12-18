@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { page } from '$app/state';
+	import { factoryApi } from '$lib/api';
 	import { formatRunStatus, statusBadgeClasses } from '$lib/board';
 	import TaskHistoryDag from '$lib/components/TaskHistoryDag.svelte';
 	import type {
@@ -7,6 +8,7 @@
 		AskQuestion,
 		GateRecord,
 		JsonValue,
+		PlanConcurrencyReport,
 		StageAttemptStatus,
 		SteerMode
 	} from '$lib/generated';
@@ -44,7 +46,61 @@
 	let customText = $state<Record<string, string>>({});
 	let briefNotes = $state<Record<string, string>>({});
 	let editedPlanYaml = $state<Record<string, string>>({});
+	let planEditSeq = $state<Record<string, number>>({});
+	let acknowledgeBlockers = $state<Record<string, boolean>>({});
+	let acknowledgedForYaml = $state<Record<string, string>>({});
+	let refreshedConcurrency = $state<Record<string, PlanConcurrencyReport | null>>({});
+	let analyzedPlanYaml = $state<Record<string, string>>({});
+	// P1 #5: Key structured reports & errors strictly by `runId` so navigating between Runs
+	// NEVER leaks a previous Run's findings or suppresses a failed fetch!
+	let structuredConcurrencyByRun = $state<Record<string, PlanConcurrencyReport | null>>({});
+	let structuredConcurrencyErrorByRun = $state<Record<string, string | null>>({});
+	let analyzePlanError = $state<Record<string, string | null>>({});
+	let analyzingGateId = $state<string | null>(null);
 	let historyView = $state<'dag' | 'list'>('dag');
+
+	function handlePlanYamlEdited(gateId: string) {
+		const nextSeq = (planEditSeq[gateId] ?? 0) + 1;
+		planEditSeq = { ...planEditSeq, [gateId]: nextSeq };
+		// P1 #8: Every edit immediately invalidates any prior refreshed report & blocker acknowledgment!
+		refreshedConcurrency = { ...refreshedConcurrency, [gateId]: null };
+		analyzedPlanYaml = { ...analyzedPlanYaml, [gateId]: '' };
+		analyzePlanError = { ...analyzePlanError, [gateId]: null };
+		acknowledgeBlockers = { ...acknowledgeBlockers, [gateId]: false };
+		acknowledgedForYaml = { ...acknowledgedForYaml, [gateId]: '' };
+	}
+
+	async function handleReanalyzeEditedPlan(gateId: string) {
+		const yaml = (editedPlanYaml[gateId] ?? '').trim();
+		if (!yaml || !runId) return;
+		const reqSeq = planEditSeq[gateId] ?? 0;
+		analyzingGateId = gateId;
+		analyzePlanError = { ...analyzePlanError, [gateId]: null };
+		try {
+			const report = await factoryApi.analyzeRunPlan(runId, yaml);
+			// Discard stale out-of-order response if user already edited again!
+			if ((planEditSeq[gateId] ?? 0) !== reqSeq) return;
+			refreshedConcurrency = { ...refreshedConcurrency, [gateId]: report };
+			analyzedPlanYaml = { ...analyzedPlanYaml, [gateId]: yaml };
+			acknowledgeBlockers = { ...acknowledgeBlockers, [gateId]: false };
+			acknowledgedForYaml = { ...acknowledgedForYaml, [gateId]: '' };
+		} catch (err) {
+			if ((planEditSeq[gateId] ?? 0) !== reqSeq) return;
+			// Failed re-analysis MUST clear previous successful report & acknowledgment!
+			refreshedConcurrency = { ...refreshedConcurrency, [gateId]: null };
+			analyzedPlanYaml = { ...analyzedPlanYaml, [gateId]: '' };
+			acknowledgeBlockers = { ...acknowledgeBlockers, [gateId]: false };
+			acknowledgedForYaml = { ...acknowledgedForYaml, [gateId]: '' };
+			analyzePlanError = {
+				...analyzePlanError,
+				[gateId]: err instanceof Error ? err.message : 'Failed to analyze edited plan.yaml'
+			};
+		} finally {
+			if (analyzingGateId === gateId) {
+				analyzingGateId = null;
+			}
+		}
+	}
 
 	$effect(() => {
 		missionStore.setActiveRunId(runId || null);
@@ -52,12 +108,58 @@
 			void missionStore.loadRunEvents(runId);
 		}
 		// Pre-load artifacts linked to any pending StageApproval or HumanStageDecision gate
+		let needsStructuredConcurrency = false;
 		for (const g of pendingGates) {
 			if (g.request.type === 'stage_approval' || g.request.type === 'human_stage_decision') {
 				for (const artId of g.request.artifact_ids) {
 					void missionStore.loadArtifactContent(artId);
+					const artMeta = missionStore.snapshot.artifacts.find((a) => a.id === artId);
+					if (artMeta?.name === 'plan-concurrency-report.json') {
+						needsStructuredConcurrency = true;
+					}
+				}
+				if (
+					g.request.type === 'human_stage_decision' &&
+					(g.request.concurrency_review_required || g.request.allow_plan_edit)
+				) {
+					needsStructuredConcurrency = true;
 				}
 			}
+		}
+		// P1 #4 & P1 #5: Load full untruncated structured concurrency report keyed by `reqRunId`
+		// so large plans (>256 KiB artifact cap) render ALL structured findings and Run navigation
+		// never leaks stale reports or suppresses errors!
+		const reqRunId = runId;
+		if (needsStructuredConcurrency && reqRunId && !missionStore.staticMode) {
+			let cancelled = false;
+			factoryApi
+				.getRunConcurrencyReport(reqRunId)
+				.then((rep) => {
+					if (!cancelled) {
+						structuredConcurrencyByRun = { ...structuredConcurrencyByRun, [reqRunId]: rep };
+						structuredConcurrencyErrorByRun = {
+							...structuredConcurrencyErrorByRun,
+							[reqRunId]: null
+						};
+					}
+				})
+				.catch((err) => {
+					if (!cancelled) {
+						// Clear any stale cached report for this Run so the error banner is never suppressed!
+						structuredConcurrencyByRun = { ...structuredConcurrencyByRun, [reqRunId]: null };
+						structuredConcurrencyErrorByRun = {
+							...structuredConcurrencyErrorByRun,
+							[reqRunId]:
+								err instanceof Error
+									? err.message
+									: 'Failed to load structured concurrency report'
+						};
+					}
+				});
+			return () => {
+				cancelled = true;
+				missionStore.setActiveRunId(null);
+			};
 		}
 		return () => missionStore.setActiveRunId(null);
 	});
@@ -71,6 +173,24 @@
 			}
 		} catch {
 			// not an ArchCheckReport JSON
+		}
+		return null;
+	}
+
+	function tryParseConcurrencyReport(raw: string | undefined): PlanConcurrencyReport | null {
+		if (!raw) return null;
+		try {
+			const parsed = JSON.parse(raw) as Partial<PlanConcurrencyReport>;
+			if (
+				parsed &&
+				Array.isArray(parsed.waves) &&
+				Array.isArray(parsed.findings) &&
+				typeof parsed.effective_max_parallelism === 'number'
+			) {
+				return parsed as PlanConcurrencyReport;
+			}
+		} catch {
+			// not a PlanConcurrencyReport JSON
 		}
 		return null;
 	}
@@ -596,6 +716,46 @@
 							{@const linkedArts = missionStore.snapshot.artifacts.filter((a) =>
 								hsd.artifact_ids.includes(a.id)
 							)}
+							{@const currentYaml = (editedPlanYaml[gate.id] ?? '').trim()}
+							{@const hasEditedYaml = hsd.allow_plan_edit && currentYaml.length > 0}
+							{@const hasFreshEditedAnalysis =
+								hasEditedYaml &&
+								refreshedConcurrency[gate.id] !== null &&
+								refreshedConcurrency[gate.id] !== undefined &&
+								analyzedPlanYaml[gate.id] === currentYaml}
+							{@const hasConcurrencyArtifact = linkedArts.some(
+								(a) => a.name === 'plan-concurrency-report.json'
+							)}
+							{@const gateRequiresConcurrency =
+								hsd.concurrency_review_required ||
+								hsd.allow_plan_edit ||
+								hasConcurrencyArtifact}
+							{@const runStructuredConc = gateRequiresConcurrency
+								? (structuredConcurrencyByRun[runId] ?? null)
+								: null}
+							{@const runStructuredErr = gateRequiresConcurrency
+								? (structuredConcurrencyErrorByRun[runId] ?? null)
+								: null}
+							{@const baseConc = gateRequiresConcurrency
+								? (runStructuredConc ??
+									linkedArts
+										.map((a) =>
+											tryParseConcurrencyReport(missionStore.artifactContents[a.id]?.content)
+										)
+										.find((r) => r !== null) ??
+									null)
+								: null}
+							{@const activeConc = hasEditedYaml
+								? hasFreshEditedAnalysis
+									? refreshedConcurrency[gate.id]!
+									: null
+								: baseConc}
+							{@const hasBlockers =
+								activeConc?.findings.some((f) => f.severity === 'blocker') ?? false}
+							{@const canAckCurrentRevision =
+								gateRequiresConcurrency &&
+								hasBlockers &&
+								(!hasEditedYaml || hasFreshEditedAnalysis)}
 							<div class="space-y-3">
 								<div class="space-y-1">
 									<div class="text-xs font-semibold text-ctp-text">
@@ -611,6 +771,10 @@
 										{#each linkedArts as art (art.id)}
 											{@const loaded = missionStore.artifactContents[art.id]}
 											{@const arch = tryParseArchReport(loaded?.content)}
+											{@const conc =
+												art.name === 'plan-concurrency-report.json'
+													? (runStructuredConc ?? tryParseConcurrencyReport(loaded?.content))
+													: tryParseConcurrencyReport(loaded?.content)}
 											<div class="rounded border border-ctp-surface0 bg-ctp-base p-2.5 space-y-1.5">
 												<div class="flex items-center justify-between text-[11px] font-mono">
 													<span class="text-ctp-lavender font-semibold">{art.name}</span>
@@ -619,6 +783,38 @@
 												{#if arch}
 													<div class="text-xs font-mono text-ctp-text">
 														Cross-Arch Verdict: <span class="uppercase">{arch.verdict}</span>
+													</div>
+												{:else if conc}
+													<div class="space-y-2 text-xs">
+														<div class="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+															<span class="rounded bg-ctp-surface0 px-1.5 py-0.5 text-ctp-text">
+																{conc.waves.length} wave(s)
+															</span>
+															<span class="rounded bg-ctp-surface0 px-1.5 py-0.5 text-ctp-subtext1">
+																max parallel: {conc.effective_max_parallelism}/{conc.theoretical_max_parallelism}
+															</span>
+															<span class="rounded bg-ctp-surface0 px-1.5 py-0.5 text-ctp-subtext1">
+																{conc.findings.length} finding(s)
+															</span>
+														</div>
+														{#each conc.findings as finding, fi (fi)}
+															<div
+																class="rounded border px-2 py-1.5 space-y-0.5 text-[11px] {finding.severity ===
+																'blocker'
+																	? 'border-ctp-red/50 bg-ctp-red/12 text-ctp-status-red'
+																	: finding.severity === 'warning'
+																		? 'border-ctp-yellow/50 bg-ctp-yellow/12 text-ctp-status-yellow'
+																		: 'border-ctp-surface1 bg-ctp-mantle text-ctp-subtext1'}"
+															>
+																<div class="font-mono font-semibold uppercase">
+																	{finding.severity} · {finding.kind} ({finding.change_ids.join(', ')})
+																</div>
+																<div>{finding.detail}</div>
+																<div class="text-ctp-subtext0">
+																	Suggested: {finding.suggested_action}
+																</div>
+															</div>
+														{/each}
 													</div>
 												{:else if loaded}
 													<pre
@@ -631,17 +827,119 @@
 									</div>
 								{/if}
 
+								{#if gateRequiresConcurrency && !hasConcurrencyArtifact && baseConc}
+									<div class="rounded border border-ctp-surface0 bg-ctp-base p-2.5 space-y-2 text-xs">
+										<div class="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+											<span class="text-ctp-lavender font-semibold">plan-concurrency-report</span>
+											<span class="rounded bg-ctp-surface0 px-1.5 py-0.5 text-ctp-text">
+												{baseConc.waves.length} wave(s)
+											</span>
+											<span class="rounded bg-ctp-surface0 px-1.5 py-0.5 text-ctp-subtext1">
+												max parallel: {baseConc.effective_max_parallelism}/{baseConc.theoretical_max_parallelism}
+											</span>
+											<span class="rounded bg-ctp-surface0 px-1.5 py-0.5 text-ctp-subtext1">
+												{baseConc.findings.length} finding(s)
+											</span>
+										</div>
+										{#each baseConc.findings as finding, fi (fi)}
+											<div
+												class="rounded border px-2 py-1.5 space-y-0.5 text-[11px] {finding.severity ===
+												'blocker'
+													? 'border-ctp-red/50 bg-ctp-red/12 text-ctp-status-red'
+													: finding.severity === 'warning'
+														? 'border-ctp-yellow/50 bg-ctp-yellow/12 text-ctp-status-yellow'
+														: 'border-ctp-surface1 bg-ctp-mantle text-ctp-subtext1'}"
+											>
+												<div class="font-mono font-semibold uppercase">
+													{finding.severity} · {finding.kind} ({finding.change_ids.join(', ')})
+												</div>
+												<div>{finding.detail}</div>
+												<div class="text-ctp-subtext0">
+													Suggested: {finding.suggested_action}
+												</div>
+											</div>
+										{/each}
+									</div>
+								{/if}
+
+								{#if gateRequiresConcurrency && runStructuredErr && !baseConc}
+									<div class="rounded border border-ctp-red/50 bg-ctp-red/12 px-2.5 py-2 text-xs text-ctp-status-red">
+										Concurrency report error: {runStructuredErr}
+									</div>
+								{/if}
+
 								{#if hsd.allow_plan_edit}
-									<label class="block space-y-1 text-xs">
-										<span class="text-[11px] font-semibold text-ctp-subtext0">
-											Optional `plan.yaml` Override (validated before resolution):
-										</span>
-										<textarea
-											rows="5"
-											bind:value={editedPlanYaml[gate.id]}
-											placeholder="Leave blank to approve the drafted plan.yaml as-is..."
-											class="w-full rounded border border-ctp-surface1 bg-ctp-base p-2.5 font-mono text-[11px] text-ctp-text placeholder:text-ctp-overlay0"
-										></textarea>
+									<div class="space-y-2">
+										<label class="block space-y-1 text-xs">
+											<span class="text-[11px] font-semibold text-ctp-subtext0">
+												Optional `plan.yaml` Override (validated before resolution):
+											</span>
+											<textarea
+												rows="5"
+												bind:value={editedPlanYaml[gate.id]}
+												oninput={() => handlePlanYamlEdited(gate.id)}
+												placeholder="Leave blank to approve the drafted plan.yaml as-is..."
+												class="w-full rounded border border-ctp-surface1 bg-ctp-base p-2.5 font-mono text-[11px] text-ctp-text placeholder:text-ctp-overlay0"
+											></textarea>
+										</label>
+										{#if !missionStore.staticMode && hasEditedYaml}
+											<div class="flex items-center gap-2">
+												<button
+													type="button"
+													disabled={analyzingGateId === gate.id}
+													onclick={() => void handleReanalyzeEditedPlan(gate.id)}
+													class="rounded border border-ctp-lavender/50 bg-ctp-lavender/15 hover:bg-ctp-lavender/25 px-2.5 py-1 text-[11px] font-medium text-ctp-lavender cursor-pointer disabled:opacity-40"
+												>
+													{analyzingGateId === gate.id
+														? 'Analyzing…'
+														: 'Re-analyze Edited plan.yaml'}
+												</button>
+												{#if !hasFreshEditedAnalysis && !analyzePlanError[gate.id]}
+													<span class="text-[11px] text-ctp-status-yellow">
+														Edited YAML not yet analyzed — re-analyze to inspect concurrency blockers.
+													</span>
+												{/if}
+												{#if analyzePlanError[gate.id]}
+													<span class="text-[11px] text-ctp-status-red">
+														{analyzePlanError[gate.id]}
+													</span>
+												{/if}
+											</div>
+										{/if}
+										{#if hasFreshEditedAnalysis}
+											{@const rc = refreshedConcurrency[gate.id]!}
+											<div class="rounded border border-ctp-lavender/40 bg-ctp-base p-2.5 space-y-1.5 text-xs">
+												<div class="font-mono text-[11px] font-semibold text-ctp-lavender">
+													Refreshed Edited-Plan Concurrency ({rc.waves.length} wave(s), max parallel {rc.effective_max_parallelism}/{rc.theoretical_max_parallelism}, {rc.findings.length} finding(s))
+												</div>
+												{#each rc.findings as f, idx (idx)}
+													<div class="text-[11px] text-ctp-subtext1">
+														<span class="font-mono uppercase font-semibold">{f.severity}</span> · {f.detail}
+													</div>
+												{/each}
+											</div>
+										{/if}
+									</div>
+								{/if}
+
+								{#if canAckCurrentRevision}
+									<label class="inline-flex items-center gap-2 text-xs text-ctp-status-red cursor-pointer">
+										<input
+											type="checkbox"
+											checked={Boolean(acknowledgeBlockers[gate.id]) &&
+												(acknowledgedForYaml[gate.id] ?? '') ===
+													(hasEditedYaml ? currentYaml : '')}
+											onchange={(e) => {
+												const checked = (e.currentTarget as HTMLInputElement).checked;
+												acknowledgeBlockers = { ...acknowledgeBlockers, [gate.id]: checked };
+												acknowledgedForYaml = {
+													...acknowledgedForYaml,
+													[gate.id]: checked ? (hasEditedYaml ? currentYaml : '') : ''
+												};
+											}}
+											class="rounded border-ctp-red accent-ctp-red"
+										/>
+										<span>Acknowledge concurrency blocker(s) and allow approval</span>
 									</label>
 								{/if}
 
@@ -651,9 +949,16 @@
 											type="button"
 											onclick={() => {
 												const yaml = (editedPlanYaml[gate.id] ?? '').trim();
+												const effectiveYamlKey = hsd.allow_plan_edit ? yaml : '';
 												const payload: Record<string, JsonValue> = { transition: tr };
 												if (hsd.allow_plan_edit && yaml.length > 0) {
 													payload.plan_yaml = yaml;
+												}
+												if (
+													acknowledgeBlockers[gate.id] &&
+													(acknowledgedForYaml[gate.id] ?? '') === effectiveYamlKey
+												) {
+													payload.acknowledge_blockers = true;
 												}
 												void missionStore.resolveGate(gate.id, payload);
 											}}

@@ -40,6 +40,14 @@ pub fn api_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/events", get(get_events_sse))
         .route("/api/runs/{run_id}/events", get(get_run_events))
+        .route(
+            "/api/runs/{run_id}/analyze-plan",
+            post(post_analyze_run_plan),
+        )
+        .route(
+            "/api/runs/{run_id}/concurrency-report",
+            get(get_run_concurrency_report),
+        )
         .route("/api/projects", post(post_create_project))
         .route(
             "/api/requirements",
@@ -445,7 +453,7 @@ async fn post_launch_stage(
         created_at_ms: now_ms,
         updated_at_ms: now_ms,
     };
-    let mut attempt_record = StageAttempt {
+    let attempt_record = StageAttempt {
         id: attempt_id.clone(),
         run_id: run_id.clone(),
         change_id: None,
@@ -467,6 +475,13 @@ async fn post_launch_stage(
         ended_at_ms: None,
     };
 
+    // P0 #2: Acquire the Run's per-Run lock BEFORE persisting the manual M0 launch intent so
+    // automatic dispatch (which ALSO excludes `manual_m0_launch`) can never race ownership!
+    let run_lock = state
+        .run_lock(&run_id)
+        .map_err(|_| ApiError::Internal("run lock mutex poisoned".into()))?;
+    let _run_guard = run_lock.lock().await;
+
     let resolved_project = {
         let store = state
             .store
@@ -480,6 +495,39 @@ async fn post_launch_stage(
             &attempt_record,
         )?
     };
+
+    // P0 #2, P0 #3 & P2 #10: Route manual harness launches through atomic `StageAdmissionController`
+    // and clean up Attempt + Run + Requirement atomically on rejection so no orphan Requirement remains!
+    match factory_engine::StageAdmissionController::admit_or_park(
+        &state.store,
+        &run_id,
+        &attempt_id,
+        now_ms,
+    )? {
+        factory_engine::AdmissionDecision::Admitted => {}
+        factory_engine::AdmissionDecision::AlreadyNotQueued => {
+            return Err(ApiError::Conflict(format!(
+                "manual stage launch `{attempt_id}` is no longer queued"
+            )));
+        }
+        other => {
+            let cancel_ts = chrono::Utc::now().timestamp_millis();
+            if let Ok(store) = state.store.lock() {
+                let _ = store.cleanup_manual_launch_atomic(
+                    &req_record.id,
+                    &run_id,
+                    &attempt_id,
+                    StageAttemptStatus::Aborted,
+                    RunStatus::Cancelled,
+                    RequirementStatus::Archived,
+                    cancel_ts,
+                );
+            }
+            return Err(ApiError::Conflict(format!(
+                "manual stage launch rejected by admission controller ({other:?}); wait for an active stage to finish"
+            )));
+        }
+    }
 
     // Resolve Pi trust from persisted project policy unless explicitly requested for a new project.
     let effective_trust = resolved_project.trust_project_pi;
@@ -498,7 +546,7 @@ async fn post_launch_stage(
         trust_project_pi: effective_trust,
     };
 
-    let spawn_result: ApiResult<MuxHandle> = async {
+    let prep_result: ApiResult<(String, SpawnSpec)> = async {
         let prepared = state
             .harness
             .prepare_env(state.transport.as_ref(), &launch_cfg, "")
@@ -515,32 +563,112 @@ async fn post_launch_stage(
             .mux
             .ensure_session(&session_label, &workspace.active_cwd)
             .await?;
-        Ok(state.mux.spawn_block(&rex_session_id, spawn_spec).await?)
+        Ok((rex_session_id, spawn_spec))
     }
     .await;
 
-    let mux_handle = match spawn_result {
-        Ok(handle) => handle,
+    let (rex_session_id, spawn_spec) = match prep_result {
+        Ok(pair) => pair,
         Err(err) => {
             let fail_ts = chrono::Utc::now().timestamp_millis();
             if let Ok(store) = state.store.lock() {
-                attempt_record.status = StageAttemptStatus::Failed;
-                attempt_record.ended_at_ms = Some(fail_ts);
-                let _ = store.upsert_stage_attempt(&attempt_record);
-                let _ = store.update_run_status(&run_id, RunStatus::Failed, None, fail_ts);
+                let _ = store.cleanup_manual_launch_atomic(
+                    &req_record.id,
+                    &run_id,
+                    &attempt_id,
+                    StageAttemptStatus::Failed,
+                    RunStatus::Failed,
+                    RequirementStatus::Archived,
+                    fail_ts,
+                );
             }
             return Err(err);
         }
     };
 
-    let started_ts = chrono::Utc::now().timestamp_millis();
+    // P0 #1, P1 #1 & P1 #3: Persist `spawn_started_at_ms` immediately BEFORE invoking
+    // `mux.spawn_block`, atomically rechecking takeover & reservation ownership!
     {
         let store = state
             .store
             .lock()
             .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        match store.mark_harness_spawn_started_atomic(
+            &run_id,
+            &attempt_id,
+            chrono::Utc::now().timestamp_millis(),
+        ) {
+            Ok(factory_store::SpawnStartOutcome::Marked) => {}
+            Ok(factory_store::SpawnStartOutcome::DeferredForTakeover) => {
+                let _ = store.cleanup_manual_launch_atomic(
+                    &req_record.id,
+                    &run_id,
+                    &attempt_id,
+                    StageAttemptStatus::Aborted,
+                    RunStatus::Cancelled,
+                    RequirementStatus::Archived,
+                    chrono::Utc::now().timestamp_millis(),
+                );
+                return Err(ApiError::Conflict(format!(
+                    "manual stage launch `{attempt_id}` deferred by human takeover before spawn"
+                )));
+            }
+            Ok(factory_store::SpawnStartOutcome::ReservationLost) => {
+                return Err(ApiError::Conflict(format!(
+                    "manual stage launch `{attempt_id}` lost its admission reservation before spawn"
+                )));
+            }
+            Err(err) => {
+                let _ = store.cleanup_manual_launch_atomic(
+                    &req_record.id,
+                    &run_id,
+                    &attempt_id,
+                    StageAttemptStatus::Failed,
+                    RunStatus::Failed,
+                    RequirementStatus::Archived,
+                    chrono::Utc::now().timestamp_millis(),
+                );
+                return Err(err.into());
+            }
+        }
+    }
+
+    let mux_handle = match state.mux.spawn_block(&rex_session_id, spawn_spec).await {
+        Ok(handle) => handle,
+        Err(err) => {
+            if let Ok(store) = state.store.lock() {
+                let _ = store.quarantine_post_spawn_failure_atomic(
+                    &run_id,
+                    &attempt_id,
+                    None,
+                    chrono::Utc::now().timestamp_millis(),
+                );
+            }
+            return Err(err.into());
+        }
+    };
+
+    let started_ts = chrono::Utc::now().timestamp_millis();
+    let finalize_res = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
         // P0-2: Atomically attach mux_handle and transition ONLY still-Queued attempts/runs.
-        store.finalize_stage_launch(&run_id, &attempt_id, &mux_handle, started_ts)?;
+        store.finalize_stage_launch(&run_id, &attempt_id, &mux_handle, started_ts)
+    };
+    if let Err(err) = finalize_res {
+        // P0 #1: Never release `admitted_at_ms` after a live mux handle was spawned!
+        let _ = state.mux.kill_block(&mux_handle).await;
+        if let Ok(store) = state.store.lock() {
+            let _ = store.quarantine_post_spawn_failure_atomic(
+                &run_id,
+                &attempt_id,
+                None,
+                chrono::Utc::now().timestamp_millis(),
+            );
+        }
+        return Err(err.into());
     }
 
     state.broadcast(DaemonSseEvent::StateUpdated {
@@ -803,6 +931,7 @@ async fn post_resolve_gate(
                     FactoryEngine::preflight_validate_human_stage_decision(
                         &store,
                         &run_id,
+                        &gate_id,
                         &req.response,
                     )?;
                 }
@@ -1844,6 +1973,140 @@ async fn post_promote_feedback(
         requirement,
         deduped,
     }))
+}
+
+/// Untruncated structured concurrency report for a Run's latest Draft/Active Plan (P1 #9).
+/// Never subject to the 256 KiB text-artifact reader cap; findings are sorted `Blocker` first!
+async fn get_run_concurrency_report(
+    State(state): State<Arc<AppState>>,
+    Path(run_id): Path<String>,
+) -> ApiResult<Json<PlanConcurrencyReport>> {
+    validate_safe_id(&run_id, "run_id")?;
+    let report = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let run = store
+            .list_runs()?
+            .into_iter()
+            .find(|r| r.id == run_id)
+            .ok_or_else(|| ApiError::NotFound(format!("run `{run_id}`")))?;
+        let plan_row = store
+            .list_plans(Some(&run_id))?
+            .into_iter()
+            .rev()
+            .find(|p| p.status == PlanStatus::Draft || p.status == PlanStatus::Active)
+            .ok_or_else(|| {
+                ApiError::NotFound(format!("draft or active plan for run `{run_id}`"))
+            })?;
+        let plan_spec = factory_engine::parse_and_validate_plan_yaml(&plan_row.plan_yaml)?;
+        let req_row = store
+            .get_requirement(&run.requirement_id)?
+            .ok_or_else(|| ApiError::NotFound(format!("requirement `{}`", run.requirement_id)))?;
+        let project = store
+            .list_projects()?
+            .into_iter()
+            .find(|p| p.id == req_row.project_id);
+        let repos: Vec<Repository> = store
+            .list_repositories()?
+            .into_iter()
+            .filter(|r| r.project_id == req_row.project_id)
+            .collect();
+        let topo = project.as_ref().and_then(|p| {
+            let root = StdPath::new(&p.memory_root);
+            if root.is_dir() {
+                factory_memory::MemoryRepository::open(root)
+                    .ok()
+                    .and_then(|m| factory_memory::TopologyConfig::load_from_repo(&m, &p.slug).ok())
+                    .flatten()
+            } else {
+                None
+            }
+        });
+        let wf = factory_engine::parse_and_validate_workflow_v2(&run.workflow_yaml).ok();
+        let cl = wf
+            .as_ref()
+            .and_then(|w| w.stages.iter().find(|s| s.kind == StageKind::ChangeLoop));
+        let max_cap = cl.and_then(|s| s.max_concurrent_changes);
+        let exec_mode = cl
+            .and_then(|s| s.execution)
+            .unwrap_or(ChangeExecutionMode::Sequential);
+        factory_engine::analyze_plan_concurrency(
+            &plan_spec,
+            &repos,
+            topo.as_ref(),
+            max_cap,
+            exec_mode,
+        )
+    };
+    Ok(Json(report))
+}
+
+#[derive(Debug, Deserialize)]
+struct AnalyzeRunPlanRequest {
+    plan_yaml: String,
+}
+
+/// Pure live concurrency re-analysis endpoint for edited `plan.yaml` inside `plan_signoff` (P1 #10).
+async fn post_analyze_run_plan(
+    State(state): State<Arc<AppState>>,
+    Path(run_id): Path<String>,
+    payload: Result<Json<AnalyzeRunPlanRequest>, JsonRejection>,
+) -> ApiResult<Json<PlanConcurrencyReport>> {
+    validate_safe_id(&run_id, "run_id")?;
+    let Json(req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+    let plan_spec = factory_engine::parse_and_validate_plan_yaml(&req.plan_yaml)?;
+    let report = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let run = store
+            .list_runs()?
+            .into_iter()
+            .find(|r| r.id == run_id)
+            .ok_or_else(|| ApiError::NotFound(format!("run `{run_id}`")))?;
+        let req_row = store
+            .get_requirement(&run.requirement_id)?
+            .ok_or_else(|| ApiError::NotFound(format!("requirement `{}`", run.requirement_id)))?;
+        let project = store
+            .list_projects()?
+            .into_iter()
+            .find(|p| p.id == req_row.project_id);
+        let repos: Vec<Repository> = store
+            .list_repositories()?
+            .into_iter()
+            .filter(|r| r.project_id == req_row.project_id)
+            .collect();
+        let topo = project.as_ref().and_then(|p| {
+            let root = StdPath::new(&p.memory_root);
+            if root.is_dir() {
+                factory_memory::MemoryRepository::open(root)
+                    .ok()
+                    .and_then(|m| factory_memory::TopologyConfig::load_from_repo(&m, &p.slug).ok())
+                    .flatten()
+            } else {
+                None
+            }
+        });
+        let wf = factory_engine::parse_and_validate_workflow_v2(&run.workflow_yaml).ok();
+        let cl = wf
+            .as_ref()
+            .and_then(|w| w.stages.iter().find(|s| s.kind == StageKind::ChangeLoop));
+        let max_cap = cl.and_then(|s| s.max_concurrent_changes);
+        let exec_mode = cl
+            .and_then(|s| s.execution)
+            .unwrap_or(ChangeExecutionMode::Sequential);
+        factory_engine::analyze_plan_concurrency(
+            &plan_spec,
+            &repos,
+            topo.as_ref(),
+            max_cap,
+            exec_mode,
+        )
+    };
+    Ok(Json(report))
 }
 
 async fn get_artifact_content(

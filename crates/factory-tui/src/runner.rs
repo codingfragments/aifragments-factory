@@ -120,6 +120,15 @@ fn spawn_command(
                         .map_err(|e| e.to_string()),
                 }
             }
+            AppCommand::LoadConcurrencyReport { gate_id, run_id } => {
+                CommandResult::ConcurrencyReportLoaded {
+                    gate_id,
+                    result: backend
+                        .fetch_run_concurrency_report(&run_id)
+                        .await
+                        .map_err(|e| e.to_string()),
+                }
+            }
             AppCommand::Quit => return,
         };
         let _ = res_tx.send(result);

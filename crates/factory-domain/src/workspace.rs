@@ -249,6 +249,9 @@ pub struct Node {
     /// Optional default root directory containing Project checkouts on this Node (RFC-006 §3.2).
     #[serde(default)]
     pub projects_root: Option<String>,
+    /// Optional per-Node concurrent `kind: harness` stage ceiling summed across all Runs (RFC-006 §5.1).
+    #[serde(default)]
+    pub max_concurrent_stages: Option<u32>,
     pub health: NodeHealth,
 }
 

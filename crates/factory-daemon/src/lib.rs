@@ -792,6 +792,7 @@ mod tests {
                 ssh_host: None,
                 work_root: "/tmp".into(),
                 projects_root: None,
+                max_concurrent_stages: None,
                 health: NodeHealth {
                     status: NodeStatus::Online,
                     message: None,
@@ -952,10 +953,11 @@ mod tests {
         assert_eq!(after_finalize.status, StageAttemptStatus::PausedForTakeover);
         assert_eq!(after_finalize.mux_handle, Some(attached_handle));
 
-        // P1-4: Stranded Queued launch intent with no mux_handle is reconciled on startup!
+        // P1-4: Stranded manual M0 Queued launch intent with no mux_handle is reconciled on startup!
         let mut att_stranded = att.clone();
         att_stranded.id = "att-stranded-1".into();
         att_stranded.stage_id = "test".into();
+        att_stranded.transition_reason = Some("manual_m0_launch".into());
         att_stranded.status = StageAttemptStatus::Queued;
         att_stranded.mux_handle = None;
         store.upsert_stage_attempt(&att_stranded).unwrap();
@@ -6301,6 +6303,7 @@ changes:
                         transitions: vec!["confirm_merge".into(), "cancel_merge".into()],
                         artifact_ids: vec![],
                         allow_plan_edit: false,
+                        concurrency_review_required: false,
                     },
                     response: None,
                     created_at_ms: now + 35,
@@ -6428,6 +6431,7 @@ stages:
                         transitions: vec!["done".into()],
                         artifact_ids: vec![],
                         allow_plan_edit: false,
+                        concurrency_review_required: false,
                     },
                     response: None,
                     created_at_ms: h_now,
@@ -6516,6 +6520,7 @@ stages:
                         transitions: vec!["approve".into(), "revise".into(), "cancel".into()],
                         artifact_ids: vec![],
                         allow_plan_edit: true,
+                        concurrency_review_required: true,
                     },
                     response: None,
                     created_at_ms: h_now + 11,
@@ -9422,6 +9427,7 @@ if (req.method === 'pr.poll') {{
                 ssh_host: Some("worker-eu-1.internal".into()),
                 work_root: work_root.to_string_lossy().into_owned(),
                 projects_root: None,
+                max_concurrent_stages: None,
                 health: NodeHealth {
                     status: NodeStatus::Online,
                     message: None,

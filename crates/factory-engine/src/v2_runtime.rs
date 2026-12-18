@@ -44,6 +44,15 @@ pub fn open_human_stage_decision(
         .lock()
         .map_err(|_| EngineError::InvalidState("store mutex poisoned".into()))?;
     let prior = s.list_stage_attempts(Some(run_id))?;
+    // P1 #3: Resolve the Run's Workflow v2 spec so `open_human_stage_decision` computes the exact
+    // canonical `concurrency_review_required` flag (never bypassing `stage_requires_concurrency_review`!).
+    let conc_required = s
+        .list_runs()?
+        .into_iter()
+        .find(|r| r.id == run_id)
+        .and_then(|r| crate::workflow_v2::parse_and_validate_workflow_v2(&r.workflow_yaml).ok())
+        .map(|wf| stage_requires_concurrency_review(&wf, stage, change_id.is_some()))
+        .unwrap_or(stage.allow_plan_edit);
     let (attempt, gate) = build_human_stage_and_gate(
         &prior,
         run_id,
@@ -52,10 +61,29 @@ pub fn open_human_stage_decision(
         parent_attempt_id,
         transition_reason,
         artifact_ids,
+        conc_required,
         now_ms,
     );
     s.open_human_stage_and_gate_atomic(&attempt, &gate, now_ms)?;
     Ok((attempt, gate))
+}
+
+/// Canonical scope-aware predicate: true whenever a Human gate permits `plan.yaml` editing OR
+/// any of its transitions (resolved in `in_change_loop` scope!) targets a `StageKind::ChangeLoop`
+/// stage or `$replan` under `auto_replan_v2` (RFC-006 §5.2, P1 #5 & Pass 15 P2).
+pub fn stage_requires_concurrency_review(
+    workflow: &WorkflowSpecV2,
+    stage: &WorkflowStageSpecV2,
+    in_change_loop: bool,
+) -> bool {
+    stage.allow_plan_edit
+        || stage.transitions.values().any(|tid| {
+            (tid == "$replan"
+                && workflow.delivery.on_plan_invalidated == PlanInvalidationPolicy::AutoReplanV2)
+                || find_stage_v2(workflow, tid, in_change_loop)
+                    .ok()
+                    .is_some_and(|s| s.kind == StageKind::ChangeLoop)
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -67,6 +95,7 @@ pub fn build_human_stage_and_gate(
     parent_attempt_id: Option<&str>,
     transition_reason: Option<&str>,
     artifact_ids: Vec<String>,
+    concurrency_review_required: bool,
     now_ms: i64,
 ) -> (StageAttempt, GateRecord) {
     let next_attempt_no = prior_attempts
@@ -113,6 +142,7 @@ pub fn build_human_stage_and_gate(
             artifact_ids,
             transitions,
             allow_plan_edit: stage.allow_plan_edit,
+            concurrency_review_required,
         },
         response: None,
         created_at_ms: now_ms,

@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::error::{EngineError, EngineResult};
 use crate::v2_runtime::{
     V2TransitionTarget, build_human_stage_and_gate, build_wait_stage_and_external_wait,
-    find_stage_v2, resolve_transition_target_from_key,
+    find_stage_v2, resolve_transition_target_from_key, stage_requires_concurrency_review,
 };
 use crate::workflow_v2::{is_legacy_v1_yaml, parse_and_validate_workflow_v2};
 
@@ -896,6 +896,22 @@ pub fn evaluate_poll_batch_in_store_on_node(
                                 });
                             }
                             StageKind::Human => {
+                                let mut art_ids =
+                                    crate::orchestrator::resolve_declared_review_artifact_ids(
+                                        &s,
+                                        run_id,
+                                        Some(change_id),
+                                        Some(attempt_id),
+                                        &next_stage.review_artifacts,
+                                    )?;
+                                crate::orchestrator::attach_existing_concurrency_artifact_if_needed(
+                                    &s,
+                                    run_id,
+                                    &wf,
+                                    next_stage,
+                                    true,
+                                    &mut art_ids,
+                                )?;
                                 let (att, gate) = build_human_stage_and_gate(
                                     &prior_attempts,
                                     run_id,
@@ -903,7 +919,8 @@ pub fn evaluate_poll_batch_in_store_on_node(
                                     next_stage,
                                     Some(attempt_id),
                                     Some(&format!("sensor:{transition_key}")),
-                                    vec![],
+                                    art_ids,
+                                    stage_requires_concurrency_review(&wf, next_stage, true),
                                     now_ms,
                                 );
                                 successor_attempt = Some(att);
@@ -1001,6 +1018,22 @@ pub fn evaluate_poll_batch_in_store_on_node(
                                         });
                                     }
                                     StageKind::Human => {
+                                        let mut art_ids =
+                                            crate::orchestrator::resolve_declared_review_artifact_ids(
+                                                &s,
+                                                run_id,
+                                                None,
+                                                Some(attempt_id),
+                                                &outer_stage.review_artifacts,
+                                            )?;
+                                        crate::orchestrator::attach_existing_concurrency_artifact_if_needed(
+                                            &s,
+                                            run_id,
+                                            &wf,
+                                            outer_stage,
+                                            false,
+                                            &mut art_ids,
+                                        )?;
                                         let (att, gate) = build_human_stage_and_gate(
                                             &prior_attempts,
                                             run_id,
@@ -1008,7 +1041,12 @@ pub fn evaluate_poll_batch_in_store_on_node(
                                             outer_stage,
                                             Some(attempt_id),
                                             Some("all_changes_merged"),
-                                            vec![],
+                                            art_ids,
+                                            stage_requires_concurrency_review(
+                                                &wf,
+                                                outer_stage,
+                                                false,
+                                            ),
                                             now_ms,
                                         );
                                         successor_attempt = Some(att);

@@ -935,6 +935,7 @@ pub fn build_conflict_entry_attempt_and_gate(
                     transitions: vec!["resolved_repush".into(), "escalate_intervention".into()],
                     artifact_ids: vec![],
                     allow_plan_edit: false,
+                    concurrency_review_required: false,
                 },
                 response: None,
                 created_at_ms: now_ms,
