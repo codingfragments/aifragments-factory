@@ -12,14 +12,59 @@ use crate::worktrees::validate_safe_slug;
 const MIRROR_GIT_TIMEOUT: Duration = Duration::from_secs(120);
 pub const MIRROR_FETCH_REFSPEC: &str = "+refs/heads/*:refs/remotes/origin/*";
 
-/// Normalize a credential-free Git remote URL for advisory equality comparisons
-/// (trimming whitespace, trailing `/`, and optional `.git` suffix).
+/// Normalize a credential-free Git remote URL for equality comparisons:
+/// trims whitespace, trailing `/`, and optional `.git`, and lowercases ONLY scheme & host
+/// while preserving exact case of username and repository path (P1 #5)!
 pub fn normalize_git_remote_for_compare(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
-    trimmed
-        .strip_suffix(".git")
-        .unwrap_or(trimmed)
-        .to_ascii_lowercase()
+    let without_git = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    if let Some((scheme, rest)) = without_git.split_once("://") {
+        let (auth_host, path_part) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        let norm_auth_host = match auth_host.rsplit_once('@') {
+            Some((user, host)) => format!("{user}@{}", host.to_ascii_lowercase()),
+            None => auth_host.to_ascii_lowercase(),
+        };
+        return format!(
+            "{}://{norm_auth_host}{path_part}",
+            scheme.to_ascii_lowercase()
+        );
+    }
+    // SCP-style `user@Host:Org/Repo` -> lowercase Host only, preserve `user` and `Org/Repo`!
+    if let Some((left, path_part)) = without_git.split_once(':')
+        && let Some((user, host)) = left.rsplit_once('@')
+    {
+        return format!("{user}@{}:{path_part}", host.to_ascii_lowercase());
+    }
+    without_git.to_string()
+}
+
+/// Shared node-aware PR repository path resolver (P1 #7):
+/// Prefers the executing Change's materialized worktree path for `repo_id`, falling back to
+/// `Repository.local_path` ONLY when running on a local node and `local_path` is non-empty.
+pub fn resolve_change_pr_repo_path(
+    change: &Change,
+    repo_id: &str,
+    repo_opt: Option<&Repository>,
+    is_local_node: bool,
+) -> EngineResult<String> {
+    if let Some(wt) = change.workspace.repos.iter().find(|w| w.repo_id == repo_id)
+        && !wt.path.trim().is_empty()
+    {
+        return Ok(wt.path.clone());
+    }
+    if is_local_node
+        && let Some(repo) = repo_opt
+        && !repo.local_path.trim().is_empty()
+    {
+        return Ok(repo.local_path.clone());
+    }
+    Err(EngineError::InvalidState(format!(
+        "PR operation for change `{}` repo `{repo_id}` has no resolved worktree path on executing node",
+        change.id
+    )))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,134 +225,182 @@ impl NodeRepoResolver {
             if let Some(parent) = mirror_path.parent() {
                 transport.ensure_dir(parent).await?;
             }
-            // P1 #7: Clone into a unique sibling temp dir and atomically rename into `mirror_dir`
-            // so concurrent first-time initializations never corrupt each other!
-            let tmp_mirror = format!(
-                "{}.init.{}.{}",
-                resolved.git_dir,
-                std::process::id(),
-                uuid::Uuid::new_v4().simple()
-            );
-            let clone_out = transport
-                .exec(
-                    &[
-                        "git".into(),
-                        "clone".into(),
-                        "--bare".into(),
-                        "--no-tags".into(),
-                        "--".into(),
-                        git_url.to_string(),
-                        tmp_mirror.clone(),
-                    ],
-                    None,
-                    MIRROR_GIT_TIMEOUT,
-                )
-                .await?;
-            if clone_out.exit_code != 0 {
-                let _ = transport
-                    .exec(
-                        &["rm".into(), "-rf".into(), "--".into(), tmp_mirror.clone()],
-                        None,
-                        MIRROR_GIT_TIMEOUT,
-                    )
-                    .await;
-                return Err(EngineError::GitFailed {
-                    repo: resolved.repo_slug.clone(),
-                    message: format!("bare mirror clone failed: {}", clone_out.stderr.trim()),
-                });
-            }
-            let cfg_out = transport
-                .exec(
-                    &[
-                        "git".into(),
-                        "-C".into(),
-                        tmp_mirror.clone(),
-                        "config".into(),
-                        "remote.origin.fetch".into(),
-                        MIRROR_FETCH_REFSPEC.into(),
-                    ],
-                    None,
-                    MIRROR_GIT_TIMEOUT,
-                )
-                .await?;
-            if cfg_out.exit_code != 0 {
-                let _ = transport
-                    .exec(
-                        &["rm".into(), "-rf".into(), "--".into(), tmp_mirror.clone()],
-                        None,
-                        MIRROR_GIT_TIMEOUT,
-                    )
-                    .await;
-                return Err(EngineError::GitFailed {
-                    repo: resolved.repo_slug.clone(),
-                    message: format!(
-                        "failed to configure mirror fetch refspec: {}",
-                        cfg_out.stderr.trim()
-                    ),
-                });
-            }
-            let mv_out = transport
-                .exec(
-                    &["mv".into(), tmp_mirror.clone(), resolved.git_dir.clone()],
-                    None,
-                    MIRROR_GIT_TIMEOUT,
-                )
-                .await?;
-            if mv_out.exit_code != 0 {
-                let _ = transport
-                    .exec(
-                        &["rm".into(), "-rf".into(), "--".into(), tmp_mirror.clone()],
-                        None,
-                        MIRROR_GIT_TIMEOUT,
-                    )
-                    .await;
-                if !transport.path_exists(&head_file).await? {
-                    return Err(EngineError::GitFailed {
-                        repo: resolved.repo_slug.clone(),
-                        message: format!(
-                            "failed to publish bare mirror `{}`: {}",
-                            resolved.git_dir,
-                            mv_out.stderr.trim()
-                        ),
-                    });
+            // P1 #5: Race-safe atomic POSIX `mkdir` lock directory (`<mirror>.initlock`) ensures
+            // two concurrent initializers NEVER `mv` one bare repo inside another!
+            let init_lock = format!("{}.initlock", resolved.git_dir);
+            let mut lock_acquired = false;
+            for _ in 0..50 {
+                if transport.path_exists(&head_file).await? {
+                    break;
                 }
+                let mk = transport
+                    .exec(
+                        &["mkdir".into(), init_lock.clone()],
+                        None,
+                        MIRROR_GIT_TIMEOUT,
+                    )
+                    .await?;
+                if mk.exit_code == 0 {
+                    lock_acquired = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
             }
-        } else {
-            // P1 #7: Verify existing mirror's configured `remote.origin.url` matches `git_url`
-            // (using `config --get` so global `~/.gitconfig` `url.*.insteadOf` rules never cause false mismatches!).
-            let origin_out = transport
-                .exec(
-                    &[
-                        "git".into(),
-                        "-C".into(),
-                        resolved.git_dir.clone(),
-                        "config".into(),
-                        "--get".into(),
-                        "remote.origin.url".into(),
-                    ],
-                    None,
-                    MIRROR_GIT_TIMEOUT,
-                )
-                .await?;
-            if origin_out.exit_code != 0 {
-                return Err(EngineError::GitFailed {
-                    repo: resolved.repo_slug.clone(),
-                    message: format!(
-                        "existing mirror `{}` has unreadable origin remote: {}",
+
+            if lock_acquired {
+                let init_res: EngineResult<()> = async {
+                    if transport.path_exists(&head_file).await? {
+                        return Ok(());
+                    }
+                    let tmp_mirror = format!(
+                        "{}.init.{}.{}",
                         resolved.git_dir,
-                        origin_out.stderr.trim()
-                    ),
-                });
-            }
-            let existing_origin = origin_out.stdout.trim();
-            if normalize_git_remote_for_compare(existing_origin)
-                != normalize_git_remote_for_compare(git_url)
-            {
+                        std::process::id(),
+                        uuid::Uuid::new_v4().simple()
+                    );
+                    let clone_out = transport
+                        .exec(
+                            &[
+                                "git".into(),
+                                "clone".into(),
+                                "--bare".into(),
+                                "--no-tags".into(),
+                                "--".into(),
+                                git_url.to_string(),
+                                tmp_mirror.clone(),
+                            ],
+                            None,
+                            MIRROR_GIT_TIMEOUT,
+                        )
+                        .await?;
+                    if clone_out.exit_code != 0 {
+                        let _ = transport
+                            .exec(
+                                &["rm".into(), "-rf".into(), "--".into(), tmp_mirror.clone()],
+                                None,
+                                MIRROR_GIT_TIMEOUT,
+                            )
+                            .await;
+                        return Err(EngineError::GitFailed {
+                            repo: resolved.repo_slug.clone(),
+                            message: format!(
+                                "bare mirror clone failed: {}",
+                                clone_out.stderr.trim()
+                            ),
+                        });
+                    }
+                    let cfg_out = transport
+                        .exec(
+                            &[
+                                "git".into(),
+                                "-C".into(),
+                                tmp_mirror.clone(),
+                                "config".into(),
+                                "remote.origin.fetch".into(),
+                                MIRROR_FETCH_REFSPEC.into(),
+                            ],
+                            None,
+                            MIRROR_GIT_TIMEOUT,
+                        )
+                        .await?;
+                    if cfg_out.exit_code != 0 {
+                        let _ = transport
+                            .exec(
+                                &["rm".into(), "-rf".into(), "--".into(), tmp_mirror.clone()],
+                                None,
+                                MIRROR_GIT_TIMEOUT,
+                            )
+                            .await;
+                        return Err(EngineError::GitFailed {
+                            repo: resolved.repo_slug.clone(),
+                            message: format!(
+                                "failed to configure mirror fetch refspec: {}",
+                                cfg_out.stderr.trim()
+                            ),
+                        });
+                    }
+                    if transport.path_exists(mirror_path).await? {
+                        let _ = transport
+                            .exec(
+                                &["rm".into(), "-rf".into(), "--".into(), tmp_mirror.clone()],
+                                None,
+                                MIRROR_GIT_TIMEOUT,
+                            )
+                            .await;
+                        return Ok(());
+                    }
+                    let mv_out = transport
+                        .exec(
+                            &["mv".into(), tmp_mirror.clone(), resolved.git_dir.clone()],
+                            None,
+                            MIRROR_GIT_TIMEOUT,
+                        )
+                        .await?;
+                    if mv_out.exit_code != 0 {
+                        let _ = transport
+                            .exec(
+                                &["rm".into(), "-rf".into(), "--".into(), tmp_mirror.clone()],
+                                None,
+                                MIRROR_GIT_TIMEOUT,
+                            )
+                            .await;
+                        return Err(EngineError::GitFailed {
+                            repo: resolved.repo_slug.clone(),
+                            message: format!(
+                                "failed to publish bare mirror `{}`: {}",
+                                resolved.git_dir,
+                                mv_out.stderr.trim()
+                            ),
+                        });
+                    }
+                    Ok(())
+                }
+                .await;
+                let _ = transport
+                    .exec(&["rmdir".into(), init_lock], None, MIRROR_GIT_TIMEOUT)
+                    .await;
+                init_res?;
+            } else if !transport.path_exists(&head_file).await? {
                 return Err(EngineError::InvalidState(format!(
-                    "managed bare mirror `{}` origin mismatch (mirror points to a different remote than configured git_url); remove the stale mirror directory to re-clone",
-                    resolved.git_dir
+                    "timed out waiting for concurrent mirror initialization lock `{init_lock}`"
                 )));
             }
+        }
+
+        // P1 #5: ALWAYS verify configured `remote.origin.url` regardless of whether this caller or a
+        // concurrent peer initialized the mirror!
+        let origin_out = transport
+            .exec(
+                &[
+                    "git".into(),
+                    "-C".into(),
+                    resolved.git_dir.clone(),
+                    "config".into(),
+                    "--get".into(),
+                    "remote.origin.url".into(),
+                ],
+                None,
+                MIRROR_GIT_TIMEOUT,
+            )
+            .await?;
+        if origin_out.exit_code != 0 {
+            return Err(EngineError::GitFailed {
+                repo: resolved.repo_slug.clone(),
+                message: format!(
+                    "existing mirror `{}` has unreadable origin remote: {}",
+                    resolved.git_dir,
+                    origin_out.stderr.trim()
+                ),
+            });
+        }
+        let existing_origin = origin_out.stdout.trim();
+        if normalize_git_remote_for_compare(existing_origin)
+            != normalize_git_remote_for_compare(git_url)
+        {
+            return Err(EngineError::InvalidState(format!(
+                "managed bare mirror `{}` origin mismatch (mirror points to a different remote than configured git_url); remove the stale mirror directory to re-clone",
+                resolved.git_dir
+            )));
         }
 
         // Explicit ref-update policy: refresh remote-tracking refs cleanly without clobbering `refs/heads/factory/*`.

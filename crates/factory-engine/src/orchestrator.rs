@@ -231,7 +231,7 @@ impl FactoryEngine {
         let wt_mgr = WorktreeManager::new(self.work_root.clone());
         let (node_rec, proj_roots, repo_overrides) =
             self.resolve_executing_node_and_mappings(store, now_ms)?;
-        let (workspace, _) = wt_mgr
+        let (workspace, newly_created_worktrees) = wt_mgr
             .prepare_workspace_on_node(
                 self.transport.as_ref(),
                 &node_rec,
@@ -302,9 +302,12 @@ impl FactoryEngine {
         if let Err(err) = with_store(store, |s| {
             Ok(s.create_requirement_run_intent(&requirement, &run, &attempt)?)
         }) {
-            let _ = wt_mgr
-                .cleanup_workspace(self.transport.as_ref(), &workspace, &target_repos)
-                .await;
+            // P1 #6: Roll back ONLY newly-created worktrees using their exact resolved git dirs!
+            if !newly_created_worktrees.is_empty() {
+                let _ = wt_mgr
+                    .rollback_newly_created(self.transport.as_ref(), &newly_created_worktrees)
+                    .await;
+            }
             return Err(err);
         }
 
@@ -3551,9 +3554,13 @@ impl FactoryEngine {
                     })
                     .map(|p| p.state)
             });
-            let repo_path = repo
-                .map(|r| r.local_path.clone())
-                .unwrap_or_else(|| change.workspace.active_cwd.clone());
+            let is_local_node = self.transport.kind() == TransportKind::Local;
+            let repo_path = crate::repo_resolver::resolve_change_pr_repo_path(
+                &change,
+                &pr.repo_id,
+                repo,
+                is_local_node,
+            )?;
 
             // P0 #5: Fresh LIVE eligibility check right before mutating!
             let live = plugin

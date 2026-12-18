@@ -23,6 +23,7 @@ const VALID_EXPORT_ENTITIES: &[&str] = &[
     "repositories",
     "nodes",
     "personas",
+    "mcp",
     "requirements",
     "runs",
     "telemetry",
@@ -283,7 +284,21 @@ impl FactoryStore {
             requested_entities.insert("telemetry".into());
         }
 
-        // P1 #10: Take ONE consistent SQLite read snapshot across all tables!
+        let want_telemetry = requested_entities.contains("telemetry");
+        let want_runs = requested_entities.contains("runs") || (want_telemetry && opts.with_deps);
+        let want_reqs =
+            requested_entities.contains("requirements") || (want_runs && opts.with_deps);
+        let want_repos =
+            requested_entities.contains("repositories") || (want_reqs && opts.with_deps);
+        let want_projects = requested_entities.contains("projects")
+            || ((want_repos || want_reqs) && opts.with_deps);
+        let want_personas = requested_entities.contains("personas")
+            || requested_entities.contains("mcp")
+            || (want_runs && opts.with_deps);
+        let want_nodes = requested_entities.contains("nodes") || (want_runs && opts.with_deps);
+
+        // P1 #10 & P2 #11: Take ONE consistent SQLite read snapshot AND load historical tables lazily
+        // only when requested!
         let read_tx = if self.conn.is_autocommit() {
             Some(self.begin_tx(TransactionBehavior::Deferred)?)
         } else {
@@ -291,21 +306,81 @@ impl FactoryStore {
         };
 
         let all_projects = self.list_projects()?;
-        let all_repos = self.list_repositories()?;
-        let all_nodes = self.list_nodes()?;
-        let all_node_proj_roots = self.list_node_project_roots()?;
-        let all_node_repo_overrides = self.list_node_repo_overrides()?;
-        let all_personas = self.list_personas()?;
-        let all_reqs = self.list_requirements()?;
-        let all_runs = self.list_runs()?;
-        let all_plans = self.list_plans(None)?;
-        let all_changes = self.list_changes(None, None)?;
-        let all_prs = self.list_change_repo_prs(None)?;
-        let all_attempts = self.list_stage_attempts(None)?;
-        let all_artifacts = self.list_artifacts()?;
-        let all_gates = self.list_gates(false)?;
-        let all_task_mem = self.list_all_task_memory_entries()?;
-        let all_telemetry = self.list_all_telemetry_events()?;
+        let all_repos = if want_repos {
+            self.list_repositories()?
+        } else {
+            Vec::new()
+        };
+        let all_nodes = if want_nodes {
+            self.list_nodes()?
+        } else {
+            Vec::new()
+        };
+        let all_node_proj_roots = if want_nodes {
+            self.list_node_project_roots()?
+        } else {
+            Vec::new()
+        };
+        let all_node_repo_overrides = if want_nodes {
+            self.list_node_repo_overrides()?
+        } else {
+            Vec::new()
+        };
+        let all_personas = if want_personas {
+            self.list_personas()?
+        } else {
+            Vec::new()
+        };
+        let all_reqs = if want_reqs || want_runs || want_telemetry {
+            self.list_requirements()?
+        } else {
+            Vec::new()
+        };
+        let all_runs = if want_runs || want_telemetry {
+            self.list_runs()?
+        } else {
+            Vec::new()
+        };
+        let all_plans = if want_runs {
+            self.list_plans(None)?
+        } else {
+            Vec::new()
+        };
+        let all_changes = if want_runs {
+            self.list_changes(None, None)?
+        } else {
+            Vec::new()
+        };
+        let all_prs = if want_runs {
+            self.list_change_repo_prs(None)?
+        } else {
+            Vec::new()
+        };
+        let all_attempts = if want_runs {
+            self.list_stage_attempts(None)?
+        } else {
+            Vec::new()
+        };
+        let all_artifacts = if want_runs {
+            self.list_artifacts()?
+        } else {
+            Vec::new()
+        };
+        let all_gates = if want_runs {
+            self.list_gates(false)?
+        } else {
+            Vec::new()
+        };
+        let all_task_mem = if want_runs {
+            self.list_all_task_memory_entries()?
+        } else {
+            Vec::new()
+        };
+        let all_telemetry = if want_telemetry {
+            self.list_all_telemetry_events()?
+        } else {
+            Vec::new()
+        };
 
         if let Some(tx) = read_tx {
             let _ = tx.commit();
@@ -328,18 +403,6 @@ impl FactoryStore {
             }
             ids
         };
-
-        let want_telemetry = requested_entities.contains("telemetry");
-        let want_runs = requested_entities.contains("runs") || (want_telemetry && opts.with_deps);
-        let want_reqs =
-            requested_entities.contains("requirements") || (want_runs && opts.with_deps);
-        let want_repos =
-            requested_entities.contains("repositories") || (want_reqs && opts.with_deps);
-        let want_projects = requested_entities.contains("projects")
-            || ((want_repos || want_reqs) && opts.with_deps);
-        let want_personas =
-            requested_entities.contains("personas") || (want_runs && opts.with_deps);
-        let want_nodes = requested_entities.contains("nodes") || (want_runs && opts.with_deps);
 
         // Decouple selection of project-scoped requirement IDs from whether `requirements` itself is exported (P1 #14)!
         let matching_req_ids: BTreeSet<String> = all_reqs
@@ -445,7 +508,7 @@ impl FactoryStore {
         }
 
         if want_personas {
-            if requested_entities.contains("personas") {
+            if requested_entities.contains("personas") || requested_entities.contains("mcp") {
                 data.personas = all_personas;
             } else {
                 data.personas = all_personas
@@ -737,56 +800,151 @@ impl FactoryStore {
             .into_iter()
             .map(|g| (g.id.clone(), g))
             .collect();
-        let existing_task_mem_keys: BTreeSet<(String, Option<String>, String)> = self
-            .list_all_task_memory_entries()?
-            .into_iter()
-            .map(|t| (t.run_id, t.change_id, t.mem_key))
-            .collect();
-        let existing_telemetry_keys: BTreeSet<(String, i64, i64)> = self
-            .list_all_telemetry_events()?
-            .into_iter()
-            .map(|t| (t.attempt_id, t.source_offset, t.event_index))
-            .collect();
+        let existing_task_mem_keys: BTreeSet<(String, Option<String>, String)> =
+            if bundle.data.task_memory_entries.is_empty() {
+                BTreeSet::new()
+            } else {
+                self.list_all_task_memory_entries()?
+                    .into_iter()
+                    .map(|t| (t.run_id, t.change_id, t.mem_key))
+                    .collect()
+            };
+        // P2 #11: Key-only query when telemetry events are present (zero JSON payload loading)!
+        let existing_telemetry_keys: BTreeSet<(String, i64, i64)> =
+            if bundle.data.telemetry_events.is_empty() {
+                BTreeSet::new()
+            } else {
+                self.list_telemetry_event_keys()?
+            };
 
-        // P0 #2: For `replace-project`, refuse replacement if target project has ANY active/non-terminal Run!
-        if opts.mode == ImportMode::ReplaceProject {
+        // P0 #1: Resolve target project & verify destination ownership of EVERY repository, requirement,
+        // and node_repo_override BEFORE writing anything!
+        let replace_target_pid: Option<String> = if opts.mode == ImportMode::ReplaceProject {
             let incoming_proj = &bundle.data.projects[0];
             let target_pid = existing_projects_by_id
                 .get(&incoming_proj.id)
                 .or_else(|| existing_projects_by_slug.get(&incoming_proj.slug))
-                .map(|p| p.id.clone());
-            if let Some(ref pid) = target_pid {
-                let proj_req_ids: BTreeSet<&str> = existing_reqs
-                    .iter()
-                    .filter(|r| &r.project_id == pid)
-                    .map(|r| r.id.as_str())
-                    .collect();
-                for run in existing_runs.values() {
-                    if proj_req_ids.contains(run.requirement_id.as_str())
-                        && is_non_terminal_run_status(run.status)
-                    {
-                        return Err(StoreError::TransitionConflict(format!(
-                            "cannot `--mode replace-project` on project `{}` while run `{}` is active (`{:?}`)",
-                            incoming_proj.slug, run.id, run.status
-                        )));
-                    }
+                .map(|p| p.id.clone())
+                .unwrap_or_else(|| incoming_proj.id.clone());
+            let proj_req_ids: BTreeSet<&str> = existing_reqs
+                .iter()
+                .filter(|r| r.project_id == target_pid)
+                .map(|r| r.id.as_str())
+                .collect();
+            for run in existing_runs.values() {
+                if proj_req_ids.contains(run.requirement_id.as_str())
+                    && is_non_terminal_run_status(run.status)
+                {
+                    return Err(StoreError::TransitionConflict(format!(
+                        "cannot `--mode replace-project` on project `{}` while run `{}` is active (`{:?}`)",
+                        incoming_proj.slug, run.id, run.status
+                    )));
+                }
+            }
+            Some(target_pid)
+        } else {
+            None
+        };
+
+        let preview_proj_id = |incoming_pid: &str| -> String {
+            if let Some(p) = bundle.data.projects.iter().find(|p| p.id == incoming_pid)
+                && let Some(existing) = existing_projects_by_id
+                    .get(&p.id)
+                    .or_else(|| existing_projects_by_slug.get(&p.slug))
+            {
+                return existing.id.clone();
+            }
+            incoming_pid.to_string()
+        };
+        let mut owned_target_repo_ids: BTreeSet<String> = BTreeSet::new();
+        for r in &bundle.data.repositories {
+            let expected_pid = preview_proj_id(&r.project_id);
+            if let Some(existing_r) = existing_repos_by_id.get(&r.id)
+                && existing_r.project_id != expected_pid
+            {
+                return Err(StoreError::TransitionConflict(format!(
+                    "repository id `{}` already belongs to destination project `{}` (cannot reassign to `{expected_pid}`)",
+                    r.id, existing_r.project_id
+                )));
+            }
+            owned_target_repo_ids.insert(r.id.clone());
+            if let Some(existing_r) = existing_repos_by_key.get(&(expected_pid, r.slug.clone())) {
+                owned_target_repo_ids.insert(existing_r.id.clone());
+            }
+        }
+        for req in &bundle.data.requirements {
+            let expected_pid = preview_proj_id(&req.project_id);
+            if let Some(existing_req) = existing_reqs.iter().find(|e| e.id == req.id)
+                && existing_req.project_id != expected_pid
+            {
+                return Err(StoreError::TransitionConflict(format!(
+                    "requirement id `{}` already belongs to destination project `{}` (cannot reassign to `{expected_pid}`)",
+                    req.id, existing_req.project_id
+                )));
+            }
+        }
+        if let Some(ref target_pid) = replace_target_pid {
+            for r in &existing_repos {
+                if &r.project_id == target_pid {
+                    owned_target_repo_ids.insert(r.id.clone());
+                }
+            }
+            for ov in &bundle.data.node_repo_overrides {
+                if !owned_target_repo_ids.contains(&ov.repo_id) {
+                    return Err(StoreError::TransitionConflict(format!(
+                        "`replace-project` bundle contains node_repo_override for repository `{}` outside target project `{target_pid}`",
+                        ov.repo_id
+                    )));
                 }
             }
         }
 
-        // P0 #3: Reject ANY imported Run/Attempt/Gate colliding with an active/non-terminal live local Run!
-        for run in &bundle.data.runs {
-            if let Some(live) = existing_runs.get(&run.id)
+        // P0 #2: Collect ALL referenced Run & Attempt IDs across EVERY imported table (incl. partial
+        // telemetry/artifact/task_memory/plan/change/PR bundles) and reject collisions with live work!
+        let mut referenced_run_ids: BTreeSet<&str> = BTreeSet::new();
+        let mut referenced_attempt_ids: BTreeSet<&str> = BTreeSet::new();
+        for r in &bundle.data.runs {
+            referenced_run_ids.insert(&r.id);
+        }
+        for p in &bundle.data.plans {
+            referenced_run_ids.insert(&p.run_id);
+        }
+        for c in &bundle.data.changes {
+            referenced_run_ids.insert(&c.run_id);
+        }
+        for pr in &bundle.data.change_repo_prs {
+            referenced_run_ids.insert(&pr.run_id);
+        }
+        for a in &bundle.data.stage_attempts {
+            referenced_run_ids.insert(&a.run_id);
+            referenced_attempt_ids.insert(&a.id);
+        }
+        for art in &bundle.data.artifacts {
+            referenced_attempt_ids.insert(&art.attempt_id);
+        }
+        for g in &bundle.data.gates {
+            referenced_run_ids.insert(&g.run_id);
+            referenced_attempt_ids.insert(&g.attempt_id);
+        }
+        for tm in &bundle.data.task_memory_entries {
+            referenced_run_ids.insert(&tm.run_id);
+        }
+        for ev in &bundle.data.telemetry_events {
+            referenced_run_ids.insert(&ev.run_id);
+            referenced_attempt_ids.insert(&ev.attempt_id);
+        }
+        for rid in referenced_run_ids {
+            if let Some(live) = existing_runs.get(rid)
                 && is_non_terminal_run_status(live.status)
             {
                 return Err(StoreError::TransitionConflict(format!(
-                    "refusing to import historical run `{}` over live local run in status `{:?}`",
-                    run.id, live.status
+                    "refusing to import historical records referencing live local run `{rid}` (status `{:?}`)",
+                    live.status
                 )));
             }
         }
-        for att in &bundle.data.stage_attempts {
-            if let Some(live) = existing_attempts.get(&att.id)
+        for aid in referenced_attempt_ids {
+            if let Some(live) = existing_attempts.get(aid)
                 && !matches!(
                     live.status,
                     StageAttemptStatus::Succeeded
@@ -795,8 +953,8 @@ impl FactoryStore {
                 )
             {
                 return Err(StoreError::TransitionConflict(format!(
-                    "refusing to import historical attempt `{}` over active local attempt `{:?}`",
-                    att.id, live.status
+                    "refusing to import historical records referencing active local attempt `{aid}` (status `{:?}`)",
+                    live.status
                 )));
             }
         }
@@ -939,8 +1097,10 @@ impl FactoryStore {
                 .unwrap_or_else(|| rid.to_string())
         };
 
-        // Node project roots & repo overrides (strict SkipExisting + ReplaceProject scoping!)
+        // Node project roots & repo overrides (P1 #9: preserve destination mappings when remapping onto
+        // an existing destination node; strict SkipExisting!)
         for m in &bundle.data.node_project_roots {
+            let was_remapped = opts.remap_nodes.contains_key(m.node_id.as_str());
             let nid = remap_node(m.node_id.as_str());
             let pid = map_project_id(&m.project_id);
             if !ensured_node_ids.contains(&nid) {
@@ -948,7 +1108,9 @@ impl FactoryStore {
                 continue;
             }
             let exists = existing_node_proj_roots.contains(&(nid.clone(), pid.clone()));
-            if exists && opts.mode == ImportMode::SkipExisting {
+            if (was_remapped && existing_node_ids.contains(&nid))
+                || (exists && opts.mode == ImportMode::SkipExisting)
+            {
                 report.node_project_roots.skipped += 1;
                 continue;
             }
@@ -964,6 +1126,7 @@ impl FactoryStore {
             }
         }
         for m in &bundle.data.node_repo_overrides {
+            let was_remapped = opts.remap_nodes.contains_key(m.node_id.as_str());
             let nid = remap_node(m.node_id.as_str());
             let rid = map_repo_id(&m.repo_id);
             if !ensured_node_ids.contains(&nid) {
@@ -971,7 +1134,9 @@ impl FactoryStore {
                 continue;
             }
             let exists = existing_node_repo_overrides.contains(&(nid.clone(), rid.clone()));
-            if exists && opts.mode == ImportMode::SkipExisting {
+            if (was_remapped && existing_node_ids.contains(&nid))
+                || (exists && opts.mode == ImportMode::SkipExisting)
+            {
                 report.node_repo_overrides.skipped += 1;
                 continue;
             }
@@ -1058,10 +1223,16 @@ impl FactoryStore {
                 .unwrap_or_else(|| id.to_string())
         };
 
-        // Runs (strictly inert historical audit records!)
+        // Runs (strictly inert historical audit records; P1 #8: remap nested workspace & pr_set repo_ids!)
         for run in &bundle.data.runs {
             let mut r = run.clone();
             r.requirement_id = map_req_id(&r.requirement_id);
+            for wt in &mut r.workspace.repos {
+                wt.repo_id = map_repo_id(&wt.repo_id);
+            }
+            for pr_entry in &mut r.pr_set {
+                pr_entry.repo_id = map_repo_id(&pr_entry.repo_id);
+            }
             r.workspace_materialized = false;
             if is_non_terminal_run_status(r.status) {
                 r.status = RunStatus::Cancelled;
@@ -1098,6 +1269,9 @@ impl FactoryStore {
         for c in &bundle.data.changes {
             let mut ch = c.clone();
             ch.target_repos = ch.target_repos.iter().map(|id| map_repo_id(id)).collect();
+            for wt in &mut ch.workspace.repos {
+                wt.repo_id = map_repo_id(&wt.repo_id);
+            }
             if !matches!(
                 ch.status,
                 ChangeStatus::Merged | ChangeStatus::Superseded | ChangeStatus::Cancelled
@@ -1379,6 +1553,18 @@ impl FactoryStore {
                 content_sha256: row.get(7)?,
                 updated_at_ms: row.get(8)?,
             });
+        }
+        Ok(out)
+    }
+
+    fn list_telemetry_event_keys(&self) -> StoreResult<BTreeSet<(String, i64, i64)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT attempt_id, source_offset, event_index FROM telemetry_events")?;
+        let mut rows = stmt.query([])?;
+        let mut out = BTreeSet::new();
+        while let Some(row) = rows.next()? {
+            out.insert((row.get(0)?, row.get(1)?, row.get(2)?));
         }
         Ok(out)
     }

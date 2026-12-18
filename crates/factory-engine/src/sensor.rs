@@ -179,19 +179,13 @@ pub async fn poll_and_evaluate_external_wait_on_node(
         let Some(pr_number) = pr.pr_number else {
             continue;
         };
-        let repo_path = change
-            .workspace
-            .repos
-            .iter()
-            .find(|w| w.repo_id == pr.repo_id)
-            .map(|w| w.path.clone())
-            .or_else(|| {
-                repos_by_id
-                    .get(&pr.repo_id)
-                    .map(|r| r.local_path.clone())
-                    .filter(|p| !p.trim().is_empty())
-            })
-            .unwrap_or_else(|| change.workspace.active_cwd.clone());
+        let is_local_node = target_node_id == &NodeId::local();
+        let repo_path = crate::repo_resolver::resolve_change_pr_repo_path(
+            &change,
+            &pr.repo_id,
+            repos_by_id.get(&pr.repo_id),
+            is_local_node,
+        )?;
 
         let resp = plugin
             .poll_pr(&PrPollRequest {

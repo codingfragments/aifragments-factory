@@ -3024,7 +3024,17 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
             factory_daemon::cli::ensure_distinct_state_and_auth_paths(&db_path, &auth_db_path)
                 .map_err(CliError::Message)?;
             if let Some(ref dest) = args.output {
-                for protected in [&db_path, &auth_db_path] {
+                // P0 #3: Guard BOTH configured AND canonicalized database paths + their `-wal`/`-shm` sidecars
+                // so symlinked `state.db -> /data/actual.db` protects `/data/actual.db-wal` too!
+                let mut protected_bases = vec![db_path.clone(), auth_db_path.clone()];
+                for raw in [&db_path, &auth_db_path] {
+                    if let Ok(canon) = std::fs::canonicalize(raw)
+                        && !protected_bases.contains(&canon)
+                    {
+                        protected_bases.push(canon);
+                    }
+                }
+                for protected in &protected_bases {
                     for suffix in ["", "-wal", "-shm"] {
                         let mut os = protected.as_os_str().to_os_string();
                         os.push(suffix);

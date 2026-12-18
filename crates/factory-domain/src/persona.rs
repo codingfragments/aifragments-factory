@@ -122,7 +122,7 @@ pub fn validate_safe_domain_id(id: &str, field: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Pure HTTP(S) URL validator (rejects embedded credentials/userinfo, whitespace, and control chars).
+/// Pure HTTP(S) URL validator (rejects embedded credentials/userinfo, query/fragment tokens, whitespace, and control chars).
 pub fn is_valid_credential_free_http_url(raw: &str) -> bool {
     if raw.len() > 400 || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return false;
@@ -134,7 +134,11 @@ pub fn is_valid_credential_free_http_url(raw: &str) -> bool {
     } else {
         return false;
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // P0 #4: Forbid query strings and fragments so secret tokens like `?token=...` can never pass into bundles!
+    if rest.contains('?') || rest.contains('#') {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') {
         return false;
     }

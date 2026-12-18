@@ -858,22 +858,59 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
     assert_eq!(dest.list_runs().unwrap().len(), 1);
     assert_eq!(dest.list_stage_attempts(Some("run-1")).unwrap().len(), 1);
 
-    // P0 #3: Importing over a LIVE `Running` local Run MUST fail with `TransitionConflict`!
+    // P0 #3: Importing over a LIVE `Running` local Run MUST fail with `StoreError::TransitionConflict`!
     dest.update_run_status("run-1", RunStatus::Running, None, 700)
         .unwrap();
-    assert!(
+    assert!(matches!(
         dest.import_bundle(
             &bundle,
             &ImportBundleOptions {
                 dry_run: false,
                 mode: ImportMode::Merge,
-                remap_nodes: remap,
+                remap_nodes: remap.clone(),
             },
-        )
-        .is_err()
-    );
-    // And `replace-project` MUST also refuse while `run-1` is active!
-    assert!(
+        ),
+        Err(factory_store::StoreError::TransitionConflict(_))
+    ));
+    // P0 #2 (Pass 2): Partial telemetry-only import referencing the LIVE local `run-1` MUST also fail with TransitionConflict!
+    let partial_telemetry_bundle = ExportBundleV1 {
+        schema_version: EXPORT_BUNDLE_SCHEMA_VERSION,
+        exported_at_ms: 701,
+        factory_version: "0.2.0".into(),
+        scope: ExportBundleScope {
+            projects: vec!["atlas".into()],
+            entities: vec!["telemetry".into()],
+            redacted_paths: false,
+            include_runs: false,
+            include_telemetry: true,
+        },
+        data: ExportBundleData {
+            telemetry_events: vec![ExportTelemetryEvent {
+                run_id: "run-1".into(),
+                attempt_id: "att-1".into(),
+                source_offset: 0,
+                event_index: 0,
+                event_kind: "token_usage".into(),
+                event_json: "{}".into(),
+                ts_ms: 701,
+            }],
+            ..Default::default()
+        },
+        warnings: vec![],
+    };
+    assert!(matches!(
+        dest.import_bundle(
+            &partial_telemetry_bundle,
+            &ImportBundleOptions {
+                dry_run: true,
+                mode: ImportMode::Merge,
+                remap_nodes: BTreeMap::new(),
+            },
+        ),
+        Err(factory_store::StoreError::TransitionConflict(_))
+    ));
+    // And `replace-project` MUST also refuse with TransitionConflict while `run-1` is active!
+    assert!(matches!(
         dest.import_bundle(
             &cfg_only_bundle,
             &ImportBundleOptions {
@@ -881,9 +918,248 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
                 mode: ImportMode::ReplaceProject,
                 remap_nodes: BTreeMap::new(),
             },
-        )
-        .is_err()
+        ),
+        Err(factory_store::StoreError::TransitionConflict(_))
+    ));
+
+    // P0 #1 (Pass 2): `ReplaceProject` rejects a foreign destination repository ID collision (on BOTH dry-run and real import)!
+    dest.update_run_status("run-1", RunStatus::Completed, None, 705)
+        .unwrap();
+    dest.create_project_with_repositories(
+        &Project {
+            id: "proj-beta".into(),
+            slug: "beta".into(),
+            name: "Beta".into(),
+            workflow_id: "feature-sdlc-v2".into(),
+            memory_root: "/mem/beta".into(),
+            trust_project_pi: false,
+            trust_project_workflows: false,
+            strict_arch_blocking: false,
+            created_at_ms: 705,
+        },
+        &[Repository {
+            id: "repo-beta-owned".into(),
+            project_id: "proj-beta".into(),
+            slug: "beta-api".into(),
+            git_url: None,
+            rel_path: None,
+            local_path: "/tmp/beta".into(),
+            default_branch: "main".into(),
+            arch_role: "api".into(),
+            in_repo_memory_paths: vec![],
+        }],
+    )
+    .unwrap();
+    let mut hijack_bundle = cfg_only_bundle.clone();
+    hijack_bundle.data.repositories.push(Repository {
+        id: "repo-beta-owned".into(),
+        project_id: "proj-atlas".into(),
+        slug: "hijacked".into(),
+        git_url: None,
+        rel_path: None,
+        local_path: "/tmp/hijack".into(),
+        default_branch: "main".into(),
+        arch_role: "api".into(),
+        in_repo_memory_paths: vec![],
+    });
+    assert!(matches!(
+        dest.import_bundle(
+            &hijack_bundle,
+            &ImportBundleOptions {
+                dry_run: true,
+                mode: ImportMode::ReplaceProject,
+                remap_nodes: BTreeMap::new(),
+            },
+        ),
+        Err(factory_store::StoreError::TransitionConflict(_))
+    ));
+    // Foreign `node_repo_overrides` in `ReplaceProject` also rejected!
+    let mut bad_ov_bundle = cfg_only_bundle.clone();
+    bad_ov_bundle
+        .data
+        .node_repo_overrides
+        .push(NodeRepoOverride {
+            node_id: NodeId::from("devbox-us-2"),
+            repo_id: "repo-beta-owned".into(),
+            repo_path: "/evil".into(),
+        });
+    assert!(matches!(
+        dest.import_bundle(
+            &bad_ov_bundle,
+            &ImportBundleOptions {
+                dry_run: true,
+                mode: ImportMode::ReplaceProject,
+                remap_nodes: BTreeMap::new(),
+            },
+        ),
+        Err(factory_store::StoreError::TransitionConflict(_))
+    ));
+
+    // P0 #4 (Pass 2): Credential-bearing query string in MCP URL is rejected without disclosing token!
+    assert!(!is_valid_credential_free_http_url(
+        "https://mcp.example.org/sse?token=SUPER_SECRET_MCP_999"
+    ));
+
+    // P1 #5 (Pass 2): Origin comparison lowercases scheme+host while preserving repository path case!
+    assert_eq!(
+        factory_engine::normalize_git_remote_for_compare("HTTPS://GitHub.COM/Org/Repo.git"),
+        "https://github.com/Org/Repo"
     );
+    assert_ne!(
+        factory_engine::normalize_git_remote_for_compare("https://github.com/Org/Repo.git"),
+        factory_engine::normalize_git_remote_for_compare("https://github.com/org/repo.git")
+    );
+
+    // P1 #10 (Pass 2): Documented `--entities projects,repositories,personas,mcp,requirements` succeeds!
+    let mcp_sel = src
+        .export_bundle(&ExportBundleOptions {
+            projects: vec!["atlas".into()],
+            entities: vec![
+                "projects".into(),
+                "repositories".into(),
+                "personas".into(),
+                "mcp".into(),
+                "requirements".into(),
+            ],
+            with_deps: true,
+            include_runs: false,
+            include_telemetry: false,
+            redact_paths: true,
+            factory_version: "0.2.0".into(),
+            now_ms: 710,
+        })
+        .unwrap();
+    assert_eq!(mcp_sel.data.personas.len(), 1);
+
+    // P1 #8 & #9 (Pass 2): Nested workspace `repo_id` remapping on slug match AND non-redacted
+    // `--remap-node` preserving destination `node_project_roots`!
+    let slug_dest_db = root.join("slug-dest.db");
+    let slug_dest = FactoryStore::open(&slug_dest_db).unwrap();
+    slug_dest
+        .upsert_node(&Node {
+            id: NodeId::from("devbox-us-2"),
+            label: "US2".into(),
+            transport_kind: TransportKind::Ssh,
+            mux_kind: MuxKind::Rex,
+            ssh_host: Some("ssh://us2".into()),
+            work_root: "/srv/us2/work".into(),
+            projects_root: None,
+            health: NodeHealth {
+                status: NodeStatus::Online,
+                message: None,
+                git_available: true,
+                mux_available: true,
+                harness_available: true,
+                checked_at_ms: 1,
+            },
+        })
+        .unwrap();
+    slug_dest
+        .create_project_with_repositories(
+            &Project {
+                id: "proj-atlas-local".into(),
+                slug: "atlas".into(),
+                name: "Atlas Local".into(),
+                workflow_id: "feature-sdlc-v2".into(),
+                memory_root: "/srv/us2/mem".into(),
+                trust_project_pi: false,
+                trust_project_workflows: false,
+                strict_arch_blocking: false,
+                created_at_ms: 1,
+            },
+            &[Repository {
+                id: "repo-api-local".into(),
+                project_id: "proj-atlas-local".into(),
+                slug: "api".into(),
+                git_url: Some("git@github.com:atlas/api.git".into()),
+                rel_path: Some("services/api".into()),
+                local_path: "/srv/us2/atlas/api".into(),
+                default_branch: "main".into(),
+                arch_role: "api".into(),
+                in_repo_memory_paths: vec![],
+            }],
+        )
+        .unwrap();
+    slug_dest
+        .upsert_node_project_root(&NodeProjectRoot {
+            node_id: NodeId::from("devbox-us-2"),
+            project_id: "proj-atlas-local".into(),
+            root_path: "/srv/us2/keep-this-root".into(),
+        })
+        .unwrap();
+
+    // Non-redacted export carrying a conflicting `node_project_roots` entry on `devbox-eu-1`!
+    src.upsert_node_project_root(&NodeProjectRoot {
+        node_id: NodeId::from("devbox-eu-1"),
+        project_id: "proj-atlas".into(),
+        root_path: "/Users/alice/source-root".into(),
+    })
+    .unwrap();
+    let non_redacted = src
+        .export_bundle(&ExportBundleOptions {
+            projects: vec!["atlas".into()],
+            entities: vec![
+                "projects".into(),
+                "nodes".into(),
+                "runs".into(),
+                "personas".into(),
+            ],
+            with_deps: true,
+            include_runs: true,
+            include_telemetry: false,
+            redact_paths: false,
+            factory_version: "0.2.0".into(),
+            now_ms: 720,
+        })
+        .unwrap();
+    slug_dest
+        .import_bundle(
+            &non_redacted,
+            &ImportBundleOptions {
+                dry_run: false,
+                mode: ImportMode::Merge,
+                remap_nodes: remap,
+            },
+        )
+        .unwrap();
+    // Remapped nested `Run.workspace` and `Change.workspace` MUST reference `repo-api-local`!
+    let imported_run = slug_dest.list_runs().unwrap().pop().unwrap();
+    assert_eq!(imported_run.workspace.repos[0].repo_id, "repo-api-local");
+    let imported_changes = slug_dest
+        .list_changes(Some(&imported_run.id), None)
+        .unwrap();
+    assert!(
+        imported_changes
+            .iter()
+            .all(|c| c.workspace.repos[0].repo_id == "repo-api-local")
+    );
+    // Destination `node_project_roots` for `devbox-us-2` MUST remain `/srv/us2/keep-this-root`!
+    let us2_root = slug_dest
+        .list_node_project_roots()
+        .unwrap()
+        .into_iter()
+        .find(|m| m.node_id == NodeId::from("devbox-us-2"))
+        .unwrap();
+    assert_eq!(us2_root.root_path, "/srv/us2/keep-this-root");
+
+    // P1 #11 (Pass 2): Missing stacked parent PR fails loudly with CorruptRecord!
+    let mut broken_stack = bundle.clone();
+    broken_stack
+        .data
+        .change_repo_prs
+        .retain(|p| p.id == "pr-a-child");
+    let fresh_stack_db = FactoryStore::open_in_memory().unwrap();
+    assert!(matches!(
+        fresh_stack_db.import_bundle(
+            &broken_stack,
+            &ImportBundleOptions {
+                dry_run: false,
+                mode: ImportMode::Merge,
+                remap_nodes: BTreeMap::new(),
+            },
+        ),
+        Err(factory_store::StoreError::CorruptRecord(_))
+    ));
 
     let _ = fs::remove_dir_all(&root);
 }
