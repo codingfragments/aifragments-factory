@@ -2523,26 +2523,32 @@ impl FactoryEngine {
             validate_workflow_v2(&wf)?;
         }
 
-        // RFC-006 §5.2 (P1 #6 & Pass 12 P1): Bind `concurrency_policy: block_on_overlap` STRICTLY
-        // to gates whose chosen transition enters a `StageKind::ChangeLoop` stage OR `$replan`
-        // (under `auto_replan_v2`, searching both outer and inner ChangeLoop stages!).
+        // RFC-006 §5.2 (P1 #6, Pass 12 P1 & Pass 13 P1): Bind `concurrency_policy: block_on_overlap`
+        // strictly to gates whose chosen transition enters a `StageKind::ChangeLoop` stage OR
+        // `$replan` (under `auto_replan_v2`), resolving the stage in the EXACT `(in_change_loop)`
+        // scope of the gate's attempt AND restricting Draft/Active fallback strictly to direct
+        // ChangeLoop entry (never blocking `$replan` escalation when no replacement `plan_yaml` is supplied!).
         let chosen = response
             .get("transition")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .unwrap_or("");
-        let gate_stage_id = store
+        let gate_ctx = store
             .list_gates(false)?
             .into_iter()
             .find(|g| g.id == gate_id && g.run_id == run_id)
             .and_then(|g| match g.request {
-                GatePayload::HumanStageDecision { stage_id, .. } => Some(stage_id),
+                GatePayload::HumanStageDecision { stage_id, .. } => Some((g.attempt_id, stage_id)),
                 _ => None,
             });
-        if let Some(ref g_stage_id) = gate_stage_id
+        if let Some((ref g_att_id, ref g_stage_id)) = gate_ctx
             && let Ok(wf) = parse_and_validate_workflow_v2(&run.workflow_yaml)
-            && let Ok(gate_stage) = find_stage_v2(&wf, g_stage_id, false)
-                .or_else(|_| find_stage_v2(&wf, g_stage_id, true))
+            && let in_change_loop = store
+                .list_stage_attempts(Some(run_id))?
+                .into_iter()
+                .find(|a| a.id == *g_att_id)
+                .is_some_and(|a| a.change_id.is_some())
+            && let Ok(gate_stage) = find_stage_v2(&wf, g_stage_id, in_change_loop)
             && let Some(target_stage_id) = gate_stage.transitions.get(chosen)
             && let Some(cl_stage) = wf
                 .stages
@@ -2559,21 +2565,30 @@ impl FactoryEngine {
                 })
             && cl_stage.concurrency_policy == ConcurrencyPolicy::BlockOnOverlap
         {
-            let effective_plan_yaml = response
-                .get("plan_yaml")
-                .and_then(|v| v.as_str())
-                .map(ToOwned::to_owned)
-                .or_else(|| {
-                    store.list_plans(Some(run_id)).ok().and_then(|plans| {
-                        plans
-                            .into_iter()
-                            .rev()
-                            .find(|p| {
-                                p.status == PlanStatus::Draft || p.status == PlanStatus::Active
-                            })
-                            .map(|p| p.plan_yaml)
+            let effective_plan_yaml = if target_stage_id == "$replan" {
+                // Human `$replan` only activates a replacement Plan when `plan_yaml` is explicitly
+                // supplied; omitting `plan_yaml` escalates to `NeedsIntervention` with zero activation!
+                response
+                    .get("plan_yaml")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned)
+            } else {
+                response
+                    .get("plan_yaml")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        store.list_plans(Some(run_id)).ok().and_then(|plans| {
+                            plans
+                                .into_iter()
+                                .rev()
+                                .find(|p| {
+                                    p.status == PlanStatus::Draft || p.status == PlanStatus::Active
+                                })
+                                .map(|p| p.plan_yaml)
+                        })
                     })
-                });
+            };
             if let Some(ref py) = effective_plan_yaml
                 && let Some(proj) = store
                     .list_projects()?

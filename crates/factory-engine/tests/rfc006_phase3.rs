@@ -4050,5 +4050,215 @@ changes:
         assert_eq!(all_chs[0].id, "ch-orig1");
     }
 
+    // 11. P1 (Pass 13): Duplicate outer/inner stage ID (`review`) resolves strictly by
+    //     `attempt.change_id.is_some()` AND `$replan` escalation WITHOUT `plan_yaml` succeeds
+    //     even when an overlapping existing Plan is present!
+    const DUP_SCOPE_WF: &str = r#"version: 2
+id: dup-scope-v2
+name: Duplicate Outer/Inner Stage ID
+workflow_family: bmad-agile
+entry: review
+delivery:
+  branch_strategy: rebase_on_main
+  merge_mode: squash
+  on_plan_invalidated: auto_replan_v2
+  max_plan_revisions: 3
+stages:
+  - id: review
+    label: "Outer Review"
+    kind: human
+    board_column: plan
+    transitions:
+      approve: execute_changes
+  - id: execute_changes
+    label: "Execute Changes"
+    kind: change_loop
+    board_column: implement
+    execution: dependency_dag
+    max_concurrent_changes: 2
+    concurrency_policy: block_on_overlap
+    stages:
+      - id: review
+        label: "Inner Review"
+        kind: human
+        board_column: verify
+        allow_plan_edit: true
+        transitions:
+          replan: $replan
+          done: $change_done
+    transitions:
+      all_merged: $completed
+"#;
+    {
+        let s = store3.lock().unwrap();
+        s.upsert_requirement(&Requirement {
+            id: "req-dup-scope".into(),
+            project_id: "proj-drop".into(),
+            slug: "req-dup-scope".into(),
+            title: "Dup Scope".into(),
+            description: "desc".into(),
+            target_repo_ids: vec!["repo-drop".into()],
+            workflow_family: "bmad-agile".into(),
+            status: RequirementStatus::Active,
+            external_ref: None,
+            priority: RequirementPriority::Normal,
+            labels: vec![],
+            preferred_workflow_id: None,
+            external_metadata_json: None,
+            created_at_ms: 300,
+        })
+        .unwrap();
+        s.upsert_run(&Run {
+            id: "run-dup-scope".into(),
+            requirement_id: "req-dup-scope".into(),
+            workflow_id: "dup-scope-v2".into(),
+            workflow_yaml: DUP_SCOPE_WF.into(),
+            status: RunStatus::WaitingForHuman,
+            current_stage: "review".into(),
+            workspace: ws.clone(),
+            workspace_materialized: true,
+            pr_set: vec![],
+            created_at_ms: 300,
+            updated_at_ms: 300,
+        })
+        .unwrap();
+        // Existing Active Plan has overlapping migrations (previously acknowledged)
+        s.upsert_plan(&Plan {
+            id: "plan-dup-v1".into(),
+            run_id: "run-dup-scope".into(),
+            version: 1,
+            implicit: false,
+            status: PlanStatus::Active,
+            summary: "Overlapping existing".into(),
+            plan_yaml: overlapping_replacement_yaml.into(),
+            delivery_override_json: None,
+            created_at_ms: 300,
+            approved_at_ms: Some(300),
+        })
+        .unwrap();
+        s.upsert_change(&Change {
+            id: "ch-dup-1".into(),
+            run_id: "run-dup-scope".into(),
+            plan_id: "plan-dup-v1".into(),
+            slug: "rm1".into(),
+            title: "RM1".into(),
+            target_repos: vec!["repo-drop".into()],
+            depends_on: vec![],
+            acceptance_criteria: vec![],
+            workspace: ws.clone(),
+            branch_strategy: BranchStrategy::RebaseOnMain,
+            status: ChangeStatus::WaitingForHuman,
+            current_stage: Some("review".into()),
+            review_cycle_count: 0,
+            created_at_ms: 300,
+            updated_at_ms: 300,
+            merged_at_ms: None,
+        })
+        .unwrap();
+        s.upsert_stage_attempt(&StageAttempt {
+            id: "att-dup-inner-review".into(),
+            run_id: "run-dup-scope".into(),
+            change_id: Some("ch-dup-1".into()),
+            stage_id: "review".into(),
+            stage_kind: StageKind::Human,
+            board_column: SemanticBoardColumn::Verify,
+            stage_label: Some("Inner Review".into()),
+            attempt_no: 1,
+            parent_attempt_id: None,
+            transition_reason: None,
+            node_id: None,
+            persona_id: None,
+            mux_handle: None,
+            last_event_offset: 0,
+            status: StageAttemptStatus::WaitingForHuman,
+            verdict: None,
+            outcome_transition: None,
+            started_at_ms: 300,
+            ended_at_ms: None,
+        })
+        .unwrap();
+        s.register_gate_request(&GateRecord {
+            id: "gate-dup-inner-review".into(),
+            run_id: "run-dup-scope".into(),
+            attempt_id: "att-dup-inner-review".into(),
+            gate_type: GateType::HumanStageDecision,
+            status: GateStatus::Pending,
+            request: GatePayload::HumanStageDecision {
+                stage_id: "review".into(),
+                stage_label: Some("Inner Review".into()),
+                prompt: Some("Replan or escalate?".into()),
+                artifact_ids: vec![],
+                transitions: vec!["replan".into(), "done".into()],
+                allow_plan_edit: true,
+                concurrency_review_required: true,
+            },
+            response: None,
+            created_at_ms: 300,
+            resolved_at_ms: None,
+        })
+        .unwrap();
+
+        // (a) Inner `review` (same ID as outer `review`!) with overlapping `plan_yaml` IS caught by preflight
+        //     and leaves the gate `Pending`!
+        assert!(
+            FactoryEngine::preflight_validate_human_stage_decision(
+                &s,
+                "run-dup-scope",
+                "gate-dup-inner-review",
+                &serde_json::json!({
+                    "transition": "replan",
+                    "plan_yaml": overlapping_replacement_yaml,
+                }),
+            )
+            .is_err()
+        );
+        let gate_still_pending = s
+            .list_gates(true)
+            .unwrap()
+            .into_iter()
+            .find(|g| g.id == "gate-dup-inner-review")
+            .unwrap();
+        assert_eq!(gate_still_pending.status, GateStatus::Pending);
+
+        // (b) Escalating `$replan` WITHOUT `plan_yaml` succeeds even though the existing Active Plan
+        //     contains overlapping migrations (because no replacement Plan activation occurs)!
+        assert!(
+            FactoryEngine::preflight_validate_human_stage_decision(
+                &s,
+                "run-dup-scope",
+                "gate-dup-inner-review",
+                &serde_json::json!({ "transition": "replan" }),
+            )
+            .is_ok()
+        );
+
+        // (c) Supplying a corrected serialized replacement `plan_yaml` resolves the still-Pending gate cleanly!
+        let fixed_yaml = r#"plan_version: 1
+summary: Serialized replacement
+changes:
+  - id: rm1
+    title: Repl Migration 1
+    target_repos: [api]
+    touched_paths: ["api:migrations/010.sql"]
+  - id: rm2
+    title: Repl Migration 2
+    target_repos: [api]
+    depends_on: [rm1]
+    touched_paths: ["api:migrations/011.sql"]
+"#;
+        let ok_resp = serde_json::json!({ "transition": "replan", "plan_yaml": fixed_yaml });
+        assert!(
+            FactoryEngine::preflight_validate_human_stage_decision(
+                &s,
+                "run-dup-scope",
+                "gate-dup-inner-review",
+                &ok_resp,
+            )
+            .is_ok()
+        );
+        s.resolve_gate("gate-dup-inner-review", &ok_resp, 305)
+            .unwrap();
+    }
+
     let _ = std::fs::remove_dir_all(&base_dir);
 }
