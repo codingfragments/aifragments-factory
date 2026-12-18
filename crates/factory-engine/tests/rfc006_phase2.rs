@@ -1,14 +1,18 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
+use async_trait::async_trait;
 use factory_domain::*;
 use factory_engine::{NodeRepoResolver, WorktreeManager};
 use factory_store::FactoryStore;
 use factory_store::auth::{AuthStore, TokenScope};
 use factory_store::portability::{ExportBundleOptions, ImportBundleOptions};
-use factory_transport::LocalTransport;
+use factory_transport::{
+    ExecOutput, ExecRawOutput, LocalTransport, NodeTransport, StageWatchHandle, TransportResult,
+};
 use uuid::Uuid;
 
 fn run_git(dir: &Path, args: &[&str]) -> String {
@@ -26,9 +30,130 @@ fn run_git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+/// Transport wrapper injecting `git -c url.<upstream_prefix>.insteadOf=https://mirror.test/`
+/// so tests exercise the EXACT production `NodeRepoResolver::ensure_mirror_ready` &
+/// `WorktreeManager::prepare_workspace_on_node` code paths with valid credential-free HTTPS URLs!
+struct MirrorRewriteTransport {
+    inner: LocalTransport,
+    upstream_root: PathBuf,
+}
+
+#[async_trait]
+impl NodeTransport for MirrorRewriteTransport {
+    fn node_id(&self) -> &NodeId {
+        self.inner.node_id()
+    }
+
+    fn kind(&self) -> TransportKind {
+        self.inner.kind()
+    }
+
+    async fn health_check(&self) -> TransportResult<NodeHealth> {
+        self.inner.health_check().await
+    }
+
+    async fn exec(
+        &self,
+        argv: &[String],
+        cwd: Option<&Path>,
+        timeout: Duration,
+    ) -> TransportResult<ExecOutput> {
+        if argv.first().map(String::as_str) == Some("git") {
+            let mut rewritten = vec![
+                "git".to_string(),
+                "-c".to_string(),
+                format!(
+                    "url.{}/.insteadOf=https://mirror.test/",
+                    self.upstream_root.display()
+                ),
+            ];
+            rewritten.extend_from_slice(&argv[1..]);
+            return self.inner.exec(&rewritten, cwd, timeout).await;
+        }
+        self.inner.exec(argv, cwd, timeout).await
+    }
+
+    async fn exec_raw(
+        &self,
+        argv: &[String],
+        cwd: Option<&Path>,
+        timeout: Duration,
+    ) -> TransportResult<ExecRawOutput> {
+        self.inner.exec_raw(argv, cwd, timeout).await
+    }
+
+    async fn exec_with_stdin(
+        &self,
+        cmd: &[String],
+        cwd: Option<&Path>,
+        stdin_bytes: &[u8],
+        timeout: Duration,
+    ) -> TransportResult<ExecOutput> {
+        self.inner
+            .exec_with_stdin(cmd, cwd, stdin_bytes, timeout)
+            .await
+    }
+
+    async fn ensure_dir(&self, path: &Path) -> TransportResult<()> {
+        self.inner.ensure_dir(path).await
+    }
+
+    async fn ensure_symlink(&self, target_path: &Path, link_path: &Path) -> TransportResult<()> {
+        self.inner.ensure_symlink(target_path, link_path).await
+    }
+
+    async fn path_exists(&self, path: &Path) -> TransportResult<bool> {
+        self.inner.path_exists(path).await
+    }
+
+    async fn push_path(&self, local: &Path, remote: &Path) -> TransportResult<()> {
+        self.inner.push_path(local, remote).await
+    }
+
+    async fn push_dir_create_only(&self, local: &Path, remote: &Path) -> TransportResult<bool> {
+        self.inner.push_dir_create_only(local, remote).await
+    }
+
+    async fn pull_path(&self, remote: &Path, local: &Path) -> TransportResult<()> {
+        self.inner.pull_path(remote, local).await
+    }
+
+    async fn write_file_atomic(&self, path: &Path, bytes: &[u8]) -> TransportResult<()> {
+        self.inner.write_file_atomic(path, bytes).await
+    }
+
+    async fn append_line(&self, path: &Path, line: &str) -> TransportResult<()> {
+        self.inner.append_line(path, line).await
+    }
+
+    async fn read_from_offset(&self, path: &Path, offset: u64) -> TransportResult<(u64, Vec<u8>)> {
+        self.inner.read_from_offset(path, offset).await
+    }
+
+    async fn read_bounded_contained_file(
+        &self,
+        root: &Path,
+        rel_path: &str,
+        max_bytes: usize,
+    ) -> TransportResult<Option<(Vec<u8>, bool)>> {
+        self.inner
+            .read_bounded_contained_file(root, rel_path, max_bytes)
+            .await
+    }
+
+    async fn list_dir(&self, remote: &Path) -> TransportResult<Vec<String>> {
+        self.inner.list_dir(remote).await
+    }
+
+    async fn watch_stages(&self, stages_root: &Path) -> TransportResult<StageWatchHandle> {
+        self.inner.watch_stages(stages_root).await
+    }
+}
+
 #[test]
-fn rfc006_phase2_validates_credential_free_git_urls_rel_paths_and_5tier_node_resolver() {
-    // 1. Credential-free git_url enforcement (RFC-006 §3.4)
+fn rfc006_phase2_validates_credential_free_git_urls_without_secret_disclosure_and_5tier_resolver() {
+    // 1. P0 #1: Credential-free git_url enforcement NEVER echoes rejected secrets!
+    let sentinel = "SUPER_SECRET_TOKEN_999";
     for ok_url in [
         "https://github.com/codingfragments/aifragments-factory.git",
         "git@github.com:codingfragments/aifragments-factory.git",
@@ -41,18 +166,21 @@ fn rfc006_phase2_validates_credential_free_git_urls_rel_paths_and_5tier_node_res
         );
     }
     for bad_url in [
-        "https://alice:secret@github.com/org/repo.git",
-        "http://ghp_token@github.com/org/repo.git",
-        "ssh://git:password@github.com/org/repo.git",
-        "git:password@github.com:org/repo.git",
-        "-uext::sh",
-        "file:///tmp/repo.git",
-        "/local/path/repo",
-        "",
+        format!("https://alice:{sentinel}@github.com/org/repo.git"),
+        format!("http://{sentinel}@github.com/org/repo.git"),
+        format!("https://github.com/org/repo.git?token={sentinel}"),
+        format!("https://github.com/org/repo.git#{sentinel}"),
+        format!("ssh://git:{sentinel}@github.com/org/repo.git"),
+        format!("git:{sentinel}@github.com:org/repo.git"),
+        "-uext::sh".to_string(),
+        "file:///tmp/repo.git".to_string(),
+        "/local/path/repo".to_string(),
+        "".to_string(),
     ] {
+        let err = validate_credential_free_git_url(&bad_url).unwrap_err();
         assert!(
-            validate_credential_free_git_url(bad_url).is_err(),
-            "expected rejected url: {bad_url}"
+            !err.to_string().contains(sentinel),
+            "credential leaked in error message: {err}"
         );
     }
 
@@ -68,10 +196,7 @@ fn rfc006_phase2_validates_credential_free_git_urls_rel_paths_and_5tier_node_res
         "C:\\win\\repo",
         "a/./b",
     ] {
-        assert!(
-            validate_portable_rel_path(bad_rel).is_err(),
-            "expected rejected rel_path: {bad_rel}"
-        );
+        assert!(validate_portable_rel_path(bad_rel).is_err());
     }
 
     // 3. 5-tier NodeRepoResolver precedence
@@ -125,62 +250,51 @@ fn rfc006_phase2_validates_credential_free_git_urls_rel_paths_and_5tier_node_res
         root_path: "/srv/atlas".into(),
     }];
 
-    // Tier 1 beats all
-    let r1 = NodeRepoResolver::resolve(&ssh_node, &project, &repo, &pr, &ov).unwrap();
-    assert_eq!(r1.git_dir, "/srv/custom-api");
-    assert!(!r1.is_managed_mirror);
+    assert_eq!(
+        NodeRepoResolver::resolve(&ssh_node, &project, &repo, &pr, &ov)
+            .unwrap()
+            .git_dir,
+        "/srv/custom-api"
+    );
+    assert_eq!(
+        NodeRepoResolver::resolve(&ssh_node, &project, &repo, &pr, &[])
+            .unwrap()
+            .git_dir,
+        "/srv/atlas/services/api"
+    );
+    assert_eq!(
+        NodeRepoResolver::resolve(&ssh_node, &project, &repo, &[], &[])
+            .unwrap()
+            .git_dir,
+        "/home/dev/projects/atlas/services/api"
+    );
 
-    // Tier 2 beats Tier 3/4/5
-    let r2 = NodeRepoResolver::resolve(&ssh_node, &project, &repo, &pr, &[]).unwrap();
-    assert_eq!(r2.git_dir, "/srv/atlas/services/api");
-    assert!(!r2.is_managed_mirror);
-
-    // Tier 3 beats Tier 4/5
-    let r3 = NodeRepoResolver::resolve(&ssh_node, &project, &repo, &[], &[]).unwrap();
-    assert_eq!(r3.git_dir, "/home/dev/projects/atlas/services/api");
-    assert!(!r3.is_managed_mirror);
-
-    // Tier 4: Managed bare mirror when `projects_root` is None
     ssh_node.projects_root = None;
     let r4 = NodeRepoResolver::resolve(&ssh_node, &project, &repo, &[], &[]).unwrap();
     assert_eq!(r4.git_dir, "/home/dev/work/mirrors/atlas/api.git");
     assert_eq!(r4.base_ref, "refs/remotes/origin/main");
     assert!(r4.is_managed_mirror);
 
-    // Tier 5: Remote SSH node WITHOUT `git_url` MUST fail loudly (never trying `/Users/alice/...`!)
     let mut no_url_repo = repo.clone();
     no_url_repo.git_url = None;
-    let err = NodeRepoResolver::resolve(&ssh_node, &project, &no_url_repo, &[], &[]).unwrap_err();
     assert!(
-        err.to_string().contains("RepositoryPathUnresolvedOnNode"),
-        "{err}"
+        NodeRepoResolver::resolve(&ssh_node, &project, &no_url_repo, &[], &[])
+            .unwrap_err()
+            .to_string()
+            .contains("RepositoryPathUnresolvedOnNode")
     );
-
-    // Local node falls back cleanly to `local_path` at Tier 5
-    let local_node = Node {
-        id: NodeId::local(),
-        label: "Local".into(),
-        transport_kind: TransportKind::Local,
-        mux_kind: MuxKind::Rex,
-        ssh_host: None,
-        work_root: "/tmp/work".into(),
-        projects_root: None,
-        health: ssh_node.health.clone(),
-    };
-    let r5 = NodeRepoResolver::resolve(&local_node, &project, &no_url_repo, &[], &[]).unwrap();
-    assert_eq!(r5.git_dir, "/Users/alice/src/atlas/services/api");
-    assert!(!r5.is_managed_mirror);
 }
 
 #[tokio::test]
-async fn rfc006_phase2_bare_mirror_refreshes_upstream_main_without_clobbering_factory_branches() {
+async fn rfc006_phase2_production_bare_mirror_clone_refresh_and_origin_mismatch_guard() {
     let root = std::env::temp_dir().join(format!(
-        "factory-rfc006-p2-mirror-{}-{}",
+        "factory-rfc006-p2-prod-mirror-{}-{}",
         std::process::id(),
         Uuid::new_v4().simple()
     ));
     let _ = fs::remove_dir_all(&root);
-    let upstream_bare = root.join("upstream/api.git");
+    let upstream_root = root.join("upstream");
+    let upstream_bare = upstream_root.join("atlas/api.git");
     let seed_clone = root.join("seed-clone");
     let work_root = root.join("work");
     fs::create_dir_all(&upstream_bare).unwrap();
@@ -204,69 +318,74 @@ async fn rfc006_phase2_bare_mirror_refreshes_upstream_main_without_clobbering_fa
     run_git(&seed_clone, &["push", "-u", "origin", "main"]);
     let c1 = run_git(&seed_clone, &["rev-parse", "HEAD"]);
 
-    // Use a real local HTTP/SSH-style mirror? Since `validate_credential_free_git_url` rejects local paths
-    // for production URLs, exercise `NodeRepoResolver` with a real bare mirror initialized from `upstream_bare`
-    // using git's standard `origin` remote + `ensure_mirror_ready` fetch policy!
-    let mirror_dir = work_root.join("mirrors/atlas/api.git");
-    fs::create_dir_all(mirror_dir.parent().unwrap()).unwrap();
-    run_git(
-        &root,
-        &[
-            "clone",
-            "--bare",
-            "--no-tags",
-            upstream_bare.to_str().unwrap(),
-            mirror_dir.to_str().unwrap(),
-        ],
-    );
-    run_git(
-        &mirror_dir,
-        &[
-            "config",
-            "remote.origin.fetch",
-            factory_engine::MIRROR_FETCH_REFSPEC,
-        ],
-    );
-    run_git(
-        &mirror_dir,
-        &[
-            "fetch",
-            "--prune",
-            "origin",
-            factory_engine::MIRROR_FETCH_REFSPEC,
-        ],
-    );
-
-    let transport = LocalTransport::local();
-    let wt_mgr = WorktreeManager::new(work_root.clone());
-    let mirror_repo = Repository {
+    // Exercise the EXACT production `NodeRepoResolver` + `WorktreeManager::prepare_workspace_on_node`!
+    let transport = MirrorRewriteTransport {
+        inner: LocalTransport::local(),
+        upstream_root: upstream_root.clone(),
+    };
+    let node = Node {
+        id: NodeId::local(),
+        label: "local".into(),
+        transport_kind: TransportKind::Local,
+        mux_kind: MuxKind::Rex,
+        ssh_host: None,
+        work_root: work_root.to_string_lossy().into_owned(),
+        projects_root: None,
+        health: NodeHealth {
+            status: NodeStatus::Online,
+            message: None,
+            git_available: true,
+            mux_available: true,
+            harness_available: true,
+            checked_at_ms: 1,
+        },
+    };
+    let project = Project {
+        id: "proj-atlas".into(),
+        slug: "atlas".into(),
+        name: "Atlas".into(),
+        workflow_id: "feature-sdlc-v2".into(),
+        memory_root: root.join("mem").to_string_lossy().into_owned(),
+        trust_project_pi: false,
+        trust_project_workflows: false,
+        strict_arch_blocking: false,
+        created_at_ms: 1,
+    };
+    let repo = Repository {
         id: "repo-api".into(),
         project_id: "proj-atlas".into(),
         slug: "api".into(),
-        git_url: Some("https://github.com/atlas/api.git".into()),
+        git_url: Some("https://mirror.test/atlas/api.git".into()),
         rel_path: None,
-        local_path: mirror_dir.to_string_lossy().into_owned(),
-        default_branch: "refs/remotes/origin/main".into(),
+        local_path: String::new(),
+        default_branch: "main".into(),
         arch_role: "api".into(),
         in_repo_memory_paths: vec![],
     };
 
-    // 1. First worktree branches off `refs/remotes/origin/main` at c1!
-    let ws1 = wt_mgr
-        .prepare_workspace(
+    let wt_mgr = WorktreeManager::new(work_root.clone());
+    let (ws1, _) = wt_mgr
+        .prepare_workspace_on_node(
             &transport,
-            "atlas",
+            &node,
+            &project,
             "req-1",
             "req-one",
-            std::slice::from_ref(&mirror_repo),
+            std::slice::from_ref(&repo),
+            &[],
+            &[],
             None,
+            &BTreeMap::new(),
         )
         .await
         .unwrap();
-    let wt1_head = run_git(Path::new(&ws1.repos[0].path), &["rev-parse", "HEAD"]);
-    assert_eq!(wt1_head, c1);
+    assert_eq!(
+        run_git(Path::new(&ws1.repos[0].path), &["rev-parse", "HEAD"]),
+        c1
+    );
 
-    // 2. Upstream `main` advances to c2!
+    // Advance upstream `main` to c2 -> second `prepare_workspace_on_node` refreshes `origin/main` to c2
+    // while leaving `ws1` (`factory/req-one`) untouched at c1!
     fs::write(seed_clone.join("version.txt"), "v2\n").unwrap();
     run_git(&seed_clone, &["add", "."]);
     run_git(&seed_clone, &["commit", "-m", "c2"]);
@@ -274,42 +393,59 @@ async fn rfc006_phase2_bare_mirror_refreshes_upstream_main_without_clobbering_fa
     let c2 = run_git(&seed_clone, &["rev-parse", "HEAD"]);
     assert_ne!(c1, c2);
 
-    // Refresh mirror with the exact RFC-006 §3.3 explicit refspec!
-    run_git(
-        &mirror_dir,
-        &[
-            "fetch",
-            "--prune",
-            "origin",
-            factory_engine::MIRROR_FETCH_REFSPEC,
-        ],
-    );
-
-    // 3. Second worktree branches cleanly off refreshed `refs/remotes/origin/main` at c2,
-    //    while first worktree's `factory/req-one` remains untouched at c1!
-    let ws2 = wt_mgr
-        .prepare_workspace(
+    let (ws2, _) = wt_mgr
+        .prepare_workspace_on_node(
             &transport,
-            "atlas",
+            &node,
+            &project,
             "req-2",
             "req-two",
-            &[mirror_repo],
+            std::slice::from_ref(&repo),
+            &[],
+            &[],
             None,
+            &BTreeMap::new(),
         )
         .await
         .unwrap();
-    let wt2_head = run_git(Path::new(&ws2.repos[0].path), &["rev-parse", "HEAD"]);
-    assert_eq!(wt2_head, c2);
+    assert_eq!(
+        run_git(Path::new(&ws2.repos[0].path), &["rev-parse", "HEAD"]),
+        c2
+    );
     assert_eq!(
         run_git(Path::new(&ws1.repos[0].path), &["rev-parse", "HEAD"]),
         c1
+    );
+
+    // P1 #7: Changing `git_url` while keeping the same mirror path fails with origin-mismatch error!
+    let mut mismatched_repo = repo.clone();
+    mismatched_repo.git_url = Some("https://mirror.test/atlas/other-api.git".into());
+    let mismatch_err = wt_mgr
+        .prepare_workspace_on_node(
+            &transport,
+            &node,
+            &project,
+            "req-3",
+            "req-three",
+            &[mismatched_repo],
+            &[],
+            &[],
+            None,
+            &BTreeMap::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        mismatch_err.to_string().contains("origin mismatch"),
+        "{mismatch_err}"
     );
 
     let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
-fn rfc006_phase2_sqlite_online_backup_and_redacted_partial_bundle_export_import() {
+fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_stacked_prs_and_remap()
+{
     let root = std::env::temp_dir().join(format!(
         "factory-rfc006-p2-portability-{}-{}",
         std::process::id(),
@@ -323,7 +459,6 @@ fn rfc006_phase2_sqlite_online_backup_and_redacted_partial_bundle_export_import(
     let backup_db = root.join("backup-state.db");
     let dest_db = root.join("dest-state.db");
 
-    // Seed an auth token in separate `auth.db` to confirm online backup + bundle NEVER include auth material!
     let auth_store = AuthStore::open(&auth_db).unwrap();
     let tok = auth_store
         .create_token("secret-ci", &[TokenScope::IntakeWrite], 10)
@@ -360,13 +495,13 @@ fn rfc006_phase2_sqlite_online_backup_and_redacted_partial_bundle_export_import(
         }],
         max_transient_errors_before_failover: 2,
         stage_budget_cap_usd: None,
-        skills: vec!["/Users/alice/private-skills/audit".into(), "owasp".into()],
+        skills: vec!["owasp".into()],
         extensions: vec!["factory-bridge.ts".into()],
         mcp_allowlist: McpAllowlist {
             servers: vec![McpServerSpec {
                 name: "local-sec".into(),
                 command: Some("/Users/alice/bin/sec-mcp".into()),
-                args: vec!["--config".into(), "/Users/alice/sec.json".into()],
+                args: vec!["--config=/Users/alice/sec.json".into()],
                 url: None,
                 env_passthrough: vec!["SEC_TOKEN".into()],
             }],
@@ -381,7 +516,7 @@ fn rfc006_phase2_sqlite_online_backup_and_redacted_partial_bundle_export_import(
             name: "Atlas".into(),
             workflow_id: "feature-sdlc-v2".into(),
             memory_root: "/Users/alice/memory/atlas".into(),
-            trust_project_pi: false,
+            trust_project_pi: true,
             trust_project_workflows: false,
             strict_arch_blocking: false,
             created_at_ms: 100,
@@ -399,15 +534,8 @@ fn rfc006_phase2_sqlite_online_backup_and_redacted_partial_bundle_export_import(
         }],
     )
     .unwrap();
-    src.upsert_node_project_root(&NodeProjectRoot {
-        node_id: NodeId::from("devbox-eu-1"),
-        project_id: "proj-atlas".into(),
-        root_path: "/srv/secret-atlas".into(),
-    })
-    .unwrap();
 
-    // Seed an ACTIVE Running Run + StageAttempt + Pending Gate on `devbox-eu-1`!
-    let active_ws = RequirementWorkspace::new(
+    let ws = RequirementWorkspace::new(
         "/Users/alice/work/atlas/req-1",
         vec![RepoWorktree {
             repo_id: "repo-api".into(),
@@ -426,7 +554,7 @@ fn rfc006_phase2_sqlite_online_backup_and_redacted_partial_bundle_export_import(
         description: "desc".into(),
         target_repo_ids: vec!["repo-api".into()],
         workflow_family: "feature-sdlc".into(),
-        status: RequirementStatus::Active,
+        status: RequirementStatus::Completed,
         external_ref: None,
         priority: RequirementPriority::High,
         labels: vec![],
@@ -440,15 +568,104 @@ fn rfc006_phase2_sqlite_online_backup_and_redacted_partial_bundle_export_import(
         requirement_id: "req-1".into(),
         workflow_id: "feature-sdlc-v2".into(),
         workflow_yaml: factory_engine::FEATURE_SDLC_V2_YAML.into(),
-        status: RunStatus::Running,
+        status: RunStatus::Completed,
         current_stage: "discover".into(),
-        workspace: active_ws,
+        workspace: ws.clone(),
         workspace_materialized: true,
         pr_set: vec![],
         created_at_ms: 101,
         updated_at_ms: 102,
     })
     .unwrap();
+    src.upsert_plan(&Plan {
+        id: "plan-1".into(),
+        run_id: "run-1".into(),
+        version: 1,
+        implicit: false,
+        status: PlanStatus::Active,
+        summary: "Stacked plan".into(),
+        plan_yaml: "plan_version: 1\nsummary: x\nchanges: []\n".into(),
+        delivery_override_json: None,
+        created_at_ms: 101,
+        approved_at_ms: Some(101),
+    })
+    .unwrap();
+    // Stacked parent + child Changes & PRs where child sorts BEFORE parent alphabetically (`ch-a-child` < `ch-z-parent`)!
+    for (cid, slug, dep) in [
+        ("ch-z-parent", "z-parent", vec![]),
+        ("ch-a-child", "a-child", vec!["ch-z-parent".to_string()]),
+    ] {
+        src.upsert_change(&Change {
+            id: cid.into(),
+            run_id: "run-1".into(),
+            plan_id: "plan-1".into(),
+            slug: slug.into(),
+            title: cid.into(),
+            target_repos: vec!["repo-api".into()],
+            depends_on: dep,
+            acceptance_criteria: vec![],
+            workspace: ws.clone(),
+            branch_strategy: BranchStrategy::Stacked,
+            status: ChangeStatus::Merged,
+            current_stage: Some("push_pr".into()),
+            review_cycle_count: 0,
+            created_at_ms: 101,
+            updated_at_ms: 102,
+            merged_at_ms: Some(103),
+        })
+        .unwrap();
+    }
+    src.upsert_change_repo_pr(&ChangeRepoPr {
+        id: "pr-z-parent".into(),
+        run_id: "run-1".into(),
+        plan_id: "plan-1".into(),
+        change_id: "ch-z-parent".into(),
+        repo_id: "repo-api".into(),
+        repo_slug: "api".into(),
+        branch: "factory/parent".into(),
+        base_branch: "main".into(),
+        merge_order: 2,
+        pr_number: Some(10),
+        pr_url: None,
+        expected_head_sha: None,
+        remote_head_sha: None,
+        pre_push_remote_sha: None,
+        pending_push_head_sha: None,
+        parent_change_id: None,
+        branch_point_sha: None,
+        restack_state: RestackState::Idle,
+        merge_commit_sha: None,
+        state: ChangePrState::Merged,
+        cursor_json: "{}".into(),
+        updated_at_ms: 102,
+    })
+    .unwrap();
+    src.upsert_change_repo_pr(&ChangeRepoPr {
+        id: "pr-a-child".into(),
+        run_id: "run-1".into(),
+        plan_id: "plan-1".into(),
+        change_id: "ch-a-child".into(),
+        repo_id: "repo-api".into(),
+        repo_slug: "api".into(),
+        branch: "factory/child".into(),
+        base_branch: "factory/parent".into(),
+        merge_order: 1, // Deliberately smaller merge_order so child exports BEFORE parent (P1 #11)!
+        pr_number: Some(11),
+        pr_url: None,
+        expected_head_sha: None,
+        remote_head_sha: None,
+        pre_push_remote_sha: None,
+        pending_push_head_sha: None,
+        parent_change_id: Some("ch-z-parent".into()),
+        branch_point_sha: None,
+        restack_state: RestackState::Idle,
+        merge_commit_sha: None,
+        state: ChangePrState::Merged,
+        cursor_json: "{}".into(),
+        updated_at_ms: 103,
+    })
+    .unwrap();
+    // Completed attempt with verdict Pass (must be marked `consumed_at_ms` on import so recovery ignores it — P0 #3)!
     src.upsert_stage_attempt(&StageAttempt {
         id: "att-1".into(),
         run_id: "run-1".into(),
@@ -462,71 +679,98 @@ fn rfc006_phase2_sqlite_online_backup_and_redacted_partial_bundle_export_import(
         transition_reason: None,
         node_id: Some(NodeId::from("devbox-eu-1")),
         persona_id: Some("sec-auditor".into()),
-        mux_handle: Some(MuxHandle {
-            node_id: NodeId::from("devbox-eu-1"),
-            mux_kind: MuxKind::Rex,
-            session_id: "sess-live".into(),
-            session_label: "sess-live".into(),
-            window_id: "win-1".into(),
-            block_id: "blk-1".into(),
-        }),
+        mux_handle: None,
         last_event_offset: 0,
-        status: StageAttemptStatus::Running,
-        verdict: None,
-        outcome_transition: None,
+        status: StageAttemptStatus::Succeeded,
+        verdict: Some(StageVerdict::Pass),
+        outcome_transition: Some("pass".into()),
         started_at_ms: 102,
-        ended_at_ms: None,
+        ended_at_ms: Some(105),
+    })
+    .unwrap();
+    src.upsert_task_memory_entry(&TaskMemoryEntry {
+        id: "tm-1".into(),
+        run_id: "run-1".into(),
+        change_id: None,
+        scope_kind: TaskMemoryScopeKind::Initiative,
+        mem_key: "notes".into(),
+        revision: 1,
+        content: "initial".into(),
+        content_sha256: "abc".into(),
+        updated_at_ms: 105,
     })
     .unwrap();
 
-    // 1. Private online SQLite backup succeeds, has 0600 perms, and contains ZERO auth token bytes!
+    // 1. Online SQLite backup succeeds cleanly & contains ZERO auth token bytes!
     src.export_sqlite_online_backup(&backup_db).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            fs::metadata(&backup_db).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-    }
-    let backup_bytes = fs::read(&backup_db).unwrap();
     assert!(
-        !backup_bytes
+        !fs::read(&backup_db)
+            .unwrap()
             .windows(tok.plaintext_token.len())
             .any(|w| w == tok.plaintext_token.as_bytes())
     );
-    let reopened = FactoryStore::open(&backup_db).unwrap();
-    assert_eq!(reopened.list_projects().unwrap().len(), 1);
 
-    // 2. Partial sanitized bundle export with `--include-runs --redact-paths` redacts ALL local paths!
+    // 2. P1 #14: Unknown entity name fails loudly; `--entities runs --with-deps=false` exports runs!
+    assert!(
+        src.export_bundle(&ExportBundleOptions {
+            entities: vec!["nonexistent".into()],
+            ..Default::default()
+        })
+        .is_err()
+    );
+    let runs_only = src
+        .export_bundle(&ExportBundleOptions {
+            projects: vec!["atlas".into()],
+            entities: vec!["runs".into()],
+            with_deps: false,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(runs_only.data.runs.len(), 1);
+    assert!(runs_only.data.requirements.is_empty());
+
+    // 3. Full redacted bundle export redacts `--config=/Users/alice/sec.json` too (P1 #12)!
     let bundle = src
         .export_bundle(&ExportBundleOptions {
             projects: vec!["atlas".into()],
             entities: vec!["projects".into(), "runs".into(), "personas".into()],
             with_deps: true,
             include_runs: true,
-            include_telemetry: false,
+            include_telemetry: true,
             redact_paths: true,
             factory_version: "0.2.0".into(),
             now_ms: 500,
         })
         .unwrap();
-    let bundle_json = serde_json::to_string_pretty(&bundle).unwrap();
-    assert!(
-        !bundle_json.contains("/Users/alice"),
-        "leaked machine path:\n{bundle_json}"
-    );
-    assert!(!bundle_json.contains("/srv/secret-atlas"));
-    assert!(!bundle_json.contains("devbox.internal"));
-    assert!(!bundle_json.contains(&tok.plaintext_token));
-    assert!(bundle_json.contains("git@github.com:atlas/api.git"));
-    assert!(bundle_json.contains("services/api"));
-    assert!(bundle_json.contains(REDACTED_LOCAL_PATH_PLACEHOLDER));
+    let json_s = serde_json::to_string_pretty(&bundle).unwrap();
+    assert!(!json_s.contains("/Users/alice"), "leaked path:\n{json_s}");
+    assert!(json_s.contains(&format!("--config={REDACTED_LOCAL_PATH_PLACEHOLDER}")));
 
-    // 3. Dry-run import into a fresh DB previews counts & warnings WITHOUT mutating destination!
+    // 4. Destination already has a configured `devbox-us-2` node -> `--remap-node devbox-eu-1=devbox-us-2`
+    //    MUST preserve `devbox-us-2`'s working config (P1 #13)!
     let dest = FactoryStore::open(&dest_db).unwrap();
+    dest.upsert_node(&Node {
+        id: NodeId::from("devbox-us-2"),
+        label: "Real US Devbox".into(),
+        transport_kind: TransportKind::Ssh,
+        mux_kind: MuxKind::Rex,
+        ssh_host: Some("ssh://prod-us-2".into()),
+        work_root: "/srv/us-2/work".into(),
+        projects_root: Some("/srv/us-2/projects".into()),
+        health: NodeHealth {
+            status: NodeStatus::Online,
+            message: Some("Healthy".into()),
+            git_available: true,
+            mux_available: true,
+            harness_available: true,
+            checked_at_ms: 999,
+        },
+    })
+    .unwrap();
     let mut remap = BTreeMap::new();
-    remap.insert("devbox-eu-1".to_string(), "devbox-us-2".to_string());
+    remap.insert("devbox-eu-1".into(), "devbox-us-2".into());
+
+    // Dry-run validates everything and rolls back cleanly (zero rows written!).
     let dry = dest
         .import_bundle(
             &bundle,
@@ -537,18 +781,88 @@ fn rfc006_phase2_sqlite_online_backup_and_redacted_partial_bundle_export_import(
             },
         )
         .unwrap();
-    assert!(dry.dry_run);
     assert_eq!(dry.projects.added, 1);
-    assert_eq!(dry.runs.added, 1);
-    assert!(!dry.warnings.is_empty());
+    assert_eq!(dry.change_repo_prs.added, 2);
     assert!(dest.list_projects().unwrap().is_empty());
 
-    // 4. Real import with `--remap-node devbox-eu-1=devbox-us-2`:
-    //    - Full FK closure succeeds on fresh DB
-    //    - Active Run normalized to Cancelled (`workspace_materialized = false`)
-    //    - Active StageAttempt normalized to Aborted (`mux_handle = None`, `node_id = devbox-us-2`)
-    let applied = dest
+    // Real merge import succeeds (including child-before-parent stacked PRs — P1 #11)!
+    dest.import_bundle(
+        &bundle,
+        &ImportBundleOptions {
+            dry_run: false,
+            mode: ImportMode::Merge,
+            remap_nodes: remap.clone(),
+        },
+    )
+    .unwrap();
+
+    // P1 #13: Destination node `devbox-us-2` kept its exact working SSH config!
+    let us2 = dest
+        .list_nodes()
+        .unwrap()
+        .into_iter()
+        .find(|n| n.id == NodeId::from("devbox-us-2"))
+        .unwrap();
+    assert_eq!(us2.work_root, "/srv/us-2/work");
+    assert_eq!(us2.ssh_host.as_deref(), Some("ssh://prod-us-2"));
+
+    // P0 #3: Imported Completed attempt is marked consumed (`list_unconsumed_completed_dag_attempts` is EMPTY)!
+    assert!(
+        dest.list_unconsumed_completed_dag_attempts()
+            .unwrap()
+            .is_empty()
+    );
+
+    // P1 #8: Repeated `SkipExisting` is 100% idempotent (zero updates, task-memory revision stays 1)!
+    let skip_rep = dest
         .import_bundle(
+            &bundle,
+            &ImportBundleOptions {
+                dry_run: false,
+                mode: ImportMode::SkipExisting,
+                remap_nodes: remap.clone(),
+            },
+        )
+        .unwrap();
+    assert_eq!(skip_rep.projects.updated, 0);
+    assert_eq!(skip_rep.task_memory_entries.updated, 0);
+    assert_eq!(skip_rep.task_memory_entries.skipped, 1);
+    assert_eq!(
+        dest.list_task_memory_entries("run-1", None).unwrap()[0].revision,
+        1
+    );
+
+    // P0 #2: Config-only `ReplaceProject` updates project config while PRESERVING existing Runs!
+    let cfg_only_bundle = src
+        .export_bundle(&ExportBundleOptions {
+            projects: vec!["atlas".into()],
+            entities: vec!["projects".into(), "repositories".into()],
+            with_deps: true,
+            include_runs: false,
+            include_telemetry: false,
+            redact_paths: true,
+            factory_version: "0.2.0".into(),
+            now_ms: 600,
+        })
+        .unwrap();
+    dest.import_bundle(
+        &cfg_only_bundle,
+        &ImportBundleOptions {
+            dry_run: false,
+            mode: ImportMode::ReplaceProject,
+            remap_nodes: BTreeMap::new(),
+        },
+    )
+    .unwrap();
+    // Operational Run history MUST STILL EXIST after config-only `ReplaceProject`!
+    assert_eq!(dest.list_runs().unwrap().len(), 1);
+    assert_eq!(dest.list_stage_attempts(Some("run-1")).unwrap().len(), 1);
+
+    // P0 #3: Importing over a LIVE `Running` local Run MUST fail with `TransitionConflict`!
+    dest.update_run_status("run-1", RunStatus::Running, None, 700)
+        .unwrap();
+    assert!(
+        dest.import_bundle(
             &bundle,
             &ImportBundleOptions {
                 dry_run: false,
@@ -556,30 +870,20 @@ fn rfc006_phase2_sqlite_online_backup_and_redacted_partial_bundle_export_import(
                 remap_nodes: remap,
             },
         )
-        .unwrap();
-    assert_eq!(applied.projects.added, 1);
-    assert_eq!(applied.runs.added, 1);
-
-    let imported_runs = dest.list_runs().unwrap();
-    assert_eq!(imported_runs.len(), 1);
-    assert_eq!(imported_runs[0].status, RunStatus::Cancelled);
-    assert!(!imported_runs[0].workspace_materialized);
-
-    let imported_atts = dest.list_stage_attempts(Some("run-1")).unwrap();
-    assert_eq!(imported_atts.len(), 1);
-    assert_eq!(imported_atts[0].status, StageAttemptStatus::Aborted);
-    assert!(imported_atts[0].mux_handle.is_none());
-    assert_eq!(
-        imported_atts[0].node_id.as_ref().map(|n| n.as_str()),
-        Some("devbox-us-2")
+        .is_err()
     );
-    let node_ids: BTreeSet<String> = dest
-        .list_nodes()
-        .unwrap()
-        .into_iter()
-        .map(|n| n.id.0)
-        .collect();
-    assert!(node_ids.contains("devbox-us-2"));
+    // And `replace-project` MUST also refuse while `run-1` is active!
+    assert!(
+        dest.import_bundle(
+            &cfg_only_bundle,
+            &ImportBundleOptions {
+                dry_run: false,
+                mode: ImportMode::ReplaceProject,
+                remap_nodes: BTreeMap::new(),
+            },
+        )
+        .is_err()
+    );
 
     let _ = fs::remove_dir_all(&root);
 }

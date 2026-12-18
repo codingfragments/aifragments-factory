@@ -34,6 +34,7 @@ export type * from './DeliveryConfig';
 export type * from './ExportBundleData';
 export type * from './ExportBundleScope';
 export type * from './ExportBundleV1';
+export type * from './ExportTelemetryEvent';
 export type * from './ExternalEvent';
 export type * from './ExternalEventLedgerEntry';
 export type * from './ExternalRequirementRef';

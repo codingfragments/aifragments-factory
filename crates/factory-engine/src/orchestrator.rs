@@ -117,6 +117,50 @@ impl FactoryEngine {
         self
     }
 
+    /// Resolve the executing `Node` and all per-node path override tables from `store`.
+    /// Fails closed with `EngineError::NotFound` if a non-local transport's node ID is not registered
+    /// in SQLite (preventing unregistered remote transports from silently falling back to `Local` — P1 #6).
+    fn resolve_executing_node_and_mappings(
+        &self,
+        store: &Mutex<FactoryStore>,
+        now_ms: i64,
+    ) -> EngineResult<(Node, Vec<NodeProjectRoot>, Vec<NodeRepoOverride>)> {
+        with_store(store, |s| {
+            let node_id = self.transport.node_id();
+            let node = match s.list_nodes()?.into_iter().find(|n| &n.id == node_id) {
+                Some(n) => n,
+                None if node_id == &NodeId::local() => Node {
+                    id: NodeId::local(),
+                    label: "local".into(),
+                    transport_kind: TransportKind::Local,
+                    mux_kind: MuxKind::Rex,
+                    ssh_host: None,
+                    work_root: self.work_root.to_string_lossy().into_owned(),
+                    projects_root: None,
+                    health: NodeHealth {
+                        status: NodeStatus::Online,
+                        message: None,
+                        git_available: true,
+                        mux_available: true,
+                        harness_available: true,
+                        checked_at_ms: now_ms,
+                    },
+                },
+                None => {
+                    return Err(EngineError::NotFound {
+                        entity: "node",
+                        id: node_id.0.clone(),
+                    });
+                }
+            };
+            Ok((
+                node,
+                s.list_node_project_roots()?,
+                s.list_node_repo_overrides()?,
+            ))
+        })
+    }
+
     pub async fn start_requirement(
         &self,
         store: &Mutex<FactoryStore>,
@@ -185,14 +229,20 @@ impl FactoryEngine {
         validate_safe_slug("req_slug", &req_slug)?;
 
         let wt_mgr = WorktreeManager::new(self.work_root.clone());
-        let workspace = wt_mgr
-            .prepare_workspace(
+        let (node_rec, proj_roots, repo_overrides) =
+            self.resolve_executing_node_and_mappings(store, now_ms)?;
+        let (workspace, _) = wt_mgr
+            .prepare_workspace_on_node(
                 self.transport.as_ref(),
-                &project.slug,
+                &node_rec,
+                &project,
                 &req_id,
                 &req_slug,
                 &target_repos,
+                &proj_roots,
+                &repo_overrides,
                 topology.as_ref(),
+                &std::collections::BTreeMap::new(),
             )
             .await?;
 
@@ -1508,35 +1558,8 @@ impl FactoryEngine {
                 )?;
                 (planned, false, Vec::new())
             } else {
-                let (node_rec, proj_roots, repo_overrides) = with_store(store, |s| {
-                    let node_id = self.transport.node_id();
-                    let node = s
-                        .list_nodes()?
-                        .into_iter()
-                        .find(|n| &n.id == node_id)
-                        .unwrap_or_else(|| Node {
-                            id: node_id.clone(),
-                            label: node_id.0.clone(),
-                            transport_kind: TransportKind::Local,
-                            mux_kind: MuxKind::Rex,
-                            ssh_host: None,
-                            work_root: self.work_root.to_string_lossy().into_owned(),
-                            projects_root: None,
-                            health: NodeHealth {
-                                status: NodeStatus::Online,
-                                message: None,
-                                git_available: true,
-                                mux_available: true,
-                                harness_available: true,
-                                checked_at_ms: now_ms,
-                            },
-                        });
-                    Ok((
-                        node,
-                        s.list_node_project_roots()?,
-                        s.list_node_repo_overrides()?,
-                    ))
-                })?;
+                let (node_rec, proj_roots, repo_overrides) =
+                    self.resolve_executing_node_and_mappings(store, now_ms)?;
                 let (materialized, newly_created) = wt_mgr
                     .prepare_workspace_on_node(
                         self.transport.as_ref(),
@@ -2967,14 +2990,20 @@ impl FactoryEngine {
                         (planned, false)
                     } else {
                         let topology = load_optional_topology(&project)?;
-                        let materialized = wt_mgr
-                            .prepare_workspace(
+                        let (node_rec, proj_roots, repo_overrides) =
+                            self.resolve_executing_node_and_mappings(store, now_ms)?;
+                        let (materialized, _) = wt_mgr
+                            .prepare_workspace_on_node(
                                 self.transport.as_ref(),
-                                &project.slug,
+                                &node_rec,
+                                &project,
                                 &requirement.id,
                                 &requirement.slug,
                                 &resolved_repos,
+                                &proj_roots,
+                                &repo_overrides,
                                 topology.as_ref(),
+                                &std::collections::BTreeMap::new(),
                             )
                             .await?;
                         (materialized, true)
@@ -4865,6 +4894,7 @@ impl FactoryEngine {
             if ready_ids.contains(&ch.id) {
                 let (ws, seeded_stack_links) = self
                     .materialize_worktree_for_change(
+                        store,
                         project,
                         requirement,
                         ch,
@@ -4961,6 +4991,7 @@ impl FactoryEngine {
         })?;
         let (ws, seeded_links) = self
             .materialize_worktree_for_change(
+                store,
                 project,
                 requirement,
                 &change,
@@ -4995,8 +5026,10 @@ impl FactoryEngine {
 
     /// Materialize real isolated git worktrees for `change` with a collision-free non-truncated branch
     /// slug (P0 #2) and real same-repo stacked parent base ref + immutable `branch_point_sha` (P0 #1)!
+    #[allow(clippy::too_many_arguments)]
     async fn materialize_worktree_for_change(
         &self,
+        store: &Mutex<FactoryStore>,
         project: &Project,
         requirement: &Requirement,
         change: &Change,
@@ -5057,13 +5090,31 @@ impl FactoryEngine {
                                 .map(|w| w.branch.clone())
                         });
                     if let Some(pref) = parent_ref {
+                        let (node_rec, proj_roots, repo_overrides) = self
+                            .resolve_executing_node_and_mappings(
+                                store,
+                                chrono::Utc::now().timestamp_millis(),
+                            )?;
+                        let resolved = crate::repo_resolver::NodeRepoResolver::resolve(
+                            &node_rec,
+                            project,
+                            repo,
+                            &proj_roots,
+                            &repo_overrides,
+                        )?;
+                        crate::repo_resolver::NodeRepoResolver::ensure_mirror_ready(
+                            self.transport.as_ref(),
+                            &resolved,
+                            None,
+                        )
+                        .await?;
                         let rev_out = self
                             .transport
                             .exec(
                                 &[
                                     "git".into(),
                                     "-C".into(),
-                                    repo.local_path.clone(),
+                                    resolved.git_dir.clone(),
                                     "rev-parse".into(),
                                     pref.clone(),
                                 ],
@@ -5071,12 +5122,19 @@ impl FactoryEngine {
                                 std::time::Duration::from_secs(15),
                             )
                             .await?;
-                        if rev_out.exit_code == 0 {
-                            let exact_sha = rev_out.stdout.trim().to_string();
-                            base_overrides.insert(repo.id.clone(), exact_sha.clone());
-                            seeded_parent_links
-                                .insert(repo.id.clone(), (parent.id.clone(), exact_sha));
+                        if rev_out.exit_code != 0 {
+                            return Err(EngineError::GitFailed {
+                                repo: repo.slug.clone(),
+                                message: format!(
+                                    "failed to resolve stacked parent ref `{pref}` in `{}`: {}",
+                                    resolved.git_dir,
+                                    rev_out.stderr.trim()
+                                ),
+                            });
                         }
+                        let exact_sha = rev_out.stdout.trim().to_string();
+                        base_overrides.insert(repo.id.clone(), exact_sha.clone());
+                        seeded_parent_links.insert(repo.id.clone(), (parent.id.clone(), exact_sha));
                     }
                 }
             }
@@ -5087,13 +5145,18 @@ impl FactoryEngine {
         let unique_slug = unique_change_branch_slug(&requirement.slug, &change.slug, &change.id);
         validate_safe_slug("change_branch_slug", &unique_slug)?;
 
-        let ws = wt_mgr
-            .prepare_workspace_with_base_overrides(
+        let (node_rec, proj_roots, repo_overrides) =
+            self.resolve_executing_node_and_mappings(store, chrono::Utc::now().timestamp_millis())?;
+        let (ws, _) = wt_mgr
+            .prepare_workspace_on_node(
                 self.transport.as_ref(),
-                &project.slug,
+                &node_rec,
+                project,
                 &change.id,
                 &unique_slug,
                 &target_repo_objs,
+                &proj_roots,
+                &repo_overrides,
                 topology.as_ref(),
                 &base_overrides,
             )

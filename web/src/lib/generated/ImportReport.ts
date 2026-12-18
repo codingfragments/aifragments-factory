@@ -2,4 +2,4 @@
 import type { ImportEntityCounts } from "./ImportEntityCounts";
 import type { ImportMode } from "./ImportMode";
 
-export type ImportReport = { dry_run: boolean, mode: ImportMode, projects: ImportEntityCounts, repositories: ImportEntityCounts, nodes: ImportEntityCounts, personas: ImportEntityCounts, requirements: ImportEntityCounts, runs: ImportEntityCounts, plans: ImportEntityCounts, changes: ImportEntityCounts, stage_attempts: ImportEntityCounts, gates: ImportEntityCounts, warnings: Array<string>, };
+export type ImportReport = { dry_run: boolean, mode: ImportMode, projects: ImportEntityCounts, repositories: ImportEntityCounts, nodes: ImportEntityCounts, node_project_roots: ImportEntityCounts, node_repo_overrides: ImportEntityCounts, personas: ImportEntityCounts, requirements: ImportEntityCounts, runs: ImportEntityCounts, plans: ImportEntityCounts, changes: ImportEntityCounts, change_repo_prs: ImportEntityCounts, stage_attempts: ImportEntityCounts, artifacts: ImportEntityCounts, gates: ImportEntityCounts, task_memory_entries: ImportEntityCounts, telemetry_events: ImportEntityCounts, warnings: Array<string>, };

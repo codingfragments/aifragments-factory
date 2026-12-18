@@ -619,6 +619,7 @@ mod tests {
             "ExportBundleData",
             "ExportBundleScope",
             "ExportBundleV1",
+            "ExportTelemetryEvent",
             "ExternalEvent",
             "ExternalEventLedgerEntry",
             "ExternalRequirementRef",

@@ -32,8 +32,8 @@ pub enum WorkspaceError {
         "invalid portable rel_path `{0}`: must be relative without leading slash, Windows drive prefix, control bytes, or `..`"
     )]
     InvalidPortableRelPath(String),
-    #[error("invalid or credential-bearing git_url `{0}`: {1}")]
-    InvalidGitUrl(String, String),
+    #[error("invalid or credential-bearing git_url: {0}")]
+    InvalidGitUrl(String),
 }
 
 /// Pure validator for `Repository.rel_path` (RFC-006 §3.4):
@@ -73,19 +73,16 @@ pub fn validate_credential_free_git_url(raw: &str) -> Result<(), WorkspaceError>
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 512 {
         return Err(WorkspaceError::InvalidGitUrl(
-            raw.to_string(),
             "must be 1..=512 characters".into(),
         ));
     }
     if trimmed.starts_with('-') {
         return Err(WorkspaceError::InvalidGitUrl(
-            raw.to_string(),
             "must not start with `-`".into(),
         ));
     }
     if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(WorkspaceError::InvalidGitUrl(
-            raw.to_string(),
             "must not contain whitespace or control characters".into(),
         ));
     }
@@ -94,16 +91,19 @@ pub fn validate_credential_free_git_url(raw: &str) -> Result<(), WorkspaceError>
         .strip_prefix("https://")
         .or_else(|| trimmed.strip_prefix("http://"))
     {
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if rest.contains('?') || rest.contains('#') {
+            return Err(WorkspaceError::InvalidGitUrl(
+                "query strings and fragments are forbidden in http(s) git_url".into(),
+            ));
+        }
+        let authority = rest.split('/').next().unwrap_or("");
         if authority.is_empty() {
             return Err(WorkspaceError::InvalidGitUrl(
-                raw.to_string(),
                 "missing host in HTTP(S) git_url".into(),
             ));
         }
         if authority.contains('@') {
             return Err(WorkspaceError::InvalidGitUrl(
-                raw.to_string(),
                 "embedded credentials/userinfo are strictly forbidden in http(s) git_url".into(),
             ));
         }
@@ -114,23 +114,25 @@ pub fn validate_credential_free_git_url(raw: &str) -> Result<(), WorkspaceError>
         .strip_prefix("ssh://")
         .or_else(|| trimmed.strip_prefix("git://"))
     {
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if rest.contains('?') || rest.contains('#') {
+            return Err(WorkspaceError::InvalidGitUrl(
+                "query strings and fragments are forbidden in ssh/git URL".into(),
+            ));
+        }
+        let authority = rest.split('/').next().unwrap_or("");
         if authority.is_empty() {
             return Err(WorkspaceError::InvalidGitUrl(
-                raw.to_string(),
                 "missing host in ssh/git URL".into(),
             ));
         }
         if let Some((userinfo, host)) = authority.rsplit_once('@') {
             if host.is_empty() {
                 return Err(WorkspaceError::InvalidGitUrl(
-                    raw.to_string(),
                     "missing host after `@`".into(),
                 ));
             }
             if userinfo.is_empty() || userinfo.contains(':') || userinfo.contains('@') {
                 return Err(WorkspaceError::InvalidGitUrl(
-                    raw.to_string(),
                     "embedded password or malformed userinfo is forbidden in git_url".into(),
                 ));
             }
@@ -140,7 +142,6 @@ pub fn validate_credential_free_git_url(raw: &str) -> Result<(), WorkspaceError>
 
     if trimmed.contains("://") {
         return Err(WorkspaceError::InvalidGitUrl(
-            raw.to_string(),
             "unsupported git_url scheme (expected https://, http://, ssh://, git://, or SCP-style user@host:org/repo.git)".into(),
         ));
     }
@@ -149,7 +150,6 @@ pub fn validate_credential_free_git_url(raw: &str) -> Result<(), WorkspaceError>
     if let Some((left, repo_path)) = trimmed.split_once(':') {
         if repo_path.is_empty() || repo_path.starts_with('/') {
             return Err(WorkspaceError::InvalidGitUrl(
-                raw.to_string(),
                 "SCP-style git_url must have a non-empty relative repository path after `:`".into(),
             ));
         }
@@ -160,7 +160,6 @@ pub fn validate_credential_free_git_url(raw: &str) -> Result<(), WorkspaceError>
                 || host.is_empty()
             {
                 return Err(WorkspaceError::InvalidGitUrl(
-                    raw.to_string(),
                     "embedded password or invalid user@host in SCP-style git_url".into(),
                 ));
             }
@@ -169,7 +168,6 @@ pub fn validate_credential_free_git_url(raw: &str) -> Result<(), WorkspaceError>
     }
 
     Err(WorkspaceError::InvalidGitUrl(
-        raw.to_string(),
         "expected a credential-free remote Git URL (https://, ssh://, git://, or git@host:org/repo.git)".into(),
     ))
 }

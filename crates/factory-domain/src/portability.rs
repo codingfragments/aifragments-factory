@@ -36,6 +36,21 @@ pub struct ExportBundleScope {
     pub include_telemetry: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ExportTelemetryEvent {
+    pub run_id: String,
+    pub attempt_id: String,
+    #[ts(type = "number")]
+    pub source_offset: i64,
+    #[ts(type = "number")]
+    pub event_index: i64,
+    pub event_kind: String,
+    pub event_json: String,
+    #[ts(type = "number")]
+    pub ts_ms: i64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ExportBundleData {
@@ -69,6 +84,8 @@ pub struct ExportBundleData {
     pub gates: Vec<GateRecord>,
     #[serde(default)]
     pub task_memory_entries: Vec<TaskMemoryEntry>,
+    #[serde(default)]
+    pub telemetry_events: Vec<ExportTelemetryEvent>,
 }
 
 /// Sanitized, secret-free portable SQLite export envelope (`factory export --format bundle`, RFC-006 §4.3).
@@ -101,13 +118,25 @@ pub struct ImportReport {
     pub projects: ImportEntityCounts,
     pub repositories: ImportEntityCounts,
     pub nodes: ImportEntityCounts,
+    #[serde(default)]
+    pub node_project_roots: ImportEntityCounts,
+    #[serde(default)]
+    pub node_repo_overrides: ImportEntityCounts,
     pub personas: ImportEntityCounts,
     pub requirements: ImportEntityCounts,
     pub runs: ImportEntityCounts,
     pub plans: ImportEntityCounts,
     pub changes: ImportEntityCounts,
+    #[serde(default)]
+    pub change_repo_prs: ImportEntityCounts,
     pub stage_attempts: ImportEntityCounts,
+    #[serde(default)]
+    pub artifacts: ImportEntityCounts,
     pub gates: ImportEntityCounts,
+    #[serde(default)]
+    pub task_memory_entries: ImportEntityCounts,
+    #[serde(default)]
+    pub telemetry_events: ImportEntityCounts,
     #[serde(default)]
     pub warnings: Vec<String>,
 }

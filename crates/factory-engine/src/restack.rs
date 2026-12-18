@@ -421,11 +421,18 @@ pub async fn restack_change_repo_pr(
     }
     let pre_push_remote = expected_remote;
 
-    // P1 #3: Fetch latest remote refs BEFORE resolving `new_base_ref` / capturing diffs / rebasing
-    // so the child worktree ALWAYS sees the newly merged `origin/<default_branch>` or parent head!
+    // P1 #3 & RFC-006 §3.3: Refresh remote-tracking refs using the explicit mirror-safe refspec
+    // (`+refs/heads/*:refs/remotes/origin/*`) so managed bare mirror worktrees ALWAYS update
+    // `refs/remotes/origin/<default_branch>` cleanly without clobbering `refs/heads/factory/*`!
     let fetch_out = transport
         .exec(
-            &["git".into(), "fetch".into(), "origin".into()],
+            &[
+                "git".into(),
+                "fetch".into(),
+                "--prune".into(),
+                "origin".into(),
+                crate::repo_resolver::MIRROR_FETCH_REFSPEC.into(),
+            ],
             Some(wt),
             GIT_CMD_TIMEOUT,
         )

@@ -1,18 +1,32 @@
 //! Full & partial SQLite export/import engine (RFC-006 §4.2 & §4.3):
 //! - `--format sqlite`: Private online backup via SQLite `rusqlite::backup::Backup` (atomic temp+rename, `0600`).
-//! - `--format bundle`: Sanitized, secret-free `ExportBundleV1` with FK closure (`--with-deps`),
-//!   comprehensive `--redact-paths`, inert historical imported Runs, and `--mode merge|skip-existing|replace-project`.
+//! - `--format bundle`: Sanitized, secret-free `ExportBundleV1` read from ONE consistent SQLite snapshot
+//!   with validated entity names, full FK closure (`--with-deps`), real `telemetry_events` support,
+//!   deep local-path redaction (including `--flag=/abs/path` options), shared Persona validation,
+//!   non-destructive `--remap-node`, config-only `replace-project` preserving operational history,
+//!   strictly inert imported Runs/Attempts/Gates (`consumed_at_ms` set), strict `skip-existing`
+//!   idempotency across all tables, topological parent-first FK ordering, and rollback-verified `--dry-run`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
 
 use factory_domain::*;
-use rusqlite::{Connection, backup::Backup, params};
+use rusqlite::{Connection, TransactionBehavior, backup::Backup, params};
 use uuid::Uuid;
 
 use crate::FactoryStore;
 use crate::error::{StoreError, StoreResult};
+
+const VALID_EXPORT_ENTITIES: &[&str] = &[
+    "projects",
+    "repositories",
+    "nodes",
+    "personas",
+    "requirements",
+    "runs",
+    "telemetry",
+];
 
 #[derive(Debug, Clone)]
 pub struct ExportBundleOptions {
@@ -45,7 +59,7 @@ impl Default for ExportBundleOptions {
 pub struct ImportBundleOptions {
     pub dry_run: bool,
     pub mode: ImportMode,
-    /// Optional explicit Node ID remapping (`old_node_id -> new_node_id`).
+    /// Optional explicit Node ID remapping (`old_node_id -> new_node_id`, non-destructive reference translation).
     pub remap_nodes: BTreeMap<String, String>,
 }
 
@@ -62,6 +76,19 @@ fn looks_like_local_machine_path(raw: &str) -> bool {
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+/// Redact standalone local paths AND key/flag-embedded paths (`--config=/Users/...`, `KEY=C:\...`).
+fn redact_path_or_flag_value(raw: &str) -> Option<String> {
+    if looks_like_local_machine_path(raw) {
+        return Some(REDACTED_LOCAL_PATH_PLACEHOLDER.to_string());
+    }
+    if let Some((prefix, val)) = raw.split_once('=')
+        && looks_like_local_machine_path(val)
+    {
+        return Some(format!("{prefix}={REDACTED_LOCAL_PATH_PLACEHOLDER}"));
+    }
+    None
 }
 
 fn redact_workspace(
@@ -85,8 +112,8 @@ fn redact_workspace(
 
 fn redact_persona_local_paths(persona: &mut ResolvedPersona, warnings: &mut Vec<String>) {
     for skill in &mut persona.skills {
-        if looks_like_local_machine_path(skill) {
-            *skill = REDACTED_LOCAL_PATH_PLACEHOLDER.to_string();
+        if let Some(redacted) = redact_path_or_flag_value(skill) {
+            *skill = redacted;
             warnings.push(format!(
                 "redacted local path in persona `{}` skills",
                 persona.id
@@ -94,8 +121,8 @@ fn redact_persona_local_paths(persona: &mut ResolvedPersona, warnings: &mut Vec<
         }
     }
     for ext in &mut persona.extensions {
-        if looks_like_local_machine_path(ext) {
-            *ext = REDACTED_LOCAL_PATH_PLACEHOLDER.to_string();
+        if let Some(redacted) = redact_path_or_flag_value(ext) {
+            *ext = redacted;
             warnings.push(format!(
                 "redacted local path in persona `{}` extensions",
                 persona.id
@@ -104,17 +131,17 @@ fn redact_persona_local_paths(persona: &mut ResolvedPersona, warnings: &mut Vec<
     }
     for srv in &mut persona.mcp_allowlist.servers {
         if let Some(ref mut cmd) = srv.command
-            && looks_like_local_machine_path(cmd)
+            && let Some(redacted) = redact_path_or_flag_value(cmd)
         {
-            *cmd = REDACTED_LOCAL_PATH_PLACEHOLDER.to_string();
+            *cmd = redacted;
             warnings.push(format!(
                 "redacted local command path in persona `{}` MCP server `{}`",
                 persona.id, srv.name
             ));
         }
         for arg in &mut srv.args {
-            if looks_like_local_machine_path(arg) {
-                *arg = REDACTED_LOCAL_PATH_PLACEHOLDER.to_string();
+            if let Some(redacted) = redact_path_or_flag_value(arg) {
+                *arg = redacted;
                 warnings.push(format!(
                     "redacted local arg path in persona `{}` MCP server `{}`",
                     persona.id, srv.name
@@ -124,10 +151,16 @@ fn redact_persona_local_paths(persona: &mut ResolvedPersona, warnings: &mut Vec<
     }
 }
 
+fn is_non_terminal_run_status(status: RunStatus) -> bool {
+    !matches!(
+        status,
+        RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
+    )
+}
+
 impl FactoryStore {
     /// Consistent online SQLite backup via `sqlite3_backup` API (RFC-006 §4.2).
-    /// Writes to a sibling exclusive temp file, sets owner-only `0600` on Unix, and atomically
-    /// renames into `dest`. Never includes `auth.db` (which lives in a separate database).
+    /// Writes to a sibling exclusive temp file (`0600` on Unix) and atomically renames into `dest`.
     pub fn export_sqlite_online_backup(&self, dest: &Path) -> StoreResult<()> {
         if let Some(parent) = dest.parent()
             && !parent.as_os_str().is_empty()
@@ -191,14 +224,72 @@ impl FactoryStore {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o600));
+            std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o600)).map_err(
+                |e| {
+                    StoreError::CorruptRecord(format!(
+                        "failed to set 0600 permissions on backup {}: {e}",
+                        dest.display()
+                    ))
+                },
+            )?;
         }
         Ok(())
     }
 
-    /// Export full or partial SQLite configuration/history as a sanitized, secret-free `ExportBundleV1`
-    /// with full foreign-key closure (RFC-006 §4.3).
+    /// Export full or partial SQLite configuration/history from ONE consistent SQLite read snapshot
+    /// (`BEGIN DEFERRED` transaction) as a sanitized, secret-free `ExportBundleV1` (RFC-006 §4.3).
     pub fn export_bundle(&self, opts: &ExportBundleOptions) -> StoreResult<ExportBundleV1> {
+        // Validate entity names strictly up front (P1 #14).
+        let mut requested_entities: BTreeSet<String> = if opts.entities.is_empty() {
+            let mut d: BTreeSet<String> = [
+                "projects",
+                "repositories",
+                "nodes",
+                "personas",
+                "requirements",
+            ]
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect();
+            if opts.include_runs {
+                d.insert("runs".into());
+            }
+            if opts.include_telemetry {
+                d.insert("telemetry".into());
+            }
+            d
+        } else {
+            let parsed: BTreeSet<String> = opts
+                .entities
+                .iter()
+                .flat_map(|s| s.split(','))
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            for ent in &parsed {
+                if !VALID_EXPORT_ENTITIES.contains(&ent.as_str()) {
+                    return Err(StoreError::CorruptRecord(format!(
+                        "unknown export entity `{ent}` (valid entities: {})",
+                        VALID_EXPORT_ENTITIES.join(", ")
+                    )));
+                }
+            }
+            parsed
+        };
+        if opts.include_runs {
+            requested_entities.insert("runs".into());
+        }
+        if opts.include_telemetry {
+            requested_entities.insert("telemetry".into());
+        }
+
+        // P1 #10: Take ONE consistent SQLite read snapshot across all tables!
+        let read_tx = if self.conn.is_autocommit() {
+            Some(self.begin_tx(TransactionBehavior::Deferred)?)
+        } else {
+            None
+        };
+
         let all_projects = self.list_projects()?;
         let all_repos = self.list_repositories()?;
         let all_nodes = self.list_nodes()?;
@@ -214,8 +305,12 @@ impl FactoryStore {
         let all_artifacts = self.list_artifacts()?;
         let all_gates = self.list_gates(false)?;
         let all_task_mem = self.list_all_task_memory_entries()?;
+        let all_telemetry = self.list_all_telemetry_events()?;
 
-        // Determine selected project IDs (all projects when `--project` is omitted).
+        if let Some(tx) = read_tx {
+            let _ = tx.commit();
+        }
+
         let selected_project_ids: BTreeSet<String> = if opts.projects.is_empty() {
             all_projects.iter().map(|p| p.id.clone()).collect()
         } else {
@@ -234,45 +329,29 @@ impl FactoryStore {
             ids
         };
 
-        // Determine requested entity set.
-        let mut requested_entities: BTreeSet<String> = if opts.entities.is_empty() {
-            let mut d: BTreeSet<String> = [
-                "projects",
-                "repositories",
-                "nodes",
-                "personas",
-                "requirements",
-            ]
-            .into_iter()
-            .map(ToOwned::to_owned)
-            .collect();
-            if opts.include_runs {
-                d.insert("runs".into());
-            }
-            d
-        } else {
-            opts.entities
-                .iter()
-                .flat_map(|s| s.split(','))
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
-                .collect()
-        };
-        if opts.include_runs {
-            requested_entities.insert("runs".into());
-        }
-
-        let want_runs = requested_entities.contains("runs");
+        let want_telemetry = requested_entities.contains("telemetry");
+        let want_runs = requested_entities.contains("runs") || (want_telemetry && opts.with_deps);
         let want_reqs =
             requested_entities.contains("requirements") || (want_runs && opts.with_deps);
         let want_repos =
             requested_entities.contains("repositories") || (want_reqs && opts.with_deps);
         let want_projects = requested_entities.contains("projects")
             || ((want_repos || want_reqs) && opts.with_deps);
-        let want_personas = requested_entities.contains("personas")
-            || requested_entities.contains("mcp")
-            || (want_runs && opts.with_deps);
+        let want_personas =
+            requested_entities.contains("personas") || (want_runs && opts.with_deps);
         let want_nodes = requested_entities.contains("nodes") || (want_runs && opts.with_deps);
+
+        // Decouple selection of project-scoped requirement IDs from whether `requirements` itself is exported (P1 #14)!
+        let matching_req_ids: BTreeSet<String> = all_reqs
+            .iter()
+            .filter(|r| selected_project_ids.contains(&r.project_id))
+            .map(|r| r.id.clone())
+            .collect();
+        let matching_run_ids: BTreeSet<String> = all_runs
+            .iter()
+            .filter(|r| matching_req_ids.contains(&r.requirement_id))
+            .map(|r| r.id.clone())
+            .collect();
 
         let mut data = ExportBundleData::default();
         let mut warnings = Vec::new();
@@ -292,7 +371,6 @@ impl FactoryStore {
                 .filter(|r| selected_project_ids.contains(&r.project_id))
                 .collect();
         }
-        // Validate every exported git_url is strictly credential-free!
         for repo in &data.repositories {
             if let Some(ref url) = repo.git_url {
                 validate_credential_free_git_url(url)?;
@@ -310,8 +388,6 @@ impl FactoryStore {
                 .filter(|r| selected_project_ids.contains(&r.project_id))
                 .collect();
         }
-        let exported_req_ids: BTreeSet<String> =
-            data.requirements.iter().map(|r| r.id.clone()).collect();
 
         let mut referenced_node_ids: BTreeSet<String> = BTreeSet::new();
         let mut referenced_persona_ids: BTreeSet<String> = BTreeSet::new();
@@ -319,25 +395,23 @@ impl FactoryStore {
         if want_runs {
             data.runs = all_runs
                 .into_iter()
-                .filter(|r| exported_req_ids.contains(&r.requirement_id))
+                .filter(|r| matching_run_ids.contains(&r.id))
                 .collect();
-            let exported_run_ids: BTreeSet<String> =
-                data.runs.iter().map(|r| r.id.clone()).collect();
             data.plans = all_plans
                 .into_iter()
-                .filter(|p| exported_run_ids.contains(&p.run_id))
+                .filter(|p| matching_run_ids.contains(&p.run_id))
                 .collect();
             data.changes = all_changes
                 .into_iter()
-                .filter(|c| exported_run_ids.contains(&c.run_id))
+                .filter(|c| matching_run_ids.contains(&c.run_id))
                 .collect();
             data.change_repo_prs = all_prs
                 .into_iter()
-                .filter(|p| exported_run_ids.contains(&p.run_id))
+                .filter(|p| matching_run_ids.contains(&p.run_id))
                 .collect();
             data.stage_attempts = all_attempts
                 .into_iter()
-                .filter(|a| exported_run_ids.contains(&a.run_id))
+                .filter(|a| matching_run_ids.contains(&a.run_id))
                 .collect();
             let exported_attempt_ids: BTreeSet<String> =
                 data.stage_attempts.iter().map(|a| a.id.clone()).collect();
@@ -355,23 +429,42 @@ impl FactoryStore {
                 .collect();
             data.gates = all_gates
                 .into_iter()
-                .filter(|g| exported_run_ids.contains(&g.run_id))
+                .filter(|g| matching_run_ids.contains(&g.run_id))
                 .collect();
             data.task_memory_entries = all_task_mem
                 .into_iter()
-                .filter(|t| exported_run_ids.contains(&t.run_id))
+                .filter(|t| matching_run_ids.contains(&t.run_id))
+                .collect();
+        }
+
+        if want_telemetry {
+            data.telemetry_events = all_telemetry
+                .into_iter()
+                .filter(|t| matching_run_ids.contains(&t.run_id))
                 .collect();
         }
 
         if want_personas {
-            if requested_entities.contains("personas") || requested_entities.contains("mcp") {
+            if requested_entities.contains("personas") {
                 data.personas = all_personas;
             } else {
-                // FK closure only: export personas referenced by exported attempts.
                 data.personas = all_personas
                     .into_iter()
                     .filter(|p| referenced_persona_ids.contains(&p.id))
                     .collect();
+            }
+            // Validate every exported persona's MCP URLs are credential-free!
+            for persona in &data.personas {
+                for srv in &persona.mcp_allowlist.servers {
+                    if let Some(ref url) = srv.url
+                        && !is_valid_credential_free_http_url(url)
+                    {
+                        return Err(StoreError::CorruptRecord(format!(
+                            "persona `{}` MCP server `{}` contains an invalid or credential-bearing URL",
+                            persona.id, srv.name
+                        )));
+                    }
+                }
             }
         }
 
@@ -402,7 +495,7 @@ impl FactoryStore {
                 .collect();
         }
 
-        // Comprehensive `--redact-paths` redaction (RFC-006 §4.3).
+        // Comprehensive `--redact-paths` redaction (RFC-006 §4.3, P1 #12).
         if opts.redact_paths {
             for p in &mut data.projects {
                 if looks_like_local_machine_path(&p.memory_root) {
@@ -440,18 +533,16 @@ impl FactoryStore {
                 entities: requested_entities.into_iter().collect(),
                 redacted_paths: opts.redact_paths,
                 include_runs: want_runs,
-                include_telemetry: opts.include_telemetry,
+                include_telemetry: want_telemetry,
             },
             data,
             warnings,
         })
     }
 
-    /// Preview (`dry_run: true`) or transactionally import a sanitized `ExportBundleV1` (RFC-006 §4.3).
-    /// - Validates schema version, credential-free `git_url`s, and portable `rel_path`s BEFORE mutating.
-    /// - Normalizes any active imported Runs/StageAttempts/Gates into inert archived history so
-    ///   `factoryd` never re-attaches dead remote Rex panes or resumes imported mid-flight worktrees.
-    /// - Supports `--mode merge`, `--mode skip-existing`, `--mode replace-project`, and `--remap-node`.
+    /// Preview (`dry_run: true`) or apply a sanitized `ExportBundleV1` inside ONE `BEGIN IMMEDIATE`
+    /// transaction (rolling back cleanly on `dry_run: true` so preview executes the EXACT same
+    /// validation, slug/ID matching, FK topological ordering, and constraint checks without mutating!).
     pub fn import_bundle(
         &self,
         bundle: &ExportBundleV1,
@@ -463,7 +554,8 @@ impl FactoryStore {
                 bundle.schema_version
             )));
         }
-        // Pre-validate every repository's portable fields BEFORE mutating anything!
+
+        // Validate every repository & persona up front (shared strict contract — P1 #12)!
         for repo in &bundle.data.repositories {
             if let Some(ref url) = repo.git_url {
                 validate_credential_free_git_url(url)?;
@@ -472,29 +564,100 @@ impl FactoryStore {
                 validate_portable_rel_path(rel)?;
             }
         }
+        let mut validated_personas = Vec::with_capacity(bundle.data.personas.len());
+        for p in &bundle.data.personas {
+            let valid = validate_and_normalize_persona_domain(p.clone(), true).map_err(|e| {
+                StoreError::CorruptRecord(format!("invalid persona `{}`: {e}", p.id))
+            })?;
+            validated_personas.push(valid);
+        }
 
+        // Validate `replace-project` ownership up front (both dry-run & real run — P0 #2 & P1 #9)!
+        if opts.mode == ImportMode::ReplaceProject {
+            if bundle.data.projects.len() != 1 {
+                return Err(StoreError::CorruptRecord(format!(
+                    "`--mode replace-project` requires a bundle containing exactly 1 project (got {})",
+                    bundle.data.projects.len()
+                )));
+            }
+            let target_pid = &bundle.data.projects[0].id;
+            for r in &bundle.data.repositories {
+                if &r.project_id != target_pid {
+                    return Err(StoreError::CorruptRecord(format!(
+                        "`replace-project` bundle contains repository `{}` belonging to foreign project `{}`",
+                        r.id, r.project_id
+                    )));
+                }
+            }
+            for req in &bundle.data.requirements {
+                if &req.project_id != target_pid {
+                    return Err(StoreError::CorruptRecord(format!(
+                        "`replace-project` bundle contains requirement `{}` belonging to foreign project `{}`",
+                        req.id, req.project_id
+                    )));
+                }
+            }
+            for m in &bundle.data.node_project_roots {
+                if &m.project_id != target_pid {
+                    return Err(StoreError::CorruptRecord(format!(
+                        "`replace-project` bundle contains node_project_root for foreign project `{}`",
+                        m.project_id
+                    )));
+                }
+            }
+        }
+
+        // P1 #10: Acquire ONE `BEGIN IMMEDIATE` write transaction for planning + execution.
+        // When `opts.dry_run` is true, we roll back the transaction before returning `Ok(report)`
+        // so preview validates every constraint identically without persisting a single byte!
+        let tx = self.begin_tx(TransactionBehavior::Immediate)?;
+        let res = self.execute_import_inside_tx(&tx, bundle, &validated_personas, opts);
+        match res {
+            Ok(report) => {
+                if opts.dry_run {
+                    tx.rollback()?;
+                } else {
+                    tx.commit()?;
+                }
+                Ok(report)
+            }
+            Err(err) => {
+                let _ = tx.rollback();
+                Err(err)
+            }
+        }
+    }
+
+    fn execute_import_inside_tx(
+        &self,
+        tx: &rusqlite::Connection,
+        bundle: &ExportBundleV1,
+        validated_personas: &[ResolvedPersona],
+        opts: &ImportBundleOptions,
+    ) -> StoreResult<ImportReport> {
         let mut report = ImportReport {
             dry_run: opts.dry_run,
             mode: opts.mode,
             ..Default::default()
         };
 
-        // Flag any redacted local-path placeholders for operator review!
-        for persona in &bundle.data.personas {
+        for persona in validated_personas {
             let has_redacted = persona
                 .skills
                 .iter()
-                .any(|s| s == REDACTED_LOCAL_PATH_PLACEHOLDER)
+                .any(|s| s.contains(REDACTED_LOCAL_PATH_PLACEHOLDER))
                 || persona
                     .extensions
                     .iter()
-                    .any(|e| e == REDACTED_LOCAL_PATH_PLACEHOLDER)
+                    .any(|e| e.contains(REDACTED_LOCAL_PATH_PLACEHOLDER))
                 || persona.mcp_allowlist.servers.iter().any(|srv| {
-                    srv.command.as_deref() == Some(REDACTED_LOCAL_PATH_PLACEHOLDER)
+                    srv.command
+                        .as_deref()
+                        .is_some_and(|c| c.contains(REDACTED_LOCAL_PATH_PLACEHOLDER))
                         || srv
                             .args
                             .iter()
-                            .any(|a| a == REDACTED_LOCAL_PATH_PLACEHOLDER)
+                            .any(|a| a.contains(REDACTED_LOCAL_PATH_PLACEHOLDER))
                 });
             if has_redacted {
                 report.warnings.push(format!(
@@ -504,24 +667,52 @@ impl FactoryStore {
             }
         }
 
-        let existing_project_ids: BTreeSet<String> =
-            self.list_projects()?.into_iter().map(|p| p.id).collect();
-        let existing_repo_ids: BTreeSet<String> = self
-            .list_repositories()?
-            .into_iter()
-            .map(|r| r.id)
+        let existing_projects = self.list_projects()?;
+        let existing_projects_by_id: BTreeMap<String, Project> = existing_projects
+            .iter()
+            .map(|p| (p.id.clone(), p.clone()))
             .collect();
+        let existing_projects_by_slug: BTreeMap<String, Project> = existing_projects
+            .iter()
+            .map(|p| (p.slug.clone(), p.clone()))
+            .collect();
+
+        let existing_repos = self.list_repositories()?;
+        let existing_repos_by_id: BTreeMap<String, Repository> = existing_repos
+            .iter()
+            .map(|r| (r.id.clone(), r.clone()))
+            .collect();
+        let existing_repos_by_key: BTreeMap<(String, String), Repository> = existing_repos
+            .iter()
+            .map(|r| ((r.project_id.clone(), r.slug.clone()), r.clone()))
+            .collect();
+
         let existing_node_ids: BTreeSet<String> =
             self.list_nodes()?.into_iter().map(|n| n.id.0).collect();
+        let existing_node_proj_roots: BTreeSet<(String, String)> = self
+            .list_node_project_roots()?
+            .into_iter()
+            .map(|m| (m.node_id.0, m.project_id))
+            .collect();
+        let existing_node_repo_overrides: BTreeSet<(String, String)> = self
+            .list_node_repo_overrides()?
+            .into_iter()
+            .map(|m| (m.node_id.0, m.repo_id))
+            .collect();
         let existing_persona_ids: BTreeSet<String> =
             self.list_personas()?.into_iter().map(|p| p.id).collect();
-        let existing_req_ids: BTreeSet<String> = self
-            .list_requirements()?
-            .into_iter()
-            .map(|r| r.id)
+        let existing_reqs = self.list_requirements()?;
+        let existing_req_ids: BTreeSet<String> =
+            existing_reqs.iter().map(|r| r.id.clone()).collect();
+        let existing_reqs_by_slug: BTreeMap<(String, String), String> = existing_reqs
+            .iter()
+            .map(|r| ((r.project_id.clone(), r.slug.clone()), r.id.clone()))
             .collect();
-        let existing_run_ids: BTreeSet<String> =
-            self.list_runs()?.into_iter().map(|r| r.id).collect();
+        let existing_runs: BTreeMap<String, Run> = self
+            .list_runs()?
+            .into_iter()
+            .map(|r| (r.id.clone(), r))
+            .collect();
         let existing_plan_ids: BTreeSet<String> =
             self.list_plans(None)?.into_iter().map(|p| p.id).collect();
         let existing_change_ids: BTreeSet<String> = self
@@ -529,13 +720,96 @@ impl FactoryStore {
             .into_iter()
             .map(|c| c.id)
             .collect();
-        let existing_attempt_ids: BTreeSet<String> = self
+        let existing_pr_ids: BTreeSet<String> = self
+            .list_change_repo_prs(None)?
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        let existing_attempts: BTreeMap<String, StageAttempt> = self
             .list_stage_attempts(None)?
             .into_iter()
-            .map(|a| a.id)
+            .map(|a| (a.id.clone(), a))
             .collect();
-        let existing_gate_ids: BTreeSet<String> =
-            self.list_gates(false)?.into_iter().map(|g| g.id).collect();
+        let existing_artifact_ids: BTreeSet<String> =
+            self.list_artifacts()?.into_iter().map(|a| a.id).collect();
+        let existing_gates: BTreeMap<String, GateRecord> = self
+            .list_gates(false)?
+            .into_iter()
+            .map(|g| (g.id.clone(), g))
+            .collect();
+        let existing_task_mem_keys: BTreeSet<(String, Option<String>, String)> = self
+            .list_all_task_memory_entries()?
+            .into_iter()
+            .map(|t| (t.run_id, t.change_id, t.mem_key))
+            .collect();
+        let existing_telemetry_keys: BTreeSet<(String, i64, i64)> = self
+            .list_all_telemetry_events()?
+            .into_iter()
+            .map(|t| (t.attempt_id, t.source_offset, t.event_index))
+            .collect();
+
+        // P0 #2: For `replace-project`, refuse replacement if target project has ANY active/non-terminal Run!
+        if opts.mode == ImportMode::ReplaceProject {
+            let incoming_proj = &bundle.data.projects[0];
+            let target_pid = existing_projects_by_id
+                .get(&incoming_proj.id)
+                .or_else(|| existing_projects_by_slug.get(&incoming_proj.slug))
+                .map(|p| p.id.clone());
+            if let Some(ref pid) = target_pid {
+                let proj_req_ids: BTreeSet<&str> = existing_reqs
+                    .iter()
+                    .filter(|r| &r.project_id == pid)
+                    .map(|r| r.id.as_str())
+                    .collect();
+                for run in existing_runs.values() {
+                    if proj_req_ids.contains(run.requirement_id.as_str())
+                        && is_non_terminal_run_status(run.status)
+                    {
+                        return Err(StoreError::TransitionConflict(format!(
+                            "cannot `--mode replace-project` on project `{}` while run `{}` is active (`{:?}`)",
+                            incoming_proj.slug, run.id, run.status
+                        )));
+                    }
+                }
+            }
+        }
+
+        // P0 #3: Reject ANY imported Run/Attempt/Gate colliding with an active/non-terminal live local Run!
+        for run in &bundle.data.runs {
+            if let Some(live) = existing_runs.get(&run.id)
+                && is_non_terminal_run_status(live.status)
+            {
+                return Err(StoreError::TransitionConflict(format!(
+                    "refusing to import historical run `{}` over live local run in status `{:?}`",
+                    run.id, live.status
+                )));
+            }
+        }
+        for att in &bundle.data.stage_attempts {
+            if let Some(live) = existing_attempts.get(&att.id)
+                && !matches!(
+                    live.status,
+                    StageAttemptStatus::Succeeded
+                        | StageAttemptStatus::Failed
+                        | StageAttemptStatus::Aborted
+                )
+            {
+                return Err(StoreError::TransitionConflict(format!(
+                    "refusing to import historical attempt `{}` over active local attempt `{:?}`",
+                    att.id, live.status
+                )));
+            }
+        }
+        for g in &bundle.data.gates {
+            if let Some(live) = existing_gates.get(&g.id)
+                && live.status == GateStatus::Pending
+            {
+                return Err(StoreError::TransitionConflict(format!(
+                    "refusing to import historical gate `{}` over live Pending gate",
+                    g.id
+                )));
+            }
+        }
 
         let remap_node = |id: &str| -> String {
             opts.remap_nodes
@@ -544,36 +818,35 @@ impl FactoryStore {
                 .unwrap_or_else(|| id.to_string())
         };
 
-        // Compute nodes to ensure exist (explicitly bundled nodes + stub `Offline` nodes for any
-        // remapped or referenced attempt `node_id` missing from both store and bundle).
-        let mut nodes_to_apply: Vec<Node> = Vec::new();
-        let mut planned_node_ids: BTreeSet<String> = existing_node_ids.clone();
+        // P1 #13: Non-destructive node planning! Existing destination nodes are NEVER overwritten
+        // by remapped or historical stub nodes; deduplicate mapped IDs cleanly.
+        let mut ensured_node_ids: BTreeSet<String> = existing_node_ids.clone();
+        let mut nodes_to_insert: Vec<Node> = Vec::new();
         for n in &bundle.data.nodes {
             let mapped = remap_node(n.id.as_str());
+            if ensured_node_ids.contains(&mapped) {
+                report.nodes.skipped += 1;
+                continue;
+            }
+            if opts.mode == ImportMode::ReplaceProject {
+                // `replace-project` does not add unrelated global nodes unless referenced by attempts.
+                report.nodes.skipped += 1;
+                continue;
+            }
             let mut node = n.clone();
             node.id = NodeId(mapped.clone());
-            // Imported nodes default to Offline until probed locally.
             node.health.status = NodeStatus::Offline;
-            if existing_node_ids.contains(&mapped) {
-                if opts.mode == ImportMode::SkipExisting {
-                    report.nodes.skipped += 1;
-                } else {
-                    report.nodes.updated += 1;
-                    nodes_to_apply.push(node);
-                }
-            } else {
-                report.nodes.added += 1;
-                planned_node_ids.insert(mapped);
-                nodes_to_apply.push(node);
-            }
+            ensured_node_ids.insert(mapped);
+            report.nodes.added += 1;
+            nodes_to_insert.push(node);
         }
         for att in &bundle.data.stage_attempts {
             if let Some(ref nid) = att.node_id {
                 let mapped = remap_node(nid.as_str());
-                if !planned_node_ids.contains(&mapped) {
+                if !ensured_node_ids.contains(&mapped) {
+                    ensured_node_ids.insert(mapped.clone());
                     report.nodes.added += 1;
-                    planned_node_ids.insert(mapped.clone());
-                    nodes_to_apply.push(Node {
+                    nodes_to_insert.push(Node {
                         id: NodeId(mapped.clone()),
                         label: format!("Imported historical node ({mapped})"),
                         transport_kind: TransportKind::Ssh,
@@ -593,110 +866,238 @@ impl FactoryStore {
                 }
             }
         }
+        for n in &nodes_to_insert {
+            self.upsert_node(n)?;
+        }
 
-        // Count & prepare projects, repos, personas, requirements, and inert historical runs.
-        let mut projects_to_apply = Vec::new();
+        // P1 #9: Project slug/ID matching + operator trust preservation on Merge!
+        let mut project_id_remap: BTreeMap<String, String> = BTreeMap::new();
         for p in &bundle.data.projects {
-            if existing_project_ids.contains(&p.id) {
+            let matched = existing_projects_by_id
+                .get(&p.id)
+                .or_else(|| existing_projects_by_slug.get(&p.slug));
+            if let Some(existing) = matched {
+                project_id_remap.insert(p.id.clone(), existing.id.clone());
                 if opts.mode == ImportMode::SkipExisting {
                     report.projects.skipped += 1;
                 } else {
+                    let mut merged = p.clone();
+                    merged.id = existing.id.clone();
+                    // Preserve existing operator-approved trust flags unless explicitly kept equal (P1 #12).
+                    merged.trust_project_pi = existing.trust_project_pi;
+                    merged.trust_project_workflows = existing.trust_project_workflows;
+                    self.upsert_project(&merged)?;
                     report.projects.updated += 1;
-                    projects_to_apply.push(p.clone());
                 }
             } else {
+                // New imported project defaults trust flags safely to false unless already false.
+                let mut safe_proj = p.clone();
+                safe_proj.trust_project_pi = false;
+                safe_proj.trust_project_workflows = false;
+                project_id_remap.insert(p.id.clone(), p.id.clone());
+                self.upsert_project(&safe_proj)?;
                 report.projects.added += 1;
-                projects_to_apply.push(p.clone());
             }
         }
+        let map_project_id = |pid: &str| -> String {
+            project_id_remap
+                .get(pid)
+                .cloned()
+                .unwrap_or_else(|| pid.to_string())
+        };
 
-        let mut repos_to_apply = Vec::new();
+        // Repositories (with `(project_id, slug)` & `id` matching + remapping!)
+        let mut repo_id_remap: BTreeMap<String, String> = BTreeMap::new();
         for r in &bundle.data.repositories {
-            if existing_repo_ids.contains(&r.id) {
+            let mapped_pid = map_project_id(&r.project_id);
+            let matched = existing_repos_by_id
+                .get(&r.id)
+                .or_else(|| existing_repos_by_key.get(&(mapped_pid.clone(), r.slug.clone())));
+            if let Some(existing) = matched {
+                repo_id_remap.insert(r.id.clone(), existing.id.clone());
                 if opts.mode == ImportMode::SkipExisting {
                     report.repositories.skipped += 1;
                 } else {
+                    let mut merged = r.clone();
+                    merged.id = existing.id.clone();
+                    merged.project_id = mapped_pid;
+                    self.upsert_repository(&merged)?;
                     report.repositories.updated += 1;
-                    repos_to_apply.push(r.clone());
                 }
             } else {
+                let mut inserted = r.clone();
+                inserted.project_id = mapped_pid;
+                repo_id_remap.insert(r.id.clone(), r.id.clone());
+                self.upsert_repository(&inserted)?;
                 report.repositories.added += 1;
-                repos_to_apply.push(r.clone());
+            }
+        }
+        let map_repo_id = |rid: &str| -> String {
+            repo_id_remap
+                .get(rid)
+                .cloned()
+                .unwrap_or_else(|| rid.to_string())
+        };
+
+        // Node project roots & repo overrides (strict SkipExisting + ReplaceProject scoping!)
+        for m in &bundle.data.node_project_roots {
+            let nid = remap_node(m.node_id.as_str());
+            let pid = map_project_id(&m.project_id);
+            if !ensured_node_ids.contains(&nid) {
+                report.node_project_roots.skipped += 1;
+                continue;
+            }
+            let exists = existing_node_proj_roots.contains(&(nid.clone(), pid.clone()));
+            if exists && opts.mode == ImportMode::SkipExisting {
+                report.node_project_roots.skipped += 1;
+                continue;
+            }
+            self.upsert_node_project_root(&NodeProjectRoot {
+                node_id: NodeId(nid),
+                project_id: pid,
+                root_path: m.root_path.clone(),
+            })?;
+            if exists {
+                report.node_project_roots.updated += 1;
+            } else {
+                report.node_project_roots.added += 1;
+            }
+        }
+        for m in &bundle.data.node_repo_overrides {
+            let nid = remap_node(m.node_id.as_str());
+            let rid = map_repo_id(&m.repo_id);
+            if !ensured_node_ids.contains(&nid) {
+                report.node_repo_overrides.skipped += 1;
+                continue;
+            }
+            let exists = existing_node_repo_overrides.contains(&(nid.clone(), rid.clone()));
+            if exists && opts.mode == ImportMode::SkipExisting {
+                report.node_repo_overrides.skipped += 1;
+                continue;
+            }
+            self.upsert_node_repo_override(&NodeRepoOverride {
+                node_id: NodeId(nid),
+                repo_id: rid,
+                repo_path: m.repo_path.clone(),
+            })?;
+            if exists {
+                report.node_repo_overrides.updated += 1;
+            } else {
+                report.node_repo_overrides.added += 1;
             }
         }
 
-        let mut personas_to_apply = Vec::new();
-        for p in &bundle.data.personas {
+        // Personas (`replace-project` does NOT overwrite unrelated global personas — P0 #2!)
+        for p in validated_personas {
             if existing_persona_ids.contains(&p.id) {
-                if opts.mode == ImportMode::SkipExisting {
+                if opts.mode == ImportMode::SkipExisting || opts.mode == ImportMode::ReplaceProject
+                {
                     report.personas.skipped += 1;
                 } else {
+                    self.upsert_persona(p)?;
                     report.personas.updated += 1;
-                    personas_to_apply.push(p.clone());
+                }
+            } else if opts.mode == ImportMode::ReplaceProject {
+                // Only insert missing personas if referenced by imported attempts
+                let referenced = bundle
+                    .data
+                    .stage_attempts
+                    .iter()
+                    .any(|a| a.persona_id.as_deref() == Some(p.id.as_str()));
+                if referenced {
+                    self.upsert_persona(p)?;
+                    report.personas.added += 1;
+                } else {
+                    report.personas.skipped += 1;
                 }
             } else {
+                self.upsert_persona(p)?;
                 report.personas.added += 1;
-                personas_to_apply.push(p.clone());
             }
         }
 
-        let mut reqs_to_apply = Vec::new();
+        // Requirements (preserving existing operational history on `replace-project`!)
+        let mut req_id_remap: BTreeMap<String, String> = BTreeMap::new();
         for r in &bundle.data.requirements {
-            if existing_req_ids.contains(&r.id) {
-                if opts.mode == ImportMode::SkipExisting {
+            let mapped_pid = map_project_id(&r.project_id);
+            let mapped_repos: Vec<String> =
+                r.target_repo_ids.iter().map(|id| map_repo_id(id)).collect();
+            let existing_match_id = if existing_req_ids.contains(&r.id) {
+                Some(r.id.clone())
+            } else {
+                existing_reqs_by_slug
+                    .get(&(mapped_pid.clone(), r.slug.clone()))
+                    .cloned()
+            };
+            if let Some(eid) = existing_match_id {
+                req_id_remap.insert(r.id.clone(), eid.clone());
+                if opts.mode == ImportMode::SkipExisting || opts.mode == ImportMode::ReplaceProject
+                {
                     report.requirements.skipped += 1;
                 } else {
+                    let mut merged = r.clone();
+                    merged.id = eid;
+                    merged.project_id = mapped_pid;
+                    merged.target_repo_ids = mapped_repos;
+                    self.upsert_requirement(&merged)?;
                     report.requirements.updated += 1;
-                    reqs_to_apply.push(r.clone());
                 }
             } else {
+                let mut inserted = r.clone();
+                inserted.project_id = mapped_pid;
+                inserted.target_repo_ids = mapped_repos;
+                req_id_remap.insert(r.id.clone(), r.id.clone());
+                self.upsert_requirement(&inserted)?;
                 report.requirements.added += 1;
-                reqs_to_apply.push(r.clone());
             }
         }
+        let map_req_id = |id: &str| -> String {
+            req_id_remap
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| id.to_string())
+        };
 
-        // Normalize imported Runs, StageAttempts, and Gates into strictly INERT archived audit history!
-        let mut runs_to_apply = Vec::new();
+        // Runs (strictly inert historical audit records!)
         for run in &bundle.data.runs {
             let mut r = run.clone();
+            r.requirement_id = map_req_id(&r.requirement_id);
             r.workspace_materialized = false;
-            if !matches!(
-                r.status,
-                RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
-            ) {
+            if is_non_terminal_run_status(r.status) {
                 r.status = RunStatus::Cancelled;
             }
-            if existing_run_ids.contains(&r.id) {
-                if opts.mode == ImportMode::SkipExisting {
+            if existing_runs.contains_key(&r.id) {
+                if opts.mode == ImportMode::SkipExisting || opts.mode == ImportMode::ReplaceProject
+                {
                     report.runs.skipped += 1;
                 } else {
+                    self.upsert_run(&r)?;
                     report.runs.updated += 1;
-                    runs_to_apply.push(r);
                 }
             } else {
+                self.upsert_run(&r)?;
                 report.runs.added += 1;
-                runs_to_apply.push(r);
             }
         }
 
-        let mut plans_to_apply = Vec::new();
         for p in &bundle.data.plans {
             if existing_plan_ids.contains(&p.id) {
-                if opts.mode == ImportMode::SkipExisting {
+                if opts.mode == ImportMode::SkipExisting || opts.mode == ImportMode::ReplaceProject
+                {
                     report.plans.skipped += 1;
                 } else {
+                    self.upsert_plan(p)?;
                     report.plans.updated += 1;
-                    plans_to_apply.push(p.clone());
                 }
             } else {
+                self.upsert_plan(p)?;
                 report.plans.added += 1;
-                plans_to_apply.push(p.clone());
             }
         }
 
-        let mut changes_to_apply = Vec::new();
         for c in &bundle.data.changes {
             let mut ch = c.clone();
+            ch.target_repos = ch.target_repos.iter().map(|id| map_repo_id(id)).collect();
             if !matches!(
                 ch.status,
                 ChangeStatus::Merged | ChangeStatus::Superseded | ChangeStatus::Cancelled
@@ -704,50 +1105,150 @@ impl FactoryStore {
                 ch.status = ChangeStatus::Superseded;
             }
             if existing_change_ids.contains(&ch.id) {
-                if opts.mode == ImportMode::SkipExisting {
+                if opts.mode == ImportMode::SkipExisting || opts.mode == ImportMode::ReplaceProject
+                {
                     report.changes.skipped += 1;
                 } else {
+                    self.upsert_change(&ch)?;
                     report.changes.updated += 1;
-                    changes_to_apply.push(ch);
                 }
             } else {
+                self.upsert_change(&ch)?;
                 report.changes.added += 1;
-                changes_to_apply.push(ch);
             }
         }
 
-        let mut attempts_to_apply = Vec::new();
-        for a in &bundle.data.stage_attempts {
-            let mut att = a.clone();
-            att.mux_handle = None;
-            if let Some(ref nid) = att.node_id {
-                att.node_id = Some(NodeId(remap_node(nid.as_str())));
-            }
-            if !matches!(
-                att.status,
-                StageAttemptStatus::Succeeded
-                    | StageAttemptStatus::Failed
-                    | StageAttemptStatus::Aborted
-            ) {
-                att.status = StageAttemptStatus::Aborted;
-                if att.ended_at_ms.is_none() {
-                    att.ended_at_ms = Some(att.started_at_ms);
+        // P1 #11: Topologically insert stacked `change_repo_prs` so parent PRs ALWAYS precede children!
+        let mut pr_remaining: Vec<ChangeRepoPr> = bundle.data.change_repo_prs.clone();
+        let mut inserted_pr_keys: BTreeSet<(String, String, String)> = self
+            .list_change_repo_prs(None)?
+            .into_iter()
+            .map(|p| (p.run_id, p.change_id, p.repo_id))
+            .collect();
+        while !pr_remaining.is_empty() {
+            let mut next_round = Vec::new();
+            let mut progressed = false;
+            for mut pr in pr_remaining {
+                pr.repo_id = map_repo_id(&pr.repo_id);
+                let parent_ready = pr.parent_change_id.as_ref().is_none_or(|parent_cid| {
+                    inserted_pr_keys.contains(&(
+                        pr.run_id.clone(),
+                        parent_cid.clone(),
+                        pr.repo_id.clone(),
+                    ))
+                });
+                if parent_ready {
+                    let exists = existing_pr_ids.contains(&pr.id);
+                    if exists
+                        && (opts.mode == ImportMode::SkipExisting
+                            || opts.mode == ImportMode::ReplaceProject)
+                    {
+                        report.change_repo_prs.skipped += 1;
+                    } else {
+                        self.upsert_change_repo_pr(&pr)?;
+                        if exists {
+                            report.change_repo_prs.updated += 1;
+                        } else {
+                            report.change_repo_prs.added += 1;
+                        }
+                    }
+                    inserted_pr_keys.insert((pr.run_id, pr.change_id, pr.repo_id));
+                    progressed = true;
+                } else {
+                    next_round.push(pr);
                 }
             }
-            if existing_attempt_ids.contains(&att.id) {
-                if opts.mode == ImportMode::SkipExisting {
+            if !progressed {
+                let ids: Vec<String> = next_round.iter().map(|p| p.id.clone()).collect();
+                return Err(StoreError::CorruptRecord(format!(
+                    "stacked change_repo_prs contain a missing parent or cycle: {}",
+                    ids.join(", ")
+                )));
+            }
+            pr_remaining = next_round;
+        }
+
+        // P0 #3 & P1 #11: Topologically insert `stage_attempts` (failing on cycle/missing parent!)
+        // AND atomically mark `consumed_at_ms` so imported attempts NEVER re-enter daemon recovery!
+        let mut att_remaining: Vec<StageAttempt> = bundle.data.stage_attempts.clone();
+        let mut inserted_att_ids: BTreeSet<String> = existing_attempts.keys().cloned().collect();
+        while !att_remaining.is_empty() {
+            let mut next_round = Vec::new();
+            let mut progressed = false;
+            for mut att in att_remaining {
+                let parent_ready = att
+                    .parent_attempt_id
+                    .as_ref()
+                    .is_none_or(|pid| inserted_att_ids.contains(pid));
+                if !parent_ready {
+                    next_round.push(att);
+                    continue;
+                }
+                att.mux_handle = None;
+                if let Some(ref nid) = att.node_id {
+                    att.node_id = Some(NodeId(remap_node(nid.as_str())));
+                }
+                if !matches!(
+                    att.status,
+                    StageAttemptStatus::Succeeded
+                        | StageAttemptStatus::Failed
+                        | StageAttemptStatus::Aborted
+                ) {
+                    att.status = StageAttemptStatus::Aborted;
+                    if att.ended_at_ms.is_none() {
+                        att.ended_at_ms = Some(att.started_at_ms);
+                    }
+                }
+                let exists = existing_attempts.contains_key(&att.id);
+                if exists
+                    && (opts.mode == ImportMode::SkipExisting
+                        || opts.mode == ImportMode::ReplaceProject)
+                {
                     report.stage_attempts.skipped += 1;
                 } else {
-                    report.stage_attempts.updated += 1;
-                    attempts_to_apply.push(att);
+                    self.upsert_stage_attempt(&att)?;
+                    // P0 #3: Mark imported historical attempt consumed so recovery watcher NEVER re-processes it!
+                    let consumed_ts = att.ended_at_ms.unwrap_or(att.started_at_ms);
+                    tx.execute(
+                        "UPDATE stage_attempts SET consumed_at_ms = ?1 WHERE id = ?2",
+                        params![consumed_ts, att.id],
+                    )?;
+                    if exists {
+                        report.stage_attempts.updated += 1;
+                    } else {
+                        report.stage_attempts.added += 1;
+                    }
                 }
+                inserted_att_ids.insert(att.id);
+                progressed = true;
+            }
+            if !progressed {
+                let ids: Vec<String> = next_round.iter().map(|a| a.id.clone()).collect();
+                return Err(StoreError::CorruptRecord(format!(
+                    "stage_attempts contain a missing parent_attempt_id or cycle: {}",
+                    ids.join(", ")
+                )));
+            }
+            att_remaining = next_round;
+        }
+
+        for art in &bundle.data.artifacts {
+            let exists = existing_artifact_ids.contains(&art.id);
+            if exists
+                && (opts.mode == ImportMode::SkipExisting
+                    || opts.mode == ImportMode::ReplaceProject)
+            {
+                report.artifacts.skipped += 1;
+                continue;
+            }
+            self.upsert_artifact(art)?;
+            if exists {
+                report.artifacts.updated += 1;
             } else {
-                report.stage_attempts.added += 1;
-                attempts_to_apply.push(att);
+                report.artifacts.added += 1;
             }
         }
 
-        let mut gates_to_apply = Vec::new();
         for g in &bundle.data.gates {
             let mut gate = g.clone();
             if gate.status == GateStatus::Pending {
@@ -755,148 +1256,105 @@ impl FactoryStore {
                 gate.response = None;
                 gate.resolved_at_ms = Some(gate.created_at_ms);
             }
-            if existing_gate_ids.contains(&gate.id) {
-                if opts.mode == ImportMode::SkipExisting {
-                    report.gates.skipped += 1;
-                } else {
-                    report.gates.updated += 1;
-                    gates_to_apply.push(gate);
-                }
+            let exists = existing_gates.contains_key(&gate.id);
+            if exists
+                && (opts.mode == ImportMode::SkipExisting
+                    || opts.mode == ImportMode::ReplaceProject)
+            {
+                report.gates.skipped += 1;
+                continue;
+            }
+            let gate_type_s = crate::encode_enum(&gate.gate_type)?;
+            let status_s = crate::encode_enum(&gate.status)?;
+            let request_json = serde_json::to_string(&gate.request)?;
+            let response_json = gate
+                .response
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
+            let archived_ts = gate.resolved_at_ms.unwrap_or(gate.created_at_ms);
+            tx.execute(
+                "INSERT INTO gates (id, run_id, attempt_id, gate_type, status, request_json, response_json, created_at_ms, resolved_at_ms, delivered_at_ms, consumed_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)
+                 ON CONFLICT(id) DO UPDATE SET
+                   status = excluded.status,
+                   request_json = excluded.request_json,
+                   response_json = excluded.response_json,
+                   resolved_at_ms = excluded.resolved_at_ms,
+                   delivered_at_ms = excluded.delivered_at_ms,
+                   consumed_at_ms = excluded.consumed_at_ms",
+                params![
+                    gate.id,
+                    gate.run_id,
+                    gate.attempt_id,
+                    gate_type_s,
+                    status_s,
+                    request_json,
+                    response_json,
+                    gate.created_at_ms,
+                    gate.resolved_at_ms,
+                    archived_ts,
+                ],
+            )?;
+            if exists {
+                report.gates.updated += 1;
             } else {
                 report.gates.added += 1;
-                gates_to_apply.push(gate);
             }
         }
 
-        if opts.dry_run {
-            return Ok(report);
+        // P1 #8: Strict `SkipExisting` on composite key `(run_id, change_id, mem_key)` so task memory revisions never bump!
+        for tm in &bundle.data.task_memory_entries {
+            let key = (tm.run_id.clone(), tm.change_id.clone(), tm.mem_key.clone());
+            let exists = existing_task_mem_keys.contains(&key);
+            if exists
+                && (opts.mode == ImportMode::SkipExisting
+                    || opts.mode == ImportMode::ReplaceProject)
+            {
+                report.task_memory_entries.skipped += 1;
+                continue;
+            }
+            self.upsert_task_memory_entry(tm)?;
+            if exists {
+                report.task_memory_entries.updated += 1;
+            } else {
+                report.task_memory_entries.added += 1;
+            }
         }
 
-        self.with_write_tx(|tx| {
-            if opts.mode == ImportMode::ReplaceProject {
-                if bundle.data.projects.len() != 1 {
-                    return Err(StoreError::CorruptRecord(format!(
-                        "`--mode replace-project` requires a bundle containing exactly 1 project (got {})",
-                        bundle.data.projects.len()
-                    )));
-                }
-                let target_pid = &bundle.data.projects[0].id;
-                tx.execute("DELETE FROM projects WHERE id = ?1", params![target_pid])?;
+        for ev in &bundle.data.telemetry_events {
+            let key = (ev.attempt_id.clone(), ev.source_offset, ev.event_index);
+            let exists = existing_telemetry_keys.contains(&key);
+            if exists
+                && (opts.mode == ImportMode::SkipExisting
+                    || opts.mode == ImportMode::ReplaceProject)
+            {
+                report.telemetry_events.skipped += 1;
+                continue;
             }
-
-            for n in &nodes_to_apply {
-                self.upsert_node(n)?;
+            tx.execute(
+                "INSERT INTO telemetry_events (run_id, attempt_id, source_offset, event_index, event_kind, event_json, ts_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(attempt_id, source_offset, event_index) DO UPDATE SET
+                   event_kind = excluded.event_kind,
+                   event_json = excluded.event_json,
+                   ts_ms = excluded.ts_ms",
+                params![
+                    ev.run_id,
+                    ev.attempt_id,
+                    ev.source_offset,
+                    ev.event_index,
+                    ev.event_kind,
+                    ev.event_json,
+                    ev.ts_ms,
+                ],
+            )?;
+            if exists {
+                report.telemetry_events.updated += 1;
+            } else {
+                report.telemetry_events.added += 1;
             }
-            for p in &projects_to_apply {
-                self.upsert_project(p)?;
-            }
-            for r in &repos_to_apply {
-                self.upsert_repository(r)?;
-            }
-            for m in &bundle.data.node_project_roots {
-                let mut mapped = m.clone();
-                mapped.node_id = NodeId(remap_node(m.node_id.as_str()));
-                self.upsert_node_project_root(&mapped)?;
-            }
-            for m in &bundle.data.node_repo_overrides {
-                let mut mapped = m.clone();
-                mapped.node_id = NodeId(remap_node(m.node_id.as_str()));
-                self.upsert_node_repo_override(&mapped)?;
-            }
-            for p in &personas_to_apply {
-                self.upsert_persona(p)?;
-            }
-            for r in &reqs_to_apply {
-                self.upsert_requirement(r)?;
-            }
-            for run in &runs_to_apply {
-                self.upsert_run(run)?;
-            }
-            for plan in &plans_to_apply {
-                self.upsert_plan(plan)?;
-            }
-            for ch in &changes_to_apply {
-                self.upsert_change(ch)?;
-            }
-            for pr in &bundle.data.change_repo_prs {
-                self.upsert_change_repo_pr(pr)?;
-            }
-            // Insert parentless attempts before child attempts to satisfy `(run_id, parent_attempt_id)` FK!
-            let mut remaining = attempts_to_apply.clone();
-            let mut inserted_ids: BTreeSet<String> = existing_attempt_ids.clone();
-            if opts.mode == ImportMode::ReplaceProject {
-                inserted_ids.clear();
-            }
-            while !remaining.is_empty() {
-                let mut next_round = Vec::new();
-                let mut progressed = false;
-                for att in remaining {
-                    let parent_ready = att
-                        .parent_attempt_id
-                        .as_ref()
-                        .is_none_or(|pid| inserted_ids.contains(pid));
-                    if parent_ready {
-                        self.upsert_stage_attempt(&att)?;
-                        inserted_ids.insert(att.id.clone());
-                        progressed = true;
-                    } else {
-                        next_round.push(att);
-                    }
-                }
-                if !progressed {
-                    // Break any residual cycle safely by stripping dangling parent pointers only if missing.
-                    for mut att in next_round {
-                        att.parent_attempt_id = None;
-                        self.upsert_stage_attempt(&att)?;
-                        inserted_ids.insert(att.id.clone());
-                    }
-                    break;
-                }
-                remaining = next_round;
-            }
-            for art in &bundle.data.artifacts {
-                self.upsert_artifact(art)?;
-            }
-            for g in &gates_to_apply {
-                let gate_type_s = crate::encode_enum(&g.gate_type)?;
-                let status_s = crate::encode_enum(&g.status)?;
-                let request_json = serde_json::to_string(&g.request)?;
-                let response_json = g
-                    .response
-                    .as_ref()
-                    .map(serde_json::to_string)
-                    .transpose()?;
-                let archived_ts = g.resolved_at_ms.unwrap_or(g.created_at_ms);
-                // Mark imported gates delivered & consumed so watcher never dispatches historical gates!
-                tx.execute(
-                    "INSERT INTO gates (id, run_id, attempt_id, gate_type, status, request_json, response_json, created_at_ms, resolved_at_ms, delivered_at_ms, consumed_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)
-                     ON CONFLICT(id) DO UPDATE SET
-                       status = excluded.status,
-                       request_json = excluded.request_json,
-                       response_json = excluded.response_json,
-                       resolved_at_ms = excluded.resolved_at_ms,
-                       delivered_at_ms = excluded.delivered_at_ms,
-                       consumed_at_ms = excluded.consumed_at_ms",
-                    params![
-                        g.id,
-                        g.run_id,
-                        g.attempt_id,
-                        gate_type_s,
-                        status_s,
-                        request_json,
-                        response_json,
-                        g.created_at_ms,
-                        g.resolved_at_ms,
-                        archived_ts,
-                    ],
-                )?;
-            }
-            for tm in &bundle.data.task_memory_entries {
-                self.upsert_task_memory_entry(tm)?;
-            }
-            Ok(())
-        })?;
+        }
 
         Ok(report)
     }
@@ -920,6 +1378,27 @@ impl FactoryStore {
                 content: row.get(6)?,
                 content_sha256: row.get(7)?,
                 updated_at_ms: row.get(8)?,
+            });
+        }
+        Ok(out)
+    }
+
+    fn list_all_telemetry_events(&self) -> StoreResult<Vec<ExportTelemetryEvent>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT run_id, attempt_id, source_offset, event_index, event_kind, event_json, ts_ms
+             FROM telemetry_events ORDER BY ts_ms ASC, id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(ExportTelemetryEvent {
+                run_id: row.get(0)?,
+                attempt_id: row.get(1)?,
+                source_offset: row.get(2)?,
+                event_index: row.get(3)?,
+                event_kind: row.get(4)?,
+                event_json: row.get(5)?,
+                ts_ms: row.get(6)?,
             });
         }
         Ok(out)

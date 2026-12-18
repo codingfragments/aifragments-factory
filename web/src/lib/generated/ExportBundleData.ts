@@ -2,6 +2,7 @@
 import type { ArtifactRecord } from "./ArtifactRecord";
 import type { Change } from "./Change";
 import type { ChangeRepoPr } from "./ChangeRepoPr";
+import type { ExportTelemetryEvent } from "./ExportTelemetryEvent";
 import type { GateRecord } from "./GateRecord";
 import type { Node } from "./Node";
 import type { NodeProjectRoot } from "./NodeProjectRoot";
@@ -15,4 +16,4 @@ import type { Run } from "./Run";
 import type { StageAttempt } from "./StageAttempt";
 import type { TaskMemoryEntry } from "./TaskMemoryEntry";
 
-export type ExportBundleData = { projects: Array<Project>, repositories: Array<Repository>, nodes: Array<Node>, node_project_roots: Array<NodeProjectRoot>, node_repo_overrides: Array<NodeRepoOverride>, personas: Array<ResolvedPersona>, requirements: Array<Requirement>, runs: Array<Run>, plans: Array<Plan>, changes: Array<Change>, change_repo_prs: Array<ChangeRepoPr>, stage_attempts: Array<StageAttempt>, artifacts: Array<ArtifactRecord>, gates: Array<GateRecord>, task_memory_entries: Array<TaskMemoryEntry>, };
+export type ExportBundleData = { projects: Array<Project>, repositories: Array<Repository>, nodes: Array<Node>, node_project_roots: Array<NodeProjectRoot>, node_repo_overrides: Array<NodeRepoOverride>, personas: Array<ResolvedPersona>, requirements: Array<Requirement>, runs: Array<Run>, plans: Array<Plan>, changes: Array<Change>, change_repo_prs: Array<ChangeRepoPr>, stage_attempts: Array<StageAttempt>, artifacts: Array<ArtifactRecord>, gates: Array<GateRecord>, task_memory_entries: Array<TaskMemoryEntry>, telemetry_events: Array<ExportTelemetryEvent>, };

@@ -28,7 +28,9 @@ pub use plan_v2::{
     select_ready_changes, supersede_active_plan_for_replan,
     supersede_active_plan_with_optional_draft,
 };
-pub use repo_resolver::{MIRROR_FETCH_REFSPEC, NodeRepoResolver, ResolvedNodeRepo};
+pub use repo_resolver::{
+    MIRROR_FETCH_REFSPEC, NodeRepoResolver, ResolvedNodeRepo, normalize_git_remote_for_compare,
+};
 pub use restack::{
     ArtifactInputManifest, ConflictRepoContext, PinnedArtifactInputs, RestackOutcome,
     conflict_repo_id_from_attempt_chain, materialize_resolved_diff_for_merge_verifier,

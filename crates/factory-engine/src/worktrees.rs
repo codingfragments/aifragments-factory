@@ -183,6 +183,40 @@ impl WorktreeManager {
         self.cleanup_workspace(transport, workspace, repos).await
     }
 
+    /// Clean up isolated git worktrees using unified 5-tier `NodeRepoResolver` resolution on `node`
+    /// so teardown/pruning targets the exact resolved `git_dir` (including managed bare mirrors — RFC-006 §3.3).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn cleanup_workspace_on_node(
+        &self,
+        transport: &dyn NodeTransport,
+        node: &Node,
+        project: &Project,
+        workspace: &RequirementWorkspace,
+        repos: &[Repository],
+        node_project_roots: &[NodeProjectRoot],
+        node_repo_overrides: &[NodeRepoOverride],
+        workspace_materialized: bool,
+    ) -> EngineResult<()> {
+        if !workspace_materialized {
+            return Ok(());
+        }
+        let mut resolved_repos = Vec::with_capacity(repos.len());
+        for repo in repos {
+            let resolved = crate::repo_resolver::NodeRepoResolver::resolve(
+                node,
+                project,
+                repo,
+                node_project_roots,
+                node_repo_overrides,
+            )?;
+            let mut eff = repo.clone();
+            eff.local_path = resolved.git_dir;
+            resolved_repos.push(eff);
+        }
+        self.cleanup_workspace(transport, workspace, &resolved_repos)
+            .await
+    }
+
     /// Create (or idempotently reuse) isolated per-repo git worktrees under:
     /// `<work_root>/worktrees/<project_slug>/<req_id>/repos/<repo_slug>/`
     /// on branch `factory/<req_slug>` off each repo's `default_branch`.

@@ -179,9 +179,18 @@ pub async fn poll_and_evaluate_external_wait_on_node(
         let Some(pr_number) = pr.pr_number else {
             continue;
         };
-        let repo_path = repos_by_id
-            .get(&pr.repo_id)
-            .map(|r| r.local_path.clone())
+        let repo_path = change
+            .workspace
+            .repos
+            .iter()
+            .find(|w| w.repo_id == pr.repo_id)
+            .map(|w| w.path.clone())
+            .or_else(|| {
+                repos_by_id
+                    .get(&pr.repo_id)
+                    .map(|r| r.local_path.clone())
+                    .filter(|p| !p.trim().is_empty())
+            })
             .unwrap_or_else(|| change.workspace.active_cwd.clone());
 
         let resp = plugin
