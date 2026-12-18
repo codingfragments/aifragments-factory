@@ -177,6 +177,42 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 				process.exit(0);
 			}
 
+			if (mode === 'reconcile_duplicate_page_reorder') {
+				// Pass 8 P1 reproduction:
+				// Initial p1=#1..#100; p2=[#99,#100,#103] -> triggers reconcile;
+				// Reconcile p1=#1..#100; Reconcile p2=[#99,#100,#103] (duplicates #99/#100 from p1!)
+				// MUST invalidate reconciliation instead of advancing to #103, then stable pass imports #101,#102,#103!
+				const fs = require('node:fs');
+				const callFile = process.env.GH_CALL_COUNT_FILE;
+				const calls = fs.existsSync(callFile) ? Number(fs.readFileSync(callFile, 'utf8')) : 0;
+				fs.writeFileSync(callFile, String(calls + 1), 'utf8');
+				const mk = (n, ts) => ({
+					number: n,
+					node_id: 'I_' + n,
+					title: 'DupItem ' + n,
+					body: '',
+					html_url: 'https://github.com/acme/api/issues/' + n,
+					labels: [],
+					state: 'open',
+					updated_at: ts
+				});
+				const T = '2026-12-10T10:00:00Z';
+				const T1 = '2026-12-10T10:00:01Z';
+				let out = [];
+				if (calls === 0 || calls === 2) {
+					for (let n = 1; n <= 100; n++) out.push(mk(n, T));
+				} else if (calls === 1 || calls === 3) {
+					out = [mk(99, T), mk(100, T), mk(103, T1)];
+				} else {
+					const full = [];
+					for (let n = 1; n <= 102; n++) full.push(mk(n, T));
+					full.push(mk(103, T1));
+					const filtered = applyStrictSince(full);
+					out = filtered.slice((page - 1) * perPage, page * perPage);
+				}
+				process.stdout.write(JSON.stringify(out));
+				process.exit(0);
+			}
 			if (mode === 'reconcile_same_page_unseen_and_newer') {
 				// Pass 7 Finding 1 reproduction:
 				// #1..#102 at T, #103 at T+1s; initial p1=#1..#100; p2 returns [#99,#100,#103] (triggering reconcile);
@@ -244,7 +280,7 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 					html_url: 'https://github.com/acme/api/issues/' + (prCount + 1),
 					labels: [{ name: 'factory-intake' }],
 					state: 'open',
-					updated_at: '2026-12-11T10:00:00Z'
+					updated_at: '2026-12-10T10:00:01Z'
 				});
 				const filtered = applyStrictSince(full);
 				process.stdout.write(JSON.stringify(filtered.slice((page - 1) * perPage, page * perPage)));
@@ -526,6 +562,32 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 			expect(recIds).toContain('github:issue:acme/api#101');
 			expect(recIds).toContain('github:issue:acme/api#102');
 			expect(recIds).toContain('github:issue:acme/api#103');
+
+			// 1g2. Pass 8 P1: Reconciliation traversal with duplicate records (#99/#100 repeated on p2
+			//      before #103) MUST invalidate reconciliation and import #101, #102, and #103!
+			const dupRecCalls = join(fakeDir, 'reconcile-dup-page-calls.txt');
+			const dupRec = invokePlugin(
+				{
+					jsonrpc: '2.0',
+					id: 316,
+					method: 'tracker.poll_issues',
+					params: {
+						cursor_json: JSON.stringify({
+							since: '2026-12-10T10:00:00.000Z',
+							seen_at_since: [1]
+						}),
+						limit: 200,
+						config: { repo: 'acme/api' }
+					}
+				},
+				fakeDir,
+				{ GH_MODE: 'reconcile_duplicate_page_reorder', GH_CALL_COUNT_FILE: dupRecCalls }
+			);
+			expect(dupRec.error).toBeUndefined();
+			const dupRecIds = dupRec.result.issues.map((i) => i.external_id);
+			expect(dupRecIds).toContain('github:issue:acme/api#101');
+			expect(dupRecIds).toContain('github:issue:acme/api#102');
+			expect(dupRecIds).toContain('github:issue:acme/api#103');
 
 			// 1h. Pass 7 Finding 2: 1,300 filtered PR records at T followed by eligible #1301 at T+1s
 			//     advances across repeated polls without permanently exhausting the request budget!

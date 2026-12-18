@@ -285,6 +285,7 @@ function handleTrackerPollIssues(params) {
 	let hitLimit = false;
 	let traversedMultiPageBucket = false;
 	let reconciledBucketTs = null;
+	let reconcileSeenInPass = new Set();
 
 	for (let reqNo = 0; reqNo < maxRequestsThisPoll; reqNo++) {
 		const sinceBeforePage = curSince;
@@ -340,6 +341,17 @@ function handleTrackerPollIssues(params) {
 				item.updated_at,
 				`issue #${item.number}.updated_at`
 			);
+
+			// Pass 8 P1: During a reconciliation traversal for `reconciledBucketTs`, track every
+			// issue number seen in THIS pass BEFORE skipping `curSeen` records; any duplicate ID
+			// across pages proves pagination shifted mid-pass and invalidates reconciliation!
+			if (reconciledBucketTs !== null && updatedAt === reconciledBucketTs) {
+				if (reconcileSeenInPass.has(item.number)) {
+					reconciledBucketTs = null;
+				} else {
+					reconcileSeenInPass.add(item.number);
+				}
+			}
 
 			// Skip records strictly older than `curSince` OR already consumed in the `curSince` bucket
 			if (curSince && (updatedAt < curSince || (updatedAt === curSince && curSeen.has(item.number)))) {
@@ -430,6 +442,7 @@ function handleTrackerPollIssues(params) {
 		}
 		if (needBucketReconcile) {
 			reconciledBucketTs = curSince;
+			reconcileSeenInPass = new Set();
 			traversedMultiPageBucket = false;
 			page = 1;
 			pageSince = subtractOneSecondIso(curSince);
@@ -441,6 +454,7 @@ function handleTrackerPollIssues(params) {
 		if (curSince && curSince !== sinceBeforePage) {
 			// Watermark advanced -> rebase to page 1 with 1s conservative overlap (mutation-proof mid-poll!)
 			reconciledBucketTs = null;
+			reconcileSeenInPass = new Set();
 			traversedMultiPageBucket = false;
 			page = 1;
 			pageSince = subtractOneSecondIso(curSince);
