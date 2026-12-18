@@ -602,6 +602,10 @@ pub enum ReqCommand {
     List(ReqListArgs),
     /// Batch-import `Queued` Requirements from a JSON file or stdin (`-`).
     Import(ReqImportArgs),
+    /// Poll a configured external tracker plugin (e.g. `github`, `linear`) into the `Queued` backlog.
+    Sync(ReqSyncArgs),
+    /// Post an idempotent PR-link comment back to an imported Requirement's upstream tracker issue.
+    CommentPr(ReqCommentPrArgs),
     /// Progress a `Queued` Requirement into a live `Run`.
     Start(ReqStartArgs),
 }
@@ -684,6 +688,91 @@ pub struct ReqImportArgs {
     /// Allow updating title/description/labels even when a matching external_ref is already non-Queued.
     #[arg(long, default_value_t = false)]
     pub force_update_non_queued: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ReqSyncArgs {
+    /// Target Project slug or ID.
+    #[arg(long)]
+    pub project: String,
+
+    /// Installed coordinator tracker plugin ID (e.g. `github`, `linear`).
+    #[arg(long)]
+    pub plugin: String,
+
+    /// Upstream tracker repository or scope identifier (e.g. `owner/repo` for GitHub Issues).
+    #[arg(long)]
+    pub repo: Option<String>,
+
+    /// Filter upstream issues by label (repeatable, e.g. `--label factory-intake`).
+    #[arg(long = "label")]
+    pub labels: Vec<String>,
+
+    /// Optional upstream milestone filter.
+    #[arg(long)]
+    pub milestone: Option<String>,
+
+    /// Optional upstream assignee filter.
+    #[arg(long)]
+    pub assignee: Option<String>,
+
+    /// Optional upstream issue state filter (e.g. `open`, `closed`, `all`).
+    #[arg(long)]
+    pub state: Option<String>,
+
+    /// Maximum number of upstream issues fetched per poll.
+    #[arg(long)]
+    pub limit: Option<u32>,
+
+    /// Default Factory repository slug(s) or ID(s) to bind to imported Requirements (repeatable).
+    #[arg(long = "target-repo")]
+    pub target_repos: Vec<String>,
+
+    /// Default preferred Workflow v2 ID for imported Requirements.
+    #[arg(long)]
+    pub workflow: Option<String>,
+
+    /// Additional plugin-specific JSON config object merged with the convenience flags above.
+    #[arg(long)]
+    pub config_json: Option<String>,
+
+    /// Preview fetched issues without mutating SQLite or advancing the sync cursor.
+    #[arg(long, default_value_t = false)]
+    pub dry_run: bool,
+
+    /// Ignore any stored incremental cursor and perform a fresh bounded poll.
+    #[arg(long, default_value_t = false)]
+    pub reset_cursor: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ReqCommentPrArgs {
+    /// Imported Requirement ID whose upstream tracker issue will receive the PR link comment.
+    pub requirement_id: String,
+
+    /// Credential-free HTTPS Pull Request URL to post back to the upstream issue.
+    #[arg(long)]
+    pub pr_url: String,
+
+    /// Optional PR number for concise display.
+    #[arg(long)]
+    pub pr_number: Option<u32>,
+
+    /// Optional repository slug label.
+    #[arg(long)]
+    pub repo_slug: Option<String>,
+
+    /// Optional Factory Run ID for traceability.
+    #[arg(long)]
+    pub run_id: Option<String>,
+
+    /// Optional Change slug for traceability.
+    #[arg(long)]
+    pub change_slug: Option<String>,
+
+    /// Optional plugin-specific JSON config object.
+    #[arg(long)]
+    pub config_json: Option<String>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -2853,6 +2942,110 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                         println!(
                             "Imported requirements: {} created, {} updated, {} skipped",
                             resp.created, resp.updated, resp.skipped
+                        );
+                    }
+                }
+                ReqCommand::Sync(args) => {
+                    let mut cfg_map = match args.config_json {
+                        Some(ref raw) => match serde_json::from_str::<serde_json::Value>(raw)
+                            .map_err(|e| CliError::Message(format!("invalid --config-json: {e}")))?
+                        {
+                            serde_json::Value::Object(map) => map,
+                            _ => {
+                                return Err(CliError::Message(
+                                    "--config-json must be a JSON object".into(),
+                                )
+                                .into());
+                            }
+                        },
+                        None => serde_json::Map::new(),
+                    };
+                    if let Some(ref repo) = args.repo {
+                        cfg_map.insert("repo".into(), serde_json::json!(repo));
+                    }
+                    if !args.labels.is_empty() {
+                        cfg_map.insert("labels".into(), serde_json::json!(args.labels));
+                    }
+                    if let Some(ref ms) = args.milestone {
+                        cfg_map.insert("milestone".into(), serde_json::json!(ms));
+                    }
+                    if let Some(ref assignee) = args.assignee {
+                        cfg_map.insert("assignee".into(), serde_json::json!(assignee));
+                    }
+                    if let Some(ref st) = args.state {
+                        cfg_map.insert("state".into(), serde_json::json!(st));
+                    }
+                    let resp = client
+                        .sync_tracker_requirements(&SyncTrackerRequest {
+                            project_id: args.project,
+                            plugin_id: args.plugin,
+                            config: serde_json::Value::Object(cfg_map),
+                            limit: args.limit,
+                            target_repo_ids: args.target_repos,
+                            preferred_workflow_id: args.workflow,
+                            dry_run: args.dry_run,
+                            reset_cursor: args.reset_cursor,
+                        })
+                        .await?;
+                    if json {
+                        print_json(&resp)?;
+                    } else {
+                        let mode = if resp.dry_run { " [dry-run]" } else { "" };
+                        println!(
+                            "Tracker sync ({}){mode}: {} fetched -> {} created, {} updated, {} skipped",
+                            resp.plugin_id, resp.fetched, resp.created, resp.updated, resp.skipped
+                        );
+                        for r in &resp.items {
+                            let badge = r
+                                .external_ref
+                                .as_ref()
+                                .and_then(|e| e.external_key.as_deref())
+                                .unwrap_or("-");
+                            println!(
+                                "  {:<18} {:<8} {:<24} {}",
+                                r.id,
+                                format!("{:?}", r.priority).to_lowercase(),
+                                badge,
+                                r.title
+                            );
+                        }
+                    }
+                }
+                ReqCommand::CommentPr(args) => {
+                    let config = match args.config_json {
+                        Some(ref raw) => {
+                            serde_json::from_str::<serde_json::Value>(raw).map_err(|e| {
+                                CliError::Message(format!("invalid --config-json: {e}"))
+                            })?
+                        }
+                        None => serde_json::json!({}),
+                    };
+                    let resp = client
+                        .comment_tracker_pr_link(
+                            &args.requirement_id,
+                            &CommentTrackerPrLinkRequest {
+                                pr_url: args.pr_url,
+                                run_id: args.run_id,
+                                change_slug: args.change_slug,
+                                pr_number: args.pr_number,
+                                repo_slug: args.repo_slug,
+                                config,
+                            },
+                        )
+                        .await?;
+                    if json {
+                        print_json(&resp)?;
+                    } else if resp.already_linked {
+                        println!(
+                            "PR link already posted on upstream issue via `{}` ({})",
+                            resp.plugin_id,
+                            resp.comment_url.as_deref().unwrap_or("existing comment")
+                        );
+                    } else {
+                        println!(
+                            "Posted PR link comment via `{}` ({})",
+                            resp.plugin_id,
+                            resp.comment_url.as_deref().unwrap_or("ok")
                         );
                     }
                 }

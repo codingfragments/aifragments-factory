@@ -416,6 +416,33 @@ impl FactoryClient {
         Self::decode_json(resp).await
     }
 
+    pub async fn sync_tracker_requirements(
+        &self,
+        req: &SyncTrackerRequest,
+    ) -> CliResult<SyncTrackerResponse> {
+        let resp = self
+            .http
+            .post(self.endpoint(&["api", "requirements", "sync-tracker"])?)
+            .json(req)
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
+    pub async fn comment_tracker_pr_link(
+        &self,
+        requirement_id: &str,
+        req: &CommentTrackerPrLinkRequest,
+    ) -> CliResult<CommentTrackerPrLinkResponse> {
+        let resp = self
+            .http
+            .post(self.endpoint(&["api", "requirements", requirement_id, "comment-pr-link"])?)
+            .json(req)
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
     pub async fn list_requirements(
         &self,
         project: Option<&str>,

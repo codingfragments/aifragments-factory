@@ -422,3 +422,76 @@ pub struct DeletePersonaResponse {
     pub ok: bool,
     pub id: String,
 }
+
+// ---- RFC-006 Phase 4/5 Vendor-Neutral External Tracker Sync Contracts ----
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SyncTrackerRequest {
+    /// Target Project ID or slug.
+    pub project_id: String,
+    /// Configured tracker plugin ID (e.g., `github`, `linear`; defaults to `github` only when
+    /// explicitly chosen by the caller — core remains strictly vendor-neutral!).
+    pub plugin_id: String,
+    /// Plugin-specific opaque filter/config JSON (e.g., `repo`, `labels`, `milestone`, `assignee`, `state`).
+    #[serde(default)]
+    pub config: serde_json::Value,
+    /// Optional explicit cap on issues fetched per sync poll.
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// Optional default target repo IDs/slugs applied to imported Requirements lacking plugin-supplied targets.
+    #[serde(default)]
+    pub target_repo_ids: Vec<String>,
+    /// Optional default preferred workflow ID applied to imported Requirements.
+    #[serde(default)]
+    pub preferred_workflow_id: Option<String>,
+    /// When true, fetches & previews issues without mutating SQLite or advancing the sync cursor.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// When true, ignores stored incremental sync cursor and performs a fresh bounded poll.
+    #[serde(default)]
+    pub reset_cursor: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SyncTrackerResponse {
+    pub ok: bool,
+    pub plugin_id: String,
+    pub dry_run: bool,
+    pub fetched: usize,
+    pub created: usize,
+    pub updated: usize,
+    pub skipped: usize,
+    pub next_cursor_json: String,
+    pub items: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CommentTrackerPrLinkRequest {
+    /// Safe credential-free HTTPS PR URL to link back on the external tracker issue.
+    pub pr_url: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub change_slug: Option<String>,
+    #[serde(default)]
+    pub pr_number: Option<u32>,
+    #[serde(default)]
+    pub repo_slug: Option<String>,
+    /// Optional plugin-specific config override (e.g., `repo_path` for local CLI execution).
+    #[serde(default)]
+    pub config: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CommentTrackerPrLinkResponse {
+    pub ok: bool,
+    pub plugin_id: String,
+    pub commented: bool,
+    pub already_linked: bool,
+    #[serde(default)]
+    pub comment_url: Option<String>,
+}

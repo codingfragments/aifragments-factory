@@ -54,11 +54,19 @@ pub fn api_router(state: Arc<AppState>) -> Router {
             get(get_requirements).post(post_create_requirement),
         )
         .route("/api/requirements/import", post(post_import_requirements))
+        .route(
+            "/api/requirements/sync-tracker",
+            post(post_sync_tracker_requirements),
+        )
         .route("/api/requirements/start", post(post_start_requirement))
         .route("/api/requirements/{id}", patch(patch_requirement))
         .route(
             "/api/requirements/{id}/start",
             post(post_start_queued_requirement),
+        )
+        .route(
+            "/api/requirements/{id}/comment-pr-link",
+            post(post_comment_tracker_pr_link),
         )
         .route("/api/artifacts/{id}/content", get(get_artifact_content))
         .route("/api/memory/search", get(get_memory_search))
@@ -177,7 +185,11 @@ async fn enforce_scoped_token_auth(
     let path = req.uri().path();
     let allowed = match *method {
         Method::GET | Method::HEAD => verified.has_scope(TokenScope::Read),
-        Method::POST if path == "/api/requirements" || path == "/api/requirements/import" => {
+        Method::POST
+            if path == "/api/requirements"
+                || path == "/api/requirements/import"
+                || path == "/api/requirements/sync-tracker" =>
+        {
             verified.has_scope(TokenScope::IntakeWrite)
         }
         Method::PATCH if is_single_requirement_path(path) => {
@@ -1657,6 +1669,340 @@ async fn post_import_requirements(
         updated,
         skipped,
         items: out_items,
+    }))
+}
+
+/// Deterministic canonical JSON stringification (recursively sorts object keys) for tracker cursor scope hashing.
+fn canonical_json_string(val: &serde_json::Value) -> String {
+    match val {
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = String::from("{");
+            for (i, k) in keys.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                out.push(':');
+                out.push_str(&canonical_json_string(&map[k]));
+            }
+            out.push('}');
+            out
+        }
+        serde_json::Value::Array(arr) => {
+            let mut out = String::from("[");
+            for (i, v) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonical_json_string(v));
+            }
+            out.push(']');
+            out
+        }
+        other => serde_json::to_string(other).unwrap_or_else(|_| "null".into()),
+    }
+}
+
+/// Vendor-neutral external tracker sync (`POST /api/requirements/sync-tracker`, RFC-006 Phase 4/5).
+/// Invokes ONLY pre-registered coordinator tracker plugins (`TrackerPlugin::poll_issues`) and
+/// feeds results through the exact same idempotent `Queued` intake pipeline (0 worktrees, 0 tokens!).
+async fn post_sync_tracker_requirements(
+    State(state): State<Arc<AppState>>,
+    payload: Result<Json<SyncTrackerRequest>, JsonRejection>,
+) -> ApiResult<Json<SyncTrackerResponse>> {
+    if state.demo_mode {
+        return Err(ApiError::BadRequest(
+            "external tracker sync is disabled in standalone --demo mode".into(),
+        ));
+    }
+    let Json(req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+    let plugin_id = req.plugin_id.trim().to_ascii_lowercase();
+    validate_safe_id(&plugin_id, "plugin_id")?;
+    let plugin = state.tracker_plugin(&plugin_id).ok_or_else(|| {
+        let avail = state.list_tracker_plugin_ids();
+        ApiError::NotFound(format!(
+            "tracker plugin `{plugin_id}` is not installed or configured on this coordinator (available: {avail:?})"
+        ))
+    })?;
+
+    let scope_key = factory_memory::sha256_hex(canonical_json_string(&req.config).as_bytes());
+    let (project_id, prior_cursor) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let proj_sel = req.project_id.trim();
+        let proj = store
+            .list_projects()?
+            .into_iter()
+            .find(|p| p.id == proj_sel || p.slug == proj_sel)
+            .ok_or_else(|| ApiError::NotFound(format!("project `{proj_sel}`")))?;
+        let cursor = if req.reset_cursor {
+            String::new()
+        } else {
+            store
+                .get_tracker_sync_cursor(&proj.id, &plugin_id, &scope_key)?
+                .unwrap_or_default()
+        };
+        (proj.id, cursor)
+    };
+
+    let poll_resp = plugin
+        .poll_issues(&factory_plugins::TrackerPollIssuesRequest {
+            cursor_json: prior_cursor,
+            limit: req.limit,
+            config: req.config.clone(),
+        })
+        .await
+        .map_err(|e| ApiError::BadRequest(format!("tracker plugin `{plugin_id}` error: {e}")))?;
+
+    if poll_resp.issues.len() > 500 {
+        return Err(ApiError::BadRequest(
+            "tracker plugin returned more than 500 issues in a single poll".into(),
+        ));
+    }
+
+    let fetched = poll_resp.issues.len();
+    let create_reqs: Vec<CreateRequirementRequest> = poll_resp
+        .issues
+        .into_iter()
+        .map(|issue| {
+            let target_repo_ids = if !issue.target_repo_slugs.is_empty() {
+                issue.target_repo_slugs
+            } else {
+                req.target_repo_ids.clone()
+            };
+            let preferred_workflow_id = issue
+                .preferred_workflow_id
+                .or_else(|| req.preferred_workflow_id.clone());
+            CreateRequirementRequest {
+                project_id: project_id.clone(),
+                title: issue.title,
+                description: issue.description,
+                target_repo_ids,
+                priority: issue.priority.unwrap_or_default(),
+                labels: issue.labels,
+                preferred_workflow_id,
+                external_ref: Some(ExternalRequirementRef {
+                    source_plugin: plugin_id.clone(),
+                    external_id: issue.external_id,
+                    external_key: if issue.external_key.trim().is_empty() {
+                        None
+                    } else {
+                        Some(issue.external_key)
+                    },
+                    external_url: issue.external_url,
+                }),
+                external_metadata_json: issue.metadata_json.map(|v| v.to_string()),
+            }
+        })
+        .collect();
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    // Serialize against concurrent `start`/`patch` on any matching existing Requirements
+    let matched_ids: Vec<String> = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let existing_reqs = store.list_requirements()?;
+        let mut ids = std::collections::BTreeSet::new();
+        for item in &create_reqs {
+            if let Some(ref er) = item.external_ref {
+                for existing in &existing_reqs {
+                    if existing.project_id == project_id
+                        && existing.external_ref.as_ref().is_some_and(|e| {
+                            e.source_plugin == er.source_plugin && e.external_id == er.external_id
+                        })
+                    {
+                        ids.insert(existing.id.clone());
+                    }
+                }
+            }
+        }
+        ids.into_iter().collect()
+    };
+    let mut _req_guards = Vec::with_capacity(matched_ids.len());
+    for id in &matched_ids {
+        _req_guards.push(state.requirement_lock(id)?.lock_owned().await);
+    }
+
+    let mut created = 0usize;
+    let mut updated = 0usize;
+    let mut skipped = 0usize;
+    let mut out_items = Vec::with_capacity(create_reqs.len());
+
+    {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let mut candidates = Vec::with_capacity(create_reqs.len());
+        for item in create_reqs {
+            candidates.push(build_queued_requirement_from_request(&store, item, now_ms)?);
+        }
+
+        if req.dry_run {
+            let existing_reqs = store.list_requirements()?;
+            for cand in candidates {
+                let matched = cand.external_ref.as_ref().and_then(|er| {
+                    existing_reqs.iter().find(|r| {
+                        r.project_id == cand.project_id
+                            && r.external_ref.as_ref().is_some_and(|e| {
+                                e.source_plugin == er.source_plugin
+                                    && e.external_id == er.external_id
+                            })
+                    })
+                });
+                match matched {
+                    None => {
+                        created += 1;
+                        out_items.push(cand);
+                    }
+                    Some(ex) if ex.status == RequirementStatus::Queued => {
+                        let changed = ex.title != cand.title
+                            || ex.description != cand.description
+                            || ex.priority != cand.priority
+                            || ex.labels != cand.labels
+                            || ex.target_repo_ids != cand.target_repo_ids
+                            || ex.preferred_workflow_id != cand.preferred_workflow_id
+                            || ex.external_metadata_json != cand.external_metadata_json;
+                        if changed {
+                            updated += 1;
+                            let mut preview = ex.clone();
+                            preview.title = cand.title;
+                            preview.description = cand.description;
+                            preview.priority = cand.priority;
+                            preview.labels = cand.labels;
+                            preview.target_repo_ids = cand.target_repo_ids;
+                            preview.preferred_workflow_id = cand.preferred_workflow_id;
+                            preview.external_metadata_json = cand.external_metadata_json;
+                            out_items.push(preview);
+                        } else {
+                            skipped += 1;
+                            out_items.push(ex.clone());
+                        }
+                    }
+                    Some(ex) => {
+                        skipped += 1;
+                        out_items.push(ex.clone());
+                    }
+                }
+            }
+        } else {
+            for candidate in candidates {
+                let (requirement, deduped, was_updated) =
+                    store.enqueue_or_upsert_requirement_atomic(&candidate, false)?;
+                if !deduped {
+                    created += 1;
+                } else if was_updated {
+                    updated += 1;
+                } else {
+                    skipped += 1;
+                }
+                out_items.push(requirement);
+            }
+            if !poll_resp.next_cursor_json.trim().is_empty() {
+                store.upsert_tracker_sync_cursor(
+                    &project_id,
+                    &plugin_id,
+                    &scope_key,
+                    &poll_resp.next_cursor_json,
+                    now_ms,
+                )?;
+            }
+        }
+    }
+
+    if !req.dry_run && (created > 0 || updated > 0) {
+        state.broadcast(DaemonSseEvent::StateUpdated {
+            reason: "tracker_synced".into(),
+            ts_ms: now_ms,
+        });
+    }
+
+    Ok(Json(SyncTrackerResponse {
+        ok: true,
+        plugin_id,
+        dry_run: req.dry_run,
+        fetched,
+        created,
+        updated,
+        skipped,
+        next_cursor_json: poll_resp.next_cursor_json,
+        items: out_items,
+    }))
+}
+
+/// Explicitly post an idempotent PR link comment back to a Requirement's originating tracker issue
+/// (`POST /api/requirements/{id}/comment-pr-link`, RFC-006 Phase 4/5). Loopback-only!
+async fn post_comment_tracker_pr_link(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    payload: Result<Json<CommentTrackerPrLinkRequest>, JsonRejection>,
+) -> ApiResult<Json<CommentTrackerPrLinkResponse>> {
+    if state.demo_mode {
+        return Err(ApiError::BadRequest(
+            "tracker PR-link comments are disabled in standalone --demo mode".into(),
+        ));
+    }
+    validate_safe_id(&id, "requirement_id")?;
+    let Json(req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+    let pr_url = req.pr_url.trim().to_string();
+    if !pr_url.starts_with("https://") || !is_valid_credential_free_http_url(&pr_url) {
+        return Err(ApiError::BadRequest(
+            "pr_url must be a credential-free https:// URL without query/fragment".into(),
+        ));
+    }
+
+    let ext_ref = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let requirement = store
+            .get_requirement(&id)?
+            .ok_or_else(|| ApiError::NotFound(format!("requirement `{id}`")))?;
+        requirement.external_ref.ok_or_else(|| {
+            ApiError::BadRequest(format!(
+                "requirement `{id}` has no external_ref (not imported from an external tracker)"
+            ))
+        })?
+    };
+
+    let plugin_id = ext_ref.source_plugin.trim().to_ascii_lowercase();
+    validate_safe_id(&plugin_id, "source_plugin")?;
+    let plugin = state.tracker_plugin(&plugin_id).ok_or_else(|| {
+        ApiError::NotFound(format!(
+            "tracker plugin `{plugin_id}` is not installed or configured on this coordinator"
+        ))
+    })?;
+
+    let resp = plugin
+        .comment_pr_link(&factory_plugins::TrackerCommentPrLinkRequest {
+            external_id: ext_ref.external_id.clone(),
+            external_key: ext_ref
+                .external_key
+                .unwrap_or_else(|| ext_ref.external_id.clone()),
+            pr_url,
+            pr_number: req.pr_number,
+            repo_slug: req.repo_slug,
+            run_id: req.run_id,
+            change_slug: req.change_slug,
+            config: req.config,
+        })
+        .await
+        .map_err(|e| ApiError::BadRequest(format!("tracker plugin `{plugin_id}` error: {e}")))?;
+
+    Ok(Json(CommentTrackerPrLinkResponse {
+        ok: true,
+        plugin_id,
+        commented: resp.commented,
+        already_linked: resp.already_linked,
+        comment_url: resp.comment_url,
     }))
 }
 

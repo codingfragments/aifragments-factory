@@ -12,7 +12,9 @@ use factory_memory::{
     scan_in_repo_memory_paths_at_default_branch,
 };
 use factory_mux::MultiplexerAdapter;
-use factory_plugins::{JsonRpcStdioPrPlugin, PrSensorPlugin};
+use factory_plugins::{
+    JsonRpcStdioPrPlugin, JsonRpcStdioTrackerPlugin, PrSensorPlugin, TrackerPlugin,
+};
 use factory_store::FactoryStore;
 use factory_store::auth::AuthStore;
 use factory_transport::NodeTransport;
@@ -128,6 +130,10 @@ pub struct AppState {
     requirement_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     proposal_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     memory_target_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
+    /// Vendor-neutral external issue tracker plugins discovered on the coordinator host
+    /// (`FACTORY_TRACKER_PLUGIN_*`, `FACTORY_PLUGINS_DIR`, `<config_dir>/plugins/`, or `./plugins/`).
+    /// HTTP callers select ONLY pre-registered `plugin_id`s (never arbitrary executable paths!).
+    tracker_plugins: Mutex<BTreeMap<String, Arc<dyn TrackerPlugin>>>,
     pub memory_sync_lock: Arc<AsyncRwLock<()>>,
 }
 
@@ -178,6 +184,11 @@ impl AppState {
             engine = engine.with_pr_plugin(plugin);
         }
         let engine = Arc::new(engine);
+        let discovered_trackers = if demo_mode {
+            BTreeMap::new()
+        } else {
+            discover_configured_tracker_plugins(None)
+        };
         Arc::new(Self {
             store: Arc::new(Mutex::new(store)),
             transport,
@@ -200,6 +211,7 @@ impl AppState {
             requirement_locks: Mutex::new(BTreeMap::new()),
             proposal_locks: Mutex::new(BTreeMap::new()),
             memory_target_locks: Mutex::new(BTreeMap::new()),
+            tracker_plugins: Mutex::new(discovered_trackers),
             memory_sync_lock: Arc::new(AsyncRwLock::new(())),
         })
     }
@@ -1234,6 +1246,41 @@ impl AppState {
         self.config_dir.lock().ok().and_then(|g| g.clone())
     }
 
+    /// Register or override a vendor-neutral `TrackerPlugin` by validated ID (also used by tests).
+    pub fn register_tracker_plugin(&self, plugin: Arc<dyn TrackerPlugin>) {
+        if let Ok(mut map) = self.tracker_plugins.lock() {
+            map.insert(plugin.plugin_id().to_string(), plugin);
+        }
+    }
+
+    /// Look up a pre-registered `TrackerPlugin` by ID (re-scanning `<config_dir>/plugins/` if set).
+    pub fn tracker_plugin(&self, plugin_id: &str) -> Option<Arc<dyn TrackerPlugin>> {
+        if let Ok(map) = self.tracker_plugins.lock()
+            && let Some(p) = map.get(plugin_id)
+        {
+            return Some(p.clone());
+        }
+        if !self.demo_mode
+            && let Some(cfg_dir) = self.active_config_dir()
+        {
+            let extra = discover_configured_tracker_plugins(Some(&cfg_dir));
+            if let Ok(mut map) = self.tracker_plugins.lock() {
+                for (k, v) in extra {
+                    map.entry(k).or_insert(v);
+                }
+                return map.get(plugin_id).cloned();
+            }
+        }
+        None
+    }
+
+    pub fn list_tracker_plugin_ids(&self) -> Vec<String> {
+        self.tracker_plugins
+            .lock()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
     pub fn set_auth_store(&self, auth: AuthStore) {
         if let Ok(mut guard) = self.auth_store.lock() {
             *guard = Some(auth);
@@ -1507,4 +1554,104 @@ fn discover_configured_pr_plugin() -> Option<Arc<dyn PrSensorPlugin>> {
         _ => Vec::new(),
     };
     Some(Arc::new(JsonRpcStdioPrPlugin::new(plugin_id, cmd, args)))
+}
+
+fn is_valid_plugin_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+fn scan_plugins_dir_into(dir: &Path, out: &mut BTreeMap<String, Arc<dyn TrackerPlugin>>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(folder_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(plugin_id) = folder_name.strip_prefix("factory-plugin-") else {
+            continue;
+        };
+        if !is_valid_plugin_id(plugin_id) || out.contains_key(plugin_id) {
+            continue;
+        }
+        let mjs_path = path.join(format!("{folder_name}.mjs"));
+        if mjs_path.is_file()
+            && let Ok(canon) = std::fs::canonicalize(&mjs_path)
+        {
+            out.insert(
+                plugin_id.to_string(),
+                Arc::new(JsonRpcStdioTrackerPlugin::new(
+                    plugin_id,
+                    "node",
+                    vec![canon.to_string_lossy().into_owned()],
+                )),
+            );
+            continue;
+        }
+        let bin_path = path.join(folder_name);
+        if bin_path.is_file()
+            && let Ok(canon) = std::fs::canonicalize(&bin_path)
+        {
+            out.insert(
+                plugin_id.to_string(),
+                Arc::new(JsonRpcStdioTrackerPlugin::new(plugin_id, canon, vec![])),
+            );
+        }
+    }
+}
+
+/// Vendor-neutral tracker plugin discovery on the coordinator host (RFC-006 §2.5).
+/// Zero vendor names are hardcoded in `crates/factory-*`: plugins are discovered strictly by
+/// directory naming (`factory-plugin-<id>/factory-plugin-<id>.mjs`) or explicit coordinator env vars.
+fn discover_configured_tracker_plugins(
+    config_dir: Option<&Path>,
+) -> BTreeMap<String, Arc<dyn TrackerPlugin>> {
+    let mut out: BTreeMap<String, Arc<dyn TrackerPlugin>> = BTreeMap::new();
+
+    // 1. Single explicit env override: FACTORY_TRACKER_PLUGIN_ID + FACTORY_TRACKER_PLUGIN_CMD (+ ARGS)
+    if let Ok(cmd) = std::env::var("FACTORY_TRACKER_PLUGIN_CMD")
+        && !cmd.trim().is_empty()
+    {
+        let plugin_id = std::env::var("FACTORY_TRACKER_PLUGIN_ID")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| is_valid_plugin_id(s))
+            .unwrap_or_else(|| "tracker".into());
+        let args: Vec<String> = match std::env::var("FACTORY_TRACKER_PLUGIN_ARGS") {
+            Ok(raw) if !raw.trim().is_empty() => serde_json::from_str::<Vec<String>>(&raw)
+                .unwrap_or_else(|_| raw.split_whitespace().map(str::to_string).collect()),
+            _ => Vec::new(),
+        };
+        out.insert(
+            plugin_id.clone(),
+            Arc::new(JsonRpcStdioTrackerPlugin::new(plugin_id, cmd.trim(), args)),
+        );
+    }
+
+    // 2. Explicit env directory: FACTORY_PLUGINS_DIR
+    if let Ok(env_dir) = std::env::var("FACTORY_PLUGINS_DIR")
+        && !env_dir.trim().is_empty()
+    {
+        scan_plugins_dir_into(Path::new(env_dir.trim()), &mut out);
+    }
+
+    // 3. Active local config directory: <config_dir>/plugins/
+    if let Some(cfg) = config_dir {
+        scan_plugins_dir_into(&cfg.join("plugins"), &mut out);
+    }
+
+    // 4. Relative `./plugins/` directory (development checkout / co-located bundle)
+    if let Ok(cwd) = std::env::current_dir() {
+        scan_plugins_dir_into(&cwd.join("plugins"), &mut out);
+    }
+
+    out
 }

@@ -101,6 +101,11 @@ const MIGRATIONS: &[MigrationSpec] = &[
         sql: include_str!("../migrations/0007_node_concurrency_cap.sql"),
         requires_fk_rebuild: false,
     },
+    MigrationSpec {
+        version: 8,
+        sql: include_str!("../migrations/0008_tracker_sync_cursors.sql"),
+        requires_fk_rebuild: false,
+    },
 ];
 
 /// RAII guard restoring `PRAGMA foreign_keys = ON` after an outside-transaction table-rebuild migration.
@@ -1376,6 +1381,44 @@ impl FactoryStore {
             )?;
             Ok(())
         })
+    }
+
+    /// Read the last persisted incremental sync cursor for `(project_id, plugin_id, scope_key)`.
+    pub fn get_tracker_sync_cursor(
+        &self,
+        project_id: &str,
+        plugin_id: &str,
+        scope_key: &str,
+    ) -> StoreResult<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT cursor_json FROM tracker_sync_cursors
+                 WHERE project_id = ?1 AND plugin_id = ?2 AND scope_key = ?3",
+                params![project_id, plugin_id, scope_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Upsert the incremental sync cursor for `(project_id, plugin_id, scope_key)`.
+    pub fn upsert_tracker_sync_cursor(
+        &self,
+        project_id: &str,
+        plugin_id: &str,
+        scope_key: &str,
+        cursor_json: &str,
+        updated_at_ms: i64,
+    ) -> StoreResult<()> {
+        self.conn.execute(
+            "INSERT INTO tracker_sync_cursors (project_id, plugin_id, scope_key, cursor_json, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(project_id, plugin_id, scope_key) DO UPDATE SET
+               cursor_json = excluded.cursor_json,
+               updated_at_ms = excluded.updated_at_ms",
+            params![project_id, plugin_id, scope_key, cursor_json, updated_at_ms],
+        )?;
+        Ok(())
     }
 
     pub fn upsert_node_project_root(&self, mapping: &NodeProjectRoot) -> StoreResult<()> {

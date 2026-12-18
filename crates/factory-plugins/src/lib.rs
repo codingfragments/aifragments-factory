@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use factory_domain::{ChangePrState, ExternalEvent, MergeMode};
+use factory_domain::{ChangePrState, ExternalEvent, MergeMode, RequirementPriority};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -368,6 +368,138 @@ impl PrSensorPlugin for JsonRpcStdioPrPlugin {
     }
 }
 
+// ---- RFC-006 Phase 4/5: Vendor-Neutral External Issue Tracker Plugin Seam ----
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackerPollIssuesRequest {
+    #[serde(default)]
+    pub cursor_json: String,
+    #[serde(default)]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub config: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackerIssueItem {
+    pub external_id: String,
+    pub external_key: String,
+    #[serde(default)]
+    pub external_url: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub priority: Option<RequirementPriority>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub target_repo_slugs: Vec<String>,
+    #[serde(default)]
+    pub preferred_workflow_id: Option<String>,
+    #[serde(default)]
+    pub metadata_json: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackerPollIssuesResponse {
+    #[serde(default)]
+    pub issues: Vec<TrackerIssueItem>,
+    #[serde(default)]
+    pub next_cursor_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackerCommentPrLinkRequest {
+    pub external_id: String,
+    pub external_key: String,
+    pub pr_url: String,
+    #[serde(default)]
+    pub pr_number: Option<u32>,
+    #[serde(default)]
+    pub repo_slug: Option<String>,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub change_slug: Option<String>,
+    #[serde(default)]
+    pub config: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackerCommentPrLinkResponse {
+    pub commented: bool,
+    #[serde(default)]
+    pub already_linked: bool,
+    #[serde(default)]
+    pub comment_url: Option<String>,
+}
+
+/// Vendor-neutral external issue tracker plugin contract (RFC-006 §2.5 & §6).
+/// Implemented out-of-process over JSON-RPC 2.0 stdio by tracker plugins (e.g. GitHub Issues, Linear).
+#[async_trait]
+pub trait TrackerPlugin: Send + Sync {
+    fn plugin_id(&self) -> &str;
+
+    async fn poll_issues(
+        &self,
+        req: &TrackerPollIssuesRequest,
+    ) -> PluginResult<TrackerPollIssuesResponse>;
+
+    async fn comment_pr_link(
+        &self,
+        req: &TrackerCommentPrLinkRequest,
+    ) -> PluginResult<TrackerCommentPrLinkResponse>;
+}
+
+/// Out-of-process JSON-RPC 2.0 stdio tracker plugin client reusing the bounded stdio transport.
+#[derive(Debug)]
+pub struct JsonRpcStdioTrackerPlugin {
+    inner: JsonRpcStdioPrPlugin,
+}
+
+impl JsonRpcStdioTrackerPlugin {
+    pub fn new(
+        plugin_id: impl Into<String>,
+        program: impl Into<PathBuf>,
+        args: Vec<String>,
+    ) -> Self {
+        Self {
+            inner: JsonRpcStdioPrPlugin::new(plugin_id, program, args),
+        }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.inner = self.inner.with_timeout(timeout);
+        self
+    }
+
+    pub fn program(&self) -> &Path {
+        self.inner.program()
+    }
+}
+
+#[async_trait]
+impl TrackerPlugin for JsonRpcStdioTrackerPlugin {
+    fn plugin_id(&self) -> &str {
+        self.inner.plugin_id()
+    }
+
+    async fn poll_issues(
+        &self,
+        req: &TrackerPollIssuesRequest,
+    ) -> PluginResult<TrackerPollIssuesResponse> {
+        self.inner.call("tracker.poll_issues", req).await
+    }
+
+    async fn comment_pr_link(
+        &self,
+        req: &TrackerCommentPrLinkRequest,
+    ) -> PluginResult<TrackerCommentPrLinkResponse> {
+        self.inner.call("tracker.comment_pr_link", req).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -546,6 +678,110 @@ esac
             .unwrap();
         assert!(!m103.merged);
         assert!(m103.pending);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn json_rpc_stdio_tracker_plugin_exercises_real_github_plugin_poll_and_comment() {
+        let tmp =
+            std::env::temp_dir().join(format!("factory-gh-tracker-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let state_file = tmp.join("comments.txt");
+        let fake_gh = tmp.join("gh");
+        let gh_script = format!(
+            r#"#!/bin/sh
+case "$*" in
+  *"issue list"*)
+    printf '[{{"number":42,"id":"I_42","title":"Support webhook DLQ","body":"Implement DLQ replay.","url":"https://github.com/acme/api/issues/42","labels":[{{"name":"factory-intake"}},{{"name":"priority:urgent"}}],"milestone":{{"title":"M2b"}},"assignees":[{{"login":"alice"}}],"state":"OPEN","createdAt":"2026-12-10T10:00:00Z","updatedAt":"2026-12-15T11:00:00Z"}}]\n'
+    ;;
+  *"issue view 42"*)
+    if [ -f "{sf}" ]; then
+      printf '{{"comments":[{{"body":"Linked <!-- aifragments-factory:pr-link:https://github.com/acme/api/pull/77 -->","url":"https://github.com/acme/api/issues/42#issuecomment-1"}}]}}\n'
+    else
+      printf '{{"comments":[]}}\n'
+    fi
+    ;;
+  *"issue comment 42"*)
+    cat > "{sf}"
+    printf 'https://github.com/acme/api/issues/42#issuecomment-1\n'
+    ;;
+  *)
+    printf '[]\n'
+    ;;
+esac
+"#,
+            sf = state_file.display()
+        );
+        fs::write(&fake_gh, gh_script).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&fake_gh, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let plugin_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../plugins/factory-plugin-github/factory-plugin-github.mjs");
+        let path_env = format!(
+            "{}:{}",
+            tmp.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let wrapper = format!(
+            "PATH=\"{path_env}\" exec node \"{}\"",
+            plugin_path.display()
+        );
+        let tracker = JsonRpcStdioTrackerPlugin::new("github", "sh", vec!["-c".into(), wrapper]);
+
+        let poll = tracker
+            .poll_issues(&TrackerPollIssuesRequest {
+                cursor_json: String::new(),
+                limit: Some(10),
+                config: serde_json::json!({
+                    "repo": "acme/api",
+                    "labels": ["factory-intake"],
+                    "target_repo_slugs": ["api"]
+                }),
+            })
+            .await
+            .unwrap();
+        assert_eq!(poll.issues.len(), 1);
+        assert_eq!(poll.issues[0].external_id, "github:issue:acme/api#42");
+        assert_eq!(poll.issues[0].external_key, "acme/api#42");
+        assert_eq!(poll.issues[0].priority, Some(RequirementPriority::Urgent));
+        assert!(poll.next_cursor_json.contains("2026-12-15T11:00:00Z"));
+
+        // First PR-link comment posts cleanly
+        let c1 = tracker
+            .comment_pr_link(&TrackerCommentPrLinkRequest {
+                external_id: "github:issue:acme/api#42".into(),
+                external_key: "acme/api#42".into(),
+                pr_url: "https://github.com/acme/api/pull/77".into(),
+                pr_number: Some(77),
+                repo_slug: Some("api".into()),
+                run_id: Some("run-1".into()),
+                change_slug: Some("ch-1".into()),
+                config: serde_json::json!({}),
+            })
+            .await
+            .unwrap();
+        assert!(c1.commented);
+        assert!(!c1.already_linked);
+
+        // Second identical PR-link comment is idempotently deduplicated
+        let c2 = tracker
+            .comment_pr_link(&TrackerCommentPrLinkRequest {
+                external_id: "github:issue:acme/api#42".into(),
+                external_key: "acme/api#42".into(),
+                pr_url: "https://github.com/acme/api/pull/77".into(),
+                pr_number: Some(77),
+                repo_slug: Some("api".into()),
+                run_id: Some("run-1".into()),
+                change_slug: Some("ch-1".into()),
+                config: serde_json::json!({}),
+            })
+            .await
+            .unwrap();
+        assert!(!c2.commented);
+        assert!(c2.already_linked);
 
         let _ = fs::remove_dir_all(&tmp);
     }

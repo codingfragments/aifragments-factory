@@ -20,13 +20,264 @@ const FAILED_CONCLUSIONS = new Set([
 ]);
 const PENDING_STATES = new Set(['IN_PROGRESS', 'QUEUED', 'PENDING', 'EXPECTED', 'WAITING']);
 
-function runGh(args, cwd) {
+const GH_REPO_RE = /^[A-Za-z0-9._-]{1,100}\/[A-Za-z0-9._-]{1,100}$/;
+const GH_ISSUE_KEY_RE = /^([A-Za-z0-9._-]{1,100}\/[A-Za-z0-9._-]{1,100})#([1-9][0-9]*)$/;
+const GH_ISSUE_URL_RE =
+	/^https:\/\/[^/\s]+\/([A-Za-z0-9._-]{1,100}\/[A-Za-z0-9._-]{1,100})\/issues\/([1-9][0-9]*)$/;
+
+function runGh(args, cwd, stdinText) {
 	return execFileSync('gh', args, {
-		cwd,
+		cwd: cwd || undefined,
+		input: stdinText !== undefined ? stdinText : undefined,
 		encoding: 'utf8',
-		stdio: ['ignore', 'pipe', 'pipe'],
+		stdio: [stdinText !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
 		maxBuffer: 8 * 1024 * 1024
 	});
+}
+
+function validateSafeArg(value, field) {
+	if (typeof value !== 'string') {
+		throw new Error(`${field} must be a string`);
+	}
+	const trimmed = value.trim();
+	if (!trimmed || trimmed.length > 200) {
+		throw new Error(`${field} must be non-empty and <= 200 chars`);
+	}
+	if (trimmed.startsWith('-')) {
+		throw new Error(`${field} must not start with '-'`);
+	}
+	if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+		throw new Error(`${field} must not contain control characters`);
+	}
+	return trimmed;
+}
+
+function validateGhRepo(repo) {
+	const trimmed = validateSafeArg(repo, 'config.repo');
+	if (!GH_REPO_RE.test(trimmed) || trimmed.includes('..')) {
+		throw new Error(`invalid GitHub repository slug '${trimmed}' (expected owner/repo)`);
+	}
+	return trimmed;
+}
+
+function validateSafeHttpsUrl(rawUrl, field) {
+	if (typeof rawUrl !== 'string' || /[\x00-\x1f\x7f\s]/.test(rawUrl)) {
+		throw new Error(`${field} must be a valid https:// URL`);
+	}
+	let parsed;
+	try {
+		parsed = new URL(rawUrl);
+	} catch {
+		throw new Error(`${field} is not a valid URL`);
+	}
+	if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+		throw new Error(`${field} must be a credential-free https:// URL`);
+	}
+	return rawUrl;
+}
+
+function mapLabelsToPriority(labelNames) {
+	for (const raw of labelNames) {
+		const lower = String(raw || '').trim().toLowerCase();
+		if (lower === 'urgent' || lower === 'priority:urgent' || lower === 'p0') return 'urgent';
+		if (lower === 'high' || lower === 'priority:high' || lower === 'p1') return 'high';
+		if (lower === 'low' || lower === 'priority:low' || lower === 'p3') return 'low';
+	}
+	return 'normal';
+}
+
+function handleTrackerPollIssues(params) {
+	const cfg = (params && params.config && typeof params.config === 'object') ? params.config : {};
+	const repoSlug = cfg.repo ? validateGhRepo(cfg.repo) : null;
+	const repoPath = cfg.repo_path ? validateSafeArg(cfg.repo_path, 'config.repo_path') : null;
+	if (!repoSlug && !repoPath) {
+		throw new Error('tracker.poll_issues requires config.repo ("owner/repo") or config.repo_path');
+	}
+
+	const rawState = cfg.state ? validateSafeArg(cfg.state, 'config.state').toLowerCase() : 'open';
+	if (!['open', 'closed', 'all'].includes(rawState)) {
+		throw new Error(`invalid config.state '${rawState}' (expected open, closed, or all)`);
+	}
+
+	const rawLimit = Number.isFinite(params?.limit)
+		? Number(params.limit)
+		: Number.isFinite(cfg.limit)
+			? Number(cfg.limit)
+			: 50;
+	const limit = Math.max(1, Math.min(200, Math.trunc(rawLimit)));
+
+	let cursorLastUpdated = null;
+	if (typeof params?.cursor_json === 'string' && params.cursor_json.trim().length > 0) {
+		const parsedCursor = JSON.parse(params.cursor_json);
+		if (parsedCursor && typeof parsedCursor.last_updated_at === 'string') {
+			cursorLastUpdated = parsedCursor.last_updated_at;
+		}
+	}
+
+	const args = [
+		'issue',
+		'list',
+		'--state',
+		rawState,
+		'--limit',
+		String(limit),
+		'--json',
+		'number,id,title,body,url,labels,milestone,assignees,state,createdAt,updatedAt'
+	];
+	if (repoSlug) {
+		args.push('--repo', repoSlug);
+	}
+	if (Array.isArray(cfg.labels)) {
+		for (const lbl of cfg.labels) {
+			args.push('--label', validateSafeArg(lbl, 'config.labels[]'));
+		}
+	} else if (typeof cfg.label === 'string' && cfg.label.trim().length > 0) {
+		args.push('--label', validateSafeArg(cfg.label, 'config.label'));
+	}
+	if (typeof cfg.milestone === 'string' && cfg.milestone.trim().length > 0) {
+		args.push('--milestone', validateSafeArg(cfg.milestone, 'config.milestone'));
+	}
+	if (typeof cfg.assignee === 'string' && cfg.assignee.trim().length > 0) {
+		args.push('--assignee', validateSafeArg(cfg.assignee, 'config.assignee'));
+	}
+
+	const raw = runGh(args, repoPath);
+	const list = JSON.parse(raw);
+	if (!Array.isArray(list)) {
+		throw new Error('gh issue list returned non-array JSON');
+	}
+
+	const targetRepoSlugs = Array.isArray(cfg.target_repo_slugs)
+		? cfg.target_repo_slugs.map((s) => validateSafeArg(s, 'config.target_repo_slugs[]'))
+		: [];
+	const preferredWorkflowId =
+		typeof cfg.preferred_workflow_id === 'string' && cfg.preferred_workflow_id.trim().length > 0
+			? validateSafeArg(cfg.preferred_workflow_id, 'config.preferred_workflow_id')
+			: null;
+
+	let maxUpdatedAt = cursorLastUpdated;
+	const issues = [];
+	for (const item of list) {
+		const updatedAt = typeof item.updatedAt === 'string' ? item.updatedAt : null;
+		if (updatedAt && (!maxUpdatedAt || updatedAt > maxUpdatedAt)) {
+			maxUpdatedAt = updatedAt;
+		}
+		// Tie-safe incremental cutoff (`>=`) — SQLite deduplication prevents duplicates on equal timestamps!
+		if (cursorLastUpdated && updatedAt && updatedAt < cursorLastUpdated) {
+			continue;
+		}
+
+		const issueNumber = Number(item.number);
+		if (!Number.isInteger(issueNumber) || issueNumber <= 0) continue;
+
+		const urlStr = typeof item.url === 'string' ? item.url : null;
+		let resolvedRepo = repoSlug;
+		if (!resolvedRepo && urlStr) {
+			const m = urlStr.match(GH_ISSUE_URL_RE);
+			if (m) resolvedRepo = m[1];
+		}
+		if (!resolvedRepo) {
+			throw new Error(`unable to determine owner/repo for issue #${issueNumber}`);
+		}
+
+		const labels = Array.isArray(item.labels)
+			? item.labels
+					.map((l) => (typeof l === 'string' ? l : l?.name))
+					.filter((n) => typeof n === 'string' && n.trim().length > 0)
+			: [];
+		const assignees = Array.isArray(item.assignees)
+			? item.assignees
+					.map((a) => (typeof a === 'string' ? a : a?.login))
+					.filter((n) => typeof n === 'string' && n.trim().length > 0)
+			: [];
+
+		const externalKey = `${resolvedRepo}#${issueNumber}`;
+		issues.push({
+			external_id: `github:issue:${externalKey}`,
+			external_key: externalKey,
+			external_url: urlStr,
+			title: String(item.title || `Issue #${issueNumber}`).trim(),
+			description: String(item.body || '').trim(),
+			priority: mapLabelsToPriority(labels),
+			labels,
+			target_repo_slugs: targetRepoSlugs,
+			preferred_workflow_id: preferredWorkflowId,
+			metadata_json: {
+				number: issueNumber,
+				node_id: item.id || null,
+				repo: resolvedRepo,
+				state: item.state || null,
+				milestone: item.milestone?.title || null,
+				assignees,
+				created_at: item.createdAt || null,
+				updated_at: updatedAt
+			}
+		});
+	}
+
+	const nextCursor = maxUpdatedAt ? JSON.stringify({ last_updated_at: maxUpdatedAt }) : '{}';
+	return {
+		issues,
+		next_cursor_json: nextCursor
+	};
+}
+
+function handleTrackerCommentPrLink(params) {
+	const cfg = (params && params.config && typeof params.config === 'object') ? params.config : {};
+	const repoPath = cfg.repo_path ? validateSafeArg(cfg.repo_path, 'config.repo_path') : null;
+	const prUrl = validateSafeHttpsUrl(params?.pr_url, 'pr_url');
+
+	const extKey = typeof params?.external_key === 'string' ? params.external_key.trim() : '';
+	const match = extKey.match(GH_ISSUE_KEY_RE);
+	if (!match) {
+		throw new Error(
+			`tracker.comment_pr_link requires external_key in 'owner/repo#N' format (got '${extKey}')`
+		);
+	}
+	const repoSlug = validateGhRepo(match[1]);
+	const issueNumber = match[2];
+
+	const marker = `<!-- aifragments-factory:pr-link:${prUrl} -->`;
+	const viewArgs = ['issue', 'view', issueNumber, '--repo', repoSlug, '--json', 'comments'];
+	const viewRaw = runGh(viewArgs, repoPath);
+	const view = JSON.parse(viewRaw);
+	const existingComments = Array.isArray(view.comments) ? view.comments : [];
+	for (const c of existingComments) {
+		if (typeof c?.body === 'string' && c.body.includes(marker)) {
+			return {
+				commented: false,
+				already_linked: true,
+				comment_url: typeof c.url === 'string' ? c.url : null
+			};
+		}
+	}
+
+	const prLabel = params?.pr_number ? `PR #${Number(params.pr_number)}` : 'Pull Request';
+	const contextParts = [];
+	if (params?.repo_slug) contextParts.push(`repo \`${validateSafeArg(params.repo_slug, 'repo_slug')}\``);
+	if (params?.change_slug) {
+		contextParts.push(`change \`${validateSafeArg(params.change_slug, 'change_slug')}\``);
+	}
+	if (params?.run_id) contextParts.push(`run \`${validateSafeArg(params.run_id, 'run_id')}\``);
+	const suffix = contextParts.length > 0 ? ` (${contextParts.join(' · ')})` : '';
+	const body = `Linked ${prLabel} from **aifragments-factory**: ${prUrl}${suffix}\n\n${marker}\n`;
+
+	const commentArgs = [
+		'issue',
+		'comment',
+		issueNumber,
+		'--repo',
+		repoSlug,
+		'--body-file',
+		'-'
+	];
+	const out = runGh(commentArgs, repoPath, body).trim();
+	const commentUrl = out.startsWith('https://') ? out.split(/\s+/)[0] : null;
+	return {
+		commented: true,
+		already_linked: false,
+		comment_url: commentUrl
+	};
 }
 
 function fetchInlineReviewComments(prNumber, cwd) {
@@ -281,7 +532,10 @@ function main() {
 		if (req.method === 'pr.poll') result = handlePoll(req.params);
 		else if (req.method === 'pr.retarget_base') result = handleRetargetBase(req.params);
 		else if (req.method === 'pr.merge') result = handleMerge(req.params);
-		else {
+		else if (req.method === 'tracker.poll_issues') result = handleTrackerPollIssues(req.params);
+		else if (req.method === 'tracker.comment_pr_link') {
+			result = handleTrackerCommentPrLink(req.params);
+		} else {
 			process.stdout.write(
 				JSON.stringify({
 					jsonrpc: '2.0',
