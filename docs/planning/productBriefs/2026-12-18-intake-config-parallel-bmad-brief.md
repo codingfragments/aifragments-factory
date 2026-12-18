@@ -42,13 +42,13 @@ The operator requested a comprehensive briefing covering:
   - "Agent Harness" is the runtime **`HarnessAdapter`** seam (`pi.dev`, `generic-pty`, future Claude Code/Codex), not a persisted DB config table.
 
 ### Section 4 — Configuration Hierarchies, Scopes & Precedence
-Six explicit override chains govern Factory:
-1. **Daemon & Runtime Infra:** Defaults (`~/.aifragments-factory/`) → Env vars (`FACTORY_URL`, `FACTORY_PR_PLUGIN_*`) → CLI flags (`--bind`, `--db`, `--work-root`, `--pr-plugin`).
-2. **Workflow Resolution:** Built-in catalog → Central Git Repo (`<factory_root>/workflows/*.yaml`) → Repo override (`<repo>/.factory/workflows/*.yaml`, only if `trust_project_workflows: true`) → Explicit per-Run YAML → Immutable `Run.workflow_yaml` pin.
-3. **Delivery & Parallelism:** `WorkflowSpecV2.delivery` + `change_loop.execution` → `plan.yaml#delivery_override` → Per-Change `branch_strategy` & `depends_on`.
-4. **3-Layer Opt-In MCP Security Allowlist:** `Global Factory → Project → Persona` (`resolve_mcp_allowlist`; empty → `--no-mcp`; personal `~/.pi/agent/mcp.json` is never inherited; secrets strictly via `env_passthrough` var names).
-5. **Stage Execution Bundle & Trust:** `Project` (`trust_project_pi`, `strict_arch_blocking`) + `Stage` + `Persona` (`models` failover, `stage_budget_cap_usd`, `skills`, `extensions`, `mcp_allowlist`) → content-addressed Execution Bundle.
-6. **6-Dimension Orthogonal Memory & 3-Tier Governance:** Domain (`Global`, `Project`, `Repository` [Factory Repo + `in_repo_memory_paths`]) × Craft (`WorkflowType`, `Persona`) × Working (`Task`: `initiative` & `change`), governed by `strict_pr` / `approval_gate` / `auto_with_awareness`.
+Six explicit override chains govern Factory (distinguishing live `v0.1.0` behavior from RFC-004 target contracts):
+1. **Daemon & Runtime Infra *(Live)*:** Defaults (`~/.aifragments-factory/`) → Env vars (`FACTORY_URL`, `FACTORY_PR_PLUGIN_*`) → CLI flags (`--bind`, `--db`, `--work-root`, `--pr-plugin`).
+2. **Workflow Resolution *(Partial in `v0.1.0`)*:** Built-in catalog + explicit per-Run YAML + immutable `Run.workflow_yaml` pin are **live**; Central Git Repo (`<factory_root>/workflows/*.yaml`) and opt-in repo override (`<repo>/.factory/workflows/*.yaml` when `trust_project_workflows: true`) are RFC-004 target contracts pending loader wiring.
+3. **Delivery & Parallelism *(Partial in `v0.1.0`)*:** Workflow-level `WorkflowSpecV2.delivery` + `change_loop.execution` are **live**; `plan.yaml#delivery_override` is parsed in `plan_v2.rs` and applied on replan supersession, with initial `change_loop` activation propagation tracked for M2a.
+4. **3-Layer Opt-In MCP Security Allowlist *(Partial in `v0.1.0`)*:** `Global Factory → Project → Persona` (`resolve_mcp_allowlist` in `factory-domain`; empty → `--no-mcp`; personal `~/.pi/agent/mcp.json` is never inherited; secrets strictly via `env_passthrough` var names). Live `v0.1.0` launches enforce the Persona layer; Global & Project MCP storage/UI are target contracts.
+5. **Stage Execution Bundle & Trust *(Live)*:** `Project` (`trust_project_pi`, `strict_arch_blocking`) + `Stage` + `Persona` (`models` failover, `stage_budget_cap_usd`, `skills`, `extensions`, `mcp_allowlist`) → content-addressed Execution Bundle *(live v2 check-runner hook is a tracked follow-up)*.
+6. **6-Dimension Orthogonal Memory & 3-Tier Governance *(Partial in `v0.1.0`)*:** Domain (`Global`, `Project`, `Repository` [Factory Repo + `in_repo_memory_paths`]) × Craft (`WorkflowType`, `Persona`) × Working (`Task`: `initiative` & `change`), governed by `strict_pr` / `approval_gate` / `auto_with_awareness`. FTS5, `task_memory_entries`, and Awareness Feed are **live**; `compile_memory_slice_v2` live bundle wiring is a tracked follow-up.
 
 ### Section 5 & Section 6 — Hypothetical BMAD Walkthrough & Parallel Implementation Artifacts
 - Walkthrough requirement: **`LIN-412: Add Webhook Retry & Dead-Letter Queue`** across `atlas-commerce` (`api`, `worker`, `web`).

@@ -20,10 +20,10 @@ As we prepare for M2 multi-node fleets, external tracker intake, and BMAD-scale 
 
 ### Non-Negotiable Invariants Preserved
 - **Vendor-Neutral Core:** Zero GitHub, Linear, Jira, or vendor SDK code inside `crates/factory-*`. All external issue trackers run as out-of-process JSON-RPC 2.0 stdio plugins (`crates/factory-plugins`).
-- **Zero-Inbound Worker Networking:** Remote workers and external tracker pollers never require exposing inbound coordinator ports.
+- **Zero-Inbound Worker Networking:** Remote workers and external tracker pollers never initiate inbound connections to the coordinator. Coordinator-local MCP (`factory mcp`) serves **only** local clients on the coordinator host; any future remote-worker agent intake flows strictly through the existing outbound-polled worker event/mailbox channel (`events.jsonl`).
 - **Strict Acyclic Crate Graph:** All new structs/enums live in pure `factory-domain` (zero I/O, `ts-rs` single source of truth).
 - **Human Agency Always Wins:** Agents calling the Factory MCP server or external pollers can **enqueue** `Queued` Requirements — they **never** auto-start Runs, auto-approve gates, or spend LLM tokens without explicit human progression (or a future opt-in project policy).
-- **Security Hygiene:** No secrets in CLI argv, Execution Bundles, or SQLite exports (`env_passthrough` names only); `--no-mcp` and `--no-approve` remain strict defaults.
+- **Security Hygiene:** No secrets in CLI argv (including credential-bearing Git URLs), Execution Bundles, or sanitized sharing exports (`env_passthrough` names only); `--no-mcp` and `--no-approve` remain strict defaults.
 
 ---
 
@@ -53,9 +53,11 @@ flowchart LR
   - Accepts optional overrides (`target_repo_ids`, `workflow_id` / `workflow_yaml`, `delivery_override`, `skip_enqueue: bool`).
   - Transitions `Requirement.status` from `Queued` → `Active` and creates the pinned `Run`.
   - Existing `POST /api/requirements/start` remains supported as a single-step shorthand for interactive "Create & Start" flows.
-- **Lazy Outer Worktree & Editable `enqueue`:**
-  - When a `Run` starts at a `kind: human` first stage (such as `feature-sdlc-v2`'s `enqueue`), outer git worktree creation is **deferred until leaving `enqueue`** (first `harness` stage launch), avoiding idle worktrees for parked runs.
-  - `HumanStageDecision` on `enqueue` optionally supports updating `target_repo_ids` and `delivery_override` before transitioning `start` → `discover`.
+- **Lazy Outer Worktree & Editable `enqueue` (Durable Workspace Contract):**
+  - Existing contracts require `Run.workspace: RequirementWorkspace` to be a valid, non-empty workspace (`runs.workspace_json TEXT NOT NULL`, validated on read by `RequirementWorkspace::new`).
+  - Following the proven lazy Change worktree pattern (`crates/factory-engine/src/orchestrator.rs`), a `Run` parked at an initial `kind: human` stage (`enqueue`) persists a **valid planned `RequirementWorkspace` descriptor** alongside an explicit durable column `runs.workspace_materialized INTEGER NOT NULL DEFAULT 1` (set to `0` while parked at `enqueue` before any harness launches).
+  - Resolving `enqueue` with updated `target_repo_ids` or `delivery_override` deterministically regenerates the planned `RequirementWorkspace` before transitioning `start` → `discover`.
+  - Outer git worktrees are materialized idempotently upon leaving `enqueue` (setting `workspace_materialized = 1` atomically on success). Cancellation, restart, or teardown checks `workspace_materialized` so nonexistent worktrees are never torn down or pruned.
 
 ### 2.2 `Requirement` Domain & SQLite Schema Additions
 
@@ -116,13 +118,17 @@ Re-importing or re-polling the same `(project_id, source_plugin, external_id)` p
 
 **Integration Access Control:**
 - Loopback (`127.0.0.1` / `::1`) remains frictionless for local CLI/Web/TUI by default.
-- For external automation bridges or non-loopback integrations, `factory token create --scope intake:write,read` issues scoped bearer tokens (stored hashed in SQLite; never stored in plaintext config or exported). An `intake:write` token can **only** create/update `Queued` Requirements — it **cannot** start Runs, resolve gates, steer agents, or mutate Personas.
+- For external automation bridges or non-loopback integrations, `factory token create --scope intake:write,read` issues scoped bearer tokens whose Argon2/SHA-256 hashes are stored in a **separate local-only credential store (`~/.aifragments-factory/auth.db`, mode `0600`)** rather than `state.db` — ensuring even full `state.db` snapshots never carry auth material. An `intake:write` token can **only** create/update `Queued` Requirements — it **cannot** start Runs, resolve gates, steer agents, or mutate Personas.
 
 ### 2.4 Factory Intake MCP Server (`factory mcp`)
 
-To let external coding agents (a developer's interactive Pi, Claude Code, or Codex session — or a Factory `discover`/`test_review` agent filing follow-up debt) enqueue work cleanly without ad-hoc HTTP curls:
+To let **coordinator-local** external coding agents (a developer's interactive Pi, Claude Code, or Codex session running on the coordinator host) enqueue work cleanly without ad-hoc HTTP curls:
 
-- **Subcommand:** `factory mcp` runs a lightweight **MCP server over stdio** (speaking to the local `factoryd` coordinator via `FACTORY_URL` / `--url`).
+- **Subcommand & Topology Scope (Zero-Inbound Safe):**
+  - `factory mcp` runs a lightweight **MCP server over stdio** talking to the local `factoryd` coordinator via loopback `FACTORY_URL` / `--url`.
+  - **Strict Coordinator-Local Scope (v1):** `factory mcp` is strictly for clients running alongside the coordinator. Factory-managed worker agents running on remote SSH nodes **MUST NOT** call `factory mcp` against a remote coordinator URL (which would violate the zero-inbound worker invariant).
+  - **Worker-Initiated Follow-Up Intake (Deferred / Mailbox Path):** When Factory-managed `discover` or `test_review` agents need to file follow-up Requirements from remote SSH nodes, they will emit a structured `RequirementProposed` event into the existing worker mailbox (`events.jsonl` via `factory-bridge.ts`), collected outbound by the coordinator watcher — never via an inbound worker HTTP/MCP call.
+  - Any MCP attachment to a Factory Persona always obeys the explicit 3-layer opt-in MCP allowlist (`Global -> Project -> Persona`).
 - **Initial Tool Surface (Strictly Safe, Zero Auto-Spend):**
   1. `factory_list_projects` — list Projects, Repositories (`slug`, `arch_role`), and available Workflow IDs.
   2. `factory_list_requirements` — inspect `Queued` / `Active` Requirements for duplicate checking before filing.
@@ -130,15 +136,15 @@ To let external coding agents (a developer's interactive Pi, Claude Code, or Cod
   4. `factory_get_run_status` *(read-only)* — summarize a Run's current stage, Plans, Changes, and pending gates.
 - **Safety Boundary:** `factory mcp` intentionally omits `start_run`, `resolve_gate`, `steer_stage`, and `delete_persona` in v1 so an autonomous agent can **queue follow-up tickets** for human review without escalating privileges or bypassing budget/human-agency gates.
 
-### 2.5 Phased External Import Rollout
+### 2.5 External Import Rollout Sequence
 
-1. **Phase 1 — Generic Import API, CLI & Factory MCP *(First)*:**
+1. **Import Step 1 — Generic Import API, CLI & Coordinator-Local Factory MCP *(First)*:**
    - Endpoints above + `factory req add`, `factory req list`, `factory req import <file.json|->`, `factory req start <id>` + `factory mcp`.
-   - Immediately unblocks custom scripts, Linear/GitHub webhooks via local relays, and agent-filed follow-ups.
-2. **Phase 2 — GitHub Issues Tracker Support *(Second)*:**
+   - Immediately unblocks custom scripts, Linear/GitHub webhooks via local relays, and local agent-filed follow-ups.
+2. **Import Step 2 — GitHub Issues Tracker Support *(Second)*:**
    - Extend `plugins/factory-plugin-github/factory-plugin-github.mjs` (reusing existing `gh` auth & JSON-RPC stdio host) with `tracker.poll_issues` (filter by repo, label such as `factory-intake`, milestone, or assignee) and optional `tracker.comment_pr_link`.
-3. **Phase 3 — Linear Tracker Plugin *(Third)*:**
-   - New external plugin `plugins/factory-plugin-linear/` implementing the exact same vendor-neutral `tracker.poll_issues` / `tracker.sync_status` JSON-RPC 2.0 contract (filtering by team/state/label, authenticating strictly via worker/coordinator env var `LINEAR_API_KEY`, mapping Linear issue identifier `LIN-412` → `external_key`).
+3. **Import Step 3 — Linear Tracker Plugin *(Third)*:**
+   - New external plugin `plugins/factory-plugin-linear/` implementing the exact same vendor-neutral `tracker.poll_issues` / `tracker.sync_status` JSON-RPC 2.0 contract (filtering by team/state/label, authenticating strictly via coordinator env var `LINEAR_API_KEY`, mapping Linear issue identifier `LIN-412` → `external_key`).
 
 ---
 
@@ -181,20 +187,30 @@ pub struct Repository {
 - Table `node_project_roots(node_id, project_id, root_path)` — maps a specific Project to a custom root directory on a specific Node (e.g., `atlas-commerce` → `/srv/atlas` on `devbox-1`).
 - Table `node_repo_overrides(node_id, repo_id, repo_path)` — rare escape hatch for one idiosyncratic repository checkout on a specific Node.
 
-### 3.3 Deterministic 5-Tier Resolution Order on Target `Node`
+### 3.3 Unified Node-Aware Repository Resolution (`NodeRepoResolver`) & Mirror Refresh Policy
 
-When `WorktreeManager` prepares a Requirement or Change workspace on `target_node`, it resolves the source Git repository path in strict precedence order:
+Rather than scoping resolution only to `WorktreeManager::prepare_workspace`, `factory-engine` introduces a single **`NodeRepoResolver`** contract used uniformly across **every** Git and PR lifecycle operation that currently reads `Repository.local_path`:
+- Worktree materialization (`WorktreeManager::prepare_workspace` / Change worktree creation)
+- Worktree teardown & pruning (`WorktreeManager::cleanup_workspace`)
+- Stacked-parent head revision resolution (`orchestrator.rs` stacked base lookup)
+- Merge eligibility & external PR sensor polling (`orchestrator.rs`, `sensor.rs`, and plugin execution context — where coordinator-side PR plugins receive canonical `git_url` / `repo_slug` or coordinator-resolved checkout path rather than assuming a worker's `local_path`)
+
+On any `target_node`, `NodeRepoResolver::resolve(node, project, repo)` resolves a `ResolvedNodeRepo { git_dir, base_ref, is_managed_mirror }` in strict 5-tier precedence order:
 
 1. **Per-`(Node, Repository)` Override:** `node_repo_overrides[(node_id, repo_id)]`, if configured.
 2. **Per-`(Node, Project)` Root + Relative Path:** `<node_project_roots[(node_id, project_id)]>/<repo.rel_path>` (when both are set).
 3. **Node Default Projects Root + Project Slug + Relative Path:** `<node.projects_root>/<project.slug>/<repo.rel_path>` (defaulting `rel_path` to `repo.slug` if `projects_root` is set and `rel_path` is omitted).
-4. **Managed Bare Mirror Clone from `repo.git_url`:** `<node.work_root>/mirrors/<project.slug>/<repo.slug>.git`. On first use on a remote node, the coordinator runs `git clone --bare <git_url>` (or `git fetch --prune` if already present) over `NodeTransport::exec`, then creates isolated worktrees cleanly from the mirror — **requiring zero manual repository checkouts on remote nodes**.
+4. **Managed Bare Mirror Clone from `repo.git_url`:** `<node.work_root>/mirrors/<project.slug>/<repo.slug>.git`.
+   - **Initialization:** `git clone --bare --no-tags <git_url> <mirror_dir>` followed by `git -C <mirror_dir> config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'`.
+   - **Explicit Ref-Update Policy:** Before creating or restacking any worktree, run `git -C <mirror_dir> fetch --prune origin '+refs/heads/*:refs/remotes/origin/*'`. This refreshes remote-tracking refs (`refs/remotes/origin/<default_branch>`) cleanly without clobbering any Factory-owned `refs/heads/factory/*` working branches checked out in active worktrees.
+   - **Base-Ref Selection:** Worktrees branch strictly from `refs/remotes/origin/<repo.default_branch>` (never a stale local `refs/heads/<default_branch>` ref).
 5. **Legacy Single-Node Fallback:** `repo.local_path` (used **only** when `target_node.transport_kind == TransportKind::Local`, returning a clear `RepositoryPathUnresolvedOnNode` error on remote nodes rather than running `git -C /Users/...` on Linux!).
 
 ### 3.4 Safety & Validation Rules
-- `rel_path` MUST be relative (no leading `/`, no Windows drive prefix, no `..` components, no NUL/control bytes) — validated in `factory-domain` alongside existing `RequirementWorkspace` traversal checks.
-- If a resolved local checkout exists on a node **and** `git_url` is set, `factory doctor` / node health check verifies `git remote get-url origin` matches (advisory warning on mismatch).
-- `factory project add` automatically infers `git_url` (from `origin`) and `rel_path` (when repos share a common project root directory), keeping single-node onboarding effortless.
+- **Path Traversal Guard:** `rel_path` MUST be relative (no leading `/`, no Windows drive prefix, no `..` components, no NUL/control bytes) — validated in `factory-domain` alongside existing `RequirementWorkspace` traversal checks.
+- **Credential-Free `git_url` Enforcement:** `Repository.git_url` MUST NOT contain embedded credentials (rejecting `https://user:pass@…`, `http://token@…`, or non-standard userinfo with passwords in `factory-domain` validation, `factory project add` auto-inference, API writes, bundle imports, and before `git` argv invocation). Worker authentication uses node-local SSH keys/agents or Git credential helpers exclusively — preserving the no-secrets-in-argv and secret-free export invariants.
+- **Remote Consistency Check:** If a resolved local checkout exists on a node **and** `git_url` is set, `factory doctor` / node health check compares normalized credential-free `origin` URLs and surfaces an advisory warning on mismatch.
+- **Zero-Friction Local Onboarding:** `factory project add` automatically infers credential-free `git_url` (stripping/rejecting embedded credentials with a clear warning) and `rel_path` when repos share a common project root directory.
 
 ---
 
@@ -236,6 +252,9 @@ factory import ./atlas-share.json --mode merge
 ```
 
 ### 4.3 Export Bundle Contract & Safety Rules
+- **Clear Split: Private Disaster-Recovery Snapshot vs. Sanitized Sharing Bundle:**
+  - **`--format sqlite` (Private Local Backup):** Uses SQLite's online backup API (`rusqlite::backup::Backup`) to snapshot `state.db` safely while `factoryd` is running. Because it contains full unredacted local paths and operational history, it is classified as a **private local backup** (though scoped bearer-token hashes live separately in `auth.db` and are never copied into `state.db`).
+  - **`--format bundle` (Sanitized Portable Bundle):** Deterministic, schema-versioned JSON/YAML export designed for cross-machine migration and teammate sharing — strictly **secret-free** (no auth tokens, no credential-bearing `git_url`s, MCP `env_passthrough` names only).
 - **Envelope Format (`schema_version: 1`):**
   ```json
   {
@@ -250,20 +269,26 @@ factory import ./atlas-share.json --mode merge
     "data": {
       "projects": [],
       "repositories": [],
+      "nodes": [],
       "personas": [],
       "mcp_allowlists": [],
       "requirements": []
     }
   }
   ```
-- **Referential Integrity on Partial Exports:** Exporting `runs` automatically includes the referenced `projects`, `repositories`, `requirements`, `plans`, `changes`, `change_repo_prs`, `stage_attempts`, `gates`, and `task_memory_entries` (or fails fast with a clear dependency message unless `--with-deps` is active — default `true`).
-- **Secret-Free Guarantee:** Exports **never** include bearer token hashes, API keys, or resolved environment variable values — MCP entries contain `env_passthrough` variable names only.
-- **Path Redaction (`--redact-paths`):** Replaces machine-specific `Repository.local_path`, `Project.memory_root` (preserving remote URL if Git-backed), and `Node.work_root` / `ssh_host` while preserving portable `rel_path` and `git_url`.
+- **Complete Referential Integrity on Partial Exports (`--with-deps`, default `true`):**
+  - Exporting `runs` automatically includes the full foreign-key closure: referenced `projects`, `repositories`, **`nodes`** (required by `stage_attempts.node_id` FK), `personas`, `requirements`, `plans`, `changes`, `change_repo_prs`, `stage_attempts`, `artifacts`, `gates`, and `task_memory_entries`.
+  - On import, referenced `nodes` can either be imported as stub `Offline` historical nodes or deterministically remapped via `--remap-node <old>=<new>`.
+- **Historical Run Semantics on Import:** Imported `runs` (and their `stage_attempts`/`gates`) are ingested as **read-only archived history** (active/running attempts are normalized to `Aborted`/archived audit state on import; `factoryd` never attempts to re-attach dead remote Rex panes or resume imported mid-flight worktrees).
+- **Comprehensive Path Redaction (`--redact-paths`):** Redacts **all** machine-local filesystem paths:
+  - `Repository.local_path` (preserving portable `rel_path` + credential-free `git_url`)
+  - `Project.memory_root` (preserving remote URL if Git-backed)
+  - `Node.work_root`, `Node.projects_root`, `Node.ssh_host`, plus `node_project_roots.root_path` and `node_repo_overrides.repo_path`
+  - Nested workspace paths inside `Run.workspace` and `Change.workspace` (`root`, `active_cwd`, `repos[].path`) when `--include-runs` is combined with `--redact-paths`.
 - **Import Modes:**
   - `--mode merge` *(default)*: Upserts matching records by stable slug/ID, reporting conflicts cleanly before mutating (`--dry-run` prints exact add/update/skip counts).
   - `--mode skip-existing`: Imports only missing entities (safest for teammate sharing).
   - `--mode replace-project`: Replaces a single target project's config transactionally.
-- **Consistent Online SQLite Snapshot (`--format sqlite`):** Uses SQLite's native backup API (`rusqlite::backup::Backup`) so live WAL checkpoints are safe even while `factoryd` is running.
 
 ---
 
@@ -284,11 +309,11 @@ stages:
     max_concurrent_changes: 3       # optional; None = unbounded (or Node default)
     concurrency_policy: warn        # warn (default) | block_on_overlap
 ```
-- Optional per-Plan override in `plan.yaml#delivery_override.max_concurrent_changes` (capped by `min(workflow_cap, plan_override, node_cap)` so a Plan can tighten concurrency but never exceed an operator's hardware `Node.max_concurrent_stages` safety cap!).
-- **Deterministic Selection in `select_ready_changes`:**
-  1. Count currently active Changes (`Running | WaitingForHuman | PausedForTakeover | NeedsIntervention`). Note: Changes parked in `WaitingForExternal` (0-token `pr_review_wait`) do **not** consume an active harness slot by default (configurable via `count_external_waits_toward_cap: false`), keeping review throughput high while bounding active LLM/CPU sessions!
-  2. Compute `available_slots = cap.saturating_sub(active_count)`.
-  3. Order ready `Queued` Changes deterministically by `plan.yaml` declaration order (`order_changes_by_plan`) and take at most `available_slots`.
+- **Two-Layer Concurrency Enforcement (Per-Plan Policy + Atomic Node-Wide Admission):**
+  1. **Per-Plan Policy (`select_ready_changes`):** Bounds concurrent active Changes within a single Plan using `min(workflow.max_concurrent_changes, plan_override.max_concurrent_changes)`. Orders ready `Queued` Changes deterministically by `plan.yaml` declaration order (`order_changes_by_plan`). Changes parked in `WaitingForExternal` (0-token `pr_review_wait`) do **not** consume an active Change slot by default (configurable via `count_external_waits_toward_cap: false`).
+  2. **Atomic Node-Wide Harness Admission Controller (`NodeAdmissionController` in `factory-engine`):** Because `select_ready_changes` operates on one Plan at a time — and because resumed external waits (`pr_review_wait` → `implement`), retries, `conflict_resolve`, and recovery launches can all start harness stages outside initial Change fan-out — **every** `kind: harness` launch acquires an atomic node-level slot checked against `Node.max_concurrent_stages` across **all active Runs on that Node** (inside a single coordinator store transaction / lock):
+     - If the node is at capacity, the `StageAttempt` stays durably `Queued` (never dropped!) and is automatically dispatched in FIFO/priority order as soon as an active harness attempt settles or enters `WaitingForExternal` / `WaitingForHuman`.
+     - Existing **Human Takeover Lease (`PausedForTakeover`) vetoes** take strict precedence: queued launches for a Run/Change under takeover remain frozen until explicit handback.
 
 ### 5.2 Planning-Phase Concurrency & Hidden-Dependency Detection
 
@@ -335,7 +360,9 @@ Before opening `plan_signoff` (and whenever an operator edits `plan.yaml` inside
 2. **Detect 4 Classes of Concurrency Limiters on Concurrent Pairs `(A, B)`:**
    - **`SameRepoPathOverlap` (High Risk):** `A` and `B` target the same repository and have intersecting `touched_paths` globs/prefixes (or both touch high-contention hotspot patterns such as `migrations/**`, `Cargo.lock`, `pnpm-lock.yaml`, `schema.*`, `generated/**`).
    - **`SharedResourceContention` (Medium/High Risk):** `A` and `B` declare the same `shared_resources` token (e.g., `db:migrations`, `fixture:postgres-port`).
-   - **`UndeclaredTopologyDependency` (Medium Risk):** `A` targets repo `R1` and `B` targets repo `R2`, `projects/<slug>/topology.yaml` declares a producer/consumer contract edge `R1 -> R2`, yet `B` does not depend on `A` (and `A` touches exported contract paths).
+   - **`UndeclaredTopologyDependency` (Warning / Advisory):** `A` targets repo `R1` and `B` targets repo `R2`, `projects/<slug>/topology.yaml` declares `R2.depends_on` includes `R1`, yet `B` does not depend on `A`.
+     - Backwards-compatible topology extension: `TopologyRepoEntry` (`crates/factory-memory/src/topology.rs`) adds optional `exported_paths: Vec<String>` (default empty).
+     - When `R1.exported_paths` is declared and intersects `A.touched_paths`, emit a `Warning` (`UndeclaredTopologyDependency`). When `R1.exported_paths` is omitted (or `A.touched_paths` is empty), emit an `Advisory` prompting human review rather than silently assuming disjointness.
    - **`SameRepoHotspotWithoutPaths` (Advisory):** `A` and `B` target the same repository concurrently under `dependency_dag` with empty `touched_paths` (prompting the Architect or human reviewer to verify they are truly disjoint or serialize them).
 3. **Emit `PlanConcurrencyReport`:**
    ```rust
@@ -344,7 +371,7 @@ Before opening `plan_signoff` (and whenever an operator edits `plan.yaml` inside
        pub kind: ConcurrencyFindingKind,
        pub change_ids: Vec<String>,
        pub detail: String,
-       pub suggested_action: String, // e.g. "Add `depends_on: [ch-03-dlq-api]` or switch to `stacked`"
+       pub suggested_action: String, // e.g. "Add `depends_on: [ch-03-dlq-api]` (and optionally use `stacked` delivery for same-repo review overlap)"
    }
 
    pub struct PlanConcurrencyReport {
@@ -365,9 +392,9 @@ Before opening `plan_signoff` (and whenever an operator edits `plan.yaml` inside
 
 | Phase | Scope | Acceptance Criteria |
 |---|---|---|
-| **Phase 1 (M2a): Intake Backlog, API, CLI & MCP** | `ExternalRequirementRef`, `RequirementPriority`, `labels`, `POST/GET/PATCH /api/requirements`, `POST /api/requirements/{id}/start`, `POST /api/requirements/import`, `POST /api/feedback/{id}/promote`, `factory req ...`, `factory mcp` (stdio), lazy outer worktree on `enqueue` | External agent calls `factory_enqueue_requirement` over MCP → item appears in `Queued` backlog with 0 worktrees/0 tokens; duplicate `external_id` is idempotent; human starts Run from Web/TUI/CLI |
-| **Phase 2 (M2a): Multi-Node Repo Paths & SQLite Portability** | `Repository.git_url` + `rel_path`, `Node.projects_root` + `node_project_roots` / `node_repo_overrides`, 5-tier resolver in `WorktreeManager`, `factory export` (`bundle` + `sqlite`, `--project`, `--entities`, `--redact-paths`) & `factory import` (`--dry-run`, `--mode`) | Same Project runs on macOS local node + Linux SSH node via `rel_path` and bare `git_url` mirror; partial project export imports cleanly onto a fresh SQLite DB with zero leaked paths or secrets |
-| **Phase 3 (M2a): BMAD Concurrency Controls** | `max_concurrent_changes`, `Node.max_concurrent_stages`, `touched_paths` + `shared_resources`, `analyze_plan_concurrency` (`PlanConcurrencyReport`), live `plan.yaml#delivery_override` propagation, Web/TUI `plan_signoff` concurrency panel | 6-Change DAG with `max_concurrent_changes: 2` runs max 2 active harness Changes at once; overlapping migration paths trigger `SameRepoPathOverlap` finding in `plan_signoff` |
+| **Phase 1 (M2a): Intake Backlog, API, CLI & Local MCP** | `ExternalRequirementRef`, `RequirementPriority`, `labels`, `POST/GET/PATCH /api/requirements`, `POST /api/requirements/{id}/start`, `POST /api/requirements/import`, `POST /api/feedback/{id}/promote`, `auth.db` scoped tokens, `factory req ...`, coordinator-local `factory mcp` (stdio), lazy outer worktree (`workspace_materialized`) on `enqueue` | Local agent calls `factory_enqueue_requirement` over MCP → item appears in `Queued` backlog with 0 worktrees/0 tokens; duplicate `external_id` is idempotent; `enqueue` edits regenerate planned workspace and cancel safely without tearing down unmaterialized worktrees; human starts Run from Web/TUI/CLI |
+| **Phase 2 (M2a): Multi-Node Repo Paths & SQLite Portability** | `Repository.git_url` (credential-free validated) + `rel_path`, `Node.projects_root` + `node_project_roots` / `node_repo_overrides`, unified `NodeRepoResolver` across worktrees/stacking/sensors/teardown + explicit mirror fetch refspec, `factory export` (`bundle` + private `sqlite`, `--project`, `--entities`, `--redact-paths`) & `factory import` (`--dry-run`, `--mode`, `--remap-node`) | Same Project runs on macOS local node + Linux SSH node via `rel_path` and bare `git_url` mirror; advancing upstream `main` between two workspace creations refreshes `origin/main` cleanly; credential-bearing `git_url` is rejected; token-bearing coordinator exports zero auth material; fresh-DB import of partial project + historical Runs with harness attempts succeeds with all paths redacted and Runs inert |
+| **Phase 3 (M2a): BMAD Concurrency Controls** | `max_concurrent_changes`, `Node.max_concurrent_stages` + atomic `NodeAdmissionController`, `touched_paths` + `shared_resources`, `TopologyRepoEntry.exported_paths`, `analyze_plan_concurrency` (`PlanConcurrencyReport`), live `plan.yaml#delivery_override` propagation, Web/TUI `plan_signoff` concurrency panel | Multi-Run test + resumed `pr_review_wait` test both stay strictly within `Node.max_concurrent_stages` and respect `PausedForTakeover` veto; 6-Change DAG with `max_concurrent_changes: 2` bounds active harness Changes; overlapping migration paths trigger `SameRepoPathOverlap` finding in `plan_signoff` |
 | **Phase 4 (M2b): GitHub Issues Tracker** | Extend `plugins/factory-plugin-github/` with `tracker.poll_issues` + optional PR-link sync | Labeled GitHub Issues poll into `Queued` backlog idempotently with `org/repo#N` badge |
 | **Phase 5 (M2b/M3): Linear Tracker Plugin** | New `plugins/factory-plugin-linear/` JSON-RPC 2.0 poller | Filtered Linear issues poll into `Queued` backlog with `LIN-NNN` badge and zero vendor code in `crates/factory-*` |
 
