@@ -26,6 +26,16 @@ pub struct EventLifecycleTransition {
     pub updated_at_ms: i64,
 }
 
+/// Atomic outcome of `FactoryStore::try_admit_harness_attempt_atomic` (RFC-006 §5.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HarnessAdmissionOutcome {
+    Admitted,
+    DeferredForTakeover,
+    ParkedNodeCap { active: usize, cap: usize },
+    ParkedPlanCap { active: usize, cap: usize },
+    AlreadyNotQueued,
+}
+
 /// Result of attempting to delete a persona atomically.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PersonaDeleteOutcome {
@@ -70,6 +80,11 @@ const MIGRATIONS: &[MigrationSpec] = &[
     MigrationSpec {
         version: 6,
         sql: include_str!("../migrations/0006_multinode_repos_portability.sql"),
+        requires_fk_rebuild: false,
+    },
+    MigrationSpec {
+        version: 7,
+        sql: include_str!("../migrations/0007_node_concurrency_cap.sql"),
         requires_fk_rebuild: false,
     },
 ];
@@ -522,12 +537,20 @@ impl FactoryStore {
     // ---- Nodes & Personas ----
 
     pub fn upsert_node(&self, node: &Node) -> StoreResult<()> {
+        if let Some(cap) = node.max_concurrent_stages
+            && cap == 0
+        {
+            return Err(StoreError::CorruptRecord(
+                "node.max_concurrent_stages must be >= 1 when specified".into(),
+            ));
+        }
         let transport_kind = encode_enum(&node.transport_kind)?;
         let mux_kind = encode_enum(&node.mux_kind)?;
         let health_json = serde_json::to_string(&node.health)?;
+        let cap_i64 = node.max_concurrent_stages.map(i64::from);
         self.conn.execute(
-            "INSERT INTO nodes (id, label, transport_kind, mux_kind, ssh_host, work_root, projects_root, health_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO nodes (id, label, transport_kind, mux_kind, ssh_host, work_root, projects_root, max_concurrent_stages, health_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(id) DO UPDATE SET
                label = excluded.label,
                transport_kind = excluded.transport_kind,
@@ -535,6 +558,7 @@ impl FactoryStore {
                ssh_host = excluded.ssh_host,
                work_root = excluded.work_root,
                projects_root = excluded.projects_root,
+               max_concurrent_stages = excluded.max_concurrent_stages,
                health_json = excluded.health_json",
             params![
                 node.id.as_str(),
@@ -544,6 +568,7 @@ impl FactoryStore {
                 node.ssh_host,
                 node.work_root,
                 node.projects_root,
+                cap_i64,
                 health_json,
             ],
         )?;
@@ -552,7 +577,7 @@ impl FactoryStore {
 
     pub fn list_nodes(&self) -> StoreResult<Vec<Node>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, label, transport_kind, mux_kind, ssh_host, work_root, projects_root, health_json
+            "SELECT id, label, transport_kind, mux_kind, ssh_host, work_root, projects_root, max_concurrent_stages, health_json
              FROM nodes ORDER BY id ASC",
         )?;
         let mut rows = stmt.query([])?;
@@ -560,7 +585,8 @@ impl FactoryStore {
         while let Some(row) = rows.next()? {
             let transport_s: String = row.get(2)?;
             let mux_s: String = row.get(3)?;
-            let health_s: String = row.get(7)?;
+            let cap_i64: Option<i64> = row.get(7)?;
+            let health_s: String = row.get(8)?;
             out.push(Node {
                 id: NodeId(row.get(0)?),
                 label: row.get(1)?,
@@ -569,10 +595,176 @@ impl FactoryStore {
                 ssh_host: row.get(4)?,
                 work_root: row.get(5)?,
                 projects_root: row.get(6)?,
+                max_concurrent_stages: cap_i64.and_then(|v| u32::try_from(v).ok()),
                 health: serde_json::from_str(&health_s)?,
             });
         }
         Ok(out)
+    }
+
+    /// Count active `kind: harness` stage attempts currently occupying execution slots on `node_id`
+    /// summed across ALL active Runs (`Running`, `WaitingForHuman`, `PausedForTakeover`; excludes
+    /// `Queued` parked attempts, `WaitingForExternal` zero-token waits, and terminal attempts).
+    pub fn count_active_harness_attempts_on_node(
+        &self,
+        node_id: &str,
+        exclude_attempt_id: Option<&str>,
+    ) -> StoreResult<usize> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM stage_attempts
+             WHERE node_id = ?1
+               AND stage_kind = 'harness'
+               AND status IN ('running', 'waiting_for_human', 'paused_for_takeover')
+               AND (?2 IS NULL OR id != ?2)",
+            params![node_id, exclude_attempt_id],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    /// Count Changes currently consuming an active Plan concurrency slot in `plan_id` (RFC-006 §5.1).
+    /// Excludes `exclude_change_id` (the Change being evaluated for admission) so re-checks are idempotent.
+    /// Changes parked in `WaitingForExternal` count ONLY when `count_external_waits` is true.
+    pub fn count_active_changes_in_plan(
+        &self,
+        plan_id: &str,
+        count_external_waits: bool,
+        exclude_change_id: Option<&str>,
+    ) -> StoreResult<usize> {
+        // Count Changes that have an active harness slot OR active status in `changes`.
+        // Specifically: a Change consumes a slot if its `status` is Running/WaitingForHuman/PausedForTakeover
+        // (or WaitingForExternal when `count_external_waits == true`), OR it has an active Running/PausedForTakeover
+        // harness attempt!
+        let count: i64 = if count_external_waits {
+            self.conn.query_row(
+                "SELECT COUNT(*) FROM changes
+                 WHERE plan_id = ?1
+                   AND status IN ('running', 'waiting_for_human', 'paused_for_takeover', 'waiting_for_external')
+                   AND (?2 IS NULL OR id != ?2)",
+                params![plan_id, exclude_change_id],
+                |r| r.get(0),
+            )?
+        } else {
+            self.conn.query_row(
+                "SELECT COUNT(*) FROM changes
+                 WHERE plan_id = ?1
+                   AND status IN ('running', 'waiting_for_human', 'paused_for_takeover')
+                   AND (?2 IS NULL OR id != ?2)",
+                params![plan_id, exclude_change_id],
+                |r| r.get(0),
+            )?
+        };
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    /// List durably parked `Queued` harness attempts in deterministic FIFO order (`started_at_ms ASC, id ASC`)
+    /// for automatic admission draining whenever an active harness slot frees up (RFC-006 §5.1).
+    pub fn list_queued_harness_attempts_fifo(&self) -> StoreResult<Vec<StageAttempt>> {
+        let mut out = self
+            .list_stage_attempts(None)?
+            .into_iter()
+            .filter(|a| {
+                a.stage_kind == StageKind::Harness && a.status == StageAttemptStatus::Queued
+            })
+            .collect::<Vec<_>>();
+        out.sort_by(|a, b| a.started_at_ms.cmp(&b.started_at_ms).then(a.id.cmp(&b.id)));
+        Ok(out)
+    }
+
+    /// Atomically verify all admission preconditions (`PausedForTakeover` veto, per-Node cap,
+    /// per-Plan Change cap) and transition the target `StageAttempt` from `Queued -> Running`
+    /// (and its owning `Change` to `Running` if present) inside ONE `BEGIN IMMEDIATE` transaction
+    /// so concurrent launches can NEVER exceed either cap (RFC-006 §5.1)!
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_admit_harness_attempt_atomic(
+        &self,
+        run_id: &str,
+        attempt_id: &str,
+        node_id: &str,
+        node_cap: Option<u32>,
+        plan_id: Option<&str>,
+        change_id: Option<&str>,
+        plan_cap: Option<u32>,
+        count_external_waits: bool,
+        now_ms: i64,
+    ) -> StoreResult<HarnessAdmissionOutcome> {
+        self.with_write_tx(|tx| {
+            // 1. Strict Human Takeover Lease veto precedence (Run, Change, or any attempt in Run)!
+            let run_paused: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM runs WHERE id = ?1 AND status = 'paused_for_takeover'",
+                params![run_id],
+                |r| r.get(0),
+            )?;
+            let att_paused: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM stage_attempts WHERE run_id = ?1 AND status = 'paused_for_takeover'",
+                params![run_id],
+                |r| r.get(0),
+            )?;
+            let change_paused: i64 = if let Some(cid) = change_id {
+                tx.query_row(
+                    "SELECT COUNT(*) FROM changes WHERE id = ?1 AND status = 'paused_for_takeover'",
+                    params![cid],
+                    |r| r.get(0),
+                )?
+            } else {
+                0
+            };
+            if run_paused > 0 || att_paused > 0 || change_paused > 0 {
+                return Ok(HarnessAdmissionOutcome::DeferredForTakeover);
+            }
+
+            // 2. Verify target attempt is still `Queued` (idempotent against duplicate dispatch).
+            let current_status: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM stage_attempts WHERE id = ?1",
+                    params![attempt_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if current_status.as_deref() != Some("queued") {
+                return Ok(HarnessAdmissionOutcome::AlreadyNotQueued);
+            }
+
+            // 3. Enforce per-Node cap summed across ALL active Runs on `node_id`!
+            if let Some(cap) = node_cap {
+                let active_node =
+                    self.count_active_harness_attempts_on_node(node_id, Some(attempt_id))?;
+                if active_node >= cap as usize {
+                    return Ok(HarnessAdmissionOutcome::ParkedNodeCap {
+                        active: active_node,
+                        cap: cap as usize,
+                    });
+                }
+            }
+
+            // 4. Enforce per-Plan Change cap (enforced EVEN when `node_cap > plan_cap`, e.g. 8 > 2)!
+            if let (Some(pid), Some(cap)) = (plan_id, plan_cap) {
+                let active_plan = self.count_active_changes_in_plan(
+                    pid,
+                    count_external_waits,
+                    change_id,
+                )?;
+                if active_plan >= cap as usize {
+                    return Ok(HarnessAdmissionOutcome::ParkedPlanCap {
+                        active: active_plan,
+                        cap: cap as usize,
+                    });
+                }
+            }
+
+            // 5. Atomically reserve the execution slot (`stage_attempts.status = 'running'` & `changes.status = 'running'`)!
+            tx.execute(
+                "UPDATE stage_attempts SET status = 'running' WHERE id = ?1 AND status = 'queued'",
+                params![attempt_id],
+            )?;
+            if let Some(cid) = change_id {
+                tx.execute(
+                    "UPDATE changes SET status = 'running', updated_at_ms = ?1 WHERE id = ?2 AND status IN ('queued', 'waiting_for_external', 'waiting_for_human')",
+                    params![now_ms, cid],
+                )?;
+            }
+            Ok(HarnessAdmissionOutcome::Admitted)
+        })
     }
 
     pub fn upsert_node_project_root(&self, mapping: &NodeProjectRoot) -> StoreResult<()> {

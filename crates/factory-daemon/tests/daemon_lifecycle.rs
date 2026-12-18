@@ -178,6 +178,7 @@ fn failed_bind_does_not_mutate_existing_queued_launch_intent_in_live_db() {
                 ssh_host: None,
                 work_root: tmp.to_string_lossy().into_owned(),
                 projects_root: None,
+                max_concurrent_stages: None,
                 health: NodeHealth {
                     status: NodeStatus::Online,
                     message: None,

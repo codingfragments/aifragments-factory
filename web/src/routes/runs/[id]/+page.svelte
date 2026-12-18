@@ -7,6 +7,7 @@
 		AskQuestion,
 		GateRecord,
 		JsonValue,
+		PlanConcurrencyReport,
 		StageAttemptStatus,
 		SteerMode
 	} from '$lib/generated';
@@ -71,6 +72,24 @@
 			}
 		} catch {
 			// not an ArchCheckReport JSON
+		}
+		return null;
+	}
+
+	function tryParseConcurrencyReport(raw: string | undefined): PlanConcurrencyReport | null {
+		if (!raw) return null;
+		try {
+			const parsed = JSON.parse(raw) as Partial<PlanConcurrencyReport>;
+			if (
+				parsed &&
+				Array.isArray(parsed.waves) &&
+				Array.isArray(parsed.findings) &&
+				typeof parsed.effective_max_parallelism === 'number'
+			) {
+				return parsed as PlanConcurrencyReport;
+			}
+		} catch {
+			// not a PlanConcurrencyReport JSON
 		}
 		return null;
 	}
@@ -611,6 +630,7 @@
 										{#each linkedArts as art (art.id)}
 											{@const loaded = missionStore.artifactContents[art.id]}
 											{@const arch = tryParseArchReport(loaded?.content)}
+											{@const conc = tryParseConcurrencyReport(loaded?.content)}
 											<div class="rounded border border-ctp-surface0 bg-ctp-base p-2.5 space-y-1.5">
 												<div class="flex items-center justify-between text-[11px] font-mono">
 													<span class="text-ctp-lavender font-semibold">{art.name}</span>
@@ -619,6 +639,38 @@
 												{#if arch}
 													<div class="text-xs font-mono text-ctp-text">
 														Cross-Arch Verdict: <span class="uppercase">{arch.verdict}</span>
+													</div>
+												{:else if conc}
+													<div class="space-y-2 text-xs">
+														<div class="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+															<span class="rounded bg-ctp-surface0 px-1.5 py-0.5 text-ctp-text">
+																{conc.waves.length} wave(s)
+															</span>
+															<span class="rounded bg-ctp-surface0 px-1.5 py-0.5 text-ctp-subtext1">
+																max parallel: {conc.effective_max_parallelism}/{conc.theoretical_max_parallelism}
+															</span>
+															<span class="rounded bg-ctp-surface0 px-1.5 py-0.5 text-ctp-subtext1">
+																{conc.findings.length} finding(s)
+															</span>
+														</div>
+														{#each conc.findings as finding, fi (fi)}
+															<div
+																class="rounded border px-2 py-1.5 space-y-0.5 text-[11px] {finding.severity ===
+																'blocker'
+																	? 'border-ctp-red/50 bg-ctp-red/12 text-ctp-status-red'
+																	: finding.severity === 'warning'
+																		? 'border-ctp-yellow/50 bg-ctp-yellow/12 text-ctp-status-yellow'
+																		: 'border-ctp-surface1 bg-ctp-mantle text-ctp-subtext1'}"
+															>
+																<div class="font-mono font-semibold uppercase">
+																	{finding.severity} · {finding.kind} ({finding.change_ids.join(', ')})
+																</div>
+																<div>{finding.detail}</div>
+																<div class="text-ctp-subtext0">
+																	Suggested: {finding.suggested_action}
+																</div>
+															</div>
+														{/each}
 													</div>
 												{:else if loaded}
 													<pre

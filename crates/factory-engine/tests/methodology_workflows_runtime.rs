@@ -248,6 +248,7 @@ fn setup_env(tag: &str) -> TestEnv {
             ssh_host: None,
             work_root: work_root.to_string_lossy().into_owned(),
             projects_root: None,
+            max_concurrent_stages: None,
             health: NodeHealth {
                 status: NodeStatus::Online,
                 git_available: true,

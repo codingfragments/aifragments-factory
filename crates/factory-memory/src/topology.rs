@@ -31,6 +31,10 @@ pub struct TopologyRepoEntry {
     pub merge_order: Option<u32>,
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// Optional repo-relative glob/prefix paths declaring exported public contracts/interfaces
+    /// consumed by dependent repos (used by `analyze_plan_concurrency` — RFC-006 §5.2).
+    #[serde(default)]
+    pub exported_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

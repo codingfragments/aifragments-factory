@@ -1,3 +1,4 @@
+pub mod admission;
 pub mod bundles;
 pub mod checks;
 pub mod dag;
@@ -11,6 +12,7 @@ pub mod v2_runtime;
 pub mod workflow_v2;
 pub mod worktrees;
 
+pub use admission::{AdmissionDecision, StageAdmissionController};
 pub use bundles::{BundleBuilder, BundleManifest, BundleManifestEntry, PublishedBundle};
 pub use checks::{
     DocsCheckStatus, DocsCheckSummary, evaluate_living_docs, parse_memory_proposals,
@@ -24,8 +26,9 @@ pub use error::{EngineError, EngineResult};
 pub use orchestrator::{FactoryEngine, StageAdvanceOutcome, StartRequirementInput, StartedRun};
 pub use plan_v2::{
     PlanChangeSpecYaml, PlanDeliveryOverrideYaml, PlanSpecYaml, ReplanOutcome,
-    build_change_workspace, order_changes_by_plan, parse_and_validate_plan_yaml,
-    select_ready_changes, supersede_active_plan_for_replan,
+    analyze_plan_concurrency, apply_plan_delivery_override, build_change_workspace,
+    effective_max_concurrent_changes, extract_plan_delivery_override, order_changes_by_plan,
+    parse_and_validate_plan_yaml, select_ready_changes, supersede_active_plan_for_replan,
     supersede_active_plan_with_optional_draft,
 };
 pub use repo_resolver::{

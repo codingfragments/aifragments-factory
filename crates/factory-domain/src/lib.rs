@@ -576,6 +576,8 @@ mod tests {
         NodeRepoOverride::export_all_to(&out_dir).expect("export NodeRepoOverride");
         ExportBundleV1::export_all_to(&out_dir).expect("export ExportBundleV1");
         ImportReport::export_all_to(&out_dir).expect("export ImportReport");
+        ConcurrencyPolicy::export_all_to(&out_dir).expect("export ConcurrencyPolicy");
+        PlanConcurrencyReport::export_all_to(&out_dir).expect("export PlanConcurrencyReport");
         ArtifactContentResponse::export_all_to(&out_dir).expect("export ArtifactContentResponse");
         MemoryProposalDecisionResponse::export_all_to(&out_dir)
             .expect("export MemoryProposalDecisionResponse");
@@ -606,6 +608,9 @@ mod tests {
             "ChangePrState",
             "ChangeRepoPr",
             "ChangeStatus",
+            "ConcurrencyFindingKind",
+            "ConcurrencyFindingSeverity",
+            "ConcurrencyPolicy",
             "ConflictPolicyConfig",
             "ConflictPolicyMode",
             "CreateProjectRequest",
@@ -680,6 +685,8 @@ mod tests {
             "NodeRepoOverride",
             "NodeStatus",
             "Plan",
+            "PlanConcurrencyFinding",
+            "PlanConcurrencyReport",
             "PlanInvalidationPolicy",
             "PlanStatus",
             "PluginRecord",

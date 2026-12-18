@@ -91,6 +91,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				ssh_host: null,
 				work_root: '~/.aifragments-factory/work',
 				projects_root: null,
+				max_concurrent_stages: null,
 				health: {
 					status: 'online',
 					message: 'Rex server connected; pi 1.8.0 ready',
@@ -108,6 +109,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				ssh_host: 'ssh://devbox-eu-1',
 				work_root: '/home/dev/.aifragments-factory/work',
 				projects_root: '/home/dev/projects',
+				max_concurrent_stages: 4,
 				health: {
 					status: 'offline',
 					message: 'Configured for M2 outbound SSH fleet',

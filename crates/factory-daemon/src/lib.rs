@@ -792,6 +792,7 @@ mod tests {
                 ssh_host: None,
                 work_root: "/tmp".into(),
                 projects_root: None,
+                max_concurrent_stages: None,
                 health: NodeHealth {
                     status: NodeStatus::Online,
                     message: None,
@@ -9422,6 +9423,7 @@ if (req.method === 'pr.poll') {{
                 ssh_host: Some("worker-eu-1.internal".into()),
                 work_root: work_root.to_string_lossy().into_owned(),
                 projects_root: None,
+                max_concurrent_stages: None,
                 health: NodeHealth {
                     status: NodeStatus::Online,
                     message: None,

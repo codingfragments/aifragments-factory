@@ -169,6 +169,7 @@ async fn rfc006_phase1_lazy_outer_worktree_editable_enqueue_and_safe_cancel() {
             ssh_host: None,
             work_root: work_root.to_string_lossy().into_owned(),
             projects_root: None,
+            max_concurrent_stages: None,
             health: NodeHealth {
                 status: NodeStatus::Online,
                 message: None,

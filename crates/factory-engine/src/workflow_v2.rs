@@ -2016,6 +2016,9 @@ pub fn adapt_v1_to_v2(v1: &WorkflowSpec) -> WorkflowSpecV2 {
             sensor: None,
             source: None,
             execution: None,
+            max_concurrent_changes: None,
+            concurrency_policy: ConcurrencyPolicy::Warn,
+            count_external_waits_toward_cap: false,
             stages: vec![],
             transitions,
         });
@@ -2052,6 +2055,9 @@ pub fn adapt_v1_to_v2(v1: &WorkflowSpec) -> WorkflowSpecV2 {
                 sensor: None,
                 source: None,
                 execution: None,
+                max_concurrent_changes: None,
+                concurrency_policy: ConcurrencyPolicy::Warn,
+                count_external_waits_toward_cap: false,
                 stages: vec![],
                 transitions: gate_transitions,
             });
@@ -2144,6 +2150,15 @@ pub fn validate_workflow_v2(spec: &WorkflowSpecV2) -> EngineResult<()> {
                 return Err(EngineError::InvalidWorkflow {
                     workflow_id: spec.id.clone(),
                     reason: format!("change_loop stage `{}` must declare inner stages", s.id),
+                });
+            }
+            if s.max_concurrent_changes == Some(0) {
+                return Err(EngineError::InvalidWorkflow {
+                    workflow_id: spec.id.clone(),
+                    reason: format!(
+                        "change_loop stage `{}` max_concurrent_changes must be >= 1 when specified",
+                        s.id
+                    ),
                 });
             }
             if s.stages

@@ -8,4 +8,8 @@ export type Node = { id: NodeId, label: string, transport_kind: TransportKind, m
 /**
  * Optional default root directory containing Project checkouts on this Node (RFC-006 §3.2).
  */
-projects_root: string | null, health: NodeHealth, };
+projects_root: string | null, 
+/**
+ * Optional per-Node concurrent `kind: harness` stage ceiling summed across all Runs (RFC-006 §5.1).
+ */
+max_concurrent_stages: number | null, health: NodeHealth, };

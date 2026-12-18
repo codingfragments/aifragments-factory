@@ -82,6 +82,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "cancel": "$cancelled",
@@ -143,6 +146,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "pass": "discuss"
@@ -199,6 +205,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "pass": "plan",
@@ -264,6 +273,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "pass": "plan_signoff"
@@ -292,6 +304,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "approve": "execute_changes",
@@ -320,6 +335,9 @@
         "sensor": null,
         "source": "plan.yaml#changes",
         "execution": "sequential",
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [
           {
             "id": "implement",
@@ -377,6 +395,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "pass": "test_review",
@@ -412,6 +433,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "backtrack_implement": "implement",
@@ -443,6 +467,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "approve": "push_pr",
@@ -471,6 +498,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "pass": "pr_review_wait"
@@ -500,6 +530,9 @@
             },
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "approved_and_green": "merge",
@@ -556,6 +589,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "conflict": "conflict_resolve",
@@ -607,6 +643,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "pass": "merge_verify"
@@ -663,6 +702,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "fail": "conflict_resolve",
@@ -727,6 +769,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "pass": "$completed"
@@ -793,6 +838,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "pass": "implement"
@@ -818,6 +866,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "pass": "test_review"
@@ -849,6 +900,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "backtrack_implement": "implement",
@@ -877,6 +931,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "pass": "pr_review_wait"
@@ -906,6 +963,9 @@
         },
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "approved_and_green": "merge",
@@ -938,6 +998,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "conflict": "implement",
@@ -1005,6 +1068,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "pass": "plan"
@@ -1033,6 +1099,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "pass": "plan_signoff"
@@ -1061,6 +1130,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "approve": "execute_changes",
@@ -1088,6 +1160,9 @@
         "sensor": null,
         "source": "plan.yaml#changes",
         "execution": "sequential",
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [
           {
             "id": "implement",
@@ -1109,6 +1184,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "pass": "test_review",
@@ -1143,6 +1221,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "backtrack_implement": "implement",
@@ -1174,6 +1255,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "approve": "push_pr",
@@ -1202,6 +1286,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "pass": "pr_review_wait"
@@ -1231,6 +1318,9 @@
             },
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "approved_and_green": "merge",
@@ -1264,6 +1354,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "conflict": "conflict_resolve",
@@ -1294,6 +1387,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "pass": "merge_verify"
@@ -1326,6 +1422,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "fail": "conflict_resolve",
@@ -1361,6 +1460,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "pass": "$completed"
@@ -1427,6 +1529,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "pass": "discuss"
@@ -1458,6 +1563,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "pass": "brief_signoff",
@@ -1487,6 +1595,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "approve": "doc",
@@ -1517,6 +1628,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "pass": "$completed"
@@ -1583,6 +1697,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "pass": "doc"
@@ -1610,6 +1727,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "pass": "pr_signoff"
@@ -1637,6 +1757,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "approve": "push_pr",
@@ -1666,6 +1789,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "pass": "pr_review_wait"
@@ -1695,6 +1821,9 @@
         },
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "changes_requested": "doc",
@@ -1823,6 +1952,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "pass": "discuss_phase"
@@ -1879,6 +2011,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "pass": "plan_waves",
@@ -1944,6 +2079,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "pass": "plan_signoff"
@@ -1973,6 +2111,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "approve": "execute_waves",
@@ -2001,6 +2142,9 @@
         "sensor": null,
         "source": "plan.yaml#changes",
         "execution": "dependency_dag",
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [
           {
             "id": "implement",
@@ -2061,6 +2205,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "pass": "test_review",
@@ -2120,6 +2267,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "backtrack_implement": "implement",
@@ -2151,6 +2301,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "approve": "push_pr",
@@ -2179,6 +2332,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "pass": "pr_review_wait"
@@ -2208,6 +2364,9 @@
             },
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "approved_and_green": "merge",
@@ -2241,6 +2400,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "conflict": "$needs_intervention",
@@ -2292,6 +2454,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "pass": "merge_verify"
@@ -2324,6 +2489,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "fail": "conflict_resolve",
@@ -2388,6 +2556,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "pass": "$completed"
@@ -2516,6 +2687,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "pass": "micro_plan"
@@ -2569,6 +2743,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "pass": "plan_signoff"
@@ -2598,6 +2775,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "approve": "execute_tdd",
@@ -2626,6 +2806,9 @@
         "sensor": null,
         "source": "plan.yaml#changes",
         "execution": "sequential",
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [
           {
             "id": "write_failing_tests",
@@ -2680,6 +2863,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "pass": "implement",
@@ -2745,6 +2931,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "pass": "test_review",
@@ -2799,6 +2988,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "backtrack_implement": "implement",
@@ -2867,6 +3059,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "backtrack_implement": "implement",
@@ -2899,6 +3094,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "approve": "push_pr",
@@ -2927,6 +3125,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "pass": "pr_review_wait"
@@ -2956,6 +3157,9 @@
             },
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "approved_and_green": "merge",
@@ -2989,6 +3193,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "conflict": "$needs_intervention",
@@ -3021,6 +3228,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "pass": "merge_verify"
@@ -3053,6 +3263,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "fail": "conflict_resolve",
@@ -3117,6 +3330,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "pass": "$completed"
@@ -3237,6 +3453,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "pass": "author_spec_delta"
@@ -3301,6 +3520,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "pass": "delta_signoff",
@@ -3332,6 +3554,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "approve": "apply_delta",
@@ -3359,6 +3584,9 @@
         "sensor": null,
         "source": "plan.yaml#changes",
         "execution": "sequential",
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [
           {
             "id": "implement",
@@ -3419,6 +3647,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "pass": "test_review",
@@ -3454,6 +3685,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "backtrack_implement": "implement",
@@ -3486,6 +3720,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "approve": "push_pr",
@@ -3514,6 +3751,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "pass": "pr_review_wait"
@@ -3543,6 +3783,9 @@
             },
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "approved_and_green": "merge",
@@ -3576,6 +3819,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "conflict": "$needs_intervention",
@@ -3608,6 +3854,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "pass": "merge_verify"
@@ -3640,6 +3889,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "fail": "conflict_resolve",
@@ -3705,6 +3957,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "pass": "$completed"
@@ -3816,6 +4071,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "pass": "plan"
@@ -3869,6 +4127,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "pass": "plan_signoff"
@@ -3898,6 +4159,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "approve": "oracle_loop",
@@ -3925,6 +4189,9 @@
         "sensor": null,
         "source": "plan.yaml#changes",
         "execution": "dependency_dag",
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [
           {
             "id": "implement",
@@ -3981,6 +4248,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "pass": "test_review",
@@ -4039,6 +4309,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "backtrack_implement": "implement",
@@ -4068,6 +4341,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "pass": "pr_review_wait"
@@ -4097,6 +4373,9 @@
             },
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "approved_and_green": "merge",
@@ -4130,6 +4409,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "conflict": "$needs_intervention",
@@ -4162,6 +4444,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "pass": "merge_verify"
@@ -4194,6 +4479,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "fail": "conflict_resolve",
@@ -4258,6 +4546,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "pass": "$completed"
@@ -4386,6 +4677,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "pass": "pm_prd"
@@ -4437,6 +4731,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "pass": "architect_design",
@@ -4498,6 +4795,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "pass": "spec_signoff",
@@ -4528,6 +4828,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "approve": "shard_stories",
@@ -4590,6 +4893,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "pass": "backlog_signoff"
@@ -4618,6 +4924,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "approve": "execute_stories",
@@ -4646,6 +4955,9 @@
         "sensor": null,
         "source": "plan.yaml#changes",
         "execution": "sequential",
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [
           {
             "id": "implement",
@@ -4706,6 +5018,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "pass": "test_review",
@@ -4774,6 +5089,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "backtrack_implement": "implement",
@@ -4807,6 +5125,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "approve": "push_pr",
@@ -4835,6 +5156,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "pass": "pr_review_wait"
@@ -4864,6 +5188,9 @@
             },
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "approved_and_green": "merge",
@@ -4897,6 +5224,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "conflict": "$needs_intervention",
@@ -4929,6 +5259,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "pass": "merge_verify"
@@ -4961,6 +5294,9 @@
             "sensor": null,
             "source": null,
             "execution": null,
+            "max_concurrent_changes": null,
+            "concurrency_policy": "warn",
+            "count_external_waits_toward_cap": false,
             "stages": [],
             "transitions": {
               "fail": "conflict_resolve",
@@ -5026,6 +5362,9 @@
         "sensor": null,
         "source": null,
         "execution": null,
+        "max_concurrent_changes": null,
+        "concurrency_policy": "warn",
+        "count_external_waits_toward_cap": false,
         "stages": [],
         "transitions": {
           "pass": "$completed"

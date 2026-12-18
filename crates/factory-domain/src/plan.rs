@@ -7,6 +7,47 @@ use crate::workspace::RequirementWorkspace;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
+pub enum ConcurrencyFindingSeverity {
+    Blocker,
+    Warning,
+    Advisory,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ConcurrencyFindingKind {
+    SameRepoPathOverlap,
+    SharedResourceContention,
+    UndeclaredTopologyDependency,
+    SameRepoHotspotWithoutPaths,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PlanConcurrencyFinding {
+    pub severity: ConcurrencyFindingSeverity,
+    pub kind: ConcurrencyFindingKind,
+    pub change_ids: Vec<String>,
+    pub detail: String,
+    pub suggested_action: String,
+}
+
+/// Deterministic planning-phase concurrency & hidden-dependency report pinned as
+/// `plan-concurrency-report.json` before `plan_signoff` (RFC-006 §5.2).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PlanConcurrencyReport {
+    pub waves: Vec<Vec<String>>,
+    pub theoretical_max_parallelism: u32,
+    pub effective_max_parallelism: u32,
+    #[serde(default)]
+    pub findings: Vec<PlanConcurrencyFinding>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
 pub enum PlanStatus {
     Draft,
     Active,

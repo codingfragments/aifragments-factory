@@ -303,7 +303,16 @@ pub struct SensorConfig {
     pub config: serde_json::Value,
 }
 
-/// Declarative Workflow v2 stage definition (RFC-004 §4.3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ConcurrencyPolicy {
+    #[default]
+    Warn,
+    BlockOnOverlap,
+}
+
+/// Declarative Workflow v2 stage definition (RFC-004 §4.3 & RFC-006 §5.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct WorkflowStageSpecV2 {
@@ -344,6 +353,15 @@ pub struct WorkflowStageSpecV2 {
     pub source: Option<String>,
     #[serde(default)]
     pub execution: Option<ChangeExecutionMode>,
+    /// Optional per-Plan active Change concurrency ceiling on `change_loop` stages (RFC-006 §5.1).
+    #[serde(default)]
+    pub max_concurrent_changes: Option<u32>,
+    /// Policy governing `Blocker` findings from `analyze_plan_concurrency` at `plan_signoff` (`warn` | `block_on_overlap`).
+    #[serde(default)]
+    pub concurrency_policy: ConcurrencyPolicy,
+    /// Whether Changes parked in `WaitingForExternal` (0-token `pr_review_wait`) count toward `max_concurrent_changes` (default `false`).
+    #[serde(default)]
+    pub count_external_waits_toward_cap: bool,
     #[serde(default)]
     pub stages: Vec<WorkflowStageSpecV2>,
     #[serde(default)]

@@ -1239,6 +1239,7 @@ impl FactoryStore {
                         ssh_host: None,
                         work_root: REDACTED_LOCAL_PATH_PLACEHOLDER.to_string(),
                         projects_root: None,
+                        max_concurrent_stages: None,
                         health: NodeHealth {
                             status: NodeStatus::Offline,
                             message: Some("Historical stub node created on bundle import".into()),
