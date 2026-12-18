@@ -1,127 +1,172 @@
-# Core Concepts & Canonical Glossary
+# Core Concepts, Deep Dive & Canonical Glossary
 
 **aifragments-factory** orchestrates parallel AI coding work across multiple projects, repositories, and machines as structured, inspectable engineering pipelines rather than ad-hoc terminal chats.
 
+> **Who should read this?**
+> - **Fast-start ICs / Parallel Operators:** Skim **Sections 1–3** and the **Glossary** to understand how Runs, Plans, Changes, Gates, and Human Takeover fit together.
+> - **Tech Leads & Staff Architects:** Focus on **Sections 2, 4, 5, and 6** (Workflow v2 state machines, stacked PRs + `merge-verifier`, Cross-Architecture & Living-Docs invariants, Personas, and 6-Dimension Memory).
+> - **Platform / DevEx Engineers:** Read **Sections 5, 6, and 7** (3-layer opt-in MCP isolation, `--no-approve` trust boundaries, zero-inbound worker networking, and out-of-process JSON-RPC plugins).
+
 ---
 
-## 1. Work Hierarchy & Canonical Glossary
+## 1. Work Hierarchy & Mental Model
 
 ```text
-Project (1..N Repositories)
- └── Requirement (1..N running concurrently, typed by `workflow_type`)
-      └── Run (pinned instance of a Workflow playbook)
+Project (1..N Repositories + policies + optional memory_root)
+ └── Requirement (1..N running concurrently, tagged with `workflow_family`)
+      └── Run (immutable pinned instance of a Workflow playbook)
            ├── Outer Stages (`enqueue`, `discover`, `discuss`, `plan`, `plan_signoff`, `doc`)
-           └── Plan v1..vN (first-class versioned entity declaring 1..N Changes)
-                └── Change (1 PR or coordinated multi-repo PR set; isolated git worktree)
+           └── Plan v1..vN (first-class versioned entity declaring 1..N Changes; 1 active at a time)
+                └── Change (1 single-repo PR or 1 coordinated multi-repo PR set; isolated worktree)
+                     ├── ChangeRepoPr (1..N per-repo PRs + stacked lineage + restack checkpoints)
                      └── StageAttempt (one execution/retry of a `harness`, `human`, or `wait` stage)
 ```
 
-| Term | Canonical Meaning |
-|---|---|
-| **Project** | A logical product or system spanning 1..N **Repositories**, shared architecture (`topology.yaml`), workflow preferences, and memory governance rules. |
-| **Repository** | A concrete Git repository (`local_path`, `default_branch`, `arch_role`, and optional `in_repo_memory_paths`). |
-| **Requirement** | A top-level unit of work tagged with a stable `workflow_family` (`feature-sdlc`, `bugfix-fast`, `refactor-stacked`, `research-spike`, `doc-sync`) tracked independently. Multiple requirements execute concurrently without colliding. |
-| **Workflow** | A reusable, versioned YAML engineering playbook (`feature-sdlc-v2`, `bugfix-fast-v2`, etc.) belonging to a `workflow_family`. Pinned onto each Run at launch so edits never corrupt in-flight work. |
-| **Plan** | A first-class, versioned entity (`plan.yaml` + `plan.md`) produced by planning and approved by a human, decomposing a Requirement into an ordered DAG of 1..N **Changes**. |
-| **Change** | One concrete, mergeable delivery unit spawned from a Plan (a single-repo PR or coordinated cross-repo PR set) running its own `implement -> test_review -> push_pr -> pr_review_wait -> merge` loop in an isolated worktree. |
-| **Stage** | A declared step in a Workflow with an explicit executor kind (`harness`, `human`, `wait`, or `change_loop`), a private display label, a global semantic `board_column`, memory rules, and named transitions. |
-| **StageAttempt** | One concrete execution or retry of a Stage — forms a node in the branching Task-History DAG. |
-| **Persona** | A centralized, versioned execution profile (instructions, ordered model failover chain, budget cap, skills, opt-in MCP allowlist) bound to `kind: harness` stages. |
-| **Harness** | The underlying interactive coding-agent runtime (`pi.dev`, future Claude Code / Codex, or PTY fallback) running inside a multiplexer pane (Rex / Herder). |
-
-- **Worktree Isolation:** Every `Change` gets its own git worktree and branch per affected repository, paired with a dedicated multiplexer session/pane so agents and humans never clobber each other's files or terminal state.
+### Why Separate `Plan` From `Change`?
+A real engineering requirement rarely maps 1:1 to a single giant PR. Separating a **versioned `Plan`** from **1..N `Change`s** enables:
+1. **Clean PR Decomposition:** `plan.yaml` splits a multi-repo or multi-step initiative into small, reviewable, topologically ordered Changes (`ch-01-api` → `ch-02-sdk` → `ch-03-web`).
+2. **Safe Mid-Flight Replanning (`Plan v1 → v2`):** If Change #2 uncovers a design flaw *after* Change #1 already merged, `Plan v1` becomes `superseded`, merged Changes stay frozen as immutable history, and `Plan v2` carries forward only the remaining work — gated by human sign-off.
+3. **True Worktree Isolation:** Every Change gets its own isolated git worktree and branch per affected repository (`RequirementWorkspace`), paired with a dedicated multiplexer session/pane so parallel agents never clobber each other's files or terminal state.
 
 ---
 
-## 2. Generalized Workflows & Stage Executor Kinds
+## 2. Generalized Workflows (Workflow v2) & Stage Executor Kinds
 
-Workflows are configurable state-machine DAGs with **zero hardcoded stage names**. Every stage declares one of four executor kinds:
+Workflows are declarative YAML state-machine DAGs with **zero hardcoded stage names**. Every Run pins its full `workflow_yaml` at launch so editing a playbook later never corrupts in-flight work.
 
-1. **`kind: harness`** — Spawns an interactive coding agent with a bound `Persona` inside Rex (`discover`, `discuss`, `plan`, `implement`, `test_review`, `push_pr`, `conflict_resolve`, `merge_verify`, `merge`, `doc`).
-2. **`kind: human`** — Pure human decision phase (**zero harness, zero tokens, zero Rex pane**). Presents selected artifacts or plan checklists in the Web/TUI cockpit and waits for an explicit named decision (`start`, `approve`, `revise`, `cancel`).
-3. **`kind: wait`** — Asynchronous external event phase (**zero harness, zero tokens**). Parks a `Change` in `WaitingForExternal` (e.g., `pr_review_wait`) while a zero-inbound scheduled coordinator sensor (or optional GitHub Action/webhook plugin) watches for PR review comments, failing CI checks, approvals, or external merges.
-4. **`kind: change_loop`** — Fans out 1..N `Change`s declared in `plan.yaml`, executing them sequentially by default or concurrently via opt-in `dependency_dag` scheduling.
+### Four Stage Executor Kinds
+1. **`kind: harness`** — Spawns an always-interactive coding agent (`pi.dev` today; future Claude Code / Codex or PTY fallback in M3) bound to a **Persona** inside a Rex pane (`discover`, `discuss`, `plan`, `implement`, `test_review`, `push_pr`, `conflict_resolve`, `merge_verify`, `merge`, `doc`).
+2. **`kind: human`** — Pure human decision phase (**zero harness, zero tokens, zero Rex pane**). Opens a coordinator-only `HumanStageDecision` gate in the Web UI, `factory-tui`, and `factory gate` CLI waiting for an explicit named transition (`start`, `approve`, `revise`, `cancel`) — optionally accepting a validated `plan.yaml` override when `allow_plan_edit: true`.
+3. **`kind: wait`** — Asynchronous external sensor phase (**zero harness, zero tokens**). Parks a Change in `WaitingForExternal` (e.g., `pr_review_wait`) while a coordinator-polled external JSON-RPC plugin watches for PR review comments, failing CI checks, approvals, or external merges without keeping an LLM session open.
+4. **`kind: change_loop`** — Fans out the 1..N `Change`s declared in `plan.yaml#changes`, running them `sequential` by default or concurrently via opt-in `dependency_dag` scheduling.
 
 ```mermaid
 flowchart LR
-    Enq["Enqueue\n(human)"] --> Disc["Discover\n(harness)"]
+    Enq["Enqueue\n(human, 0 tokens)"] --> Disc["Discover\n(harness)"]
     Disc --> Dsc["Discuss\n(harness: ask/brief/grill)"]
     Dsc --> Pln["Plan\n(harness -> plan.yaml)"]
     Pln --> G1{"Plan Sign-Off\n(human, 0 tokens)"}
-    G1 -- Revise --> Pln
-    G1 -- Approved --> Loop
+    G1 -- revise --> Pln
+    G1 -- approve --> Loop
 
     subgraph Loop["Per-Change Loop (1..N Changes)"]
-        Imp["Implement\n(harness)"] --> TR["Test & Review\n+ Cross-Arch + Docs"]
-        TR -- Backtrack --> Imp
-        TR -- Pass --> Push["Push / Open PR\n(harness)"]
+        Imp["Implement\n(harness)"] --> TR["Test & Review\n(harness)"]
+        TR -- backtrack --> Imp
+        TR -- pass --> Sign["Pre-PR Sign-Off\n(human, 0 tokens)"]
+        Sign -- revise --> Imp
+        Sign -- approve --> Push["Push / Open PR\n(harness)"]
         Push --> Wait["PR Awaiting Review\n(wait sensor, 0 tokens)"]
-        Wait -- "Review Comment / CI Fail" --> Imp
-        Wait -- "Approved + Green" --> Mrg["Merge\n(optional release-operator)"]
-        Wait -- "Merged Externally" --> DoneC([Change Merged])
+        Wait -- "changes_requested" --> Imp
+        Wait -- "approved_and_green" --> Mrg["Merge\n(optional, head-bound confirm)"]
+        Wait -- "merged_externally" --> DoneC([Change Merged])
         Mrg --> DoneC
     end
 
-    Loop -- "All Changes Merged" --> Doc["Closing Docs & Memory\n(configurable)"]
+    Loop -- "all_merged" --> Doc["Closing Docs & Memory\n(harness)"]
 ```
 
 ### Semantic Kanban Columns & Mixed Workflows
-Projects routinely run mixed Workflow types (`feature-sdlc`, `bugfix-fast`, `refactor-stacked`, `research-spike`) side by side. Every stage declares a global **Semantic Board Column** (`Intake`, `Discover`, `Plan`, `Implement`, `Verify`, `PR & Merge`, `Done`) that structures the unified Swimlane Kanban, while each card visibly displays **both** its workflow's private stage label (e.g., `discuss`, `pr_review_wait`) and its global semantic type.
+Projects routinely run mixed workflows (`feature-sdlc-v2`, `refactor-stacked-v2`, `bugfix-fast-v2`, `research-spike-v2`, `doc-sync-v2`) side by side. Every stage declares a global **Semantic Board Column** (`intake`, `discover`, `plan`, `implement`, `verify`, `pr_and_merge`, `done`) structuring the unified 7-column Swimlane Kanban, while each card visibly shows **both** its workflow's private stage label (e.g., `Pre-PR Sign-Off`, `PR Awaiting Review`) and its semantic column.
 
-### Branch & PR Strategies (`rebase_on_main` vs. `stacked`)
-Multi-Change Plans support hierarchical delivery configuration (**Global → Project → Workflow → Plan**):
-- **`rebase_on_main` *(default)*:** Each Change starts cleanly off updated `origin/main` after the previous Change merges — zero cascading restack churn for fast merge loops.
-- **`stacked` *(opt-in)*:** Dependent Change N branches off Change N-1 right after Change N-1 pushes its PR, maximizing review throughput when human PR reviews take hours. When the parent PR squash-merges into `main`, the coordinator automatically runs squash-safe `git rebase --onto origin/main <old_parent_sha>` and retargets the GitHub PR base to `main` (strictly blocked during any active Human Takeover Lease).
-- **Conflict Resolution & `merge-verifier`:** When an automated rebase hits a merge conflict (under `harness_resolve`), `careful-implementer` resolves markers, a dedicated **`merge-verifier`** Persona verifies semantic intent and diff integrity, and a full `test_review` pass runs before any push or merge.
-
-### Mid-Flight Plan Revisions
-If Change #2 invalidates an earlier Plan assumption after Change #1 is already merged, behavior is configurable per workflow (`escalate_human` by default, or `auto_replan_v2` which freezes merged Changes as immutable history, drafts `Plan v2`, and pauses at `plan_signoff`).
-
----
-
-## 3. Human-in-the-Loop Interactive Gates & Human Agency
-
-- **Structured Embedded Decisions:** Interactive stages embed structured **`ask`** (2–4 option choice cards), **`brief`** (paced multi-section briefings with diagrams & inline comments), and **`grill`** (adversarial pre-mortem stress-testing) directly in the Web UI and TUI.
-- **Human Agency Always Wins:** At any moment during any `harness` stage, the operator can send steering instructions or **switch their active Rex pane straight to the running agent**. Keyboard input in Rex immediately acquires a durable **`PausedForTakeover`** lease that freezes auto-advancement, restacks, force-pushes, and automated merges until explicit handback.
+### Branch Delivery Strategies (`rebase_on_main` vs. `stacked`)
+Multi-Change Plans support hierarchical delivery settings (**Global → Project → Workflow → Plan**):
+- **`rebase_on_main` *(default)*:** Each Change branches cleanly off updated `origin/main` after its parent merges — zero cascading restack churn when PR reviews are quick.
+- **`stacked` *(opt-in)*:** Dependent Change N branches off Change N-1 right after Change N-1 pushes its PR, maximizing review throughput when human PR reviews take hours. When the parent PR squash-merges into `main`, the coordinator runs squash-safe **`git rebase --onto origin/main <old_parent_head_sha>`** and retargets the child PR base to `main` via `pr.retarget_base` (strictly paused during any active Human Takeover Lease).
+- **Logical `depends_on` vs. Git Stacking:** A Change can logically depend on another Change across different repositories (`depends_on`) without sharing a Git branch; true Git branch stacking (`parent_change_id` in `change_repo_prs`) applies strictly within the same repository. Both the Web SVG DAG and the TUI ASCII DAG render these two relationships distinctly.
+- **Conflict Resolution & `merge-verifier`:** Under `conflict_policy.mode: harness_resolve`, multi-repo conflicts serialize cleanly per repository (`ConflictRepoContext`) through an immutable attempt chain: `conflict_resolve` (`careful-implementer`) → **`merge_verify`** (**`merge-verifier`**, auditing SHA-256-pinned `conflict-report.md`, `original.diff`, `parent-merge.diff`, and `resolved.diff`) → `test_review` → `pr_signoff` → `push_pr`. Under `mode: human_gate`, conflicts escalate straight to an operator decision.
+- **Head-Bound Merge Confirmation:** Stages with `require_human_confirm: true` bind a full-set `target_repos` head SHA fingerprint so a merge approval can never apply to newly pushed commits or stale bases.
 
 ---
 
-## 4. Differentiating Quality Gates
+## 3. Interactive Human Gates & Human Agency
 
-### Cross-Architecture Check
-Validates a Change's diff against system-wide invariants before a PR reaches reviewers:
-- Deterministic `topology.yaml` rules (`DeclaredRule` + `HardBlocker`) auto-backtrack by default.
-- LLM-inferred architectural findings (`LlmInferred`) surface as actionable advisory cards at review gates unless `project.strict_arch_blocking` is enabled.
-- Operates across **multiple repositories** within a Project so cross-cutting changes (e.g., API + SDK + Web) are verified coherently.
+### Two Gate Classes
+1. **Worker-Delivered Gates (`Ask`, `Brief`, `Grill`):**
+   - Triggered mid-turn by a running `pi` harness calling `factory_ask`, `factory_brief`, or `factory_grill` via `factory-bridge.ts`.
+   - Coordinator persists the gate in SQLite; when you respond in the Web UI, `factory-tui`, or `factory gate resolve`, the response is written atomically to `<gate_id>.res.json` (temp + rename, auto-repaired on restart) to resume the exact waiting harness turn.
+2. **Coordinator-Only Gates (`StageApproval`, `HumanStageDecision`):**
+   - Never touch worker `.res.json` files or require a live harness process.
+   - `HumanStageDecision` drives zero-harness `kind: human` stages (`enqueue`, `plan_signoff`, `pr_signoff`, head-bound merge confirmation).
+   - Both the Web UI and `factory-tui` enforce **explicit human selection** (no accidental instant-Enter approvals).
 
-### Living Documentation Engine
-Treats documentation as a first-class artifact alongside code and tests:
-- Code-local docs and `in_repo_memory_paths` update inside each Change's own open PR (`living-docs` check in `test_review`).
-- Cross-cutting narrative docs and Factory Memory Repo distillation run in a configurable closing `doc` stage after all Changes in a Plan merge (never mutating target code repositories outside an open PR).
-
----
-
-## 5. Personas & Model Fallback Policies
-
-A **Persona** is a centralized, versioned execution profile decoupled from any single coding-agent harness:
-- **Built-In Roles:** `staff-explorer`, `staff-architect`, `careful-implementer`, `test-verifier`, `adversarial-reviewer`, `merge-verifier`, `release-operator`, and `docs-curator`.
-- **Ordered Model Failover & Budget Caps:** Primary model plus ordered fallback chain with automatic failover on transient errors (`429`, `5xx`, timeouts), visible failover logging in the Task-History Graph, and hard per-stage budget caps.
-- **Explicit 3-Layer Opt-In Tooling:** Skills, extensions, and MCP servers merge deterministically (`Global -> Project -> Persona`); personal `~/.pi/agent/mcp.json` is never silently inherited.
+### Human Takeover Lease (`PausedForTakeover`)
+**Human agency always wins:**
+- At any point during a `harness` stage, send mid-turn guidance (**Steer** / **Follow-up** / **Abort Turn**) or switch your active **Rex** pane directly to the running agent (`Switch Rex to Agent ↗`, TUI `x`, or `factory run rex`).
+- Submitting interactive input inside the live Rex `pi` pane causes `factory-bridge.ts` to emit a `human_takeover_started` event; once ingested by the daemon watcher, the attempt enters a durable **`PausedForTakeover`** lease.
+- While the lease is active, the coordinator **freezes** stage advancement, rebases/restacks, force-pushes, plan-supersession teardown, control-action replay, queued launches, and automated merges until you explicitly hand control back (**Hand Back to Factory** / `factory run handback`).
 
 ---
 
-## 6. Orthogonal 6-Dimension Hybrid Memory
+## 4. Differentiating Quality Gates (Cross-Architecture & Living Docs)
 
-Institutional engineering knowledge is organized along **three orthogonal axes (six first-class dimensions)** so context compounds across runs without prompt bloat or silent rot:
+- **Cross-Architecture Check:** Evaluates diffs against declared multi-repo boundaries in `projects/<slug>/topology.yaml`.
+  - Deterministic `DeclaredRule` + `HardBlocker` violations auto-backtrack by default.
+  - `LlmInferred` findings surface as actionable `Advisory` cards unless `project.strict_arch_blocking` is enabled.
+- **Living Documentation:** Keeps code-local docs and `in_repo_memory_paths` updated inside each Change's own PR, while cross-cutting narrative docs and Factory Memory Repo distillation run in the closing `doc` stage (`docs-curator`) after all Changes merge.
+- *(Current v0.1.0 wiring note: Automatic Cross-Arch, Living-Docs, and `memory-proposals.json` ingestion runs on the legacy M1a 6-stage engine path; live Workflow v2 stage completion stores `strict_arch_blocking` on projects and displays emitted artifacts in the DAG inspector, with automatic v2 check-runner wiring tracked as an immediate follow-up.)*
+
+---
+
+## 5. Personas, Failover, Budgets & 3-Layer Opt-In MCP Security
+
+A **Persona** is a harness-agnostic execution profile managed via Web Hub (`/hub?tab=personas`) or `factory persona`:
+- **8 Protected Built-In Roles** *(editable, protected from deletion with `409 Conflict`)*:
+  `staff-explorer`, `staff-architect`, `careful-implementer`, `test-verifier`, `adversarial-reviewer`, `merge-verifier`, `release-operator`, and `docs-curator`.
+- **Ordered Model Failover & Budget Caps:** Primary model plus ordered fallback chain (`provider/model-id:thinking`) with automatic failover after `max_transient_errors_before_failover` transient errors (`429`, `5xx`, timeouts) and hard per-stage USD budget caps (`stage_budget_cap_usd`).
+- **Security & Isolation Hygiene:**
+  - **No Secret Leakage:** Secrets are never placed in CLI argv, `rex --env`, or Execution Bundles. MCP servers specify `env_passthrough` by **environment variable name only** (resolved on the worker at runtime).
+  - **3-Layer Opt-In MCP Allowlist (`Global -> Project -> Persona`):** Personal `~/.pi/agent/mcp.json` is **never** inherited silently. When the effective allowlist is empty, Pi launches with `--no-mcp`.
+  - **Repo Trust Safety:** Pi launches with `--no-approve` by default unless a project explicitly opts into `trust_project_pi: true`.
+
+---
+
+## 6. Orthogonal 6-Dimension Hybrid Memory & 3-Tier Governance
+
+Institutional knowledge is organized along **three orthogonal axes (six dimensions)** so context compounds across runs without prompt bloat or silent drift:
 
 | Axis | Dimension | Scope | Storage | Default Governance |
 |---|---|---|---|---|
-| **Domain (WHAT)** | **Global** | Org standards, security policies | Factory Memory Git Repo (`global/`) | `strict_pr` (never silent) |
+| **Domain (WHAT)** | **Global** | Org standards, security baselines | Factory Memory Git Repo (`global/`) | `strict_pr` (never silent) |
 | **Domain (WHAT)** | **Project** | `topology.yaml`, cross-repo ADRs, contracts | Factory Memory Git Repo (`projects/<slug>/`) | `strict_pr` (`topology.yaml`) / `approval_gate` (ADRs) |
-| **Domain (WHAT)** | **Repository** | Build/test quirks, conventions, hot spots | **Hybrid:** Factory Memory Git Repo (`repos/<slug>/`) + optional `in_repo_memory_paths` (`AGENTS.md`, `docs/adr/`) | `auto_with_awareness` (factory-repo) / **edited inside Change PR** (in-repo) |
-| **Craft (HOW)** | **Workflow-Type** | Playbook lessons per workflow (`bugfix-fast`, `refactor-stacked`) | Factory Memory Git Repo (`workflows/<id>/`) | `auto_with_awareness` |
-| **Craft (HOW)** | **Persona** | Role heuristics (`adversarial-reviewer` traps, `merge-verifier` checks) | Factory Memory Git Repo (`personas/<id>/`) | `auto_with_awareness` |
-| **Working (THIS)** | **Task** | Workflow-configured working memory (`initiative` & `change` scopes) | Coordinator workspace files + SQLite index (zero target-repo noise) | Ephemeral per Run/Change; promoted explicitly |
+| **Domain (WHAT)** | **Repository** | Build/test quirks, conventions | **Hybrid:** Factory Memory Repo (`repos/<slug>/`) + `in_repo_memory_paths` (read from `default_branch`) | `approval_gate` (factory-repo) / **edited inside Change PR** (in-repo) |
+| **Craft (HOW)** | **WorkflowType** | Playbook lessons per workflow family | Factory Memory Git Repo (`workflows/<id>/`) | `auto_with_awareness` |
+| **Craft (HOW)** | **Persona** | Role checklists (`merge-verifier`, `adversarial-reviewer`) | Factory Memory Git Repo (`personas/<id>/`) | `auto_with_awareness` |
+| **Working (THIS)** | **Task** | Workflow-configured scratchpads (`initiative` & `change`) | Coordinator-local SQLite (`task_memory_entries`) | Ephemeral per Run/Change; promoted explicitly |
 
-- **Per-Stage Deterministic Slicing:** Every stage declares exact `memory.read` scopes and byte budgets so `discover` receives broad architectural context while `implement` receives laser-focused repo rules, `plan.yaml`, and PR review comments.
-- **3-Tier Governance & Awareness Feed:** High-impact rules (`Global`, `topology.yaml`, and `in_repo_memory_paths`) always require PR review or explicit approval. Low-risk operational learnings (`auto_with_awareness`) commit atomically to the Factory Memory Git Repo and surface in a non-blocking **Awareness Feed** with 1-click **Acknowledge**, **Edit**, and **Revert**.
+- **Live FTS5 Search vs. Task Storage:** SQLite FTS5 (`memory_docs` / `memory_fts`) indexes the **5 durable Git-backed dimensions** plus configured `in_repo_memory_paths` (read from each repo's `default_branch`). Ephemeral Task entries persist separately in `task_memory_entries`.
+- **Stage Bundle Compiler Status:** Live stage-bundle construction currently calls `compile_memory_slice` (Global, Project, Repository); `compile_memory_slice_v2` (all 6 dimensions + per-scope `task_max_bytes` budgets) is implemented in `factory-memory` and tracked for live bundle wiring.
+- **Crash-Safe Awareness Feed (`auto_with_awareness`):** Tier-3 promotions commit atomically to the Factory Memory Git Repo via a crash-recoverable journal (`memory_awareness_events`) and surface in `/hub?tab=memory` and `factory memory awareness` with 1-click **Acknowledge** and **Revert** (returning `revert_conflict` safely without clobbering if the block was modified).
+
+---
+
+## 7. Zero-Inbound Architecture & Vendor-Neutral Plugins
+
+- **Zero-Inbound Worker Invariant:** Workers never connect inward to the Coordinator. Local M1 runs (`LocalTransport`) and planned M2 remote fleets (`SshTransport` over OpenSSH `ControlMaster`) share identical coordinator-initiated push-bundle / poll-events / pull-artifacts semantics — zero exposed coordinator ports, NAT/VPN-safe.
+- **Vendor-Neutral Core:** `crates/factory-*` contains zero GitHub, Linear, Jira, or Datadog logic. External integrations run as isolated child processes speaking **JSON-RPC 2.0 over stdio** (`crates/factory-plugins`), starting with `plugins/factory-plugin-github/factory-plugin-github.mjs` (`pr.poll`, `pr.retarget_base`, `pr.merge`).
+
+---
+
+## 8. Canonical Glossary (A–Z)
+
+| Term | Definition |
+|---|---|
+| **Awareness Feed** | Non-blocking audit feed of Tier-3 `auto_with_awareness` Git memory commits supporting 1-click Acknowledge and crash-safe Git Revert (`memory_awareness_events`). |
+| **Change** | One concrete, mergeable delivery unit spawned from a `Plan` (a single-repo PR or coordinated multi-repo PR set) executing in an isolated git worktree. |
+| **ChangeRepoPr** | Per-repository PR state record tracking branch, base branch, PR number/URL, review/CI status, same-repo Git stacking (`parent_change_id`), and restack checkpoints. |
+| **Execution Bundle** | Immutable, content-addressed directory pushed to a worker before a stage launch containing resolved Persona config, skills/extensions, and compiled memory slice. |
+| **ExternalWait** | Zero-harness `kind: wait` parking record polled by an external JSON-RPC plugin (e.g., `pr_review_wait`) with pinned `poll_interval_secs` throttling. |
+| **Factory Memory Repo** | User-owned Git repository (`project.memory_root`) storing durable Markdown across Global, Project, Repository, WorkflowType, and Persona dimensions plus `topology.yaml`. |
+| **Gate** | Durable human-in-the-loop pause point — either worker-delivered (`Ask`, `Brief`, `Grill`) or coordinator-only (`StageApproval`, `HumanStageDecision`). |
+| **Harness** | Interactive coding-agent runtime driven via `HarnessAdapter` (`pi.dev` Tier-1 structured bridge first; PTY fallback Tier-2). |
+| **Human Takeover Lease** | Durable `PausedForTakeover` state acquired when a human interacts directly inside a live Rex agent pane, freezing all automated orchestration until explicit handback. |
+| **`merge-verifier`** | Built-in Persona that semantically audits rebase/restack conflict resolutions against SHA-256-pinned `conflict-report.md`, `original.diff`, `parent-merge.diff`, and `resolved.diff`. |
+| **MultiplexerAdapter** | Trait abstracting terminal session/pane management (`RexAdapter` primary with client focus switching; `HerderAdapter` planned for M2 fallback). |
+| **NodeTransport** | Coordinator-initiated transport trait (`LocalTransport` shipped in M1; one-way outbound `SshTransport` planned for M2). |
+| **Persona** | Centralized, harness-agnostic execution profile (instructions, ordered model failover chain, budget cap, skills/extensions, opt-in MCP allowlist). |
+| **Plan** | First-class, versioned (`v1..vN`) decomposition (`plan.yaml` + `plan.md`) owned by a `Run`, declaring 1..N `Change`s and optional delivery overrides. |
+| **Project** | Logical product spanning 1..N `Repository` entries, shared memory root, and trust/architecture policies. |
+| **Requirement** | Top-level unit of engineering work tagged with a `workflow_family` and target repositories. |
+| **Run** | Concrete execution of a `Requirement` pinned to an immutable `workflow_yaml` snapshot. |
+| **Semantic Board Column** | One of 7 canonical Kanban columns (`intake`, `discover`, `plan`, `implement`, `verify`, `pr_and_merge`, `done`) unifying mixed workflows on one Swimlane Board. |
+| **StageAttempt** | Single execution or retry of an outer or Change-scoped Stage — one node in the branching Task-History DAG. |
+| **Workflow** | Reusable, versioned YAML playbook (`WorkflowSpecV2`) defining stages, executor kinds, semantic columns, transitions, delivery strategy, conflict policy, and memory defaults. |

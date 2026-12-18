@@ -54,12 +54,12 @@ flowchart TB
 ## 2. Core Components & Workspace Layering
 
 ### Coordinator Daemon & Acyclic Cargo Workspace
-> **Implementation Runtime:** **Rust (Edition 2024)** — 10-crate acyclic Cargo workspace using `tokio`, `axum`, `rusqlite` (`bundled` SQLite WAL + FTS5), `ratatui`, and `ts-rs` (generated TypeScript contracts shared with the SvelteKit UI):
+> **Implementation Runtime:** **Rust (Edition 2024)** — 11-crate acyclic Cargo workspace using `tokio`, `axum`, `rusqlite` (`bundled` SQLite WAL + FTS5), `ratatui`, and `ts-rs` (generated TypeScript contracts shared with the SvelteKit UI):
 > - **Pure Domain:** `factory-domain` (zero I/O, zero async runtime, zero DB deps; exports `web/src/lib/generated/`).
 > - **Base Adapters & Persistence (depend only on `factory-domain`):** `factory-store`, `factory-memory`, `factory-transport`, `factory-mux`, `factory-plugins`.
 > - **Harness Layer:** `factory-harness` (`PiHarnessAdapter` + PTY fallback over `NodeTransport` & `MultiplexerAdapter`).
 > - **Orchestration Engine:** `factory-engine` (Workflow v2 state machine, versioned `Plan` → 1..N `Change`s, zero-harness `human`/`wait` stages, squash-safe stacked PR restacking & `merge-verifier`, deterministic Cross-Arch & Living-Docs checks).
-> - **Composition Roots & Clients:** `factory-daemon` (`factoryd`) and `factory-tui` (native Ratatui terminal cockpit).
+> - **Composition Roots & Clients:** `factory-daemon` (`factoryd` + embedded SvelteKit Web UI), `factory-tui` (native Ratatui terminal cockpit), and `factory-cli` (single unified `factory` release binary).
 
 The daemon owns all durable state, scheduling, artifact storage, durable memory FTS5 indexing & Awareness Journal recovery (plus separate coordinator-local Task memory storage), persona/skill bundling, and out-of-process plugin execution. Closing a browser tab or TUI never interrupts running agents.
 

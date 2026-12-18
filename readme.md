@@ -2,50 +2,57 @@
 
 A **sovereign, harness-agnostic agentic coding factory** for running parallel, playbook-driven engineering pipelines (`Discover -> Discuss -> Plan -> 1..N Changes [Implement -> Verify -> Sign-Off -> PR Wait -> Merge] -> Closing Docs`) across multiple projects and repositories — starting on a single local node (`LocalTransport`) with zero-inbound one-way outbound SSH multi-node fleets (`SshTransport`) designed for M2.
 
-> **Status:** **Milestone M1b Cockpit Implemented (Ready for M1 Live Dogfooding Verification)** — Rust Coordinator Daemon (`factoryd`), SvelteKit 2 Mission Control UI (`web/`), Native Ratatui TUI Cockpit (`factory-tui`), Pi extension bridge (`factory-bridge.ts`), and external JSON-RPC 2.0 stdio GitHub PR sensor/ops plugin (`plugins/factory-plugin-github/`). Next up: live M1 dogfooding exit check, followed by **M2 (One-Way Outbound SSH Fleet & Herder Fallback)**.
+> **Status:** **`v0.1.0` (Milestone M1b Cockpit Shipped)** — Single self-contained `factory` binary (CLI + Coordinator Daemon + embedded SvelteKit Mission Control Web UI + Native Ratatui TUI Cockpit + embedded `factory-bridge.ts`) distributed via **Homebrew** and **`mise` (`github:` backend)**.
 
-## Quick Start (Fish Shell)
+---
 
+## Install & Run in 60 Seconds (Fish Shell)
+
+### Homebrew (Recommended — macOS Apple Silicon & Linux x64/ARM64)
 ```fish
-# 1. Install frontend dependencies once
-mise run web-install
+brew tap codingfragments/tap git@github.com:codingfragments/homebrew-tap.git
+brew install codingfragments/tap/aifragments-factory
 
-# 2. Run the daemon in isolated --demo mode (or `mise run start` for live Rex + Pi)
-mise run start-demo
-
-# 3. Open either the Browser Mission Control UI or Native Ratatui TUI Cockpit
-mise run web-dev      # http://localhost:5173 (or ?demo=1 with zero backend)
-mise run tui-demo     # standalone native terminal cockpit (or `mise run tui` for live daemon)
-
-# 4. Run the full verification gate (Rust fmt, Clippy -D warnings, cargo test, Bun, SvelteKit)
-mise run check
+# Verify local toolchain & explore the interactive demo immediately
+factory doctor
+factory up --demo
 ```
 
-## Workspace Overview
+### Alternative: `mise` (`github:` Backend)
+```fish
+mise use -g github:codingfragments/aifragments-factory
+factory completions fish > ~/.config/fish/completions/factory.fish
+factory up --demo
+```
 
-- **10-Crate Acyclic Rust Workspace (`crates/`):** `factory-domain` (pure contracts + `ts-rs`) → `factory-store` (SQLite WAL+FTS5), `factory-memory` (6-dimension Orthogonal Hybrid Memory contracts, FTS5 indexing, `compile_memory_slice` + `compile_memory_slice_v2`, and crash-safe Git Awareness Journal), `factory-transport` (`LocalTransport` shipped; `SshTransport` planned for M2), `factory-mux` (`RexAdapter`), `factory-plugins` (JSON-RPC 2.0 stdio host) → `factory-harness` (`PiHarnessAdapter` + PTY fallback) → `factory-engine` (Workflow v2 DAG, versioned `Plan` → 1..N `Change`s, squash-safe stacked PR restacking & `merge-verifier`) → `factory-daemon` (`factoryd`) & `factory-tui` (`factory-tui`).
-- **Mission Control Web UI (`web/`):** SvelteKit 2 / Svelte 5 + Tailwind CSS v4 with WCAG AA Catppuccin Macchiato (dark) & Latte (light) themes, 7-column semantic Swimlane Kanban, interactive branching DAG Task-History Graph, web-native `ask`/`brief`/`grill`/`StageApproval`/`HumanStageDecision` gates, 6-Pillar Factory Hub, Static Demo Mode, and Global Local Feedback.
-- **Native Ratatui TUI Cockpit (`crates/factory-tui`):** Terminal cockpit with 7-column semantic summary bar, Runs list + ASCII branching Task-History DAG, interactive modals for all 5 gate types, one-key Rex focus jump (`x`), Global Local Feedback (`f`), Catppuccin theme toggle (`t`), and standalone `--demo` mode.
-- **Pi Harness Bridge (`extensions/pi-factory-bridge/`):** Always-interactive `pi.dev` inside Rex with Human Takeover Lease, ordered model failover, budget caps, and structured gate mailboxes.
-- **External Vendor Plugins (`plugins/`):** Strictly out-of-process JSON-RPC 2.0 stdio plugins (starting with `plugins/factory-plugin-github/factory-plugin-github.mjs`), keeping `crates/factory-*` 100% vendor-neutral.
+`factory up --demo` starts the background coordinator in isolated demo mode and opens the embedded Mission Control Web UI at `http://127.0.0.1:4170` (or pass `factory up --demo --tui` for the native terminal cockpit). Stop it anytime with `factory daemon stop`.
 
-## Documentation
+---
 
-### Core Docs (Evergreen / User-Facing Foundation)
-- [Hands-On Quickstart Tutorial](docs/tutorial.md) — Step-by-step walkthrough from the 5-minute demo tour to onboarding your local node/project and running your first live Workflow v2 pipeline.
-- [Installing & Releasing (`mise` & Homebrew)](docs/releasing.md) — Installing prebuilt `factory` releases via `mise use -g github:...` or `codingfragments/homebrew-tap`, and cutting multi-target releases.
-- [Quickstart & CLI/API Reference](docs/quickstart.md) — Running `factoryd` (`--demo` or live), SvelteKit UI, Native `factory-tui` cockpit, HTTP/SSE endpoints, external PR plugin wiring, and verification commands.
-- [Core Concepts](docs/concepts.md) — Work hierarchy (`Project → Requirement → Run → Plan → Change → StageAttempt`), Workflow v2 stage kinds (`harness`/`human`/`wait`/`change_loop`), interactive gates, stacked PRs + `merge-verifier`, Personas, and 6-dimension Orthogonal Hybrid Memory + Awareness Feed.
-- [System Architecture](docs/architecture.md) — 10-crate workspace topology, Coordinator daemon, Dual UI (SvelteKit + Native Ratatui TUI), zero-inbound transport seam (`LocalTransport` now, one-way `SshTransport` in M2), `Rex`/`Herder` multiplexer seam, and two-tier `HarnessAdapter` (`pi.dev` first).
-- [Plugin Architecture](docs/plugins.md) — Vendor-neutral out-of-process JSON-RPC 2.0 stdio host (`factory-plugins`), shipped GitHub PR sensor/ops plugin (`pr.poll`, `pr.retarget_base`, `pr.merge`), and extension points.
+## Documentation Map (By Role & Goal)
 
-### Planning Docs (Strategy, RFCs & Decisions)
-- [Product Brief](docs/planning/product-brief.md) — Vision, beachhead ICP, Day-1 adoption triggers, Open-Core model, and core invariants.
-- [Market Positioning](docs/planning/positioning.md) — Competitive matrix, positioning statement, and messaging pillars.
-- [Roadmap](docs/planning/roadmap.md) — M0–M3 phased delivery plan, M1 meaningful-hints checklist, and M1 dogfooding exit criterion.
-- **Technical RFCs & Decision Records:**
+### Fast Start (5–15 Minutes)
+- **[Quickstart Cheat Sheet](docs/quickstart.md)** — Fast install, core `factory` CLI commands, global flags (`--url`, `--json`, `--no-color`), `brew services`, and HTTP/SSE reference.
+- **[Hands-On Tutorial](docs/tutorial.md)** — Step-by-step CLI walkthrough: 5-minute demo tour → onboarding your first local Git project (`factory project add`) → running a live Workflow v2 pipeline (`factory run start`).
+
+### Deep Dives & Operator Manuals
+- **[Complete User Manual (Web UI, TUI, CLI & Advanced Settings)](docs/manual.md)** — Detailed guide to every Web Mission Control view, the 6-Pillar Factory Hub, the Ratatui TUI cockpit, every CLI option, project/persona/workflow policies, and tuning parameters.
+- **[Core Concepts & Canonical Glossary](docs/concepts.md)** — Deep dive for ICs, Staff Architects, and Platform Engineers: entity hierarchy, Workflow v2 state machine, zero-harness `human`/`wait` stages, `rebase_on_main` vs. squash-safe `stacked` PRs + `merge-verifier`, Human Takeover Lease, 3-layer opt-in MCP isolation, 6-dimension Orthogonal Hybrid Memory, and A–Z Glossary.
+- **[System Architecture](docs/architecture.md)** — 11-crate acyclic Rust workspace, Coordinator daemon, dual thin clients, zero-inbound transport seam (`LocalTransport` now, one-way `SshTransport` in M2), `Rex`/`Herder` multiplexer seam, and two-tier `HarnessAdapter`.
+- **[Plugin Architecture](docs/plugins.md)** — Vendor-neutral JSON-RPC 2.0 stdio host (`factory-plugins`), shipped GitHub PR sensor/ops plugin (`pr.poll`, `pr.retarget_base`, `pr.merge`), and extension points.
+
+### Deployment & Onboarding Guides (Choose Your Topology)
+1. **[Guide 1 — Single-Node on Your Laptop / Notebook](docs/onboarding/single-node-notebook.md)** *(Works out-of-the-box today)* — Day-1 individual operator setup with Homebrew, `brew services`, local Rex + Pi, Git Factory Memory Repo, and multi-repo onboarding.
+2. **[Guide 2 — Multiple Worker Nodes Registered](docs/onboarding/multi-node-fleet.md)** *(Prep today + M2 fleet blueprint)* — Zero-inbound SSH worker preparation (`ControlMaster`, `ProxyJump`, `rex -S ssh://HOST`), security & secret hygiene, and exact M1 vs. M2 scheduling boundaries.
+3. **[Guide 3 — Remote Coordinator Server (Single or Multi-Node)](docs/onboarding/remote-coordinator.md)** *(Works today via loopback SSH tunnel)* — Running `factory daemon` on a dedicated remote Linux devbox under `systemd --user` with zero exposed public ports, connecting your laptop's Browser, `factory` CLI, `factory tui`, and Rex over SSH port forwarding or Tailscale SSH.
+
+### Releasing, Contributing & Planning
+- **[Installing & Releasing (`mise` & Homebrew)](docs/releasing.md)** — Prebuilt targets, SLSA build provenance, and cutting `vX.Y.Z` tags.
+- **[Roadmap](docs/planning/roadmap.md)** — M0–M3 phased delivery plan and M1 dogfooding exit criterion.
+- **[Product Brief](docs/planning/product-brief.md)** & **[Market Positioning](docs/planning/positioning.md)**
+- **Technical RFCs & Decisions:**
   - [RFC-001: NodeTransport, MultiplexerAdapter (Rex / Herder) & One-Way SSH Sync](docs/planning/rfcs/RFC-001-transport-multiplexer-sync.md)
   - [RFC-002: HarnessAdapter & Always-Interactive Pi Extension Bridge](docs/planning/rfcs/RFC-002-pi-harness-adapter.md)
   - [RFC-003: Rust Workspace, DAG State Machine, Interactive Web Gates & Hybrid Layered Memory](docs/planning/rfcs/RFC-003-dag-gates-layered-memory.md)
-  - [RFC-004: Generalized Workflow v2, First-Class Plans/Changes, PR Sensors, Stacked PRs & Orthogonal 6-Dimension Memory](docs/planning/rfcs/RFC-004-workflow-v2-plans-stacked-prs-orthogonal-memory.md)
-  - [Decision Record: Workflow v2, Plans, Stacked PRs & Orthogonal Memory Briefing](docs/planning/decisions/2026-workflow-v2-plans-memory-briefing.md)
+  - [RFC-004: Generalized Workflow v2, Plans/Changes, PR Sensors, Stacked PRs & Orthogonal Memory](docs/planning/rfcs/RFC-004-workflow-v2-plans-stacked-prs-orthogonal-memory.md) ([Decision Record](docs/planning/decisions/2026-workflow-v2-plans-memory-briefing.md))
+  - [RFC-005: Unified `factory` CLI, Embedded Web UI, Multi-Target Releases & Homebrew Tap](docs/planning/rfcs/RFC-005-cli-packaging-release-homebrew.md)

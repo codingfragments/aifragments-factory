@@ -1,129 +1,140 @@
-# Quickstart Guide
+# Quickstart Guide (Fast CLI Cheat Sheet)
 
-> Want a guided, step-by-step walkthrough (5-minute demo tour → onboarding your first project → running a live Workflow v2 pipeline)? Start with the **[Hands-On Quickstart Tutorial](tutorial.md)**.
+> Prefer a guided step-by-step walkthrough? Read the **[Hands-On Tutorial](tutorial.md)**.  
+> Need every UI control, setting, and option explained? See the **[Complete User Manual](manual.md)**.
 
-`aifragments-factory` ships a standalone **Rust Coordinator Daemon (`factoryd`)**, a **themeable SvelteKit + Tailwind CSS v4 Mission Control Web UI (`web/`)**, and a **Native Ratatui TUI Cockpit (`factory-tui`)** — all supporting **Catppuccin Macchiato** (dark) and **Catppuccin Latte** (light) with verified WCAG AA contrast.
-
-It runs in three modes:
-1. **Standalone Demo Mode (Zero Backend):**
-   - **Browser (`?demo=1`):** Explore the 7-column semantic Swimlane Kanban, interactive branching Task-History DAG, all 5 gate types (`Ask`/`Brief`/`Grill`/`StageApproval`/`HumanStageDecision`), the 6-Pillar Factory Hub, and Global Local Feedback against deterministic fixtures.
-   - **Terminal (`mise run tui-demo`):** Explore the 7-column summary bar, Runs list + ASCII branching Task-History DAG, Pending Gates modals, compact Hub summary, and Global Local Feedback (`f`) using an in-memory SQLite demo store.
-2. **Backend Demo Mode (`factoryd run --demo` / `start --demo`):** Runs the real Axum + in-memory SQLite + FTS5 daemon seeded with multi-project / multi-repo Workflow v2 data (including stacked PRs, `merge-verifier`, 6-dimension memory, and Awareness Feed events) without spawning live Rex/Pi processes.
-3. **Live Single-Node Mode (`factoryd run` / `start`):** Runs against a persistent SQLite WAL + FTS5 database and launches real interactive `pi.dev` sessions inside isolated per-Change git worktrees and local **Rex** panes with `factory-bridge.ts`, live SSE streaming, steering via `inbox.jsonl`, Human Takeover Lease, one-click/one-key Rex focus switching, and optional out-of-process JSON-RPC PR sensors.
+All shell examples use **fish** syntax.
 
 ---
 
-## 1. Prerequisites
+## 1. Install `factory`
 
-- Rust (`cargo` / `rustc`, edition 2024)
-- Node 22+ and `pnpm` (for `web/`)
-- `bun` (for `extensions/pi-factory-bridge/factory-bridge.test.ts`)
-- `mise` (optional task runner via root `mise.toml`)
-- For Live Mode: `git`, `rex` (with Remote Control enabled in Rex.app for automatic client focus switching), and `pi` 1.8+
+The release binary is a **single self-contained executable** containing the `factory` CLI, Coordinator Daemon, embedded SvelteKit Web UI, Native Ratatui TUI Cockpit, and embedded `factory-bridge.ts` (zero Node/`pnpm` required for the UI).
+
+### Homebrew (Recommended)
+```fish
+brew tap codingfragments/tap git@github.com:codingfragments/homebrew-tap.git
+brew install codingfragments/tap/aifragments-factory
+```
+*(Installs `factory`, Fish/Zsh/Bash completions, `brew services` support, and helper assets under `(brew --prefix)/share/aifragments-factory/`.)*
+
+### Alternative: `mise` (`github:` Backend)
+```fish
+mise use -g github:codingfragments/aifragments-factory
+factory completions fish > ~/.config/fish/completions/factory.fish
+```
+
+### Live-Mode Prerequisites
+Demo mode needs nothing extra. Live single-node runs require on your `PATH`:
+- `git`
+- `rex` *(enable **Remote Control** in Rex.app for automatic pane focus switching)*
+- `pi` 1.8+
+- Optional: authenticated `gh` CLI (`gh auth status`) + Node 22+ if enabling the external GitHub PR sensor plugin (`factory-plugin-github.mjs`).
+
+Check everything in one command:
+```fish
+factory doctor
+```
 
 ---
 
-## 2. Running Locally With `mise` (Fish Shell)
+## 2. Five-Minute Command Flow
 
-### First-Time Setup
 ```fish
-mise run web-install
+# 1. Try the full UI immediately in isolated --demo mode (zero live agents, zero tokens)
+factory up --demo          # starts demo daemon + opens http://127.0.0.1:4170
+factory up --demo --tui    # or open the native Ratatui terminal cockpit
+factory daemon stop
+
+# 2. Start the persistent live daemon (SQLite WAL+FTS5 at ~/.aifragments-factory/state.db)
+factory daemon start       # or: brew services start aifragments-factory
+factory daemon status
+
+# 3. Onboard your local Git repository (auto-detects default branch & AGENTS.md)
+factory project add /path/to/my-repo --name "My App"
+
+# 4. Launch a Workflow v2 pipeline run
+factory run start \
+  --project my-app \
+  --title "Add request rate limiting" \
+  --workflow feature-sdlc-v2
+
+# 5. Inspect runs, ASCII DAG, gates, and jump straight into Rex
+factory run list --attention
+factory run dag <run-id>
+factory gate list
+factory gate resolve <gate-id> --transition start
+factory run rex <run-id>
 ```
-
-### Option A — Background Daemon + Web UI
-```fish
-# Start factoryd in the background (use `mise run start` for live Rex + Pi mode)
-mise run start-demo
-mise run status
-
-# Start SvelteKit Mission Control UI
-mise run web-dev
-
-# Later, stop the background daemon cleanly
-mise run stop
-```
-
-### Option B — Foreground Console Mode
-```fish
-# Terminal 1 — foreground daemon with live console logs (Ctrl-C to stop)
-mise run run-demo   # or: mise run run
-
-# Terminal 2 — SvelteKit UI
-mise run web-dev
-```
-Open `http://localhost:5173`. Append `?demo=1` (or click **Static Demo** in the top bar) to run purely against frontend fixtures without `factoryd`. Use the **☾ Macchiato / ☀ Latte** button in the top bar to switch themes (persisted in `localStorage`, defaulting to your OS light/dark preference).
 
 ---
 
-## 3. Daemon CLI (`run | start | stop | status`) & HTTP/SSE API
+## 3. Essential `factory` CLI Reference
 
-```text
-factoryd run    [--bind 127.0.0.1:4170] [--db <path>] [--work-root <path>] [--demo]
-factoryd start  [--bind 127.0.0.1:4170] [--db <path>] [--work-root <path>] [--demo] [--pid-file <path>] [--log-file <path>]
-factoryd stop   [--pid-file <path>]
-factoryd status [--pid-file <path>]
+Every subcommand accepts global flags:
+- `--url <URL>` *(env `FACTORY_URL`, default `http://127.0.0.1:4170`)* — target coordinator daemon
+- `--json` — machine-readable JSON output for scripts and `jq`
+- `--no-color` — disable ANSI colors (also honors `NO_COLOR`)
+
+| Category | Command | Purpose |
+|---|---|---|
+| **Quick Launch** | `factory up [--demo] [--tui \| --web \| --no-open] [--bind <addr>]` | Reuse or start loopback daemon + open Web UI or TUI |
+| | `factory doctor [-v]` | Probe `git`, `rex`, `pi`, `gh`, data dir, and daemon health |
+| **Daemon** | `factory daemon run \| start \| stop \| status \| logs [-f] [-n 100]` | Foreground/background lifecycle and log tailing |
+| **Clients** | `factory tui [--demo] [--theme macchiato\|latte] [--poll-ms 5000]` | Launch native Ratatui cockpit (`>= 60×16`) |
+| | `factory web [--demo] [--no-open]` | Print and open Mission Control Web UI URL |
+| **Projects** | `factory project list \| show <slug\|id>` | Inspect registered projects and repos |
+| | `factory project add <path>... [--name] [--slug] [--memory-root] [--default-branch] [--in-repo-memory] [--trust-pi] [--strict-arch]` | Register a 1..N-repo Git project |
+| **Runs** | `factory run start --project <p> --title <t> [--desc \| --desc-file] [--repo <r>]... [--workflow <id\|file.yaml>]` | Start a new Requirement pipeline |
+| | `factory run list [--project <p>] [--attention] [--column <col>]` | List runs (`intake\|discover\|plan\|implement\|verify\|pr_and_merge\|done`) |
+| | `factory run show <run-id>` / `factory run dag <run-id> [--all-plans]` | Inspect run details or print ASCII branching DAG |
+| | `factory run steer <attempt-id> <msg> [--follow-up]` / `abort` / `handback` / `rex <target>` | Steer, abort, hand back from takeover, or focus Rex pane |
+| **Gates** | `factory gate list [--all] [--run <id>]` | List pending (or all) interactive gates |
+| | `factory gate resolve <gate-id> [--transition <k> \| --approve \| --revise \| --response-json <file>] [--note] [--plan-yaml <file>]` | Resolve any of the 5 gate types |
+| **Hub** | `factory persona list \| show <id> \| apply <file.yaml\|json> \| delete <id>` | Full Persona CRUD |
+| | `factory workflow list \| show <id> \| validate <file.yaml>` | Inspect built-in playbooks or validate custom YAML offline |
+| | `factory memory search <q> \| proposals [--pending] \| promote <id> [--reject]` | FTS5 search & Tier-2 promotion proposals |
+| | `factory memory awareness [--unacked] \| ack <id> \| revert <id>` | Tier-3 Awareness Feed management |
+| | `factory node list` / `factory plugin list` | Inspect compute node probes & plugins |
+| **Feedback** | `factory feedback add <title> [--kind idea\|bug\|feature\|polish] [--notes]` / `list` / `export [-o file.md]` | Global local SQLite feedback backlog |
+| **Utilities** | `factory completions <fish\|zsh\|bash>` / `factory version` | Generate shell completions or check CLI & daemon versions |
+
+### Enabling the External GitHub PR Sensor Plugin (Optional)
+With `gh auth status` authenticated, pass `--pr-plugin` to `factory daemon start` (or `run`) pointing at the installed plugin script:
+
+```fish
+set plugin_script (brew --prefix)/share/aifragments-factory/plugins/factory-plugin-github/factory-plugin-github.mjs
+factory daemon stop
+factory daemon start --pr-plugin node --pr-plugin-arg $plugin_script
 ```
+*(Or set `FACTORY_PR_PLUGIN_CMD=node` and `FACTORY_PR_PLUGIN_ARGS=$plugin_script` before starting the daemon. Without a PR plugin, external `wait` stages are not polled.)*
 
-- PID metadata defaults to `~/.aifragments-factory/factoryd.pid.json` and background logs to `~/.aifragments-factory/factoryd.log`.
-- `stop` verifies the recorded PID belongs to `factoryd`, sends `SIGTERM` for graceful shutdown, and removes the PID file cleanly (idempotent if already stopped).
-- `status` exits `0` when running and `3` when stopped (auto-cleaning stale PID files).
+---
+
+## 4. Daemon HTTP/SSE API Summary
+
+Both the embedded Web UI and `factory` CLI talk strictly to the loopback HTTP + SSE API (`http://127.0.0.1:4170`):
 
 | Method & Path | Purpose |
 |---|---|
-| `GET /api/health` | Daemon version, mode, and measured local `git`/`rex`/`pi` availability |
-| `GET /api/state` | Consistent single-revision WAL `FactorySnapshot` (including Workflow v2 Plans, Changes, PRs, Waits, Awareness Feed) |
-| `GET /api/workflows` | Built-in Workflow v2 playbook catalog (`feature-sdlc-v2`, `refactor-stacked-v2`, `bugfix-fast-v2`, `research-spike-v2`, `doc-sync-v2`) |
-| `POST /api/personas`, `PUT/DELETE /api/personas/{id}` | Full Persona CRUD with validation, built-in protection (`409`), and atomic reference guards |
-| `GET /api/events` | Server-Sent Events stream (`harness_event`, `gate_pending`, `gate_resolved`, `state_updated` incl. `stream_lag_resync`) |
-| `GET /api/runs/{run_id}/events` | Persisted `HarnessEvent[]` history for one run |
-| `POST /api/projects` | Register a Project with 1..N local Repositories & sync Orthogonal Memory into FTS5 |
-| `POST /api/requirements/start` | Prepare isolated 1..N repo git worktrees, push immutable bundle, and start a Workflow v2 (or legacy v1) DAG run |
-| `GET /api/artifacts/{id}/content` | Fetch bounded artifact content (`plan.md`, `arch-check.json`, `docs-diff.md`, `merge-verify.md`) for Gate/DAG inspection |
-| `GET /api/memory/search?q=...` | Search durable Git-backed Orthogonal Memory (5 durable dimensions + configured in-repo docs) via SQLite FTS5 |
-| `POST /api/memory/proposals/{id}/accept\|reject` | Atomically promote accepted proposal into Git Memory & re-index FTS5 (or reject) |
-| `POST /api/memory/awareness/{id}/acknowledge\|revert` | Acknowledge or crash-safely Git-revert Tier-3 `auto_with_awareness` memory promotions |
-| `POST /api/stages/launch` | Quick single-stage interactive `pi` + `factory-bridge.ts` launch inside Rex (disabled in `--demo`) |
-| `POST /api/stages/{attempt_id}/steer` | Serialized, crash-safe `steer` / `follow_up` / `abort` delivery via `inbox.jsonl` |
-| `POST /api/stages/{attempt_id}/handback` | Release `PausedForTakeover` lease via `resume_takeover` |
-| `POST /api/stages/{attempt_id}/focus-rex` | Focus connected Rex.app client on the stage's pane (or return copyable `ManualHint`) |
-| `POST /api/gates/{gate_id}/resolve` | Replay-safe gate decision (`Ask`/`Brief`/`Grill`/`StageApproval`/`HumanStageDecision`) + atomic `.res.json` delivery for worker gates |
-| `GET/POST /api/feedback`, `PATCH /api/feedback/{id}`, `GET /api/feedback/export.md` | Global Local Feedback capture, triage, and Markdown export |
-
-### Optional External GitHub PR Sensor & Ops Plugin (Live Mode)
-To enable external `pr_review_wait` polling, stacked PR base retargeting, and ordered merges without coupling core crates to GitHub, ensure the GitHub CLI (`gh`) is installed and authenticated (`gh auth status`), then point `factoryd` at the out-of-process JSON-RPC 2.0 stdio plugin:
-
-```fish
-set -x FACTORY_PR_PLUGIN_CMD node
-set -x FACTORY_PR_PLUGIN_ARGS plugins/factory-plugin-github/factory-plugin-github.mjs
-mise run run
-```
+| `GET /api/health`, `GET /api/state`, `GET /api/events` | Health probes, single-revision `FactorySnapshot`, and live SSE stream |
+| `GET /api/workflows` | Built-in Workflow v2 playbook catalog |
+| `POST /api/personas`, `PUT/DELETE /api/personas/{id}` | Persona CRUD with validation & built-in/reference `409` protection |
+| `POST /api/projects`, `POST /api/requirements/start` | Project/repo onboarding & Requirement pipeline launch |
+| `GET /api/runs/{run_id}/events`, `GET /api/artifacts/{id}/content` | Persisted `HarnessEvent[]` history & bounded artifact viewer |
+| `POST /api/stages/launch`, `steer`, `handback`, `focus-rex` | Stage control, takeover handback & Rex client focus |
+| `POST /api/gates/{gate_id}/resolve` | Replay-safe gate resolution for all 5 gate types |
+| `GET /api/memory/search?q=...`, `proposals/{id}/accept\|reject`, `awareness/{id}/acknowledge\|revert` | Durable 5-dimension FTS5 search, promotions & Awareness Feed |
+| `GET/POST /api/feedback`, `PATCH /api/feedback/{id}`, `GET /api/feedback/export.md` | Local feedback CRUD & Markdown export |
 
 ---
 
-## 4. Native Ratatui TUI Cockpit (`factory-tui`)
+## Appendix — Developing & Building From Source (Contributors)
 
-Launch the terminal cockpit against a running `factoryd` daemon (SSE live updates + polling fallback) or in standalone `--demo` mode with zero daemon required:
-
+If you are contributing to `aifragments-factory` from a git checkout (Rust edition 2024, Node 22+, `pnpm`, `bun`, `mise`):
 ```fish
-# Standalone --demo mode (deterministic in-memory fixtures)
-mise run tui-demo
-
-# Live mode against factoryd on http://127.0.0.1:4170 (auto-falls back to --demo if unreachable)
-mise run tui
-
-# Custom URL / Catppuccin Latte light theme
-cargo run -p factory-tui -- --url http://127.0.0.1:4170 --theme latte
+mise run web-install
+mise run check                     # fmt, clippy -D warnings, cargo test, bun test, web check/test/build
+mise run build-release-embedded    # builds target/release/factory with embedded web/build
 ```
-
-- **Minimum terminal size:** `60×16` (below that, interactive actions pause safely until resized).
-- **Principal keybindings:** `1`/`2`/`3`/`Tab` switch views (Runs + ASCII DAG, Pending Gates, Hub Summary); `j`/`k` select Run or Gate; `J`/`K` scroll the ASCII DAG; `g` opens the interactive Gate modal (strictly for the selected Run on the Runs tab); `x` jumps Rex focus (`POST /api/stages/{id}/focus-rex`, opening a dedicated copyable command modal on fallback); `f` opens Global Local Feedback; `t` toggles Catppuccin Macchiato / Latte; `s` toggles superseded Plans; `r` refreshes; `?` help; `q`/`Ctrl-C` quits.
-- **Explicit gate confirmation:** All 5 gate types (`Ask`, `Brief`, `Grill`, `StageApproval`, `HumanStageDecision`) start with zero pre-selected decisions — press `Space` (or `a`/`r`) to choose explicitly before pressing `Enter` to submit.
-
----
-
-## 5. Running the Full Verification Gate
-
-```fish
-mise run check
-```
-(Runs `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace`, `bun test`, `pnpm --dir web check`, `pnpm --dir web test`, and `pnpm --dir web build`.)
+See [Installing & Releasing](releasing.md) for release tagging and Homebrew tap automation.
