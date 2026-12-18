@@ -41,6 +41,7 @@ Before pushing or opening any PR:
    - Run the builtin `reviewer` subagent with `model: "openai/gpt-6.3-astra"` against `git diff main...HEAD` to independently verify correctness, edge cases, test coverage, and RFC/invariant compliance.
    - Fix and re-verify any blocker or substantive finding before asking to push or open the PR.
 4. Keep `docs/` updated in the same PR whenever contracts, boundaries, or user-visible concepts change.
+5. **Archive Every Briefing in `docs/planning/productBriefs/`:** Whenever a `brief_user` briefing is run for this project, persist a Markdown record of the briefing (including its sections, locked decisions, verbatim operator notes, and inline review comments) under `docs/planning/productBriefs/` (e.g. `docs/planning/productBriefs/YYYY-MM-DD-<topic>-brief.md`).
 
 ## 4. Gitflow Discipline
 
