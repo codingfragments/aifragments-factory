@@ -24,6 +24,10 @@ const GH_REPO_RE = /^[A-Za-z0-9._-]{1,100}\/[A-Za-z0-9._-]{1,100}$/;
 const GH_ISSUE_KEY_RE = /^([A-Za-z0-9._-]{1,100}\/[A-Za-z0-9._-]{1,100})#([1-9][0-9]*)$/;
 const GH_ISSUE_URL_RE =
 	/^https:\/\/[^/\s]+\/([A-Za-z0-9._-]{1,100}\/[A-Za-z0-9._-]{1,100})\/issues\/([1-9][0-9]*)$/;
+const ISO_8601_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+const MAX_URL_BYTES = 400;
+const FIXED_UPSTREAM_PER_PAGE = 100;
+const MAX_PAGES_PER_POLL = 10;
 
 function runGh(args, cwd, stdinText) {
 	return execFileSync('gh', args, {
@@ -61,8 +65,17 @@ function validateGhRepo(repo) {
 }
 
 function validateSafeHttpsUrl(rawUrl, field) {
-	if (typeof rawUrl !== 'string' || /[\x00-\x1f\x7f\s]/.test(rawUrl)) {
-		throw new Error(`${field} must be a valid https:// URL`);
+	if (
+		typeof rawUrl !== 'string' ||
+		rawUrl.length === 0 ||
+		Buffer.byteLength(rawUrl, 'utf8') > MAX_URL_BYTES ||
+		/[\x00-\x1f\x7f\s]/.test(rawUrl) ||
+		rawUrl.includes('?') ||
+		rawUrl.includes('#')
+	) {
+		throw new Error(
+			`${field} must be a valid credential-free https:// URL (<= ${MAX_URL_BYTES} bytes, no query/fragment)`
+		);
 	}
 	let parsed;
 	try {
@@ -70,16 +83,17 @@ function validateSafeHttpsUrl(rawUrl, field) {
 	} catch {
 		throw new Error(`${field} is not a valid URL`);
 	}
-	if (
-		parsed.protocol !== 'https:' ||
-		parsed.username ||
-		parsed.password ||
-		parsed.search ||
-		parsed.hash
-	) {
+	if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
 		throw new Error(`${field} must be a credential-free https:// URL without query or fragment`);
 	}
 	return rawUrl;
+}
+
+function validateIsoTimestamp(raw, field) {
+	if (typeof raw !== 'string' || !ISO_8601_RE.test(raw) || Number.isNaN(Date.parse(raw))) {
+		throw new Error(`${field} must be a valid ISO-8601 timestamp (got ${JSON.stringify(raw)})`);
+	}
+	return raw;
 }
 
 function mapLabelsToPriority(labelNames) {
@@ -119,16 +133,37 @@ function handleTrackerPollIssues(params) {
 			: 50;
 	const limit = Math.max(1, Math.min(200, Math.trunc(rawLimit)));
 
-	let cursorLastUpdated = null;
-	let startPage = 1;
+	// Limit-independent resumable cursor:
+	// `{ since?: ISO, page: number >= 1, skip_in_page: number >= 0, max_seen_updated_at?: ISO }`
+	// Always fetches upstream at fixed `per_page = 100` (`sort=updated&direction=asc`) so changing
+	// caller `limit`, filtered pages, or equal-timestamp boundaries NEVER skip or stall!
+	let sinceIso = null;
+	let page = 1;
+	let skipInPage = 0;
+	let maxSeenUpdatedAt = null;
 	if (typeof params?.cursor_json === 'string' && params.cursor_json.trim().length > 0) {
 		const parsedCursor = JSON.parse(params.cursor_json);
-		if (parsedCursor && typeof parsedCursor.last_updated_at === 'string') {
-			cursorLastUpdated = validateSafeArg(parsedCursor.last_updated_at, 'cursor.last_updated_at');
+		if (parsedCursor && typeof parsedCursor === 'object') {
+			const rawSince = parsedCursor.since ?? parsedCursor.last_updated_at ?? null;
+			if (rawSince !== null) {
+				sinceIso = validateIsoTimestamp(rawSince, 'cursor.since');
+			}
+			if (Number.isSafeInteger(parsedCursor.page) && parsedCursor.page >= 1) {
+				page = parsedCursor.page;
+			}
+			if (Number.isSafeInteger(parsedCursor.skip_in_page) && parsedCursor.skip_in_page >= 0) {
+				skipInPage = parsedCursor.skip_in_page;
+			}
+			if (parsedCursor.max_seen_updated_at != null) {
+				maxSeenUpdatedAt = validateIsoTimestamp(
+					parsedCursor.max_seen_updated_at,
+					'cursor.max_seen_updated_at'
+				);
+			}
 		}
-		if (parsedCursor && Number.isInteger(parsedCursor.page) && parsedCursor.page >= 1) {
-			startPage = parsedCursor.page;
-		}
+	}
+	if (!maxSeenUpdatedAt && sinceIso) {
+		maxSeenUpdatedAt = sinceIso;
 	}
 
 	const labelFilters = [];
@@ -155,18 +190,11 @@ function handleTrackerPollIssues(params) {
 			? validateSafeArg(cfg.preferred_workflow_id, 'config.preferred_workflow_id')
 			: null;
 
-	// P1 #3 & P1 #6: Paginated ascending (`sort=updated&direction=asc`) REST polling with `since`
-	// guarantees ZERO skipped issues across >1 pages, equal-timestamp boundaries, and updates to
-	// older issues! Never advance the watermark past unreturned or malformed items.
-	const perPage = Math.min(100, limit);
-	const maxPages = 10;
 	const issues = [];
-	let page = startPage;
-	let hasMore = false;
-	let lastReturnedUpdatedAt = null;
-	let allReturnedEqualCursor = true;
+	let reachedEndOfStream = false;
+	let hitLimitMidPage = false;
 
-	for (let p = 0; p < maxPages && issues.length < limit; p++) {
+	for (let p = 0; p < MAX_PAGES_PER_POLL; p++) {
 		const apiArgs = [
 			'api',
 			'-X',
@@ -179,12 +207,12 @@ function handleTrackerPollIssues(params) {
 			'-f',
 			'direction=asc',
 			'-f',
-			`per_page=${perPage}`,
+			`per_page=${FIXED_UPSTREAM_PER_PAGE}`,
 			'-f',
 			`page=${page}`
 		];
-		if (cursorLastUpdated) {
-			apiArgs.push('-f', `since=${cursorLastUpdated}`);
+		if (sinceIso) {
+			apiArgs.push('-f', `since=${sinceIso}`);
 		}
 		if (labelFilters.length > 0) {
 			apiArgs.push('-f', `labels=${labelFilters.join(',')}`);
@@ -199,38 +227,55 @@ function handleTrackerPollIssues(params) {
 			throw new Error('gh api repos/:owner/:repo/issues returned non-array JSON');
 		}
 
-		for (let idx = 0; idx < list.length; idx++) {
+		for (let idx = skipInPage; idx < list.length; idx++) {
 			const item = list[idx];
-			if (!item || typeof item !== 'object') {
+			if (!item || typeof item !== 'object' || Array.isArray(item)) {
 				throw new Error('gh api returned malformed non-object issue record');
 			}
-			// GitHub REST `/issues` includes pull requests; skip PR objects cleanly
-			if (item.pull_request) continue;
-
-			const issueNumber = Number(item.number);
-			if (!Number.isInteger(issueNumber) || issueNumber <= 0) {
-				throw new Error(`gh api returned invalid issue number: ${JSON.stringify(item.number)}`);
+			// Validate strict JSON number & ISO-8601 timestamp BEFORE advancing watermark!
+			if (
+				typeof item.number !== 'number' ||
+				!Number.isSafeInteger(item.number) ||
+				item.number <= 0
+			) {
+				throw new Error(
+					`gh api returned invalid issue number: ${JSON.stringify(item.number)}`
+				);
 			}
-			const updatedAt = typeof item.updated_at === 'string' ? item.updated_at : null;
-			if (!updatedAt) {
-				throw new Error(`issue #${issueNumber} missing valid updated_at timestamp`);
+			const updatedAt = validateIsoTimestamp(item.updated_at, `issue #${item.number}.updated_at`);
+
+			// GitHub REST `/issues` includes PR objects; track watermark and skip PR items
+			if (item.pull_request) {
+				if (!maxSeenUpdatedAt || updatedAt > maxSeenUpdatedAt) {
+					maxSeenUpdatedAt = updatedAt;
+				}
+				continue;
 			}
 			if (milestoneFilter && item.milestone?.title !== milestoneFilter) {
+				if (!maxSeenUpdatedAt || updatedAt > maxSeenUpdatedAt) {
+					maxSeenUpdatedAt = updatedAt;
+				}
 				continue;
 			}
 
 			if (issues.length >= limit) {
-				hasMore = true;
+				// Exact unconsumed position preserved for next poll (limit-independent!)
+				skipInPage = idx;
+				hitLimitMidPage = true;
 				break;
 			}
 
+			if (!maxSeenUpdatedAt || updatedAt > maxSeenUpdatedAt) {
+				maxSeenUpdatedAt = updatedAt;
+			}
+
+			const issueNumber = item.number;
 			const urlStr = typeof item.html_url === 'string' ? item.html_url : null;
 			let resolvedRepo = repoSlug;
 			if (urlStr) {
 				const m = urlStr.match(GH_ISSUE_URL_RE);
 				if (m) resolvedRepo = m[1];
 			}
-			// P1 #8: Normalize repo identity to lowercase for stable case-insensitive `external_id` dedup!
 			const canonicalRepo = resolvedRepo.toLowerCase();
 			const externalKey = `${resolvedRepo}#${issueNumber}`;
 
@@ -266,31 +311,33 @@ function handleTrackerPollIssues(params) {
 					updated_at: updatedAt
 				}
 			});
-
-			lastReturnedUpdatedAt = updatedAt;
-			if (cursorLastUpdated && updatedAt !== cursorLastUpdated) {
-				allReturnedEqualCursor = false;
-			}
 		}
 
-		if (list.length < perPage) {
+		if (hitLimitMidPage) {
 			break;
 		}
-		if (issues.length >= limit) {
-			hasMore = true;
+		skipInPage = 0;
+		if (list.length < FIXED_UPSTREAM_PER_PAGE) {
+			reachedEndOfStream = true;
 			break;
 		}
 		page += 1;
 	}
 
-	let nextCursorObj = {};
-	if (hasMore && cursorLastUpdated && allReturnedEqualCursor && issues.length > 0) {
-		// Entire page shared the exact same `updated_at` timestamp — advance `page` without losing ties!
-		nextCursorObj = { last_updated_at: cursorLastUpdated, page: page + 1 };
-	} else if (lastReturnedUpdatedAt) {
-		nextCursorObj = { last_updated_at: lastReturnedUpdatedAt, page: 1 };
-	} else if (cursorLastUpdated) {
-		nextCursorObj = { last_updated_at: cursorLastUpdated, page: 1 };
+	let nextCursorObj;
+	if (reachedEndOfStream) {
+		nextCursorObj = maxSeenUpdatedAt
+			? { since: maxSeenUpdatedAt, page: 1, skip_in_page: 0 }
+			: {};
+	} else {
+		// Resumable mid-stream continuation (preserves exact `since`, `page`, `skip_in_page`, and
+		// `max_seen_updated_at` whether stopped by `limit` OR by `MAX_PAGES_PER_POLL` filtered pages!)
+		nextCursorObj = {
+			since: sinceIso,
+			page,
+			skip_in_page: skipInPage,
+			max_seen_updated_at: maxSeenUpdatedAt
+		};
 	}
 
 	return {
@@ -315,29 +362,36 @@ function handleTrackerCommentPrLink(params) {
 	const issueNumber = match[2];
 
 	const marker = `<!-- aifragments-factory:pr-link:${prUrl} -->`;
-	// P1 #5: Fetch COMPLETE paginated comment history via `gh api --paginate --slurp` and fail
-	// closed if the upstream response is malformed (never silently treating bad JSON as empty!).
+	// P1 #5: Strict fail-closed `--slurp` validation — every outer element MUST be a page array,
+	// and every comment record MUST have a string `body` before concluding the marker is absent!
 	const viewRaw = runGh(
 		['api', '--paginate', '--slurp', `repos/${repoSlug}/issues/${issueNumber}/comments`],
 		repoPath
 	);
-	const parsedComments = JSON.parse(viewRaw);
-	if (!Array.isArray(parsedComments)) {
-		throw new Error('gh api comments response must be a JSON array');
+	const parsedPages = JSON.parse(viewRaw);
+	if (!Array.isArray(parsedPages)) {
+		throw new Error('gh api --slurp comments response must be a JSON array of pages');
 	}
-	const existingComments = parsedComments.flatMap((chunk) =>
-		Array.isArray(chunk) ? chunk : [chunk]
-	);
-	for (const c of existingComments) {
-		if (!c || typeof c !== 'object') {
-			throw new Error('malformed comment record in gh api comments response');
+	for (const pageChunk of parsedPages) {
+		if (!Array.isArray(pageChunk)) {
+			throw new Error('gh api --slurp comments page entry must be a JSON array');
 		}
-		if (typeof c.body === 'string' && c.body.includes(marker)) {
-			return {
-				commented: false,
-				already_linked: true,
-				comment_url: typeof c.html_url === 'string' ? c.html_url : typeof c.url === 'string' ? c.url : null
-			};
+		for (const c of pageChunk) {
+			if (!c || typeof c !== 'object' || Array.isArray(c) || typeof c.body !== 'string') {
+				throw new Error('malformed comment record in gh api comments response');
+			}
+			if (c.body.includes(marker)) {
+				return {
+					commented: false,
+					already_linked: true,
+					comment_url:
+						typeof c.html_url === 'string'
+							? c.html_url
+							: typeof c.url === 'string'
+								? c.url
+								: null
+				};
+			}
 		}
 	}
 

@@ -183,6 +183,19 @@ async fn rfc006_phase4_security_concurrency_dry_run_and_trusted_discovery() {
     assert!(!discovered.contains_key("escaped-dir"));
     assert!(!discovered.contains_key("escaped-file"));
 
+    // Pass 2 P1 #2: A symlinked discovery root itself MUST also be rejected!
+    #[cfg(unix)]
+    {
+        let symlinked_root = base.join("symlinked-plugins-root");
+        std::os::unix::fs::symlink(&trusted_dir, &symlinked_root).unwrap();
+        let mut from_symlink_root = BTreeMap::new();
+        factory_daemon::state::scan_trusted_tracker_plugins_dir(
+            &symlinked_root,
+            &mut from_symlink_root,
+        );
+        assert!(from_symlink_root.is_empty());
+    }
+
     let store = FactoryStore::open_in_memory().unwrap();
     store
         .create_project_with_repositories(

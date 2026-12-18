@@ -1599,11 +1599,18 @@ fn is_valid_plugin_id(id: &str) -> bool {
 }
 
 /// Scan a trusted plugin directory for `factory-plugin-<id>` entries while strictly rejecting
-/// symlinked plugin folders, symlinked executables, and any canonical path escaping `dir` (P0 #2).
+/// symlinked discovery roots, symlinked plugin folders, symlinked executables, and any canonical
+/// path escaping `dir` (P0 #2 & Pass 2 P1 #2).
 pub fn scan_trusted_tracker_plugins_dir(
     dir: &Path,
     out: &mut BTreeMap<String, Arc<dyn TrackerPlugin>>,
 ) {
+    let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
+        return;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return;
+    }
     let Ok(canon_dir) = std::fs::canonicalize(dir) else {
         return;
     };

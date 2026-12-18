@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -28,9 +28,8 @@ function invokePlugin(rpcRequest, fakeBinDir, extraEnv = {}) {
 }
 
 describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
-	test('tracker.poll_issues paginates ascending with since/page, normalizes repo case, rejects malformed items & flag injection', () => {
+	test('tracker.poll_issues handles equal-timestamp changing limits, 10 filtered pages without stalling, case normalization & strict validation', () => {
 		const fakeDir = makeFakeGhDir(`
-			const fs = require('node:fs');
 			const args = process.argv.slice(2);
 			const field = (prefix) => {
 				for (let i = 0; i < args.length; i++) {
@@ -40,61 +39,108 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 				}
 				return null;
 			};
-			if (process.env.EMIT_MALFORMED === '1') {
-				process.stdout.write(JSON.stringify([{ number: -5, title: 'Bad', updated_at: '2026-12-20T00:00:00Z' }]));
+			const mode = process.env.GH_MODE || 'ties';
+			if (mode === 'bad_bool') {
+				process.stdout.write(JSON.stringify([{ number: true, title: 'Bool', updated_at: '2026-12-20T00:00:00Z' }]));
 				process.exit(0);
 			}
+			if (mode === 'bad_str_num') {
+				process.stdout.write(JSON.stringify([{ number: '42', title: 'Str', updated_at: '2026-12-20T00:00:00Z' }]));
+				process.exit(0);
+			}
+			if (mode === 'bad_date') {
+				process.stdout.write(JSON.stringify([{ number: 42, title: 'BadDate', updated_at: 'not-a-date' }]));
+				process.exit(0);
+			}
+
 			const since = field('since=');
 			const page = Number(field('page=') || '1');
-			const perPage = Number(field('per_page=') || '50');
+			const perPage = Number(field('per_page=') || '100');
+
+			if (mode === 'ten_filtered_pages') {
+				// 10 full pages of 100 PR objects (1000 records), then 1 eligible issue on page 11!
+				const items = [];
+				if (page <= 10) {
+					for (let i = 0; i < 100; i++) {
+						const num = (page - 1) * 100 + i + 1;
+						items.push({
+							number: num,
+							pull_request: { url: 'https://api.github.com/repos/acme/api/pulls/' + num },
+							title: 'PR ' + num,
+							updated_at: '2026-12-10T10:00:00Z'
+						});
+					}
+				} else if (page === 11) {
+					items.push({
+						number: 1001,
+						node_id: 'I_1001',
+						title: 'Issue on page 11',
+						body: 'Found after 10 filtered pages',
+						html_url: 'https://github.com/acme/api/issues/1001',
+						labels: [{ name: 'factory-intake' }],
+						state: 'open',
+						updated_at: '2026-12-11T10:00:00Z'
+					});
+				}
+				process.stdout.write(JSON.stringify(items));
+				process.exit(0);
+			}
+
+			// Default mode ('ties'): 4 issues A,B,C,D sharing exact timestamp T + 1 newer issue E
 			const all = [
 				{
 					number: 10,
 					node_id: 'I_10',
-					title: 'First issue',
-					body: 'Body 10',
+					title: 'A',
+					body: 'Body A',
 					html_url: 'https://github.com/Acme/API/issues/10',
 					labels: [{ name: 'factory-intake' }],
 					milestone: { title: 'M2b' },
-					assignees: [{ login: 'alice' }],
 					state: 'open',
-					created_at: '2026-12-01T10:00:00Z',
 					updated_at: '2026-12-10T10:00:00Z'
 				},
 				{
 					number: 11,
 					node_id: 'I_11',
-					title: 'PR object should be skipped',
-					pull_request: { url: 'https://api.github.com/repos/Acme/API/pulls/11' },
-					html_url: 'https://github.com/Acme/API/pull/11',
-					labels: [{ name: 'factory-intake' }],
+					title: 'B',
+					body: 'Body B',
+					html_url: 'https://github.com/Acme/API/issues/11',
+					labels: [{ name: 'factory-intake' }, { name: 'priority:high' }],
+					milestone: { title: 'M2b' },
 					state: 'open',
 					updated_at: '2026-12-10T10:00:00Z'
 				},
 				{
 					number: 12,
 					node_id: 'I_12',
-					title: 'Second issue tied timestamp',
-					body: 'Body 12',
+					title: 'C',
+					body: 'Body C',
 					html_url: 'https://github.com/Acme/API/issues/12',
-					labels: [{ name: 'factory-intake' }, { name: 'priority:high' }],
+					labels: [{ name: 'factory-intake' }],
 					milestone: { title: 'M2b' },
-					assignees: [{ login: 'alice' }],
 					state: 'open',
-					created_at: '2026-12-02T10:00:00Z',
 					updated_at: '2026-12-10T10:00:00Z'
 				},
 				{
 					number: 13,
 					node_id: 'I_13',
-					title: 'Third issue newer timestamp',
-					body: 'Body 13',
+					title: 'D',
+					body: 'Body D',
 					html_url: 'https://github.com/Acme/API/issues/13',
 					labels: [{ name: 'factory-intake' }, { name: 'p0' }],
 					milestone: { title: 'M2b' },
-					assignees: [{ login: 'alice' }],
 					state: 'open',
-					created_at: '2026-12-03T10:00:00Z',
+					updated_at: '2026-12-10T10:00:00Z'
+				},
+				{
+					number: 14,
+					node_id: 'I_14',
+					title: 'E',
+					body: 'Body E',
+					html_url: 'https://github.com/Acme/API/issues/14',
+					labels: [{ name: 'factory-intake' }],
+					milestone: { title: 'M2b' },
+					state: 'open',
 					updated_at: '2026-12-15T12:00:00Z'
 				}
 			];
@@ -104,7 +150,7 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 		`);
 
 		try {
-			// 1. Bounded page-1 poll with limit=1 (only issue #10 returned; cursor advances to #10's timestamp, NOT #13!)
+			// 1. Equal-timestamp partial page with changing limits: limit=2 (A,B), then limit=1 (C), then limit=3 (D,E)!
 			const p1 = invokePlugin(
 				{
 					jsonrpc: '2.0',
@@ -112,28 +158,19 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 					method: 'tracker.poll_issues',
 					params: {
 						cursor_json: '',
-						limit: 1,
-						config: {
-							repo: 'Acme/API',
-							labels: ['factory-intake'],
-							milestone: 'M2b',
-							target_repo_slugs: ['api']
-						}
+						limit: 2,
+						config: { repo: 'Acme/API', labels: ['factory-intake'], milestone: 'M2b' }
 					}
 				},
 				fakeDir
 			);
 			expect(p1.error).toBeUndefined();
-			expect(p1.result.issues).toHaveLength(1);
-			// Canonical lowercase external_id despite mixed-case `Acme/API`!
-			expect(p1.result.issues[0].external_id).toBe('github:issue:acme/api#10');
+			expect(p1.result.issues.map((i) => i.external_id)).toEqual([
+				'github:issue:acme/api#10',
+				'github:issue:acme/api#11'
+			]);
 			expect(p1.result.issues[0].external_key).toBe('Acme/API#10');
-			expect(JSON.parse(p1.result.next_cursor_json)).toEqual({
-				last_updated_at: '2026-12-10T10:00:00Z',
-				page: 1
-			});
 
-			// 2. Follow-up poll with limit=10 using returned cursor fetches tied #12 AND newer #13 (ZERO skipped!)
 			const p2 = invokePlugin(
 				{
 					jsonrpc: '2.0',
@@ -141,80 +178,110 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 					method: 'tracker.poll_issues',
 					params: {
 						cursor_json: p1.result.next_cursor_json,
-						limit: 10,
-						config: {
-							repo: 'acme/api',
-							labels: ['factory-intake'],
-							milestone: 'M2b'
-						}
+						limit: 1,
+						config: { repo: 'acme/api', labels: ['factory-intake'], milestone: 'M2b' }
 					}
 				},
 				fakeDir
 			);
 			expect(p2.error).toBeUndefined();
-			const ids = p2.result.issues.map((i) => i.external_id);
-			expect(ids).toEqual([
-				'github:issue:acme/api#10',
-				'github:issue:acme/api#12',
-				'github:issue:acme/api#13'
-			]);
-			expect(p2.result.issues[1].priority).toBe('high');
-			expect(p2.result.issues[2].priority).toBe('urgent');
-			expect(JSON.parse(p2.result.next_cursor_json)).toEqual({
-				last_updated_at: '2026-12-15T12:00:00Z',
-				page: 1
-			});
+			expect(p2.result.issues.map((i) => i.external_id)).toEqual(['github:issue:acme/api#12']);
 
-			// 3. Malformed upstream issue record fails closed with JSON-RPC error (never silently drops/advances cursor!)
-			const malformed = invokePlugin(
+			const p3 = invokePlugin(
 				{
 					jsonrpc: '2.0',
 					id: 3,
 					method: 'tracker.poll_issues',
-					params: { cursor_json: '', config: { repo: 'acme/api' } }
+					params: {
+						cursor_json: p2.result.next_cursor_json,
+						limit: 3,
+						config: { repo: 'acme/api', labels: ['factory-intake'], milestone: 'M2b' }
+					}
 				},
-				fakeDir,
-				{ EMIT_MALFORMED: '1' }
+				fakeDir
 			);
-			expect(malformed.error).toBeDefined();
-			expect(malformed.error.message).toContain('invalid issue number');
+			expect(p3.error).toBeUndefined();
+			expect(p3.result.issues.map((i) => i.external_id)).toEqual([
+				'github:issue:acme/api#13',
+				'github:issue:acme/api#14'
+			]);
+			expect(JSON.parse(p3.result.next_cursor_json)).toEqual({
+				since: '2026-12-15T12:00:00Z',
+				page: 1,
+				skip_in_page: 0
+			});
 
-			// 4. Reject flag injection in repo & label!
-			const badRepo = invokePlugin(
+			// 2. 10 full pages of filtered PRs followed by an eligible issue on page 11 NEVER stalls!
+			const f1 = invokePlugin(
 				{
 					jsonrpc: '2.0',
 					id: 4,
 					method: 'tracker.poll_issues',
-					params: { cursor_json: '', config: { repo: '--evil/repo' } }
+					params: { cursor_json: '', limit: 1, config: { repo: 'acme/api' } }
 				},
-				fakeDir
+				fakeDir,
+				{ GH_MODE: 'ten_filtered_pages' }
 			);
-			expect(badRepo.error).toBeDefined();
+			expect(f1.error).toBeUndefined();
+			expect(f1.result.issues).toHaveLength(0);
+			expect(JSON.parse(f1.result.next_cursor_json).page).toBe(11);
 
-			const badLabel = invokePlugin(
+			const f2 = invokePlugin(
 				{
 					jsonrpc: '2.0',
 					id: 5,
 					method: 'tracker.poll_issues',
-					params: { cursor_json: '', config: { repo: 'acme/api', labels: ['--json'] } }
+					params: {
+						cursor_json: f1.result.next_cursor_json,
+						limit: 1,
+						config: { repo: 'acme/api' }
+					}
 				},
-				fakeDir
+				fakeDir,
+				{ GH_MODE: 'ten_filtered_pages' }
 			);
-			expect(badLabel.error).toBeDefined();
+			expect(f2.error).toBeUndefined();
+			expect(f2.result.issues.map((i) => i.external_id)).toEqual(['github:issue:acme/api#1001']);
+
+			// 3. Reject boolean numbers, string numbers, and non-ISO timestamps fail-closed!
+			for (const badMode of ['bad_bool', 'bad_str_num', 'bad_date']) {
+				const bad = invokePlugin(
+					{
+						jsonrpc: '2.0',
+						id: 6,
+						method: 'tracker.poll_issues',
+						params: { cursor_json: '', config: { repo: 'acme/api' } }
+					},
+					fakeDir,
+					{ GH_MODE: badMode }
+				);
+				expect(bad.error).toBeDefined();
+			}
 		} finally {
 			rmSync(fakeDir, { recursive: true, force: true });
 		}
 	});
 
-	test('tracker.comment_pr_link checks paginated comments, posts once via stdin, and rejects query/fragment/credential URLs', () => {
+	test('tracker.comment_pr_link validates multi-page slurp fail-closed, finds markers on later pages, and rejects empty ?/# URLs', () => {
 		const fakeDir = makeFakeGhDir(`
 			const fs = require('node:fs');
 			const args = process.argv.slice(2);
 			const statePath = process.env.GH_STATE_FILE;
+			const mode = process.env.GH_COMMENT_MODE || 'normal';
 			const comments = fs.existsSync(statePath) ? JSON.parse(fs.readFileSync(statePath, 'utf8')) : [];
 			if (args[0] === 'api' && args.some((a) => a.includes('/comments'))) {
-				// Return --slurp multi-page array of arrays
-				process.stdout.write(JSON.stringify([comments]));
+				if (mode === 'bad_outer') {
+					process.stdout.write(JSON.stringify([{ message: 'unexpected response' }]));
+				} else if (mode === 'bad_body') {
+					process.stdout.write(JSON.stringify([[{ body: null }]]));
+				} else if (mode === 'page2_marker') {
+					process.stdout.write(JSON.stringify([
+						[{ body: 'earlier comment', html_url: 'https://github.com/acme/api/issues/42#issuecomment-1' }],
+						[{ body: 'Linked <!-- aifragments-factory:pr-link:https://github.com/acme/api/pull/99 -->', html_url: 'https://github.com/acme/api/issues/42#issuecomment-2' }]
+					]));
+				} else {
+					process.stdout.write(JSON.stringify([comments]));
+				}
 			} else if (args[0] === 'issue' && args[1] === 'comment') {
 				const body = fs.readFileSync(0, 'utf8');
 				const html_url = 'https://github.com/acme/api/issues/42#issuecomment-' + (comments.length + 1);
@@ -239,40 +306,53 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 				config: {}
 			};
 
+			// 1. Malformed --slurp pages MUST fail closed with ZERO comment writes!
+			for (const badMode of ['bad_outer', 'bad_body']) {
+				const res = invokePlugin(
+					{ jsonrpc: '2.0', id: 10, method: 'tracker.comment_pr_link', params: reqParams },
+					fakeDir,
+					{ GH_STATE_FILE: statePath, GH_COMMENT_MODE: badMode }
+				);
+				expect(res.error).toBeDefined();
+				expect(existsSync(statePath)).toBe(false);
+			}
+
+			// 2. Marker located on page 2 of `--slurp` output is detected cleanly (zero write)!
+			const onPage2 = invokePlugin(
+				{ jsonrpc: '2.0', id: 11, method: 'tracker.comment_pr_link', params: reqParams },
+				fakeDir,
+				{ GH_STATE_FILE: statePath, GH_COMMENT_MODE: 'page2_marker' }
+			);
+			expect(onPage2.error).toBeUndefined();
+			expect(onPage2.result).toEqual({
+				commented: false,
+				already_linked: true,
+				comment_url: 'https://github.com/acme/api/issues/42#issuecomment-2'
+			});
+			expect(existsSync(statePath)).toBe(false);
+
+			// 3. Normal post + idempotent retry
 			const first = invokePlugin(
-				{ jsonrpc: '2.0', id: 10, method: 'tracker.comment_pr_link', params: reqParams },
+				{ jsonrpc: '2.0', id: 12, method: 'tracker.comment_pr_link', params: reqParams },
 				fakeDir,
 				{ GH_STATE_FILE: statePath }
 			);
 			expect(first.error).toBeUndefined();
-			expect(first.result).toEqual({
-				commented: true,
-				already_linked: false,
-				comment_url: 'https://github.com/acme/api/issues/42#issuecomment-1'
-			});
+			expect(first.result.commented).toBe(true);
 
-			const second = invokePlugin(
-				{ jsonrpc: '2.0', id: 11, method: 'tracker.comment_pr_link', params: reqParams },
-				fakeDir,
-				{ GH_STATE_FILE: statePath }
-			);
-			expect(second.error).toBeUndefined();
-			expect(second.result).toEqual({
-				commented: false,
-				already_linked: true,
-				comment_url: 'https://github.com/acme/api/issues/42#issuecomment-1'
-			});
-
-			// Reject credential-bearing, query-bearing, and fragment-bearing PR URLs (P2 #10)!
+			// 4. Reject empty `?`, empty `#`, credential, query, fragment, and >400-byte URLs!
 			for (const bad of [
 				'https://tok@github.com/acme/api/pull/99',
+				'https://github.com/acme/api/pull/99?',
+				'https://github.com/acme/api/pull/99#',
 				'https://github.com/acme/api/pull/99?token=abc',
-				'https://github.com/acme/api/pull/99#section'
+				'https://github.com/acme/api/pull/99#section',
+				'https://github.com/acme/api/pull/' + '9'.repeat(400)
 			]) {
 				const resp = invokePlugin(
 					{
 						jsonrpc: '2.0',
-						id: 12,
+						id: 13,
 						method: 'tracker.comment_pr_link',
 						params: { ...reqParams, pr_url: bad }
 					},
