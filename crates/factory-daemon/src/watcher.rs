@@ -1092,11 +1092,27 @@ pub async fn reconcile_stage_dir(
         });
     }
 
-    // 3. Verify live multiplexer process liveness on startup & periodic sweeps (P1-7).
+    // 3. Verify live multiplexer process liveness on startup & periodic sweeps (P1-7 & RFC-006 P1).
+    //    Also sweep `NeedsIntervention` attempts whose mux process exit has NOT yet been confirmed
+    //    (e.g. invalid artifact metadata while the harness is still alive!) so Node/Plan capacity
+    //    stays occupied while alive and releases immediately upon confirmed `Exited` / `Missing`!
+    let already_exited = if attempt.status == StageAttemptStatus::NeedsIntervention {
+        state
+            .store
+            .lock()
+            .ok()
+            .and_then(|s| s.is_attempt_process_exited(&attempt.id).ok())
+            .unwrap_or(false)
+    } else {
+        false
+    };
     if check_mux_liveness
+        && !already_exited
         && matches!(
             attempt.status,
-            StageAttemptStatus::Running | StageAttemptStatus::WaitingForHuman
+            StageAttemptStatus::Running
+                | StageAttemptStatus::WaitingForHuman
+                | StageAttemptStatus::NeedsIntervention
         )
         && let Some(ref handle) = attempt.mux_handle
     {
@@ -1136,10 +1152,7 @@ fn mark_unexpected_exit(state: &AppState, attempt: &mut StageAttempt) -> Result<
         attempt.status = StageAttemptStatus::NeedsIntervention;
         attempt.ended_at_ms = Some(now_ms);
         store
-            .upsert_stage_attempt(attempt)
-            .map_err(|e| e.to_string())?;
-        store
-            .update_run_status(&attempt.run_id, RunStatus::NeedsIntervention, None, now_ms)
+            .mark_attempt_process_exited_atomic(&attempt.run_id, &attempt.id, now_ms)
             .map_err(|e| e.to_string())?;
     }
     state.broadcast(DaemonSseEvent::StateUpdated {

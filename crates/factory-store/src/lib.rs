@@ -603,10 +603,12 @@ impl FactoryStore {
     }
 
     /// Count active or admitted `kind: harness` stage attempts currently occupying execution slots
-    /// on `node_id` summed across ALL Runs (`Running`, `WaitingForHuman`, `PausedForTakeover`, OR
-    /// `Queued`/`NeedsIntervention` with an active `admitted_at_ms` reservation — so a post-spawn
-    /// quarantined reservation NEVER loses its occupied Node slot; excludes un-admitted `Queued`
-    /// attempts, zero-token `WaitingForExternal` waits, and terminal attempts).
+    /// on `node_id` summed across ALL Runs:
+    /// - `Running`, `WaitingForHuman`, `PausedForTakeover`,
+    /// - `Queued` with an active `admitted_at_ms` reservation (`mux_handle_json IS NULL`),
+    /// - `NeedsIntervention` whose process exit has NOT been confirmed (`process_exited_at_ms IS NULL`)
+    ///   and which either holds a live `mux_handle_json` OR an ambiguous pre-handle `admitted_at_ms`
+    ///   reservation (P1: live intervention stays occupied; confirmed `Exited`/`Missing` immediately frees!).
     pub fn count_active_harness_attempts_on_node(
         &self,
         node_id: &str,
@@ -618,7 +620,12 @@ impl FactoryStore {
                AND stage_kind = 'harness'
                AND (
                  status IN ('running', 'waiting_for_human', 'paused_for_takeover')
-                 OR (status IN ('queued', 'needs_intervention') AND admitted_at_ms IS NOT NULL AND mux_handle_json IS NULL)
+                 OR (status = 'queued' AND admitted_at_ms IS NOT NULL AND mux_handle_json IS NULL)
+                 OR (
+                   status = 'needs_intervention'
+                   AND process_exited_at_ms IS NULL
+                   AND (mux_handle_json IS NOT NULL OR admitted_at_ms IS NOT NULL)
+                 )
                )
                AND (?2 IS NULL OR id != ?2)",
             params![node_id, exclude_attempt_id],
@@ -628,9 +635,11 @@ impl FactoryStore {
     }
 
     /// Count distinct Changes currently occupying an active Plan concurrency slot in `plan_id` (RFC-006 §5.1).
-    /// Counts strictly Changes that have an **admitted or active harness attempt** (so parked
-    /// `conflict_resolve` attempts on Changes marked `Running` by restack NEVER count against each
-    /// other or deadlock — P1 #5!), plus Changes in `WaitingForExternal` when `count_external_waits` is true.
+    /// Counts strictly Changes that have an **admitted, active, or un-exited intervention harness attempt**
+    /// (matching `count_active_harness_attempts_on_node` identically so ambiguous spawn reservations &
+    /// still-live `NeedsIntervention` harnesses occupy Plan capacity too, while parked restack attempts
+    /// never self-block and confirmed-exited harnesses immediately free capacity!), plus Changes in
+    /// `WaitingForExternal` when `count_external_waits` is true.
     pub fn count_active_changes_in_plan(
         &self,
         plan_id: &str,
@@ -650,7 +659,12 @@ impl FactoryStore {
                          AND a.stage_kind = 'harness'
                          AND (
                            a.status IN ('running', 'waiting_for_human', 'paused_for_takeover')
-                           OR (a.status = 'queued' AND a.admitted_at_ms IS NOT NULL)
+                           OR (a.status = 'queued' AND a.admitted_at_ms IS NOT NULL AND a.mux_handle_json IS NULL)
+                           OR (
+                             a.status = 'needs_intervention'
+                             AND a.process_exited_at_ms IS NULL
+                             AND (a.mux_handle_json IS NOT NULL OR a.admitted_at_ms IS NOT NULL)
+                           )
                          )
                      )
                    )",
@@ -668,7 +682,12 @@ impl FactoryStore {
                        AND a.stage_kind = 'harness'
                        AND (
                          a.status IN ('running', 'waiting_for_human', 'paused_for_takeover')
-                         OR (a.status = 'queued' AND a.admitted_at_ms IS NOT NULL)
+                         OR (a.status = 'queued' AND a.admitted_at_ms IS NOT NULL AND a.mux_handle_json IS NULL)
+                         OR (
+                           a.status = 'needs_intervention'
+                           AND a.process_exited_at_ms IS NULL
+                           AND (a.mux_handle_json IS NOT NULL OR a.admitted_at_ms IS NOT NULL)
+                         )
                        )
                    )",
                 params![plan_id, exclude_change_id],
@@ -1080,6 +1099,47 @@ impl FactoryStore {
             }
             Ok(())
         })
+    }
+
+    /// Record confirmed mux process exit/missing (`process_exited_at_ms = exited_at_ms`),
+    /// transitioning Attempt + Run to `NeedsIntervention` AND immediately releasing Node/Plan
+    /// capacity (P1: distinguishes confirmed exit from still-live `NeedsIntervention`!).
+    pub fn mark_attempt_process_exited_atomic(
+        &self,
+        run_id: &str,
+        attempt_id: &str,
+        exited_at_ms: i64,
+    ) -> StoreResult<()> {
+        let att_ni = encode_enum(&StageAttemptStatus::NeedsIntervention)?;
+        let run_ni = encode_enum(&RunStatus::NeedsIntervention)?;
+        self.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE stage_attempts
+                 SET status = ?1,
+                     ended_at_ms = COALESCE(ended_at_ms, ?2),
+                     process_exited_at_ms = ?2
+                 WHERE id = ?3 AND run_id = ?4",
+                params![att_ni, exited_at_ms, attempt_id, run_id],
+            )?;
+            tx.execute(
+                "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                params![run_ni, exited_at_ms, run_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// True if Rex has already confirmed this attempt's mux block exited or is missing.
+    pub fn is_attempt_process_exited(&self, attempt_id: &str) -> StoreResult<bool> {
+        let exited: Option<Option<i64>> = self
+            .conn
+            .query_row(
+                "SELECT process_exited_at_ms FROM stage_attempts WHERE id = ?1",
+                params![attempt_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(exited.flatten().is_some())
     }
 
     /// Atomically clean up a rejected or failed manual M0 launch across Attempt, Run, AND
@@ -2149,8 +2209,12 @@ impl FactoryStore {
                         "UPDATE stage_attempts SET status = ?1 WHERE id = ?2 AND run_id = ?3",
                         params![wait_att, record.attempt_id, record.run_id],
                     )?;
+                    // P1: Preserve Run `needs_intervention` / `paused_for_takeover` / terminal states
+                    // when a sibling Change registers a worker gate!
                     tx.execute(
-                        "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                        "UPDATE runs SET status = ?1, updated_at_ms = ?2
+                         WHERE id = ?3
+                           AND status NOT IN ('needs_intervention', 'paused_for_takeover', 'completed', 'failed', 'cancelled')",
                         params![wait_run, now_ms, record.run_id],
                     )?;
                 } else if current_att_status == StageAttemptStatus::Succeeded
@@ -2160,7 +2224,9 @@ impl FactoryStore {
                     // keep attempt Succeeded while transitioning the Run to WaitingForHuman.
                     let wait_run = encode_enum(&RunStatus::WaitingForHuman)?;
                     tx.execute(
-                        "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                        "UPDATE runs SET status = ?1, updated_at_ms = ?2
+                         WHERE id = ?3
+                           AND status NOT IN ('needs_intervention', 'paused_for_takeover', 'completed', 'failed', 'cancelled')",
                         params![wait_run, now_ms, record.run_id],
                     )?;
                 }
@@ -2235,8 +2301,12 @@ impl FactoryStore {
                         "UPDATE stage_attempts SET status = ?1 WHERE id = ?2 AND run_id = ?3",
                         params![running_att, attempt_id, run_id],
                     )?;
+                    // P1: Preserve Run `needs_intervention` / `paused_for_takeover` / terminal states
+                    // when a sibling Change delivers a worker gate!
                     tx.execute(
-                        "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                        "UPDATE runs SET status = ?1, updated_at_ms = ?2
+                         WHERE id = ?3
+                           AND status NOT IN ('needs_intervention', 'paused_for_takeover', 'completed', 'failed', 'cancelled')",
                         params![running_run, delivered_at_ms, run_id],
                     )?;
                 }

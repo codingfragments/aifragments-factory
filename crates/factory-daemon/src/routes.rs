@@ -586,27 +586,35 @@ async fn post_launch_stage(
         }
     };
 
-    // P0 #1: Persist `spawn_started_at_ms` immediately BEFORE invoking `mux.spawn_block`.
-    // Any error from `spawn_block` (e.g. Rex `InvalidJson` after creating a live block) MUST
-    // quarantine Attempt + Run as `NeedsIntervention` while RETAINING `admitted_at_ms`!
+    // P0 #1 & P1: Persist `spawn_started_at_ms` immediately BEFORE invoking `mux.spawn_block`
+    // AND strictly require `Ok(true)`! On `Ok(false)`, abort with 409 Conflict WITHOUT spawning
+    // or overwriting lifecycle state!
     {
         let store = state
             .store
             .lock()
             .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-        if let Err(err) = store
+        match store
             .mark_harness_spawn_started_atomic(&attempt_id, chrono::Utc::now().timestamp_millis())
         {
-            let _ = store.cleanup_manual_launch_atomic(
-                &req_record.id,
-                &run_id,
-                &attempt_id,
-                StageAttemptStatus::Failed,
-                RunStatus::Failed,
-                RequirementStatus::Archived,
-                chrono::Utc::now().timestamp_millis(),
-            );
-            return Err(err.into());
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(ApiError::Conflict(format!(
+                    "manual stage launch `{attempt_id}` lost its admission reservation before spawn"
+                )));
+            }
+            Err(err) => {
+                let _ = store.cleanup_manual_launch_atomic(
+                    &req_record.id,
+                    &run_id,
+                    &attempt_id,
+                    StageAttemptStatus::Failed,
+                    RunStatus::Failed,
+                    RequirementStatus::Archived,
+                    chrono::Utc::now().timestamp_millis(),
+                );
+                return Err(err.into());
+            }
         }
     }
 

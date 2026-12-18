@@ -2630,17 +2630,125 @@ stages:
             .find(|c| c.id == "ch-p6")
             .unwrap();
         assert_eq!(ch.status, ChangeStatus::NeedsIntervention);
-        // Occupied Node slot MUST remain 1 AND survive startup `clear_stale_harness_admissions()`!
+        // P1 #3: Ambiguous Change-scoped reservation MUST stay counted in BOTH Plan occupancy branches!
+        assert_eq!(
+            s.count_active_changes_in_plan("plan-p6", false, None)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            s.count_active_changes_in_plan("plan-p6", true, None)
+                .unwrap(),
+            1
+        );
+        // P1 #3: Sibling Change worker gate registration & delivery MUST NOT overwrite Run `NeedsIntervention`!
+        s.upsert_change(&Change {
+            id: "ch-p6-sib".into(),
+            run_id: "run-p6".into(),
+            plan_id: "plan-p6".into(),
+            slug: "ch-p6-sib".into(),
+            title: "Sibling".into(),
+            target_repos: vec!["repo-p6".into()],
+            depends_on: vec![],
+            acceptance_criteria: vec![],
+            workspace: ws.clone(),
+            branch_strategy: BranchStrategy::RebaseOnMain,
+            status: ChangeStatus::Running,
+            current_stage: Some("implement".into()),
+            review_cycle_count: 0,
+            created_at_ms: 15,
+            updated_at_ms: 15,
+            merged_at_ms: None,
+        })
+        .unwrap();
+        s.upsert_stage_attempt(&StageAttempt {
+            id: "att-p6-sib".into(),
+            run_id: "run-p6".into(),
+            change_id: Some("ch-p6-sib".into()),
+            stage_id: "implement".into(),
+            stage_kind: StageKind::Harness,
+            board_column: SemanticBoardColumn::Implement,
+            stage_label: Some("Implement".into()),
+            attempt_no: 1,
+            parent_attempt_id: None,
+            transition_reason: None,
+            node_id: Some(NodeId::local()),
+            persona_id: Some("careful-implementer".into()),
+            mux_handle: None,
+            last_event_offset: 0,
+            status: StageAttemptStatus::Running,
+            verdict: None,
+            outcome_transition: None,
+            started_at_ms: 15,
+            ended_at_ms: None,
+        })
+        .unwrap();
+        let sib_gate = GateRecord {
+            id: "gate-p6-sib-ask".into(),
+            run_id: "run-p6".into(),
+            attempt_id: "att-p6-sib".into(),
+            gate_type: GateType::Ask,
+            status: GateStatus::Pending,
+            request: GatePayload::Ask {
+                questions: vec![AskQuestion {
+                    id: "q-confirm".into(),
+                    question: "Proceed?".into(),
+                    context: None,
+                    multi_select: false,
+                    options: vec![
+                        AskOption {
+                            label: "Yes".into(),
+                            description: Some("Continue".into()),
+                            recommended: true,
+                            tradeoffs: vec![],
+                        },
+                        AskOption {
+                            label: "No".into(),
+                            description: Some("Stop".into()),
+                            recommended: false,
+                            tradeoffs: vec![],
+                        },
+                    ],
+                }],
+            },
+            response: None,
+            created_at_ms: 20,
+            resolved_at_ms: None,
+        };
+        let _ = s.register_gate_and_transition(&sib_gate, 20).unwrap();
+        let run_after_reg = s
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == "run-p6")
+            .unwrap();
+        assert_eq!(run_after_reg.status, RunStatus::NeedsIntervention);
+        s.resolve_gate(
+            "gate-p6-sib-ask",
+            &serde_json::json!({ "answers": ["Yes"] }),
+            21,
+        )
+        .unwrap();
+        s.mark_gate_delivered("gate-p6-sib-ask", 22).unwrap();
+        let run_after_deliv = s
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == "run-p6")
+            .unwrap();
+        assert_eq!(run_after_deliv.status, RunStatus::NeedsIntervention);
+        // Occupied Node slot MUST remain 2 (`att-p6` quarantined + `att-p6-sib` running) AND
+        // survive startup `clear_stale_harness_admissions()`!
         assert_eq!(
             s.count_active_harness_attempts_on_node(NodeId::local().as_str(), None)
                 .unwrap(),
-            1
+            2
         );
         assert_eq!(s.clear_stale_harness_admissions().unwrap(), 0);
         assert_eq!(
             s.count_active_harness_attempts_on_node(NodeId::local().as_str(), None)
                 .unwrap(),
-            1
+            2
         );
         assert!(
             !s.list_eligible_queued_harness_attempts_fifo()
@@ -2801,7 +2909,8 @@ stages:
                 .unwrap(),
             1
         );
-        // Simulate watcher `mark_unexpected_exit` after Rex confirms `BlockStatus::Exited`!
+        // First simulate LIVE `NeedsIntervention` (e.g. invalid artifact metadata while the harness
+        // is STILL running — NO confirmed process exit yet!): Node slot MUST stay occupied (1)!
         let mut att1 = s
             .list_stage_attempts(Some("run-ex-1"))
             .unwrap()
@@ -2809,11 +2918,27 @@ stages:
             .find(|a| a.id == "att-ex-1")
             .unwrap();
         att1.status = StageAttemptStatus::NeedsIntervention;
-        att1.ended_at_ms = Some(35);
         s.upsert_stage_attempt(&att1).unwrap();
-        s.update_run_status("run-ex-1", RunStatus::NeedsIntervention, None, 35)
+        s.update_run_status("run-ex-1", RunStatus::NeedsIntervention, None, 33)
             .unwrap();
-        // Confirmed-exited harness MUST NOT leak its Node slot!
+        assert_eq!(
+            s.count_active_harness_attempts_on_node(NodeId::local().as_str(), None)
+                .unwrap(),
+            1
+        );
+    }
+    // While Run 1's `NeedsIntervention` harness is STILL alive, unrelated Run 2 MUST be parked!
+    assert_eq!(
+        StageAdmissionController::admit_or_park(&store2, "run-ex-2", "att-ex-2", 34).unwrap(),
+        AdmissionDecision::ParkedNodeCap { active: 1, cap: 1 }
+    );
+    {
+        let s = store2.lock().unwrap();
+        // Now Rex confirms `BlockStatus::Exited` -> `mark_attempt_process_exited_atomic` sets
+        // `process_exited_at_ms` and IMMEDIATELY frees the Node slot!
+        s.mark_attempt_process_exited_atomic("run-ex-1", "att-ex-1", 35)
+            .unwrap();
+        assert!(s.is_attempt_process_exited("att-ex-1").unwrap());
         assert_eq!(
             s.count_active_harness_attempts_on_node(NodeId::local().as_str(), None)
                 .unwrap(),
@@ -2825,6 +2950,221 @@ stages:
         StageAdmissionController::admit_or_park(&store2, "run-ex-2", "att-ex-2", 40).unwrap(),
         AdmissionDecision::Admitted
     );
+
+    // 3. P1 #1: If a reservation is lost during pre-spawn preparation (`mark_harness_spawn_started_atomic`
+    //    returns `Ok(false)`), `launch_queued_v2_attempt` MUST abort WITHOUT calling `spawn_block`!
+    struct DropReservationMux {
+        store_ref: Arc<Mutex<FactoryStore>>,
+        attempt_id: String,
+        spawn_calls: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl MultiplexerAdapter for DropReservationMux {
+        fn kind(&self) -> MuxKind {
+            MuxKind::Rex
+        }
+        async fn check_available(&self) -> MuxResult<MuxHealth> {
+            Ok(MuxHealth {
+                kind: MuxKind::Rex,
+                available: true,
+                version: Some("mock".into()),
+                message: None,
+            })
+        }
+        async fn ensure_session(&self, label: &str, _cwd: &str) -> MuxResult<String> {
+            // Simulate concurrent release/invalidation of the reservation before spawn!
+            let s = self.store_ref.lock().unwrap();
+            let _ = s
+                .release_harness_admission_atomic(&self.attempt_id)
+                .unwrap();
+            Ok(format!("sess-{label}"))
+        }
+        async fn spawn_block(&self, _session_id: &str, _spec: SpawnSpec) -> MuxResult<MuxHandle> {
+            self.spawn_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(MuxHandle {
+                node_id: NodeId::local(),
+                mux_kind: MuxKind::Rex,
+                session_id: "s".into(),
+                window_id: "w".into(),
+                block_id: "b".into(),
+                session_label: "lbl".into(),
+            })
+        }
+        async fn block_status(&self, _handle: &MuxHandle) -> MuxResult<BlockStatus> {
+            Ok(BlockStatus::Running)
+        }
+        async fn capture(
+            &self,
+            _handle: &MuxHandle,
+            _format: CaptureFormat,
+            _trim: bool,
+        ) -> MuxResult<String> {
+            Ok(String::new())
+        }
+        async fn send_input(
+            &self,
+            _handle: &MuxHandle,
+            _text: &str,
+            _submit: bool,
+        ) -> MuxResult<()> {
+            Ok(())
+        }
+        async fn send_key(&self, _handle: &MuxHandle, _key: &str) -> MuxResult<()> {
+            Ok(())
+        }
+        async fn kill_block(&self, _handle: &MuxHandle) -> MuxResult<()> {
+            Ok(())
+        }
+        async fn kill_session(&self, _session_id: &str) -> MuxResult<()> {
+            Ok(())
+        }
+        async fn focus_client(
+            &self,
+            _client_id: Option<&str>,
+            _handle: &MuxHandle,
+        ) -> MuxResult<FocusOutcome> {
+            Ok(FocusOutcome::ManualHint {
+                reason: "mock".into(),
+                cli_command: "rex attach".into(),
+            })
+        }
+    }
+
+    let store3 = Arc::new(Mutex::new(FactoryStore::open_in_memory().unwrap()));
+    {
+        let s = store3.lock().unwrap();
+        s.upsert_node(&Node {
+            id: NodeId::local(),
+            label: "local".into(),
+            transport_kind: TransportKind::Local,
+            mux_kind: MuxKind::Rex,
+            ssh_host: None,
+            work_root: base_dir.to_string_lossy().into_owned(),
+            projects_root: None,
+            max_concurrent_stages: Some(2),
+            health: NodeHealth {
+                status: NodeStatus::Online,
+                message: None,
+                git_available: true,
+                mux_available: true,
+                harness_available: true,
+                checked_at_ms: 1,
+            },
+        })
+        .unwrap();
+        s.upsert_persona(&ResolvedPersona {
+            id: "careful-implementer".into(),
+            name: "careful-implementer".into(),
+            role: "role".into(),
+            system_instructions: "inst".into(),
+            models: vec![ModelSpec {
+                provider: "openai".into(),
+                id: "gpt-6.3-astra".into(),
+                thinking: ThinkingLevel::Low,
+            }],
+            max_transient_errors_before_failover: 2,
+            stage_budget_cap_usd: None,
+            skills: vec![],
+            extensions: vec![],
+            mcp_allowlist: McpAllowlist::default(),
+        })
+        .unwrap();
+        s.create_project_with_repositories(
+            &Project {
+                id: "proj-drop".into(),
+                slug: "drop".into(),
+                name: "Drop".into(),
+                workflow_id: "p6-fault-v2".into(),
+                memory_root: mem_dir.to_string_lossy().into_owned(),
+                trust_project_pi: false,
+                trust_project_workflows: false,
+                strict_arch_blocking: false,
+                created_at_ms: 1,
+            },
+            &[Repository {
+                id: "repo-drop".into(),
+                project_id: "proj-drop".into(),
+                slug: "api".into(),
+                local_path: work_repo.to_string_lossy().into_owned(),
+                git_url: None,
+                rel_path: None,
+                default_branch: "main".into(),
+                arch_role: "backend".into(),
+                in_repo_memory_paths: vec![],
+            }],
+        )
+        .unwrap();
+        s.upsert_requirement(&Requirement {
+            id: "req-drop".into(),
+            project_id: "proj-drop".into(),
+            slug: "req-drop".into(),
+            title: "Drop".into(),
+            description: "desc".into(),
+            target_repo_ids: vec!["repo-drop".into()],
+            workflow_family: "bmad-agile".into(),
+            status: RequirementStatus::Active,
+            external_ref: None,
+            priority: RequirementPriority::Normal,
+            labels: vec![],
+            preferred_workflow_id: None,
+            external_metadata_json: None,
+            created_at_ms: 1,
+        })
+        .unwrap();
+        s.upsert_run(&Run {
+            id: "run-drop".into(),
+            requirement_id: "req-drop".into(),
+            workflow_id: "p6-fault-v2".into(),
+            workflow_yaml: P6_WF.into(),
+            status: RunStatus::Running,
+            current_stage: "implement".into(),
+            workspace: ws.clone(),
+            workspace_materialized: true,
+            pr_set: vec![],
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        })
+        .unwrap();
+        s.upsert_stage_attempt(&StageAttempt {
+            id: "att-drop".into(),
+            run_id: "run-drop".into(),
+            change_id: None,
+            stage_id: "implement".into(),
+            stage_kind: StageKind::Harness,
+            board_column: SemanticBoardColumn::Implement,
+            stage_label: Some("Implement".into()),
+            attempt_no: 1,
+            parent_attempt_id: None,
+            transition_reason: None,
+            node_id: Some(NodeId::local()),
+            persona_id: Some("careful-implementer".into()),
+            mux_handle: None,
+            last_event_offset: 0,
+            status: StageAttemptStatus::Queued,
+            verdict: None,
+            outcome_transition: None,
+            started_at_ms: 1,
+            ended_at_ms: None,
+        })
+        .unwrap();
+    }
+    let drop_spawns = Arc::new(AtomicUsize::new(0));
+    let drop_engine = FactoryEngine::new(
+        Arc::new(factory_transport::LocalTransport::new(NodeId::local())),
+        Arc::new(DropReservationMux {
+            store_ref: store3.clone(),
+            attempt_id: "att-drop".into(),
+            spawn_calls: drop_spawns.clone(),
+        }),
+        Arc::new(factory_harness::PiHarnessAdapter::new()),
+        base_dir.clone(),
+        None,
+    );
+    let drop_res = drop_engine
+        .launch_queued_v2_attempt(&store3, "run-drop", "att-drop")
+        .await;
+    assert!(drop_res.is_err());
+    assert_eq!(drop_spawns.load(Ordering::SeqCst), 0);
 
     let _ = std::fs::remove_dir_all(&base_dir);
 }

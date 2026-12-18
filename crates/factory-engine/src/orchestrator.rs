@@ -1293,20 +1293,29 @@ impl FactoryEngine {
             }
         };
 
-        // P0 #1: Persist `spawn_started_at_ms` immediately BEFORE invoking `mux.spawn_block`.
-        // Once we cross this boundary, ANY error from `spawn_block` (e.g. Rex `InvalidJson`
-        // after `rex window new` already created a live block!) MUST fail closed by quarantining
-        // Attempt + Run + Change as `NeedsIntervention` while RETAINING `admitted_at_ms`!
-        if let Err(err) = with_store(store, |s| {
-            s.mark_harness_spawn_started_atomic(
+        // P0 #1 & P1: Persist `spawn_started_at_ms` immediately BEFORE invoking `mux.spawn_block`
+        // AND strictly require `Ok(true)` (proving the reservation was still active & durably
+        // marked!). On `Ok(false)`, abort cleanly WITHOUT spawning or mutating lifecycle state!
+        let marked_spawn = match with_store(store, |s| {
+            Ok(s.mark_harness_spawn_started_atomic(
                 &attempt.id,
                 chrono::Utc::now().timestamp_millis(),
-            )?;
-            Ok(())
+            )?)
         }) {
-            let _ =
-                crate::admission::StageAdmissionController::release_reservation(store, &attempt.id);
-            return Err(err);
+            Ok(flag) => flag,
+            Err(err) => {
+                let _ = crate::admission::StageAdmissionController::release_reservation(
+                    store,
+                    &attempt.id,
+                );
+                return Err(err);
+            }
+        };
+        if !marked_spawn {
+            return Err(EngineError::InvalidState(format!(
+                "stage attempt `{}` lost its admission reservation before spawn; aborting without spawning",
+                attempt.id
+            )));
         }
 
         let mux_handle = match self.mux.spawn_block(&mux_session, spawn_spec).await {
