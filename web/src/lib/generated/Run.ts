@@ -3,4 +3,9 @@ import type { PrSetEntry } from "./PrSetEntry";
 import type { RequirementWorkspace } from "./RequirementWorkspace";
 import type { RunStatus } from "./RunStatus";
 
-export type Run = { id: string, requirement_id: string, workflow_id: string, workflow_yaml: string, status: RunStatus, current_stage: string, workspace: RequirementWorkspace, pr_set: Array<PrSetEntry>, created_at_ms: number, updated_at_ms: number, };
+export type Run = { id: string, requirement_id: string, workflow_id: string, workflow_yaml: string, status: RunStatus, current_stage: string, workspace: RequirementWorkspace, 
+/**
+ * True once the outer git worktrees in `workspace` have been materialized on disk;
+ * `false` while parked at an initial `kind: human` stage (`enqueue`) before any harness starts (RFC-006 §2.1).
+ */
+workspace_materialized: boolean, pr_set: Array<PrSetEntry>, created_at_ms: number, updated_at_ms: number, };

@@ -555,6 +555,21 @@ mod tests {
         CreateProjectResponse::export_all_to(&out_dir).expect("export CreateProjectResponse");
         StartRequirementRequest::export_all_to(&out_dir).expect("export StartRequirementRequest");
         StartRequirementResponse::export_all_to(&out_dir).expect("export StartRequirementResponse");
+        CreateRequirementRequest::export_all_to(&out_dir).expect("export CreateRequirementRequest");
+        CreateRequirementResponse::export_all_to(&out_dir)
+            .expect("export CreateRequirementResponse");
+        ImportRequirementsRequest::export_all_to(&out_dir)
+            .expect("export ImportRequirementsRequest");
+        ImportRequirementsResponse::export_all_to(&out_dir)
+            .expect("export ImportRequirementsResponse");
+        ListRequirementsResponse::export_all_to(&out_dir).expect("export ListRequirementsResponse");
+        PatchRequirementRequest::export_all_to(&out_dir).expect("export PatchRequirementRequest");
+        StartQueuedRequirementRequest::export_all_to(&out_dir)
+            .expect("export StartQueuedRequirementRequest");
+        PromoteFeedbackRequest::export_all_to(&out_dir).expect("export PromoteFeedbackRequest");
+        PromoteFeedbackResponse::export_all_to(&out_dir).expect("export PromoteFeedbackResponse");
+        ExternalRequirementRef::export_all_to(&out_dir).expect("export ExternalRequirementRef");
+        RequirementPriority::export_all_to(&out_dir).expect("export RequirementPriority");
         ArtifactContentResponse::export_all_to(&out_dir).expect("export ArtifactContentResponse");
         MemoryProposalDecisionResponse::export_all_to(&out_dir)
             .expect("export MemoryProposalDecisionResponse");
@@ -590,11 +605,14 @@ mod tests {
             "CreateProjectRequest",
             "CreateProjectResponse",
             "CreateRepositoryInput",
+            "CreateRequirementRequest",
+            "CreateRequirementResponse",
             "DaemonSseEvent",
             "DeletePersonaResponse",
             "DeliveryConfig",
             "ExternalEvent",
             "ExternalEventLedgerEntry",
+            "ExternalRequirementRef",
             "ExternalWait",
             "ExternalWaitStatus",
             "FactorySnapshot",
@@ -616,8 +634,11 @@ mod tests {
             "HarnessEvent",
             "HarnessTier",
             "HealthResponse",
+            "ImportRequirementsRequest",
+            "ImportRequirementsResponse",
             "LaunchStageRequest",
             "LaunchStageResponse",
+            "ListRequirementsResponse",
             "McpAllowlist",
             "McpServerSpec",
             "MemoryAwarenessActionResponse",
@@ -689,7 +710,12 @@ mod tests {
             "UpdateFeedbackStatusRequest",
             "UpdateFeedbackStatusResponse",
             "WorkflowCatalogResponse",
+            "PatchRequirementRequest",
             "PersonaActionResponse",
+            "PromoteFeedbackRequest",
+            "PromoteFeedbackResponse",
+            "RequirementPriority",
+            "StartQueuedRequirementRequest",
             "WorkflowSpec",
             "WorkflowSpecV2",
             "WorkflowStageSpec",

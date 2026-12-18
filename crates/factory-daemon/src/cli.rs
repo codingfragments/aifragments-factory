@@ -617,6 +617,9 @@ pub async fn run_foreground(args: RunArgs) -> Result<(), Box<dyn std::error::Err
     };
     if !args.demo {
         state.set_live_data_root(data_root.clone());
+        let auth_db_path = data_root.join(factory_store::auth::AUTH_DB_FILENAME);
+        let auth_store = factory_store::auth::AuthStore::open(&auth_db_path)?;
+        state.set_auth_store(auth_store);
     }
     if !args.demo && initialized_manifest.is_some() {
         state

@@ -13,6 +13,7 @@ use factory_memory::{
 use factory_mux::MultiplexerAdapter;
 use factory_plugins::{JsonRpcStdioPrPlugin, PrSensorPlugin};
 use factory_store::FactoryStore;
+use factory_store::auth::AuthStore;
 use factory_transport::NodeTransport;
 use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock, broadcast, watch};
 use uuid::Uuid;
@@ -112,6 +113,9 @@ pub struct AppState {
     config_dir: Mutex<Option<PathBuf>>,
     /// Workflows loaded strictly from `<config_dir>/workflows/*.yaml` when `config_dir` is set.
     loaded_workflows: Mutex<Option<Vec<(WorkflowSpecV2, String)>>>,
+    /// Separate local-only bearer token store (`~/.aifragments-factory/auth.db`, mode `0600`),
+    /// never persisted inside `state.db` (RFC-006 §2.3).
+    pub auth_store: Mutex<Option<AuthStore>>,
     /// Serializes Persona CRUD mutations across SQLite and `<config_dir>/personas/*.yaml` write-through.
     pub persona_crud_lock: Mutex<()>,
     inbox_seqs: Mutex<BTreeMap<String, u64>>,
@@ -182,6 +186,7 @@ impl AppState {
             live_data_root: Mutex::new(None),
             config_dir: Mutex::new(None),
             loaded_workflows: Mutex::new(None),
+            auth_store: Mutex::new(None),
             persona_crud_lock: Mutex::new(()),
             inbox_seqs: Mutex::new(BTreeMap::new()),
             attempt_locks: Mutex::new(BTreeMap::new()),
@@ -1216,6 +1221,27 @@ impl AppState {
 
     pub fn active_config_dir(&self) -> Option<PathBuf> {
         self.config_dir.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn set_auth_store(&self, auth: AuthStore) {
+        if let Ok(mut guard) = self.auth_store.lock() {
+            *guard = Some(auth);
+        }
+    }
+
+    /// Resolve a workflow's raw YAML by ID from the active config directory (if initialized)
+    /// or from compiled-in built-ins (in legacy/demo mode).
+    pub fn resolve_workflow_yaml_by_id(&self, id: &str) -> Option<String> {
+        let trimmed = id.trim();
+        if let Ok(guard) = self.loaded_workflows.lock()
+            && let Some(ref loaded) = *guard
+        {
+            return loaded
+                .iter()
+                .find(|(spec, _)| spec.id == trimmed)
+                .map(|(_, yaml)| yaml.clone());
+        }
+        factory_engine::load_builtin_workflow_yaml(trimmed).map(ToOwned::to_owned)
     }
 
     /// Active workflow catalog served by `GET /api/workflows`.

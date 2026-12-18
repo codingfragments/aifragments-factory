@@ -20,6 +20,7 @@ clap_complete.workspace = true
 factory-daemon = { path = "../factory-daemon" }
 factory-domain = { path = "../factory-domain" }
 factory-engine = { path = "../factory-engine" }
+factory-store = { path = "../factory-store" }
 factory-tui = { path = "../factory-tui" }
 reqwest.workspace = true
 serde.workspace = true
@@ -32,6 +33,5 @@ tokio.workspace = true
 axum.workspace = true
 factory-harness = { path = "../factory-harness" }
 factory-mux = { path = "../factory-mux" }
-factory-store = { path = "../factory-store" }
 factory-transport = { path = "../factory-transport" }
 uuid.workspace = true

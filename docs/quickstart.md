@@ -94,6 +94,9 @@ Every subcommand accepts global flags:
 | | `factory web [--demo] [--no-open]` | Print and open Mission Control Web UI URL |
 | **Projects** | `factory project list \| show <slug\|id>` | Inspect registered projects and repos |
 | | `factory project add <path>... [--name] [--slug] [--memory-root] [--default-branch] [--in-repo-memory] [--arch-role] [--trust-pi] [--strict-arch]` | Register a 1..N-repo Git project |
+| **Intake Backlog** | `factory req add --project <p> --title <t> [--desc \| --desc-file] [--repo <r>]... [--priority] [--label] [--workflow] [--external-id]` | Enqueue or idempotently upsert a `Queued` Requirement (0 worktrees, 0 tokens) |
+| | `factory req list [--project] [--status] [--label] [--source]` / `import <file.json\|->` / `start <req-id> [--repo] [--workflow] [--skip-enqueue]` | List, batch-import, or start `Queued` Requirements into live Runs |
+| | `factory mcp` | Coordinator-local stdio MCP server (loopback-only; read-only + safe enqueue tools) |
 | **Runs** | `factory run start --project <p> --title <t> [--desc \| --desc-file] [--repo <r>]... [--workflow <id\|file.yaml>]` | Start a new Requirement pipeline |
 | | `factory run list [--project <p>] [--attention] [--column <col>]` | List runs (`intake\|discover\|plan\|implement\|verify\|pr_and_merge\|done`) |
 | | `factory run show <run-id>` / `factory run dag <run-id> [--all-plans]` | Inspect run details or print ASCII branching DAG |
@@ -105,7 +108,8 @@ Every subcommand accepts global flags:
 | | `factory memory search <q> \| proposals [--pending] \| promote <id> [--reject]` | FTS5 search & Tier-2 promotion proposals |
 | | `factory memory awareness [--unacked] \| ack <id> \| revert <id>` | Tier-3 Awareness Feed management |
 | | `factory node list` / `factory plugin list` | Inspect compute node probes & plugins |
-| **Feedback** | `factory feedback add <title> [--kind idea\|bug\|feature\|polish] [--notes]` / `list` / `export [-o file.md]` | Global local SQLite feedback backlog |
+| **Feedback** | `factory feedback add <title> [--kind idea\|bug\|feature\|polish] [--notes]` / `list` / `promote <id> [--project <p>]` / `export [-o file.md]` | Global local SQLite feedback backlog + promotion to `Queued` Requirements |
+| **Auth Tokens** | `factory token create [--scope intake:write,read] [--label <name>]` / `list` / `revoke <id>` | Scoped local-only bearer tokens (`auth.db`, mode `0600`) |
 | **Utilities** | `factory completions <fish\|zsh\|bash>` / `factory version` | Generate shell completions or check CLI & daemon versions |
 
 ### Enabling the External GitHub PR Sensor Plugin (Optional)

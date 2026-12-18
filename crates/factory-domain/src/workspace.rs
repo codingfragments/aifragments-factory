@@ -114,6 +114,32 @@ fn default_workflow_family() -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
+pub struct ExternalRequirementRef {
+    /// Plugin or integration ID (e.g. `"github"`, `"linear"`, `"mcp"`, `"api"`, `"feedback"`).
+    pub source_plugin: String,
+    /// Stable opaque upstream identifier used for idempotent upsert/deduplication.
+    pub external_id: String,
+    /// Human-readable tracker key (e.g. `"LIN-412"`, `"org/repo#184"`).
+    #[serde(default)]
+    pub external_key: Option<String>,
+    /// Deep link back to the upstream issue.
+    #[serde(default)]
+    pub external_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum RequirementPriority {
+    Urgent,
+    High,
+    #[default]
+    Normal,
+    Low,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
 pub struct Requirement {
     pub id: String,
     pub project_id: String,
@@ -127,6 +153,16 @@ pub struct Requirement {
     pub workflow_family: String,
     #[serde(default)]
     pub status: RequirementStatus,
+    #[serde(default)]
+    pub external_ref: Option<ExternalRequirementRef>,
+    #[serde(default)]
+    pub priority: RequirementPriority,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub preferred_workflow_id: Option<String>,
+    #[serde(default)]
+    pub external_metadata_json: Option<String>,
     #[ts(type = "number")]
     pub created_at_ms: i64,
 }

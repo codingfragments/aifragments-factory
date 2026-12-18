@@ -119,6 +119,11 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				target_repo_ids: ['repo-atlas-api', 'repo-atlas-sdk', 'repo-atlas-web'],
 				workflow_family: 'feature-sdlc',
 				status: 'waiting_for_human',
+				external_ref: null,
+				priority: 'normal',
+				labels: [],
+				preferred_workflow_id: null,
+				external_metadata_json: null,
 				created_at_ms: BASE + 2_000
 			},
 			{
@@ -130,6 +135,11 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				target_repo_ids: ['repo-factory'],
 				workflow_family: 'feature-sdlc',
 				status: 'waiting_for_human',
+				external_ref: null,
+				priority: 'normal',
+				labels: [],
+				preferred_workflow_id: null,
+				external_metadata_json: null,
 				created_at_ms: BASE + 12_000
 			},
 			{
@@ -141,6 +151,11 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				target_repo_ids: ['repo-factory'],
 				workflow_family: 'feature-sdlc',
 				status: 'waiting_for_human',
+				external_ref: null,
+				priority: 'normal',
+				labels: [],
+				preferred_workflow_id: null,
+				external_metadata_json: null,
 				created_at_ms: BASE + 20_000
 			},
 			{
@@ -152,6 +167,11 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				target_repo_ids: ['repo-factory'],
 				workflow_family: 'feature-sdlc',
 				status: 'waiting_for_human',
+				external_ref: null,
+				priority: 'normal',
+				labels: [],
+				preferred_workflow_id: null,
+				external_metadata_json: null,
 				created_at_ms: BASE + 22_000
 			},
 			{
@@ -163,6 +183,11 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				target_repo_ids: ['repo-factory'],
 				workflow_family: 'feature-sdlc',
 				status: 'active',
+				external_ref: null,
+				priority: 'normal',
+				labels: [],
+				preferred_workflow_id: null,
+				external_metadata_json: null,
 				created_at_ms: BASE + 25_000
 			},
 			{
@@ -175,6 +200,11 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				target_repo_ids: ['repo-atlas-api', 'repo-atlas-sdk', 'repo-atlas-web'],
 				workflow_family: 'refactor-stacked',
 				status: 'waiting_for_human',
+				external_ref: null,
+				priority: 'high',
+				labels: ['stacked-pr'],
+				preferred_workflow_id: 'refactor-stacked-v2',
+				external_metadata_json: null,
 				created_at_ms: BASE + 30_000
 			},
 			{
@@ -186,6 +216,11 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				target_repo_ids: ['repo-factory'],
 				workflow_family: 'feature-sdlc',
 				status: 'completed',
+				external_ref: null,
+				priority: 'normal',
+				labels: [],
+				preferred_workflow_id: null,
+				external_metadata_json: null,
 				created_at_ms: BASE + 5_000
 			}
 		],
@@ -224,6 +259,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 						}
 					]
 				},
+				workspace_materialized: true,
 				pr_set: [
 					{
 						repo_id: 'repo-atlas-api',
@@ -276,6 +312,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 						}
 					]
 				},
+				workspace_materialized: true,
 				pr_set: [],
 				created_at_ms: BASE + 12_000,
 				updated_at_ms: BASE + 46_000
@@ -300,6 +337,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 						}
 					]
 				},
+				workspace_materialized: true,
 				pr_set: [],
 				created_at_ms: BASE + 20_000,
 				updated_at_ms: BASE + 45_000
@@ -324,6 +362,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 						}
 					]
 				},
+				workspace_materialized: true,
 				pr_set: [],
 				created_at_ms: BASE + 22_000,
 				updated_at_ms: BASE + 45_500
@@ -348,6 +387,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 						}
 					]
 				},
+				workspace_materialized: true,
 				pr_set: [],
 				created_at_ms: BASE + 25_000,
 				updated_at_ms: BASE + 44_000
@@ -372,6 +412,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 						}
 					]
 				},
+				workspace_materialized: true,
 				pr_set: [],
 				created_at_ms: BASE + 5_000,
 				updated_at_ms: BASE + 10_000
@@ -410,6 +451,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 						}
 					]
 				},
+				workspace_materialized: true,
 				pr_set: [],
 				created_at_ms: BASE + 30_100,
 				updated_at_ms: BASE + 62_000

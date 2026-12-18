@@ -4,11 +4,15 @@ use ts_rs::TS;
 use crate::gates::GateType;
 use crate::harness::{HarnessEvent, MuxHandle};
 use crate::memory::{
-    FeedbackKind, FeedbackStatus, MemoryAwarenessEvent, MemoryDoc, MemoryProposalStatus,
+    FeedbackItem, FeedbackKind, FeedbackStatus, MemoryAwarenessEvent, MemoryDoc,
+    MemoryProposalStatus,
 };
 use crate::persona::ResolvedPersona;
-use crate::workflow::{ArtifactRecord, WorkflowSpecV2};
-use crate::workspace::{NodeHealth, Project, Repository, RequirementWorkspace};
+use crate::workflow::{ArtifactRecord, DeliveryConfig, WorkflowSpecV2};
+use crate::workspace::{
+    ExternalRequirementRef, NodeHealth, Project, Repository, Requirement, RequirementPriority,
+    RequirementWorkspace,
+};
 
 /// Normalized SSE event pushed over `GET /api/events`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -214,6 +218,123 @@ pub struct StartRequirementResponse {
     pub attempt_id: String,
     pub bundle_hash: String,
     pub workspace: RequirementWorkspace,
+}
+
+// ---- RFC-006 Phase 1: Pure Queued Intake Backlog, Integration API & Feedback Promotion ----
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CreateRequirementRequest {
+    /// Target Project ID or slug.
+    pub project_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    /// Optional target repository IDs or slugs; may be left empty while `Queued` and confirmed at Run start.
+    #[serde(default)]
+    pub target_repo_ids: Vec<String>,
+    #[serde(default)]
+    pub priority: RequirementPriority,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub preferred_workflow_id: Option<String>,
+    #[serde(default)]
+    pub external_ref: Option<ExternalRequirementRef>,
+    #[serde(default)]
+    pub external_metadata_json: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CreateRequirementResponse {
+    pub requirement: Requirement,
+    pub deduped: bool,
+    pub updated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ImportRequirementsRequest {
+    pub items: Vec<CreateRequirementRequest>,
+    /// Allow updating title/description/labels even if a matching external_ref is already non-Queued (default: false).
+    #[serde(default)]
+    pub force_update_non_queued: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ImportRequirementsResponse {
+    pub created: usize,
+    pub updated: usize,
+    pub skipped: usize,
+    pub items: Vec<CreateRequirementResponse>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ListRequirementsResponse {
+    pub requirements: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PatchRequirementRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub target_repo_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub priority: Option<RequirementPriority>,
+    #[serde(default)]
+    pub labels: Option<Vec<String>>,
+    #[serde(default)]
+    pub preferred_workflow_id: Option<Option<String>>,
+    /// Set `Some(true)` to transition a `Queued` Requirement to `Archived`.
+    #[serde(default)]
+    pub archive: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct StartQueuedRequirementRequest {
+    #[serde(default)]
+    pub target_repo_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub workflow_id: Option<String>,
+    #[serde(default)]
+    pub workflow_yaml: Option<String>,
+    #[serde(default)]
+    pub delivery_override: Option<DeliveryConfig>,
+    #[serde(default)]
+    pub skip_enqueue: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PromoteFeedbackRequest {
+    /// Target Project ID or slug (defaults to feedback item's `project_id` if omitted).
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub target_repo_ids: Vec<String>,
+    #[serde(default)]
+    pub priority: RequirementPriority,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub preferred_workflow_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PromoteFeedbackResponse {
+    pub ok: bool,
+    pub feedback: FeedbackItem,
+    pub requirement: Requirement,
+    pub deduped: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

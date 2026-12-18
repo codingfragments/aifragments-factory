@@ -37,7 +37,8 @@ use crate::v2_runtime::{
     find_stage_v2, resolve_attempt_v2_transition_target, resolve_transition_target_from_key,
 };
 use crate::workflow_v2::{
-    is_legacy_v1_yaml, is_safe_workflow_task_memory_key, parse_and_validate_workflow_v2,
+    FEATURE_SDLC_V2_YAML, is_legacy_v1_yaml, is_safe_workflow_task_memory_key,
+    load_builtin_workflow_yaml, parse_and_validate_workflow_v2, validate_workflow_v2,
     workflow_needs_implicit_singleton_change,
 };
 use crate::worktrees::{WorktreeManager, validate_safe_slug};
@@ -204,6 +205,11 @@ impl FactoryEngine {
             target_repo_ids: input.target_repo_ids,
             workflow_family: "feature-sdlc".into(),
             status: RequirementStatus::Active,
+            external_ref: None,
+            priority: RequirementPriority::Normal,
+            labels: Vec::new(),
+            preferred_workflow_id: None,
+            external_metadata_json: None,
             created_at_ms: now_ms,
         };
         let run_id = format!("run-{run_uuid}");
@@ -215,6 +221,7 @@ impl FactoryEngine {
             status: RunStatus::Queued,
             current_stage: first_stage.id.clone(),
             workspace: workspace.clone(),
+            workspace_materialized: true,
             pr_set: Vec::new(),
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
@@ -1207,14 +1214,144 @@ impl FactoryEngine {
 
     // ---- RFC-004 Production Workflow v2 Execution, Human-Stage Dispatch, Sensor Polling & Merge ----
 
+    /// Progress an existing pure `Queued` Requirement into a live `Run` (RFC-006 §2.1).
+    /// Supports overriding `target_repo_ids`, `workflow_yaml`, `delivery_override`, and `skip_enqueue`,
+    /// defaulting `target_repo_ids` to all repositories in the project when omitted on both the
+    /// Requirement and the start request.
+    pub async fn start_queued_requirement(
+        &self,
+        store: &Mutex<FactoryStore>,
+        requirement_id: &str,
+        req_opts: &StartQueuedRequirementRequest,
+        resolved_workflow_yaml: Option<String>,
+    ) -> EngineResult<StartedRun> {
+        let (existing_req, all_project_repos) = with_store(store, |s| {
+            let req = s
+                .get_requirement(requirement_id)?
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "requirement",
+                    id: requirement_id.to_string(),
+                })?;
+            if req.status != RequirementStatus::Queued {
+                return Err(EngineError::InvalidState(format!(
+                    "requirement `{requirement_id}` is `{:?}` and cannot be started (must be `queued`)",
+                    req.status
+                )));
+            }
+            let repos: Vec<Repository> = s
+                .list_repositories()?
+                .into_iter()
+                .filter(|r| r.project_id == req.project_id)
+                .collect();
+            Ok((req, repos))
+        })?;
+
+        let chosen_repo_ids: Vec<String> = if let Some(ref overrides) = req_opts.target_repo_ids {
+            if overrides.is_empty() {
+                return Err(EngineError::Workspace(WorkspaceError::EmptyRepos));
+            }
+            // Accept either repo IDs or repo slugs in overrides.
+            let mut out = Vec::with_capacity(overrides.len());
+            for sel in overrides {
+                let found = all_project_repos
+                    .iter()
+                    .find(|r| r.id == *sel || r.slug == *sel)
+                    .ok_or_else(|| EngineError::NotFound {
+                        entity: "repository",
+                        id: sel.clone(),
+                    })?;
+                if !out.contains(&found.id) {
+                    out.push(found.id.clone());
+                }
+            }
+            out
+        } else if !existing_req.target_repo_ids.is_empty() {
+            existing_req.target_repo_ids.clone()
+        } else {
+            all_project_repos.iter().map(|r| r.id.clone()).collect()
+        };
+        if chosen_repo_ids.is_empty() {
+            return Err(EngineError::Workspace(WorkspaceError::EmptyRepos));
+        }
+
+        let base_workflow_yaml = resolved_workflow_yaml
+            .or_else(|| req_opts.workflow_yaml.clone())
+            .or_else(|| {
+                existing_req
+                    .preferred_workflow_id
+                    .as_deref()
+                    .and_then(load_builtin_workflow_yaml)
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| FEATURE_SDLC_V2_YAML.to_string());
+
+        let effective_workflow_yaml =
+            if let Some(ref delivery_override) = req_opts.delivery_override {
+                let mut spec = parse_and_validate_workflow_v2(&base_workflow_yaml)?;
+                spec.delivery = delivery_override.clone();
+                validate_workflow_v2(&spec)?;
+                serde_yaml::to_string(&spec).map_err(|e| EngineError::InvalidWorkflow {
+                    workflow_id: spec.id,
+                    reason: format!("failed to serialize delivery-overridden workflow: {e}"),
+                })?
+            } else {
+                base_workflow_yaml
+            };
+
+        let input = StartRequirementInput {
+            project_id: existing_req.project_id.clone(),
+            title: existing_req.title.clone(),
+            description: existing_req.description.clone(),
+            target_repo_ids: chosen_repo_ids,
+            workflow_yaml: Some(effective_workflow_yaml.clone()),
+        };
+
+        self.start_requirement_v2_inner(
+            store,
+            input,
+            effective_workflow_yaml,
+            Some(existing_req),
+            req_opts.skip_enqueue,
+        )
+        .await
+    }
+
     async fn start_requirement_v2(
         &self,
         store: &Mutex<FactoryStore>,
         input: StartRequirementInput,
         workflow_yaml: String,
     ) -> EngineResult<StartedRun> {
+        self.start_requirement_v2_inner(store, input, workflow_yaml, None, false)
+            .await
+    }
+
+    async fn start_requirement_v2_inner(
+        &self,
+        store: &Mutex<FactoryStore>,
+        input: StartRequirementInput,
+        workflow_yaml: String,
+        existing_queued: Option<Requirement>,
+        skip_enqueue: bool,
+    ) -> EngineResult<StartedRun> {
         let workflow = parse_and_validate_workflow_v2(&workflow_yaml)?;
-        let first_stage = workflow.stages[0].clone();
+        let first_stage = if skip_enqueue
+            && workflow.stages[0].kind == StageKind::Human
+            && workflow.stages[0].id == "enqueue"
+        {
+            let next_id = workflow.stages[0]
+                .transitions
+                .get("start")
+                .or_else(|| workflow.stages[0].transitions.get("approve"))
+                .cloned();
+            if let Some(nid) = next_id {
+                find_stage_v2(&workflow, &nid, false)?.clone()
+            } else {
+                workflow.stages[0].clone()
+            }
+        } else {
+            workflow.stages[0].clone()
+        };
 
         let (project, target_repos, first_persona_opt) = with_store(store, |s| {
             let project = s
@@ -1268,35 +1405,67 @@ impl FactoryEngine {
 
         let topology = load_optional_topology(&project)?;
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let req_uuid = Uuid::new_v4().simple().to_string();
         let run_uuid = Uuid::new_v4().simple().to_string();
-        let req_id = format!("req-{req_uuid}");
-        let req_slug = format!("{}-{}", slugify_short(&input.title), &req_uuid[..8]);
-        validate_safe_slug("req_slug", &req_slug)?;
+        let is_existing_queued = existing_queued.is_some();
+        let (req_id, req_slug, requirement) = if let Some(mut existing) = existing_queued {
+            validate_safe_slug("req_id", &existing.id)?;
+            validate_safe_slug("req_slug", &existing.slug)?;
+            existing.target_repo_ids = input.target_repo_ids.clone();
+            existing.workflow_family = workflow.workflow_family.clone();
+            existing.status = RequirementStatus::Active;
+            let id = existing.id.clone();
+            let slug = existing.slug.clone();
+            (id, slug, existing)
+        } else {
+            let req_uuid = Uuid::new_v4().simple().to_string();
+            let req_id = format!("req-{req_uuid}");
+            let req_slug = format!("{}-{}", slugify_short(&input.title), &req_uuid[..8]);
+            validate_safe_slug("req_slug", &req_slug)?;
+            let req = Requirement {
+                id: req_id.clone(),
+                project_id: project.id.clone(),
+                slug: req_slug.clone(),
+                title: input.title.trim().to_string(),
+                description: input.description.trim().to_string(),
+                target_repo_ids: input.target_repo_ids.clone(),
+                workflow_family: workflow.workflow_family.clone(),
+                status: RequirementStatus::Active,
+                external_ref: None,
+                priority: RequirementPriority::Normal,
+                labels: Vec::new(),
+                preferred_workflow_id: None,
+                external_metadata_json: None,
+                created_at_ms: now_ms,
+            };
+            (req_id, req_slug, req)
+        };
 
         let wt_mgr = WorktreeManager::new(self.work_root.clone());
-        let workspace = wt_mgr
-            .prepare_workspace(
-                self.transport.as_ref(),
+        // RFC-006 §2.1: Defer outer git worktree materialization when parking at an initial
+        // `kind: human` stage (such as `enqueue`), persisting a valid planned workspace descriptor
+        // with `workspace_materialized = false` until leaving `enqueue`.
+        let (workspace, workspace_materialized) = if first_stage.kind == StageKind::Human {
+            let planned = wt_mgr.plan_workspace_descriptor(
                 &project.slug,
                 &req_id,
                 &req_slug,
                 &target_repos,
-                topology.as_ref(),
-            )
-            .await?;
-
-        let requirement = Requirement {
-            id: req_id.clone(),
-            project_id: project.id.clone(),
-            slug: req_slug.clone(),
-            title: input.title.trim().to_string(),
-            description: input.description.trim().to_string(),
-            target_repo_ids: input.target_repo_ids.clone(),
-            workflow_family: workflow.workflow_family.clone(),
-            status: RequirementStatus::Active,
-            created_at_ms: now_ms,
+            )?;
+            (planned, false)
+        } else {
+            let materialized = wt_mgr
+                .prepare_workspace(
+                    self.transport.as_ref(),
+                    &project.slug,
+                    &req_id,
+                    &req_slug,
+                    &target_repos,
+                    topology.as_ref(),
+                )
+                .await?;
+            (materialized, true)
         };
+
         let run_id = format!("run-{run_uuid}");
         let needs_singleton = workflow_needs_implicit_singleton_change(&workflow);
         let singleton_change_id = if needs_singleton {
@@ -1318,6 +1487,7 @@ impl FactoryEngine {
             status: initial_run_status,
             current_stage: first_stage.id.clone(),
             workspace: workspace.clone(),
+            workspace_materialized,
             pr_set: Vec::new(),
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
@@ -1426,15 +1596,27 @@ impl FactoryEngine {
         });
 
         with_store(store, |s| {
-            s.persist_requirement_start_v2_atomic(
-                &requirement,
-                &run,
-                singleton_plan_and_change.as_ref().map(|(p, c)| (p, c)),
-                &attempt,
-                maybe_gate.as_ref(),
-                maybe_wait.as_ref(),
-                now_ms,
-            )?;
+            if is_existing_queued {
+                s.persist_queued_requirement_start_v2_atomic(
+                    &requirement,
+                    &run,
+                    singleton_plan_and_change.as_ref().map(|(p, c)| (p, c)),
+                    &attempt,
+                    maybe_gate.as_ref(),
+                    maybe_wait.as_ref(),
+                    now_ms,
+                )?;
+            } else {
+                s.persist_requirement_start_v2_atomic(
+                    &requirement,
+                    &run,
+                    singleton_plan_and_change.as_ref().map(|(p, c)| (p, c)),
+                    &attempt,
+                    maybe_gate.as_ref(),
+                    maybe_wait.as_ref(),
+                    now_ms,
+                )?;
+            }
             Ok(())
         })?;
 
@@ -2003,13 +2185,15 @@ impl FactoryEngine {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let (
             project,
-            requirement,
-            run,
+            mut requirement,
+            mut run,
             prior_attempts,
             gated_attempt,
             gate_request,
             chosen_transition,
             edited_plan_yaml,
+            edited_target_repo_ids,
+            edited_delivery_override,
         ) = with_store(store, |s| {
             let gate = s
                 .list_gates(false)?
@@ -2037,15 +2221,46 @@ impl FactoryEngine {
                 .get("plan_yaml")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
+            let edited_repos: Option<Vec<String>> = match resp.get("target_repo_ids") {
+                Some(v) if !v.is_null() => {
+                    Some(serde_json::from_value(v.clone()).map_err(|e| {
+                        EngineError::InvalidState(format!(
+                            "invalid `target_repo_ids` in HumanStageDecision response: {e}"
+                        ))
+                    })?)
+                }
+                _ => None,
+            };
+            let edited_delivery: Option<DeliveryConfig> = match resp.get("delivery_override") {
+                Some(v) if !v.is_null() => {
+                    Some(serde_json::from_value(v.clone()).map_err(|e| {
+                        EngineError::InvalidState(format!(
+                            "invalid `delivery_override` in HumanStageDecision response: {e}"
+                        ))
+                    })?)
+                }
+                _ => None,
+            };
             let (p, req, r, prior, att) = load_run_context(s, run_id, &gate.attempt_id)?;
-            Ok((p, req, r, prior, att, gate.request, chosen, edited_plan))
+            Ok((
+                p,
+                req,
+                r,
+                prior,
+                att,
+                gate.request,
+                chosen,
+                edited_plan,
+                edited_repos,
+                edited_delivery,
+            ))
         })?;
 
         if let Some(ref py) = edited_plan_yaml {
             let _ = parse_and_validate_plan_yaml(py)?;
         }
 
-        let workflow = parse_and_validate_workflow_v2(&run.workflow_yaml)?;
+        let mut workflow = parse_and_validate_workflow_v2(&run.workflow_yaml)?;
 
         // P1 #2: Handle `conflict_human_gate` (`ConflictPolicyMode::HumanGate`) resolution!
         if gated_attempt.stage_id == "conflict_human_gate"
@@ -2493,6 +2708,120 @@ impl FactoryEngine {
                 })
             }
             V2TransitionTarget::Stage(next_stage_id) => {
+                // RFC-006 §2.1: When leaving an unmaterialized initial `human` stage (`enqueue`),
+                // apply any edited `target_repo_ids` / `delivery_override` and materialize outer
+                // git worktrees idempotently before launching a harness stage!
+                if !run.workspace_materialized {
+                    let mut updated_wf_yaml: Option<String> = None;
+                    if let Some(ref del_override) = edited_delivery_override {
+                        workflow.delivery = del_override.clone();
+                        validate_workflow_v2(&workflow)?;
+                        let serialized = serde_yaml::to_string(&workflow).map_err(|e| {
+                            EngineError::InvalidWorkflow {
+                                workflow_id: workflow.id.clone(),
+                                reason: format!(
+                                    "failed to serialize updated delivery_override: {e}"
+                                ),
+                            }
+                        })?;
+                        run.workflow_yaml = serialized.clone();
+                        updated_wf_yaml = Some(serialized);
+                    }
+
+                    let resolved_repos: Vec<Repository> = with_store(store, |s| {
+                        let all_proj_repos: Vec<Repository> = s
+                            .list_repositories()?
+                            .into_iter()
+                            .filter(|r| r.project_id == project.id)
+                            .collect();
+                        let desired_ids: Vec<String> = match edited_target_repo_ids {
+                            Some(ref edited) => {
+                                if edited.is_empty() {
+                                    return Err(EngineError::Workspace(WorkspaceError::EmptyRepos));
+                                }
+                                let mut out = Vec::with_capacity(edited.len());
+                                for sel in edited {
+                                    let found = all_proj_repos
+                                        .iter()
+                                        .find(|r| r.id == *sel || r.slug == *sel)
+                                        .ok_or_else(|| EngineError::NotFound {
+                                            entity: "repository",
+                                            id: sel.clone(),
+                                        })?;
+                                    if !out.contains(&found.id) {
+                                        out.push(found.id.clone());
+                                    }
+                                }
+                                out
+                            }
+                            None => requirement.target_repo_ids.clone(),
+                        };
+                        let mut out = Vec::with_capacity(desired_ids.len());
+                        for rid in &desired_ids {
+                            let repo = all_proj_repos
+                                .iter()
+                                .find(|r| r.id == *rid)
+                                .cloned()
+                                .ok_or_else(|| EngineError::NotFound {
+                                    entity: "repository",
+                                    id: rid.clone(),
+                                })?;
+                            out.push(repo);
+                        }
+                        if out.is_empty() {
+                            return Err(EngineError::Workspace(WorkspaceError::EmptyRepos));
+                        }
+                        Ok(out)
+                    })?;
+
+                    let new_repo_ids: Vec<String> =
+                        resolved_repos.iter().map(|r| r.id.clone()).collect();
+                    let in_change_preview = gated_attempt.change_id.is_some();
+                    let next_stage_preview =
+                        find_stage_v2(&workflow, &next_stage_id, in_change_preview)?;
+                    let wt_mgr = WorktreeManager::new(self.work_root.clone());
+                    let (new_ws, now_materialized) = if next_stage_preview.kind == StageKind::Human
+                    {
+                        let planned = wt_mgr.plan_workspace_descriptor(
+                            &project.slug,
+                            &requirement.id,
+                            &requirement.slug,
+                            &resolved_repos,
+                        )?;
+                        (planned, false)
+                    } else {
+                        let topology = load_optional_topology(&project)?;
+                        let materialized = wt_mgr
+                            .prepare_workspace(
+                                self.transport.as_ref(),
+                                &project.slug,
+                                &requirement.id,
+                                &requirement.slug,
+                                &resolved_repos,
+                                topology.as_ref(),
+                            )
+                            .await?;
+                        (materialized, true)
+                    };
+
+                    with_store(store, |s| {
+                        if requirement.target_repo_ids != new_repo_ids {
+                            requirement.target_repo_ids = new_repo_ids.clone();
+                            s.upsert_requirement(&requirement)?;
+                        }
+                        s.update_run_workspace_state(
+                            run_id,
+                            &new_ws,
+                            now_materialized,
+                            updated_wf_yaml.as_deref(),
+                            now_ms,
+                        )?;
+                        Ok(())
+                    })?;
+                    run.workspace = new_ws;
+                    run.workspace_materialized = now_materialized;
+                }
+
                 let in_change = gated_attempt.change_id.is_some();
                 let next_stage = find_stage_v2(&workflow, &next_stage_id, in_change)?;
                 match next_stage.kind {

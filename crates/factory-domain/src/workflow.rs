@@ -458,6 +458,10 @@ pub struct WorkflowSpec {
     pub stages: Vec<WorkflowStageSpec>,
 }
 
+fn default_workspace_materialized() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct Run {
@@ -468,6 +472,10 @@ pub struct Run {
     pub status: RunStatus,
     pub current_stage: String,
     pub workspace: RequirementWorkspace,
+    /// True once the outer git worktrees in `workspace` have been materialized on disk;
+    /// `false` while parked at an initial `kind: human` stage (`enqueue`) before any harness starts (RFC-006 §2.1).
+    #[serde(default = "default_workspace_materialized")]
+    pub workspace_materialized: bool,
     #[serde(default)]
     pub pr_set: Vec<PrSetEntry>,
     #[ts(type = "number")]

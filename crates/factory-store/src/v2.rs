@@ -1078,6 +1078,58 @@ impl FactoryStore {
         })
     }
 
+    /// Atomically transition an existing `Queued` Requirement -> `Active` and persist its new `Run`,
+    /// optional implicit singleton `Plan` + `Change`, initial `StageAttempt`, and optional initial
+    /// `GateRecord` or `ExternalWait` in ONE `BEGIN IMMEDIATE` transaction.
+    /// Rejects concurrent double-starts with `StoreError::TransitionConflict` if status != `Queued` (RFC-006 §2.1).
+    #[allow(clippy::too_many_arguments)]
+    pub fn persist_queued_requirement_start_v2_atomic(
+        &self,
+        requirement: &Requirement,
+        run: &Run,
+        singleton_plan_and_change: Option<(&Plan, &Change)>,
+        attempt: &StageAttempt,
+        maybe_gate: Option<&GateRecord>,
+        maybe_wait: Option<&ExternalWait>,
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        self.with_write_tx(|tx| {
+            let current_status: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM requirements WHERE id = ?1",
+                    params![requirement.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(status_s) = current_status else {
+                return Err(StoreError::NotFound {
+                    entity: "requirement",
+                    id: requirement.id.clone(),
+                });
+            };
+            if status_s != "queued" {
+                return Err(StoreError::TransitionConflict(format!(
+                    "requirement `{}` is `{status_s}` and cannot be started (must be `queued`)",
+                    requirement.id
+                )));
+            }
+            self.upsert_requirement(requirement)?;
+            self.upsert_run(run)?;
+            if let Some((plan, change)) = singleton_plan_and_change {
+                self.upsert_plan(plan)?;
+                self.upsert_change(change)?;
+            }
+            if let Some(gate) = maybe_gate {
+                self.open_human_stage_and_gate_atomic(attempt, gate, now_ms)?;
+            } else if let Some(wait) = maybe_wait {
+                self.open_wait_stage_and_external_wait_atomic(attempt, wait, now_ms)?;
+            } else {
+                self.upsert_stage_attempt(attempt)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Atomically persist a Workflow v2 requirement start (`Requirement`, `Run`, optional implicit
     /// singleton `Plan` + `Change`, initial `StageAttempt`, and optional initial `GateRecord` or
     /// `ExternalWait`) in ONE `BEGIN IMMEDIATE` transaction so a concurrently deleted persona rolls

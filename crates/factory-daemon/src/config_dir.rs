@@ -28,6 +28,9 @@ const DEFAULT_GITIGNORE: &str = "\
 state.db
 state.db-wal
 state.db-shm
+auth.db
+auth.db-wal
+auth.db-shm
 work/
 factoryd.log
 factoryd.pid.json
