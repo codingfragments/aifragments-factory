@@ -59,6 +59,7 @@ factory completions fish > ~/.config/fish/completions/factory.fish
 ### One-Time GitHub Repository Setup
 1. Set repository variable **`HOMEBREW_TAP_REPO`** = `codingfragments/homebrew-tap`.
 2. Set repository secret **`HOMEBREW_TAP_TOKEN`** = Fine-grained PAT scoped strictly to `codingfragments/homebrew-tap` with `Contents: Read and write`.
+3. *(Recommended)* Add a GitHub Tag Ruleset protecting `v*.*.*` against force-updates and deletion so published release tags stay immutable.
 
 ### Release Steps (Fish)
 ```fish
