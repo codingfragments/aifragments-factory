@@ -492,6 +492,17 @@ async fn rfc006_phase4_security_concurrency_dry_run_and_trusted_discovery() {
     .await;
     assert_eq!(st_unsafe, StatusCode::BAD_REQUEST);
 
+    // 7b. Pass 9 P2: limit=0 rejected cleanly with 400 Bad Request!
+    let (st_zero_lim, _) = send_json(
+        &app,
+        "POST",
+        "/api/requirements/sync-tracker",
+        None,
+        serde_json::json!({ "project_id": "atlas", "plugin_id": "mock-tracker", "limit": 0 }),
+    )
+    .await;
+    assert_eq!(st_zero_lim, StatusCode::BAD_REQUEST);
+
     // 8. P1 #7: `<config_dir>/plugins/` takes precedence over `<cwd>/plugins/` for competing plugin IDs,
     //    and `configure_local_config_dir` rebuilds the tracker plugin registry cleanly!
     let cfg_dir = base.join("cfg-dir");

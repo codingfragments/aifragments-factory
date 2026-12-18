@@ -177,6 +177,51 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 				process.exit(0);
 			}
 
+			if (
+				mode === 'reconcile_edited_dup_forward' ||
+				mode === 'reconcile_edited_dup_reversed'
+			) {
+				// Pass 9 P1 reproduction:
+				// Initial p1=#1..#100 at T; p2=[#100 at T, #102 at T+1s];
+				// Reconcile p1=#1..#100 at T; issue #1 is edited to T+1s (shifting #101 onto p1!);
+				// Reconcile p2 returns [#1(T+1), #102(T+1)] OR reversed [#102(T+1), #1(T+1)]!
+				// Whole-page duplicate preflight MUST catch #1 regardless of timestamp or ordering!
+				const fs = require('node:fs');
+				const callFile = process.env.GH_CALL_COUNT_FILE;
+				const calls = fs.existsSync(callFile) ? Number(fs.readFileSync(callFile, 'utf8')) : 0;
+				fs.writeFileSync(callFile, String(calls + 1), 'utf8');
+				const mk = (n, ts) => ({
+					number: n,
+					node_id: 'I_' + n,
+					title: 'EditDup ' + n,
+					body: '',
+					html_url: 'https://github.com/acme/api/issues/' + n,
+					labels: [],
+					state: 'open',
+					updated_at: ts
+				});
+				const T = '2026-12-10T10:00:00Z';
+				const T1 = '2026-12-10T10:00:01Z';
+				let out = [];
+				if (calls === 0 || calls === 2) {
+					for (let n = 1; n <= 100; n++) out.push(mk(n, T));
+				} else if (calls === 1) {
+					out = [mk(100, T), mk(102, T1)];
+				} else if (calls === 3) {
+					out =
+						mode === 'reconcile_edited_dup_forward'
+							? [mk(1, T1), mk(102, T1)]
+							: [mk(102, T1), mk(1, T1)];
+				} else {
+					const full = [];
+					for (let n = 2; n <= 101; n++) full.push(mk(n, T));
+					full.push(mk(1, T1), mk(102, T1));
+					const filtered = applyStrictSince(full);
+					out = filtered.slice((page - 1) * perPage, page * perPage);
+				}
+				process.stdout.write(JSON.stringify(out));
+				process.exit(0);
+			}
 			if (mode === 'reconcile_duplicate_page_reorder') {
 				// Pass 8 P1 reproduction:
 				// Initial p1=#1..#100; p2=[#99,#100,#103] -> triggers reconcile;
@@ -588,6 +633,45 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 			expect(dupRecIds).toContain('github:issue:acme/api#101');
 			expect(dupRecIds).toContain('github:issue:acme/api#102');
 			expect(dupRecIds).toContain('github:issue:acme/api#103');
+
+			// 1g3. Pass 9 P1: Edited duplicate (#1 moves from T -> T+1s, shifting #101 onto p1!) in
+			//      BOTH orderings ([#1, #102] and [#102, #1]) MUST catch #101 before advancing!
+			for (const editMode of ['reconcile_edited_dup_forward', 'reconcile_edited_dup_reversed']) {
+				const editCalls = join(fakeDir, `${editMode}-calls.txt`);
+				const editRes = invokePlugin(
+					{
+						jsonrpc: '2.0',
+						id: 317,
+						method: 'tracker.poll_issues',
+						params: {
+							cursor_json: JSON.stringify({
+								since: '2026-12-10T10:00:00.000Z',
+								seen_at_since: [1]
+							}),
+							limit: 200,
+							config: { repo: 'acme/api' }
+						}
+					},
+					fakeDir,
+					{ GH_MODE: editMode, GH_CALL_COUNT_FILE: editCalls }
+				);
+				expect(editRes.error).toBeUndefined();
+				const ids = editRes.result.issues.map((i) => i.external_id);
+				expect(ids).toContain('github:issue:acme/api#101');
+				expect(ids).toContain('github:issue:acme/api#102');
+			}
+
+			// 1g4. Pass 9 P2: Reject limit = 0 explicitly instead of silently clamping to 1!
+			const zeroLim = invokePlugin(
+				{
+					jsonrpc: '2.0',
+					id: 318,
+					method: 'tracker.poll_issues',
+					params: { cursor_json: '', limit: 0, config: { repo: 'acme/api' } }
+				},
+				fakeDir
+			);
+			expect(zeroLim.error).toBeDefined();
 
 			// 1h. Pass 7 Finding 2: 1,300 filtered PR records at T followed by eligible #1301 at T+1s
 			//     advances across repeated polls without permanently exhausting the request budget!

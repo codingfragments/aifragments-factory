@@ -198,12 +198,16 @@ function handleTrackerPollIssues(params) {
 		throw new Error(`invalid config.state '${rawState}' (expected open, closed, or all)`);
 	}
 
-	const rawLimit = Number.isFinite(params?.limit)
-		? Number(params.limit)
-		: Number.isFinite(cfg.limit)
-			? Number(cfg.limit)
-			: 50;
-	const limit = Math.max(1, Math.min(200, Math.trunc(rawLimit)));
+	const rawLimit =
+		params?.limit !== undefined && params?.limit !== null
+			? params.limit
+			: cfg.limit !== undefined && cfg.limit !== null
+				? cfg.limit
+				: 50;
+	if (typeof rawLimit !== 'number' || !Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 200) {
+		throw new Error(`limit must be an integer between 1 and 200 (got ${JSON.stringify(rawLimit)})`);
+	}
+	const limit = rawLimit;
 
 	// Mutation-proof, limit-independent timestamp-bucket cursor (ZERO positional offsets!):
 	// `{ since?: UTC-ISO, seen_at_since: number[] }`
@@ -322,6 +326,34 @@ function handleTrackerPollIssues(params) {
 			throw new Error('gh api repos/:owner/:repo/issues returned non-array JSON');
 		}
 
+		// Pass 9 P1: Preflight the ENTIRE reconciliation page for ANY duplicate issue ID across
+		// ALL timestamps (even if an issue was edited to T+1s AND even if a newer record precedes
+		// the duplicate on the page!) BEFORE any record on this page can advance the watermark!
+		if (reconciledBucketTs !== null) {
+			const pageNums = new Set();
+			for (const item of list) {
+				if (
+					item &&
+					typeof item === 'object' &&
+					!Array.isArray(item) &&
+					typeof item.number === 'number' &&
+					Number.isSafeInteger(item.number) &&
+					item.number > 0
+				) {
+					if (reconcileSeenInPass.has(item.number) || pageNums.has(item.number)) {
+						reconciledBucketTs = null;
+						break;
+					}
+					pageNums.add(item.number);
+				}
+			}
+			if (reconciledBucketTs !== null) {
+				for (const n of pageNums) {
+					reconcileSeenInPass.add(n);
+				}
+			}
+		}
+
 		for (let idx = 0; idx < list.length; idx++) {
 			const item = list[idx];
 			if (!item || typeof item !== 'object' || Array.isArray(item)) {
@@ -341,17 +373,6 @@ function handleTrackerPollIssues(params) {
 				item.updated_at,
 				`issue #${item.number}.updated_at`
 			);
-
-			// Pass 8 P1: During a reconciliation traversal for `reconciledBucketTs`, track every
-			// issue number seen in THIS pass BEFORE skipping `curSeen` records; any duplicate ID
-			// across pages proves pagination shifted mid-pass and invalidates reconciliation!
-			if (reconciledBucketTs !== null && updatedAt === reconciledBucketTs) {
-				if (reconcileSeenInPass.has(item.number)) {
-					reconciledBucketTs = null;
-				} else {
-					reconcileSeenInPass.add(item.number);
-				}
-			}
 
 			// Skip records strictly older than `curSince` OR already consumed in the `curSince` bucket
 			if (curSince && (updatedAt < curSince || (updatedAt === curSince && curSeen.has(item.number)))) {

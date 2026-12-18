@@ -1719,6 +1719,13 @@ async fn post_sync_tracker_requirements(
         ));
     }
     let Json(req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+    if let Some(lim) = req.limit
+        && (lim == 0 || lim > 500)
+    {
+        return Err(ApiError::BadRequest(format!(
+            "sync limit must be between 1 and 500 (got {lim})"
+        )));
+    }
     let plugin_id = req.plugin_id.trim().to_ascii_lowercase();
     validate_safe_id(&plugin_id, "plugin_id")?;
     let plugin = state.tracker_plugin(&plugin_id).ok_or_else(|| {
@@ -1774,6 +1781,14 @@ async fn post_sync_tracker_requirements(
         return Err(ApiError::BadRequest(
             "tracker plugin returned more than 500 issues in a single poll".into(),
         ));
+    }
+    if let Some(cap) = req.limit
+        && poll_resp.issues.len() > cap as usize
+    {
+        return Err(ApiError::BadRequest(format!(
+            "tracker plugin `{plugin_id}` returned {} issues, exceeding requested limit {cap}",
+            poll_resp.issues.len()
+        )));
     }
 
     let fetched = poll_resp.issues.len();
