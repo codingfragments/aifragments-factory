@@ -694,5 +694,33 @@ stages:
         assert_eq!(intact.target_repo_ids, vec!["repo-web".to_string()]);
     }
 
+    // 6. P1 #1 (Pass 3): Preference mutation between daemon resolution and engine startup is rejected!
+    {
+        let s = store.lock().unwrap();
+        let mut pref_req = s.get_requirement("req-cas-5").unwrap().unwrap();
+        pref_req.preferred_workflow_id = Some("bugfix-fast-v2".into());
+        s.upsert_requirement(&pref_req).unwrap();
+    }
+    let stale_pref_res = engine
+        .start_queued_requirement_checked(
+            &store,
+            "req-cas-5",
+            &StartQueuedRequirementRequest::default(),
+            Some(ENQUEUE_WORKFLOW_YAML.into()),
+            Some(Some("feature-sdlc-v2".into())),
+        )
+        .await;
+    assert!(stale_pref_res.is_err());
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .get_requirement("req-cas-5")
+            .unwrap()
+            .unwrap()
+            .status,
+        RequirementStatus::Queued
+    );
+
     let _ = fs::remove_dir_all(&root);
 }

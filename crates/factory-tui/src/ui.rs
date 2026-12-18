@@ -1850,8 +1850,16 @@ fn render_backlog_start_modal(
             ]))
         })
         .collect();
-    let list = List::new(list_items).style(Style::default().bg(p.mantle));
-    frame.render_widget(list, inner);
+    let list = List::new(list_items)
+        .style(Style::default().bg(p.mantle))
+        .highlight_style(
+            Style::default()
+                .bg(p.surface0)
+                .fg(p.text)
+                .add_modifier(Modifier::BOLD),
+        );
+    let mut list_state = ListState::default().with_selected(Some(cursor));
+    frame.render_stateful_widget(list, inner, &mut list_state);
 }
 
 fn render_help_modal(frame: &mut Frame, area: Rect, p: &ThemePalette) {

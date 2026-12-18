@@ -1076,6 +1076,11 @@ pub fn update_config_dir(
     };
 
     let db_path = manifest.resolved_db_path(config_dir)?;
+    // P1 #4: Reject manifest `db_path` aliasing `auth.db` BEFORE inspecting or opening SQLite!
+    crate::cli::ensure_distinct_state_and_auth_paths(
+        &db_path,
+        &config_dir.join(factory_store::auth::AUTH_DB_FILENAME),
+    )?;
     let db_schema_before = FactoryStore::inspect_schema_version_readonly(&db_path)
         .map_err(|e| format!("failed to inspect {}: {e}", db_path.display()))?;
     let latest_version = FactoryStore::latest_schema_version();
@@ -2488,6 +2493,24 @@ mod tests {
         );
         assert!(!is_initialized_config_dir(&case_dir));
 
+        // 10. P1 #4 (RFC-006 Pass 3): `update_config_dir` rejects manifest `db_path: auth.db` without mutating auth.db!
+        let alias_dir = fresh_tmp_dir("auth-db-alias-cfg");
+        init_config_dir(&alias_dir, &ConfigInitOptions { empty: true }).unwrap();
+        let auth_file = alias_dir.join(factory_store::auth::AUTH_DB_FILENAME);
+        let _auth = factory_store::auth::AuthStore::open(&auth_file).unwrap();
+        let before_auth_bytes = fs::read(&auth_file).unwrap();
+        let mut bad_m = load_manifest(&alias_dir).unwrap();
+        bad_m.db_path = factory_store::auth::AUTH_DB_FILENAME.into();
+        write_file_atomic(
+            &manifest_path(&alias_dir),
+            serde_yaml::to_string(&bad_m).unwrap().as_bytes(),
+        )
+        .unwrap();
+        let alias_err = update_config_dir(&alias_dir, &ConfigUpdateOptions::default()).unwrap_err();
+        assert!(alias_err.contains("must not alias"), "{alias_err}");
+        assert_eq!(fs::read(&auth_file).unwrap(), before_auth_bytes);
+
+        let _ = fs::remove_dir_all(&alias_dir);
         let _ = fs::remove_dir_all(&case_dir);
         let _ = fs::remove_dir_all(&disk_only_dir);
         let _ = fs::remove_dir_all(&unicode_dir);

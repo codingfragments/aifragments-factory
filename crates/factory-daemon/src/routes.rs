@@ -1413,6 +1413,43 @@ async fn post_import_requirements(
         ));
     }
     let now_ms = chrono::Utc::now().timestamp_millis();
+    // P1 #1: Collect and acquire per-requirement locks in deterministic sorted order for any
+    // matching existing `external_ref` items so batch imports serialize cleanly against `start`/`patch`!
+    let matched_ids: Vec<String> = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let projects = store.list_projects()?;
+        let existing_reqs = store.list_requirements()?;
+        let mut ids = std::collections::BTreeSet::new();
+        for item in &req.items {
+            if let Some(ref er) = item.external_ref {
+                let proj_sel = item.project_id.trim();
+                if let Some(proj) = projects
+                    .iter()
+                    .find(|p| p.id == proj_sel || p.slug == proj_sel)
+                {
+                    for existing in &existing_reqs {
+                        if existing.project_id == proj.id
+                            && existing.external_ref.as_ref().is_some_and(|e| {
+                                e.source_plugin == er.source_plugin.trim()
+                                    && e.external_id == er.external_id.trim()
+                            })
+                        {
+                            ids.insert(existing.id.clone());
+                        }
+                    }
+                }
+            }
+        }
+        ids.into_iter().collect()
+    };
+    let mut _req_guards = Vec::with_capacity(matched_ids.len());
+    for id in &matched_ids {
+        _req_guards.push(state.requirement_lock(id)?.lock_owned().await);
+    }
+
     let mut created = 0usize;
     let mut updated = 0usize;
     let mut skipped = 0usize;
@@ -1636,20 +1673,20 @@ async fn post_start_queued_requirement(
             .map_err(|e| ApiError::BadRequest(format!("invalid JSON body: {e}")))?
     };
 
-    // P1 #8: Resolve workflow strictly against the active catalog (never silently falling back
-    // when an explicit `workflow_id` or persisted `preferred_workflow_id` is unknown or removed!).
-    let resolved_workflow_yaml = if req.workflow_yaml.is_some() {
-        req.workflow_yaml.clone()
+    // P1 #1 & P1 #8: Resolve workflow strictly against the active catalog from a single observed
+    // `preferred_workflow_id` snapshot and pass that exact observed preference into the engine
+    // so any concurrent preference mutation is rejected cleanly before start!
+    let (resolved_workflow_yaml, expected_pref_for_engine) = if req.workflow_yaml.is_some() {
+        (req.workflow_yaml.clone(), None)
     } else if let Some(ref wf_id) = req.workflow_id {
         let trimmed = wf_id.trim();
         if trimmed.is_empty() {
             return Err(ApiError::BadRequest("workflow_id must not be empty".into()));
         }
-        Some(
-            state
-                .resolve_workflow_yaml_by_id(trimmed)
-                .ok_or_else(|| ApiError::BadRequest(format!("unknown workflow `{trimmed}`")))?,
-        )
+        let yaml = state
+            .resolve_workflow_yaml_by_id(trimmed)
+            .ok_or_else(|| ApiError::BadRequest(format!("unknown workflow `{trimmed}`")))?;
+        (Some(yaml), None)
     } else {
         let pref = {
             let store = state
@@ -1662,19 +1699,29 @@ async fn post_start_queued_requirement(
         };
         if let Some(ref wf_id) = pref {
             let trimmed = wf_id.trim();
-            Some(state.resolve_workflow_yaml_by_id(trimmed).ok_or_else(|| {
+            let yaml = state.resolve_workflow_yaml_by_id(trimmed).ok_or_else(|| {
                 ApiError::BadRequest(format!(
                     "preferred workflow `{trimmed}` on requirement `{requirement_id}` is not available in the active workflow catalog"
                 ))
-            })?)
+            })?;
+            (Some(yaml), Some(pref))
         } else {
-            state.resolve_workflow_yaml_by_id("feature-sdlc-v2")
+            (
+                state.resolve_workflow_yaml_by_id("feature-sdlc-v2"),
+                Some(None),
+            )
         }
     };
 
     let started = state
         .engine
-        .start_queued_requirement(&state.store, &requirement_id, &req, resolved_workflow_yaml)
+        .start_queued_requirement_checked(
+            &state.store,
+            &requirement_id,
+            &req,
+            resolved_workflow_yaml,
+            expected_pref_for_engine,
+        )
         .await?;
 
     state.broadcast(DaemonSseEvent::StateUpdated {

@@ -1218,12 +1218,34 @@ impl FactoryEngine {
     /// Supports overriding `target_repo_ids`, `workflow_yaml`, `delivery_override`, and `skip_enqueue`,
     /// defaulting `target_repo_ids` to all repositories in the project when omitted on both the
     /// Requirement and the start request.
+    ///
+    /// When `expected_preferred_workflow_id` is `Some(expected)`, verifies that the Requirement's
+    /// live `preferred_workflow_id` still equals `expected` before proceeding (preventing a
+    /// concurrent import from changing the preferred workflow between daemon resolution and engine start).
     pub async fn start_queued_requirement(
         &self,
         store: &Mutex<FactoryStore>,
         requirement_id: &str,
         req_opts: &StartQueuedRequirementRequest,
         resolved_workflow_yaml: Option<String>,
+    ) -> EngineResult<StartedRun> {
+        self.start_queued_requirement_checked(
+            store,
+            requirement_id,
+            req_opts,
+            resolved_workflow_yaml,
+            None,
+        )
+        .await
+    }
+
+    pub async fn start_queued_requirement_checked(
+        &self,
+        store: &Mutex<FactoryStore>,
+        requirement_id: &str,
+        req_opts: &StartQueuedRequirementRequest,
+        resolved_workflow_yaml: Option<String>,
+        expected_preferred_workflow_id: Option<Option<String>>,
     ) -> EngineResult<StartedRun> {
         let (existing_req, all_project_repos) = with_store(store, |s| {
             let req = s
@@ -1237,6 +1259,16 @@ impl FactoryEngine {
                     "requirement `{requirement_id}` is `{:?}` and cannot be started (must be `queued`)",
                     req.status
                 )));
+            }
+            if let Some(ref expected_pref) = expected_preferred_workflow_id
+                && &req.preferred_workflow_id != expected_pref
+            {
+                return Err(EngineError::Store(
+                    factory_store::StoreError::TransitionConflict(format!(
+                        "requirement `{requirement_id}` preferred_workflow_id changed concurrently before start (expected `{expected_pref:?}`, found `{:?}`); retry start",
+                        req.preferred_workflow_id
+                    )),
+                ));
             }
             let repos: Vec<Repository> = s
                 .list_repositories()?
