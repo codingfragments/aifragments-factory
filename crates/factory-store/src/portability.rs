@@ -895,6 +895,31 @@ impl FactoryStore {
             None
         };
 
+        // Reject any ambiguous/non-injective destination project/repo/requirement resolution up front
+        // (e.g. incoming `(A, "renamed-atlas")` matching existing `A` by ID AND `(B, "atlas")` matching
+        // `A` by slug — RFC-006 §4.3 clean conflict reporting before mutation)!
+        let mut seen_resolved_proj_ids = BTreeSet::new();
+        for p in &bundle.data.projects {
+            let by_id = existing_projects_by_id.get(&p.id);
+            let by_slug = existing_projects_by_slug.get(&p.slug);
+            if let (Some(pid_row), Some(slug_row)) = (by_id, by_slug)
+                && pid_row.id != slug_row.id
+            {
+                return Err(StoreError::TransitionConflict(format!(
+                    "incoming project `{}` (slug `{}`) conflicts with two distinct destination projects (`{}` and `{}`)",
+                    p.id, p.slug, pid_row.id, slug_row.id
+                )));
+            }
+            let resolved_id = by_id
+                .or(by_slug)
+                .map(|row| row.id.clone())
+                .unwrap_or_else(|| p.id.clone());
+            if !seen_resolved_proj_ids.insert(resolved_id.clone()) {
+                return Err(StoreError::TransitionConflict(format!(
+                    "multiple incoming projects resolve to the same destination project `{resolved_id}`"
+                )));
+            }
+        }
         let preview_proj_id = |incoming_pid: &str| -> String {
             if let Some(p) = bundle.data.projects.iter().find(|p| p.id == incoming_pid)
                 && let Some(existing) = existing_projects_by_id
@@ -905,6 +930,7 @@ impl FactoryStore {
             }
             incoming_pid.to_string()
         };
+        let mut seen_resolved_repo_ids = BTreeSet::new();
         let mut owned_target_repo_ids: BTreeSet<String> = BTreeSet::new();
         for r in &bundle.data.repositories {
             let expected_pid = preview_proj_id(&r.project_id);
@@ -916,11 +942,29 @@ impl FactoryStore {
                     r.id, existing_r.project_id
                 )));
             }
-            owned_target_repo_ids.insert(r.id.clone());
-            if let Some(existing_r) = existing_repos_by_key.get(&(expected_pid, r.slug.clone())) {
-                owned_target_repo_ids.insert(existing_r.id.clone());
+            let by_id = existing_repos_by_id.get(&r.id);
+            let by_slug = existing_repos_by_key.get(&(expected_pid.clone(), r.slug.clone()));
+            if let (Some(id_row), Some(slug_row)) = (by_id, by_slug)
+                && id_row.id != slug_row.id
+            {
+                return Err(StoreError::TransitionConflict(format!(
+                    "incoming repository `{}` (slug `{}`) conflicts with two distinct destination repositories (`{}` and `{}`)",
+                    r.id, r.slug, id_row.id, slug_row.id
+                )));
             }
+            let resolved_repo_id = by_id
+                .or(by_slug)
+                .map(|row| row.id.clone())
+                .unwrap_or_else(|| r.id.clone());
+            if !seen_resolved_repo_ids.insert(resolved_repo_id.clone()) {
+                return Err(StoreError::TransitionConflict(format!(
+                    "multiple incoming repositories resolve to the same destination repository `{resolved_repo_id}`"
+                )));
+            }
+            owned_target_repo_ids.insert(r.id.clone());
+            owned_target_repo_ids.insert(resolved_repo_id);
         }
+        let mut seen_resolved_req_ids = BTreeSet::new();
         for req in &bundle.data.requirements {
             let expected_pid = preview_proj_id(&req.project_id);
             if let Some(existing_req) = existing_reqs.iter().find(|e| e.id == req.id)
@@ -929,6 +973,19 @@ impl FactoryStore {
                 return Err(StoreError::TransitionConflict(format!(
                     "requirement id `{}` already belongs to destination project `{}` (cannot reassign to `{expected_pid}`)",
                     req.id, existing_req.project_id
+                )));
+            }
+            let resolved_req_id = if existing_req_ids.contains(&req.id) {
+                req.id.clone()
+            } else {
+                existing_reqs_by_slug
+                    .get(&(expected_pid, req.slug.clone()))
+                    .cloned()
+                    .unwrap_or_else(|| req.id.clone())
+            };
+            if !seen_resolved_req_ids.insert(resolved_req_id.clone()) {
+                return Err(StoreError::TransitionConflict(format!(
+                    "multiple incoming requirements resolve to the same destination requirement `{resolved_req_id}`"
                 )));
             }
         }

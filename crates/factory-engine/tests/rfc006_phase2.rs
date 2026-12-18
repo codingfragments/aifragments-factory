@@ -1207,6 +1207,28 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         ));
     }
 
+    // P1 (Pass 6): Distinct incoming projects resolving to the SAME destination project (one by ID,
+    // one by slug) -> rejected cleanly with TransitionConflict before any writes!
+    let mut ambiguous_proj_bundle = cfg_only_bundle.clone();
+    ambiguous_proj_bundle.data.projects[0].slug = "renamed-atlas".into();
+    let mut second_proj = cfg_only_bundle.data.projects[0].clone();
+    second_proj.id = "proj-atlas-other".into();
+    second_proj.slug = "atlas".into();
+    ambiguous_proj_bundle.data.projects.push(second_proj);
+    for dry_run in [true, false] {
+        assert!(matches!(
+            dest.import_bundle(
+                &ambiguous_proj_bundle,
+                &ImportBundleOptions {
+                    dry_run,
+                    mode: ImportMode::Merge,
+                    remap_nodes: BTreeMap::new(),
+                },
+            ),
+            Err(factory_store::StoreError::TransitionConflict(_))
+        ));
+    }
+
     // P1 (Pass 5): Duplicate incoming project IDs in a bundle -> rejected with CorruptRecord!
     let mut dup_proj_bundle = cfg_only_bundle.clone();
     let dup_p = dup_proj_bundle.data.projects[0].clone();
