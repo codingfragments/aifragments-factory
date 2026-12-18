@@ -7,19 +7,18 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build (dry run without publishing if tag does not exist on origin)"
+        description: "Release tag to build (for publish=true, tag must already exist on origin and resolve to the checked-out commit)"
         required: true
         type: string
       publish:
-        description: "Publish GitHub Release and update Homebrew tap"
+        description: "Publish GitHub Release and update Homebrew tap (requires existing matching tag)"
         required: false
         default: false
         type: boolean
 
+# Least-privilege default; write & OIDC permissions are granted strictly to the `release` job.
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -31,28 +30,60 @@ jobs:
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
+      commit_sha: ${{ steps.meta.outputs.commit_sha }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
       should_publish: ${{ steps.meta.outputs.should_publish }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Resolve & validate release version against Cargo.toml
+      - name: Resolve & validate release tag, commit binding & Cargo.toml version
         id: meta
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "push" ]; then
-            TAG="${GITHUB_REF_NAME}"
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG="$REF_NAME"
             SHOULD_PUBLISH="true"
           else
-            TAG="${{ inputs.tag }}"
-            SHOULD_PUBLISH="${{ inputs.publish }}"
+            TAG="$INPUT_TAG"
+            SHOULD_PUBLISH="$INPUT_PUBLISH"
           fi
+
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "error: tag '$TAG' is not valid semver (expected vX.Y.Z)" >&2
+            echo "error: tag '$TAG' is not valid semver (expected vX.Y.Z or vX.Y.Z-rc.1)" >&2
             exit 1
           fi
+
           VERSION="${TAG#v}"
+          if [[ "$VERSION" == *-* ]]; then
+            IS_PRERELEASE="true"
+          else
+            IS_PRERELEASE="false"
+          fi
+
+          HEAD_SHA=$(git rev-parse HEAD)
+
+          # When publishing, prove the requested tag exists on origin AND points to this exact commit!
+          if [ "$SHOULD_PUBLISH" = "true" ]; then
+            if ! git fetch --no-tags --depth=1 origin "refs/tags/${TAG}:refs/tags/${TAG}" >/dev/null 2>&1; then
+              echo "error: publish=true requires tag '${TAG}' to already exist on origin" >&2
+              exit 1
+            fi
+            TAG_COMMIT=$(git rev-parse "refs/tags/${TAG}^{commit}")
+            if [ "$TAG_COMMIT" != "$HEAD_SHA" ]; then
+              echo "error: checked-out commit (${HEAD_SHA}) does not match origin tag '${TAG}' (${TAG_COMMIT}); dispatch from the tag ref" >&2
+              exit 1
+            fi
+          fi
+
           CARGO_VER=$(node -e '
             const fs = require("fs");
             const txt = fs.readFileSync("Cargo.toml", "utf8");
@@ -64,8 +95,11 @@ jobs:
             echo "error: tag version ($VERSION) does not match Cargo.toml workspace.package.version ($CARGO_VER)" >&2
             exit 1
           fi
+
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "commit_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
           echo "should_publish=$SHOULD_PUBLISH" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust stable
@@ -89,16 +123,18 @@ jobs:
       - name: Install Bun
         uses: oven-sh/setup-bun@v2
 
-      - name: Run full verification gate
+      - name: Run full verification gate (--locked + embed-web)
         run: |
           cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
           bun test extensions/pi-factory-bridge/factory-bridge.test.ts
           pnpm --dir web install --frozen-lockfile
           pnpm --dir web check
           pnpm --dir web test
           pnpm --dir web build
+          cargo clippy --locked -p factory-daemon -p factory-cli --all-targets --features embed-web -- -D warnings
+          cargo test --locked -p factory-daemon -p factory-cli --features embed-web
 
       - name: Upload SvelteKit web/build bundle for all target builds
         uses: actions/upload-artifact@v4
@@ -123,8 +159,11 @@ jobs:
             os: ubuntu-24.04-arm
     runs-on: ${{ matrix.os }}
     steps:
-      - name: Checkout
+      - name: Checkout pinned release commit
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.commit_sha }}
+          persist-credentials: false
 
       - name: Download prebuilt SvelteKit web/build
         uses: actions/download-artifact@v4
@@ -143,16 +182,19 @@ jobs:
           key: ${{ matrix.target }}
 
       - name: Build unified `factory` release binary (with embedded Web UI)
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           cargo build --release --locked \
             -p factory-cli \
             --features embed-web \
-            --target "${{ matrix.target }}"
+            --target "$TARGET"
 
-      - name: Package release archive & smoke-test layout (Homebrew + mise github:)
+      - name: Package release archive & smoke-test extracted layout
         shell: bash
         env:
           TAG: ${{ needs.preflight.outputs.tag }}
+          VERSION: ${{ needs.preflight.outputs.version }}
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
@@ -165,33 +207,39 @@ jobs:
             "${STAGE_DIR}/share/aifragments-factory/plugins/factory-plugin-github" \
             "${STAGE_DIR}/completions"
 
-          BIN="target/${TARGET}/release/factory"
-          cp "$BIN" "${STAGE_DIR}/bin/factory"
-          chmod +x "${STAGE_DIR}/bin/factory"
+          cp "target/${TARGET}/release/factory" "${STAGE_DIR}/bin/factory"
+          chmod 0755 "${STAGE_DIR}/bin/factory"
 
           cp extensions/pi-factory-bridge/factory-bridge.ts \
             "${STAGE_DIR}/share/aifragments-factory/extensions/pi-factory-bridge/factory-bridge.ts"
           cp plugins/factory-plugin-github/factory-plugin-github.mjs \
             "${STAGE_DIR}/share/aifragments-factory/plugins/factory-plugin-github/factory-plugin-github.mjs"
           cp readme.md "${STAGE_DIR}/readme.md"
-          if [ -f LICENSE ]; then
-            cp LICENSE "${STAGE_DIR}/LICENSE"
-          fi
+          cp LICENSE "${STAGE_DIR}/LICENSE"
 
-          # Generate native shell completions from the freshly compiled binary
           "${STAGE_DIR}/bin/factory" completions fish > "${STAGE_DIR}/completions/factory.fish"
           "${STAGE_DIR}/bin/factory" completions zsh  > "${STAGE_DIR}/completions/_factory"
           "${STAGE_DIR}/bin/factory" completions bash > "${STAGE_DIR}/completions/factory.bash"
-
-          # Smoke-test version & archive extraction layout expected by mise github: and Homebrew
-          "${STAGE_DIR}/bin/factory" version | grep -F "factory ${TAG#v}"
 
           mkdir -p dist
           TARBALL="dist/${STAGE_NAME}.tar.gz"
           tar -C "${RUNNER_TEMP}" -czf "$TARBALL" "$STAGE_NAME"
 
-          # Verify extracted archive contains bin/factory at the expected relative path
-          tar -tzf "$TARBALL" | grep -E "^${STAGE_NAME}/bin/factory$"
+          # Extract into a fresh directory and verify EVERY packaged file + executable binary
+          EXTRACT_DIR="${RUNNER_TEMP}/verify-${TARGET}"
+          rm -rf "$EXTRACT_DIR"
+          mkdir -p "$EXTRACT_DIR"
+          tar -C "$EXTRACT_DIR" -xzf "$TARBALL"
+          ROOT="${EXTRACT_DIR}/${STAGE_NAME}"
+          test -x "${ROOT}/bin/factory"
+          test -f "${ROOT}/share/aifragments-factory/extensions/pi-factory-bridge/factory-bridge.ts"
+          test -f "${ROOT}/share/aifragments-factory/plugins/factory-plugin-github/factory-plugin-github.mjs"
+          test -s "${ROOT}/completions/factory.fish"
+          test -s "${ROOT}/completions/_factory"
+          test -s "${ROOT}/completions/factory.bash"
+          test -s "${ROOT}/LICENSE"
+          test -s "${ROOT}/readme.md"
+          "${ROOT}/bin/factory" version | grep -F "factory ${VERSION}"
 
       - name: Upload target tarball
         uses: actions/upload-artifact@v4
@@ -206,6 +254,10 @@ jobs:
     needs: [preflight, build]
     if: needs.preflight.outputs.should_publish == 'true'
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Download all target tarballs
         uses: actions/download-artifact@v4
@@ -230,22 +282,30 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      - name: Create or update GitHub Release
+      - name: Create immutable GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.preflight.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.preflight.outputs.is_prerelease }}
         run: |
           set -euo pipefail
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/aifragments-factory-*.tar.gz dist/SHA256SUMS.txt --clobber
-          else
-            gh release create "$TAG" \
-              dist/aifragments-factory-*.tar.gz \
-              dist/SHA256SUMS.txt \
-              --title "aifragments-factory ${TAG}" \
-              --generate-notes
+            echo "error: GitHub Release '${TAG}' already exists; refusing to overwrite published release assets" >&2
+            exit 1
           fi
+          EXTRA_ARGS=()
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+          gh release create "$TAG" \
+            dist/aifragments-factory-*.tar.gz \
+            dist/SHA256SUMS.txt \
+            --verify-tag \
+            --title "aifragments-factory ${TAG}" \
+            --generate-notes \
+            "${EXTRA_ARGS[@]}"
 
       - name: Attest build provenance (SLSA)
         uses: actions/attest-build-provenance@v2
@@ -255,9 +315,9 @@ jobs:
             dist/SHA256SUMS.txt
 
   update-homebrew-tap:
-    name: Update Homebrew Tap Formula
+    name: Update Homebrew Tap Formula (Stable Releases)
     needs: [preflight, release]
-    if: needs.preflight.outputs.should_publish == 'true'
+    if: needs.preflight.outputs.should_publish == 'true' && needs.preflight.outputs.is_prerelease != 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -277,11 +337,13 @@ jobs:
             echo "enabled=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Checkout source (for formula renderer script)
+      - name: Checkout pinned source commit (for formula renderer script)
         if: steps.tap_cfg.outputs.enabled == 'true'
         uses: actions/checkout@v4
         with:
+          ref: ${{ needs.preflight.outputs.commit_sha }}
           path: src
+          persist-credentials: false
 
       - name: Download SHA256SUMS.txt
         if: steps.tap_cfg.outputs.enabled == 'true'
@@ -290,11 +352,12 @@ jobs:
           name: release-checksums
           path: checksums
 
-      - name: Checkout Homebrew tap repository
+      - name: Checkout Homebrew tap repository (main)
         if: steps.tap_cfg.outputs.enabled == 'true'
         uses: actions/checkout@v4
         with:
           repository: ${{ vars.HOMEBREW_TAP_REPO }}
+          ref: main
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           path: tap
 

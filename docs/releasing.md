@@ -62,7 +62,8 @@ factory completions fish > ~/.config/fish/completions/factory.fish
 
 ### Release Steps (Fish)
 ```fish
-# 1. Bump `workspace.package.version` in Cargo.toml (via PR to main) and pull main
+# 1. Bump `workspace.package.version` in Cargo.toml, refresh `Cargo.lock` (`cargo check --workspace`),
+#    commit both via PR to `main`, and pull `main`:
 git checkout main
 git pull --ff-only
 
@@ -70,13 +71,14 @@ git pull --ff-only
 mise run check
 mise run build-release-embedded
 
-# 3. Create & push an annotated semver tag matching Cargo.toml
+# 3. Create & push an annotated semver tag matching Cargo.toml (prereleases like v0.1.0-rc.1 are
+#    marked --prerelease on GitHub and do not overwrite the stable Homebrew formula)
 git tag -a v0.1.0 -m "Release v0.1.0"
 git push origin v0.1.0
 ```
 
 GitHub Actions (`.github/workflows/release.yml`) automatically:
-1. Verifies the tag matches `Cargo.toml` `[workspace.package].version`, runs the full verification gate, and builds `web/build` once.
-2. Compiles the 3-target matrix (`factory-cli --features embed-web`), bundles `factory-bridge.ts`, `factory-plugin-github.mjs`, and shell completions, and smoke-tests each archive.
-3. Publishes the GitHub Release with `SHA256SUMS.txt` and SLSA build provenance attestations (`actions/attest-build-provenance`).
-4. Renders `Formula/aifragments-factory.rb`, checks Ruby syntax (`ruby -c`), and commits directly to `main` of `HOMEBREW_TAP_REPO`.
+1. Verifies the tag exists on `origin`, matches the checked-out commit and `Cargo.toml` `[workspace.package].version`, runs the full `--locked` verification gate (including `--features embed-web`), and builds `web/build` once.
+2. Compiles the 3-target matrix (`factory-cli --features embed-web`), bundles `LICENSE`, `readme.md`, `factory-bridge.ts`, `factory-plugin-github.mjs`, and shell completions, and extracts & smoke-tests each archive.
+3. Publishes an immutable GitHub Release (`--verify-tag`, refusing to clobber existing tags) with `SHA256SUMS.txt` and SLSA build provenance attestations (`actions/attest-build-provenance`).
+4. For stable `vX.Y.Z` tags, renders `Formula/aifragments-factory.rb` (refusing downgrades), validates Ruby syntax (`ruby -c`), and commits directly to `main` of `HOMEBREW_TAP_REPO`.

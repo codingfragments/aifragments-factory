@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 /**
  * Render `Formula/aifragments-factory.rb` for `codingfragments/homebrew-tap`
- * from a release version (`X.Y.Z`) and canonical `SHA256SUMS.txt`.
+ * from a stable release version (`X.Y.Z`) and canonical `SHA256SUMS.txt`.
+ *
+ * Refuses prerelease versions and refuses downgrading an existing newer stable formula.
  *
  * Usage:
  *   node scripts/render-homebrew-formula.mjs \
@@ -26,20 +28,50 @@ function parseArgs(argv) {
 	return out;
 }
 
+function parseStableSemver(v) {
+	const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(v);
+	if (!m) return null;
+	return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+function compareSemver(a, b) {
+	for (let i = 0; i < 3; i += 1) {
+		if (a[i] !== b[i]) return a[i] - b[i];
+	}
+	return 0;
+}
+
 const args = parseArgs(process.argv.slice(2));
 const rawVersion = (args.version ?? '').trim().replace(/^v/, '');
 const repo = (args.repo ?? 'codingfragments/aifragments-factory').trim();
 const checksumsPath = args.checksums;
 const outputPath = args.output;
 
-if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(rawVersion)) {
-	throw new Error(`Invalid semver version: "${args.version ?? ''}"`);
+const parsedNew = parseStableSemver(rawVersion);
+if (!parsedNew) {
+	throw new Error(
+		`Stable Homebrew formula requires strict X.Y.Z semver (got "${args.version ?? ''}"); prereleases are excluded from the stable tap`
+	);
 }
 if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
 	throw new Error(`Invalid repository slug: "${repo}"`);
 }
 if (!checksumsPath || !outputPath) {
 	throw new Error('Both --checksums and --output are required');
+}
+
+// Guard against rolling an existing newer stable formula backwards on older tag reruns (P1 #5).
+if (fs.existsSync(outputPath)) {
+	const existing = fs.readFileSync(outputPath, 'utf8');
+	const m = /^\s*version\s+"([^"]+)"/m.exec(existing);
+	if (m) {
+		const parsedExisting = parseStableSemver(m[1].trim());
+		if (parsedExisting && compareSemver(parsedNew, parsedExisting) < 0) {
+			throw new Error(
+				`Refusing to downgrade ${outputPath} from ${m[1].trim()} to older version ${rawVersion}`
+			);
+		}
+	}
 }
 
 const tag = `v${rawVersion}`;
