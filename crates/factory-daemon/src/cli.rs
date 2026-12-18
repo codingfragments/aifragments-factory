@@ -504,6 +504,39 @@ pub fn resolve_pr_plugin_from_args(
     ))))
 }
 
+/// Reject any configuration where `state.db` and `auth.db` resolve to the same filesystem path
+/// (preserving strict credential/snapshot separation — RFC-006 §2.3, P1 #7).
+pub fn ensure_distinct_state_and_auth_paths(state_db: &Path, auth_db: &Path) -> Result<(), String> {
+    fn normalize(p: &Path) -> PathBuf {
+        if let Ok(canon) = std::fs::canonicalize(p) {
+            return canon;
+        }
+        let abs = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(p))
+                .unwrap_or_else(|_| p.to_path_buf())
+        };
+        if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name())
+            && let Ok(canon_parent) = std::fs::canonicalize(parent)
+        {
+            return canon_parent.join(name);
+        }
+        abs
+    }
+    let norm_state = normalize(state_db);
+    let norm_auth = normalize(auth_db);
+    if norm_state == norm_auth {
+        return Err(format!(
+            "state database path `{}` must not alias auth database path `{}` (auth.db must remain isolated from state.db snapshots)",
+            state_db.display(),
+            auth_db.display()
+        ));
+    }
+    Ok(())
+}
+
 pub async fn run_foreground(args: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
@@ -575,6 +608,7 @@ pub async fn run_foreground(args: RunArgs) -> Result<(), Box<dyn std::error::Err
         WebAssetsConfig::embedded_default()
     };
 
+    let auth_db_path = data_root.join(factory_store::auth::AUTH_DB_FILENAME);
     let store = if args.demo {
         let s = FactoryStore::open_in_memory()?;
         demo::seed_demo(&s)?;
@@ -589,6 +623,8 @@ pub async fn run_foreground(args: RunArgs) -> Result<(), Box<dyn std::error::Err
         } else {
             data_root.join("state.db")
         };
+        ensure_distinct_state_and_auth_paths(&db_path, &auth_db_path)
+            .map_err(std::io::Error::other)?;
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -615,9 +651,9 @@ pub async fn run_foreground(args: RunArgs) -> Result<(), Box<dyn std::error::Err
             args.demo,
         )
     };
+    state.set_require_peer_connect_info(true);
     if !args.demo {
         state.set_live_data_root(data_root.clone());
-        let auth_db_path = data_root.join(factory_store::auth::AUTH_DB_FILENAME);
         let auth_store = factory_store::auth::AuthStore::open(&auth_db_path)?;
         state.set_auth_store(auth_store);
     }
@@ -665,7 +701,11 @@ pub async fn run_foreground(args: RunArgs) -> Result<(), Box<dyn std::error::Err
 
     let mut drain_deadline_rx = state.subscribe_shutdown();
     let shutdown_state = state.clone();
-    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+    let server = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
         wait_for_shutdown_signal().await;
         shutdown_state.trigger_shutdown();
     });

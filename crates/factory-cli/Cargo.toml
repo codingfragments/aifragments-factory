@@ -34,4 +34,5 @@ axum.workspace = true
 factory-harness = { path = "../factory-harness" }
 factory-mux = { path = "../factory-mux" }
 factory-transport = { path = "../factory-transport" }
+tower = { version = "0.5", features = ["util"] }
 uuid.workspace = true

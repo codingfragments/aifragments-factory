@@ -108,6 +108,18 @@ fn spawn_command(
                     .await
                     .map_err(|e| e.to_string()),
             ),
+            AppCommand::StartQueuedRequirement { requirement_id } => {
+                CommandResult::QueuedRequirementStarted {
+                    requirement_id: requirement_id.clone(),
+                    result: backend
+                        .start_queued_requirement(
+                            &requirement_id,
+                            factory_domain::StartQueuedRequirementRequest::default(),
+                        )
+                        .await
+                        .map_err(|e| e.to_string()),
+                }
+            }
             AppCommand::Quit => return,
         };
         let _ = res_tx.send(result);

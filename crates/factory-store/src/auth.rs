@@ -77,7 +77,8 @@ pub struct AuthStore {
 }
 
 impl AuthStore {
-    /// Open or create the separate local-only `auth.db` with strict Unix `0600` permissions.
+    /// Open or create the separate local-only `auth.db` with strict Unix `0600` permissions
+    /// enforced from file inception (propagating any permission failure loudly).
     pub fn open(path: impl AsRef<Path>) -> StoreResult<Self> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
@@ -88,11 +89,12 @@ impl AuthStore {
                 ))
             })?;
         }
+        create_owner_only_file_if_missing(path)?;
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "busy_timeout", 5000i64)?;
         let store = Self { conn };
         store.init_schema()?;
-        enforce_owner_only_permissions(path);
+        enforce_owner_only_permissions(path)?;
         Ok(store)
     }
 
@@ -246,7 +248,30 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn enforce_owner_only_permissions(path: &Path) {
+fn create_owner_only_file_if_missing(path: &Path) -> StoreResult<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| {
+                StoreError::CorruptRecord(format!(
+                    "failed to create owner-only auth.db at {}: {e}",
+                    path.display()
+                ))
+            })?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn enforce_owner_only_permissions(path: &Path) -> StoreResult<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -255,12 +280,20 @@ fn enforce_owner_only_permissions(path: &Path) {
             os.push(suffix);
             let p = Path::new(&os);
             if p.exists() {
-                let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).map_err(
+                    |e| {
+                        StoreError::CorruptRecord(format!(
+                            "failed to enforce 0600 permissions on {}: {e}",
+                            p.display()
+                        ))
+                    },
+                )?;
             }
         }
     }
     #[cfg(not(unix))]
     let _ = path;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -74,6 +74,9 @@ pub enum AppCommand {
         attempt_id: String,
     },
     CreateFeedback(CreateFeedbackRequest),
+    StartQueuedRequirement {
+        requirement_id: String,
+    },
     Quit,
 }
 
@@ -93,6 +96,10 @@ pub enum CommandResult {
         result: Result<FocusOutcome, String>,
     },
     FeedbackCreated(Result<FeedbackItem, String>),
+    QueuedRequirementStarted {
+        requirement_id: String,
+        result: Result<StartRequirementResponse, String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -848,6 +855,31 @@ impl App {
                     }
                 }
             }
+            CommandResult::QueuedRequirementStarted {
+                requirement_id,
+                result,
+            } => {
+                self.submitting = false;
+                match result {
+                    Ok(resp) => {
+                        self.set_toast(
+                            ToastTone::Success,
+                            format!(
+                                "Started queued requirement `{requirement_id}` -> run `{}`",
+                                resp.run_id
+                            ),
+                        );
+                        Some(AppCommand::Refresh)
+                    }
+                    Err(err) => {
+                        self.set_toast(
+                            ToastTone::Error,
+                            format!("Failed to start `{requirement_id}`: {err}"),
+                        );
+                        None
+                    }
+                }
+            }
         }
     }
 
@@ -941,6 +973,31 @@ impl App {
                 None
             }
             KeyCode::Char('x') => self.trigger_rex_focus(),
+            KeyCode::Char('S') => {
+                let started_req_ids: std::collections::BTreeSet<&str> = self
+                    .snapshot
+                    .runs
+                    .iter()
+                    .map(|r| r.requirement_id.as_str())
+                    .collect();
+                if let Some(queued) = self.snapshot.requirements.iter().find(|r| {
+                    r.status == RequirementStatus::Queued
+                        && !started_req_ids.contains(r.id.as_str())
+                }) {
+                    let req_id = queued.id.clone();
+                    self.submitting = true;
+                    self.set_toast(
+                        ToastTone::Info,
+                        format!("Starting queued requirement `{req_id}`..."),
+                    );
+                    Some(AppCommand::StartQueuedRequirement {
+                        requirement_id: req_id,
+                    })
+                } else {
+                    self.set_toast(ToastTone::Info, "No queued backlog requirements to start");
+                    None
+                }
+            }
             KeyCode::Down | KeyCode::Char('j') => {
                 self.move_selection(1);
                 None

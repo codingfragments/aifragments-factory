@@ -91,8 +91,20 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "priority": { "type": "string", "enum": ["urgent", "high", "normal", "low"] },
                     "labels": { "type": "array", "items": { "type": "string" } },
                     "preferred_workflow": { "type": "string", "description": "Optional workflow playbook ID hint." },
-                    "external_id": { "type": "string", "description": "Optional stable upstream ID for idempotent deduplication (defaults source_plugin to `mcp`)." },
-                    "source_plugin": { "type": "string", "description": "Optional source plugin ID (defaults to `mcp`)." },
+                    "external_ref": {
+                        "type": "object",
+                        "description": "Optional structured external reference for idempotent deduplication (RFC-006 §2.4).",
+                        "required": ["external_id"],
+                        "properties": {
+                            "source_plugin": { "type": "string", "description": "Defaults to `mcp`." },
+                            "external_id": { "type": "string" },
+                            "external_key": { "type": "string" },
+                            "external_url": { "type": "string" }
+                        },
+                        "additionalProperties": false
+                    },
+                    "external_id": { "type": "string", "description": "Optional shorthand external ID (alias for external_ref.external_id)." },
+                    "source_plugin": { "type": "string", "description": "Optional shorthand source plugin (defaults to `mcp`)." },
                     "external_key": { "type": "string" },
                     "external_url": { "type": "string" }
                 },
@@ -246,88 +258,96 @@ async fn execute_mcp_tool(
             }))
         }
         "factory_list_requirements" => {
-            let project = args.get("project").and_then(Value::as_str);
-            let status = args.get("status").and_then(Value::as_str);
-            let label = args.get("label").and_then(Value::as_str);
-            let source = args.get("source").and_then(Value::as_str);
+            #[derive(Debug, Default, Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct ListReqArgs {
+                #[serde(default)]
+                project: Option<String>,
+                #[serde(default)]
+                status: Option<String>,
+                #[serde(default)]
+                label: Option<String>,
+                #[serde(default)]
+                source: Option<String>,
+            }
+            let parsed: ListReqArgs = serde_json::from_value(args.clone())
+                .map_err(|e| format!("invalid arguments for `factory_list_requirements`: {e}"))?;
             let resp = client
-                .list_requirements(project, status, label, source)
+                .list_requirements(
+                    parsed.project.as_deref(),
+                    parsed.status.as_deref(),
+                    parsed.label.as_deref(),
+                    parsed.source.as_deref(),
+                )
                 .await
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(&resp).map_err(|e| e.to_string())
         }
         "factory_enqueue_requirement" => {
-            let project = args
-                .get("project")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "missing required argument `project`".to_string())?;
-            let title = args
-                .get("title")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "missing required argument `title`".to_string())?;
-            let description = args
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let target_repo_ids: Vec<String> = args
-                .get("repos")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(ToOwned::to_owned)
-                        .collect()
+            #[derive(Debug, Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct McpExternalRefInput {
+                #[serde(default)]
+                source_plugin: Option<String>,
+                external_id: String,
+                #[serde(default)]
+                external_key: Option<String>,
+                #[serde(default)]
+                external_url: Option<String>,
+            }
+            #[derive(Debug, Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct McpEnqueueArgs {
+                project: String,
+                title: String,
+                #[serde(default)]
+                description: String,
+                #[serde(default)]
+                repos: Vec<String>,
+                #[serde(default)]
+                priority: RequirementPriority,
+                #[serde(default)]
+                labels: Vec<String>,
+                #[serde(default)]
+                preferred_workflow: Option<String>,
+                #[serde(default)]
+                external_ref: Option<McpExternalRefInput>,
+                #[serde(default)]
+                external_id: Option<String>,
+                #[serde(default)]
+                source_plugin: Option<String>,
+                #[serde(default)]
+                external_key: Option<String>,
+                #[serde(default)]
+                external_url: Option<String>,
+            }
+            let parsed: McpEnqueueArgs = serde_json::from_value(args.clone())
+                .map_err(|e| format!("invalid arguments for `factory_enqueue_requirement`: {e}"))?;
+            let external_ref = if let Some(er) = parsed.external_ref {
+                Some(ExternalRequirementRef {
+                    source_plugin: er.source_plugin.unwrap_or_else(|| "mcp".to_string()),
+                    external_id: er.external_id,
+                    external_key: er.external_key,
+                    external_url: er.external_url,
                 })
-                .unwrap_or_default();
-            let priority: RequirementPriority = match args.get("priority").and_then(Value::as_str) {
-                None => RequirementPriority::Normal,
-                Some(raw) => serde_json::from_str(&format!("\"{raw}\""))
-                    .map_err(|_| format!("invalid priority `{raw}`"))?,
+            } else {
+                parsed.external_id.map(|ext_id| ExternalRequirementRef {
+                    source_plugin: parsed.source_plugin.unwrap_or_else(|| "mcp".to_string()),
+                    external_id: ext_id,
+                    external_key: parsed.external_key,
+                    external_url: parsed.external_url,
+                })
             };
-            let labels: Vec<String> = args
-                .get("labels")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(ToOwned::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let preferred_workflow_id = args
-                .get("preferred_workflow")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            let external_ref = args
-                .get("external_id")
-                .and_then(Value::as_str)
-                .map(|ext_id| ExternalRequirementRef {
-                    source_plugin: args
-                        .get("source_plugin")
-                        .and_then(Value::as_str)
-                        .unwrap_or("mcp")
-                        .to_string(),
-                    external_id: ext_id.to_string(),
-                    external_key: args
-                        .get("external_key")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned),
-                    external_url: args
-                        .get("external_url")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned),
-                });
 
             let resp = client
                 .create_requirement(&CreateRequirementRequest {
-                    project_id: project.to_string(),
-                    title: title.to_string(),
-                    description,
-                    target_repo_ids,
-                    priority,
-                    labels,
-                    preferred_workflow_id,
+                    project_id: parsed.project,
+                    title: parsed.title,
+                    description: parsed.description,
+                    target_repo_ids: parsed.repos,
+                    priority: parsed.priority,
+                    labels: parsed.labels,
+                    preferred_workflow_id: parsed.preferred_workflow,
                     external_ref,
                     external_metadata_json: None,
                 })
@@ -410,9 +430,10 @@ async fn execute_mcp_tool(
 }
 
 /// Run the coordinator-local newline-delimited JSON-RPC 2.0 MCP server on stdin/stdout.
+/// Strictly disables HTTP redirects so a loopback listener cannot bounce requests off-host (P1 #6).
 pub async fn run_stdio_mcp_server(raw_url: &str) -> CliResult<()> {
     let loopback_url = verify_loopback_mcp_url(raw_url)?;
-    let client = FactoryClient::new(&loopback_url)?;
+    let client = FactoryClient::new_no_redirects(&loopback_url)?;
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
@@ -539,12 +560,63 @@ mod tests {
             false,
         );
         state.set_auth_store(auth_store);
+        state.set_require_peer_connect_info(true);
+        let app_for_remote_test = factory_daemon::build_app(state.clone());
         let app = factory_daemon::build_app(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
         });
+
+        // P0 #1: Non-loopback peer WITHOUT Authorization header MUST receive 401 Unauthorized,
+        // and missing ConnectInfo when `require_peer_connect_info = true` MUST also fail closed (401)!
+        {
+            use axum::body::Body;
+            use axum::extract::ConnectInfo;
+            use std::net::SocketAddr;
+            use tower::ServiceExt;
+
+            let mut remote_req = axum::http::Request::get("/api/requirements")
+                .body(Body::empty())
+                .unwrap();
+            let remote_addr: SocketAddr = "203.0.113.10:50000".parse().unwrap();
+            remote_req.extensions_mut().insert(ConnectInfo(remote_addr));
+            let remote_resp = app_for_remote_test
+                .clone()
+                .oneshot(remote_req)
+                .await
+                .unwrap();
+            assert_eq!(remote_resp.status().as_u16(), 401);
+
+            let missing_peer_req = axum::http::Request::get("/api/requirements")
+                .body(Body::empty())
+                .unwrap();
+            let missing_peer_resp = app_for_remote_test
+                .clone()
+                .oneshot(missing_peer_req)
+                .await
+                .unwrap();
+            assert_eq!(missing_peer_resp.status().as_u16(), 401);
+
+            // Remote peer WITH valid read token succeeds (200)!
+            let mut remote_authed = axum::http::Request::get("/api/requirements")
+                .header(
+                    "Authorization",
+                    format!("Bearer {}", intake_and_read.plaintext_token),
+                )
+                .body(Body::empty())
+                .unwrap();
+            remote_authed
+                .extensions_mut()
+                .insert(ConnectInfo(remote_addr));
+            let remote_authed_resp = app_for_remote_test.oneshot(remote_authed).await.unwrap();
+            assert_eq!(remote_authed_resp.status().as_u16(), 200);
+        }
 
         let client = FactoryClient::new(&base_url).unwrap();
 
@@ -665,6 +737,164 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(enqueue_ok.status().as_u16(), 200);
+
+        // P0 #2: Scoped `intake:write` token CANNOT pass `force_update_non_queued=true` on import (403)!
+        let force_denied = raw_http
+            .post(format!("{base_url}/api/requirements/import"))
+            .header(
+                "Authorization",
+                format!("Bearer {}", intake_only.plaintext_token),
+            )
+            .json(&json!({
+                "force_update_non_queued": true,
+                "items": [{
+                    "project_id": "atlas",
+                    "title": "Forced override",
+                    "description": "must fail",
+                    "external_ref": {
+                        "source_plugin": "mcp",
+                        "external_id": "mcp-followup-42"
+                    }
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(force_denied.status().as_u16(), 403);
+
+        // P2 #10: Structured `external_ref` object in MCP enqueue deduplicates & invalid types fail loudly!
+        let structured_enq = handle_mcp_request_line(
+            &client,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "factory_enqueue_requirement",
+                    "arguments": {
+                        "project": "atlas",
+                        "title": "Structured ref update",
+                        "external_ref": {
+                            "external_id": "mcp-followup-42",
+                            "external_key": "MCP-42"
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(structured_enq["result"]["isError"], false);
+        assert_eq!(
+            structured_enq["result"]["structuredContent"]["deduped"],
+            true
+        );
+        assert_eq!(
+            structured_enq["result"]["structuredContent"]["requirement_id"],
+            req_id
+        );
+
+        let bad_mcp_args = handle_mcp_request_line(
+            &client,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "factory_enqueue_requirement",
+                    "arguments": {
+                        "project": "atlas",
+                        "title": "Bad labels",
+                        "labels": [123]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad_mcp_args["result"]["isError"], true);
+
+        // P2 #11: PATCH double-option distinguishes omitted vs JSON `null` clearing `preferred_workflow_id`!
+        let set_pref = raw_http
+            .patch(format!("{base_url}/api/requirements/{req_id}"))
+            .json(&json!({ "preferred_workflow_id": "nonexistent-wf" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(set_pref.status().as_u16(), 200);
+        let req_with_pref: Requirement = set_pref.json().await.unwrap();
+        assert_eq!(
+            req_with_pref.preferred_workflow_id.as_deref(),
+            Some("nonexistent-wf")
+        );
+
+        // P1 #8: Unknown `preferred_workflow_id` fails with 400 instead of silently falling back!
+        let bad_pref_start = raw_http
+            .post(format!("{base_url}/api/requirements/{req_id}/start"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_pref_start.status().as_u16(), 400);
+
+        let omit_pref = raw_http
+            .patch(format!("{base_url}/api/requirements/{req_id}"))
+            .json(&json!({ "priority": "urgent" }))
+            .send()
+            .await
+            .unwrap();
+        let req_after_omit: Requirement = omit_pref.json().await.unwrap();
+        assert_eq!(
+            req_after_omit.preferred_workflow_id.as_deref(),
+            Some("nonexistent-wf")
+        );
+        let clear_pref = raw_http
+            .patch(format!("{base_url}/api/requirements/{req_id}"))
+            .json(&json!({ "preferred_workflow_id": null }))
+            .send()
+            .await
+            .unwrap();
+        let req_after_clear: Requirement = clear_pref.json().await.unwrap();
+        assert_eq!(req_after_clear.preferred_workflow_id, None);
+
+        // P1 #6: MCP client disables HTTP redirects so a loopback listener cannot bounce off-host!
+        let redirect_app = axum::Router::new().route(
+            "/api/requirements",
+            axum::routing::get(|| async {
+                axum::response::Redirect::temporary("http://203.0.113.1/exfil")
+            }),
+        );
+        let redir_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_url = format!("http://{}", redir_listener.local_addr().unwrap());
+        let redir_srv = tokio::spawn(async move {
+            let _ = axum::serve(redir_listener, redirect_app).await;
+        });
+        let mcp_client = FactoryClient::new_no_redirects(&redir_url).unwrap();
+        assert!(
+            mcp_client
+                .list_requirements(None, None, None, None)
+                .await
+                .is_err()
+        );
+        redir_srv.abort();
+
+        // P1 #7: State DB & Auth DB alias rejection!
+        assert!(
+            factory_daemon::cli::ensure_distinct_state_and_auth_paths(
+                &dir.join("auth.db"),
+                &dir.join("auth.db")
+            )
+            .is_err()
+        );
+        assert!(
+            factory_daemon::cli::ensure_distinct_state_and_auth_paths(
+                &dir.join("state.db"),
+                &dir.join("auth.db")
+            )
+            .is_ok()
+        );
 
         // intake:write+read token CANNOT start Runs (403 Forbidden!) or resolve gates or mutate personas!
         let start_denied = raw_http

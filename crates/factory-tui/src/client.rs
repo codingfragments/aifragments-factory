@@ -72,6 +72,11 @@ pub trait TuiBackend: Send + Sync {
         client_id: Option<String>,
     ) -> TuiResult<FocusOutcome>;
     async fn create_feedback(&self, req: CreateFeedbackRequest) -> TuiResult<FeedbackItem>;
+    async fn start_queued_requirement(
+        &self,
+        requirement_id: &str,
+        req: StartQueuedRequirementRequest,
+    ) -> TuiResult<StartRequirementResponse>;
     /// True only when running the local standalone in-memory demo client (no daemon).
     fn is_standalone_demo(&self) -> bool;
     fn endpoint_label(&self) -> String;
@@ -329,6 +334,17 @@ impl TuiBackend for HttpTuiClient {
         Self::decode_json(resp).await
     }
 
+    async fn start_queued_requirement(
+        &self,
+        requirement_id: &str,
+        req: StartQueuedRequirementRequest,
+    ) -> TuiResult<StartRequirementResponse> {
+        validate_safe_path_id(requirement_id)?;
+        let url = self.endpoint(&["api", "requirements", requirement_id, "start"])?;
+        let resp = self.http.post(url).json(&req).send().await?;
+        Self::decode_json(resp).await
+    }
+
     fn is_standalone_demo(&self) -> bool {
         false
     }
@@ -472,6 +488,16 @@ impl TuiBackend for DemoTuiClient {
             .map_err(|_| TuiError::BadInput("demo store lock poisoned".into()))?;
         store.insert_feedback(&item)?;
         Ok(item)
+    }
+
+    async fn start_queued_requirement(
+        &self,
+        requirement_id: &str,
+        _req: StartQueuedRequirementRequest,
+    ) -> TuiResult<StartRequirementResponse> {
+        Err(TuiError::BadInput(format!(
+            "Starting queued requirement `{requirement_id}` is disabled in standalone --demo mode."
+        )))
     }
 
     fn is_standalone_demo(&self) -> bool {

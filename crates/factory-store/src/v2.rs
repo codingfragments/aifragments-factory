@@ -142,6 +142,7 @@ impl FactoryStore {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                  ON CONFLICT(id) DO UPDATE SET
                    title = excluded.title,
+                   target_repos_json = excluded.target_repos_json,
                    workspace_json = excluded.workspace_json,
                    branch_strategy = excluded.branch_strategy,
                    status = excluded.status,
@@ -1078,42 +1079,56 @@ impl FactoryStore {
         })
     }
 
-    /// Atomically transition an existing `Queued` Requirement -> `Active` and persist its new `Run`,
-    /// optional implicit singleton `Plan` + `Change`, initial `StageAttempt`, and optional initial
-    /// `GateRecord` or `ExternalWait` in ONE `BEGIN IMMEDIATE` transaction.
-    /// Rejects concurrent double-starts with `StoreError::TransitionConflict` if status != `Queued` (RFC-006 §2.1).
+    /// Atomically transition an existing `Queued` Requirement -> `Active` (updating ONLY
+    /// `target_repos_json`, `workflow_family`, and `status = 'active'` via compare-and-swap so an
+    /// intervening PATCH to title/description/labels/priority is NEVER clobbered by a stale snapshot!)
+    /// and persist its new `Run`, optional implicit singleton `Plan` + `Change`, initial `StageAttempt`,
+    /// and optional initial `GateRecord` or `ExternalWait` in ONE `BEGIN IMMEDIATE` transaction.
+    /// Returns the fresh persisted `Requirement` or `StoreError::TransitionConflict` if status != `Queued`.
     #[allow(clippy::too_many_arguments)]
     pub fn persist_queued_requirement_start_v2_atomic(
         &self,
-        requirement: &Requirement,
+        requirement_id: &str,
+        target_repo_ids: &[String],
+        workflow_family: &str,
         run: &Run,
         singleton_plan_and_change: Option<(&Plan, &Change)>,
         attempt: &StageAttempt,
         maybe_gate: Option<&GateRecord>,
         maybe_wait: Option<&ExternalWait>,
         now_ms: i64,
-    ) -> StoreResult<()> {
+    ) -> StoreResult<Requirement> {
         self.with_write_tx(|tx| {
             let current_status: Option<String> = tx
                 .query_row(
                     "SELECT status FROM requirements WHERE id = ?1",
-                    params![requirement.id],
+                    params![requirement_id],
                     |r| r.get(0),
                 )
                 .optional()?;
             let Some(status_s) = current_status else {
                 return Err(StoreError::NotFound {
                     entity: "requirement",
-                    id: requirement.id.clone(),
+                    id: requirement_id.to_string(),
                 });
             };
             if status_s != "queued" {
                 return Err(StoreError::TransitionConflict(format!(
-                    "requirement `{}` is `{status_s}` and cannot be started (must be `queued`)",
-                    requirement.id
+                    "requirement `{requirement_id}` is `{status_s}` and cannot be started (must be `queued`)"
                 )));
             }
-            self.upsert_requirement(requirement)?;
+            let repos_json = serde_json::to_string(target_repo_ids)?;
+            let updated = tx.execute(
+                "UPDATE requirements
+                 SET target_repos_json = ?1, workflow_family = ?2, status = 'active'
+                 WHERE id = ?3 AND status = 'queued'",
+                params![repos_json, workflow_family, requirement_id],
+            )?;
+            if updated == 0 {
+                return Err(StoreError::TransitionConflict(format!(
+                    "requirement `{requirement_id}` transitioned out of `queued` concurrently"
+                )));
+            }
             self.upsert_run(run)?;
             if let Some((plan, change)) = singleton_plan_and_change {
                 self.upsert_plan(plan)?;
@@ -1126,7 +1141,10 @@ impl FactoryStore {
             } else {
                 self.upsert_stage_attempt(attempt)?;
             }
-            Ok(())
+            self.get_requirement(requirement_id)?.ok_or_else(|| StoreError::NotFound {
+                entity: "requirement",
+                id: requirement_id.to_string(),
+            })
         })
     }
 

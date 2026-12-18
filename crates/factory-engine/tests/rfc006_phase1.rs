@@ -429,5 +429,141 @@ async fn rfc006_phase1_lazy_outer_worktree_editable_enqueue_and_safe_cancel() {
         factory_engine::parse_and_validate_workflow_v2(&updated_run.workflow_yaml).unwrap();
     assert_eq!(updated_wf.delivery.branch_strategy, BranchStrategy::Stacked);
 
+    // 3. P1 #3 & P1 #5: Human-first flat workflow WITH a wait stage (implicit singleton Plan + Change):
+    //    - Preflight validation rejects invalid `target_repo_ids` BEFORE resolving the gate!
+    //    - Valid `enqueue` edit updates BOTH `Run` AND the implicit singleton `Plan` + `Change`!
+    const ENQUEUE_WITH_WAIT_YAML: &str = r#"id: enqueue-flat-wait-v2
+version: 2
+workflow_family: bugfix-fast
+delivery:
+  branch_strategy: rebase_on_main
+  on_plan_invalidated: escalate_human
+  max_plan_revisions: 2
+  conflict_policy:
+    mode: harness_resolve
+    resolver_persona: careful-implementer
+    verifier_persona: merge-verifier
+    require_test_review: true
+  merge_mode: squash
+stages:
+  - id: enqueue
+    label: "Confirm Scope"
+    kind: human
+    board_column: intake
+    transitions:
+      start: discover
+      cancel: $cancelled
+  - id: discover
+    label: "Discover"
+    kind: harness
+    board_column: discover
+    persona: staff-explorer
+    max_retries: 2
+    transitions:
+      pass: pr_wait
+  - id: pr_wait
+    label: "PR Wait"
+    kind: wait
+    board_column: pr_and_merge
+    max_cycles: 3
+    sensor:
+      plugin: pr-sensor
+      poll_interval_secs: 60
+      config: {}
+    transitions:
+      merged_externally: $completed
+"#;
+
+    let req_wait = Requirement {
+        id: "req-wait-3".into(),
+        project_id: "proj-1".into(),
+        slug: "wait-singleton-edit".into(),
+        title: "Wait singleton enqueue edit".into(),
+        description: "Verify implicit singleton Plan/Change update on enqueue edit".into(),
+        target_repo_ids: vec![],
+        workflow_family: "bugfix-fast".into(),
+        status: RequirementStatus::Queued,
+        external_ref: None,
+        priority: RequirementPriority::Normal,
+        labels: vec![],
+        preferred_workflow_id: None,
+        external_metadata_json: None,
+        created_at_ms: 50,
+    };
+    store.lock().unwrap().upsert_requirement(&req_wait).unwrap();
+    let started_wait = engine
+        .start_queued_requirement(
+            &store,
+            "req-wait-3",
+            &StartQueuedRequirementRequest {
+                workflow_yaml: Some(ENQUEUE_WITH_WAIT_YAML.into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!started_wait.run.workspace_materialized);
+
+    // P1 #3: Preflight rejects unknown repo & empty repo list BEFORE `resolve_gate` commits!
+    {
+        let s = store.lock().unwrap();
+        assert!(
+            FactoryEngine::preflight_validate_human_stage_decision(
+                &s,
+                &started_wait.run.id,
+                &serde_json::json!({ "transition": "start", "target_repo_ids": ["nonexistent"] }),
+            )
+            .is_err()
+        );
+        assert!(
+            FactoryEngine::preflight_validate_human_stage_decision(
+                &s,
+                &started_wait.run.id,
+                &serde_json::json!({ "transition": "start", "target_repo_ids": [] }),
+            )
+            .is_err()
+        );
+    }
+
+    // Valid edit narrowing to ONLY `web` + `stacked` delivery updates BOTH Run AND singleton Plan/Change!
+    let wait_gate_id = {
+        let s = store.lock().unwrap();
+        let g = s
+            .list_gates(true)
+            .unwrap()
+            .into_iter()
+            .find(|g| g.run_id == started_wait.run.id)
+            .unwrap();
+        let resp = serde_json::json!({
+            "transition": "start",
+            "target_repo_ids": ["web"],
+            "delivery_override": stacked_delivery,
+        });
+        FactoryEngine::preflight_validate_human_stage_decision(&s, &started_wait.run.id, &resp)
+            .unwrap();
+        s.resolve_gate(&g.id, &resp, 60).unwrap();
+        g.id
+    };
+    engine
+        .advance_after_human_stage_decision(&store, &started_wait.run.id, &wait_gate_id)
+        .await
+        .unwrap();
+    {
+        let s = store.lock().unwrap();
+        let plan = s.get_active_plan(&started_wait.run.id).unwrap().unwrap();
+        assert!(plan.implicit);
+        assert!(plan.plan_yaml.contains("repo-web"));
+        assert!(!plan.plan_yaml.contains("repo-api"));
+        let changes = s
+            .list_changes(Some(&started_wait.run.id), Some(&plan.id))
+            .unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].target_repos, vec!["repo-web".to_string()]);
+        assert_eq!(changes[0].workspace.repos.len(), 1);
+        assert_eq!(changes[0].workspace.repos[0].slug, "web");
+        assert_eq!(changes[0].branch_strategy, BranchStrategy::Stacked);
+    }
+
     let _ = fs::remove_dir_all(&root);
 }

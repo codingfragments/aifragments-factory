@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use factory_domain::*;
@@ -116,11 +117,15 @@ pub struct AppState {
     /// Separate local-only bearer token store (`~/.aifragments-factory/auth.db`, mode `0600`),
     /// never persisted inside `state.db` (RFC-006 §2.3).
     pub auth_store: Mutex<Option<AuthStore>>,
+    /// When true (always enabled by real TCP servers in `cli::run_foreground`), requests lacking
+    /// `ConnectInfo<SocketAddr>` fail closed with 401 instead of assuming loopback.
+    pub require_peer_connect_info: AtomicBool,
     /// Serializes Persona CRUD mutations across SQLite and `<config_dir>/personas/*.yaml` write-through.
     pub persona_crud_lock: Mutex<()>,
     inbox_seqs: Mutex<BTreeMap<String, u64>>,
     attempt_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     run_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
+    requirement_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     proposal_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     memory_target_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     pub memory_sync_lock: Arc<AsyncRwLock<()>>,
@@ -187,10 +192,12 @@ impl AppState {
             config_dir: Mutex::new(None),
             loaded_workflows: Mutex::new(None),
             auth_store: Mutex::new(None),
+            require_peer_connect_info: AtomicBool::new(false),
             persona_crud_lock: Mutex::new(()),
             inbox_seqs: Mutex::new(BTreeMap::new()),
             attempt_locks: Mutex::new(BTreeMap::new()),
             run_locks: Mutex::new(BTreeMap::new()),
+            requirement_locks: Mutex::new(BTreeMap::new()),
             proposal_locks: Mutex::new(BTreeMap::new()),
             memory_target_locks: Mutex::new(BTreeMap::new()),
             memory_sync_lock: Arc::new(AsyncRwLock::new(())),
@@ -1227,6 +1234,22 @@ impl AppState {
         if let Ok(mut guard) = self.auth_store.lock() {
             *guard = Some(auth);
         }
+    }
+
+    pub fn set_require_peer_connect_info(&self, required: bool) {
+        self.require_peer_connect_info
+            .store(required, Ordering::SeqCst);
+    }
+
+    pub fn requirement_lock(&self, requirement_id: &str) -> ApiResult<Arc<AsyncMutex<()>>> {
+        let mut locks = self
+            .requirement_locks
+            .lock()
+            .map_err(|_| ApiError::Internal("requirement_locks mutex poisoned".into()))?;
+        Ok(locks
+            .entry(requirement_id.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone())
     }
 
     /// Resolve a workflow's raw YAML by ID from the active config directory (if initialized)

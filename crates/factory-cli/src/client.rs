@@ -50,6 +50,18 @@ impl FactoryClient {
         Ok(Self { base_url, http })
     }
 
+    /// Construct a client that strictly disables HTTP redirects (used by coordinator-local
+    /// `factory mcp` so a loopback listener can never redirect off-host — P1 #6).
+    pub fn new_no_redirects(raw_url: &str) -> CliResult<Self> {
+        let base_url =
+            normalize_daemon_url(raw_url).map_err(|_| CliError::InvalidUrl(raw_url.to_string()))?;
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(CLI_HTTP_TIMEOUT_SECS))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        Ok(Self { base_url, http })
+    }
+
     pub fn base_url_str(&self) -> &str {
         self.base_url.as_str().trim_end_matches('/')
     }

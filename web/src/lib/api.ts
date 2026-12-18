@@ -4,6 +4,8 @@ import type {
 	CreateFeedbackRequest,
 	CreateProjectRequest,
 	CreateProjectResponse,
+	CreateRequirementRequest,
+	CreateRequirementResponse,
 	DeletePersonaResponse,
 	FactorySnapshot,
 	FeedbackItem,
@@ -12,16 +14,24 @@ import type {
 	HandbackRequest,
 	HarnessEvent,
 	HealthResponse,
+	ImportRequirementsRequest,
+	ImportRequirementsResponse,
 	JsonValue,
 	LaunchStageRequest,
 	LaunchStageResponse,
+	ListRequirementsResponse,
 	MemoryAwarenessActionResponse,
 	MemoryProposalDecisionResponse,
 	MemorySearchResponse,
+	PatchRequirementRequest,
 	PersonaActionResponse,
+	PromoteFeedbackRequest,
+	PromoteFeedbackResponse,
+	Requirement,
 	ResolvedPersona,
 	ResolveGateRequest,
 	ResolveGateResponse,
+	StartQueuedRequirementRequest,
 	StartRequirementRequest,
 	StartRequirementResponse,
 	SteerMode,
@@ -245,6 +255,98 @@ export const factoryApi = {
 			body: JSON.stringify(payload),
 			signal
 		});
+	},
+
+	async createRequirement(
+		payload: CreateRequirementRequest,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<CreateRequirementResponse> {
+		return fetchJson<CreateRequirementResponse>(`${base}/api/requirements`, {
+			method: 'POST',
+			body: JSON.stringify(payload),
+			signal
+		});
+	},
+
+	async importRequirements(
+		payload: ImportRequirementsRequest,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<ImportRequirementsResponse> {
+		return fetchJson<ImportRequirementsResponse>(`${base}/api/requirements/import`, {
+			method: 'POST',
+			body: JSON.stringify(payload),
+			signal
+		});
+	},
+
+	async listRequirements(
+		params: { project?: string; status?: string; label?: string; source?: string } = {},
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<ListRequirementsResponse> {
+		const qs = new URLSearchParams();
+		if (params.project) qs.set('project', params.project);
+		if (params.status) qs.set('status', params.status);
+		if (params.label) qs.set('label', params.label);
+		if (params.source) qs.set('source', params.source);
+		const suffix = qs.toString() ? `?${qs.toString()}` : '';
+		return fetchJson<ListRequirementsResponse>(`${base}/api/requirements${suffix}`, { signal });
+	},
+
+	async patchRequirement(
+		requirementId: string,
+		payload: PatchRequirementRequest,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<Requirement> {
+		return fetchJson<Requirement>(
+			`${base}/api/requirements/${encodeURIComponent(requirementId)}`,
+			{
+				method: 'PATCH',
+				body: JSON.stringify(payload),
+				signal
+			}
+		);
+	},
+
+	async startQueuedRequirement(
+		requirementId: string,
+		payload: StartQueuedRequirementRequest = {
+			target_repo_ids: null,
+			workflow_id: null,
+			workflow_yaml: null,
+			delivery_override: null,
+			skip_enqueue: false
+		},
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<StartRequirementResponse> {
+		return fetchJson<StartRequirementResponse>(
+			`${base}/api/requirements/${encodeURIComponent(requirementId)}/start`,
+			{
+				method: 'POST',
+				body: JSON.stringify(payload),
+				signal
+			}
+		);
+	},
+
+	async promoteFeedback(
+		feedbackId: string,
+		payload: PromoteFeedbackRequest,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<PromoteFeedbackResponse> {
+		return fetchJson<PromoteFeedbackResponse>(
+			`${base}/api/feedback/${encodeURIComponent(feedbackId)}/promote`,
+			{
+				method: 'POST',
+				body: JSON.stringify(payload),
+				signal
+			}
+		);
 	},
 
 	async getArtifactContent(

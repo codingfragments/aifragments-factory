@@ -2,7 +2,7 @@ use std::path::Path as StdPath;
 use std::sync::Arc;
 
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{ConnectInfo, Extension, Path, Query, Request, State};
 use axum::http::{Method, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -10,12 +10,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use factory_domain::*;
-use factory_engine::StartRequirementInput;
+use factory_engine::{FactoryEngine, StartRequirementInput};
 use factory_harness::HarnessAdapter;
 use factory_memory::{MemoryRepository, apply_memory_promotion};
 use factory_store::PersonaDeleteOutcome;
-use factory_store::auth::TokenScope;
+use factory_store::auth::{TokenScope, VerifiedToken};
 use serde::Deserialize;
+use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult};
@@ -99,11 +101,34 @@ pub fn api_router(state: Arc<AppState>) -> Router {
 ///     `memory/*`, `feedback/*`) are ALWAYS forbidden (`403`) for scoped bearer tokens!
 async fn enforce_scoped_token_auth(
     State(state): State<Arc<AppState>>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
     let Some(raw_auth) = req.headers().get(header::AUTHORIZATION) else {
-        return next.run(req).await;
+        // P0 #1: Allow unauthenticated requests ONLY for verified loopback peers!
+        let peer_addr = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(addr)| *addr);
+        match peer_addr {
+            Some(addr) if addr.ip().is_loopback() => return next.run(req).await,
+            Some(addr) => {
+                return ApiError::Unauthorized(format!(
+                    "non-loopback peer `{}` must authenticate with a scoped Bearer token",
+                    addr.ip()
+                ))
+                .into_response();
+            }
+            None => {
+                if state.require_peer_connect_info.load(Ordering::SeqCst) {
+                    return ApiError::Unauthorized(
+                        "peer socket address unavailable; refusing unauthenticated request".into(),
+                    )
+                    .into_response();
+                }
+                return next.run(req).await;
+            }
+        }
     };
     let Ok(auth_str) = raw_auth.to_str() else {
         return ApiError::Unauthorized("invalid Authorization header encoding".into())
@@ -161,6 +186,8 @@ async fn enforce_scoped_token_auth(
         .into_response();
     }
 
+    // Propagate verified token capabilities to handlers (e.g. rejecting `force_update_non_queued`).
+    req.extensions_mut().insert(verified);
     next.run(req).await
 }
 
@@ -764,6 +791,19 @@ async fn post_resolve_gate(
                         }
                     }
                 }
+                // P1 #3: Preflight-validate `target_repo_ids`, `delivery_override`, and `plan_yaml`
+                // BEFORE resolving the gate so invalid enqueue edits leave the gate `Pending`!
+                if !state.demo_mode {
+                    let store = state
+                        .store
+                        .lock()
+                        .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+                    FactoryEngine::preflight_validate_human_stage_decision(
+                        &store,
+                        &run_id,
+                        &req.response,
+                    )?;
+                }
             }
             let run_lock = state.run_lock(&run_id)?;
             let _guard = run_lock.lock().await;
@@ -1322,9 +1362,17 @@ async fn post_create_requirement(
 
 async fn post_import_requirements(
     State(state): State<Arc<AppState>>,
+    token: Option<Extension<VerifiedToken>>,
     payload: Result<Json<ImportRequirementsRequest>, JsonRejection>,
 ) -> ApiResult<Json<ImportRequirementsResponse>> {
     let Json(req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+    // P0 #2: Scoped `intake:write` tokens are strictly restricted to Queued requirements and MUST
+    // NEVER force mutations to Active/Completed/Archived requirements!
+    if token.is_some() && req.force_update_non_queued {
+        return Err(ApiError::Forbidden(
+            "scoped bearer tokens cannot set `force_update_non_queued=true` (only Queued requirements may be modified)".into(),
+        ));
+    }
     if req.items.len() > 500 {
         return Err(ApiError::BadRequest(
             "batch import accepts at most 500 items per request".into(),
@@ -1464,6 +1512,8 @@ async fn patch_requirement(
     payload: Result<Json<PatchRequirementRequest>, JsonRejection>,
 ) -> ApiResult<Json<Requirement>> {
     validate_safe_id(&requirement_id, "requirement_id")?;
+    let req_lock = state.requirement_lock(&requirement_id)?;
+    let _req_guard = req_lock.lock().await;
     let Json(mut patch) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
     if let Some(ref title) = patch.title
         && (title.trim().is_empty() || title.trim().len() > 300)
@@ -1541,6 +1591,10 @@ async fn post_start_queued_requirement(
             "Starting live requirements is disabled in --demo mode.".into(),
         ));
     }
+    // P1 #4: Serialize `start` against concurrent `start` and `patch` on the same Requirement!
+    let req_lock = state.requirement_lock(&requirement_id)?;
+    let _req_guard = req_lock.lock().await;
+
     let req: StartQueuedRequirementRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
         StartQueuedRequirementRequest::default()
     } else {
@@ -1548,21 +1602,21 @@ async fn post_start_queued_requirement(
             .map_err(|e| ApiError::BadRequest(format!("invalid JSON body: {e}")))?
     };
 
+    // P1 #8: Resolve workflow strictly against the active catalog (never silently falling back
+    // when an explicit `workflow_id` or persisted `preferred_workflow_id` is unknown or removed!).
     let resolved_workflow_yaml = if req.workflow_yaml.is_some() {
         req.workflow_yaml.clone()
     } else if let Some(ref wf_id) = req.workflow_id {
         let trimmed = wf_id.trim();
         if trimmed.is_empty() {
-            None
-        } else {
-            Some(
-                state
-                    .resolve_workflow_yaml_by_id(trimmed)
-                    .ok_or_else(|| ApiError::BadRequest(format!("unknown workflow `{trimmed}`")))?,
-            )
+            return Err(ApiError::BadRequest("workflow_id must not be empty".into()));
         }
+        Some(
+            state
+                .resolve_workflow_yaml_by_id(trimmed)
+                .ok_or_else(|| ApiError::BadRequest(format!("unknown workflow `{trimmed}`")))?,
+        )
     } else {
-        // Resolve the requirement's `preferred_workflow_id` against active config-dir catalog too!
         let pref = {
             let store = state
                 .store
@@ -1573,9 +1627,14 @@ async fn post_start_queued_requirement(
                 .and_then(|r| r.preferred_workflow_id)
         };
         if let Some(ref wf_id) = pref {
-            state.resolve_workflow_yaml_by_id(wf_id)
+            let trimmed = wf_id.trim();
+            Some(state.resolve_workflow_yaml_by_id(trimmed).ok_or_else(|| {
+                ApiError::BadRequest(format!(
+                    "preferred workflow `{trimmed}` on requirement `{requirement_id}` is not available in the active workflow catalog"
+                ))
+            })?)
         } else {
-            None
+            state.resolve_workflow_yaml_by_id("feature-sdlc-v2")
         }
     };
 

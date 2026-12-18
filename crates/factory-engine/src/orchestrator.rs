@@ -1274,16 +1274,31 @@ impl FactoryEngine {
             return Err(EngineError::Workspace(WorkspaceError::EmptyRepos));
         }
 
-        let base_workflow_yaml = resolved_workflow_yaml
-            .or_else(|| req_opts.workflow_yaml.clone())
-            .or_else(|| {
-                existing_req
-                    .preferred_workflow_id
-                    .as_deref()
-                    .and_then(load_builtin_workflow_yaml)
-                    .map(ToOwned::to_owned)
-            })
-            .unwrap_or_else(|| FEATURE_SDLC_V2_YAML.to_string());
+        // P1 #8: Strict workflow resolution — never silently fall back to another workflow when an
+        // explicit `workflow_id` or `preferred_workflow_id` was requested!
+        let base_workflow_yaml = if let Some(yaml) = resolved_workflow_yaml {
+            yaml
+        } else if let Some(ref yaml) = req_opts.workflow_yaml {
+            yaml.clone()
+        } else if let Some(ref explicit_id) = req_opts.workflow_id {
+            load_builtin_workflow_yaml(explicit_id.trim())
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| EngineError::InvalidWorkflow {
+                    workflow_id: explicit_id.clone(),
+                    reason: format!("unknown workflow `{explicit_id}`"),
+                })?
+        } else if let Some(ref pref_id) = existing_req.preferred_workflow_id {
+            load_builtin_workflow_yaml(pref_id.trim())
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| EngineError::InvalidWorkflow {
+                    workflow_id: pref_id.clone(),
+                    reason: format!(
+                        "preferred workflow `{pref_id}` on requirement `{requirement_id}` could not be resolved"
+                    ),
+                })?
+        } else {
+            FEATURE_SDLC_V2_YAML.to_string()
+        };
 
         let effective_workflow_yaml =
             if let Some(ref delivery_override) = req_opts.delivery_override {
@@ -1595,10 +1610,12 @@ impl FactoryEngine {
             (plan, change)
         });
 
-        with_store(store, |s| {
+        let persist_result = with_store(store, |s| {
             if is_existing_queued {
-                s.persist_queued_requirement_start_v2_atomic(
-                    &requirement,
+                let fresh = s.persist_queued_requirement_start_v2_atomic(
+                    &requirement.id,
+                    &input.target_repo_ids,
+                    &workflow.workflow_family,
                     &run,
                     singleton_plan_and_change.as_ref().map(|(p, c)| (p, c)),
                     &attempt,
@@ -1606,6 +1623,7 @@ impl FactoryEngine {
                     maybe_wait.as_ref(),
                     now_ms,
                 )?;
+                Ok(fresh)
             } else {
                 s.persist_requirement_start_v2_atomic(
                     &requirement,
@@ -1616,9 +1634,22 @@ impl FactoryEngine {
                     maybe_wait.as_ref(),
                     now_ms,
                 )?;
+                Ok(requirement.clone())
             }
-            Ok(())
-        })?;
+        });
+        let requirement = match persist_result {
+            Ok(req) => req,
+            Err(err) => {
+                // P1 #4: Compensate by cleaning up any newly materialized outer worktrees if the
+                // atomic persistence/CAS transaction failed (e.g. concurrent start race)!
+                if workspace_materialized {
+                    let _ = wt_mgr
+                        .cleanup_workspace(self.transport.as_ref(), &workspace, &target_repos)
+                        .await;
+                }
+                return Err(err);
+            }
+        };
 
         if let Some(persona) = first_persona_opt {
             let prompt = build_v2_stage_prompt(&requirement, &first_stage, None);
@@ -2174,6 +2205,76 @@ impl FactoryEngine {
                 .await
             }
         }
+    }
+
+    /// Preflight-validate a `HumanStageDecision` gate response BEFORE persisting `resolve_gate`
+    /// so malformed `target_repo_ids`, invalid `delivery_override`, or broken `plan_yaml` return
+    /// 400 Bad Request and leave the gate `Pending` (P1 #3).
+    pub fn preflight_validate_human_stage_decision(
+        store: &FactoryStore,
+        run_id: &str,
+        response: &serde_json::Value,
+    ) -> EngineResult<()> {
+        if let Some(py) = response.get("plan_yaml").and_then(|v| v.as_str()) {
+            let _ = parse_and_validate_plan_yaml(py)?;
+        }
+
+        let run = store
+            .list_runs()?
+            .into_iter()
+            .find(|r| r.id == run_id)
+            .ok_or_else(|| EngineError::NotFound {
+                entity: "run",
+                id: run_id.to_string(),
+            })?;
+        let req =
+            store
+                .get_requirement(&run.requirement_id)?
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "requirement",
+                    id: run.requirement_id.clone(),
+                })?;
+
+        if let Some(raw_repos) = response.get("target_repo_ids")
+            && !raw_repos.is_null()
+        {
+            let edited: Vec<String> = serde_json::from_value(raw_repos.clone()).map_err(|e| {
+                EngineError::InvalidState(format!(
+                    "invalid `target_repo_ids` in HumanStageDecision response: {e}"
+                ))
+            })?;
+            if edited.is_empty() {
+                return Err(EngineError::Workspace(WorkspaceError::EmptyRepos));
+            }
+            let proj_repos: Vec<Repository> = store
+                .list_repositories()?
+                .into_iter()
+                .filter(|r| r.project_id == req.project_id)
+                .collect();
+            for sel in &edited {
+                if !proj_repos.iter().any(|r| r.id == *sel || r.slug == *sel) {
+                    return Err(EngineError::NotFound {
+                        entity: "repository",
+                        id: sel.clone(),
+                    });
+                }
+            }
+        }
+
+        if let Some(raw_del) = response.get("delivery_override")
+            && !raw_del.is_null()
+        {
+            let del: DeliveryConfig = serde_json::from_value(raw_del.clone()).map_err(|e| {
+                EngineError::InvalidState(format!(
+                    "invalid `delivery_override` in HumanStageDecision response: {e}"
+                ))
+            })?;
+            let mut wf = parse_and_validate_workflow_v2(&run.workflow_yaml)?;
+            wf.delivery = del;
+            validate_workflow_v2(&wf)?;
+        }
+
+        Ok(())
     }
 
     pub async fn advance_after_human_stage_decision(
@@ -2816,6 +2917,23 @@ impl FactoryEngine {
                             updated_wf_yaml.as_deref(),
                             now_ms,
                         )?;
+                        // P1 #5: Keep implicit singleton Plan & Change synchronized with `enqueue` edits!
+                        if let Some(mut active_plan) = s.get_active_plan(run_id)?
+                            && active_plan.implicit
+                        {
+                            active_plan.plan_yaml = format!(
+                                "plan_version: 1\nsummary: {:?}\nchanges:\n  - id: default\n    title: {:?}\n    target_repos: {:?}\n",
+                                requirement.title, requirement.title, new_repo_ids
+                            );
+                            s.upsert_plan(&active_plan)?;
+                            for mut ch in s.list_changes(Some(run_id), Some(&active_plan.id))? {
+                                ch.target_repos = new_repo_ids.clone();
+                                ch.workspace = new_ws.clone();
+                                ch.branch_strategy = workflow.delivery.branch_strategy;
+                                ch.updated_at_ms = now_ms;
+                                s.upsert_change(&ch)?;
+                            }
+                        }
                         Ok(())
                     })?;
                     run.workspace = new_ws;

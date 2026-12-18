@@ -277,6 +277,14 @@ pub struct ListRequirementsResponse {
     pub requirements: Vec<Requirement>,
 }
 
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct PatchRequirementRequest {
@@ -290,7 +298,7 @@ pub struct PatchRequirementRequest {
     pub priority: Option<RequirementPriority>,
     #[serde(default)]
     pub labels: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub preferred_workflow_id: Option<Option<String>>,
     /// Set `Some(true)` to transition a `Queued` Requirement to `Archived`.
     #[serde(default)]
