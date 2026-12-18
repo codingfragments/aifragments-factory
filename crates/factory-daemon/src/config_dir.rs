@@ -958,9 +958,22 @@ pub fn update_config_dir(
     }
 
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let _bootstrap_lock: Option<ConfigDirLock>;
+    // P1 #1: Acquire the cross-process `ConfigDirLock` for EVERY mutating `config update`
+    // (both initialized AND legacy directories) BEFORE snapshotting files or SQLite, while
+    // keeping `--dry-run` strictly lock-free & read-only.
+    let _update_lock: Option<ConfigDirLock> = if !opts.dry_run {
+        if let Some(pid) = running_daemon_pid_for_dir(config_dir)? {
+            return Err(format!(
+                "factoryd (pid={pid}) is currently running for `{}` — stop it first (`factory daemon stop`), run `factory config update`, then restart (`factory up`)",
+                config_dir.display()
+            ));
+        }
+        Some(ConfigDirLock::acquire(config_dir)?)
+    } else {
+        None
+    };
+
     let (mut manifest, bootstrapped_manifest) = if is_initialized_config_dir(config_dir) {
-        _bootstrap_lock = None;
         (load_manifest(config_dir)?, false)
     } else {
         // P1 #6: Never bootstrap a legacy directory with partial scope flags or `--only`,
@@ -970,19 +983,6 @@ pub fn update_config_dir(
                 "legacy directory `{}` has no `config.yaml` yet — run a full `factory config update` (without --workflows/--personas/--migrate/--only) first to bootstrap workflows, personas, and manifest safely",
                 config_dir.display()
             ));
-        }
-        // P1 #2 & #7: Never bootstrap a legacy directory while ANY live daemon (foreground `run`,
-        // custom `--pid-file`, or background `start`) is active on it!
-        if !opts.dry_run {
-            if let Some(pid) = running_daemon_pid_for_dir(config_dir)? {
-                return Err(format!(
-                    "factoryd (pid={pid}) is currently running in legacy mode for `{}` — stop it first (`factory daemon stop`), run `factory config update`, then restart (`factory up`)",
-                    config_dir.display()
-                ));
-            }
-            _bootstrap_lock = Some(ConfigDirLock::acquire(config_dir)?);
-        } else {
-            _bootstrap_lock = None;
         }
         (ConfigManifest::new(now_ms), true)
     };
@@ -1256,6 +1256,23 @@ pub fn update_config_dir(
                     action: ConfigItemAction::Added,
                     detail: Some("exported existing custom persona from state.db to disk".into()),
                 });
+            }
+        }
+
+        // P2 #4: Detect case-insensitive destination filename collisions across all planned persona
+        // writes (e.g. SQLite rows `Alice` and `alice` on macOS/Windows filesystems) BEFORE writing!
+        let mut planned_lower_paths = BTreeSet::new();
+        for (path, persona, _, write_file, _) in &pending_persona_writes {
+            if !*write_file {
+                continue;
+            }
+            let lower_key = path.to_string_lossy().to_ascii_lowercase();
+            if !planned_lower_paths.insert(lower_key) {
+                return Err(format!(
+                    "conflicting persona export destination `{}` for persona `{}` (case-insensitive filename collision with another planned persona write)",
+                    path.display(),
+                    persona.id
+                ));
             }
         }
     }
@@ -1789,10 +1806,7 @@ mod tests {
         )
         .unwrap();
         let active_err = update_config_dir(&dir, &ConfigUpdateOptions::default()).unwrap_err();
-        assert!(
-            active_err.contains("currently running in legacy mode"),
-            "{active_err}"
-        );
+        assert!(active_err.contains("currently running for"), "{active_err}");
         fs::remove_file(lifecycle::default_pid_file_in(&dir)).unwrap();
 
         // 3. Full bootstrap succeeds, preserving customized built-in & exporting custom persona!
@@ -2013,63 +2027,69 @@ mod tests {
                 .contains("Updated Release Op")
         );
 
-        // 2. P1 #4 & #5: Inject disk failure (replace `personas/` with a regular file after removing)
-        //    Wait: even cleaner on Unix, make `personas/` read-only (0o555) so DELETE rename fails!
+        // 2. P1 #4 & #5 (and P2 #5): Make `personas/` read-only (0o555) and verify the OS actually
+        //    enforces non-writable permissions (root processes bypass 0o555) before asserting rollback!
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let p_dir = personas_dir(&dir);
             fs::set_permissions(&p_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let probe_path = p_dir.join(".perm-probe");
+            let enforces_ro = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&probe_path)
+                .is_err();
+            let _ = fs::remove_file(&probe_path);
 
-            let failed_del = app
-                .clone()
-                .oneshot(
-                    Request::delete("/api/personas/release-operator")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(failed_del.status(), StatusCode::INTERNAL_SERVER_ERROR);
-            // Both DB row AND disk file MUST still exist after rollback!
-            assert!(
-                state
-                    .store
-                    .lock()
-                    .unwrap()
-                    .get_persona("release-operator")
-                    .unwrap()
-                    .is_some()
-            );
-            assert!(custom_yml_path.is_file());
+            if enforces_ro {
+                let failed_del = app
+                    .clone()
+                    .oneshot(
+                        Request::delete("/api/personas/release-operator")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(failed_del.status(), StatusCode::INTERNAL_SERVER_ERROR);
+                assert!(
+                    state
+                        .store
+                        .lock()
+                        .unwrap()
+                        .get_persona("release-operator")
+                        .unwrap()
+                        .is_some()
+                );
+                assert!(custom_yml_path.is_file());
 
-            // Inject write failure on PUT as well: DB MUST remain at "Updated Release Op"!
-            let mut p_fail = p_updated.clone();
-            p_fail.name = "Should Rollback".into();
-            let failed_put = app
-                .clone()
-                .oneshot(
-                    Request::put("/api/personas/release-operator")
-                        .header("content-type", "application/json")
-                        .body(Body::from(serde_json::to_string(&p_fail).unwrap()))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(failed_put.status(), StatusCode::INTERNAL_SERVER_ERROR);
-            assert_eq!(
-                state
-                    .store
-                    .lock()
-                    .unwrap()
-                    .get_persona("release-operator")
-                    .unwrap()
-                    .unwrap()
-                    .name,
-                "Updated Release Op"
-            );
+                let mut p_fail = p_updated.clone();
+                p_fail.name = "Should Rollback".into();
+                let failed_put = app
+                    .clone()
+                    .oneshot(
+                        Request::put("/api/personas/release-operator")
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_string(&p_fail).unwrap()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(failed_put.status(), StatusCode::INTERNAL_SERVER_ERROR);
+                assert_eq!(
+                    state
+                        .store
+                        .lock()
+                        .unwrap()
+                        .get_persona("release-operator")
+                        .unwrap()
+                        .unwrap()
+                        .name,
+                    "Updated Release Op"
+                );
+            }
 
-            // Restore writable permissions.
             fs::set_permissions(&p_dir, fs::Permissions::from_mode(0o755)).unwrap();
         }
 
@@ -2248,6 +2268,106 @@ mod tests {
         let ws_err = update_config_dir(&ws_dir, &ConfigUpdateOptions::default()).unwrap_err();
         assert!(ws_err.contains("invalid persona id"), "{ws_err}");
 
+        // 6. P1 #1 (Pass 3): Initialized config update ALSO respects `ConfigDirLock` (while `--dry-run` works)!
+        let _init_lock = ConfigDirLock::acquire(&unicode_dir).unwrap();
+        assert!(
+            update_config_dir(
+                &unicode_dir,
+                &ConfigUpdateOptions {
+                    personas: true,
+                    only: vec!["staff-explorer".into()],
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .is_ok()
+        );
+        let locked_err = update_config_dir(
+            &unicode_dir,
+            &ConfigUpdateOptions {
+                personas: true,
+                only: vec!["staff-explorer".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(locked_err.contains("currently active"), "{locked_err}");
+        drop(_init_lock);
+
+        // 7. P1 #2 (Pass 3): POST rejects same-ID persona added on disk after startup without overwriting it!
+        let disk_only_dir = fresh_tmp_dir("disk-only-post");
+        init_config_dir(&disk_only_dir, &ConfigInitOptions { empty: true }).unwrap();
+        let disk_store = FactoryStore::open(disk_only_dir.join("state.db")).unwrap();
+        let disk_state = crate::AppState::new(
+            disk_store,
+            Arc::new(LocalTransport::local()),
+            Arc::new(RexAdapter::local()),
+            Arc::new(PiHarnessAdapter::new()),
+            disk_only_dir.join("work"),
+            false,
+        );
+        disk_state
+            .configure_local_config_dir(disk_only_dir.clone())
+            .unwrap();
+        disk_state.ensure_live_defaults().unwrap();
+        let disk_app = crate::build_app(disk_state);
+
+        // User drops `personas/custom.yml` with `id: charlie` AFTER startup (not yet in SQLite).
+        let mut charlie_disk = bob.clone();
+        charlie_disk.id = "charlie".into();
+        charlie_disk.name = "User Authored Charlie".into();
+        let charlie_path = personas_dir(&disk_only_dir).join("custom.yml");
+        let orig_charlie_bytes = serialize_persona_yaml(&charlie_disk).unwrap();
+        fs::write(&charlie_path, &orig_charlie_bytes).unwrap();
+
+        let mut charlie_post = charlie_disk.clone();
+        charlie_post.name = "API Overwrite Attempt".into();
+        let post_disk_conflict = disk_app
+            .oneshot(
+                Request::post("/api/personas")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_string(&charlie_post).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_disk_conflict.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            fs::read_to_string(&charlie_path).unwrap(),
+            orig_charlie_bytes
+        );
+
+        // 8. P1 #3 (Pass 3): Reserved legacy workflow ID `default-sdlc-v1` is rejected in workflows/ dir!
+        let reserved_wf = factory_engine::RESEARCH_SPIKE_V2_YAML
+            .replace("id: research-spike-v2", "id: default-sdlc-v1");
+        fs::write(
+            workflows_dir(&disk_only_dir).join("reserved.yaml"),
+            reserved_wf,
+        )
+        .unwrap();
+        let reserved_err = load_config_workflows(&disk_only_dir).unwrap_err();
+        assert!(reserved_err.contains("reserved"), "{reserved_err}");
+
+        // 9. P2 #4 (Pass 3): Case-insensitive export collision (`Alice` vs `alice`) rejected before writes!
+        let case_dir = fresh_tmp_dir("case-collision");
+        fs::create_dir_all(&case_dir).unwrap();
+        let case_store = FactoryStore::open(case_dir.join("state.db")).unwrap();
+        let mut p_upper = bob.clone();
+        p_upper.id = "Alice".into();
+        let mut p_lower = bob.clone();
+        p_lower.id = "alice".into();
+        case_store.upsert_persona(&p_upper).unwrap();
+        case_store.upsert_persona(&p_lower).unwrap();
+        drop(case_store);
+        let case_err = update_config_dir(&case_dir, &ConfigUpdateOptions::default()).unwrap_err();
+        assert!(
+            case_err.contains("case-insensitive filename collision"),
+            "{case_err}"
+        );
+        assert!(!is_initialized_config_dir(&case_dir));
+
+        let _ = fs::remove_dir_all(&case_dir);
+        let _ = fs::remove_dir_all(&disk_only_dir);
         let _ = fs::remove_dir_all(&unicode_dir);
         let _ = fs::remove_dir_all(&fg_dir);
         let _ = fs::remove_dir_all(&ws_dir);

@@ -1210,10 +1210,17 @@ async fn post_create_persona(
         .lock()
         .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
 
-    // Check target path collision BEFORE mutating SQLite so conflicting filenames fail cleanly.
+    // Check target path collision AND reject same-ID files added on disk after startup BEFORE mutating SQLite!
     if let Some(ref dir) = cfg_dir {
-        crate::config_dir::resolve_persona_file_path(dir, &persona.id)
+        let (target_path, existed) = crate::config_dir::resolve_persona_file_path(dir, &persona.id)
             .map_err(ApiError::Conflict)?;
+        if existed {
+            return Err(ApiError::Conflict(format!(
+                "persona `{}` already exists on disk at `{}` — restart the daemon to sync it or update/remove that file first",
+                persona.id,
+                target_path.display()
+            )));
+        }
     }
 
     let inserted = store.insert_persona_if_absent(&persona)?;

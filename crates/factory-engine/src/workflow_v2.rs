@@ -1860,6 +1860,15 @@ pub fn load_workflows_with_paths(
                 workflow_id: path.display().to_string(),
                 reason: e.to_string(),
             })?;
+        if spec.id == "default-sdlc-v1" {
+            return Err(EngineError::InvalidWorkflow {
+                workflow_id: spec.id,
+                reason: format!(
+                    "workflow id `default-sdlc-v1` in `{}` is reserved for the legacy M1a fallback; choose a distinct Workflow v2 id",
+                    path.display()
+                ),
+            });
+        }
         if !seen_ids.insert(spec.id.clone()) {
             return Err(EngineError::InvalidWorkflow {
                 workflow_id: spec.id,
