@@ -177,6 +177,42 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 				process.exit(0);
 			}
 
+			if (mode === 'reconcile_shrink_100_to_99') {
+				// Pass 11 P1 reproduction:
+				// Initial p1=#1..#100(T), p2=[#102(T+1)] -> records 1st stable sig (#1..#100), restarts p1;
+				// #1 closes so bucket shrinks to 99 items (#2..#100(T) + #102(T+1) on ONE page!);
+				// Because traversedMultiPageBucket stays active, call 2 (#2..#100) mismatches #1..#100
+				// and MUST trigger call 3 (#2..#100 + #102) before advancing!
+				const fs = require('node:fs');
+				const callFile = process.env.GH_CALL_COUNT_FILE;
+				const calls = fs.existsSync(callFile) ? Number(fs.readFileSync(callFile, 'utf8')) : 0;
+				fs.writeFileSync(callFile, String(calls + 1), 'utf8');
+				const mk = (n, ts) => ({
+					number: n,
+					node_id: 'I_' + n,
+					title: 'Shrink ' + n,
+					body: '',
+					html_url: 'https://github.com/acme/api/issues/' + n,
+					labels: [],
+					state: 'open',
+					updated_at: ts
+				});
+				const T = '2026-12-10T10:00:00Z';
+				const T1 = '2026-12-10T10:00:01Z';
+				let out = [];
+				if (calls === 0) {
+					for (let n = 1; n <= 100; n++) out.push(mk(n, T));
+				} else if (calls === 1) {
+					out = [mk(102, T1)];
+				} else {
+					const full = [];
+					for (let n = 2; n <= 100; n++) full.push(mk(n, T));
+					full.push(mk(102, T1));
+					out = applyStrictSince(full).slice((page - 1) * perPage, page * perPage);
+				}
+				process.stdout.write(JSON.stringify(out));
+				process.exit(0);
+			}
 			if (mode === 'reconcile_closure_during_pass') {
 				// Pass 10 P1 reproduction:
 				// Initial p1=#1..#100 at T; Initial p2=[#100(T), #102(T+1)];
@@ -744,6 +780,34 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 			);
 			expect(closeRecNext.error).toBeUndefined();
 			expect(closeRecNext.result.issues).toHaveLength(0);
+
+			// 1g4b. Pass 11 P1: Multi-page bucket shrinking from 100 -> 99 members during reconciliation
+			//       MUST require an extra identical clean scan (4 total upstream requests) before advancing!
+			const shrinkCalls = join(fakeDir, 'reconcile-shrink-calls.txt');
+			const shrinkRes = invokePlugin(
+				{
+					jsonrpc: '2.0',
+					id: 3172,
+					method: 'tracker.poll_issues',
+					params: {
+						cursor_json: JSON.stringify({
+							since: '2026-12-10T10:00:00.000Z',
+							seen_at_since: [1]
+						}),
+						limit: 200,
+						config: { repo: 'acme/api' }
+					}
+				},
+				fakeDir,
+				{ GH_MODE: 'reconcile_shrink_100_to_99', GH_CALL_COUNT_FILE: shrinkCalls }
+			);
+			expect(shrinkRes.error).toBeUndefined();
+			expect(shrinkRes.result.issues.map((i) => i.external_id)).toContain(
+				'github:issue:acme/api#102'
+			);
+			// Call 0 (p1: 1..100), Call 1 (p2: 102 -> sig1=1..100), Call 2 (p1: 2..100,102 -> mismatch, sig2=2..100),
+			// Call 3 (p1: 2..100,102 -> match -> advance to T+1s), Call 4 (rebased p1 since T: [102] -> done!)
+			expect(Number(require('node:fs').readFileSync(shrinkCalls, 'utf8'))).toBe(5);
 
 			// 1g5. Pass 9 & Pass 10 P2: Reject invalid limits (`0`, fractional `1.5`, `201`, `-1`)!
 			for (const badLim of [0, 1.5, 201, -1]) {

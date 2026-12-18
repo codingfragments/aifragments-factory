@@ -484,8 +484,10 @@ function handleTrackerPollIssues(params) {
 			break;
 		}
 		if (needBucketReconcile) {
+			// Pass 11 P1: Keep `traversedMultiPageBucket = true` active across reconciliation
+			// restarts for the same timestamp so a bucket shrinking from 100 -> 99 members STILL
+			// requires two consecutive identical clean scans before advancing!
 			resetPassTracking(curSince);
-			traversedMultiPageBucket = false;
 			page = 1;
 			pageSince = subtractOneSecondIso(curSince);
 			continue;
