@@ -134,7 +134,7 @@ fn workflow_v2_catalog_validation_kahn_cycles_and_v1_adapter() {
             wf.id
         );
         // Every harness stage across all built-in playbooks must resolve to a protected built-in persona!
-        let mut check_personas = |stages: &[WorkflowStageSpecV2]| {
+        let check_personas = |stages: &[WorkflowStageSpecV2]| {
             for s in stages {
                 if let Some(pid) = s.persona.as_deref() {
                     assert!(
