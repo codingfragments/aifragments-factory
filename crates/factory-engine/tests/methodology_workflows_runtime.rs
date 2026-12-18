@@ -1074,7 +1074,11 @@ changes:
         merge_verified: false,
         verified: false,
     };
-    let conflict_ts = imp0.started_at_ms + 1000;
+    // Use `imp0.started_at_ms` (never a future timestamp!): SQLite resolves latest attempt via
+    // `ORDER BY started_at_ms DESC, rowid DESC LIMIT 1`, so `conflict_att` (higher rowid) strictly
+    // follows `imp0`, and every subsequent real attempt (`mv1`, etc.) strictly follows `conflict_att`
+    // regardless of host CPU speed!
+    let conflict_ts = imp0.started_at_ms;
     mark_attempt_done(&env.store, &imp0.id, StageVerdict::Pass);
     let conflict_att = StageAttempt {
         id: format!("att-{}", Uuid::new_v4().simple()),
