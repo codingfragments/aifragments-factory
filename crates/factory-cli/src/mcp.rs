@@ -839,31 +839,67 @@ mod tests {
             .unwrap();
         assert_eq!(bad_pref_start.status().as_u16(), 400);
 
-        let omit_pref = raw_http
-            .patch(format!("{base_url}/api/requirements/{req_id}"))
-            .json(&json!({ "priority": "urgent" }))
-            .send()
+        // P2 #7: Typed Rust `FactoryClient::patch_requirement` preserves omitted `preferred_workflow_id`
+        // (`skip_serializing_if = "Option::is_none"`), clears on `Some(None)`, and sets on `Some(Some(...))`!
+        let typed_omit = client
+            .patch_requirement(
+                &req_id,
+                &PatchRequirementRequest {
+                    priority: Some(RequirementPriority::Urgent),
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap();
-        let req_after_omit: Requirement = omit_pref.json().await.unwrap();
         assert_eq!(
-            req_after_omit.preferred_workflow_id.as_deref(),
+            typed_omit.preferred_workflow_id.as_deref(),
             Some("nonexistent-wf")
         );
-        let clear_pref = raw_http
-            .patch(format!("{base_url}/api/requirements/{req_id}"))
-            .json(&json!({ "preferred_workflow_id": null }))
-            .send()
+        let typed_clear = client
+            .patch_requirement(
+                &req_id,
+                &PatchRequirementRequest {
+                    preferred_workflow_id: Some(None),
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap();
-        let req_after_clear: Requirement = clear_pref.json().await.unwrap();
-        assert_eq!(req_after_clear.preferred_workflow_id, None);
+        assert_eq!(typed_clear.preferred_workflow_id, None);
 
-        // P1 #6: MCP client disables HTTP redirects so a loopback listener cannot bounce off-host!
+        // P2 #9: Deterministic loopback-to-loopback 302 redirect test verifying target receives ZERO hits!
+        let target_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_clone = target_hits.clone();
+        let target_app = axum::Router::new().route(
+            "/api/requirements",
+            axum::routing::get(move || {
+                let hits = hits_clone.clone();
+                async move {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    axum::Json(json!({ "requirements": [] }))
+                }
+            }),
+        );
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_url = format!(
+            "http://{}/api/requirements",
+            target_listener.local_addr().unwrap()
+        );
+        let target_srv = tokio::spawn(async move {
+            let _ = axum::serve(target_listener, target_app).await;
+        });
+
+        let target_url_for_redir = target_url.clone();
         let redirect_app = axum::Router::new().route(
             "/api/requirements",
-            axum::routing::get(|| async {
-                axum::response::Redirect::temporary("http://203.0.113.1/exfil")
+            axum::routing::get(move || {
+                let loc = target_url_for_redir.clone();
+                async move {
+                    (
+                        axum::http::StatusCode::FOUND,
+                        [(axum::http::header::LOCATION, loc)],
+                    )
+                }
             }),
         );
         let redir_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -878,16 +914,31 @@ mod tests {
                 .await
                 .is_err()
         );
+        assert_eq!(target_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
         redir_srv.abort();
+        target_srv.abort();
 
-        // P1 #7: State DB & Auth DB alias rejection!
+        // P1 #4: State DB & Auth DB alias rejection (exact, symlink, AND hard-link inode match)!
+        let state_f = dir.join("alias-state.db");
+        std::fs::write(&state_f, b"dummy").unwrap();
         assert!(
-            factory_daemon::cli::ensure_distinct_state_and_auth_paths(
-                &dir.join("auth.db"),
-                &dir.join("auth.db")
-            )
-            .is_err()
+            factory_daemon::cli::ensure_distinct_state_and_auth_paths(&state_f, &state_f).is_err()
         );
+        #[cfg(unix)]
+        {
+            let hard_f = dir.join("alias-auth-hard.db");
+            std::fs::hard_link(&state_f, &hard_f).unwrap();
+            assert!(
+                factory_daemon::cli::ensure_distinct_state_and_auth_paths(&state_f, &hard_f)
+                    .is_err()
+            );
+            let sym_f = dir.join("alias-auth-sym.db");
+            std::os::unix::fs::symlink(&state_f, &sym_f).unwrap();
+            assert!(
+                factory_daemon::cli::ensure_distinct_state_and_auth_paths(&state_f, &sym_f)
+                    .is_err()
+            );
+        }
         assert!(
             factory_daemon::cli::ensure_distinct_state_and_auth_paths(
                 &dir.join("state.db"),

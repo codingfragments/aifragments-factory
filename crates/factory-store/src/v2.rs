@@ -1079,16 +1079,19 @@ impl FactoryStore {
         })
     }
 
-    /// Atomically transition an existing `Queued` Requirement -> `Active` (updating ONLY
-    /// `target_repos_json`, `workflow_family`, and `status = 'active'` via compare-and-swap so an
-    /// intervening PATCH to title/description/labels/priority is NEVER clobbered by a stale snapshot!)
-    /// and persist its new `Run`, optional implicit singleton `Plan` + `Change`, initial `StageAttempt`,
-    /// and optional initial `GateRecord` or `ExternalWait` in ONE `BEGIN IMMEDIATE` transaction.
-    /// Returns the fresh persisted `Requirement` or `StoreError::TransitionConflict` if status != `Queued`.
+    /// Atomically transition an existing `Queued` Requirement -> `Active` via optimistic CAS:
+    /// verifies `status == 'queued'` AND that `target_repos_json` / `preferred_workflow_id` still
+    /// match the snapshot observed when `start` began (preventing concurrent create/import upserts
+    /// from being silently overwritten!), updates ONLY `target_repos_json`, `workflow_family`, and
+    /// `status = 'active'`, and persists the new `Run`, optional singleton `Plan` + `Change`,
+    /// initial `StageAttempt`, and optional initial `GateRecord` or `ExternalWait` in ONE
+    /// `BEGIN IMMEDIATE` transaction.
     #[allow(clippy::too_many_arguments)]
     pub fn persist_queued_requirement_start_v2_atomic(
         &self,
         requirement_id: &str,
+        expected_target_repo_ids: &[String],
+        expected_preferred_workflow_id: Option<&str>,
         target_repo_ids: &[String],
         workflow_family: &str,
         run: &Run,
@@ -1099,14 +1102,14 @@ impl FactoryStore {
         now_ms: i64,
     ) -> StoreResult<Requirement> {
         self.with_write_tx(|tx| {
-            let current_status: Option<String> = tx
+            let current: Option<(String, String, Option<String>)> = tx
                 .query_row(
-                    "SELECT status FROM requirements WHERE id = ?1",
+                    "SELECT status, target_repos_json, preferred_workflow_id FROM requirements WHERE id = ?1",
                     params![requirement_id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            let Some(status_s) = current_status else {
+            let Some((status_s, live_repos_json, live_pref_wf)) = current else {
                 return Err(StoreError::NotFound {
                     entity: "requirement",
                     id: requirement_id.to_string(),
@@ -1115,6 +1118,14 @@ impl FactoryStore {
             if status_s != "queued" {
                 return Err(StoreError::TransitionConflict(format!(
                     "requirement `{requirement_id}` is `{status_s}` and cannot be started (must be `queued`)"
+                )));
+            }
+            let live_repos: Vec<String> = serde_json::from_str(&live_repos_json)?;
+            if live_repos != expected_target_repo_ids
+                || live_pref_wf.as_deref() != expected_preferred_workflow_id
+            {
+                return Err(StoreError::TransitionConflict(format!(
+                    "requirement `{requirement_id}` was concurrently modified before start completed; retry start"
                 )));
             }
             let repos_json = serde_json::to_string(target_repo_ids)?;
@@ -1145,6 +1156,55 @@ impl FactoryStore {
                 entity: "requirement",
                 id: requirement_id.to_string(),
             })
+        })
+    }
+
+    /// Atomically apply an `enqueue` workspace & delivery transition across Requirement, Run,
+    /// and any implicit singleton Plan + Change inside ONE `BEGIN IMMEDIATE` transaction (P1 #3).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_enqueue_workspace_transition_atomic(
+        &self,
+        run_id: &str,
+        requirement_id: &str,
+        requirement_title: &str,
+        new_repo_ids: &[String],
+        new_workspace: &RequirementWorkspace,
+        now_materialized: bool,
+        updated_workflow_yaml: Option<&str>,
+        branch_strategy: BranchStrategy,
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        new_workspace.validate()?;
+        self.with_write_tx(|tx| {
+            let repos_json = serde_json::to_string(new_repo_ids)?;
+            tx.execute(
+                "UPDATE requirements SET target_repos_json = ?1 WHERE id = ?2",
+                params![repos_json, requirement_id],
+            )?;
+            self.update_run_workspace_state(
+                run_id,
+                new_workspace,
+                now_materialized,
+                updated_workflow_yaml,
+                now_ms,
+            )?;
+            if let Some(mut active_plan) = self.get_active_plan(run_id)?
+                && active_plan.implicit
+            {
+                active_plan.plan_yaml = format!(
+                    "plan_version: 1\nsummary: {:?}\nchanges:\n  - id: default\n    title: {:?}\n    target_repos: {:?}\n",
+                    requirement_title, requirement_title, new_repo_ids
+                );
+                self.upsert_plan(&active_plan)?;
+                for mut ch in self.list_changes(Some(run_id), Some(&active_plan.id))? {
+                    ch.target_repos = new_repo_ids.to_vec();
+                    ch.workspace = new_workspace.clone();
+                    ch.branch_strategy = branch_strategy;
+                    ch.updated_at_ms = now_ms;
+                    self.upsert_change(&ch)?;
+                }
+            }
+            Ok(())
         })
     }
 

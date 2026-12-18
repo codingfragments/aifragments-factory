@@ -1422,6 +1422,13 @@ impl FactoryEngine {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let run_uuid = Uuid::new_v4().simple().to_string();
         let is_existing_queued = existing_queued.is_some();
+        let expected_queued_repos = existing_queued
+            .as_ref()
+            .map(|r| r.target_repo_ids.clone())
+            .unwrap_or_default();
+        let expected_queued_pref_wf = existing_queued
+            .as_ref()
+            .and_then(|r| r.preferred_workflow_id.clone());
         let (req_id, req_slug, requirement) = if let Some(mut existing) = existing_queued {
             validate_safe_slug("req_id", &existing.id)?;
             validate_safe_slug("req_slug", &existing.slug)?;
@@ -1459,27 +1466,28 @@ impl FactoryEngine {
         // RFC-006 §2.1: Defer outer git worktree materialization when parking at an initial
         // `kind: human` stage (such as `enqueue`), persisting a valid planned workspace descriptor
         // with `workspace_materialized = false` until leaving `enqueue`.
-        let (workspace, workspace_materialized) = if first_stage.kind == StageKind::Human {
-            let planned = wt_mgr.plan_workspace_descriptor(
-                &project.slug,
-                &req_id,
-                &req_slug,
-                &target_repos,
-            )?;
-            (planned, false)
-        } else {
-            let materialized = wt_mgr
-                .prepare_workspace(
-                    self.transport.as_ref(),
+        let (workspace, workspace_materialized, newly_created_worktrees) =
+            if first_stage.kind == StageKind::Human {
+                let planned = wt_mgr.plan_workspace_descriptor(
                     &project.slug,
                     &req_id,
                     &req_slug,
                     &target_repos,
-                    topology.as_ref(),
-                )
-                .await?;
-            (materialized, true)
-        };
+                )?;
+                (planned, false, Vec::new())
+            } else {
+                let (materialized, newly_created) = wt_mgr
+                    .prepare_workspace_tracked(
+                        self.transport.as_ref(),
+                        &project.slug,
+                        &req_id,
+                        &req_slug,
+                        &target_repos,
+                        topology.as_ref(),
+                    )
+                    .await?;
+                (materialized, true, newly_created)
+            };
 
         let run_id = format!("run-{run_uuid}");
         let needs_singleton = workflow_needs_implicit_singleton_change(&workflow);
@@ -1614,6 +1622,8 @@ impl FactoryEngine {
             if is_existing_queued {
                 let fresh = s.persist_queued_requirement_start_v2_atomic(
                     &requirement.id,
+                    &expected_queued_repos,
+                    expected_queued_pref_wf.as_deref(),
                     &input.target_repo_ids,
                     &workflow.workflow_family,
                     &run,
@@ -1640,11 +1650,11 @@ impl FactoryEngine {
         let requirement = match persist_result {
             Ok(req) => req,
             Err(err) => {
-                // P1 #4: Compensate by cleaning up any newly materialized outer worktrees if the
-                // atomic persistence/CAS transaction failed (e.g. concurrent start race)!
-                if workspace_materialized {
+                // P1 #2: Compensate ONLY worktrees newly created by THIS call — NEVER delete
+                // pre-existing reused worktrees!
+                if !newly_created_worktrees.is_empty() {
                     let _ = wt_mgr
-                        .cleanup_workspace(self.transport.as_ref(), &workspace, &target_repos)
+                        .rollback_newly_created(self.transport.as_ref(), &newly_created_worktrees)
                         .await;
                 }
                 return Err(err);
@@ -2905,37 +2915,23 @@ impl FactoryEngine {
                         (materialized, true)
                     };
 
+                    // P1 #3: Persist Requirement, Run, and implicit singleton Plan/Change updates
+                    // inside ONE atomic SQLite `BEGIN IMMEDIATE` transaction!
                     with_store(store, |s| {
-                        if requirement.target_repo_ids != new_repo_ids {
-                            requirement.target_repo_ids = new_repo_ids.clone();
-                            s.upsert_requirement(&requirement)?;
-                        }
-                        s.update_run_workspace_state(
+                        s.apply_enqueue_workspace_transition_atomic(
                             run_id,
+                            &requirement.id,
+                            &requirement.title,
+                            &new_repo_ids,
                             &new_ws,
                             now_materialized,
                             updated_wf_yaml.as_deref(),
+                            workflow.delivery.branch_strategy,
                             now_ms,
                         )?;
-                        // P1 #5: Keep implicit singleton Plan & Change synchronized with `enqueue` edits!
-                        if let Some(mut active_plan) = s.get_active_plan(run_id)?
-                            && active_plan.implicit
-                        {
-                            active_plan.plan_yaml = format!(
-                                "plan_version: 1\nsummary: {:?}\nchanges:\n  - id: default\n    title: {:?}\n    target_repos: {:?}\n",
-                                requirement.title, requirement.title, new_repo_ids
-                            );
-                            s.upsert_plan(&active_plan)?;
-                            for mut ch in s.list_changes(Some(run_id), Some(&active_plan.id))? {
-                                ch.target_repos = new_repo_ids.clone();
-                                ch.workspace = new_ws.clone();
-                                ch.branch_strategy = workflow.delivery.branch_strategy;
-                                ch.updated_at_ms = now_ms;
-                                s.upsert_change(&ch)?;
-                            }
-                        }
                         Ok(())
                     })?;
+                    requirement.target_repo_ids = new_repo_ids;
                     run.workspace = new_ws;
                     run.workspace_materialized = now_materialized;
                 }

@@ -534,6 +534,21 @@ pub fn ensure_distinct_state_and_auth_paths(state_db: &Path, auth_db: &Path) -> 
             auth_db.display()
         ));
     }
+    // P1 #4: Detect Unix hard-link aliases pointing to the exact same (dev, ino) file!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(m1), Ok(m2)) = (std::fs::metadata(state_db), std::fs::metadata(auth_db))
+            && m1.dev() == m2.dev()
+            && m1.ino() == m2.ino()
+        {
+            return Err(format!(
+                "state database `{}` and auth database `{}` refer to the same underlying file inode (hard-link alias forbidden)",
+                state_db.display(),
+                auth_db.display()
+            ));
+        }
+    }
     Ok(())
 }
 

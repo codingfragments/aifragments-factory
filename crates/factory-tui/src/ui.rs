@@ -103,6 +103,9 @@ pub fn render(frame: &mut Frame, app: &App) {
         match modal {
             ActiveModal::Gate(gm) => render_gate_modal(frame, app, gm, area, &p),
             ActiveModal::Feedback(fb) => render_feedback_modal(frame, fb, area, &p),
+            ActiveModal::BacklogStart { items, cursor } => {
+                render_backlog_start_modal(frame, items, *cursor, area, &p)
+            }
             ActiveModal::RexFallback {
                 attempt_id,
                 reason,
@@ -1796,6 +1799,59 @@ fn render_rex_fallback_modal(
         .style(Style::default().bg(p.surface0)),
         rows[3],
     );
+}
+
+fn render_backlog_start_modal(
+    frame: &mut Frame,
+    items: &[crate::app::BacklogItemOption],
+    cursor: usize,
+    area: Rect,
+    p: &ThemePalette,
+) {
+    let popup = centered_rect(82, 68, area);
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(p.lavender))
+        .style(Style::default().bg(p.mantle).fg(p.text))
+        .title(Span::styled(
+            " Start Queued Backlog Requirement (j/k select · Enter start · Esc cancel) ",
+            Style::default().fg(p.lavender).add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let list_items: Vec<ListItem> = items
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let marker = if idx == cursor { "▸ " } else { "  " };
+            let ext = item
+                .external_key
+                .as_deref()
+                .map(|k| format!("[{k}] "))
+                .unwrap_or_default();
+            let style = if idx == cursor {
+                Style::default()
+                    .bg(p.surface0)
+                    .fg(p.text)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(p.subtext1)
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(marker, Style::default().fg(p.lavender)),
+                Span::styled(
+                    format!("[{}] ", item.project_label),
+                    Style::default().fg(p.teal),
+                ),
+                Span::styled(ext, Style::default().fg(p.status_yellow)),
+                Span::styled(item.title.clone(), style),
+            ]))
+        })
+        .collect();
+    let list = List::new(list_items).style(Style::default().bg(p.mantle));
+    frame.render_widget(list, inner);
 }
 
 fn render_help_modal(frame: &mut Frame, area: Rect, p: &ThemePalette) {

@@ -196,7 +196,33 @@ impl WorktreeManager {
         repos: &[Repository],
         topology: Option<&TopologyConfig>,
     ) -> EngineResult<RequirementWorkspace> {
-        self.prepare_workspace_with_base_overrides(
+        let (ws, _) = self
+            .prepare_workspace_with_base_overrides_tracked(
+                transport,
+                project_slug,
+                req_id,
+                req_slug,
+                repos,
+                topology,
+                &std::collections::BTreeMap::new(),
+            )
+            .await?;
+        Ok(ws)
+    }
+
+    /// Like `prepare_workspace`, additionally returning the exact list of worktrees newly created
+    /// by THIS call (`(repo_local_path, worktree_path)`), excluding any pre-existing reused worktrees,
+    /// so callers can compensate cleanly without ever deleting pre-existing worktrees (P1 #2).
+    pub async fn prepare_workspace_tracked(
+        &self,
+        transport: &dyn NodeTransport,
+        project_slug: &str,
+        req_id: &str,
+        req_slug: &str,
+        repos: &[Repository],
+        topology: Option<&TopologyConfig>,
+    ) -> EngineResult<(RequirementWorkspace, Vec<(String, PathBuf)>)> {
+        self.prepare_workspace_with_base_overrides_tracked(
             transport,
             project_slug,
             req_id,
@@ -222,6 +248,31 @@ impl WorktreeManager {
         topology: Option<&TopologyConfig>,
         base_ref_overrides: &std::collections::BTreeMap<String, String>,
     ) -> EngineResult<RequirementWorkspace> {
+        let (ws, _) = self
+            .prepare_workspace_with_base_overrides_tracked(
+                transport,
+                project_slug,
+                req_id,
+                req_slug,
+                repos,
+                topology,
+                base_ref_overrides,
+            )
+            .await?;
+        Ok(ws)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_workspace_with_base_overrides_tracked(
+        &self,
+        transport: &dyn NodeTransport,
+        project_slug: &str,
+        req_id: &str,
+        req_slug: &str,
+        repos: &[Repository],
+        topology: Option<&TopologyConfig>,
+        base_ref_overrides: &std::collections::BTreeMap<String, String>,
+    ) -> EngineResult<(RequirementWorkspace, Vec<(String, PathBuf)>)> {
         validate_safe_slug("project_slug", project_slug)?;
         validate_safe_slug("req_id", req_id)?;
         validate_safe_slug("req_slug", req_slug)?;
@@ -389,7 +440,7 @@ impl WorktreeManager {
         .await;
 
         match build_result {
-            Ok(ws) => Ok(ws),
+            Ok(ws) => Ok((ws, created_for_rollback)),
             Err(err) => {
                 let rollback_errs = self
                     .rollback_created(transport, &created_for_rollback)
@@ -404,6 +455,15 @@ impl WorktreeManager {
                 }
             }
         }
+    }
+
+    /// Remove ONLY worktrees newly created by a failed attempt, leaving pre-existing reused worktrees untouched.
+    pub async fn rollback_newly_created(
+        &self,
+        transport: &dyn NodeTransport,
+        created: &[(String, PathBuf)],
+    ) -> Vec<String> {
+        self.rollback_created(transport, created).await
     }
 
     async fn rollback_created(

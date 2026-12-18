@@ -2724,6 +2724,18 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
         TopCommand::Token { command } => {
             let data_root = lifecycle::resolve_data_root(global_config_dir.as_deref());
             let auth_db_path = data_root.join(factory_store::auth::AUTH_DB_FILENAME);
+            let state_db_path = if is_initialized_config_dir(&data_root) {
+                factory_daemon::config_dir::load_manifest(&data_root)
+                    .and_then(|m| m.resolved_db_path(&data_root))
+                    .map_err(CliError::Message)?
+            } else {
+                data_root.join(factory_daemon::config_dir::DEFAULT_DB_FILENAME)
+            };
+            factory_daemon::cli::ensure_distinct_state_and_auth_paths(
+                &state_db_path,
+                &auth_db_path,
+            )
+            .map_err(CliError::Message)?;
             let auth = factory_store::auth::AuthStore::open(&auth_db_path).map_err(|e| {
                 CliError::Message(format!("failed to open {}: {e}", auth_db_path.display()))
             })?;

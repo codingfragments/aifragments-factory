@@ -37,6 +37,7 @@
 	let startingReq = $state(false);
 	let queueingReq = $state(false);
 	let startingBacklogId = $state<string | null>(null);
+	let backlogErrors = $state<Record<string, string>>({});
 
 	function queuedBacklogForProject(projectId: string) {
 		const startedReqIds = new Set(missionStore.snapshot.runs.map((r) => r.requirement_id));
@@ -55,6 +56,11 @@
 			newReqError = 'Enter a requirement title first.';
 			return;
 		}
+		if (selectedWorkflowId === 'default-sdlc-v1') {
+			newReqError =
+				'Queue to Backlog requires a Workflow v2 playbook. Select a v2 workflow above, or use Start Pipeline for legacy v1.';
+			return;
+		}
 		queueingReq = true;
 		try {
 			await factoryApi.createRequirement({
@@ -64,8 +70,7 @@
 				target_repo_ids: selectedRepoIds,
 				priority: 'normal',
 				labels: [],
-				preferred_workflow_id:
-					selectedWorkflowId === 'default-sdlc-v1' ? null : selectedWorkflowId,
+				preferred_workflow_id: selectedWorkflowId,
 				external_ref: null,
 				external_metadata_json: null
 			});
@@ -82,12 +87,19 @@
 
 	async function handleStartQueuedRequirement(requirementId: string) {
 		startingBacklogId = requirementId;
+		const nextErrors = { ...backlogErrors };
+		delete nextErrors[requirementId];
+		backlogErrors = nextErrors;
 		try {
 			const resp = await factoryApi.startQueuedRequirement(requirementId);
 			await missionStore.refreshState();
 			await goto(`/runs/${resp.run_id}`);
 		} catch (err) {
-			newReqError = err instanceof Error ? err.message : 'Failed to start queued requirement.';
+			backlogErrors = {
+				...backlogErrors,
+				[requirementId]:
+					err instanceof Error ? err.message : 'Failed to start queued requirement.'
+			};
 		} finally {
 			startingBacklogId = null;
 		}
@@ -297,6 +309,13 @@
 										</span>
 									{/if}
 								</div>
+								{#if backlogErrors[queued.id]}
+									<div
+										class="rounded border border-ctp-red/50 bg-ctp-red/15 px-2 py-1 text-[10px] text-ctp-status-red"
+									>
+										{backlogErrors[queued.id]}
+									</div>
+								{/if}
 								{#if !missionStore.staticMode}
 									<button
 										type="button"
@@ -572,6 +591,13 @@
 					</div>
 				{/if}
 
+				{#if selectedWorkflowId === 'default-sdlc-v1'}
+					<p class="text-[11px] text-ctp-subtext0">
+						Queue to Backlog requires a Workflow v2 playbook (select a v2 workflow above, or click
+						<strong>Start Pipeline</strong> for legacy <code>default-sdlc-v1</code>).
+					</p>
+				{/if}
+
 				<div class="flex justify-end gap-2 pt-2">
 					<button
 						type="button"
@@ -582,7 +608,7 @@
 					</button>
 					<button
 						type="button"
-						disabled={queueingReq || startingReq || !newReqTitle.trim()}
+						disabled={queueingReq || startingReq || !newReqTitle.trim() || selectedWorkflowId === 'default-sdlc-v1'}
 						onclick={() => void handleQueueRequirement()}
 						class="rounded-md border border-ctp-lavender/50 bg-ctp-lavender/15 hover:bg-ctp-lavender/25 disabled:opacity-40 px-3 py-1.5 font-medium text-ctp-lavender cursor-pointer"
 					>

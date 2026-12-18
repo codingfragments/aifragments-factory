@@ -1337,6 +1337,40 @@ async fn post_create_requirement(
 ) -> ApiResult<Json<CreateRequirementResponse>> {
     let Json(req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
     let now_ms = chrono::Utc::now().timestamp_millis();
+    // P1 #1: Serialize deduplicating external_ref upserts against concurrent `start` / `patch`!
+    let existing_lock_id = if let Some(ref er) = req.external_ref {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let proj_sel = req.project_id.trim();
+        let proj_id = store
+            .list_projects()?
+            .into_iter()
+            .find(|p| p.id == proj_sel || p.slug == proj_sel)
+            .map(|p| p.id);
+        proj_id.and_then(|pid| {
+            store
+                .list_requirements()
+                .ok()?
+                .into_iter()
+                .find(|r| {
+                    r.project_id == pid
+                        && r.external_ref.as_ref().is_some_and(|e| {
+                            e.source_plugin == er.source_plugin.trim()
+                                && e.external_id == er.external_id.trim()
+                        })
+                })
+                .map(|r| r.id)
+        })
+    } else {
+        None
+    };
+    let _req_guard = if let Some(ref eid) = existing_lock_id {
+        Some(state.requirement_lock(eid)?.lock_owned().await)
+    } else {
+        None
+    };
     let (requirement, deduped, updated) = {
         let store = state
             .store

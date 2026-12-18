@@ -565,5 +565,134 @@ stages:
         assert_eq!(changes[0].branch_strategy, BranchStrategy::Stacked);
     }
 
+    // 4. P1 #2: Pre-existing reused worktree is NOT removed when `prepare_workspace_tracked`
+    //    returns `newly_created = []` and persistence fails!
+    let pre_ws = WorktreeManager::new(work_root.clone())
+        .prepare_workspace(
+            transport.as_ref(),
+            "atlas",
+            "req-reuse-4",
+            "reuse-wt",
+            &[Repository {
+                id: "repo-api".into(),
+                project_id: "proj-1".into(),
+                slug: "api".into(),
+                local_path: repo_api.to_string_lossy().into_owned(),
+                default_branch: "main".into(),
+                arch_role: "api".into(),
+                in_repo_memory_paths: vec![],
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+    let reused_wt_path = PathBuf::from(&pre_ws.repos[0].path);
+    fs::write(reused_wt_path.join("local-edit.txt"), "keep me\n").unwrap();
+    let (_, newly_created) = WorktreeManager::new(work_root.clone())
+        .prepare_workspace_tracked(
+            transport.as_ref(),
+            "atlas",
+            "req-reuse-4",
+            "reuse-wt",
+            &[Repository {
+                id: "repo-api".into(),
+                project_id: "proj-1".into(),
+                slug: "api".into(),
+                local_path: repo_api.to_string_lossy().into_owned(),
+                default_branch: "main".into(),
+                arch_role: "api".into(),
+                in_repo_memory_paths: vec![],
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(newly_created.is_empty());
+    WorktreeManager::new(work_root.clone())
+        .rollback_newly_created(transport.as_ref(), &newly_created)
+        .await;
+    assert_eq!(
+        fs::read_to_string(reused_wt_path.join("local-edit.txt")).unwrap(),
+        "keep me\n"
+    );
+
+    // 5. P1 #1: Optimistic CAS in `persist_queued_requirement_start_v2_atomic` rejects stale snapshot
+    //    when a concurrent upsert changed `target_repo_ids` before persistence!
+    {
+        let s = store.lock().unwrap();
+        let cas_req = Requirement {
+            id: "req-cas-5".into(),
+            project_id: "proj-1".into(),
+            slug: "cas-check".into(),
+            title: "CAS check".into(),
+            description: "desc".into(),
+            target_repo_ids: vec!["repo-web".into()],
+            workflow_family: "feature-sdlc".into(),
+            status: RequirementStatus::Queued,
+            external_ref: None,
+            priority: RequirementPriority::Normal,
+            labels: vec![],
+            preferred_workflow_id: None,
+            external_metadata_json: None,
+            created_at_ms: 70,
+        };
+        s.upsert_requirement(&cas_req).unwrap();
+        let cas_run = Run {
+            id: "run-cas-5".into(),
+            requirement_id: "req-cas-5".into(),
+            workflow_id: "enqueue-test-v2".into(),
+            workflow_yaml: ENQUEUE_WORKFLOW_YAML.into(),
+            status: RunStatus::WaitingForHuman,
+            current_stage: "enqueue".into(),
+            workspace: pre_ws.clone(),
+            workspace_materialized: false,
+            pr_set: vec![],
+            created_at_ms: 71,
+            updated_at_ms: 71,
+        };
+        let cas_att = StageAttempt {
+            id: "att-cas-5".into(),
+            run_id: "run-cas-5".into(),
+            change_id: None,
+            stage_id: "enqueue".into(),
+            stage_kind: StageKind::Human,
+            board_column: SemanticBoardColumn::Intake,
+            stage_label: Some("Enqueue".into()),
+            attempt_no: 1,
+            parent_attempt_id: None,
+            transition_reason: None,
+            node_id: None,
+            persona_id: None,
+            mux_handle: None,
+            last_event_offset: 0,
+            status: StageAttemptStatus::WaitingForHuman,
+            verdict: None,
+            outcome_transition: None,
+            started_at_ms: 71,
+            ended_at_ms: None,
+        };
+        // Stale caller expected `["repo-api"]`, but DB now has `["repo-web"]` -> MUST reject!
+        assert!(
+            s.persist_queued_requirement_start_v2_atomic(
+                "req-cas-5",
+                &["repo-api".to_string()],
+                None,
+                &["repo-api".to_string()],
+                "feature-sdlc",
+                &cas_run,
+                None,
+                &cas_att,
+                None,
+                None,
+                71,
+            )
+            .is_err()
+        );
+        // Requirement MUST still be `Queued` with `["repo-web"]` untouched!
+        let intact = s.get_requirement("req-cas-5").unwrap().unwrap();
+        assert_eq!(intact.status, RequirementStatus::Queued);
+        assert_eq!(intact.target_repo_ids, vec!["repo-web".to_string()]);
+    }
+
     let _ = fs::remove_dir_all(&root);
 }

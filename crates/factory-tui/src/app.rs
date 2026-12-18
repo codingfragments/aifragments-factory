@@ -488,9 +488,23 @@ impl FeedbackModalState {
 }
 
 #[derive(Debug, Clone)]
+pub struct BacklogItemOption {
+    pub requirement_id: String,
+    pub project_label: String,
+    pub title: String,
+    pub priority: RequirementPriority,
+    pub external_key: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub enum ActiveModal {
     Gate(GateModalState),
     Feedback(FeedbackModalState),
+    /// Explicit queued-backlog selector & confirmation modal (opened by `S`).
+    BacklogStart {
+        items: Vec<BacklogItemOption>,
+        cursor: usize,
+    },
     /// Dedicated wrapped modal displaying the full copyable Rex CLI fallback command (RFC-001).
     RexFallback {
         attempt_id: String,
@@ -862,6 +876,7 @@ impl App {
                 self.submitting = false;
                 match result {
                     Ok(resp) => {
+                        self.modal = None;
                         self.set_toast(
                             ToastTone::Success,
                             format!(
@@ -980,23 +995,40 @@ impl App {
                     .iter()
                     .map(|r| r.requirement_id.as_str())
                     .collect();
-                if let Some(queued) = self.snapshot.requirements.iter().find(|r| {
-                    r.status == RequirementStatus::Queued
-                        && !started_req_ids.contains(r.id.as_str())
-                }) {
-                    let req_id = queued.id.clone();
-                    self.submitting = true;
-                    self.set_toast(
-                        ToastTone::Info,
-                        format!("Starting queued requirement `{req_id}`..."),
-                    );
-                    Some(AppCommand::StartQueuedRequirement {
-                        requirement_id: req_id,
+                let items: Vec<BacklogItemOption> = self
+                    .snapshot
+                    .requirements
+                    .iter()
+                    .filter(|r| {
+                        r.status == RequirementStatus::Queued
+                            && !started_req_ids.contains(r.id.as_str())
                     })
-                } else {
+                    .map(|r| {
+                        let project_label = self
+                            .snapshot
+                            .projects
+                            .iter()
+                            .find(|p| p.id == r.project_id)
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| r.project_id.clone());
+                        BacklogItemOption {
+                            requirement_id: r.id.clone(),
+                            project_label,
+                            title: r.title.clone(),
+                            priority: r.priority,
+                            external_key: r
+                                .external_ref
+                                .as_ref()
+                                .and_then(|e| e.external_key.clone()),
+                        }
+                    })
+                    .collect();
+                if items.is_empty() {
                     self.set_toast(ToastTone::Info, "No queued backlog requirements to start");
-                    None
+                } else {
+                    self.modal = Some(ActiveModal::BacklogStart { items, cursor: 0 });
                 }
+                None
             }
             KeyCode::Down | KeyCode::Char('j') => {
                 self.move_selection(1);
@@ -1310,6 +1342,35 @@ impl App {
                         FeedbackField::Kind => {}
                     }
                     None
+                }
+                _ => None,
+            },
+            ActiveModal::BacklogStart { items, cursor } => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => return None,
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if *cursor + 1 < items.len() {
+                        *cursor += 1;
+                    }
+                    None
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *cursor = cursor.saturating_sub(1);
+                    None
+                }
+                KeyCode::Enter => {
+                    if let Some(chosen) = items.get(*cursor) {
+                        let req_id = chosen.requirement_id.clone();
+                        self.submitting = true;
+                        self.set_toast(
+                            ToastTone::Info,
+                            format!("Starting queued requirement `{req_id}`..."),
+                        );
+                        Some(AppCommand::StartQueuedRequirement {
+                            requirement_id: req_id,
+                        })
+                    } else {
+                        None
+                    }
                 }
                 _ => None,
             },
