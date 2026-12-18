@@ -1,5 +1,7 @@
 # Quickstart Guide
 
+> Want a guided, step-by-step walkthrough (5-minute demo tour → onboarding your first project → running a live Workflow v2 pipeline)? Start with the **[Hands-On Quickstart Tutorial](tutorial.md)**.
+
 `aifragments-factory` ships a standalone **Rust Coordinator Daemon (`factoryd`)**, a **themeable SvelteKit + Tailwind CSS v4 Mission Control Web UI (`web/`)**, and a **Native Ratatui TUI Cockpit (`factory-tui`)** — all supporting **Catppuccin Macchiato** (dark) and **Catppuccin Latte** (light) with verified WCAG AA contrast.
 
 It runs in three modes:
