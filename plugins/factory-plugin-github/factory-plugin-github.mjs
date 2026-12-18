@@ -95,8 +95,8 @@ function validateSafeHttpsUrl(rawUrl, field) {
 			throw new Error(`${field} has invalid port '${portStr}'`);
 		}
 	}
-	// Exact parity with Rust `is_valid_credential_free_http_url` hostname label validation:
-	// ASCII alphanumeric + hyphen labels (1..=63 chars), no leading/trailing hyphen, no trailing dot or `..`
+	// GitHub PR URLs use DNS hostnames: enforce strict ASCII DNS labels (1..=63 chars, no
+	// underscores, no trailing dot or `..`, no leading/trailing hyphen, no raw IPv6 literals).
 	if (
 		!host ||
 		host.startsWith('.') ||
@@ -232,7 +232,7 @@ function handleTrackerPollIssues(params) {
 		}
 	}
 
-	const requestSince = curSince;
+	const subtractOneSecondIso = (iso) => new Date(Date.parse(iso) - 1000).toISOString();
 	const advanceWatermark = (updatedAt, issueNumber) => {
 		if (!curSince || updatedAt > curSince) {
 			curSince = updatedAt;
@@ -267,10 +267,21 @@ function handleTrackerPollIssues(params) {
 			: null;
 
 	const issues = [];
-	const maxPagesThisPoll = Math.floor(curSeen.size / FIXED_UPSTREAM_PER_PAGE) + MAX_PAGES_PER_POLL;
+	// Pass 5 P1 #1 & #2:
+	// - Send a conservative 1-second overlap (`since = curSince - 1s`) so equal-timestamp items are
+	//   ALWAYS returned even under strict `updated_at > since` GitHub REST semantics!
+	// - Rebase pagination back to `page = 1` with updated `since = curSince - 1s` whenever `curSince`
+	//   advances during a page, so upstream closures/deletions between page 1 and page 2 within a
+	//   single poll NEVER skip issues! Only increment `page` when an entire 100-item page stays
+	//   within the exact same timestamp bucket!
+	const maxRequestsThisPoll =
+		Math.floor(curSeen.size / FIXED_UPSTREAM_PER_PAGE) + MAX_PAGES_PER_POLL + 1;
+	let page = 1;
+	let pageSince = curSince ? subtractOneSecondIso(curSince) : null;
 	let hitLimit = false;
 
-	for (let page = 1; page <= maxPagesThisPoll; page++) {
+	for (let reqNo = 0; reqNo < maxRequestsThisPoll; reqNo++) {
+		const sinceBeforePage = curSince;
 		const apiArgs = [
 			'api',
 			'-X',
@@ -287,8 +298,8 @@ function handleTrackerPollIssues(params) {
 			'-f',
 			`page=${page}`
 		];
-		if (requestSince) {
-			apiArgs.push('-f', `since=${requestSince}`);
+		if (pageSince) {
+			apiArgs.push('-f', `since=${pageSince}`);
 		}
 		if (labelFilters.length > 0) {
 			apiArgs.push('-f', `labels=${labelFilters.join(',')}`);
@@ -391,6 +402,13 @@ function handleTrackerPollIssues(params) {
 
 		if (hitLimit || list.length < FIXED_UPSTREAM_PER_PAGE) {
 			break;
+		}
+		if (curSince && curSince !== sinceBeforePage) {
+			// Watermark advanced -> rebase to page 1 with 1s conservative overlap (mutation-proof mid-poll!)
+			page = 1;
+			pageSince = subtractOneSecondIso(curSince);
+		} else {
+			page += 1;
 		}
 	}
 

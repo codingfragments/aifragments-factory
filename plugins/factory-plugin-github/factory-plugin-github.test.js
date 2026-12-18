@@ -87,8 +87,34 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 			const since = field('since=');
 			const page = Number(field('page=') || '1');
 			const perPage = Number(field('per_page=') || '100');
+			if (mode === 'mid_poll_closure') {
+				// Simulate issue #1 closing AFTER the 1st gh api request WITHIN THE SAME single poll!
+				const fs = require('node:fs');
+				const callFile = process.env.GH_CALL_COUNT_FILE;
+				const calls = fs.existsSync(callFile) ? Number(fs.readFileSync(callFile, 'utf8')) : 0;
+				fs.writeFileSync(callFile, String(calls + 1), 'utf8');
+				const items = [];
+				const startNum = calls >= 1 ? 2 : 1;
+				for (let n = startNum; n <= 102; n++) {
+					const ts = new Date(Date.UTC(2026, 11, 1, 0, 0, n)).toISOString();
+					items.push({
+						number: n,
+						node_id: 'I_' + n,
+						title: 'Issue ' + n,
+						body: '',
+						html_url: 'https://github.com/acme/api/issues/' + n,
+						labels: [],
+						state: 'open',
+						updated_at: ts
+					});
+				}
+				// Use STRICT > upstream since semantics too!
+				const filtered = since ? items.filter((x) => x.updated_at > since) : items;
+				process.stdout.write(JSON.stringify(filtered.slice((page - 1) * perPage, page * perPage)));
+				process.exit(0);
+			}
 			if (mode === 'two_pages_102_initial' || mode === 'two_pages_102_closed_1') {
-				// 102 issues with distinct ascending timestamps; after issue #1 closes, #101 shifts onto page 1!
+				// 102 issues with distinct ascending timestamps; STRICT > upstream since semantics!
 				const items = [];
 				const startNum = mode === 'two_pages_102_closed_1' ? 2 : 1;
 				for (let n = startNum; n <= 102; n++) {
@@ -104,7 +130,7 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 						updated_at: ts
 					});
 				}
-				const filtered = since ? items.filter((x) => x.updated_at >= since) : items;
+				const filtered = since ? items.filter((x) => x.updated_at > since) : items;
 				process.stdout.write(JSON.stringify(filtered.slice((page - 1) * perPage, page * perPage)));
 				process.exit(0);
 			}
@@ -196,7 +222,8 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 					updated_at: '2026-12-15T12:00:00Z'
 				}
 			];
-			const filtered = since ? all.filter((x) => x.updated_at >= since) : all;
+			// Use STRICT > upstream since semantics to prove 1-second overlap preserves equal-timestamp ties!
+			const filtered = since ? all.filter((x) => x.updated_at > since) : all;
 			const slice = filtered.slice((page - 1) * perPage, page * perPage);
 			process.stdout.write(JSON.stringify(slice));
 		`);
@@ -334,6 +361,24 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 				'github:issue:acme/api#101',
 				'github:issue:acme/api#102'
 			]);
+
+			// 1e. Pass 5 P1: Single poll (`limit=200`) where issue #1 closes BETWEEN page 1 and page 2
+			//     WITHIN THE SAME INVOCATION (under strict `>` upstream `since`!) -> ALL 102 issues imported!
+			const callCountFile = join(fakeDir, 'mid-poll-calls.txt');
+			const mp = invokePlugin(
+				{
+					jsonrpc: '2.0',
+					id: 313,
+					method: 'tracker.poll_issues',
+					params: { cursor_json: '', limit: 200, config: { repo: 'acme/api' } }
+				},
+				fakeDir,
+				{ GH_MODE: 'mid_poll_closure', GH_CALL_COUNT_FILE: callCountFile }
+			);
+			expect(mp.error).toBeUndefined();
+			expect(mp.result.issues).toHaveLength(102);
+			expect(mp.result.issues.map((i) => i.external_id)).toContain('github:issue:acme/api#101');
+			expect(mp.result.issues.map((i) => i.external_id)).toContain('github:issue:acme/api#102');
 
 			// 1c. Pass 3 P1 #2: Timezone offset normalization picks chronologically greater UTC 12:00Z over 13:00+02:00 (11:00Z)!
 			const tz = invokePlugin(
