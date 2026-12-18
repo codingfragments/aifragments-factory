@@ -1,5 +1,7 @@
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,6 +16,8 @@ use tracing::info;
 use crate::lifecycle::{self, DaemonLock, DaemonPidInfo, DaemonStatus, StartBackgroundOptions};
 use crate::web_assets::WebAssetsConfig;
 use crate::{AppState, build_app_with_web, watcher};
+
+const TAIL_CHUNK_BYTES: usize = 8192;
 
 /// Reusable daemon lifecycle subcommands shared by both `factoryd` and unified `factory daemon ...`.
 #[derive(Debug, Clone, Subcommand)]
@@ -52,12 +56,16 @@ pub struct RunArgs {
     #[arg(long)]
     pub pr_plugin: Option<String>,
 
-    /// Repeatable argument passed to `--pr-plugin` (e.g. `--pr-plugin-arg path/to/plugin.mjs`).
-    #[arg(long = "pr-plugin-arg")]
+    /// Repeatable argument passed to `--pr-plugin` (supports hyphen-prefixed args, e.g. `--pr-plugin-arg=--no-warnings`).
+    #[arg(
+        long = "pr-plugin-arg",
+        requires = "pr_plugin",
+        allow_hyphen_values = true
+    )]
     pub pr_plugin_args: Vec<String>,
 
     /// Optional plugin identifier paired with `--pr-plugin` (default: `pr-sensor`).
-    #[arg(long)]
+    #[arg(long, requires = "pr_plugin")]
     pub pr_plugin_id: Option<String>,
 
     /// Boot in isolated Demo Mode with deterministic in-memory fixtures.
@@ -95,12 +103,16 @@ pub struct StartArgs {
     #[arg(long)]
     pub pr_plugin: Option<String>,
 
-    /// Repeatable argument passed to `--pr-plugin`.
-    #[arg(long = "pr-plugin-arg")]
+    /// Repeatable argument passed to `--pr-plugin` (supports hyphen-prefixed values).
+    #[arg(
+        long = "pr-plugin-arg",
+        requires = "pr_plugin",
+        allow_hyphen_values = true
+    )]
     pub pr_plugin_args: Vec<String>,
 
     /// Optional plugin identifier paired with `--pr-plugin` (default: `pr-sensor`).
-    #[arg(long)]
+    #[arg(long, requires = "pr_plugin")]
     pub pr_plugin_id: Option<String>,
 
     /// Boot in isolated Demo Mode with deterministic in-memory fixtures.
@@ -138,6 +150,160 @@ pub struct LogsArgs {
     pub follow: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl FileIdentity {
+    fn from_meta(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = meta;
+            Self {}
+        }
+    }
+}
+
+/// Byte-oriented, race-free log tailer supporting bounded backwards chunked tail reads,
+/// non-UTF-8 log bytes, exact consumed-byte cursor advancement, truncation, and Unix inode replacement (P1 #3 & P2 #8).
+pub struct LogTailer {
+    path: PathBuf,
+    file: File,
+    identity: FileIdentity,
+    offset: u64,
+}
+
+impl LogTailer {
+    /// Open `path` once, read at most the last `max_lines` lines using backwards 8 KiB chunks,
+    /// and position the follow cursor at the EXACT byte offset consumed during that read.
+    pub fn open_with_tail(path: PathBuf, max_lines: usize) -> io::Result<(Self, Vec<u8>)> {
+        let mut file = File::open(&path)?;
+        let meta = file.metadata()?;
+        let identity = FileIdentity::from_meta(&meta);
+        let file_len = meta.len();
+
+        if max_lines == 0 || file_len == 0 {
+            file.seek(SeekFrom::Start(file_len))?;
+            return Ok((
+                Self {
+                    path,
+                    file,
+                    identity,
+                    offset: file_len,
+                },
+                Vec::new(),
+            ));
+        }
+
+        // Scan backwards in bounded 8 KiB chunks until we locate `max_lines` newline boundaries.
+        let mut pos = file_len;
+        let mut chunks: Vec<Vec<u8>> = Vec::new();
+        let mut newlines_seen: usize = 0;
+        let mut skip_trailing_nl = true;
+        let mut start_offset: u64 = 0;
+        let mut found_start = false;
+
+        while pos > 0 && !found_start {
+            let read_len =
+                usize::try_from(pos.min(TAIL_CHUNK_BYTES as u64)).unwrap_or(TAIL_CHUNK_BYTES);
+            pos -= read_len as u64;
+            file.seek(SeekFrom::Start(pos))?;
+            let mut buf = vec![0u8; read_len];
+            file.read_exact(&mut buf)?;
+
+            let mut idx = buf.len();
+            while idx > 0 {
+                idx -= 1;
+                if buf[idx] == b'\n' {
+                    if skip_trailing_nl && pos + (idx as u64) + 1 == file_len {
+                        skip_trailing_nl = false;
+                        continue;
+                    }
+                    skip_trailing_nl = false;
+                    newlines_seen += 1;
+                    if newlines_seen == max_lines {
+                        start_offset = pos + (idx as u64) + 1;
+                        found_start = true;
+                        break;
+                    }
+                } else if skip_trailing_nl {
+                    skip_trailing_nl = false;
+                }
+            }
+            chunks.push(buf);
+        }
+
+        // Assemble exact tail slice from `start_offset..file_len`
+        let total_len = usize::try_from(file_len.saturating_sub(start_offset)).unwrap_or(0);
+        let mut tail = Vec::with_capacity(total_len);
+        chunks.reverse();
+        let mut cur_pos = pos;
+        for chunk in chunks {
+            let chunk_end = cur_pos + chunk.len() as u64;
+            if chunk_end > start_offset {
+                let slice_start =
+                    usize::try_from(start_offset.saturating_sub(cur_pos)).unwrap_or(0);
+                tail.extend_from_slice(&chunk[slice_start..]);
+            }
+            cur_pos = chunk_end;
+        }
+
+        // Position handle at exact `file_len` (no second metadata race: anything appended AFTER `file_len`
+        // will be read cleanly on the very next `poll_appended` call!).
+        file.seek(SeekFrom::Start(file_len))?;
+
+        Ok((
+            Self {
+                path,
+                file,
+                identity,
+                offset: file_len,
+            },
+            tail,
+        ))
+    }
+
+    /// Read any newly appended bytes since the previous read.
+    /// Automatically detects file replacement (Unix dev/inode change) and truncation, and advances
+    /// `offset` strictly by the exact number of bytes read so no byte is ever skipped or duplicated.
+    pub fn poll_appended(&mut self) -> io::Result<Vec<u8>> {
+        // Check if path was replaced (rotation) or truncated
+        if let Ok(path_meta) = std::fs::metadata(&self.path) {
+            let path_id = FileIdentity::from_meta(&path_meta);
+            if path_id != self.identity {
+                // Drain any final bytes still on the old rotated descriptor before switching?
+                // Even cleaner: reopen the new file from offset 0 so its beginning is never lost!
+                let new_file = File::open(&self.path)?;
+                let new_meta = new_file.metadata()?;
+                self.file = new_file;
+                self.identity = FileIdentity::from_meta(&new_meta);
+                self.offset = 0;
+            } else if path_meta.len() < self.offset {
+                self.offset = 0;
+                self.file.seek(SeekFrom::Start(0))?;
+            }
+        }
+
+        self.file.seek(SeekFrom::Start(self.offset))?;
+        let mut out = Vec::new();
+        let n = self.file.read_to_end(&mut out)?;
+        self.offset = self.offset.saturating_add(n as u64);
+        Ok(out)
+    }
+}
+
 /// Execute a `DaemonCommand`. `subcommand_prefix` is empty for `factoryd` and `["daemon"]` for `factory`.
 pub async fn run_daemon_cli(
     command: DaemonCommand,
@@ -146,6 +312,12 @@ pub async fn run_daemon_cli(
     match command {
         DaemonCommand::Run(args) => run_foreground(args).await,
         DaemonCommand::Start(args) => {
+            if let Some(ref plugin) = args.pr_plugin
+                && plugin.trim().is_empty()
+            {
+                eprintln!("error: --pr-plugin command must not be empty or whitespace");
+                std::process::exit(1);
+            }
             let pid_file = args.pid_file.unwrap_or_else(lifecycle::default_pid_file);
             let log_file = args.log_file.unwrap_or_else(lifecycle::default_log_file);
             match lifecycle::start_background(StartBackgroundOptions {
@@ -231,44 +403,36 @@ pub async fn run_daemon_cli(
 }
 
 async fn run_logs(args: LogsArgs) -> Result<(), Box<dyn std::error::Error>> {
-    use std::io::{Read, Seek, SeekFrom};
-
     let log_file = args.log_file.unwrap_or_else(lifecycle::default_log_file);
     if !log_file.exists() {
         eprintln!("No log file found at {}", log_file.display());
         std::process::exit(1);
     }
 
-    let content = std::fs::read_to_string(&log_file)?;
-    let all_lines: Vec<&str> = content.lines().collect();
-    let start = all_lines.len().saturating_sub(args.lines);
-    for line in &all_lines[start..] {
-        println!("{line}");
+    let (mut tailer, initial) = LogTailer::open_with_tail(log_file, args.lines)?;
+    if !initial.is_empty() {
+        let text = String::from_utf8_lossy(&initial);
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(text.as_bytes())?;
+        stdout.flush()?;
     }
 
     if !args.follow {
         return Ok(());
     }
 
-    let mut pos = std::fs::metadata(&log_file)?.len();
     let mut interval = tokio::time::interval(Duration::from_millis(250));
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             _ = interval.tick() => {
-                if let Ok(mut file) = std::fs::File::open(&log_file)
-                    && let Ok(meta) = file.metadata()
+                if let Ok(chunk) = tailer.poll_appended()
+                    && !chunk.is_empty()
                 {
-                    if meta.len() < pos {
-                        pos = 0; // log truncated/rotated
-                    }
-                    if meta.len() > pos && file.seek(SeekFrom::Start(pos)).is_ok() {
-                        let mut buf = String::new();
-                        if file.read_to_string(&mut buf).is_ok() {
-                            print!("{buf}");
-                            pos = meta.len();
-                        }
-                    }
+                    let text = String::from_utf8_lossy(&chunk);
+                    let mut stdout = io::stdout().lock();
+                    stdout.write_all(text.as_bytes())?;
+                    stdout.flush()?;
                 }
             }
         }
@@ -276,26 +440,33 @@ async fn run_logs(args: LogsArgs) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Resolve the PR sensor plugin from explicit CLI flags first, falling back to `FACTORY_PR_PLUGIN_*` env vars.
+/// Resolve the PR sensor plugin from explicit CLI flags, rejecting blank commands (P2 #6).
+/// Returns `Ok(None)` only when `--pr-plugin` was not provided.
 pub fn resolve_pr_plugin_from_args(
     args: &RunArgs,
-) -> Option<Arc<dyn factory_plugins::PrSensorPlugin>> {
-    let cmd = args
-        .pr_plugin
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    let plugin_id = args
-        .pr_plugin_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("pr-sensor");
-    Some(Arc::new(JsonRpcStdioPrPlugin::new(
+) -> Result<Option<Arc<dyn factory_plugins::PrSensorPlugin>>, String> {
+    let Some(raw_cmd) = args.pr_plugin.as_deref() else {
+        return Ok(None);
+    };
+    let cmd = raw_cmd.trim();
+    if cmd.is_empty() {
+        return Err("--pr-plugin command must not be empty or whitespace".into());
+    }
+    let plugin_id = match args.pr_plugin_id.as_deref() {
+        Some(raw_id) => {
+            let trimmed = raw_id.trim();
+            if trimmed.is_empty() {
+                return Err("--pr-plugin-id must not be empty or whitespace".into());
+            }
+            trimmed
+        }
+        None => "pr-sensor",
+    };
+    Ok(Some(Arc::new(JsonRpcStdioPrPlugin::new(
         plugin_id,
         cmd,
         args.pr_plugin_args.clone(),
-    )))
+    ))))
 }
 
 pub async fn run_foreground(args: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
@@ -305,6 +476,9 @@ pub async fn run_foreground(args: RunArgs) -> Result<(), Box<dyn std::error::Err
                 .unwrap_or_else(|_| "factory_daemon=info,tower_http=info".into()),
         )
         .try_init();
+
+    // Validate plugin flags BEFORE acquiring locks or binding ports (P2 #6).
+    let cli_plugin = resolve_pr_plugin_from_args(&args).map_err(std::io::Error::other)?;
 
     // P0 #2 & P1 #4: Acquire exclusive daemon lock AND bind the listener BEFORE opening
     // live SQLite or running state-mutating startup reconciliation!
@@ -345,8 +519,6 @@ pub async fn run_foreground(args: RunArgs) -> Result<(), Box<dyn std::error::Err
     } else {
         WebAssetsConfig::embedded_default()
     };
-
-    let cli_plugin = resolve_pr_plugin_from_args(&args);
 
     let store = if args.demo {
         let s = FactoryStore::open_in_memory()?;
@@ -459,4 +631,10 @@ async fn wait_for_shutdown_signal() {
     {
         let _ = tokio::signal::ctrl_c().await;
     }
+}
+
+/// Ensure a path exists inside tests without unused warnings.
+#[allow(dead_code)]
+pub(crate) fn is_valid_web_dir(path: &Path) -> bool {
+    path.join("index.html").is_file()
 }

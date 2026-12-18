@@ -10706,31 +10706,126 @@ if (req.method === 'pr.poll') {{
             .await
             .unwrap();
         assert_eq!(post_ui.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            post_ui
+                .headers()
+                .get(header::ALLOW)
+                .and_then(|v| v.to_str().ok()),
+            Some("GET, HEAD"),
+            "405 on static UI fallback must include Allow: GET, HEAD"
+        );
 
-        // 7. Traversal paths rejected with 400
-        let trav = app
+        // 6b. Disabled-build HEAD preserves exact GET Content-Length (P2 #7)
+        let disabled_app = build_app_with_web(state.clone(), WebAssetsConfig::Disabled);
+        let dis_get = disabled_app
             .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let dis_get_len = axum::body::to_bytes(dis_get.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .len();
+        let dis_head = disabled_app
             .oneshot(
                 Request::builder()
-                    .uri("/../etc/passwd")
+                    .method("HEAD")
+                    .uri("/")
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(trav.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(dis_head.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            dis_head
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some(dis_get_len.to_string().as_str())
+        );
+        assert!(
+            axum::body::to_bytes(dis_head.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
-        // 8. On-disk --web-dir serving + symlink escape rejection
+        // 7. Literal traversal, encoded traversal (%2e%2e), encoded slash (%2f), and malformed %ZZ rejected with 400
+        for bad_uri in [
+            "/../etc/passwd",
+            "/%2e%2e/etc/passwd",
+            "/a%2fb.js",
+            "/%ZZbad.js",
+            "/trunc%2",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(bad_uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for malformed/traversal URI `{bad_uri}`"
+            );
+        }
+
+        // 8. On-disk --web-dir serving (incl. percent-encoded filename & HEAD metadata-only) + symlink escape rejection
         let tmp = std::env::temp_dir().join(format!("factory-web-disk-{}", uuid::Uuid::new_v4()));
         let web_dir = tmp.join("web");
         let outside = tmp.join("secret.txt");
         std::fs::create_dir_all(&web_dir).unwrap();
         std::fs::write(web_dir.join("index.html"), "<html>DiskUI</html>").unwrap();
+        std::fs::write(web_dir.join("hello world.js"), "export const x = 1;").unwrap();
         std::fs::write(&outside, "TOP_SECRET").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, web_dir.join("escape.txt")).unwrap();
 
         let disk_app = build_app_with_web(state.clone(), WebAssetsConfig::Disk(web_dir.clone()));
+        let encoded_js = disk_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/hello%20world.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(encoded_js.status(), StatusCode::OK);
+        assert_eq!(
+            axum::body::to_bytes(encoded_js.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"export const x = 1;"
+        );
+        let encoded_head = disk_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("HEAD")
+                    .uri("/hello%20world.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(encoded_head.status(), StatusCode::OK);
+        assert_eq!(
+            encoded_head
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("19")
+        );
+        assert!(
+            axum::body::to_bytes(encoded_head.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         let ok_disk = disk_app
             .clone()
             .oneshot(Request::builder().uri("/hub").body(Body::empty()).unwrap())
@@ -10781,6 +10876,148 @@ if (req.method === 'pr.poll') {{
             )
             .into_owned();
             assert!(html.contains("aifragments-factory"));
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rfc005_cli_plugin_forwarding_validation_and_log_tailer_edge_cases() {
+        use clap::Parser;
+        use std::io::Write;
+
+        #[derive(Debug, Parser)]
+        struct TestFactorydCli {
+            #[command(subcommand)]
+            cmd: cli::DaemonCommand,
+        }
+
+        #[derive(Debug, Parser)]
+        struct TestUnifiedCli {
+            #[command(subcommand)]
+            top: TestTop,
+        }
+        #[derive(Debug, clap::Subcommand)]
+        enum TestTop {
+            Daemon {
+                #[command(subcommand)]
+                cmd: cli::DaemonCommand,
+            },
+        }
+
+        // 1. P2 #6: Orphaned --pr-plugin-arg / --pr-plugin-id rejected by Clap; blank --pr-plugin rejected!
+        assert!(
+            TestFactorydCli::try_parse_from(["factoryd", "run", "--pr-plugin-arg", "foo.mjs"])
+                .is_err()
+        );
+        assert!(
+            TestFactorydCli::try_parse_from(["factoryd", "start", "--pr-plugin-id", "gh"]).is_err()
+        );
+        let blank_parsed =
+            TestFactorydCli::try_parse_from(["factoryd", "run", "--pr-plugin", "   "]).unwrap();
+        let cli::DaemonCommand::Run(blank_args) = blank_parsed.cmd else {
+            unreachable!()
+        };
+        assert!(cli::resolve_pr_plugin_from_args(&blank_args).is_err());
+
+        // 2. P1 #2 & P2 #9: Background argv preserves hyphen-prefixed args, spaces, repeated args, and subcommand prefix!
+        let opts_standalone = lifecycle::StartBackgroundOptions {
+            bind: "127.0.0.1:4170".parse().unwrap(),
+            db: None,
+            work_root: None,
+            web_dir: None,
+            pr_plugin: Some("node".into()),
+            pr_plugin_args: vec![
+                "--no-warnings".into(),
+                "path with spaces/plugin.mjs".into(),
+                "-v".into(),
+            ],
+            pr_plugin_id: Some("github".into()),
+            demo: true,
+            pid_file: std::path::PathBuf::from("/tmp/p.pid"),
+            log_file: std::path::PathBuf::from("/tmp/p.log"),
+            subcommand_prefix: vec![],
+            startup_timeout: std::time::Duration::from_secs(5),
+        };
+        let mut standalone_argv = vec![std::ffi::OsString::from("factoryd")];
+        standalone_argv.extend(lifecycle::build_background_args(&opts_standalone));
+        let parsed_standalone = TestFactorydCli::try_parse_from(&standalone_argv).unwrap();
+        let cli::DaemonCommand::Run(run_standalone) = parsed_standalone.cmd else {
+            unreachable!()
+        };
+        assert_eq!(run_standalone.pr_plugin.as_deref(), Some("node"));
+        assert_eq!(
+            run_standalone.pr_plugin_args,
+            vec!["--no-warnings", "path with spaces/plugin.mjs", "-v"]
+        );
+        assert_eq!(run_standalone.pr_plugin_id.as_deref(), Some("github"));
+        assert!(
+            cli::resolve_pr_plugin_from_args(&run_standalone)
+                .unwrap()
+                .is_some()
+        );
+
+        let mut opts_prefixed = opts_standalone.clone();
+        opts_prefixed.subcommand_prefix = vec!["daemon".into()];
+        let mut prefixed_argv = vec![std::ffi::OsString::from("factory")];
+        prefixed_argv.extend(lifecycle::build_background_args(&opts_prefixed));
+        let parsed_prefixed = TestUnifiedCli::try_parse_from(&prefixed_argv).unwrap();
+        let TestTop::Daemon {
+            cmd: cli::DaemonCommand::Run(run_prefixed),
+        } = parsed_prefixed.top
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            run_prefixed.pr_plugin_args,
+            vec!["--no-warnings", "path with spaces/plugin.mjs", "-v"]
+        );
+
+        // 3. P1 #3 & P2 #8: LogTailer (-n 0, empty file, missing trailing newline, non-UTF-8, append, truncation, rotation)
+        let tmp = std::env::temp_dir().join(format!("factory-log-tail-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let log_path = tmp.join("factoryd.log");
+
+        // Empty file
+        std::fs::write(&log_path, b"").unwrap();
+        let (mut empty_tailer, empty_init) =
+            cli::LogTailer::open_with_tail(log_path.clone(), 10).unwrap();
+        assert!(empty_init.is_empty());
+        assert!(empty_tailer.poll_appended().unwrap().is_empty());
+
+        // Non-UTF-8 + missing trailing newline + -n 0 vs -n 2
+        std::fs::write(&log_path, b"line1\nline2-\xff\xfe\nline3-no-nl").unwrap();
+        let (_, zero_init) = cli::LogTailer::open_with_tail(log_path.clone(), 0).unwrap();
+        assert!(zero_init.is_empty());
+
+        let (mut tailer, two_init) = cli::LogTailer::open_with_tail(log_path.clone(), 2).unwrap();
+        assert_eq!(two_init, b"line2-\xff\xfe\nline3-no-nl");
+
+        // Append immediately after open -> zero skipped bytes, zero duplicate bytes!
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&log_path)
+                .unwrap();
+            f.write_all(b"\nline4\n").unwrap();
+        }
+        assert_eq!(tailer.poll_appended().unwrap(), b"\nline4\n");
+        assert!(tailer.poll_appended().unwrap().is_empty());
+
+        // Truncation resets offset to 0
+        std::fs::write(&log_path, b"short\n").unwrap();
+        assert_eq!(tailer.poll_appended().unwrap(), b"short\n");
+
+        // Unix replacement rotation with a LARGER file (same or greater size than previous offset!)
+        #[cfg(unix)]
+        {
+            let rotated = tmp.join("factoryd.log.new");
+            std::fs::write(&rotated, b"brand-new-rotated-file-bigger-than-before\n").unwrap();
+            std::fs::rename(&rotated, &log_path).unwrap();
+            assert_eq!(
+                tailer.poll_appended().unwrap(),
+                b"brand-new-rotated-file-bigger-than-before\n"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&tmp);

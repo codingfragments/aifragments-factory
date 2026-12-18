@@ -31,40 +31,41 @@ import type {
 	WorkflowCatalogResponse
 } from './generated';
 
-const VITE_DEV_PORTS = new Set(['5173', '4173']);
-
 /**
  * Resolve the Coordinator API base URL:
  * 1. Explicit `VITE_FACTORY_API_URL` env var always wins.
- * 2. When served directly from `factoryd` (embedded Web UI on any `--bind` port, i.e. not Vite dev/preview),
- *    use `window.location.origin` (same-origin, zero CORS overhead).
- * 3. Fall back to `http://127.0.0.1:4170` in Vite dev, SSR, and unit tests.
+ * 2. In production builds (`!isDevBuild`), when running in a browser over HTTP(S),
+ *    ALWAYS use `window.location.origin` (same-origin on ANY `--bind` port, incl. 5173/4173).
+ * 3. In Vite dev (`import.meta.env.DEV`) or SSR/Node tests, fall back to `http://127.0.0.1:4170`.
  */
 export function resolveDefaultApiBase(
 	envUrl?: string,
-	locationOrigin?: string,
-	locationPort?: string
+	isDevBuild = false,
+	locationOrigin?: string
 ): string {
 	const trimmedEnv = envUrl?.trim();
 	if (trimmedEnv) {
 		return trimmedEnv.replace(/\/+$/, '');
 	}
 	if (
+		!isDevBuild &&
 		locationOrigin &&
-		(locationOrigin.startsWith('http://') || locationOrigin.startsWith('https://')) &&
-		!VITE_DEV_PORTS.has(locationPort ?? '')
+		(locationOrigin.startsWith('http://') || locationOrigin.startsWith('https://'))
 	) {
 		return locationOrigin.replace(/\/+$/, '');
 	}
 	return 'http://127.0.0.1:4170';
 }
 
-export const DEFAULT_API_BASE = resolveDefaultApiBase(
+const _metaEnv =
 	typeof import.meta !== 'undefined'
-		? (import.meta as { env?: Record<string, string> }).env?.VITE_FACTORY_API_URL
-		: undefined,
-	typeof window !== 'undefined' ? window.location?.origin : undefined,
-	typeof window !== 'undefined' ? window.location?.port : undefined
+		? (import.meta as { env?: { VITE_FACTORY_API_URL?: string; DEV?: boolean } }).env
+		: undefined;
+
+export const DEFAULT_API_BASE = resolveDefaultApiBase(
+	_metaEnv?.VITE_FACTORY_API_URL,
+	Boolean(_metaEnv?.DEV),
+	typeof window !== 'undefined' ? window.location?.origin : undefined
 );
 
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {

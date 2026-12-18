@@ -26,14 +26,15 @@ Make `aifragments-factory` effortless to install, upgrade, and operate on macOS 
 
 When `factoryd` / `factory daemon` serves the embedded SvelteKit SPA directly on `--bind 127.0.0.1:<port>`:
 1. `web/src/lib/api.ts` resolves `DEFAULT_API_BASE` dynamically:
-   - Explicit `VITE_FACTORY_API_URL` env var wins when set.
-   - Otherwise, in a browser whose origin is NOT Vite dev/preview (`5173`/`4173`), uses `window.location.origin` (same-origin on any `--bind` port, zero CORS preflight needed).
-   - Otherwise falls back to `http://127.0.0.1:4170`.
+   - Explicit `VITE_FACTORY_API_URL` env var wins when set (also used if running `vite preview` against a separate daemon port).
+   - Otherwise, in production builds (`!import.meta.env.DEV`) running in a browser over HTTP(S), always uses `window.location.origin` (same-origin on **any** `--bind` port, including `5173` and `4173`, with zero CORS preflight needed).
+   - Otherwise (Vite dev server `import.meta.env.DEV` or SSR/tests) falls back to `http://127.0.0.1:4170`.
 2. `crates/factory-daemon/src/web_assets.rs` enforces:
    - Unmatched `/api/*` paths always return structured JSON `404 { "error", "code": "not_found" }`.
-   - Non-`GET`/`HEAD` requests outside `/api/*` return `405 Method Not Allowed`.
+   - Non-`GET`/`HEAD` requests reaching the static fallback return `405 Method Not Allowed` with `Allow: GET, HEAD` (CORS `OPTIONS` preflight requests are handled earlier by `CorsLayer`).
+   - Percent-encoded URI paths are decoded strictly before path validation (rejecting malformed `%` encodings, encoded slashes/backslashes, NUL/control bytes, and `..` segments with `400 Bad Request`).
    - Missing asset files with extensions (e.g., `/_app/missing.js`) return `404 Not Found`; extensionless SPA routes (`/`, `/hub`, `/runs/<id>`) return `index.html`.
-   - On-disk `--web-dir` serving canonicalizes paths and refuses `..`, NUL/control characters, directories, and symlinks escaping the root.
+   - On-disk `--web-dir` serving runs off the Tokio async worker pool (`spawn_blocking`), uses metadata-only sizing for `HEAD`, canonicalizes paths, and refuses directories and symlinks escaping the root.
    - Sets `X-Content-Type-Options: nosniff`, `Cache-Control: public, max-age=31536000, immutable` on `/_app/immutable/*`, and `Cache-Control: no-cache` on `index.html`.
 
 ---

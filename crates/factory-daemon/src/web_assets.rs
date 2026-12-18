@@ -60,6 +60,7 @@ async fn serve_web_fallback(config: Arc<WebAssetsConfig>, req: Request<Body>) ->
             StatusCode::NOT_FOUND,
             "not_found",
             format!("unknown API route `{raw_path}`"),
+            None,
         );
     }
 
@@ -69,6 +70,7 @@ async fn serve_web_fallback(config: Arc<WebAssetsConfig>, req: Request<Body>) ->
             StatusCode::METHOD_NOT_ALLOWED,
             "method_not_allowed",
             format!("method {method} is not allowed for static Web UI route `{raw_path}`"),
+            Some("GET, HEAD"),
         );
     }
     let is_head = method == Method::HEAD;
@@ -78,6 +80,7 @@ async fn serve_web_fallback(config: Arc<WebAssetsConfig>, req: Request<Body>) ->
             StatusCode::BAD_REQUEST,
             "bad_request",
             "invalid Web UI asset path".into(),
+            None,
         );
     };
 
@@ -85,37 +88,109 @@ async fn serve_web_fallback(config: Arc<WebAssetsConfig>, req: Request<Body>) ->
         WebAssetsConfig::Disabled => not_embedded_response(is_head),
         WebAssetsConfig::Embedded => serve_from_table(EMBEDDED_WEB_ASSETS, &clean_rel, is_head),
         WebAssetsConfig::StaticTable(table) => serve_from_table(table, &clean_rel, is_head),
-        WebAssetsConfig::Disk(root) => serve_from_disk(root, &clean_rel, is_head),
+        WebAssetsConfig::Disk(root) => {
+            let root_owned = root.clone();
+            let rel_owned = clean_rel;
+            match tokio::task::spawn_blocking(move || {
+                resolve_disk_asset(&root_owned, &rel_owned, is_head)
+            })
+            .await
+            {
+                Ok(Some((served_rel, bytes, content_len))) => {
+                    build_asset_response(&served_rel, bytes, content_len, is_head)
+                }
+                Ok(None) => StatusCode::NOT_FOUND.into_response(),
+                Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            }
+        }
     }
 }
 
-fn json_error_response(status: StatusCode, code: &'static str, error: String) -> Response {
+fn json_error_response(
+    status: StatusCode,
+    code: &'static str,
+    error: String,
+    allow: Option<&'static str>,
+) -> Response {
     let body = serde_json::json!({ "error": error, "code": code }).to_string();
-    Response::builder()
+    let mut builder = Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    if let Some(allow_val) = allow {
+        builder = builder.header(header::ALLOW, allow_val);
+    }
+    builder
         .body(Body::from(body))
         .unwrap_or_else(|_| status.into_response())
 }
 
 fn not_embedded_response(is_head: bool) -> Response {
     let msg = "Web UI assets are not embedded in this build. Run `mise run web-dev`, pass `--web-dir web/build`, or compile with `--features embed-web`.\n";
+    let len = msg.len();
     let body = if is_head {
         Body::empty()
     } else {
         Body::from(msg)
     };
-    Response::builder()
+    let mut builder = Response::builder()
         .status(StatusCode::NOT_FOUND)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    if let Ok(len_val) = HeaderValue::from_str(&len.to_string()) {
+        builder = builder.header(header::CONTENT_LENGTH, len_val);
+    }
+    builder
         .body(body)
         .unwrap_or_else(|_| StatusCode::NOT_FOUND.into_response())
 }
 
-/// Normalize a request URL path to a safe relative path (`""` for `/`).
-/// Rejects `..`, backslashes, NUL bytes, and control characters.
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Strictly percent-decode a single URI path segment (rejecting malformed `%` escapes,
+/// encoded `/` or `\`, NUL/control bytes, `.` / `..` traversal, and invalid UTF-8).
+fn decode_path_segment(raw_seg: &str) -> Option<String> {
+    let bytes = raw_seg.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = decode_hex_nibble(bytes[i + 1])?;
+            let lo = decode_hex_nibble(bytes[i + 2])?;
+            let val = (hi << 4) | lo;
+            // Reject encoded path separators (%2F, %5C) and NUL (%00)
+            if val == b'/' || val == b'\\' || val == 0 {
+                return None;
+            }
+            decoded.push(val);
+            i += 3;
+        } else {
+            if bytes[i] == b'\\' || bytes[i] == 0 {
+                return None;
+            }
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let s = String::from_utf8(decoded).ok()?;
+    if s.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(s)
+}
+
+/// Decode and normalize a request URL path to a safe relative path (`""` for `/`).
+/// Rejects malformed percent-encoding, encoded separators, `..`, backslashes, NUL, and control chars.
 fn normalize_web_rel_path(raw: &str) -> Option<String> {
     if raw.contains('\\') || raw.chars().any(|c| c.is_control()) {
         return None;
@@ -125,17 +200,22 @@ fn normalize_web_rel_path(raw: &str) -> Option<String> {
         return Some(String::new());
     }
     let mut parts = Vec::new();
-    for comp in Path::new(trimmed).components() {
-        match comp {
-            Component::Normal(seg) => {
-                let s = seg.to_str()?;
-                if s.is_empty() {
-                    continue;
-                }
-                parts.push(s);
-            }
-            Component::CurDir => continue,
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+    for raw_seg in trimmed.split('/') {
+        if raw_seg.is_empty() {
+            continue;
+        }
+        let seg = decode_path_segment(raw_seg)?;
+        if seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return None;
+        }
+        // Double-check against std::path::Component invariants
+        let mut comps = Path::new(&seg).components();
+        match (comps.next(), comps.next()) {
+            (Some(Component::Normal(_)), None) => parts.push(seg),
+            _ => return None,
         }
     }
     Some(parts.join("/"))
@@ -181,19 +261,23 @@ fn cache_control_for(rel: &str) -> &'static str {
     }
 }
 
-fn build_asset_response(rel: &str, bytes: Vec<u8>, is_head: bool) -> Response {
-    let len = bytes.len();
+fn build_asset_response(
+    rel: &str,
+    bytes: Option<Vec<u8>>,
+    content_len: u64,
+    is_head: bool,
+) -> Response {
     let body = if is_head {
         Body::empty()
     } else {
-        Body::from(bytes)
+        Body::from(bytes.unwrap_or_default())
     };
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime_for_path(rel))
         .header(header::CACHE_CONTROL, cache_control_for(rel))
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
-    if let Ok(len_val) = HeaderValue::from_str(&len.to_string()) {
+    if let Ok(len_val) = HeaderValue::from_str(&content_len.to_string()) {
         builder = builder.header(header::CONTENT_LENGTH, len_val);
     }
     builder
@@ -213,27 +297,37 @@ fn serve_from_table(table: &[(&str, &[u8])], clean_rel: &str, is_head: bool) -> 
     if table.is_empty() {
         return not_embedded_response(is_head);
     }
+    let resolve_entry = |rel: &str, bytes: &[u8]| {
+        build_asset_response(
+            rel,
+            if is_head { None } else { Some(bytes.to_vec()) },
+            bytes.len() as u64,
+            is_head,
+        )
+    };
     if clean_rel.is_empty() {
         return match lookup_table(table, "index.html") {
-            Some(bytes) => build_asset_response("index.html", bytes.to_vec(), is_head),
+            Some(bytes) => resolve_entry("index.html", bytes),
             None => StatusCode::NOT_FOUND.into_response(),
         };
     }
     if let Some(bytes) = lookup_table(table, clean_rel) {
-        return build_asset_response(clean_rel, bytes.to_vec(), is_head);
+        return resolve_entry(clean_rel, bytes);
     }
-    // Missing asset with file extension returns 404 (never serves index.html as a JS/CSS file!)
     if has_file_extension(clean_rel) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    // Extensionless client route (e.g. /hub, /runs/run-1) -> SPA fallback to index.html
     match lookup_table(table, "index.html") {
-        Some(bytes) => build_asset_response("index.html", bytes.to_vec(), is_head),
+        Some(bytes) => resolve_entry("index.html", bytes),
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
-fn read_verified_file(canonical_root: &Path, candidate: &Path) -> Option<Vec<u8>> {
+fn read_verified_disk_file(
+    canonical_root: &Path,
+    candidate: &Path,
+    is_head: bool,
+) -> Option<(Option<Vec<u8>>, u64)> {
     let canonical = std::fs::canonicalize(candidate).ok()?;
     if !canonical.starts_with(canonical_root) {
         return None;
@@ -242,30 +336,34 @@ fn read_verified_file(canonical_root: &Path, candidate: &Path) -> Option<Vec<u8>
     if !meta.is_file() {
         return None;
     }
-    std::fs::read(&canonical).ok()
+    if is_head {
+        // P1 #4: HEAD inspects metadata only — never reads entire file into memory.
+        return Some((None, meta.len()));
+    }
+    let bytes = std::fs::read(&canonical).ok()?;
+    let len = bytes.len() as u64;
+    Some((Some(bytes), len))
 }
 
-fn serve_from_disk(root: &Path, clean_rel: &str, is_head: bool) -> Response {
-    let Ok(canonical_root) = std::fs::canonicalize(root) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
+fn resolve_disk_asset(
+    root: &Path,
+    clean_rel: &str,
+    is_head: bool,
+) -> Option<(String, Option<Vec<u8>>, u64)> {
+    let canonical_root = std::fs::canonicalize(root).ok()?;
     if clean_rel.is_empty() {
         let index_path = canonical_root.join("index.html");
-        return match read_verified_file(&canonical_root, &index_path) {
-            Some(bytes) => build_asset_response("index.html", bytes, is_head),
-            None => StatusCode::NOT_FOUND.into_response(),
-        };
+        let (bytes, len) = read_verified_disk_file(&canonical_root, &index_path, is_head)?;
+        return Some(("index.html".into(), bytes, len));
     }
     let candidate = canonical_root.join(clean_rel);
-    if let Some(bytes) = read_verified_file(&canonical_root, &candidate) {
-        return build_asset_response(clean_rel, bytes, is_head);
+    if let Some((bytes, len)) = read_verified_disk_file(&canonical_root, &candidate, is_head) {
+        return Some((clean_rel.to_string(), bytes, len));
     }
     if has_file_extension(clean_rel) {
-        return StatusCode::NOT_FOUND.into_response();
+        return None;
     }
     let index_path = canonical_root.join("index.html");
-    match read_verified_file(&canonical_root, &index_path) {
-        Some(bytes) => build_asset_response("index.html", bytes, is_head),
-        None => StatusCode::NOT_FOUND.into_response(),
-    }
+    let (bytes, len) = read_verified_disk_file(&canonical_root, &index_path, is_head)?;
+    Some(("index.html".into(), bytes, len))
 }
