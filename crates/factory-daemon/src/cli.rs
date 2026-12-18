@@ -522,9 +522,9 @@ pub fn ensure_distinct_state_and_auth_paths(state_db: &Path, auth_db: &Path) -> 
         out
     }
 
-    fn normalize(p: &Path) -> PathBuf {
+    fn normalize(p: &Path) -> Result<PathBuf, String> {
         if let Ok(canon) = std::fs::canonicalize(p) {
-            return canon;
+            return Ok(canon);
         }
         let abs = if p.is_absolute() {
             p.to_path_buf()
@@ -535,13 +535,22 @@ pub fn ensure_distinct_state_and_auth_paths(state_db: &Path, auth_db: &Path) -> 
         };
         let cleaned = lexical_clean(&abs);
         if let Ok(canon) = std::fs::canonicalize(&cleaned) {
-            return canon;
+            return Ok(canon);
         }
         // Walk up to the deepest existing ancestor to canonicalize symlinks (e.g. `/var` -> `/private/var`),
-        // then re-append the remaining non-existent normalized tail!
+        // rejecting any dangling symlink encountered along the path (which could later resolve to an alias!).
         let mut tail: Vec<std::ffi::OsString> = Vec::new();
         let mut cur = cleaned.as_path();
         while !cur.exists() {
+            if let Ok(meta) = std::fs::symlink_metadata(cur)
+                && meta.file_type().is_symlink()
+            {
+                return Err(format!(
+                    "database path `{}` traverses an unresolved dangling symlink at `{}`",
+                    p.display(),
+                    cur.display()
+                ));
+            }
             let Some(name) = cur.file_name() else {
                 break;
             };
@@ -555,10 +564,10 @@ pub fn ensure_distinct_state_and_auth_paths(state_db: &Path, auth_db: &Path) -> 
         for seg in tail.into_iter().rev() {
             base.push(seg);
         }
-        base
+        Ok(base)
     }
-    let norm_state = normalize(state_db);
-    let norm_auth = normalize(auth_db);
+    let norm_state = normalize(state_db)?;
+    let norm_auth = normalize(auth_db)?;
     if norm_state == norm_auth {
         return Err(format!(
             "state database path `{}` must not alias auth database path `{}` (auth.db must remain isolated from state.db snapshots)",

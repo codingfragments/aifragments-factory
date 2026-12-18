@@ -2510,11 +2510,24 @@ mod tests {
         assert!(alias_err.contains("must not alias"), "{alias_err}");
         assert_eq!(fs::read(&auth_file).unwrap(), before_auth_bytes);
 
-        // Also reject `<dir>/missing/../auth.db` (non-existent parent followed by `..`)!
+        // Also reject `<dir>/missing/../auth.db` (non-existent parent followed by `..`) and dangling symlinks!
         let missing_dotdot = alias_dir.join("missing").join("..").join("auth.db");
         assert!(
             crate::cli::ensure_distinct_state_and_auth_paths(&missing_dotdot, &auth_file).is_err()
         );
+        #[cfg(unix)]
+        {
+            let dangling_dir = fresh_tmp_dir("dangling-auth-symlink");
+            fs::create_dir_all(&dangling_dir).unwrap();
+            let future_state = dangling_dir.join("state.db");
+            let dangling_auth = dangling_dir.join("auth.db");
+            std::os::unix::fs::symlink(&future_state, &dangling_auth).unwrap();
+            let err =
+                crate::cli::ensure_distinct_state_and_auth_paths(&future_state, &dangling_auth)
+                    .unwrap_err();
+            assert!(err.contains("dangling symlink"), "{err}");
+            let _ = fs::remove_dir_all(&dangling_dir);
+        }
 
         let _ = fs::remove_dir_all(&alias_dir);
         let _ = fs::remove_dir_all(&case_dir);
