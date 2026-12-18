@@ -2,14 +2,16 @@
 /**
  * Reproducible documentation screenshot pipeline (`mise run docs-screenshots`).
  *
- * 1. Rebuilds `web/build` (unless `--skip-build` is passed by `mise`) and runs `factory daemon run
- *    --demo --web-dir web/build` on an ephemeral loopback port (never inferring Cargo features).
+ * 1. Ensures `web/build` and the `factory` CLI binary exist (building them if missing; `mise run
+ *    docs-screenshots` rebuilds both beforehand) and runs `factory daemon run --demo --web-dir
+ *    web/build` on an ephemeral loopback port (never inferring Cargo features).
  * 2. Drives headless Chrome/Chromium via CDP with bounded command timeouts, socket-close rejection,
- *    strict readiness + post-action DOM assertions, and real UI theme-button toggling.
+ *    live-connection (`● Live`) + view readiness + post-action DOM assertions, and real UI theme
+ *    toggling.
  * 3. Runs `factory-tui`'s `TestBackend -> buffer_to_svg` exporter and rasterizes all 6 Ratatui TUI
  *    dark+light views with exact SVG dimensions and zero browser scrollbars.
- * 4. Stages all 36 outputs into a temp directory and moves them into `docs/assets/screenshots/`
- *    only after every single view succeeds.
+ * 4. Stages all 36 PNGs in a sibling directory on the destination filesystem and swaps it into
+ *    `docs/assets/screenshots/` with rollback only after every single view succeeds.
  */
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -85,11 +87,15 @@ async function waitForHttp(url, timeoutMs = 15_000, procRef = null) {
 		if (procRef && procRef.exitCode !== null) {
 			throw new Error(`Process exited early with code ${procRef.exitCode} while waiting for ${url}`);
 		}
+		const remaining = deadline - Date.now();
+		if (remaining <= 0) break;
 		try {
-			const resp = await fetch(url);
+			const resp = await fetch(url, {
+				signal: AbortSignal.timeout(Math.max(100, Math.min(2000, remaining)))
+			});
 			if (resp.ok) return;
 		} catch {
-			// retry
+			// retry until overall deadline
 		}
 		await new Promise((r) => setTimeout(r, 150));
 	}
@@ -99,23 +105,28 @@ async function waitForHttp(url, timeoutMs = 15_000, procRef = null) {
 async function terminateProcess(proc) {
 	if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
 	await new Promise((resolve) => {
-		const timer = setTimeout(() => {
+		let killTimer = null;
+		let hardTimer = null;
+		const done = () => {
+			if (killTimer) clearTimeout(killTimer);
+			if (hardTimer) clearTimeout(hardTimer);
+			resolve();
+		};
+		proc.once('exit', done);
+		killTimer = setTimeout(() => {
 			try {
 				proc.kill('SIGKILL');
 			} catch {
-				// ignore
+				done();
+				return;
 			}
-			resolve();
+			// Keep waiting for the registered `exit` event after SIGKILL, with a bounded fallback.
+			hardTimer = setTimeout(done, 2000);
 		}, 3000);
-		proc.once('exit', () => {
-			clearTimeout(timer);
-			resolve();
-		});
 		try {
 			proc.kill('SIGTERM');
 		} catch {
-			clearTimeout(timer);
-			resolve();
+			done();
 		}
 	});
 }
@@ -226,8 +237,13 @@ async function launchCdp(chromeBin, userDataDir) {
 			if (proc.exitCode !== null) {
 				throw new Error(`Chrome exited prematurely with code ${proc.exitCode}`);
 			}
+			const remaining = deadline - Date.now();
+			if (remaining <= 0) break;
 			try {
-				const pages = await (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json();
+				const resp = await fetch(`http://127.0.0.1:${debugPort}/json/list`, {
+					signal: AbortSignal.timeout(Math.max(100, Math.min(2000, remaining)))
+				});
+				const pages = await resp.json();
 				const page = pages.find((p) => p.type === 'page');
 				if (page?.webSocketDebuggerUrl) {
 					wsUrl = page.webSocketDebuggerUrl;
@@ -271,7 +287,12 @@ async function main() {
 	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'factory-docs-shots-'));
 	const chromeProfile = path.join(tmpDir, 'chrome-profile');
 	const svgDir = path.join(tmpDir, 'tui-svgs');
-	const stageOutDir = path.join(tmpDir, 'staged-pngs');
+	// Stage PNGs on the destination filesystem so directory swap via `renameSync` never crosses mounts.
+	const outParent = path.dirname(OUT_DIR);
+	fs.mkdirSync(outParent, { recursive: true });
+	const runTag = `${process.pid}-${Date.now()}`;
+	const stageOutDir = path.join(outParent, `.screenshots-stage-${runTag}`);
+	const backupOutDir = path.join(outParent, `.screenshots-backup-${runTag}`);
 	fs.mkdirSync(stageOutDir, { recursive: true });
 
 	// Always pass `--web-dir web/build` explicitly so stale/non-embedded binaries never cause 404s or stale captures.
@@ -369,6 +390,20 @@ async function main() {
 			})()`);
 		};
 
+		const waitForLiveConnected = async (timeoutMs = 8000) => {
+			await cdp.evalJs(`(async () => {
+				const deadline = Date.now() + ${timeoutMs};
+				while (Date.now() < deadline) {
+					const liveBtn = [...document.querySelectorAll("header button")].find((b) =>
+						(b.textContent || "").includes("● Live")
+					);
+					if (liveBtn) return true;
+					await new Promise((r) => setTimeout(r, 100));
+				}
+				throw new Error("Timed out waiting for live daemon SSE connection (● Live indicator missing; static fallback may be active)");
+			})()`);
+		};
+
 		const captureWebPair = async (spec) => {
 			await cdp.send('Emulation.setDeviceMetricsOverride', {
 				width: VIEWPORT_W,
@@ -379,6 +414,7 @@ async function main() {
 			await cdp.send('Page.stopLoading').catch(() => {});
 			await navigateChecked(`${baseUrl}${spec.route}`);
 			await new Promise((r) => setTimeout(r, 450));
+			await waitForLiveConnected();
 			await waitForBodyText(spec.waitForText);
 
 			if (spec.action) {
@@ -569,19 +605,35 @@ async function main() {
 			throw new Error(`Expected ${expectedTotal} screenshots, generated ${produced.size}`);
 		}
 
-		// Commit staged PNGs into docs/assets/screenshots only after ALL 36 succeed!
-		fs.mkdirSync(OUT_DIR, { recursive: true });
-		for (const fileName of produced) {
-			fs.copyFileSync(path.join(stageOutDir, fileName), path.join(OUT_DIR, fileName));
+		// Replace `docs/assets/screenshots/` via same-filesystem directory swap with rollback on failure.
+		if (fs.existsSync(OUT_DIR)) {
+			fs.renameSync(OUT_DIR, backupOutDir);
+			try {
+				fs.renameSync(stageOutDir, OUT_DIR);
+			} catch (err) {
+				try {
+					fs.renameSync(backupOutDir, OUT_DIR);
+				} catch {
+					// preserve original error
+				}
+				throw err;
+			}
+			fs.rmSync(backupOutDir, { recursive: true, force: true });
+		} else {
+			fs.renameSync(stageOutDir, OUT_DIR);
 		}
-		console.log(`\nDone! Verified and wrote ${produced.size} screenshots into docs/assets/screenshots/.`);
+		console.log(`\nDone! Verified and published ${produced.size} screenshots into docs/assets/screenshots/.`);
 	} finally {
 		if (cdp) cdp.close();
 		await Promise.all([terminateProcess(chromeProc), terminateProcess(daemonProc)]);
-		try {
-			fs.rmSync(tmpDir, { recursive: true, force: true });
-		} catch {
-			// ignore temp cleanup errors
+		for (const cleanupPath of [stageOutDir, tmpDir]) {
+			try {
+				if (fs.existsSync(cleanupPath)) {
+					fs.rmSync(cleanupPath, { recursive: true, force: true });
+				}
+			} catch {
+				// ignore temp cleanup errors
+			}
 		}
 	}
 }

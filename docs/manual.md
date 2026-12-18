@@ -315,4 +315,4 @@ Screenshots in `docs/assets/screenshots/` are generated from deterministic `--de
 ```fish
 mise run docs-screenshots
 ```
-Prerequisites: Node 22+ and Chrome/Chromium (override path with `set -x CHROME_BIN /path/to/chrome`). The task rebuilds `web/build` and `factory`, runs `scripts/capture-docs-screenshots.mjs` against `factory daemon run --demo --web-dir web/build` (via headless Chrome CDP) and `factory-tui`'s `TestBackend` SVG exporter, validates all 36 captures, and atomically replaces the PNGs in `docs/assets/screenshots/`.
+Prerequisites: Node 22.12+ (or a newer supported LTS) and Chrome/Chromium (override path with `set -x CHROME_BIN /path/to/chrome`). The task rebuilds `web/build` and `factory`, runs `scripts/capture-docs-screenshots.mjs` against `factory daemon run --demo --web-dir web/build` (via headless Chrome CDP) and `factory-tui`'s `TestBackend` SVG exporter, validates live connectivity (`● Live`) and all 36 captures in a same-filesystem staging directory, and swaps the staged directory into `docs/assets/screenshots/` with rollback on failure.
