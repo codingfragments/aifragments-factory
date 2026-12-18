@@ -177,32 +177,77 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 				process.exit(0);
 			}
 
-			if (mode === 'ten_filtered_pages') {
-				// 10 full pages of 100 PR objects (1000 records), then 1 eligible issue on page 11!
-				const items = [];
-				if (page <= 10) {
-					for (let i = 0; i < 100; i++) {
-						const num = (page - 1) * 100 + i + 1;
-						items.push({
-							number: num,
-							pull_request: { url: 'https://api.github.com/repos/acme/api/pulls/' + num },
-							title: 'PR ' + num,
-							updated_at: '2026-12-10T10:00:00Z'
-						});
-					}
-				} else if (page === 11) {
-					items.push({
-						number: 1001,
-						node_id: 'I_1001',
-						title: 'Issue on page 11',
-						body: 'Found after 10 filtered pages',
-						html_url: 'https://github.com/acme/api/issues/1001',
-						labels: [{ name: 'factory-intake' }],
-						state: 'open',
-						updated_at: '2026-12-11T10:00:00Z'
+			if (mode === 'reconcile_same_page_unseen_and_newer') {
+				// Pass 7 Finding 1 reproduction:
+				// #1..#102 at T, #103 at T+1s; initial p1=#1..#100; p2 returns [#99,#100,#103] (triggering reconcile);
+				// reconcile p1 returns #1..#100; #1 closes before reconcile p2 so reconcile p2 returns [#102,#103]
+				// (#101 shifted onto p1!). Immediate invalidation of reconciledBucketTs MUST force another p1
+				// pass that imports #101 BEFORE advancing to #103!
+				const fs = require('node:fs');
+				const callFile = process.env.GH_CALL_COUNT_FILE;
+				const calls = fs.existsSync(callFile) ? Number(fs.readFileSync(callFile, 'utf8')) : 0;
+				fs.writeFileSync(callFile, String(calls + 1), 'utf8');
+				const mk = (n, ts) => ({
+					number: n,
+					node_id: 'I_' + n,
+					title: 'Item ' + n,
+					body: '',
+					html_url: 'https://github.com/acme/api/issues/' + n,
+					labels: [],
+					state: 'open',
+					updated_at: ts
+				});
+				const T = '2026-12-10T10:00:00Z';
+				const T1 = '2026-12-10T10:00:01Z';
+				let out = [];
+				if (calls === 0) {
+					// Initial p1: #1..#100
+					for (let n = 1; n <= 100; n++) out.push(mk(n, T));
+				} else if (calls === 1) {
+					// Initial p2 after reorder: #99, #100, #103
+					out = [mk(99, T), mk(100, T), mk(103, T1)];
+				} else if (calls === 2) {
+					// Reconcile p1: #1..#100
+					for (let n = 1; n <= 100; n++) out.push(mk(n, T));
+				} else if (calls === 3) {
+					// Reconcile p2 after #1 closed: #102 (unseen at T!) + #103 (at T+1s!)
+					out = [mk(102, T), mk(103, T1)];
+				} else {
+					// Stable post-closure dataset: #2..#102 at T, #103 at T+1s
+					const full = [];
+					for (let n = 2; n <= 102; n++) full.push(mk(n, T));
+					full.push(mk(103, T1));
+					const filtered = applyStrictSince(full);
+					out = filtered.slice((page - 1) * perPage, page * perPage);
+				}
+				process.stdout.write(JSON.stringify(out));
+				process.exit(0);
+			}
+			if (mode === 'ten_filtered_pages' || mode === 'thirteen_filtered_pages') {
+				// Pass 7 Findings 2 & 3: Build full ordered dataset (1000 or 1300 filtered PRs at T,
+				// followed by 1 eligible issue at T+1s), apply shared applyStrictSince, then slice!
+				const prCount = mode === 'thirteen_filtered_pages' ? 1300 : 1000;
+				const full = [];
+				for (let num = 1; num <= prCount; num++) {
+					full.push({
+						number: num,
+						pull_request: { url: 'https://api.github.com/repos/acme/api/pulls/' + num },
+						title: 'PR ' + num,
+						updated_at: '2026-12-10T10:00:00Z'
 					});
 				}
-				process.stdout.write(JSON.stringify(items));
+				full.push({
+					number: prCount + 1,
+					node_id: 'I_' + (prCount + 1),
+					title: 'Eligible issue after filtered bucket',
+					body: 'Found after filtered pages',
+					html_url: 'https://github.com/acme/api/issues/' + (prCount + 1),
+					labels: [{ name: 'factory-intake' }],
+					state: 'open',
+					updated_at: '2026-12-11T10:00:00Z'
+				});
+				const filtered = applyStrictSince(full);
+				process.stdout.write(JSON.stringify(filtered.slice((page - 1) * perPage, page * perPage)));
 				process.exit(0);
 			}
 
@@ -456,6 +501,55 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 			const loggedSinces = require('node:fs').readFileSync(sinceLog, 'utf8').trim().split('\n');
 			expect(loggedSinces[0]).toBe('2026-12-10T09:59:59.000Z');
 
+			// 1g. Pass 7 Finding 1: Unseen record (#102 at T) and newer timestamp (#103 at T+1s) on
+			//     the SAME reconciliation page while #101 shifted onto page 1 -> #101 MUST NOT be skipped!
+			const recCalls = join(fakeDir, 'reconcile-same-page-calls.txt');
+			const rec = invokePlugin(
+				{
+					jsonrpc: '2.0',
+					id: 315,
+					method: 'tracker.poll_issues',
+					params: {
+						cursor_json: JSON.stringify({
+							since: '2026-12-10T10:00:00.000Z',
+							seen_at_since: [1]
+						}),
+						limit: 200,
+						config: { repo: 'acme/api' }
+					}
+				},
+				fakeDir,
+				{ GH_MODE: 'reconcile_same_page_unseen_and_newer', GH_CALL_COUNT_FILE: recCalls }
+			);
+			expect(rec.error).toBeUndefined();
+			const recIds = rec.result.issues.map((i) => i.external_id);
+			expect(recIds).toContain('github:issue:acme/api#101');
+			expect(recIds).toContain('github:issue:acme/api#102');
+			expect(recIds).toContain('github:issue:acme/api#103');
+
+			// 1h. Pass 7 Finding 2: 1,300 filtered PR records at T followed by eligible #1301 at T+1s
+			//     advances across repeated polls without permanently exhausting the request budget!
+			let cursor1300 = '';
+			let imported1301 = false;
+			for (let attempt = 0; attempt < 4 && !imported1301; attempt++) {
+				const r = invokePlugin(
+					{
+						jsonrpc: '2.0',
+						id: 320 + attempt,
+						method: 'tracker.poll_issues',
+						params: { cursor_json: cursor1300, limit: 10, config: { repo: 'acme/api' } }
+					},
+					fakeDir,
+					{ GH_MODE: 'thirteen_filtered_pages' }
+				);
+				expect(r.error).toBeUndefined();
+				cursor1300 = r.result.next_cursor_json;
+				if (r.result.issues.some((i) => i.external_id === 'github:issue:acme/api#1301')) {
+					imported1301 = true;
+				}
+			}
+			expect(imported1301).toBe(true);
+
 			// 1c. Pass 3 P1 #2: Timezone offset normalization picks chronologically greater UTC 12:00Z over 13:00+02:00 (11:00Z)!
 			const tz = invokePlugin(
 				{
@@ -519,7 +613,7 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 		} finally {
 			rmSync(fakeDir, { recursive: true, force: true });
 		}
-	});
+	}, 20_000);
 
 	test('tracker.comment_pr_link validates multi-page slurp fail-closed, finds markers on later pages, and rejects empty ?/# URLs', () => {
 		const fakeDir = makeFakeGhDir(`
