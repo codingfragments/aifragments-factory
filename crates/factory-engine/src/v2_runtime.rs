@@ -69,17 +69,18 @@ pub fn open_human_stage_decision(
 }
 
 /// Canonical predicate: true whenever a Human gate permits `plan.yaml` editing OR any of its
-/// transitions targets a `StageKind::ChangeLoop` stage (RFC-006 §5.2, P1 #5).
+/// transitions targets a `StageKind::ChangeLoop` stage or `$replan` (RFC-006 §5.2, P1 #5).
 pub fn stage_requires_concurrency_review(
     workflow: &WorkflowSpecV2,
     stage: &WorkflowStageSpecV2,
 ) -> bool {
     stage.allow_plan_edit
         || stage.transitions.values().any(|tid| {
-            workflow
-                .stages
-                .iter()
-                .any(|s| s.id == *tid && s.kind == StageKind::ChangeLoop)
+            tid == "$replan"
+                || workflow
+                    .stages
+                    .iter()
+                    .any(|s| s.id == *tid && s.kind == StageKind::ChangeLoop)
         })
 }
 

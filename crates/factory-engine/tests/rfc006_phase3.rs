@@ -3813,5 +3813,242 @@ changes:
         );
     }
 
+    // 10. P1 (Pass 12): `auto_replan_v2` `$replan` (BOTH Harness `$replan` AND Human `$replan`
+    //     preflight!) MUST enforce `concurrency_policy: block_on_overlap` BEFORE superseding the
+    //     Active Plan or materializing replacement Changes!
+    const AUTO_REPLAN_BLK_WF: &str = r#"version: 2
+id: auto-replan-blk-v2
+name: Auto Replan BlockOnOverlap
+workflow_family: bmad-agile
+entry: execute_changes
+delivery:
+  branch_strategy: rebase_on_main
+  merge_mode: squash
+  on_plan_invalidated: auto_replan_v2
+  max_plan_revisions: 3
+stages:
+  - id: execute_changes
+    label: "Execute Changes"
+    kind: change_loop
+    board_column: implement
+    execution: dependency_dag
+    max_concurrent_changes: 2
+    concurrency_policy: block_on_overlap
+    stages:
+      - id: implement
+        label: "Implement"
+        kind: harness
+        board_column: implement
+        persona: careful-implementer
+        max_retries: 1
+        transitions:
+          pass: $change_done
+          plan_invalidated: $replan
+      - id: replan_gate
+        label: "Replan Signoff"
+        kind: human
+        board_column: plan
+        allow_plan_edit: true
+        transitions:
+          replan: $replan
+    transitions:
+      all_merged: $completed
+"#;
+    let overlapping_replacement_yaml = r#"plan_version: 1
+summary: Overlapping replacement
+changes:
+  - id: rm1
+    title: Repl Migration 1
+    target_repos: [api]
+    touched_paths: ["api:migrations/010.sql"]
+  - id: rm2
+    title: Repl Migration 2
+    target_repos: [api]
+    touched_paths: ["api:migrations/011.sql"]
+"#;
+    {
+        let s = store3.lock().unwrap();
+        s.upsert_requirement(&Requirement {
+            id: "req-replan-blk".into(),
+            project_id: "proj-drop".into(),
+            slug: "req-replan-blk".into(),
+            title: "Replan Block".into(),
+            description: "desc".into(),
+            target_repo_ids: vec!["repo-drop".into()],
+            workflow_family: "bmad-agile".into(),
+            status: RequirementStatus::Active,
+            external_ref: None,
+            priority: RequirementPriority::Normal,
+            labels: vec![],
+            preferred_workflow_id: None,
+            external_metadata_json: None,
+            created_at_ms: 200,
+        })
+        .unwrap();
+        s.upsert_run(&Run {
+            id: "run-replan-blk".into(),
+            requirement_id: "req-replan-blk".into(),
+            workflow_id: "auto-replan-blk-v2".into(),
+            workflow_yaml: AUTO_REPLAN_BLK_WF.into(),
+            status: RunStatus::Running,
+            current_stage: "execute_changes".into(),
+            workspace: ws.clone(),
+            workspace_materialized: true,
+            pr_set: vec![],
+            created_at_ms: 200,
+            updated_at_ms: 200,
+        })
+        .unwrap();
+        s.upsert_plan(&Plan {
+            id: "plan-orig-v1".into(),
+            run_id: "run-replan-blk".into(),
+            version: 1,
+            implicit: false,
+            status: PlanStatus::Active,
+            summary: "Original Active Plan v1".into(),
+            plan_yaml: "plan_version: 1\nsummary: orig\nchanges:\n  - id: orig1\n    title: Orig\n    target_repos: [api]\n".into(),
+            delivery_override_json: None,
+            created_at_ms: 200,
+            approved_at_ms: Some(200),
+        })
+        .unwrap();
+        s.upsert_change(&Change {
+            id: "ch-orig1".into(),
+            run_id: "run-replan-blk".into(),
+            plan_id: "plan-orig-v1".into(),
+            slug: "orig1".into(),
+            title: "Orig".into(),
+            target_repos: vec!["repo-drop".into()],
+            depends_on: vec![],
+            acceptance_criteria: vec![],
+            workspace: ws.clone(),
+            branch_strategy: BranchStrategy::RebaseOnMain,
+            status: ChangeStatus::Running,
+            current_stage: Some("implement".into()),
+            review_cycle_count: 0,
+            created_at_ms: 200,
+            updated_at_ms: 200,
+            merged_at_ms: None,
+        })
+        .unwrap();
+        s.upsert_stage_attempt(&StageAttempt {
+            id: "att-replan-impl".into(),
+            run_id: "run-replan-blk".into(),
+            change_id: Some("ch-orig1".into()),
+            stage_id: "implement".into(),
+            stage_kind: StageKind::Harness,
+            board_column: SemanticBoardColumn::Implement,
+            stage_label: Some("Implement".into()),
+            attempt_no: 1,
+            parent_attempt_id: None,
+            transition_reason: None,
+            node_id: Some(NodeId::local()),
+            persona_id: Some("careful-implementer".into()),
+            mux_handle: None,
+            last_event_offset: 0,
+            status: StageAttemptStatus::Succeeded,
+            verdict: Some(StageVerdict::Pass),
+            outcome_transition: Some("plan_invalidated".into()),
+            started_at_ms: 200,
+            ended_at_ms: Some(205),
+        })
+        .unwrap();
+        let art_dir = base_dir
+            .join("stages")
+            .join("att-replan-impl")
+            .join("artifacts");
+        std::fs::create_dir_all(&art_dir).unwrap();
+        std::fs::write(art_dir.join("plan.yaml"), overlapping_replacement_yaml).unwrap();
+        s.upsert_artifact(&ArtifactRecord {
+            id: "art-repl-plan".into(),
+            attempt_id: "att-replan-impl".into(),
+            name: "plan.yaml".into(),
+            sha256: factory_memory::sha256_hex(overlapping_replacement_yaml.as_bytes()),
+            rel_path: "artifacts/plan.yaml".into(),
+            mime_type: "application/yaml".into(),
+            created_at_ms: 204,
+        })
+        .unwrap();
+        s.register_gate_request(&GateRecord {
+            id: "gate-replan-human".into(),
+            run_id: "run-replan-blk".into(),
+            attempt_id: "att-replan-impl".into(),
+            gate_type: GateType::HumanStageDecision,
+            status: GateStatus::Pending,
+            request: GatePayload::HumanStageDecision {
+                stage_id: "replan_gate".into(),
+                stage_label: Some("Replan Signoff".into()),
+                prompt: Some("Approve replacement plan?".into()),
+                artifact_ids: vec![],
+                transitions: vec!["replan".into()],
+                allow_plan_edit: true,
+                concurrency_review_required: true,
+            },
+            response: None,
+            created_at_ms: 206,
+            resolved_at_ms: None,
+        })
+        .unwrap();
+
+        // (a) Human `$replan` preflight MUST block overlapping replacement `plan_yaml` unless acknowledged!
+        let hum_blk = FactoryEngine::preflight_validate_human_stage_decision(
+            &s,
+            "run-replan-blk",
+            "gate-replan-human",
+            &serde_json::json!({
+                "transition": "replan",
+                "plan_yaml": overlapping_replacement_yaml,
+            }),
+        );
+        assert!(hum_blk.is_err());
+        assert!(
+            hum_blk
+                .unwrap_err()
+                .to_string()
+                .contains("block_on_overlap")
+        );
+        assert!(
+            FactoryEngine::preflight_validate_human_stage_decision(
+                &s,
+                "run-replan-blk",
+                "gate-replan-human",
+                &serde_json::json!({
+                    "transition": "replan",
+                    "plan_yaml": overlapping_replacement_yaml,
+                    "acknowledge_blockers": true,
+                }),
+            )
+            .is_ok()
+        );
+        // Close the synthetic preflight gate before exercising harness `$replan` on the same run
+        s.cancel_gate("gate-replan-human", 207).unwrap();
+    }
+
+    // (b) Harness `auto_replan_v2` `$replan` with overlapping replacement `plan.yaml` MUST be blocked,
+    //     preserving original Active Plan `plan-orig-v1` and creating ZERO replacement Changes!
+    let replan_err = drop_engine
+        .advance_after_stage_completion(
+            &store3,
+            "run-replan-blk",
+            "att-replan-impl",
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect_err("auto_replan_v2 with overlapping replacement plan must be blocked");
+    assert!(
+        replan_err.to_string().contains("block_on_overlap"),
+        "unexpected error: {replan_err}"
+    );
+    {
+        let s = store3.lock().unwrap();
+        let active_plan = s.get_active_plan("run-replan-blk").unwrap().unwrap();
+        assert_eq!(active_plan.id, "plan-orig-v1");
+        let all_chs = s.list_changes(Some("run-replan-blk"), None).unwrap();
+        assert_eq!(all_chs.len(), 1);
+        assert_eq!(all_chs[0].id, "ch-orig1");
+    }
+
     let _ = std::fs::remove_dir_all(&base_dir);
 }

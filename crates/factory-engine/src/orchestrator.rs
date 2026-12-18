@@ -2155,10 +2155,27 @@ impl FactoryEngine {
                 })
             }
             V2TransitionTarget::Replan => {
-                // P0 #6 & P1 #1: Dispatch `$replan` strictly per `workflow.delivery.on_plan_invalidated`,
-                // reusing the ingested Draft Plan ID & version so `UNIQUE(run_id, version)` NEVER collides!
+                // P0 #6, P1 #1 & Pass 12 P1: Dispatch `$replan` strictly per
+                // `workflow.delivery.on_plan_invalidated`, enforcing `concurrency_policy: block_on_overlap`
+                // BEFORE superseding the Active Plan so overlapping replacement Plans never bypass it!
                 if workflow.delivery.on_plan_invalidated == PlanInvalidationPolicy::AutoReplanV2 {
                     if let Some((draft_id, new_plan_yaml)) = ingested_draft_plan.as_ref() {
+                        if let Some(cl_stage) = workflow
+                            .stages
+                            .iter()
+                            .find(|s| s.kind == StageKind::ChangeLoop)
+                        {
+                            with_store(store, |s| {
+                                enforce_block_on_overlap_on_store(
+                                    s,
+                                    project,
+                                    cl_stage,
+                                    new_plan_yaml,
+                                    false,
+                                    "auto_replan_v2 replacement Plan",
+                                )
+                            })?;
+                        }
                         match supersede_active_plan_with_optional_draft(
                             store,
                             &run.id,
@@ -2506,9 +2523,9 @@ impl FactoryEngine {
             validate_workflow_v2(&wf)?;
         }
 
-        // RFC-006 §5.2 (P1 #6): Bind `concurrency_policy: block_on_overlap` STRICTLY to gates
-        // whose chosen transition enters a `StageKind::ChangeLoop` stage (never firing on unrelated
-        // `pr_signoff -> push_pr` gates, and always firing regardless of custom transition name!).
+        // RFC-006 §5.2 (P1 #6 & Pass 12 P1): Bind `concurrency_policy: block_on_overlap` STRICTLY
+        // to gates whose chosen transition enters a `StageKind::ChangeLoop` stage OR `$replan`
+        // (under `auto_replan_v2`, searching both outer and inner ChangeLoop stages!).
         let chosen = response
             .get("transition")
             .and_then(|v| v.as_str())
@@ -2524,12 +2541,22 @@ impl FactoryEngine {
             });
         if let Some(ref g_stage_id) = gate_stage_id
             && let Ok(wf) = parse_and_validate_workflow_v2(&run.workflow_yaml)
-            && let Some(gate_stage) = wf.stages.iter().find(|s| s.id == *g_stage_id)
+            && let Ok(gate_stage) = find_stage_v2(&wf, g_stage_id, false)
+                .or_else(|_| find_stage_v2(&wf, g_stage_id, true))
             && let Some(target_stage_id) = gate_stage.transitions.get(chosen)
             && let Some(cl_stage) = wf
                 .stages
                 .iter()
                 .find(|s| s.id == *target_stage_id && s.kind == StageKind::ChangeLoop)
+                .or_else(|| {
+                    if target_stage_id == "$replan"
+                        && wf.delivery.on_plan_invalidated == PlanInvalidationPolicy::AutoReplanV2
+                    {
+                        wf.stages.iter().find(|s| s.kind == StageKind::ChangeLoop)
+                    } else {
+                        None
+                    }
+                })
             && cl_stage.concurrency_policy == ConcurrencyPolicy::BlockOnOverlap
         {
             let effective_plan_yaml = response
@@ -2548,50 +2575,23 @@ impl FactoryEngine {
                     })
                 });
             if let Some(ref py) = effective_plan_yaml
-                && let Ok(plan_spec) = parse_and_validate_plan_yaml(py)
-            {
-                let proj = store
+                && let Some(proj) = store
                     .list_projects()?
                     .into_iter()
-                    .find(|p| p.id == req.project_id);
-                let repos: Vec<Repository> = store
-                    .list_repositories()?
-                    .into_iter()
-                    .filter(|r| r.project_id == req.project_id)
-                    .collect();
-                let topo = proj
-                    .as_ref()
-                    .and_then(|p| load_optional_topology(p).ok().flatten());
-                let exec_mode = cl_stage
-                    .execution
-                    .unwrap_or(ChangeExecutionMode::Sequential);
-                let report = crate::plan_v2::analyze_plan_concurrency(
-                    &plan_spec,
-                    &repos,
-                    topo.as_ref(),
-                    cl_stage.max_concurrent_changes,
-                    exec_mode,
-                );
-                let blockers: Vec<&PlanConcurrencyFinding> = report
-                    .findings
-                    .iter()
-                    .filter(|f| f.severity == ConcurrencyFindingSeverity::Blocker)
-                    .collect();
+                    .find(|p| p.id == req.project_id)
+            {
                 let acked = response
                     .get("acknowledge_blockers")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                if !blockers.is_empty() && !acked {
-                    let summary = blockers
-                        .iter()
-                        .map(|b| b.detail.as_str())
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    return Err(EngineError::InvalidState(format!(
-                        "plan_signoff blocked by concurrency_policy=block_on_overlap ({} Blocker finding(s): {summary}) — resolve overlap in plan.yaml or set acknowledge_blockers=true",
-                        blockers.len()
-                    )));
-                }
+                enforce_block_on_overlap_on_store(
+                    store,
+                    &proj,
+                    cl_stage,
+                    py,
+                    acked,
+                    "plan_signoff",
+                )?;
             }
         }
 
@@ -3623,11 +3623,36 @@ impl FactoryEngine {
                 .await
             }
             V2TransitionTarget::Replan => {
-                // P1 #1: Atomically supersede active Plan + activate replacement Plan + fan out
-                // initial ready attempts in the EXACT SAME transaction that consumes the gate!
+                // P1 #1 & Pass 12 P1: Enforce `block_on_overlap` on human `$replan` replacement
+                // Plans too (respecting explicit `acknowledge_blockers: true` from gate response!)
                 if workflow.delivery.on_plan_invalidated == PlanInvalidationPolicy::AutoReplanV2
                     && let Some(ref py) = edited_plan_yaml
                 {
+                    if let Some(cl_stage) = workflow
+                        .stages
+                        .iter()
+                        .find(|s| s.kind == StageKind::ChangeLoop)
+                    {
+                        with_store(store, |s| {
+                            let acked = s
+                                .list_gates(false)?
+                                .into_iter()
+                                .find(|g| g.id == gate_id && g.run_id == run_id)
+                                .and_then(|g| g.response)
+                                .and_then(|r| {
+                                    r.get("acknowledge_blockers").and_then(|v| v.as_bool())
+                                })
+                                .unwrap_or(false);
+                            enforce_block_on_overlap_on_store(
+                                s,
+                                &project,
+                                cl_stage,
+                                py,
+                                acked,
+                                "human $replan replacement Plan",
+                            )
+                        })?;
+                    }
                     let (plan_to_activate, materialized_changes, fanout_attempts) = self
                         .prepare_change_loop_entry(
                             store,
@@ -4910,51 +4935,29 @@ impl FactoryEngine {
                 })
             }
             StageKind::ChangeLoop => {
-                // P1 (Pass 11): Enforce `concurrency_policy: block_on_overlap` on direct
-                // `Harness -> ChangeLoop` activation BEFORE materializing worktrees or Changes!
+                // P1 (Pass 11 & Pass 12): Enforce `concurrency_policy: block_on_overlap` via the
+                // shared helper on direct `Harness -> ChangeLoop` activation BEFORE materializing!
                 if next_stage.concurrency_policy == ConcurrencyPolicy::BlockOnOverlap {
-                    let maybe_plan_and_repos = with_store(store, |s| {
-                        let plan_opt = s.list_plans(Some(&run.id))?.into_iter().rev().find(|p| {
-                            p.status == PlanStatus::Draft || p.status == PlanStatus::Active
-                        });
-                        let repos: Vec<Repository> = s
-                            .list_repositories()?
-                            .into_iter()
-                            .filter(|r| r.project_id == project.id)
-                            .collect();
-                        Ok((plan_opt, repos))
-                    })?;
-                    if let (Some(plan_row), proj_repos) = maybe_plan_and_repos {
-                        let plan_spec = parse_and_validate_plan_yaml(&plan_row.plan_yaml)?;
-                        let topology = load_optional_topology(project)?;
-                        let exec_mode = next_stage
-                            .execution
-                            .unwrap_or(ChangeExecutionMode::Sequential);
-                        let report = crate::plan_v2::analyze_plan_concurrency(
-                            &plan_spec,
-                            &proj_repos,
-                            topology.as_ref(),
-                            next_stage.max_concurrent_changes,
-                            exec_mode,
-                        );
-                        let blockers: Vec<&PlanConcurrencyFinding> = report
-                            .findings
-                            .iter()
-                            .filter(|f| f.severity == ConcurrencyFindingSeverity::Blocker)
-                            .collect();
-                        if !blockers.is_empty() {
-                            let summary = blockers
-                                .iter()
-                                .map(|b| b.detail.as_str())
-                                .collect::<Vec<_>>()
-                                .join("; ");
-                            return Err(EngineError::InvalidState(format!(
-                                "direct Harness -> ChangeLoop entry into `{}` blocked by concurrency_policy=block_on_overlap ({} Blocker finding(s): {summary}) — resolve overlap in plan.yaml or route through a human plan_signoff gate",
-                                next_stage.id,
-                                blockers.len()
-                            )));
+                    with_store(store, |s| {
+                        if let Some(plan_row) =
+                            s.list_plans(Some(&run.id))?.into_iter().rev().find(|p| {
+                                p.status == PlanStatus::Draft || p.status == PlanStatus::Active
+                            })
+                        {
+                            enforce_block_on_overlap_on_store(
+                                s,
+                                project,
+                                next_stage,
+                                &plan_row.plan_yaml,
+                                false,
+                                &format!(
+                                    "direct Harness -> ChangeLoop entry into `{}`",
+                                    next_stage.id
+                                ),
+                            )?;
                         }
-                    }
+                        Ok(())
+                    })?;
                 }
                 // P0 #2 & #4: Single-transaction Harness -> ChangeLoop activation + fan-out!
                 let (plan_to_activate, materialized_changes, fanout_attempts) = self
@@ -7708,6 +7711,56 @@ fn sanitize_fts_query(text: &str) -> String {
         }
     }
     terms.join(" OR ")
+}
+
+/// Shared `concurrency_policy: block_on_overlap` validator invoked across EVERY Plan activation
+/// path (human `plan_signoff` preflight, direct `Harness -> ChangeLoop`, Harness `$replan`, and
+/// Human `$replan` — RFC-006 §5.2 & Pass 12 P1).
+fn enforce_block_on_overlap_on_store(
+    store: &FactoryStore,
+    project: &Project,
+    cl_stage: &WorkflowStageSpecV2,
+    plan_yaml: &str,
+    acknowledge_blockers: bool,
+    context_label: &str,
+) -> EngineResult<()> {
+    if cl_stage.concurrency_policy != ConcurrencyPolicy::BlockOnOverlap {
+        return Ok(());
+    }
+    let plan_spec = parse_and_validate_plan_yaml(plan_yaml)?;
+    let repos: Vec<Repository> = store
+        .list_repositories()?
+        .into_iter()
+        .filter(|r| r.project_id == project.id)
+        .collect();
+    let topo = load_optional_topology(project).ok().flatten();
+    let exec_mode = cl_stage
+        .execution
+        .unwrap_or(ChangeExecutionMode::Sequential);
+    let report = crate::plan_v2::analyze_plan_concurrency(
+        &plan_spec,
+        &repos,
+        topo.as_ref(),
+        cl_stage.max_concurrent_changes,
+        exec_mode,
+    );
+    let blockers: Vec<&PlanConcurrencyFinding> = report
+        .findings
+        .iter()
+        .filter(|f| f.severity == ConcurrencyFindingSeverity::Blocker)
+        .collect();
+    if !blockers.is_empty() && !acknowledge_blockers {
+        let summary = blockers
+            .iter()
+            .map(|b| b.detail.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(EngineError::InvalidState(format!(
+            "{context_label} blocked by concurrency_policy=block_on_overlap ({} Blocker finding(s): {summary}) — resolve overlap in plan.yaml or set acknowledge_blockers=true",
+            blockers.len()
+        )));
+    }
+    Ok(())
 }
 
 /// Shared scope-aware resolver for declared `review_artifacts` across ALL Human-stage entry paths

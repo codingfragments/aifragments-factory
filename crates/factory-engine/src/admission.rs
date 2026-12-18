@@ -25,9 +25,11 @@ pub struct StageAdmissionController;
 
 impl StageAdmissionController {
     /// Atomically evaluate BOTH per-Node and per-Plan caps (plus `PausedForTakeover` veto) and
-    /// reserve the execution slot (`Queued -> Running`) inside ONE SQLite `BEGIN IMMEDIATE`
-    /// transaction. When either cap is full or takeover is active, the `StageAttempt` remains
-    /// durably `Queued` for deterministic FIFO dispatch once a slot frees up!
+    /// acquire a durable pre-spawn reservation (`admitted_at_ms = now_ms`, while keeping the
+    /// `StageAttempt` in `Queued` status until `finalize_stage_launch` commits a live `mux_handle`)
+    /// inside ONE SQLite `BEGIN IMMEDIATE` transaction. When either cap is full or takeover is
+    /// active, the `StageAttempt` remains durably `Queued` (un-admitted) for deterministic FIFO
+    /// dispatch once a slot frees up!
     pub fn admit_or_park(
         store: &Mutex<FactoryStore>,
         run_id: &str,
