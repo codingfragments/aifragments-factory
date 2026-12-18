@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
+	import { factoryApi } from '$lib/api';
 	import {
 		buildProjectSwimlanes,
 		formatRunStatus,
@@ -34,6 +35,75 @@
 	let newReqDescription = $state('');
 	let newReqError = $state<string | null>(null);
 	let startingReq = $state(false);
+	let queueingReq = $state(false);
+	let startingBacklogId = $state<string | null>(null);
+	let backlogErrors = $state<Record<string, string>>({});
+
+	function queuedBacklogForProject(projectId: string) {
+		const startedReqIds = new Set(missionStore.snapshot.runs.map((r) => r.requirement_id));
+		return missionStore.snapshot.requirements.filter(
+			(r) => r.project_id === projectId && r.status === 'queued' && !startedReqIds.has(r.id)
+		);
+	}
+
+	async function handleQueueRequirement() {
+		newReqError = null;
+		if (!selectedProjectId) {
+			newReqError = 'Select a project before queueing a requirement.';
+			return;
+		}
+		if (!newReqTitle.trim()) {
+			newReqError = 'Enter a requirement title first.';
+			return;
+		}
+		if (selectedWorkflowId === 'default-sdlc-v1') {
+			newReqError =
+				'Queue to Backlog requires a Workflow v2 playbook. Select a v2 workflow above, or use Start Pipeline for legacy v1.';
+			return;
+		}
+		queueingReq = true;
+		try {
+			await factoryApi.createRequirement({
+				project_id: selectedProjectId,
+				title: newReqTitle.trim(),
+				description: newReqDescription.trim(),
+				target_repo_ids: selectedRepoIds,
+				priority: 'normal',
+				labels: [],
+				preferred_workflow_id: selectedWorkflowId,
+				external_ref: null,
+				external_metadata_json: null
+			});
+			newReqOpen = false;
+			newReqTitle = '';
+			newReqDescription = '';
+			await missionStore.refreshState();
+		} catch (err) {
+			newReqError = err instanceof Error ? err.message : 'Failed to queue requirement.';
+		} finally {
+			queueingReq = false;
+		}
+	}
+
+	async function handleStartQueuedRequirement(requirementId: string) {
+		startingBacklogId = requirementId;
+		const nextErrors = { ...backlogErrors };
+		delete nextErrors[requirementId];
+		backlogErrors = nextErrors;
+		try {
+			const resp = await factoryApi.startQueuedRequirement(requirementId);
+			await missionStore.refreshState();
+			await goto(`/runs/${resp.run_id}`);
+		} catch (err) {
+			backlogErrors = {
+				...backlogErrors,
+				[requirementId]:
+					err instanceof Error ? err.message : 'Failed to start queued requirement.'
+			};
+		} finally {
+			startingBacklogId = null;
+		}
+	}
 
 	const projectRepos = $derived(
 		missionStore.snapshot.repositories.filter((r) => r.project_id === selectedProjectId)
@@ -207,15 +277,57 @@
 			>
 				{#each KANBAN_COLUMNS as col (col.id)}
 					{@const cards = lane.byColumn[col.id] ?? []}
+					{@const backlogItems = col.id === 'intake' ? queuedBacklogForProject(lane.project.id) : []}
 					<div class="p-2.5 min-h-[140px] flex flex-col gap-2">
 						<div class="flex items-center justify-between px-1">
 							<span class="text-[11px] font-medium uppercase tracking-wider text-ctp-subtext0">
 								{col.label}
 							</span>
-							{#if cards.length > 0}
-								<span class="text-[10px] font-mono text-ctp-overlay1">{cards.length}</span>
+							{#if cards.length + backlogItems.length > 0}
+								<span class="text-[10px] font-mono text-ctp-overlay1">
+									{cards.length + backlogItems.length}
+								</span>
 							{/if}
 						</div>
+
+						{#each backlogItems as queued (queued.id)}
+							<div
+								class="rounded-lg border border-ctp-lavender/40 bg-ctp-base/80 p-2.5 space-y-2 transition"
+							>
+								<div class="text-xs font-medium text-ctp-text leading-snug line-clamp-2">
+									{queued.title}
+								</div>
+								<div class="flex flex-wrap items-center gap-1 text-[10px]">
+									<span
+										class="rounded border border-ctp-lavender/40 bg-ctp-lavender/15 px-1.5 py-0.5 font-mono text-[9px] uppercase text-ctp-lavender"
+									>
+										queued
+									</span>
+									{#if queued.external_ref?.external_key}
+										<span class="font-mono text-ctp-subtext0">
+											{queued.external_ref.external_key}
+										</span>
+									{/if}
+								</div>
+								{#if backlogErrors[queued.id]}
+									<div
+										class="rounded border border-ctp-red/50 bg-ctp-red/15 px-2 py-1 text-[10px] text-ctp-status-red"
+									>
+										{backlogErrors[queued.id]}
+									</div>
+								{/if}
+								{#if !missionStore.staticMode}
+									<button
+										type="button"
+										disabled={startingBacklogId === queued.id}
+										onclick={() => void handleStartQueuedRequirement(queued.id)}
+										class="w-full rounded bg-ctp-action-primary hover:bg-ctp-action-primary-hover disabled:opacity-40 px-2 py-1 text-[11px] font-semibold text-ctp-action-primary-text cursor-pointer"
+									>
+										{startingBacklogId === queued.id ? 'Starting…' : 'Start Run'}
+									</button>
+								{/if}
+							</div>
+						{/each}
 
 						{#each cards as card (card.run.id)}
 							<div
@@ -479,6 +591,13 @@
 					</div>
 				{/if}
 
+				{#if selectedWorkflowId === 'default-sdlc-v1'}
+					<p class="text-[11px] text-ctp-subtext0">
+						Queue to Backlog requires a Workflow v2 playbook (select a v2 workflow above, or click
+						<strong>Start Pipeline</strong> for legacy <code>default-sdlc-v1</code>).
+					</p>
+				{/if}
+
 				<div class="flex justify-end gap-2 pt-2">
 					<button
 						type="button"
@@ -488,8 +607,16 @@
 						Cancel
 					</button>
 					<button
+						type="button"
+						disabled={queueingReq || startingReq || !newReqTitle.trim() || selectedWorkflowId === 'default-sdlc-v1'}
+						onclick={() => void handleQueueRequirement()}
+						class="rounded-md border border-ctp-lavender/50 bg-ctp-lavender/15 hover:bg-ctp-lavender/25 disabled:opacity-40 px-3 py-1.5 font-medium text-ctp-lavender cursor-pointer"
+					>
+						{queueingReq ? 'Queueing...' : 'Queue to Backlog'}
+					</button>
+					<button
 						type="submit"
-						disabled={startingReq || selectedRepoIds.length === 0 || !selectedWorkflowReady}
+						disabled={startingReq || queueingReq || selectedRepoIds.length === 0 || !selectedWorkflowReady}
 						class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover disabled:opacity-40 px-4 py-1.5 font-semibold text-ctp-action-primary-text cursor-pointer"
 					>
 						{startingReq ? 'Preparing Worktrees...' : 'Start Pipeline'}

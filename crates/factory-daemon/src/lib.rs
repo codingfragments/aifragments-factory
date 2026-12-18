@@ -842,6 +842,11 @@ mod tests {
             target_repo_ids: vec![repo.id.clone()],
             workflow_family: "feature-sdlc".into(),
             status: RequirementStatus::Active,
+            external_ref: None,
+            priority: RequirementPriority::Normal,
+            labels: vec![],
+            preferred_workflow_id: None,
+            external_metadata_json: None,
             created_at_ms: 2,
         };
         let run = Run {
@@ -852,6 +857,7 @@ mod tests {
             status: RunStatus::Running,
             current_stage: "pr_deploy".into(),
             workspace: ws,
+            workspace_materialized: true,
             pr_set: vec![],
             created_at_ms: 2,
             updated_at_ms: 2,
@@ -10369,6 +10375,11 @@ if (req.method === 'pr.poll') {{
                 target_repo_ids: vec!["repo-race".into()],
                 workflow_family: "feature-sdlc".into(),
                 status: RequirementStatus::Active,
+                external_ref: None,
+                priority: RequirementPriority::Normal,
+                labels: vec![],
+                preferred_workflow_id: None,
+                external_metadata_json: None,
                 created_at_ms: 1,
             };
             let race_run = Run {
@@ -10379,6 +10390,7 @@ if (req.method === 'pr.poll') {{
                 status: RunStatus::Running,
                 current_stage: "implement".into(),
                 workspace: race_ws,
+                workspace_materialized: true,
                 pr_set: vec![],
                 created_at_ms: 1,
                 updated_at_ms: 1,

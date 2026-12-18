@@ -50,6 +50,18 @@ impl FactoryClient {
         Ok(Self { base_url, http })
     }
 
+    /// Construct a client that strictly disables HTTP redirects (used by coordinator-local
+    /// `factory mcp` so a loopback listener can never redirect off-host — P1 #6).
+    pub fn new_no_redirects(raw_url: &str) -> CliResult<Self> {
+        let base_url =
+            normalize_daemon_url(raw_url).map_err(|_| CliError::InvalidUrl(raw_url.to_string()))?;
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(CLI_HTTP_TIMEOUT_SECS))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        Ok(Self { base_url, http })
+    }
+
     pub fn base_url_str(&self) -> &str {
         self.base_url.as_str().trim_end_matches('/')
     }
@@ -361,5 +373,103 @@ impl FactoryClient {
             .send()
             .await?;
         Self::decode_text(resp).await
+    }
+
+    pub async fn promote_feedback(
+        &self,
+        feedback_id: &str,
+        req: &PromoteFeedbackRequest,
+    ) -> CliResult<PromoteFeedbackResponse> {
+        Self::check_id(feedback_id)?;
+        let resp = self
+            .http
+            .post(self.endpoint(&["api", "feedback", feedback_id, "promote"])?)
+            .json(req)
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
+    pub async fn create_requirement(
+        &self,
+        req: &CreateRequirementRequest,
+    ) -> CliResult<CreateRequirementResponse> {
+        let resp = self
+            .http
+            .post(self.endpoint(&["api", "requirements"])?)
+            .json(req)
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
+    pub async fn import_requirements(
+        &self,
+        req: &ImportRequirementsRequest,
+    ) -> CliResult<ImportRequirementsResponse> {
+        let resp = self
+            .http
+            .post(self.endpoint(&["api", "requirements", "import"])?)
+            .json(req)
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
+    pub async fn list_requirements(
+        &self,
+        project: Option<&str>,
+        status: Option<&str>,
+        label: Option<&str>,
+        source: Option<&str>,
+    ) -> CliResult<ListRequirementsResponse> {
+        let mut url = self.endpoint(&["api", "requirements"])?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            if let Some(p) = project {
+                pairs.append_pair("project", p);
+            }
+            if let Some(s) = status {
+                pairs.append_pair("status", s);
+            }
+            if let Some(l) = label {
+                pairs.append_pair("label", l);
+            }
+            if let Some(src) = source {
+                pairs.append_pair("source", src);
+            }
+        }
+        let resp = self.http.get(url).send().await?;
+        Self::decode_json(resp).await
+    }
+
+    pub async fn patch_requirement(
+        &self,
+        requirement_id: &str,
+        req: &PatchRequirementRequest,
+    ) -> CliResult<Requirement> {
+        Self::check_id(requirement_id)?;
+        let resp = self
+            .http
+            .patch(self.endpoint(&["api", "requirements", requirement_id])?)
+            .json(req)
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
+    pub async fn start_queued_requirement(
+        &self,
+        requirement_id: &str,
+        req: &StartQueuedRequirementRequest,
+    ) -> CliResult<StartRequirementResponse> {
+        Self::check_id(requirement_id)?;
+        let resp = self
+            .http
+            .post(self.endpoint(&["api", "requirements", requirement_id, "start"])?)
+            .json(req)
+            .send()
+            .await?;
+        Self::decode_json(resp).await
     }
 }

@@ -967,4 +967,109 @@ mod tests {
         vis.active_tab = ActiveTab::Hub;
         export_pair(&mut term, &mut vis, "tui-hub");
     }
+
+    #[tokio::test]
+    async fn tui_backlog_start_modal_requires_explicit_selection_across_multiple_projects() {
+        let client = DemoTuiClient::new().unwrap();
+        let mut snap = client.fetch_state().await.unwrap();
+        snap.requirements.push(Requirement {
+            id: "req-q-proj1".into(),
+            project_id: "proj-atlas".into(),
+            slug: "q-proj1".into(),
+            title: "First queued item (Atlas)".into(),
+            description: "desc".into(),
+            target_repo_ids: vec![],
+            workflow_family: "feature-sdlc".into(),
+            status: RequirementStatus::Queued,
+            external_ref: None,
+            priority: RequirementPriority::Normal,
+            labels: vec![],
+            preferred_workflow_id: None,
+            external_metadata_json: None,
+            created_at_ms: 100,
+        });
+        snap.requirements.push(Requirement {
+            id: "req-q-proj2".into(),
+            project_id: "proj-factory".into(),
+            slug: "q-proj2".into(),
+            title: "Second queued item (Factory)".into(),
+            description: "desc".into(),
+            target_repo_ids: vec![],
+            workflow_family: "feature-sdlc".into(),
+            status: RequirementStatus::Queued,
+            external_ref: None,
+            priority: RequirementPriority::High,
+            labels: vec![],
+            preferred_workflow_id: None,
+            external_metadata_json: None,
+            created_at_ms: 50,
+        });
+
+        let mut app = App::new(
+            snap,
+            ThemeKind::Macchiato,
+            false,
+            "http://127.0.0.1:4170".into(),
+        );
+
+        // Pressing `S` opens the explicit selector modal and emits ZERO commands immediately!
+        assert!(app.handle_key(key(KeyCode::Char('S'))).is_none());
+        assert!(matches!(app.modal, Some(ActiveModal::BacklogStart { .. })));
+
+        // Navigate down (`j`) to select the second queued requirement from the second project, then confirm (`Enter`)!
+        assert!(app.handle_key(key(KeyCode::Char('j'))).is_none());
+        let cmd = app.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(
+            cmd,
+            AppCommand::StartQueuedRequirement {
+                requirement_id: "req-q-proj2".into()
+            }
+        );
+
+        // P1 #5: Overflow rendering on tiny 60x16 terminal scrolls via `ListState` so the 12th item is visible!
+        let mut overflow_snap = client.fetch_state().await.unwrap();
+        for i in 1..=12 {
+            overflow_snap.requirements.push(Requirement {
+                id: format!("req-ov-{i}"),
+                project_id: "proj-atlas".into(),
+                slug: format!("ov-{i}"),
+                title: format!("OverflowItem-{i:02}"),
+                description: "desc".into(),
+                target_repo_ids: vec![],
+                workflow_family: "feature-sdlc".into(),
+                status: RequirementStatus::Queued,
+                external_ref: None,
+                priority: RequirementPriority::Normal,
+                labels: vec![],
+                preferred_workflow_id: None,
+                external_metadata_json: None,
+                created_at_ms: 1000 - i,
+            });
+        }
+        let mut ov_app = App::new(
+            overflow_snap,
+            ThemeKind::Macchiato,
+            false,
+            "http://127.0.0.1:4170".into(),
+        );
+        ov_app.handle_key(key(KeyCode::Char('S')));
+        for _ in 0..11 {
+            ov_app.handle_key(key(KeyCode::Char('j')));
+        }
+        let backend = TestBackend::new(60, 16);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| render(f, &ov_app)).unwrap();
+        let buf = term.backend().buffer();
+        let mut rendered = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                rendered.push_str(buf[(x, y)].symbol());
+            }
+            rendered.push('\n');
+        }
+        assert!(
+            rendered.contains("OverflowItem-12"),
+            "expected selected 12th overflow backlog item to be scrolled into view, rendered:\n{rendered}"
+        );
+    }
 }

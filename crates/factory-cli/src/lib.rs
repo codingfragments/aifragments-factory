@@ -1,4 +1,5 @@
 pub mod client;
+pub mod mcp;
 
 use std::collections::BTreeSet;
 use std::io::{self, Write};
@@ -78,6 +79,11 @@ pub enum TopCommand {
         #[command(subcommand)]
         command: ProjectCommand,
     },
+    /// Enqueue, import, inspect, edit, and start Requirements in the intake backlog.
+    Req {
+        #[command(subcommand)]
+        command: ReqCommand,
+    },
     /// Launch, inspect, steer, and jump into parallel agentic Runs.
     Run {
         #[command(subcommand)]
@@ -113,11 +119,18 @@ pub enum TopCommand {
         #[command(subcommand)]
         command: PluginCommand,
     },
-    /// Capture, list, and export local SQLite feedback items.
+    /// Capture, list, promote, and export local SQLite feedback items.
     Feedback {
         #[command(subcommand)]
         command: FeedbackCommand,
     },
+    /// Create, list, and revoke local-only scoped bearer tokens (`auth.db`, mode 0600).
+    Token {
+        #[command(subcommand)]
+        command: TokenCommand,
+    },
+    /// Run the coordinator-local stdio MCP server for safe Requirement intake & read-only status.
+    Mcp,
     /// Generate shell completions (`fish`, `zsh`, `bash`).
     Completions(CompletionsArgs),
     /// Print CLI binary version and connected daemon version.
@@ -558,6 +571,155 @@ impl From<CliFeedbackKind> for FeedbackKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliRequirementPriority {
+    Urgent,
+    High,
+    Normal,
+    Low,
+}
+
+impl From<CliRequirementPriority> for RequirementPriority {
+    fn from(v: CliRequirementPriority) -> Self {
+        match v {
+            CliRequirementPriority::Urgent => RequirementPriority::Urgent,
+            CliRequirementPriority::High => RequirementPriority::High,
+            CliRequirementPriority::Normal => RequirementPriority::Normal,
+            CliRequirementPriority::Low => RequirementPriority::Low,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum ReqCommand {
+    /// Enqueue or idempotently upsert a `Queued` Requirement (0 worktrees, 0 tokens).
+    Add(ReqAddArgs),
+    /// List Requirements in the intake backlog (filterable by project, status, label, source).
+    List(ReqListArgs),
+    /// Batch-import `Queued` Requirements from a JSON file or stdin (`-`).
+    Import(ReqImportArgs),
+    /// Progress a `Queued` Requirement into a live `Run`.
+    Start(ReqStartArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ReqAddArgs {
+    /// Target Project slug or ID.
+    #[arg(long)]
+    pub project: String,
+
+    /// Short Requirement title.
+    #[arg(long)]
+    pub title: String,
+
+    /// Optional detailed description (or use `--desc-file`).
+    #[arg(long, conflicts_with = "desc_file")]
+    pub desc: Option<String>,
+
+    /// Read Requirement description from a file.
+    #[arg(long, conflicts_with = "desc")]
+    pub desc_file: Option<PathBuf>,
+
+    /// Optional target repository slug(s) or ID(s) (repeatable).
+    #[arg(long = "repo")]
+    pub repos: Vec<String>,
+
+    /// Priority (`urgent|high|normal|low`).
+    #[arg(long, value_enum, default_value_t = CliRequirementPriority::Normal)]
+    pub priority: CliRequirementPriority,
+
+    /// Optional labels (repeatable).
+    #[arg(long = "label")]
+    pub labels: Vec<String>,
+
+    /// Optional preferred Workflow v2 playbook ID hint.
+    #[arg(long)]
+    pub workflow: Option<String>,
+
+    /// Optional external source plugin ID for idempotent dedup (requires `--external-id`).
+    #[arg(long, requires = "external_id")]
+    pub external_plugin: Option<String>,
+
+    /// Optional stable external identifier for idempotent dedup (defaults source plugin to `cli`).
+    #[arg(long)]
+    pub external_id: Option<String>,
+
+    /// Optional human-readable external key (e.g. `LIN-412`, `org/repo#184`).
+    #[arg(long, requires = "external_id")]
+    pub external_key: Option<String>,
+
+    /// Optional http(s) URL linking to the upstream ticket.
+    #[arg(long, requires = "external_id")]
+    pub external_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ReqListArgs {
+    /// Filter by Project slug or ID.
+    #[arg(long)]
+    pub project: Option<String>,
+
+    /// Filter by status (`queued|active|waiting_for_human|completed|archived`).
+    #[arg(long)]
+    pub status: Option<String>,
+
+    /// Filter by label.
+    #[arg(long)]
+    pub label: Option<String>,
+
+    /// Filter by external `source_plugin` (e.g. `mcp`, `github`, `linear`, `feedback`).
+    #[arg(long)]
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ReqImportArgs {
+    /// JSON file path containing either an `ImportRequirementsRequest` object or a JSON array of items (`-` for stdin).
+    pub file: String,
+
+    /// Allow updating title/description/labels even when a matching external_ref is already non-Queued.
+    #[arg(long, default_value_t = false)]
+    pub force_update_non_queued: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ReqStartArgs {
+    /// Queued Requirement ID to start.
+    pub requirement_id: String,
+
+    /// Override target repository slug(s) or ID(s) (repeatable).
+    #[arg(long = "repo")]
+    pub repos: Vec<String>,
+
+    /// Override Workflow v2 playbook ID or `.yaml` file path.
+    #[arg(long)]
+    pub workflow: Option<String>,
+
+    /// Skip an initial `enqueue` human gate stage and enter the next stage directly.
+    #[arg(long, default_value_t = false)]
+    pub skip_enqueue: bool,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum TokenCommand {
+    /// Issue a new scoped bearer token in local `auth.db` (prints plaintext token once).
+    Create {
+        /// Comma-separated scopes (`read`, `intake:write`).
+        #[arg(long, default_value = "intake:write,read")]
+        scope: String,
+        /// Human-readable token label.
+        #[arg(long, default_value = "integration")]
+        label: String,
+    },
+    /// List issued bearer tokens (prefixes & scopes only; never prints secrets).
+    List,
+    /// Revoke a bearer token by ID.
+    Revoke {
+        /// Token ID (`tok-...`).
+        id: String,
+    },
+}
+
 #[derive(Debug, Clone, Subcommand)]
 pub enum FeedbackCommand {
     /// Capture a local feedback item into SQLite.
@@ -582,6 +744,26 @@ pub enum FeedbackCommand {
     },
     /// List all local feedback items.
     List,
+    /// Promote a local feedback item into a `Queued` Requirement.
+    Promote {
+        /// Feedback item ID.
+        id: String,
+        /// Target Project slug or ID (optional if feedback already records `project_id`).
+        #[arg(long)]
+        project: Option<String>,
+        /// Optional target repository slug(s) or ID(s).
+        #[arg(long = "repo")]
+        repos: Vec<String>,
+        /// Priority (`urgent|high|normal|low`).
+        #[arg(long, value_enum, default_value_t = CliRequirementPriority::Normal)]
+        priority: CliRequirementPriority,
+        /// Optional labels.
+        #[arg(long = "label")]
+        labels: Vec<String>,
+        /// Optional preferred workflow ID.
+        #[arg(long)]
+        workflow: Option<String>,
+    },
     /// Export local feedback items as Markdown (stdout or `--output <file>`).
     Export {
         /// Write Markdown output to a file instead of stdout.
@@ -2364,6 +2546,287 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
             }
             Ok(0)
         }
+        TopCommand::Req { command } => {
+            let client = FactoryClient::new(&url)?;
+            match command {
+                ReqCommand::Add(args) => {
+                    let description = if let Some(ref file) = args.desc_file {
+                        std::fs::read_to_string(file).map_err(|e| {
+                            CliError::Message(format!("failed to read `{}`: {e}", file.display()))
+                        })?
+                    } else {
+                        args.desc.unwrap_or_default()
+                    };
+                    let external_ref = args.external_id.map(|external_id| ExternalRequirementRef {
+                        source_plugin: args.external_plugin.unwrap_or_else(|| "cli".to_string()),
+                        external_id,
+                        external_key: args.external_key,
+                        external_url: args.external_url,
+                    });
+                    let resp = client
+                        .create_requirement(&CreateRequirementRequest {
+                            project_id: args.project,
+                            title: args.title,
+                            description,
+                            target_repo_ids: args.repos,
+                            priority: args.priority.into(),
+                            labels: args.labels,
+                            preferred_workflow_id: args.workflow,
+                            external_ref,
+                            external_metadata_json: None,
+                        })
+                        .await?;
+                    if json {
+                        print_json(&resp)?;
+                    } else {
+                        let tag = if resp.deduped {
+                            if resp.updated {
+                                "updated existing"
+                            } else {
+                                "deduped unchanged"
+                            }
+                        } else {
+                            "queued"
+                        };
+                        println!(
+                            "Requirement {} ({tag})  status={:?}  priority={:?}  title={}",
+                            resp.requirement.id,
+                            resp.requirement.status,
+                            resp.requirement.priority,
+                            resp.requirement.title
+                        );
+                    }
+                }
+                ReqCommand::List(args) => {
+                    let resp = client
+                        .list_requirements(
+                            args.project.as_deref(),
+                            args.status.as_deref(),
+                            args.label.as_deref(),
+                            args.source.as_deref(),
+                        )
+                        .await?;
+                    if json {
+                        print_json(&resp)?;
+                    } else if resp.requirements.is_empty() {
+                        println!("No requirements matched.");
+                    } else {
+                        for r in &resp.requirements {
+                            let ext = r
+                                .external_ref
+                                .as_ref()
+                                .map(|e| {
+                                    e.external_key
+                                        .as_deref()
+                                        .unwrap_or(&e.external_id)
+                                        .to_string()
+                                })
+                                .unwrap_or_else(|| "-".into());
+                            println!(
+                                "{:<38} {:<10} {:<8} {:<16} {}",
+                                r.id,
+                                format!("{:?}", r.status).to_lowercase(),
+                                format!("{:?}", r.priority).to_lowercase(),
+                                ext,
+                                r.title
+                            );
+                        }
+                    }
+                }
+                ReqCommand::Import(args) => {
+                    let raw = if args.file == "-" {
+                        let mut buf = String::new();
+                        std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
+                            .map_err(|e| CliError::Message(format!("stdin read failed: {e}")))?;
+                        buf
+                    } else {
+                        std::fs::read_to_string(&args.file).map_err(|e| {
+                            CliError::Message(format!("failed to read `{}`: {e}", args.file))
+                        })?
+                    };
+                    let import_req: ImportRequirementsRequest = if let Ok(mut parsed) =
+                        serde_json::from_str::<ImportRequirementsRequest>(&raw)
+                    {
+                        if args.force_update_non_queued {
+                            parsed.force_update_non_queued = true;
+                        }
+                        parsed
+                    } else {
+                        let items: Vec<CreateRequirementRequest> = serde_json::from_str(&raw)
+                                .map_err(|e| {
+                                    CliError::Message(format!(
+                                        "invalid JSON import payload (expected object with `items` or array): {e}"
+                                    ))
+                                })?;
+                        ImportRequirementsRequest {
+                            items,
+                            force_update_non_queued: args.force_update_non_queued,
+                        }
+                    };
+                    let resp = client.import_requirements(&import_req).await?;
+                    if json {
+                        print_json(&resp)?;
+                    } else {
+                        println!(
+                            "Imported requirements: {} created, {} updated, {} skipped",
+                            resp.created, resp.updated, resp.skipped
+                        );
+                    }
+                }
+                ReqCommand::Start(args) => {
+                    let resolved_cfg_dir =
+                        lifecycle::resolve_data_root(global_config_dir.as_deref());
+                    let (workflow_id, workflow_yaml) = match args.workflow {
+                        None => (None, None),
+                        Some(ref raw) => {
+                            let path = Path::new(raw.trim());
+                            if path.is_file() {
+                                (
+                                    None,
+                                    resolve_workflow_yaml_arg_in_config_dir(
+                                        raw,
+                                        Some(&resolved_cfg_dir),
+                                    )?,
+                                )
+                            } else {
+                                (Some(raw.trim().to_string()), None)
+                            }
+                        }
+                    };
+                    let resp = client
+                        .start_queued_requirement(
+                            &args.requirement_id,
+                            &StartQueuedRequirementRequest {
+                                target_repo_ids: if args.repos.is_empty() {
+                                    None
+                                } else {
+                                    Some(args.repos)
+                                },
+                                workflow_id,
+                                workflow_yaml,
+                                delivery_override: None,
+                                skip_enqueue: args.skip_enqueue,
+                            },
+                        )
+                        .await?;
+                    if json {
+                        print_json(&resp)?;
+                    } else {
+                        println!(
+                            "Started run={}  requirement={}  initial_attempt={}",
+                            resp.run_id, resp.requirement_id, resp.attempt_id
+                        );
+                    }
+                }
+            }
+            Ok(0)
+        }
+        TopCommand::Token { command } => {
+            let data_root = lifecycle::resolve_data_root(global_config_dir.as_deref());
+            let auth_db_path = data_root.join(factory_store::auth::AUTH_DB_FILENAME);
+            let state_db_path = if is_initialized_config_dir(&data_root) {
+                factory_daemon::config_dir::load_manifest(&data_root)
+                    .and_then(|m| m.resolved_db_path(&data_root))
+                    .map_err(CliError::Message)?
+            } else {
+                data_root.join(factory_daemon::config_dir::DEFAULT_DB_FILENAME)
+            };
+            factory_daemon::cli::ensure_distinct_state_and_auth_paths(
+                &state_db_path,
+                &auth_db_path,
+            )
+            .map_err(CliError::Message)?;
+            let auth = factory_store::auth::AuthStore::open(&auth_db_path).map_err(|e| {
+                CliError::Message(format!("failed to open {}: {e}", auth_db_path.display()))
+            })?;
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            match command {
+                TokenCommand::Create { scope, label } => {
+                    let mut scopes = Vec::new();
+                    for raw_s in scope.split(',') {
+                        let s = raw_s.trim();
+                        if s.is_empty() {
+                            continue;
+                        }
+                        scopes.push(
+                            factory_store::auth::TokenScope::parse(s).map_err(CliError::Message)?,
+                        );
+                    }
+                    let created = auth
+                        .create_token(&label, &scopes, now_ms)
+                        .map_err(|e| CliError::Message(e.to_string()))?;
+                    if json {
+                        print_json(&created)?;
+                    } else {
+                        println!(
+                            "Created token {} (label={})",
+                            created.record.id, created.record.label
+                        );
+                        println!(
+                            "  Scopes: {}",
+                            created
+                                .record
+                                .scopes
+                                .iter()
+                                .map(|s| s.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        );
+                        println!("  Token (shown once): {}", created.plaintext_token);
+                    }
+                }
+                TokenCommand::List => {
+                    let tokens = auth
+                        .list_tokens()
+                        .map_err(|e| CliError::Message(e.to_string()))?;
+                    if json {
+                        print_json(&tokens)?;
+                    } else if tokens.is_empty() {
+                        println!("No tokens in {}.", auth_db_path.display());
+                    } else {
+                        for t in &tokens {
+                            let state = if t.revoked_at_ms.is_some() {
+                                "revoked"
+                            } else {
+                                "active"
+                            };
+                            let sc = t
+                                .scopes
+                                .iter()
+                                .map(|s| s.as_str())
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            println!(
+                                "{:<18} {:<10} {:<18} [{}] {}",
+                                t.id, state, t.token_prefix, sc, t.label
+                            );
+                        }
+                    }
+                }
+                TokenCommand::Revoke { id } => {
+                    let revoked = auth
+                        .revoke_token(&id, now_ms)
+                        .map_err(|e| CliError::Message(e.to_string()))?;
+                    if json {
+                        print_json(&serde_json::json!({ "ok": revoked, "id": id }))?;
+                    } else if revoked {
+                        println!("Revoked token {id}");
+                    } else {
+                        return Err(Box::new(CliError::Message(format!(
+                            "active token `{id}` not found"
+                        ))));
+                    }
+                }
+            }
+            Ok(0)
+        }
+        TopCommand::Mcp => {
+            mcp::run_stdio_mcp_server(&url).await?;
+            Ok(0)
+        }
         TopCommand::Feedback { command } => {
             let client = FactoryClient::new(&url)?;
             match command {
@@ -2406,6 +2869,35 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                         for it in items {
                             println!("{:<18} [{:?}/{:?}] {}", it.id, it.kind, it.status, it.title);
                         }
+                    }
+                }
+                FeedbackCommand::Promote {
+                    id,
+                    project,
+                    repos,
+                    priority,
+                    labels,
+                    workflow,
+                } => {
+                    let resp = client
+                        .promote_feedback(
+                            &id,
+                            &PromoteFeedbackRequest {
+                                project_id: project,
+                                target_repo_ids: repos,
+                                priority: priority.into(),
+                                labels,
+                                preferred_workflow_id: workflow,
+                            },
+                        )
+                        .await?;
+                    if json {
+                        print_json(&resp)?;
+                    } else {
+                        println!(
+                            "Promoted feedback {} -> requirement {} (deduped={})",
+                            resp.feedback.id, resp.requirement.id, resp.deduped
+                        );
                     }
                 }
                 FeedbackCommand::Export { output } => {

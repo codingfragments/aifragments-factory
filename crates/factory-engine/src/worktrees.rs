@@ -107,6 +107,79 @@ impl WorktreeManager {
         Self { work_root }
     }
 
+    /// Build a validated planned `RequirementWorkspace` descriptor WITHOUT touching the filesystem
+    /// or creating any git worktrees (used when a Run parks at an initial `kind: human` stage such
+    /// as `enqueue` with `runs.workspace_materialized = 0` — RFC-006 §2.1).
+    pub fn plan_workspace_descriptor(
+        &self,
+        project_slug: &str,
+        req_id: &str,
+        req_slug: &str,
+        repos: &[Repository],
+    ) -> EngineResult<RequirementWorkspace> {
+        validate_safe_slug("project_slug", project_slug)?;
+        validate_safe_slug("req_id", req_id)?;
+        validate_safe_slug("req_slug", req_slug)?;
+        if repos.is_empty() {
+            return Err(EngineError::Workspace(WorkspaceError::EmptyRepos));
+        }
+
+        let mut seen_ids = BTreeSet::new();
+        let mut seen_slugs = BTreeSet::new();
+        for repo in repos {
+            validate_safe_slug("repo.slug", &repo.slug)?;
+            validate_git_ref("repo.base_ref", &repo.default_branch)?;
+            if !seen_ids.insert(repo.id.as_str()) {
+                return Err(EngineError::Workspace(WorkspaceError::DuplicateRepoId(
+                    repo.id.clone(),
+                )));
+            }
+            if !seen_slugs.insert(repo.slug.as_str()) {
+                return Err(EngineError::Workspace(WorkspaceError::DuplicateRepoSlug(
+                    repo.slug.clone(),
+                )));
+            }
+        }
+
+        let ws_root = self
+            .work_root
+            .join("worktrees")
+            .join(project_slug)
+            .join(req_id);
+        let repos_parent = ws_root.join("repos");
+        let branch = format!("factory/{req_slug}");
+        let mut worktrees = Vec::with_capacity(repos.len());
+        for repo in repos {
+            let wt_path = repos_parent.join(&repo.slug);
+            worktrees.push(RepoWorktree {
+                repo_id: repo.id.clone(),
+                slug: repo.slug.clone(),
+                path: wt_path.to_string_lossy().into_owned(),
+                branch: branch.clone(),
+                base_ref: repo.default_branch.clone(),
+            });
+        }
+        Ok(RequirementWorkspace::new(
+            ws_root.to_string_lossy().into_owned(),
+            worktrees,
+        )?)
+    }
+
+    /// Clean up outer git worktrees ONLY when `workspace_materialized` is true (safe no-op for runs
+    /// cancelled while parked at `enqueue` with `workspace_materialized = false` — RFC-006 §2.1).
+    pub async fn cleanup_workspace_if_materialized(
+        &self,
+        transport: &dyn NodeTransport,
+        workspace: &RequirementWorkspace,
+        repos: &[Repository],
+        workspace_materialized: bool,
+    ) -> EngineResult<()> {
+        if !workspace_materialized {
+            return Ok(());
+        }
+        self.cleanup_workspace(transport, workspace, repos).await
+    }
+
     /// Create (or idempotently reuse) isolated per-repo git worktrees under:
     /// `<work_root>/worktrees/<project_slug>/<req_id>/repos/<repo_slug>/`
     /// on branch `factory/<req_slug>` off each repo's `default_branch`.
@@ -123,7 +196,33 @@ impl WorktreeManager {
         repos: &[Repository],
         topology: Option<&TopologyConfig>,
     ) -> EngineResult<RequirementWorkspace> {
-        self.prepare_workspace_with_base_overrides(
+        let (ws, _) = self
+            .prepare_workspace_with_base_overrides_tracked(
+                transport,
+                project_slug,
+                req_id,
+                req_slug,
+                repos,
+                topology,
+                &std::collections::BTreeMap::new(),
+            )
+            .await?;
+        Ok(ws)
+    }
+
+    /// Like `prepare_workspace`, additionally returning the exact list of worktrees newly created
+    /// by THIS call (`(repo_local_path, worktree_path)`), excluding any pre-existing reused worktrees,
+    /// so callers can compensate cleanly without ever deleting pre-existing worktrees (P1 #2).
+    pub async fn prepare_workspace_tracked(
+        &self,
+        transport: &dyn NodeTransport,
+        project_slug: &str,
+        req_id: &str,
+        req_slug: &str,
+        repos: &[Repository],
+        topology: Option<&TopologyConfig>,
+    ) -> EngineResult<(RequirementWorkspace, Vec<(String, PathBuf)>)> {
+        self.prepare_workspace_with_base_overrides_tracked(
             transport,
             project_slug,
             req_id,
@@ -149,6 +248,31 @@ impl WorktreeManager {
         topology: Option<&TopologyConfig>,
         base_ref_overrides: &std::collections::BTreeMap<String, String>,
     ) -> EngineResult<RequirementWorkspace> {
+        let (ws, _) = self
+            .prepare_workspace_with_base_overrides_tracked(
+                transport,
+                project_slug,
+                req_id,
+                req_slug,
+                repos,
+                topology,
+                base_ref_overrides,
+            )
+            .await?;
+        Ok(ws)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_workspace_with_base_overrides_tracked(
+        &self,
+        transport: &dyn NodeTransport,
+        project_slug: &str,
+        req_id: &str,
+        req_slug: &str,
+        repos: &[Repository],
+        topology: Option<&TopologyConfig>,
+        base_ref_overrides: &std::collections::BTreeMap<String, String>,
+    ) -> EngineResult<(RequirementWorkspace, Vec<(String, PathBuf)>)> {
         validate_safe_slug("project_slug", project_slug)?;
         validate_safe_slug("req_id", req_id)?;
         validate_safe_slug("req_slug", req_slug)?;
@@ -316,7 +440,7 @@ impl WorktreeManager {
         .await;
 
         match build_result {
-            Ok(ws) => Ok(ws),
+            Ok(ws) => Ok((ws, created_for_rollback)),
             Err(err) => {
                 let rollback_errs = self
                     .rollback_created(transport, &created_for_rollback)
@@ -331,6 +455,15 @@ impl WorktreeManager {
                 }
             }
         }
+    }
+
+    /// Remove ONLY worktrees newly created by a failed attempt, leaving pre-existing reused worktrees untouched.
+    pub async fn rollback_newly_created(
+        &self,
+        transport: &dyn NodeTransport,
+        created: &[(String, PathBuf)],
+    ) -> Vec<String> {
+        self.rollback_created(transport, created).await
     }
 
     async fn rollback_created(

@@ -28,6 +28,9 @@ const DEFAULT_GITIGNORE: &str = "\
 state.db
 state.db-wal
 state.db-shm
+auth.db
+auth.db-wal
+auth.db-shm
 work/
 factoryd.log
 factoryd.pid.json
@@ -147,9 +150,9 @@ fn validate_manifest_path(raw: &str, field: &str) -> Result<(), String> {
         ));
     }
     let p = Path::new(trimmed);
-    if !p.is_absolute() && p.components().any(|c| matches!(c, Component::ParentDir)) {
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(format!(
-            "config.yaml relative `{field}` (`{trimmed}`) must not contain `..` traversal components"
+            "config.yaml `{field}` (`{trimmed}`) must not contain `..` traversal components"
         ));
     }
     Ok(())
@@ -1073,6 +1076,11 @@ pub fn update_config_dir(
     };
 
     let db_path = manifest.resolved_db_path(config_dir)?;
+    // P1 #4: Reject manifest `db_path` aliasing `auth.db` BEFORE inspecting or opening SQLite!
+    crate::cli::ensure_distinct_state_and_auth_paths(
+        &db_path,
+        &config_dir.join(factory_store::auth::AUTH_DB_FILENAME),
+    )?;
     let db_schema_before = FactoryStore::inspect_schema_version_readonly(&db_path)
         .map_err(|e| format!("failed to inspect {}: {e}", db_path.display()))?;
     let latest_version = FactoryStore::latest_schema_version();
@@ -2485,6 +2493,70 @@ mod tests {
         );
         assert!(!is_initialized_config_dir(&case_dir));
 
+        // 10. P1 #4 (RFC-006 Pass 3): `update_config_dir` rejects manifest `db_path: auth.db` without mutating auth.db!
+        let alias_dir = fresh_tmp_dir("auth-db-alias-cfg");
+        init_config_dir(&alias_dir, &ConfigInitOptions { empty: true }).unwrap();
+        let auth_file = alias_dir.join(factory_store::auth::AUTH_DB_FILENAME);
+        let _auth = factory_store::auth::AuthStore::open(&auth_file).unwrap();
+        let before_auth_bytes = fs::read(&auth_file).unwrap();
+        let mut bad_m = load_manifest(&alias_dir).unwrap();
+        bad_m.db_path = factory_store::auth::AUTH_DB_FILENAME.into();
+        write_file_atomic(
+            &manifest_path(&alias_dir),
+            serde_yaml::to_string(&bad_m).unwrap().as_bytes(),
+        )
+        .unwrap();
+        let alias_err = update_config_dir(&alias_dir, &ConfigUpdateOptions::default()).unwrap_err();
+        assert!(alias_err.contains("must not alias"), "{alias_err}");
+        assert_eq!(fs::read(&auth_file).unwrap(), before_auth_bytes);
+
+        // Also reject `<dir>/missing/../auth.db`, case-only differences (`AUTH.DB` vs `auth.db`),
+        // symlinked parent + `..`, and dangling symlinks!
+        let missing_dotdot = alias_dir.join("missing").join("..").join("auth.db");
+        assert!(
+            crate::cli::ensure_distinct_state_and_auth_paths(&missing_dotdot, &auth_file).is_err()
+        );
+        let case_dir_check = fresh_tmp_dir("case-alias-dbs");
+        fs::create_dir_all(&case_dir_check).unwrap();
+        assert!(
+            crate::cli::ensure_distinct_state_and_auth_paths(
+                &case_dir_check.join("AUTH.DB"),
+                &case_dir_check.join("auth.db"),
+            )
+            .is_err()
+        );
+        let _ = fs::remove_dir_all(&case_dir_check);
+        #[cfg(unix)]
+        {
+            let dangling_dir = fresh_tmp_dir("dangling-auth-symlink");
+            fs::create_dir_all(dangling_dir.join("subdir")).unwrap();
+            let future_state = dangling_dir.join("state.db");
+            let dangling_auth = dangling_dir.join("auth.db");
+            std::os::unix::fs::symlink(&future_state, &dangling_auth).unwrap();
+            let err =
+                crate::cli::ensure_distinct_state_and_auth_paths(&future_state, &dangling_auth)
+                    .unwrap_err();
+            assert!(err.contains("dangling symlink"), "{err}");
+
+            // Symlinked directory followed by `..` pointing at the dangling symlink MUST also be rejected!
+            let link_parent = fresh_tmp_dir("symlink-dotdot-parent");
+            fs::create_dir_all(&link_parent).unwrap();
+            let link_to_sub = link_parent.join("link");
+            std::os::unix::fs::symlink(dangling_dir.join("subdir"), &link_to_sub).unwrap();
+            let via_dotdot_state = link_to_sub.join("..").join("state.db");
+            let via_dotdot_auth = link_to_sub.join("..").join("auth.db");
+            assert!(
+                crate::cli::ensure_distinct_state_and_auth_paths(
+                    &via_dotdot_state,
+                    &via_dotdot_auth
+                )
+                .is_err()
+            );
+            let _ = fs::remove_dir_all(&link_parent);
+            let _ = fs::remove_dir_all(&dangling_dir);
+        }
+
+        let _ = fs::remove_dir_all(&alias_dir);
         let _ = fs::remove_dir_all(&case_dir);
         let _ = fs::remove_dir_all(&disk_only_dir);
         let _ = fs::remove_dir_all(&unicode_dir);

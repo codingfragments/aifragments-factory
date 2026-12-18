@@ -439,6 +439,11 @@ fn seed_requirements_and_runs(store: &FactoryStore) -> StoreResult<()> {
         ],
         workflow_family: "feature-sdlc".into(),
         status: RequirementStatus::WaitingForHuman,
+        external_ref: None,
+        priority: RequirementPriority::Normal,
+        labels: vec![],
+        preferred_workflow_id: None,
+        external_metadata_json: None,
         created_at_ms: BASE_TS + 2_000,
     })?;
 
@@ -478,6 +483,7 @@ fn seed_requirements_and_runs(store: &FactoryStore) -> StoreResult<()> {
         status: RunStatus::WaitingForHuman,
         current_stage: "review".into(),
         workspace: atlas_ws,
+        workspace_materialized: true,
         pr_set: vec![
             PrSetEntry {
                 repo_id: "repo-atlas-api".into(),
@@ -1046,6 +1052,11 @@ fn seed_atlas_stacked_v2_run(store: &FactoryStore) -> StoreResult<()> {
         ],
         workflow_family: "refactor-stacked".into(),
         status: RequirementStatus::WaitingForHuman,
+        external_ref: None,
+        priority: RequirementPriority::High,
+        labels: vec!["stacked-pr".into()],
+        preferred_workflow_id: Some("refactor-stacked-v2".into()),
+        external_metadata_json: None,
         created_at_ms: BASE_TS + 30_000,
     })?;
 
@@ -1150,6 +1161,7 @@ stages:
         status: RunStatus::WaitingForHuman,
         current_stage: "pr_signoff".into(),
         workspace: ws,
+        workspace_materialized: true,
         pr_set: vec![],
         created_at_ms: BASE_TS + 30_100,
         updated_at_ms: BASE_TS + 62_000,
@@ -1720,6 +1732,11 @@ fn seed_simple_run(
         target_repo_ids: vec![repo_id.into()],
         workflow_family: "feature-sdlc".into(),
         status: req_status,
+        external_ref: None,
+        priority: RequirementPriority::Normal,
+        labels: vec![],
+        preferred_workflow_id: None,
+        external_metadata_json: None,
         created_at_ms,
     })?;
 
@@ -1743,6 +1760,7 @@ fn seed_simple_run(
         status: run_status,
         current_stage: stage.into(),
         workspace: ws,
+        workspace_materialized: true,
         pr_set: vec![],
         created_at_ms,
         updated_at_ms: created_at_ms + 5_000,

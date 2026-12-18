@@ -2,17 +2,22 @@ use std::path::Path as StdPath;
 use std::sync::Arc;
 
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path, Query, State};
-use axum::http::header;
+use axum::extract::{ConnectInfo, Extension, Path, Query, Request, State};
+use axum::http::{Method, header};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use factory_domain::*;
-use factory_engine::StartRequirementInput;
+use factory_engine::{FactoryEngine, StartRequirementInput};
 use factory_harness::HarnessAdapter;
 use factory_memory::{MemoryRepository, apply_memory_promotion};
 use factory_store::PersonaDeleteOutcome;
+use factory_store::auth::{TokenScope, VerifiedToken};
+use serde::Deserialize;
+use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult};
@@ -36,7 +41,17 @@ pub fn api_router(state: Arc<AppState>) -> Router {
         .route("/api/events", get(get_events_sse))
         .route("/api/runs/{run_id}/events", get(get_run_events))
         .route("/api/projects", post(post_create_project))
+        .route(
+            "/api/requirements",
+            get(get_requirements).post(post_create_requirement),
+        )
+        .route("/api/requirements/import", post(post_import_requirements))
         .route("/api/requirements/start", post(post_start_requirement))
+        .route("/api/requirements/{id}", patch(patch_requirement))
+        .route(
+            "/api/requirements/{id}/start",
+            post(post_start_queued_requirement),
+        )
         .route("/api/artifacts/{id}/content", get(get_artifact_content))
         .route("/api/memory/search", get(get_memory_search))
         .route(
@@ -66,7 +81,121 @@ pub fn api_router(state: Arc<AppState>) -> Router {
         .route("/api/feedback", get(get_feedback).post(post_feedback))
         .route("/api/feedback/export.md", get(get_feedback_markdown))
         .route("/api/feedback/{id}", patch(patch_feedback_status))
+        .route("/api/feedback/{id}/promote", post(post_promote_feedback))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            enforce_scoped_token_auth,
+        ))
         .with_state(state)
+}
+
+/// Enforce scoped bearer-token authentication when an `Authorization` header is supplied (RFC-006 §2.3).
+///
+/// - Unauthenticated loopback requests remain frictionless for local Web/TUI/CLI.
+/// - Whenever `Authorization` is present, the token is verified strictly against `auth.db` (fail-closed
+///   401 on malformed/unknown/revoked tokens) and every route is gated by explicit scope checks:
+///   - `GET`/`HEAD` on `/api/*` require `TokenScope::Read`.
+///   - `POST /api/requirements`, `POST /api/requirements/import`, and `PATCH /api/requirements/{id}`
+///     require `TokenScope::IntakeWrite`.
+///   - All other mutating routes (`*/start`, `gates/*/resolve`, `stages/*`, `personas*`, `projects`,
+///     `memory/*`, `feedback/*`) are ALWAYS forbidden (`403`) for scoped bearer tokens!
+async fn enforce_scoped_token_auth(
+    State(state): State<Arc<AppState>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let Some(raw_auth) = req.headers().get(header::AUTHORIZATION) else {
+        // P0 #1: Allow unauthenticated requests ONLY for verified loopback peers!
+        let peer_addr = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(addr)| *addr);
+        match peer_addr {
+            Some(addr) if addr.ip().is_loopback() => return next.run(req).await,
+            Some(addr) => {
+                return ApiError::Unauthorized(format!(
+                    "non-loopback peer `{}` must authenticate with a scoped Bearer token",
+                    addr.ip()
+                ))
+                .into_response();
+            }
+            None => {
+                if state.require_peer_connect_info.load(Ordering::SeqCst) {
+                    return ApiError::Unauthorized(
+                        "peer socket address unavailable; refusing unauthenticated request".into(),
+                    )
+                    .into_response();
+                }
+                return next.run(req).await;
+            }
+        }
+    };
+    let Ok(auth_str) = raw_auth.to_str() else {
+        return ApiError::Unauthorized("invalid Authorization header encoding".into())
+            .into_response();
+    };
+    let Some(bearer) = auth_str
+        .strip_prefix("Bearer ")
+        .or_else(|| auth_str.strip_prefix("bearer "))
+    else {
+        return ApiError::Unauthorized("Authorization header must use `Bearer <token>`".into())
+            .into_response();
+    };
+
+    let verified = {
+        let Ok(guard) = state.auth_store.lock() else {
+            return ApiError::Internal("auth_store mutex poisoned".into()).into_response();
+        };
+        let Some(ref auth_store) = *guard else {
+            return ApiError::Unauthorized(
+                "bearer token authentication is not enabled in this mode".into(),
+            )
+            .into_response();
+        };
+        match auth_store.verify_bearer_token(bearer) {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                return ApiError::Unauthorized("invalid or revoked bearer token".into())
+                    .into_response();
+            }
+            Err(err) => {
+                return ApiError::Internal(format!("auth token verification failed: {err}"))
+                    .into_response();
+            }
+        }
+    };
+
+    let method = req.method();
+    let path = req.uri().path();
+    let allowed = match *method {
+        Method::GET | Method::HEAD => verified.has_scope(TokenScope::Read),
+        Method::POST if path == "/api/requirements" || path == "/api/requirements/import" => {
+            verified.has_scope(TokenScope::IntakeWrite)
+        }
+        Method::PATCH if is_single_requirement_path(path) => {
+            verified.has_scope(TokenScope::IntakeWrite)
+        }
+        _ => false,
+    };
+
+    if !allowed {
+        return ApiError::Forbidden(format!(
+            "token `{}` lacks permission for `{method} {path}` (scoped tokens may only read or enqueue/update queued requirements)",
+            verified.id
+        ))
+        .into_response();
+    }
+
+    // Propagate verified token capabilities to handlers (e.g. rejecting `force_update_non_queued`).
+    req.extensions_mut().insert(verified);
+    next.run(req).await
+}
+
+fn is_single_requirement_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/requirements/") else {
+        return false;
+    };
+    !rest.is_empty() && !rest.contains('/')
 }
 
 async fn get_health(State(state): State<Arc<AppState>>) -> ApiResult<Json<HealthResponse>> {
@@ -294,6 +423,11 @@ async fn post_launch_stage(
         target_repo_ids: vec![repo_id],
         workflow_family: "feature-sdlc".into(),
         status: RequirementStatus::Active,
+        external_ref: None,
+        priority: RequirementPriority::Normal,
+        labels: vec![],
+        preferred_workflow_id: None,
+        external_metadata_json: None,
         created_at_ms: now_ms,
     };
     let run_record = Run {
@@ -304,6 +438,7 @@ async fn post_launch_stage(
         status: RunStatus::Queued,
         current_stage: stage_id.clone(),
         workspace: workspace.clone(),
+        workspace_materialized: true,
         pr_set: vec![],
         created_at_ms: now_ms,
         updated_at_ms: now_ms,
@@ -656,6 +791,19 @@ async fn post_resolve_gate(
                         }
                     }
                 }
+                // P1 #3: Preflight-validate `target_repo_ids`, `delivery_override`, and `plan_yaml`
+                // BEFORE resolving the gate so invalid enqueue edits leave the gate `Pending`!
+                if !state.demo_mode {
+                    let store = state
+                        .store
+                        .lock()
+                        .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+                    FactoryEngine::preflight_validate_human_stage_decision(
+                        &store,
+                        &run_id,
+                        &req.response,
+                    )?;
+                }
             }
             let run_lock = state.run_lock(&run_id)?;
             let _guard = run_lock.lock().await;
@@ -970,6 +1118,695 @@ async fn post_start_requirement(
         attempt_id: started.initial_attempt.id,
         bundle_hash: started.bundle_hash,
         workspace: started.run.workspace,
+    }))
+}
+
+// ---- RFC-006 Phase 1: Pure Queued Intake Backlog, Batch Import, Patch, Start & Feedback Promotion ----
+
+#[derive(Debug, Default, Deserialize)]
+struct ListRequirementsQuery {
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+}
+
+fn slugify_requirement_title(title: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= 32 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        "req".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn normalize_requirement_labels(labels: &[String]) -> ApiResult<Vec<String>> {
+    if labels.len() > 32 {
+        return Err(ApiError::BadRequest(
+            "requirements may specify at most 32 labels".into(),
+        ));
+    }
+    let mut out = Vec::with_capacity(labels.len());
+    for raw in labels {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > 64 || trimmed.chars().any(|c| c.is_control()) {
+            return Err(ApiError::BadRequest(
+                "each label must be 1..=64 non-control characters".into(),
+            ));
+        }
+        if !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn validate_external_ref(
+    raw: Option<ExternalRequirementRef>,
+) -> ApiResult<Option<ExternalRequirementRef>> {
+    let Some(mut er) = raw else {
+        return Ok(None);
+    };
+    er.source_plugin = er.source_plugin.trim().to_string();
+    validate_safe_id(&er.source_plugin, "external_ref.source_plugin")?;
+    er.external_id = er.external_id.trim().to_string();
+    if er.external_id.is_empty()
+        || er.external_id.len() > 200
+        || er.external_id.chars().any(|c| c.is_control())
+    {
+        return Err(ApiError::BadRequest(
+            "external_ref.external_id must be 1..=200 non-control characters".into(),
+        ));
+    }
+    er.external_key = er
+        .external_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(ref k) = er.external_key
+        && (k.len() > 120 || k.chars().any(|c| c.is_control()))
+    {
+        return Err(ApiError::BadRequest(
+            "external_ref.external_key must be <= 120 non-control characters".into(),
+        ));
+    }
+    er.external_url = er
+        .external_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(ref u) = er.external_url
+        && !crate::config_dir::is_valid_http_url(u)
+    {
+        return Err(ApiError::BadRequest(
+            "external_ref.external_url must be a valid http:// or https:// URL without credentials"
+                .into(),
+        ));
+    }
+    Ok(Some(er))
+}
+
+fn validate_external_metadata_json(raw: Option<String>) -> ApiResult<Option<String>> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 16_384 {
+        return Err(ApiError::BadRequest(
+            "external_metadata_json exceeds 16384 bytes".into(),
+        ));
+    }
+    let _: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
+        ApiError::BadRequest(format!("external_metadata_json must be valid JSON: {e}"))
+    })?;
+    Ok(Some(trimmed.to_string()))
+}
+
+fn build_queued_requirement_from_request(
+    store: &factory_store::FactoryStore,
+    req: CreateRequirementRequest,
+    now_ms: i64,
+) -> ApiResult<Requirement> {
+    let title = req.title.trim().to_string();
+    if title.is_empty() || title.len() > 300 {
+        return Err(ApiError::BadRequest(
+            "requirement title must be 1..=300 non-empty characters".into(),
+        ));
+    }
+    let description = req.description.trim().to_string();
+    if description.len() > 65_536 {
+        return Err(ApiError::BadRequest(
+            "requirement description exceeds 65536 bytes".into(),
+        ));
+    }
+    let proj_sel = req.project_id.trim();
+    let project = store
+        .list_projects()?
+        .into_iter()
+        .find(|p| p.id == proj_sel || p.slug == proj_sel)
+        .ok_or_else(|| ApiError::NotFound(format!("project `{proj_sel}`")))?;
+
+    let all_proj_repos: Vec<Repository> = store
+        .list_repositories()?
+        .into_iter()
+        .filter(|r| r.project_id == project.id)
+        .collect();
+    let mut target_repo_ids = Vec::with_capacity(req.target_repo_ids.len());
+    for sel in &req.target_repo_ids {
+        let found = all_proj_repos
+            .iter()
+            .find(|r| r.id == *sel || r.slug == *sel)
+            .ok_or_else(|| {
+                ApiError::BadRequest(format!(
+                    "repository `{sel}` not found in project `{}`",
+                    project.slug
+                ))
+            })?;
+        if !target_repo_ids.contains(&found.id) {
+            target_repo_ids.push(found.id.clone());
+        }
+    }
+
+    let labels = normalize_requirement_labels(&req.labels)?;
+    let external_ref = validate_external_ref(req.external_ref)?;
+    let external_metadata_json = validate_external_metadata_json(req.external_metadata_json)?;
+    let preferred_workflow_id = req
+        .preferred_workflow_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(ref wf_id) = preferred_workflow_id {
+        validate_safe_id(wf_id, "preferred_workflow_id")?;
+    }
+
+    let req_uuid = Uuid::new_v4().simple().to_string();
+    let req_id = format!("req-{req_uuid}");
+    let req_slug = format!("{}-{}", slugify_requirement_title(&title), &req_uuid[..8]);
+    let workflow_family = preferred_workflow_id
+        .as_deref()
+        .and_then(factory_engine::load_builtin_workflow_yaml)
+        .and_then(|y| factory_engine::parse_and_validate_workflow_v2(y).ok())
+        .map(|s| s.workflow_family)
+        .unwrap_or_else(|| "feature-sdlc".to_string());
+
+    Ok(Requirement {
+        id: req_id,
+        project_id: project.id,
+        slug: req_slug,
+        title,
+        description,
+        target_repo_ids,
+        workflow_family,
+        status: RequirementStatus::Queued,
+        external_ref,
+        priority: req.priority,
+        labels,
+        preferred_workflow_id,
+        external_metadata_json,
+        created_at_ms: now_ms,
+    })
+}
+
+async fn post_create_requirement(
+    State(state): State<Arc<AppState>>,
+    payload: Result<Json<CreateRequirementRequest>, JsonRejection>,
+) -> ApiResult<Json<CreateRequirementResponse>> {
+    let Json(req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    // P1 #1: Serialize deduplicating external_ref upserts against concurrent `start` / `patch`!
+    let existing_lock_id = if let Some(ref er) = req.external_ref {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let proj_sel = req.project_id.trim();
+        let proj_id = store
+            .list_projects()?
+            .into_iter()
+            .find(|p| p.id == proj_sel || p.slug == proj_sel)
+            .map(|p| p.id);
+        proj_id.and_then(|pid| {
+            store
+                .list_requirements()
+                .ok()?
+                .into_iter()
+                .find(|r| {
+                    r.project_id == pid
+                        && r.external_ref.as_ref().is_some_and(|e| {
+                            e.source_plugin == er.source_plugin.trim()
+                                && e.external_id == er.external_id.trim()
+                        })
+                })
+                .map(|r| r.id)
+        })
+    } else {
+        None
+    };
+    let _req_guard = if let Some(ref eid) = existing_lock_id {
+        Some(state.requirement_lock(eid)?.lock_owned().await)
+    } else {
+        None
+    };
+    let (requirement, deduped, updated) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let candidate = build_queued_requirement_from_request(&store, req, now_ms)?;
+        store.enqueue_or_upsert_requirement_atomic(&candidate, false)?
+    };
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: if deduped {
+            "requirement_upserted".into()
+        } else {
+            "requirement_queued".into()
+        },
+        ts_ms: now_ms,
+    });
+    Ok(Json(CreateRequirementResponse {
+        requirement,
+        deduped,
+        updated,
+    }))
+}
+
+async fn post_import_requirements(
+    State(state): State<Arc<AppState>>,
+    token: Option<Extension<VerifiedToken>>,
+    payload: Result<Json<ImportRequirementsRequest>, JsonRejection>,
+) -> ApiResult<Json<ImportRequirementsResponse>> {
+    let Json(req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+    // P0 #2: Scoped `intake:write` tokens are strictly restricted to Queued requirements and MUST
+    // NEVER force mutations to Active/Completed/Archived requirements!
+    if token.is_some() && req.force_update_non_queued {
+        return Err(ApiError::Forbidden(
+            "scoped bearer tokens cannot set `force_update_non_queued=true` (only Queued requirements may be modified)".into(),
+        ));
+    }
+    if req.items.len() > 500 {
+        return Err(ApiError::BadRequest(
+            "batch import accepts at most 500 items per request".into(),
+        ));
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    // P1 #1: Collect and acquire per-requirement locks in deterministic sorted order for any
+    // matching existing `external_ref` items so batch imports serialize cleanly against `start`/`patch`!
+    let matched_ids: Vec<String> = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let projects = store.list_projects()?;
+        let existing_reqs = store.list_requirements()?;
+        let mut ids = std::collections::BTreeSet::new();
+        for item in &req.items {
+            if let Some(ref er) = item.external_ref {
+                let proj_sel = item.project_id.trim();
+                if let Some(proj) = projects
+                    .iter()
+                    .find(|p| p.id == proj_sel || p.slug == proj_sel)
+                {
+                    for existing in &existing_reqs {
+                        if existing.project_id == proj.id
+                            && existing.external_ref.as_ref().is_some_and(|e| {
+                                e.source_plugin == er.source_plugin.trim()
+                                    && e.external_id == er.external_id.trim()
+                            })
+                        {
+                            ids.insert(existing.id.clone());
+                        }
+                    }
+                }
+            }
+        }
+        ids.into_iter().collect()
+    };
+    let mut _req_guards = Vec::with_capacity(matched_ids.len());
+    for id in &matched_ids {
+        _req_guards.push(state.requirement_lock(id)?.lock_owned().await);
+    }
+
+    let mut created = 0usize;
+    let mut updated = 0usize;
+    let mut skipped = 0usize;
+    let mut out_items = Vec::with_capacity(req.items.len());
+    {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        // Pre-validate every item BEFORE mutating so partial bad batches fail cleanly!
+        let mut candidates = Vec::with_capacity(req.items.len());
+        for item in req.items {
+            candidates.push(build_queued_requirement_from_request(&store, item, now_ms)?);
+        }
+        for candidate in candidates {
+            let (requirement, deduped, was_updated) = store
+                .enqueue_or_upsert_requirement_atomic(&candidate, req.force_update_non_queued)?;
+            if !deduped {
+                created += 1;
+            } else if was_updated {
+                updated += 1;
+            } else {
+                skipped += 1;
+            }
+            out_items.push(CreateRequirementResponse {
+                requirement,
+                deduped,
+                updated: was_updated,
+            });
+        }
+    }
+    if created > 0 || updated > 0 {
+        state.broadcast(DaemonSseEvent::StateUpdated {
+            reason: "requirements_imported".into(),
+            ts_ms: now_ms,
+        });
+    }
+    Ok(Json(ImportRequirementsResponse {
+        created,
+        updated,
+        skipped,
+        items: out_items,
+    }))
+}
+
+async fn get_requirements(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ListRequirementsQuery>,
+) -> ApiResult<Json<ListRequirementsResponse>> {
+    let status_filter: Option<RequirementStatus> = match query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => None,
+        Some(raw) => Some(
+            serde_json::from_str::<RequirementStatus>(&format!("\"{raw}\"")).map_err(|_| {
+                ApiError::BadRequest(format!(
+                    "unknown requirement status `{raw}` (expected queued, active, waiting_for_human, completed, archived)"
+                ))
+            })?,
+        ),
+    };
+    let label_filter = query
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let source_filter = query
+        .source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let requirements = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let project_id_filter: Option<String> = match query
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => None,
+            Some(sel) => Some(
+                store
+                    .list_projects()?
+                    .into_iter()
+                    .find(|p| p.id == sel || p.slug == sel)
+                    .map(|p| p.id)
+                    .unwrap_or_else(|| sel.to_string()),
+            ),
+        };
+        store
+            .list_requirements()?
+            .into_iter()
+            .filter(|r| {
+                if let Some(ref pid) = project_id_filter
+                    && r.project_id != *pid
+                {
+                    return false;
+                }
+                if let Some(st) = status_filter
+                    && r.status != st
+                {
+                    return false;
+                }
+                if let Some(lbl) = label_filter
+                    && !r.labels.iter().any(|l| l == lbl)
+                {
+                    return false;
+                }
+                if let Some(src) = source_filter
+                    && r.external_ref.as_ref().map(|e| e.source_plugin.as_str()) != Some(src)
+                {
+                    return false;
+                }
+                true
+            })
+            .collect()
+    };
+    Ok(Json(ListRequirementsResponse { requirements }))
+}
+
+async fn patch_requirement(
+    State(state): State<Arc<AppState>>,
+    Path(requirement_id): Path<String>,
+    payload: Result<Json<PatchRequirementRequest>, JsonRejection>,
+) -> ApiResult<Json<Requirement>> {
+    validate_safe_id(&requirement_id, "requirement_id")?;
+    let req_lock = state.requirement_lock(&requirement_id)?;
+    let _req_guard = req_lock.lock().await;
+    let Json(mut patch) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+    if let Some(ref title) = patch.title
+        && (title.trim().is_empty() || title.trim().len() > 300)
+    {
+        return Err(ApiError::BadRequest(
+            "requirement title must be 1..=300 non-empty characters".into(),
+        ));
+    }
+    if let Some(ref desc) = patch.description
+        && desc.trim().len() > 65_536
+    {
+        return Err(ApiError::BadRequest(
+            "requirement description exceeds 65536 bytes".into(),
+        ));
+    }
+    if let Some(ref labels) = patch.labels {
+        patch.labels = Some(normalize_requirement_labels(labels)?);
+    }
+    if let Some(Some(ref wf_id)) = patch.preferred_workflow_id {
+        let trimmed = wf_id.trim();
+        if !trimmed.is_empty() {
+            validate_safe_id(trimmed, "preferred_workflow_id")?;
+        }
+    }
+
+    let updated = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let existing = store
+            .get_requirement(&requirement_id)?
+            .ok_or_else(|| ApiError::NotFound(format!("requirement `{requirement_id}`")))?;
+        if let Some(ref raw_repos) = patch.target_repo_ids {
+            let proj_repos: Vec<Repository> = store
+                .list_repositories()?
+                .into_iter()
+                .filter(|r| r.project_id == existing.project_id)
+                .collect();
+            let mut resolved = Vec::with_capacity(raw_repos.len());
+            for sel in raw_repos {
+                let found = proj_repos
+                    .iter()
+                    .find(|r| r.id == *sel || r.slug == *sel)
+                    .ok_or_else(|| {
+                        ApiError::BadRequest(format!(
+                            "repository `{sel}` not found in project `{}`",
+                            existing.project_id
+                        ))
+                    })?;
+                if !resolved.contains(&found.id) {
+                    resolved.push(found.id.clone());
+                }
+            }
+            patch.target_repo_ids = Some(resolved);
+        }
+        store.patch_queued_requirement(&requirement_id, &patch)?
+    };
+
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "requirement_updated".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    Ok(Json(updated))
+}
+
+async fn post_start_queued_requirement(
+    State(state): State<Arc<AppState>>,
+    Path(requirement_id): Path<String>,
+    body: axum::body::Bytes,
+) -> ApiResult<Json<StartRequirementResponse>> {
+    validate_safe_id(&requirement_id, "requirement_id")?;
+    if state.demo_mode {
+        return Err(ApiError::BadRequest(
+            "Starting live requirements is disabled in --demo mode.".into(),
+        ));
+    }
+    // P1 #4: Serialize `start` against concurrent `start` and `patch` on the same Requirement!
+    let req_lock = state.requirement_lock(&requirement_id)?;
+    let _req_guard = req_lock.lock().await;
+
+    let req: StartQueuedRequirementRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        StartQueuedRequirementRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| ApiError::BadRequest(format!("invalid JSON body: {e}")))?
+    };
+
+    // P1 #1 & P1 #8: Resolve workflow strictly against the active catalog from a single observed
+    // `preferred_workflow_id` snapshot and pass that exact observed preference into the engine
+    // so any concurrent preference mutation is rejected cleanly before start!
+    let (resolved_workflow_yaml, expected_pref_for_engine) = if req.workflow_yaml.is_some() {
+        (req.workflow_yaml.clone(), None)
+    } else if let Some(ref wf_id) = req.workflow_id {
+        let trimmed = wf_id.trim();
+        if trimmed.is_empty() {
+            return Err(ApiError::BadRequest("workflow_id must not be empty".into()));
+        }
+        let yaml = state
+            .resolve_workflow_yaml_by_id(trimmed)
+            .ok_or_else(|| ApiError::BadRequest(format!("unknown workflow `{trimmed}`")))?;
+        (Some(yaml), None)
+    } else {
+        let pref = {
+            let store = state
+                .store
+                .lock()
+                .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+            store
+                .get_requirement(&requirement_id)?
+                .and_then(|r| r.preferred_workflow_id)
+        };
+        if let Some(ref wf_id) = pref {
+            let trimmed = wf_id.trim();
+            let yaml = state.resolve_workflow_yaml_by_id(trimmed).ok_or_else(|| {
+                ApiError::BadRequest(format!(
+                    "preferred workflow `{trimmed}` on requirement `{requirement_id}` is not available in the active workflow catalog"
+                ))
+            })?;
+            (Some(yaml), Some(pref))
+        } else {
+            (
+                state.resolve_workflow_yaml_by_id("feature-sdlc-v2"),
+                Some(None),
+            )
+        }
+    };
+
+    let started = state
+        .engine
+        .start_queued_requirement_checked(
+            &state.store,
+            &requirement_id,
+            &req,
+            resolved_workflow_yaml,
+            expected_pref_for_engine,
+        )
+        .await?;
+
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "requirement_started".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+
+    Ok(Json(StartRequirementResponse {
+        requirement_id: started.requirement.id,
+        run_id: started.run.id,
+        attempt_id: started.initial_attempt.id,
+        bundle_hash: started.bundle_hash,
+        workspace: started.run.workspace,
+    }))
+}
+
+async fn post_promote_feedback(
+    State(state): State<Arc<AppState>>,
+    Path(feedback_id): Path<String>,
+    body: axum::body::Bytes,
+) -> ApiResult<Json<PromoteFeedbackResponse>> {
+    validate_safe_id(&feedback_id, "feedback_id")?;
+    let req: PromoteFeedbackRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        PromoteFeedbackRequest {
+            project_id: None,
+            target_repo_ids: vec![],
+            priority: RequirementPriority::Normal,
+            labels: vec![],
+            preferred_workflow_id: None,
+        }
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| ApiError::BadRequest(format!("invalid JSON body: {e}")))?
+    };
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let (feedback, requirement, deduped) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let fb = store
+            .list_feedback()?
+            .into_iter()
+            .find(|f| f.id == feedback_id)
+            .ok_or_else(|| ApiError::NotFound(format!("feedback_item `{feedback_id}`")))?;
+        let project_sel = req.project_id.or(fb.project_id.clone()).ok_or_else(|| {
+            ApiError::BadRequest(
+                "project_id is required to promote a feedback item that has no associated project"
+                    .into(),
+            )
+        })?;
+        let mut labels = req.labels;
+        labels.push("feedback".into());
+        let create_req = CreateRequirementRequest {
+            project_id: project_sel,
+            title: fb.title.clone(),
+            description: if fb.notes.trim().is_empty() {
+                format!("Promoted from feedback `{}` (route `{}`).", fb.id, fb.route)
+            } else {
+                fb.notes.clone()
+            },
+            target_repo_ids: req.target_repo_ids,
+            priority: req.priority,
+            labels,
+            preferred_workflow_id: req.preferred_workflow_id,
+            external_ref: Some(ExternalRequirementRef {
+                source_plugin: "feedback".into(),
+                external_id: fb.id.clone(),
+                external_key: Some(fb.id.clone()),
+                external_url: None,
+            }),
+            external_metadata_json: None,
+        };
+        let candidate = build_queued_requirement_from_request(&store, create_req, now_ms)?;
+        store.promote_feedback_to_requirement_atomic(&feedback_id, &candidate)?
+    };
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "feedback_promoted".into(),
+        ts_ms: now_ms,
+    });
+    Ok(Json(PromoteFeedbackResponse {
+        ok: true,
+        feedback,
+        requirement,
+        deduped,
     }))
 }
 

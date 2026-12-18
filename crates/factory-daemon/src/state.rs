@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use factory_domain::*;
@@ -13,6 +14,7 @@ use factory_memory::{
 use factory_mux::MultiplexerAdapter;
 use factory_plugins::{JsonRpcStdioPrPlugin, PrSensorPlugin};
 use factory_store::FactoryStore;
+use factory_store::auth::AuthStore;
 use factory_transport::NodeTransport;
 use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock, broadcast, watch};
 use uuid::Uuid;
@@ -112,11 +114,18 @@ pub struct AppState {
     config_dir: Mutex<Option<PathBuf>>,
     /// Workflows loaded strictly from `<config_dir>/workflows/*.yaml` when `config_dir` is set.
     loaded_workflows: Mutex<Option<Vec<(WorkflowSpecV2, String)>>>,
+    /// Separate local-only bearer token store (`~/.aifragments-factory/auth.db`, mode `0600`),
+    /// never persisted inside `state.db` (RFC-006 §2.3).
+    pub auth_store: Mutex<Option<AuthStore>>,
+    /// When true (always enabled by real TCP servers in `cli::run_foreground`), requests lacking
+    /// `ConnectInfo<SocketAddr>` fail closed with 401 instead of assuming loopback.
+    pub require_peer_connect_info: AtomicBool,
     /// Serializes Persona CRUD mutations across SQLite and `<config_dir>/personas/*.yaml` write-through.
     pub persona_crud_lock: Mutex<()>,
     inbox_seqs: Mutex<BTreeMap<String, u64>>,
     attempt_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     run_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
+    requirement_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     proposal_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     memory_target_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     pub memory_sync_lock: Arc<AsyncRwLock<()>>,
@@ -182,10 +191,13 @@ impl AppState {
             live_data_root: Mutex::new(None),
             config_dir: Mutex::new(None),
             loaded_workflows: Mutex::new(None),
+            auth_store: Mutex::new(None),
+            require_peer_connect_info: AtomicBool::new(false),
             persona_crud_lock: Mutex::new(()),
             inbox_seqs: Mutex::new(BTreeMap::new()),
             attempt_locks: Mutex::new(BTreeMap::new()),
             run_locks: Mutex::new(BTreeMap::new()),
+            requirement_locks: Mutex::new(BTreeMap::new()),
             proposal_locks: Mutex::new(BTreeMap::new()),
             memory_target_locks: Mutex::new(BTreeMap::new()),
             memory_sync_lock: Arc::new(AsyncRwLock::new(())),
@@ -1216,6 +1228,43 @@ impl AppState {
 
     pub fn active_config_dir(&self) -> Option<PathBuf> {
         self.config_dir.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn set_auth_store(&self, auth: AuthStore) {
+        if let Ok(mut guard) = self.auth_store.lock() {
+            *guard = Some(auth);
+        }
+    }
+
+    pub fn set_require_peer_connect_info(&self, required: bool) {
+        self.require_peer_connect_info
+            .store(required, Ordering::SeqCst);
+    }
+
+    pub fn requirement_lock(&self, requirement_id: &str) -> ApiResult<Arc<AsyncMutex<()>>> {
+        let mut locks = self
+            .requirement_locks
+            .lock()
+            .map_err(|_| ApiError::Internal("requirement_locks mutex poisoned".into()))?;
+        Ok(locks
+            .entry(requirement_id.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone())
+    }
+
+    /// Resolve a workflow's raw YAML by ID from the active config directory (if initialized)
+    /// or from compiled-in built-ins (in legacy/demo mode).
+    pub fn resolve_workflow_yaml_by_id(&self, id: &str) -> Option<String> {
+        let trimmed = id.trim();
+        if let Ok(guard) = self.loaded_workflows.lock()
+            && let Some(ref loaded) = *guard
+        {
+            return loaded
+                .iter()
+                .find(|(spec, _)| spec.id == trimmed)
+                .map(|(_, yaml)| yaml.clone());
+        }
+        factory_engine::load_builtin_workflow_yaml(trimmed).map(ToOwned::to_owned)
     }
 
     /// Active workflow catalog served by `GET /api/workflows`.

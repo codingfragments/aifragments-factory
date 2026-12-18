@@ -602,6 +602,7 @@ dependencies = [
  "serde_yaml",
  "thiserror 2.0.21",
  "tokio",
+ "tower",
  "uuid",
 ]
 
@@ -727,7 +728,9 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2",
  "thiserror 2.0.21",
+ "uuid",
 ]
 
 [[package]]

@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod demo;
 pub mod error;
 pub mod v2;
@@ -59,6 +60,11 @@ const MIGRATIONS: &[MigrationSpec] = &[
         version: 4,
         sql: include_str!("../migrations/0004_workflow_v2_plans_memory.sql"),
         requires_fk_rebuild: true,
+    },
+    MigrationSpec {
+        version: 5,
+        sql: include_str!("../migrations/0005_intake_backlog_lazy_workspace.sql"),
+        requires_fk_rebuild: false,
     },
 ];
 
@@ -681,9 +687,24 @@ impl FactoryStore {
     pub fn upsert_requirement(&self, req: &Requirement) -> StoreResult<()> {
         let repos_json = serde_json::to_string(&req.target_repo_ids)?;
         let status = encode_enum(&req.status)?;
+        let priority = encode_enum(&req.priority)?;
+        let labels_json = serde_json::to_string(&req.labels)?;
+        let (source_plugin, external_id, external_key, external_url) = match &req.external_ref {
+            Some(er) => (
+                Some(er.source_plugin.as_str()),
+                Some(er.external_id.as_str()),
+                er.external_key.as_deref(),
+                er.external_url.as_deref(),
+            ),
+            None => (None, None, None, None),
+        };
         self.conn.execute(
-            "INSERT INTO requirements (id, project_id, slug, title, description, target_repos_json, workflow_family, status, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO requirements (
+                id, project_id, slug, title, description, target_repos_json, workflow_family,
+                status, source_plugin, external_id, external_key, external_url,
+                priority, labels_json, preferred_workflow_id, external_metadata_json, created_at_ms
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(id) DO UPDATE SET
                project_id = excluded.project_id,
                slug = excluded.slug,
@@ -691,7 +712,15 @@ impl FactoryStore {
                description = excluded.description,
                target_repos_json = excluded.target_repos_json,
                workflow_family = excluded.workflow_family,
-               status = excluded.status",
+               status = excluded.status,
+               source_plugin = excluded.source_plugin,
+               external_id = excluded.external_id,
+               external_key = excluded.external_key,
+               external_url = excluded.external_url,
+               priority = excluded.priority,
+               labels_json = excluded.labels_json,
+               preferred_workflow_id = excluded.preferred_workflow_id,
+               external_metadata_json = excluded.external_metadata_json",
             params![
                 req.id,
                 req.project_id,
@@ -701,36 +730,248 @@ impl FactoryStore {
                 repos_json,
                 req.workflow_family,
                 status,
+                source_plugin,
+                external_id,
+                external_key,
+                external_url,
+                priority,
+                labels_json,
+                req.preferred_workflow_id,
+                req.external_metadata_json,
                 req.created_at_ms,
             ],
         )?;
         Ok(())
     }
 
+    fn decode_requirement_row(row: &rusqlite::Row<'_>) -> StoreResult<Requirement> {
+        let repos_s: String = row.get(5)?;
+        let workflow_family: String = row.get(6)?;
+        let status_s: String = row.get(7)?;
+        let source_plugin: Option<String> = row.get(8)?;
+        let external_id: Option<String> = row.get(9)?;
+        let external_key: Option<String> = row.get(10)?;
+        let external_url: Option<String> = row.get(11)?;
+        let priority_s: String = row.get(12)?;
+        let labels_s: String = row.get(13)?;
+        let preferred_workflow_id: Option<String> = row.get(14)?;
+        let external_metadata_json: Option<String> = row.get(15)?;
+        let external_ref = match (source_plugin, external_id) {
+            (Some(sp), Some(eid)) => Some(ExternalRequirementRef {
+                source_plugin: sp,
+                external_id: eid,
+                external_key,
+                external_url,
+            }),
+            _ => None,
+        };
+        Ok(Requirement {
+            id: row.get(0)?,
+            project_id: row.get(1)?,
+            slug: row.get(2)?,
+            title: row.get(3)?,
+            description: row.get(4)?,
+            target_repo_ids: serde_json::from_str(&repos_s)?,
+            workflow_family,
+            status: decode_enum("requirements.status", &status_s)?,
+            external_ref,
+            priority: decode_enum("requirements.priority", &priority_s)?,
+            labels: serde_json::from_str(&labels_s)?,
+            preferred_workflow_id,
+            external_metadata_json,
+            created_at_ms: row.get(16)?,
+        })
+    }
+
+    pub fn get_requirement(&self, id: &str) -> StoreResult<Option<Requirement>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, project_id, slug, title, description, target_repos_json, workflow_family,
+                    status, source_plugin, external_id, external_key, external_url,
+                    priority, labels_json, preferred_workflow_id, external_metadata_json, created_at_ms
+             FROM requirements WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query(params![id])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(Self::decode_requirement_row(row)?))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn list_requirements(&self) -> StoreResult<Vec<Requirement>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, project_id, slug, title, description, target_repos_json, workflow_family, status, created_at_ms
+            "SELECT id, project_id, slug, title, description, target_repos_json, workflow_family,
+                    status, source_plugin, external_id, external_key, external_url,
+                    priority, labels_json, preferred_workflow_id, external_metadata_json, created_at_ms
              FROM requirements ORDER BY created_at_ms DESC, id ASC",
         )?;
         let mut rows = stmt.query([])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
-            let repos_s: String = row.get(5)?;
-            let workflow_family: String = row.get(6)?;
-            let status_s: String = row.get(7)?;
-            out.push(Requirement {
-                id: row.get(0)?,
-                project_id: row.get(1)?,
-                slug: row.get(2)?,
-                title: row.get(3)?,
-                description: row.get(4)?,
-                target_repo_ids: serde_json::from_str(&repos_s)?,
-                workflow_family,
-                status: decode_enum("requirements.status", &status_s)?,
-                created_at_ms: row.get(8)?,
-            });
+            out.push(Self::decode_requirement_row(row)?);
         }
         Ok(out)
+    }
+
+    /// Atomically enqueue a `Queued` Requirement or idempotently deduplicate/upsert by
+    /// `(project_id, source_plugin, external_id)` inside a single `IMMEDIATE` transaction (RFC-006 §2.2).
+    /// Returns `(requirement, deduped, updated)`.
+    pub fn enqueue_or_upsert_requirement_atomic(
+        &self,
+        incoming: &Requirement,
+        force_update_non_queued: bool,
+    ) -> StoreResult<(Requirement, bool, bool)> {
+        self.with_write_tx(|tx| {
+            if let Some(ref er) = incoming.external_ref {
+                let existing_id: Option<String> = tx
+                    .query_row(
+                        "SELECT id FROM requirements
+                         WHERE project_id = ?1 AND source_plugin = ?2 AND external_id = ?3",
+                        params![incoming.project_id, er.source_plugin, er.external_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(eid) = existing_id {
+                    let mut existing =
+                        self.get_requirement(&eid)?
+                            .ok_or_else(|| StoreError::NotFound {
+                                entity: "requirement",
+                                id: eid.clone(),
+                            })?;
+                    if existing.status != RequirementStatus::Queued && !force_update_non_queued {
+                        return Ok((existing, true, false));
+                    }
+                    let mut changed = false;
+                    if existing.title != incoming.title {
+                        existing.title = incoming.title.clone();
+                        changed = true;
+                    }
+                    if existing.description != incoming.description {
+                        existing.description = incoming.description.clone();
+                        changed = true;
+                    }
+                    if !incoming.target_repo_ids.is_empty()
+                        && existing.target_repo_ids != incoming.target_repo_ids
+                    {
+                        existing.target_repo_ids = incoming.target_repo_ids.clone();
+                        changed = true;
+                    }
+                    if existing.priority != incoming.priority {
+                        existing.priority = incoming.priority;
+                        changed = true;
+                    }
+                    if existing.labels != incoming.labels {
+                        existing.labels = incoming.labels.clone();
+                        changed = true;
+                    }
+                    if incoming.preferred_workflow_id.is_some()
+                        && existing.preferred_workflow_id != incoming.preferred_workflow_id
+                    {
+                        existing.preferred_workflow_id = incoming.preferred_workflow_id.clone();
+                        changed = true;
+                    }
+                    if existing.external_ref != incoming.external_ref {
+                        existing.external_ref = incoming.external_ref.clone();
+                        changed = true;
+                    }
+                    if incoming.external_metadata_json.is_some()
+                        && existing.external_metadata_json != incoming.external_metadata_json
+                    {
+                        existing.external_metadata_json = incoming.external_metadata_json.clone();
+                        changed = true;
+                    }
+                    if changed {
+                        self.upsert_requirement(&existing)?;
+                    }
+                    return Ok((existing, true, changed));
+                }
+            }
+
+            self.upsert_requirement(incoming)?;
+            Ok((incoming.clone(), false, false))
+        })
+    }
+
+    /// Atomically patch a `Queued` Requirement's fields or archive it (`Queued -> Archived`).
+    /// Refuses edits once a Requirement is no longer `Queued` (RFC-006 §2.3).
+    pub fn patch_queued_requirement(
+        &self,
+        id: &str,
+        patch: &PatchRequirementRequest,
+    ) -> StoreResult<Requirement> {
+        self.with_write_tx(|_tx| {
+            let mut req = self.get_requirement(id)?.ok_or_else(|| StoreError::NotFound {
+                entity: "requirement",
+                id: id.to_string(),
+            })?;
+            if req.status != RequirementStatus::Queued {
+                return Err(StoreError::TransitionConflict(format!(
+                    "requirement `{id}` cannot be edited in status `{:?}` (only `queued` requirements may be patched)",
+                    req.status
+                )));
+            }
+            if let Some(ref title) = patch.title {
+                let t = title.trim();
+                if t.is_empty() {
+                    return Err(StoreError::CorruptRecord(
+                        "requirement title must not be empty".into(),
+                    ));
+                }
+                req.title = t.to_string();
+            }
+            if let Some(ref desc) = patch.description {
+                req.description = desc.trim().to_string();
+            }
+            if let Some(ref repos) = patch.target_repo_ids {
+                req.target_repo_ids = repos.clone();
+            }
+            if let Some(priority) = patch.priority {
+                req.priority = priority;
+            }
+            if let Some(ref labels) = patch.labels {
+                req.labels = labels.clone();
+            }
+            if let Some(ref pref) = patch.preferred_workflow_id {
+                req.preferred_workflow_id = pref
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+            }
+            if patch.archive == Some(true) {
+                req.status = RequirementStatus::Archived;
+            }
+            self.upsert_requirement(&req)?;
+            Ok(req)
+        })
+    }
+
+    /// Atomically mark a local `FeedbackItem` as `Promoted` and idempotently enqueue a `Queued`
+    /// Requirement referencing `source_plugin = "feedback"`, `external_id = feedback_id` (RFC-006 §2.3).
+    pub fn promote_feedback_to_requirement_atomic(
+        &self,
+        feedback_id: &str,
+        incoming_req: &Requirement,
+    ) -> StoreResult<(FeedbackItem, Requirement, bool)> {
+        self.with_write_tx(|tx| {
+            let mut fb = self
+                .list_feedback()?
+                .into_iter()
+                .find(|f| f.id == feedback_id)
+                .ok_or_else(|| StoreError::NotFound {
+                    entity: "feedback_item",
+                    id: feedback_id.to_string(),
+                })?;
+            let (req, deduped, _updated) =
+                self.enqueue_or_upsert_requirement_atomic(incoming_req, false)?;
+            let promoted_s = encode_enum(&FeedbackStatus::Promoted)?;
+            tx.execute(
+                "UPDATE feedback_items SET status = ?1 WHERE id = ?2",
+                params![promoted_s, feedback_id],
+            )?;
+            fb.status = FeedbackStatus::Promoted;
+            Ok((fb, req, deduped))
+        })
     }
 
     pub fn upsert_run(&self, run: &Run) -> StoreResult<()> {
@@ -739,14 +980,18 @@ impl FactoryStore {
         let workspace_json = serde_json::to_string(&run.workspace)?;
         let pr_set_json = serde_json::to_string(&run.pr_set)?;
         self.conn.execute(
-            "INSERT INTO runs (id, requirement_id, workflow_id, workflow_yaml, status, current_stage, workspace_json, pr_set_json, created_at_ms, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "INSERT INTO runs (
+                id, requirement_id, workflow_id, workflow_yaml, status, current_stage,
+                workspace_json, workspace_materialized, pr_set_json, created_at_ms, updated_at_ms
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(id) DO UPDATE SET
                workflow_id = excluded.workflow_id,
                workflow_yaml = excluded.workflow_yaml,
                status = excluded.status,
                current_stage = excluded.current_stage,
                workspace_json = excluded.workspace_json,
+               workspace_materialized = excluded.workspace_materialized,
                pr_set_json = excluded.pr_set_json,
                updated_at_ms = excluded.updated_at_ms",
             params![
@@ -757,11 +1002,59 @@ impl FactoryStore {
                 status,
                 run.current_stage,
                 workspace_json,
+                i64::from(run.workspace_materialized),
                 pr_set_json,
                 run.created_at_ms,
                 run.updated_at_ms,
             ],
         )?;
+        Ok(())
+    }
+
+    /// Atomically update a Run's workspace descriptor, `workspace_materialized` flag, and optional
+    /// updated `workflow_yaml` (used when editing `enqueue` or materializing outer worktrees).
+    pub fn update_run_workspace_state(
+        &self,
+        run_id: &str,
+        workspace: &RequirementWorkspace,
+        workspace_materialized: bool,
+        workflow_yaml: Option<&str>,
+        updated_at_ms: i64,
+    ) -> StoreResult<()> {
+        workspace.validate()?;
+        let workspace_json = serde_json::to_string(workspace)?;
+        let affected = if let Some(wf_yaml) = workflow_yaml {
+            self.conn.execute(
+                "UPDATE runs
+                 SET workspace_json = ?1, workspace_materialized = ?2, workflow_yaml = ?3, updated_at_ms = ?4
+                 WHERE id = ?5",
+                params![
+                    workspace_json,
+                    i64::from(workspace_materialized),
+                    wf_yaml,
+                    updated_at_ms,
+                    run_id
+                ],
+            )?
+        } else {
+            self.conn.execute(
+                "UPDATE runs
+                 SET workspace_json = ?1, workspace_materialized = ?2, updated_at_ms = ?3
+                 WHERE id = ?4",
+                params![
+                    workspace_json,
+                    i64::from(workspace_materialized),
+                    updated_at_ms,
+                    run_id
+                ],
+            )?
+        };
+        if affected == 0 {
+            return Err(StoreError::NotFound {
+                entity: "run",
+                id: run_id.to_string(),
+            });
+        }
         Ok(())
     }
 
@@ -795,7 +1088,8 @@ impl FactoryStore {
 
     pub fn list_runs(&self) -> StoreResult<Vec<Run>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, requirement_id, workflow_id, workflow_yaml, status, current_stage, workspace_json, pr_set_json, created_at_ms, updated_at_ms
+            "SELECT id, requirement_id, workflow_id, workflow_yaml, status, current_stage,
+                    workspace_json, workspace_materialized, pr_set_json, created_at_ms, updated_at_ms
              FROM runs ORDER BY updated_at_ms DESC, id ASC",
         )?;
         let mut rows = stmt.query([])?;
@@ -803,7 +1097,8 @@ impl FactoryStore {
         while let Some(row) = rows.next()? {
             let status_s: String = row.get(4)?;
             let workspace_s: String = row.get(6)?;
-            let pr_set_s: String = row.get(7)?;
+            let materialized_i: i64 = row.get(7)?;
+            let pr_set_s: String = row.get(8)?;
             out.push(Run {
                 id: row.get(0)?,
                 requirement_id: row.get(1)?,
@@ -812,9 +1107,10 @@ impl FactoryStore {
                 status: decode_enum("runs.status", &status_s)?,
                 current_stage: row.get(5)?,
                 workspace: serde_json::from_str(&workspace_s)?,
+                workspace_materialized: materialized_i != 0,
                 pr_set: serde_json::from_str(&pr_set_s)?,
-                created_at_ms: row.get(8)?,
-                updated_at_ms: row.get(9)?,
+                created_at_ms: row.get(9)?,
+                updated_at_ms: row.get(10)?,
             });
         }
         Ok(out)
@@ -3783,6 +4079,7 @@ mod tests {
                 repos: vec![],
                 active_cwd: "/work/a".into(),
             },
+            workspace_materialized: true,
             pr_set: vec![],
             created_at_ms: 1,
             updated_at_ms: 1,

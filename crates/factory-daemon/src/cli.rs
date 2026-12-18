@@ -504,6 +504,96 @@ pub fn resolve_pr_plugin_from_args(
     ))))
 }
 
+/// Reject any configuration where `state.db` and `auth.db` resolve to the same filesystem path
+/// (preserving strict credential/snapshot separation — RFC-006 §2.3, P1 #7).
+pub fn ensure_distinct_state_and_auth_paths(state_db: &Path, auth_db: &Path) -> Result<(), String> {
+    fn normalize(p: &Path) -> Result<PathBuf, String> {
+        use std::path::Component;
+        if let Ok(canon) = std::fs::canonicalize(p) {
+            return Ok(canon);
+        }
+        // Reject unresolved paths containing `..` BEFORE any manipulation so neither missing
+        // directories nor symlinked ancestors preceding `..` can alter resolution semantics.
+        if p.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(format!(
+                "unresolved database path `{}` must not contain `..` components",
+                p.display()
+            ));
+        }
+        let abs = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(p))
+                .unwrap_or_else(|_| p.to_path_buf())
+        };
+        let cleaned: PathBuf = abs
+            .components()
+            .filter(|c| !matches!(c, Component::CurDir))
+            .collect();
+        if let Ok(canon) = std::fs::canonicalize(&cleaned) {
+            return Ok(canon);
+        }
+        // Walk up to the deepest existing ancestor to canonicalize symlinks (e.g. `/var` -> `/private/var`),
+        // rejecting any unresolved dangling symlink encountered along the path.
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        let mut cur = cleaned.as_path();
+        while !cur.exists() {
+            if let Ok(meta) = std::fs::symlink_metadata(cur)
+                && meta.file_type().is_symlink()
+            {
+                return Err(format!(
+                    "database path `{}` traverses an unresolved dangling symlink at `{}`",
+                    p.display(),
+                    cur.display()
+                ));
+            }
+            let Some(name) = cur.file_name() else {
+                break;
+            };
+            tail.push(name.to_os_string());
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            cur = parent;
+        }
+        let mut base = std::fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+        for seg in tail.into_iter().rev() {
+            base.push(seg);
+        }
+        Ok(base)
+    }
+    let norm_state = normalize(state_db)?;
+    let norm_auth = normalize(auth_db)?;
+    if norm_state == norm_auth
+        || norm_state
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&norm_auth.to_string_lossy())
+    {
+        return Err(format!(
+            "state database path `{}` must not alias auth database path `{}` (auth.db must remain isolated from state.db snapshots)",
+            state_db.display(),
+            auth_db.display()
+        ));
+    }
+    // P1 #4: Detect Unix hard-link aliases pointing to the exact same (dev, ino) file!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(m1), Ok(m2)) = (std::fs::metadata(state_db), std::fs::metadata(auth_db))
+            && m1.dev() == m2.dev()
+            && m1.ino() == m2.ino()
+        {
+            return Err(format!(
+                "state database `{}` and auth database `{}` refer to the same underlying file inode (hard-link alias forbidden)",
+                state_db.display(),
+                auth_db.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub async fn run_foreground(args: RunArgs) -> Result<(), Box<dyn std::error::Error>> {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
@@ -575,6 +665,7 @@ pub async fn run_foreground(args: RunArgs) -> Result<(), Box<dyn std::error::Err
         WebAssetsConfig::embedded_default()
     };
 
+    let auth_db_path = data_root.join(factory_store::auth::AUTH_DB_FILENAME);
     let store = if args.demo {
         let s = FactoryStore::open_in_memory()?;
         demo::seed_demo(&s)?;
@@ -589,6 +680,8 @@ pub async fn run_foreground(args: RunArgs) -> Result<(), Box<dyn std::error::Err
         } else {
             data_root.join("state.db")
         };
+        ensure_distinct_state_and_auth_paths(&db_path, &auth_db_path)
+            .map_err(std::io::Error::other)?;
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -615,8 +708,11 @@ pub async fn run_foreground(args: RunArgs) -> Result<(), Box<dyn std::error::Err
             args.demo,
         )
     };
+    state.set_require_peer_connect_info(true);
     if !args.demo {
         state.set_live_data_root(data_root.clone());
+        let auth_store = factory_store::auth::AuthStore::open(&auth_db_path)?;
+        state.set_auth_store(auth_store);
     }
     if !args.demo && initialized_manifest.is_some() {
         state
@@ -662,7 +758,11 @@ pub async fn run_foreground(args: RunArgs) -> Result<(), Box<dyn std::error::Err
 
     let mut drain_deadline_rx = state.subscribe_shutdown();
     let shutdown_state = state.clone();
-    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+    let server = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
         wait_for_shutdown_signal().await;
         shutdown_state.trigger_shutdown();
     });
