@@ -2,11 +2,12 @@ pub mod demo;
 pub mod error;
 pub mod v2;
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use factory_domain::*;
 use rusqlite::{
-    Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
 
 pub use error::{StoreError, StoreResult};
@@ -78,6 +79,78 @@ pub struct FactoryStore {
 }
 
 impl FactoryStore {
+    /// Highest schema migration version compiled into this binary.
+    pub fn latest_schema_version() -> i64 {
+        MIGRATIONS.last().map(|m| m.version).unwrap_or(0)
+    }
+
+    /// Highest schema migration version currently applied to this open store.
+    pub fn applied_schema_version(&self) -> StoreResult<i64> {
+        let ver: Option<i64> = self
+            .conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .flatten();
+        Ok(ver.unwrap_or(0))
+    }
+
+    /// Inspect an on-disk SQLite store's applied schema version strictly read-only without
+    /// creating the file or running migrations (`Ok(None)` if the database file does not exist).
+    pub fn inspect_schema_version_readonly(path: &Path) -> StoreResult<Option<i64>> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let table_exists: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+            [],
+            |row| row.get(0),
+        )?;
+        if table_exists == 0 {
+            return Ok(Some(0));
+        }
+        let ver: Option<i64> = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .flatten();
+        Ok(Some(ver.unwrap_or(0)))
+    }
+
+    /// Read existing personas from an on-disk SQLite store strictly read-only without creating
+    /// the database or running migrations (`Ok(vec![])` if the file or `personas` table is absent).
+    pub fn list_personas_readonly(path: &Path) -> StoreResult<Vec<ResolvedPersona>> {
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let table_exists: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'personas'",
+            [],
+            |row| row.get(0),
+        )?;
+        if table_exists == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare("SELECT persona_json FROM personas ORDER BY id ASC")?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let raw: String = row.get(0)?;
+            out.push(serde_json::from_str(&raw)?);
+        }
+        Ok(out)
+    }
+
     /// Open or create a persistent SQLite database in WAL mode with foreign keys enabled.
     pub fn open(path: impl AsRef<Path>) -> StoreResult<Self> {
         let conn = Connection::open(path)?;
@@ -474,6 +547,24 @@ impl FactoryStore {
         if is_builtin_persona_id(id) {
             return Ok(PersonaDeleteOutcome::BuiltInProtected);
         }
+        self.delete_persona_inner(id)
+    }
+
+    /// Atomically delete a persona only if it exists, is not in `protected_ids` (e.g. personas
+    /// referenced by workflows loaded from the active local config directory), and is not
+    /// referenced by any `stage_attempts`.
+    pub fn delete_persona_with_protected_ids(
+        &self,
+        id: &str,
+        protected_ids: &BTreeSet<String>,
+    ) -> StoreResult<PersonaDeleteOutcome> {
+        if protected_ids.contains(id) {
+            return Ok(PersonaDeleteOutcome::BuiltInProtected);
+        }
+        self.delete_persona_inner(id)
+    }
+
+    fn delete_persona_inner(&self, id: &str) -> StoreResult<PersonaDeleteOutcome> {
         let tx = self.begin_tx(TransactionBehavior::Immediate)?;
         let exists: i64 = tx.query_row(
             "SELECT COUNT(*) FROM personas WHERE id = ?1",

@@ -10,6 +10,10 @@ use std::time::Duration;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
 use factory_daemon::cli::{DaemonCommand, run_daemon_cli};
+use factory_daemon::config_dir::{
+    ConfigInitOptions, ConfigItemAction, ConfigUpdateOptions, init_config_dir,
+    inspect_config_status, is_initialized_config_dir, load_config_workflows, update_config_dir,
+};
 use factory_daemon::lifecycle::{self, StartBackgroundOptions};
 use factory_domain::*;
 use factory_tui::{
@@ -33,6 +37,10 @@ pub struct FactoryCli {
     #[arg(long, global = true, env = "FACTORY_URL", default_value = DEFAULT_DAEMON_URL)]
     pub url: String,
 
+    /// Local config/data directory holding config.yaml, workflows/, personas/, and state.db (env: FACTORY_CONFIG_DIR).
+    #[arg(long, global = true, env = "FACTORY_CONFIG_DIR")]
+    pub config_dir: Option<PathBuf>,
+
     /// Emit machine-readable JSON output where supported.
     #[arg(long, global = true, default_value_t = false)]
     pub json: bool,
@@ -55,6 +63,11 @@ pub enum TopCommand {
     Daemon {
         #[command(subcommand)]
         command: DaemonCommand,
+    },
+    /// Initialize, update, and inspect the local config directory (workflows, personas, SQLite DB).
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
     },
     /// Launch the native Ratatui terminal cockpit.
     Tui(TuiArgs),
@@ -184,6 +197,64 @@ pub struct WebArgs {
     /// Print the URL only without opening the system browser.
     #[arg(long, default_value_t = false)]
     pub no_open: bool,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum ConfigCommand {
+    /// Initialize a new local config directory (refuses if non-empty).
+    #[command(alias = "init-cfg")]
+    Init(ConfigInitArgs),
+    /// Update built-in workflows/personas and run pending SQLite migrations (preserves local edits unless --force).
+    #[command(alias = "update-cfg")]
+    Update(ConfigUpdateArgs),
+    /// Show active config directory status, loaded workflows/personas, and available default updates.
+    Status(ConfigStatusArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ConfigInitArgs {
+    /// Target config directory path (defaults to --config-dir / FACTORY_CONFIG_DIR / ~/.aifragments-factory).
+    pub path: Option<PathBuf>,
+
+    /// Create an empty config directory with zero built-in workflows or personas seeded.
+    #[arg(long, default_value_t = false)]
+    pub empty: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ConfigUpdateArgs {
+    /// Target config directory path (defaults to --config-dir / FACTORY_CONFIG_DIR / ~/.aifragments-factory).
+    pub path: Option<PathBuf>,
+
+    /// Limit update to built-in workflow playbooks.
+    #[arg(long, default_value_t = false)]
+    pub workflows: bool,
+
+    /// Limit update to built-in personas (disk YAML + SQLite).
+    #[arg(long, default_value_t = false)]
+    pub personas: bool,
+
+    /// Limit update to pending SQLite schema migrations.
+    #[arg(long, default_value_t = false)]
+    pub migrate: bool,
+
+    /// Restrict workflow/persona updates to specific built-in IDs (repeatable or comma-separated).
+    #[arg(long = "only")]
+    pub only: Vec<String>,
+
+    /// Overwrite locally modified built-in workflow/persona files.
+    #[arg(long, default_value_t = false)]
+    pub force: bool,
+
+    /// Preview planned changes without modifying any files or SQLite state.
+    #[arg(long, default_value_t = false)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ConfigStatusArgs {
+    /// Target config directory path (defaults to --config-dir / FACTORY_CONFIG_DIR / ~/.aifragments-factory).
+    pub path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -875,10 +946,48 @@ pub fn parse_semantic_board_column(raw: &str) -> CliResult<SemanticBoardColumn> 
 /// Resolve a `--workflow` argument to `Option<String>` (`None` for legacy `default-sdlc-v1`,
 /// built-in YAML for built-in v2 IDs, or file contents for custom YAML paths).
 pub fn resolve_workflow_yaml_arg(raw: &str) -> CliResult<Option<String>> {
+    resolve_workflow_yaml_arg_in_config_dir(raw, None)
+}
+
+/// Resolve a `--workflow` argument against an initialized local `<config-dir>/workflows/` directory
+/// when present (falling back to compiled-in built-ins only for uninitialized legacy setups),
+/// or from an explicit YAML file path.
+pub fn resolve_workflow_yaml_arg_in_config_dir(
+    raw: &str,
+    config_dir: Option<&Path>,
+) -> CliResult<Option<String>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "default-sdlc-v1" {
         return Ok(None);
     }
+
+    if let Some(dir) = config_dir
+        && is_initialized_config_dir(dir)
+    {
+        let loaded = load_config_workflows(dir).map_err(CliError::Message)?;
+        if let Some((_, yaml)) = loaded.into_iter().find(|(spec, _)| spec.id == trimmed) {
+            return Ok(Some(yaml));
+        }
+        let path = Path::new(trimmed);
+        if path.is_file() {
+            let yaml = std::fs::read_to_string(path).map_err(|e| {
+                CliError::Message(format!(
+                    "failed to read workflow file `{}`: {e}",
+                    path.display()
+                ))
+            })?;
+            factory_engine::parse_and_validate_workflow_v2(&yaml).map_err(|e| {
+                CliError::Message(format!("invalid workflow YAML `{}`: {e}", path.display()))
+            })?;
+            return Ok(Some(yaml));
+        }
+        return Err(CliError::Message(format!(
+            "unknown workflow `{trimmed}` in config directory `{}` (check `{}/workflows/` or run `factory config update --workflows`, or pass an existing .yaml file path)",
+            dir.display(),
+            dir.display()
+        )));
+    }
+
     if let Some(builtin) = factory_engine::load_builtin_workflow_yaml(trimmed) {
         return Ok(Some(builtin.to_string()));
     }
@@ -967,6 +1076,13 @@ pub async fn probe_tool_with_timeout(
 }
 
 pub async fn collect_doctor_report(url: &str) -> DoctorReport {
+    collect_doctor_report_with_config_dir(url, None).await
+}
+
+pub async fn collect_doctor_report_with_config_dir(
+    url: &str,
+    config_dir: Option<&Path>,
+) -> DoctorReport {
     let probe_timeout = Duration::from_secs(3);
     let (git_c, rex_c, pi_c, gh_c) = tokio::join!(
         probe_tool_with_timeout("git", &["--version"], true, probe_timeout),
@@ -976,21 +1092,60 @@ pub async fn collect_doctor_report(url: &str) -> DoctorReport {
     );
     let mut checks = vec![git_c, rex_c, pi_c, gh_c];
 
-    let data_root = lifecycle::default_data_root();
-    checks.push(DoctorCheck {
-        name: "data_dir".into(),
-        ok: true,
-        required: false,
-        detail: format!(
-            "{} ({})",
-            data_root.display(),
-            if data_root.exists() {
-                "exists"
+    let data_root = lifecycle::resolve_data_root(config_dir);
+    match inspect_config_status(&data_root) {
+        Ok(st) => {
+            let has_errors = !st.workflow_errors.is_empty() || !st.persona_errors.is_empty();
+            let detail = if st.initialized {
+                let mut notes = vec![format!(
+                    "{} (initialized, {} workflow(s), {} persona file(s), db v{}/v{})",
+                    st.config_dir,
+                    st.workflows_count,
+                    st.personas_file_count,
+                    st.db_schema_version.unwrap_or(0),
+                    st.latest_schema_version,
+                )];
+                if st.migrations_pending
+                    || !st.outdated_builtin_workflows.is_empty()
+                    || !st.outdated_builtin_personas.is_empty()
+                {
+                    notes.push("run `factory config update` to apply updates/migrations".into());
+                }
+                if has_errors {
+                    notes.extend(st.workflow_errors);
+                    notes.extend(st.persona_errors);
+                }
+                notes.join("; ")
+            } else if st.legacy_detected {
+                format!(
+                    "{} (legacy state.db without config.yaml — run `factory config update` to materialize local workflows/ & personas/)",
+                    st.config_dir
+                )
+            } else if st.exists {
+                format!(
+                    "{} (exists, uninitialized — run `factory config init`)",
+                    st.config_dir
+                )
             } else {
-                "will be created on start"
-            }
-        ),
-    });
+                format!(
+                    "{} (not initialized — run `factory config init` or `factory up`)",
+                    st.config_dir
+                )
+            };
+            checks.push(DoctorCheck {
+                name: "config_dir".into(),
+                ok: !has_errors,
+                required: false,
+                detail,
+            });
+        }
+        Err(err) => checks.push(DoctorCheck {
+            name: "config_dir".into(),
+            ok: false,
+            required: false,
+            detail: format!("{} ({err})", data_root.display()),
+        }),
+    }
 
     match FactoryClient::new(url) {
         Ok(client) => match client.health().await {
@@ -1085,12 +1240,193 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
     let json = cli.json;
     let no_color = resolve_no_color(cli.no_color);
     let url = cli.url.clone();
+    let global_config_dir = cli.config_dir.clone();
 
     match cli.command {
-        TopCommand::Daemon { command } => {
+        TopCommand::Daemon { mut command } => {
+            if let Some(ref cfg) = global_config_dir {
+                match &mut command {
+                    DaemonCommand::Run(a) if a.config_dir.is_none() => {
+                        a.config_dir = Some(cfg.clone());
+                    }
+                    DaemonCommand::Start(a) if a.config_dir.is_none() => {
+                        a.config_dir = Some(cfg.clone());
+                    }
+                    DaemonCommand::Stop(a) if a.config_dir.is_none() => {
+                        a.config_dir = Some(cfg.clone());
+                    }
+                    DaemonCommand::Status(a) if a.config_dir.is_none() => {
+                        a.config_dir = Some(cfg.clone());
+                    }
+                    DaemonCommand::Logs(a) if a.config_dir.is_none() => {
+                        a.config_dir = Some(cfg.clone());
+                    }
+                    _ => {}
+                }
+            }
             run_daemon_cli(command, vec!["daemon".into()]).await?;
             Ok(0)
         }
+        TopCommand::Config { command } => match command {
+            ConfigCommand::Init(args) => {
+                let target = args
+                    .path
+                    .or(global_config_dir)
+                    .unwrap_or_else(|| lifecycle::resolve_data_root(None));
+                let report = init_config_dir(&target, &ConfigInitOptions { empty: args.empty })
+                    .map_err(CliError::Message)?;
+                if json {
+                    print_json(&report)?;
+                } else if report.empty {
+                    println!(
+                        "Initialized empty config directory at {} (db={} v{}, 0 workflows, 0 personas)",
+                        report.config_dir, report.db_path, report.db_schema_version
+                    );
+                } else {
+                    println!(
+                        "Initialized config directory at {} (db={} v{}, {} workflow(s), {} persona(s))",
+                        report.config_dir,
+                        report.db_path,
+                        report.db_schema_version,
+                        report.workflows_written,
+                        report.personas_written
+                    );
+                }
+                Ok(0)
+            }
+            ConfigCommand::Update(args) => {
+                let target = args
+                    .path
+                    .or(global_config_dir)
+                    .unwrap_or_else(|| lifecycle::resolve_data_root(None));
+                let report = update_config_dir(
+                    &target,
+                    &ConfigUpdateOptions {
+                        workflows: args.workflows,
+                        personas: args.personas,
+                        migrate: args.migrate,
+                        only: args.only,
+                        force: args.force,
+                        dry_run: args.dry_run,
+                    },
+                )
+                .map_err(CliError::Message)?;
+                if json {
+                    print_json(&report)?;
+                } else {
+                    let prefix = if report.dry_run { "[dry-run] " } else { "" };
+                    println!(
+                        "{prefix}Config update for {} (scopes: {})",
+                        report.config_dir,
+                        report.scopes.join(", ")
+                    );
+                    if report.bootstrapped_manifest {
+                        println!("  + bootstrapped config.yaml for existing directory");
+                    }
+                    if report.migrations_applied {
+                        println!(
+                            "  ~ SQLite migrations: v{} -> v{}",
+                            report.db_schema_before.unwrap_or(0),
+                            report.db_schema_after
+                        );
+                    }
+                    let mut unchanged = 0usize;
+                    let mut skipped = 0usize;
+                    for item in &report.items {
+                        match item.action {
+                            ConfigItemAction::Unchanged => unchanged += 1,
+                            ConfigItemAction::Added => {
+                                println!("  + [{}] {} ({})", item.kind, item.id, item.path);
+                            }
+                            ConfigItemAction::Updated => {
+                                println!(
+                                    "  ~ [{}] {} ({})",
+                                    item.kind,
+                                    item.id,
+                                    item.detail.as_deref().unwrap_or("updated")
+                                );
+                            }
+                            ConfigItemAction::Overwritten => {
+                                println!(
+                                    "  ! [{}] {} ({})",
+                                    item.kind,
+                                    item.id,
+                                    item.detail.as_deref().unwrap_or("overwritten")
+                                );
+                            }
+                            ConfigItemAction::SkippedModified => {
+                                skipped += 1;
+                                println!(
+                                    "  - [{}] {} skipped: {}",
+                                    item.kind,
+                                    item.id,
+                                    item.detail.as_deref().unwrap_or("locally modified")
+                                );
+                            }
+                        }
+                    }
+                    println!(
+                        "Summary: {} unchanged, {} skipped (modified)",
+                        unchanged, skipped
+                    );
+                }
+                Ok(0)
+            }
+            ConfigCommand::Status(args) => {
+                let target = args
+                    .path
+                    .or(global_config_dir)
+                    .unwrap_or_else(|| lifecycle::resolve_data_root(None));
+                let report = inspect_config_status(&target).map_err(CliError::Message)?;
+                if json {
+                    print_json(&report)?;
+                } else {
+                    let mode = if report.initialized {
+                        "initialized"
+                    } else if report.legacy_detected {
+                        "legacy (run `factory config update`)"
+                    } else if report.exists {
+                        "uninitialized"
+                    } else {
+                        "not created"
+                    };
+                    println!("Config dir: {} [{}]", report.config_dir, mode);
+                    println!(
+                        "  Database:  {} (v{}/v{}{})",
+                        report.db_path,
+                        report.db_schema_version.unwrap_or(0),
+                        report.latest_schema_version,
+                        if report.migrations_pending {
+                            ", migrations pending"
+                        } else {
+                            ""
+                        }
+                    );
+                    println!("  Work root: {}", report.work_root);
+                    println!(
+                        "  Workflows: {} loaded (missing defaults: {}, outdated: {}, modified: {})",
+                        report.workflows_count,
+                        report.missing_builtin_workflows.len(),
+                        report.outdated_builtin_workflows.len(),
+                        report.modified_builtin_workflows.len(),
+                    );
+                    println!(
+                        "  Personas:  {} files (missing defaults: {}, outdated: {}, modified: {})",
+                        report.personas_file_count,
+                        report.missing_builtin_personas.len(),
+                        report.outdated_builtin_personas.len(),
+                        report.modified_builtin_personas.len(),
+                    );
+                    for err in &report.workflow_errors {
+                        println!("  ! workflow error: {err}");
+                    }
+                    for err in &report.persona_errors {
+                        println!("  ! persona error: {err}");
+                    }
+                }
+                Ok(0)
+            }
+        },
         TopCommand::Tui(args) => {
             run_tui(TuiRunOptions {
                 url,
@@ -1141,10 +1477,12 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                             "daemon at {target_url} is unreachable (auto-start is restricted to loopback http:// URLs without a path prefix)"
                         ))));
                     };
-                    let pid_file = lifecycle::default_pid_file();
-                    let log_file = lifecycle::default_log_file();
+                    let data_root = lifecycle::resolve_data_root(global_config_dir.as_deref());
+                    let pid_file = lifecycle::default_pid_file_in(&data_root);
+                    let log_file = lifecycle::default_log_file_in(&data_root);
                     let info = lifecycle::start_background(StartBackgroundOptions {
                         bind: bind_addr,
+                        config_dir: global_config_dir.clone(),
                         db: None,
                         work_root: None,
                         web_dir: args.web_dir,
@@ -1196,7 +1534,8 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
             Ok(0)
         }
         TopCommand::Doctor(args) => {
-            let report = collect_doctor_report(&url).await;
+            let report =
+                collect_doctor_report_with_config_dir(&url, global_config_dir.as_deref()).await;
             if json {
                 print_json(&report)?;
             } else {
@@ -1366,7 +1705,12 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                     } else {
                         args.desc.unwrap_or_else(|| args.title.clone())
                     };
-                    let workflow_yaml = resolve_workflow_yaml_arg(&args.workflow)?;
+                    let resolved_cfg_dir =
+                        lifecycle::resolve_data_root(global_config_dir.as_deref());
+                    let workflow_yaml = resolve_workflow_yaml_arg_in_config_dir(
+                        &args.workflow,
+                        Some(&resolved_cfg_dir),
+                    )?;
                     let resp = client
                         .start_requirement(&StartRequirementRequest {
                             project_id: proj.id.clone(),
@@ -2675,5 +3019,82 @@ mcp_allowlist:
 
         let _ = std::fs::remove_dir_all(&tmp);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn cli_config_init_update_status_and_config_dir_workflow_resolution() {
+        let dir = std::env::temp_dir().join(format!(
+            "factory-cli-config-dir-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir_str = dir.to_str().unwrap();
+
+        // 1. `factory config init --empty <dir>` initializes an empty config dir
+        let cli_init_empty =
+            FactoryCli::try_parse_from(["factory", "--json", "config", "init", "--empty", dir_str])
+                .unwrap();
+        assert_eq!(dispatch(cli_init_empty).await.unwrap(), 0);
+
+        // 2. Re-running `factory config init-cfg <dir>` refuses non-empty directory
+        let cli_reinit =
+            FactoryCli::try_parse_from(["factory", "config", "init-cfg", dir_str]).unwrap();
+        assert!(dispatch(cli_reinit).await.is_err());
+
+        // 3. In an empty initialized config dir, built-in IDs are NOT silently resurrected by `resolve_workflow_yaml_arg_in_config_dir`
+        assert!(resolve_workflow_yaml_arg_in_config_dir("feature-sdlc-v2", Some(&dir)).is_err());
+
+        // 4. `factory config update-cfg --workflows --only bugfix-fast-v2 <dir>` populates just that workflow
+        let cli_upd = FactoryCli::try_parse_from([
+            "factory",
+            "--json",
+            "config",
+            "update-cfg",
+            "--workflows",
+            "--only",
+            "bugfix-fast-v2",
+            dir_str,
+        ])
+        .unwrap();
+        assert_eq!(dispatch(cli_upd).await.unwrap(), 0);
+        assert!(
+            resolve_workflow_yaml_arg_in_config_dir("bugfix-fast-v2", Some(&dir))
+                .unwrap()
+                .is_some()
+        );
+
+        // 5. `factory --config-dir <dir> config status --json` succeeds
+        let cli_status = FactoryCli::try_parse_from([
+            "factory",
+            "--json",
+            "--config-dir",
+            dir_str,
+            "config",
+            "status",
+        ])
+        .unwrap();
+        assert_eq!(dispatch(cli_status).await.unwrap(), 0);
+
+        // 6. `build_background_args` propagates `--config-dir`
+        let bg_args = lifecycle::build_background_args(&StartBackgroundOptions {
+            bind: "127.0.0.1:4170".parse().unwrap(),
+            config_dir: Some(dir.clone()),
+            db: None,
+            work_root: None,
+            web_dir: None,
+            pr_plugin: None,
+            pr_plugin_args: vec![],
+            pr_plugin_id: None,
+            demo: false,
+            pid_file: dir.join("factoryd.pid.json"),
+            log_file: dir.join("factoryd.log"),
+            subcommand_prefix: vec!["daemon".into()],
+            startup_timeout: Duration::from_secs(5),
+        });
+        assert!(bg_args.iter().any(|a| a == "--config-dir"));
+        assert!(bg_args.iter().any(|a| a == dir.as_os_str()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

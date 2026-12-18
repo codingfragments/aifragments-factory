@@ -232,20 +232,40 @@ Every gate modal starts with **zero pre-selected decisions** so accidental `Ente
 
 ## 3. Advanced Settings, Files & Environment Variables
 
-### 3.1 On-Disk State & File Paths (Default Root: `~/.aifragments-factory/`)
+### 3.1 Local Config Directory & On-Disk State (Default Root: `~/.aifragments-factory/`)
+
+Run `factory config init` to create a self-contained, Git-trackable config directory (or `factory config init --empty` for a blank setup with zero built-in workflows/personas). Existing legacy `~/.aifragments-factory/` directories can be upgraded in place via `factory config update`.
 
 | Path | Purpose | Override Flag |
 |---|---|---|
-| `~/.aifragments-factory/state.db` | Persistent SQLite WAL + FTS5 database (live mode; ignored in `--demo`) | `--db <path>` |
-| `~/.aifragments-factory/work/` | Isolated per-Run/Change git worktrees, immutable Execution Bundles, stage mailboxes (`events.jsonl`, `inbox.jsonl`, `*.res.json`) | `--work-root <path>` |
-| `~/.aifragments-factory/factoryd.pid.json` | Atomic PID, bound address, mode, and OS `lstart` identity metadata (+ sibling `.lock` file) | `--pid-file <path>` |
-| `~/.aifragments-factory/factoryd.log` | Detached background daemon stdout/stderr log | `--log-file <path>` |
+| `<config-dir>/config.yaml` | Manifest (`schema_version`, `db_path`, `work_root`, and SHA-256 hashes of unmodified factory defaults) | `--config-dir <dir>` / `FACTORY_CONFIG_DIR` |
+| `<config-dir>/.gitignore` | Ignores runtime SQLite/work/log/PID files so `config.yaml`, `workflows/`, and `personas/` can live in Git | — |
+| `<config-dir>/workflows/*.yaml` | Workflow v2 playbooks loaded live by `factoryd` (`GET /api/workflows`, Web Hub, and `factory run start --workflow <id>`) | — |
+| `<config-dir>/personas/*.yaml` | Persona YAML definitions synced with SQLite on startup and written through on Hub/CLI CRUD edits | — |
+| `<config-dir>/state.db` | Persistent SQLite WAL + FTS5 database (live mode; ignored in `--demo`) | `--db <path>` |
+| `<config-dir>/work/` | Isolated per-Run/Change git worktrees, immutable Execution Bundles, stage mailboxes (`events.jsonl`, `inbox.jsonl`, `*.res.json`) | `--work-root <path>` |
+| `<config-dir>/factoryd.pid.json` | Atomic PID, bound address, mode, and OS `lstart` identity metadata (+ sibling `.lock` file) | `--pid-file <path>` |
+| `<config-dir>/factoryd.log` | Detached background daemon stdout/stderr log | `--log-file <path>` |
+
+Managing the local config directory:
+```fish
+# Initialize a brand-new config directory (refuses if non-empty; add --empty for zero built-in defaults)
+factory config init
+factory config init --empty ~/my-custom-factory
+
+# Preview or apply newly added factory defaults & pending SQLite migrations (preserves locally edited files)
+factory config update --dry-run
+factory config update
+factory config update --workflows --only bugfix-fast-v2 --force
+factory config status
+```
 
 ### 3.2 Environment Variables
 
 | Variable | Scope | Default | Description |
 |---|---|---|---|
 | `FACTORY_URL` | `factory` CLI | `http://127.0.0.1:4170` | Default coordinator base URL (overridden by `--url` or `up --bind`) |
+| `FACTORY_CONFIG_DIR` | `factory` CLI & Daemon | `~/.aifragments-factory` | Local config/data directory holding `config.yaml`, `workflows/`, `personas/`, `state.db`, `work/`, PID, and logs (overridden by `--config-dir`) |
 | `FACTORY_PR_PLUGIN_CMD` | Daemon | *(unset)* | Out-of-process JSON-RPC 2.0 PR sensor/ops executable (e.g., `node`). Passing CLI `--pr-plugin` replaces the entire `FACTORY_PR_PLUGIN_*` env configuration as a unit (omitted `--pr-plugin-arg` / `--pr-plugin-id` default to empty args and `pr-sensor`). |
 | `FACTORY_PR_PLUGIN_ARGS` | Daemon | *(unset)* | JSON string array or whitespace-separated args for `FACTORY_PR_PLUGIN_CMD` (ignored when CLI `--pr-plugin` is supplied) |
 | `FACTORY_PR_PLUGIN_ID` | Daemon | `pr-sensor` | Logical plugin identifier for `FACTORY_PR_PLUGIN_CMD` (ignored when CLI `--pr-plugin` is supplied) |

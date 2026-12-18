@@ -77,15 +77,20 @@ factory run rex $run_id
 
 Every subcommand accepts global flags:
 - `--url <URL>` *(env `FACTORY_URL`, default `http://127.0.0.1:4170`)* — target coordinator daemon
+- `--url <url>` (env: `FACTORY_URL`, default: `http://127.0.0.1:4170`) — Coordinator daemon URL
+- `--config-dir <dir>` (env: `FACTORY_CONFIG_DIR`, default: `~/.aifragments-factory`) — Local config/data directory (`config.yaml`, `workflows/`, `personas/`, `state.db`)
 - `--json` — machine-readable JSON output for scripts and `jq`
 - `--no-color` — disable ANSI colors (also honors `NO_COLOR`)
 
 | Category | Command | Purpose |
 |---|---|---|
 | **Quick Launch** | `factory up [--demo] [--tui \| --web \| --no-open] [--bind <addr>] [--web-dir <dir>]` | Reuse or start loopback daemon + open Web UI or TUI |
-| | `factory doctor [-v]` | Probe `git`, `rex`, `pi`, `gh`, data dir, and daemon health |
-| **Daemon** | `factory daemon run \| start [--bind] [--db] [--work-root] [--web-dir] [--pr-plugin] [--pr-plugin-arg] [--pr-plugin-id] [--demo] [--pid-file] [--log-file]` | Foreground or detached background daemon |
-| | `factory daemon stop \| status [--pid-file]` / `logs [-f] [-n 100] [--log-file]` | Stop, inspect health/PID, or tail daemon logs |
+| | `factory doctor [-v]` | Probe `git`, `rex`, `pi`, `gh`, config dir, and daemon health |
+| **Config** | `factory config init [path] [--empty]` *(alias: `init-cfg`)* | Initialize a new local config directory (refuses if non-empty) |
+| | `factory config update [path] [--workflows] [--personas] [--migrate] [--only <id>] [--force] [--dry-run]` *(alias: `update-cfg`)* | Apply newly added factory defaults & pending SQLite migrations (preserving local edits) |
+| | `factory config status [path]` | Inspect active config dir, DB schema version, and modified/missing defaults |
+| **Daemon** | `factory daemon run \| start [--config-dir] [--bind] [--db] [--work-root] [--web-dir] [--pr-plugin] [--pr-plugin-arg] [--pr-plugin-id] [--demo] [--pid-file] [--log-file]` | Foreground or detached background daemon |
+| | `factory daemon stop \| status [--config-dir] [--pid-file]` / `logs [-f] [-n 100] [--config-dir] [--log-file]` | Stop, inspect health/PID, or tail daemon logs |
 | **Clients** | `factory tui [--demo] [--theme macchiato\|latte] [--poll-ms 5000]` | Launch native Ratatui cockpit (`>= 60×16`) |
 | | `factory web [--demo] [--no-open]` | Print and open Mission Control Web UI URL |
 | **Projects** | `factory project list \| show <slug\|id>` | Inspect registered projects and repos |

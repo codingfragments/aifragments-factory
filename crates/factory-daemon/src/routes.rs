@@ -1174,9 +1174,9 @@ async fn post_reject_memory_proposal(
     }))
 }
 
-async fn get_workflows() -> Json<WorkflowCatalogResponse> {
+async fn get_workflows(State(state): State<Arc<AppState>>) -> Json<WorkflowCatalogResponse> {
     Json(WorkflowCatalogResponse {
-        workflows: factory_engine::builtin_workflow_catalog(),
+        workflows: state.workflow_catalog(),
     })
 }
 
@@ -1465,6 +1465,19 @@ async fn post_create_persona(
             persona.id
         )));
     }
+    if !state.demo_mode
+        && let Some(cfg_dir) = state.active_config_dir()
+        && let Err(err) = crate::config_dir::write_persona_file_atomic(&cfg_dir, &persona)
+    {
+        if let Ok(store) = state.store.lock() {
+            let empty_protected = std::collections::BTreeSet::new();
+            let _ = store.delete_persona_with_protected_ids(&persona.id, &empty_protected);
+        }
+        return Err(ApiError::Internal(format!(
+            "failed to persist persona `{}` YAML to config directory: {err}",
+            persona.id
+        )));
+    }
     state.broadcast(DaemonSseEvent::StateUpdated {
         reason: "persona_created".into(),
         ts_ms: chrono::Utc::now().timestamp_millis(),
@@ -1486,15 +1499,31 @@ async fn put_update_persona(
             persona.id
         )));
     }
-    let updated = {
+    let (previous, updated) = {
         let store = state
             .store
             .lock()
             .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-        store.update_persona_if_exists(&persona)?
+        let prev = store.get_persona(&persona_id)?;
+        let ok = store.update_persona_if_exists(&persona)?;
+        (prev, ok)
     };
     if !updated {
         return Err(ApiError::NotFound(format!("persona `{persona_id}`")));
+    }
+    if !state.demo_mode
+        && let Some(cfg_dir) = state.active_config_dir()
+        && let Err(err) = crate::config_dir::write_persona_file_atomic(&cfg_dir, &persona)
+    {
+        if let Some(prev) = previous
+            && let Ok(store) = state.store.lock()
+        {
+            let _ = store.upsert_persona(&prev);
+        }
+        return Err(ApiError::Internal(format!(
+            "failed to sync updated persona `{}` YAML to config directory: {err}",
+            persona.id
+        )));
     }
     state.broadcast(DaemonSseEvent::StateUpdated {
         reason: "persona_updated".into(),
@@ -1508,15 +1537,26 @@ async fn delete_persona(
     Path(persona_id): Path<String>,
 ) -> ApiResult<Json<DeletePersonaResponse>> {
     validate_safe_id(&persona_id, "persona_id")?;
+    let protected_ids = state.referenced_workflow_persona_ids();
     let outcome = {
         let store = state
             .store
             .lock()
             .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-        store.delete_persona_if_unreferenced(&persona_id)?
+        match protected_ids {
+            Some(ref ids) => store.delete_persona_with_protected_ids(&persona_id, ids)?,
+            None => store.delete_persona_if_unreferenced(&persona_id)?,
+        }
     };
     match outcome {
         PersonaDeleteOutcome::Deleted => {
+            if !state.demo_mode
+                && let Some(cfg_dir) = state.active_config_dir()
+                && let Err(err) =
+                    crate::config_dir::remove_persona_file_if_exists(&cfg_dir, &persona_id)
+            {
+                tracing::warn!(persona_id = %persona_id, error = %err, "failed to remove persona YAML from config dir");
+            }
             state.broadcast(DaemonSseEvent::StateUpdated {
                 reason: "persona_deleted".into(),
                 ts_ms: chrono::Utc::now().timestamp_millis(),
@@ -1530,7 +1570,7 @@ async fn delete_persona(
             Err(ApiError::NotFound(format!("persona `{persona_id}`")))
         }
         PersonaDeleteOutcome::BuiltInProtected => Err(ApiError::Conflict(format!(
-            "built-in persona `{persona_id}` is required by core workflows and cannot be deleted"
+            "persona `{persona_id}` is required by active workflows and cannot be deleted"
         ))),
         PersonaDeleteOutcome::InUse { attempt_count } => Err(ApiError::Conflict(format!(
             "persona `{persona_id}` is referenced by {attempt_count} stage attempt(s) and cannot be deleted"
