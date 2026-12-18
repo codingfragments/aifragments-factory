@@ -9,6 +9,11 @@ repository.workspace = true
 name = "factoryd"
 path = "src/main.rs"
 
+[features]
+default = []
+# Compile and embed `../../web/build` directly into the daemon binary (used in release builds).
+embed-web = []
+
 [dependencies]
 axum.workspace = true
 chrono.workspace = true

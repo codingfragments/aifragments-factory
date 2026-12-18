@@ -1,8 +1,10 @@
+pub mod cli;
 pub mod error;
 pub mod lifecycle;
 pub mod routes;
 pub mod state;
 pub mod watcher;
+pub mod web_assets;
 
 use std::sync::Arc;
 
@@ -13,9 +15,15 @@ use tower_http::trace::TraceLayer;
 
 pub use factory_domain::DaemonSseEvent;
 pub use state::AppState;
+pub use web_assets::WebAssetsConfig;
 
-/// Build the full Axum application router with strict localhost-only CORS.
+/// Build the full Axum application router with strict localhost-only CORS and embedded Web UI (when compiled with `--features embed-web`).
 pub fn build_app(state: Arc<AppState>) -> Router {
+    build_app_with_web(state, WebAssetsConfig::embedded_default())
+}
+
+/// Build the full Axum application router with an explicit `WebAssetsConfig` (embedded, on-disk `--web-dir`, or disabled).
+pub fn build_app_with_web(state: Arc<AppState>, web_assets: WebAssetsConfig) -> Router {
     let allowed_origins = [
         HeaderValue::from_static("http://localhost:5173"),
         HeaderValue::from_static("http://127.0.0.1:5173"),
@@ -37,7 +45,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         ])
         .allow_headers([header::CONTENT_TYPE, header::ACCEPT]);
 
-    routes::api_router(state)
+    web_assets::attach_web_assets(routes::api_router(state), web_assets)
         .layer(cors)
         .layer(TraceLayer::new_for_http())
 }
@@ -10533,5 +10541,248 @@ if (req.method === 'pr.poll') {{
             .await
             .unwrap();
         assert_eq!(rev_again.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn rfc005_web_assets_embedded_disk_spa_api_isolation_and_traversal_guards() {
+        static TEST_TABLE: &[(&str, &[u8])] = &[
+            ("_app/immutable/app.js", b"console.log('factory');"),
+            ("index.html", b"<!doctype html><title>Factory</title>"),
+        ];
+
+        let store = FactoryStore::open_in_memory().unwrap();
+        factory_store::demo::seed_demo(&store).unwrap();
+        let state = AppState::new(
+            store,
+            Arc::new(LocalTransport::new(NodeId::local())),
+            Arc::new(FakeMux::new()),
+            Arc::new(PiHarnessAdapter::new()),
+            std::env::temp_dir().join("factory-web-assets-test"),
+            true,
+        );
+        let app = build_app_with_web(state.clone(), WebAssetsConfig::StaticTable(TEST_TABLE));
+
+        // 1. Root & extensionless SPA routes serve index.html with no-cache + nosniff
+        for uri in ["/", "/hub", "/runs/run-atlas-stacked-v2"] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "expected 200 for {uri}");
+            assert_eq!(
+                resp.headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("text/html; charset=utf-8")
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-cache")
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::X_CONTENT_TYPE_OPTIONS)
+                    .and_then(|v| v.to_str().ok()),
+                Some("nosniff")
+            );
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert!(String::from_utf8_lossy(&bytes).contains("<title>Factory</title>"));
+        }
+
+        // 2. Immutable asset serves with JS MIME + immutable cache header
+        let js_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_app/immutable/app.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(js_resp.status(), StatusCode::OK);
+        assert_eq!(
+            js_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/javascript; charset=utf-8")
+        );
+        assert!(
+            js_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.contains("immutable"))
+        );
+
+        // 3. Missing asset with file extension returns 404 (never index.html!)
+        let missing_js = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_app/immutable/missing.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_js.status(), StatusCode::NOT_FOUND);
+
+        // 4. Unknown /api/* route returns structured JSON 404 (NEVER SPA HTML!)
+        let api_404 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/does-not-exist")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(api_404.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            api_404
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let api_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(api_404.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(api_body["code"], "not_found");
+
+        // 5. Existing /api/health still routes cleanly ahead of fallback
+        let health = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+
+        // 6. HEAD returns 200 with empty body; POST on UI route returns 405
+        let head_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("HEAD")
+                    .uri("/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(head_resp.status(), StatusCode::OK);
+        assert!(
+            axum::body::to_bytes(head_resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let post_ui = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/hub")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_ui.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        // 7. Traversal paths rejected with 400
+        let trav = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/../etc/passwd")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(trav.status(), StatusCode::BAD_REQUEST);
+
+        // 8. On-disk --web-dir serving + symlink escape rejection
+        let tmp = std::env::temp_dir().join(format!("factory-web-disk-{}", uuid::Uuid::new_v4()));
+        let web_dir = tmp.join("web");
+        let outside = tmp.join("secret.txt");
+        std::fs::create_dir_all(&web_dir).unwrap();
+        std::fs::write(web_dir.join("index.html"), "<html>DiskUI</html>").unwrap();
+        std::fs::write(&outside, "TOP_SECRET").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, web_dir.join("escape.txt")).unwrap();
+
+        let disk_app = build_app_with_web(state.clone(), WebAssetsConfig::Disk(web_dir.clone()));
+        let ok_disk = disk_app
+            .clone()
+            .oneshot(Request::builder().uri("/hub").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(ok_disk.status(), StatusCode::OK);
+        assert!(
+            String::from_utf8_lossy(
+                &axum::body::to_bytes(ok_disk.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+            )
+            .contains("DiskUI")
+        );
+
+        #[cfg(unix)]
+        {
+            let escaped = disk_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/escape.txt")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                escaped.status(),
+                StatusCode::NOT_FOUND,
+                "symlink escaping --web-dir MUST be rejected"
+            );
+        }
+
+        // 9. When compiled with `--features embed-web`, real `web/build` index.html is embedded!
+        #[cfg(feature = "embed-web")]
+        {
+            let emb_app = build_app(state);
+            let emb_resp = emb_app
+                .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(emb_resp.status(), StatusCode::OK);
+            let html = String::from_utf8_lossy(
+                &axum::body::to_bytes(emb_resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .into_owned();
+            assert!(html.contains("aifragments-factory"));
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

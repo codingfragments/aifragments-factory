@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { resolveDefaultApiBase } from './api';
 import { createStaticDemoSnapshot } from './demo-snapshot';
 import { FactoryMissionStore } from './store.svelte';
 
@@ -576,5 +577,24 @@ describe('FactoryMissionStore mode isolation, SSE reconnect resync & static gate
 		expect(ok).toBe(false);
 		expect(liveStore.notice?.tone).toBe('warn');
 		expect(liveStore.notice?.title).toContain('Revert conflict');
+	});
+
+	it('RFC-005: resolveDefaultApiBase prefers env override, uses same-origin when embedded in factoryd, and falls back in Vite dev/SSR', () => {
+		expect(resolveDefaultApiBase('http://127.0.0.1:9999/', 'http://127.0.0.1:5555', '5555')).toBe(
+			'http://127.0.0.1:9999'
+		);
+		expect(resolveDefaultApiBase(undefined, 'http://127.0.0.1:5555', '5555')).toBe(
+			'http://127.0.0.1:5555'
+		);
+		expect(resolveDefaultApiBase(undefined, 'http://127.0.0.1:4170', '4170')).toBe(
+			'http://127.0.0.1:4170'
+		);
+		expect(resolveDefaultApiBase(undefined, 'http://localhost:5173', '5173')).toBe(
+			'http://127.0.0.1:4170'
+		);
+		expect(resolveDefaultApiBase(undefined, 'http://127.0.0.1:4173', '4173')).toBe(
+			'http://127.0.0.1:4170'
+		);
+		expect(resolveDefaultApiBase(undefined, undefined, undefined)).toBe('http://127.0.0.1:4170');
 	});
 });

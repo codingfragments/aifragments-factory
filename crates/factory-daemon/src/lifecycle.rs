@@ -376,14 +376,20 @@ pub struct StartBackgroundOptions {
     pub bind: SocketAddr,
     pub db: Option<PathBuf>,
     pub work_root: Option<PathBuf>,
+    pub web_dir: Option<PathBuf>,
+    pub pr_plugin: Option<String>,
+    pub pr_plugin_args: Vec<String>,
+    pub pr_plugin_id: Option<String>,
     pub demo: bool,
     pub pid_file: PathBuf,
     pub log_file: PathBuf,
+    /// Optional leading subcommand(s) before `run` (e.g. `["daemon"]` for unified `factory` CLI).
+    pub subcommand_prefix: Vec<String>,
     pub startup_timeout: Duration,
 }
 
-/// Spawn `factoryd run ...` detached in the background and wait until its published bound address
-/// responds healthy on `/api/health` (supports ephemeral `--bind 127.0.0.1:0` natively, P1 #5).
+/// Spawn `<current_exe> [prefix...] run ...` detached in the background and wait until its published
+/// bound address responds healthy on `/api/health` (supports ephemeral `--bind 127.0.0.1:0`, P1 #5).
 pub async fn start_background(opts: StartBackgroundOptions) -> Result<DaemonPidInfo, String> {
     match check_status(&opts.pid_file).await? {
         DaemonStatus::Running { info, .. } => {
@@ -414,6 +420,9 @@ pub async fn start_background(opts: StartBackgroundOptions) -> Result<DaemonPidI
         .map_err(|e| format!("failed to resolve current factoryd binary: {e}"))?;
 
     let mut cmd = Command::new(&exe);
+    for seg in &opts.subcommand_prefix {
+        cmd.arg(seg);
+    }
     cmd.arg("run")
         .arg("--bind")
         .arg(opts.bind.to_string())
@@ -426,6 +435,18 @@ pub async fn start_background(opts: StartBackgroundOptions) -> Result<DaemonPidI
     }
     if let Some(work_root) = &opts.work_root {
         cmd.arg("--work-root").arg(work_root);
+    }
+    if let Some(web_dir) = &opts.web_dir {
+        cmd.arg("--web-dir").arg(web_dir);
+    }
+    if let Some(pr_plugin) = &opts.pr_plugin {
+        cmd.arg("--pr-plugin").arg(pr_plugin);
+        for arg in &opts.pr_plugin_args {
+            cmd.arg("--pr-plugin-arg").arg(arg);
+        }
+        if let Some(id) = &opts.pr_plugin_id {
+            cmd.arg("--pr-plugin-id").arg(id);
+        }
     }
     if opts.demo {
         cmd.arg("--demo");
