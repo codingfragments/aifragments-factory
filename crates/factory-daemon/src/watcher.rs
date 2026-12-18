@@ -152,17 +152,14 @@ pub fn reconcile_stranded_launch_intents(state: &AppState) -> Result<usize, Stri
         // P0 #1: Reclaim any interrupted pre-spawn `admitted_at_ms` reservations on startup so
         // an abrupt daemon crash between admission and spawn can NEVER permanently leak capacity!
         let _ = store.clear_stale_harness_admissions();
-        let v2_run_ids: BTreeSet<String> = store
-            .list_runs()
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .filter(|r| !factory_engine::is_legacy_v1_yaml(&r.workflow_yaml))
-            .map(|r| r.id)
-            .collect();
+        // P1 #3: ONLY unowned manual M0 launch intents (`transition_reason = "manual_m0_launch"`)
+        // are genuinely stranded on startup; normal engine-owned v1 AND v2 `Queued` attempts
+        // (including those legitimately parked by `Node.max_concurrent_stages`) MUST stay `Queued`
+        // so `reconcile_queued_v2_harness_attempts` dispatches them cleanly in FIFO order!
         let attempts = store.list_stage_attempts(None).map_err(|e| e.to_string())?;
         let mut stranded = 0usize;
         for mut att in attempts {
-            if v2_run_ids.contains(&att.run_id) {
+            if att.transition_reason.as_deref() != Some("manual_m0_launch") {
                 continue;
             }
             if att.status == StageAttemptStatus::Queued && att.mux_handle.is_none() {
@@ -1391,4 +1388,184 @@ pub fn project_lifecycle_with_intervention(
         ended_at_ms,
         run_status,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::AppState;
+    use factory_store::FactoryStore;
+
+    #[test]
+    fn startup_reconciliation_preserves_parked_legacy_v1_attempts_and_escalates_manual_m0() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "factory-watcher-reconcile-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let store = FactoryStore::open_in_memory().unwrap();
+        let ws = RequirementWorkspace::new(
+            "/work/p/r1",
+            vec![RepoWorktree {
+                repo_id: "repo-1".into(),
+                slug: "app".into(),
+                path: "/work/p/r1/repos/app".into(),
+                branch: "factory/r1".into(),
+                base_ref: "main".into(),
+            }],
+        )
+        .unwrap();
+        store
+            .upsert_node(&Node {
+                id: NodeId::local(),
+                label: "local".into(),
+                transport_kind: TransportKind::Local,
+                mux_kind: MuxKind::Rex,
+                ssh_host: None,
+                work_root: "/work".into(),
+                projects_root: None,
+                max_concurrent_stages: Some(2),
+                health: NodeHealth {
+                    status: NodeStatus::Online,
+                    message: None,
+                    git_available: true,
+                    mux_available: true,
+                    harness_available: true,
+                    checked_at_ms: 1,
+                },
+            })
+            .unwrap();
+        store
+            .upsert_persona(&ResolvedPersona {
+                id: "careful-implementer".into(),
+                name: "careful-implementer".into(),
+                role: "engineer".into(),
+                system_instructions: "inst".into(),
+                models: vec![ModelSpec {
+                    provider: "openai".into(),
+                    id: "gpt-6.3-astra".into(),
+                    thinking: ThinkingLevel::Low,
+                }],
+                max_transient_errors_before_failover: 2,
+                stage_budget_cap_usd: None,
+                skills: vec![],
+                extensions: vec!["factory-bridge.ts".into()],
+                mcp_allowlist: McpAllowlist::default(),
+            })
+            .unwrap();
+        store
+            .create_project_with_repositories(
+                &Project {
+                    id: "proj-1".into(),
+                    slug: "p".into(),
+                    name: "P".into(),
+                    workflow_id: "default-sdlc-v1".into(),
+                    memory_root: "/mem".into(),
+                    trust_project_pi: false,
+                    trust_project_workflows: false,
+                    strict_arch_blocking: false,
+                    created_at_ms: 1,
+                },
+                &[Repository {
+                    id: "repo-1".into(),
+                    project_id: "proj-1".into(),
+                    slug: "app".into(),
+                    local_path: "/tmp/app".into(),
+                    git_url: None,
+                    rel_path: None,
+                    default_branch: "main".into(),
+                    arch_role: "service".into(),
+                    in_repo_memory_paths: vec![],
+                }],
+            )
+            .unwrap();
+        for (req_id, run_id, att_id, reason) in [
+            ("req-v1-parked", "run-v1-parked", "att-v1-parked", None),
+            (
+                "req-m0-stranded",
+                "run-m0-stranded",
+                "att-m0-stranded",
+                Some("manual_m0_launch".to_string()),
+            ),
+        ] {
+            store
+                .upsert_requirement(&Requirement {
+                    id: req_id.into(),
+                    project_id: "proj-1".into(),
+                    slug: req_id.into(),
+                    title: req_id.into(),
+                    description: "desc".into(),
+                    target_repo_ids: vec!["repo-1".into()],
+                    workflow_family: "feature-sdlc".into(),
+                    status: RequirementStatus::Active,
+                    external_ref: None,
+                    priority: RequirementPriority::Normal,
+                    labels: vec![],
+                    preferred_workflow_id: None,
+                    external_metadata_json: None,
+                    created_at_ms: 1,
+                })
+                .unwrap();
+            store
+                .upsert_run(&Run {
+                    id: run_id.into(),
+                    requirement_id: req_id.into(),
+                    workflow_id: "default-sdlc-v1".into(),
+                    workflow_yaml: "id: default-sdlc-v1\nstages: []\n".into(),
+                    status: RunStatus::Queued,
+                    current_stage: "implement".into(),
+                    workspace: ws.clone(),
+                    workspace_materialized: true,
+                    pr_set: vec![],
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                })
+                .unwrap();
+            store
+                .upsert_stage_attempt(&StageAttempt {
+                    id: att_id.into(),
+                    run_id: run_id.into(),
+                    change_id: None,
+                    stage_id: "implement".into(),
+                    stage_kind: StageKind::Harness,
+                    board_column: SemanticBoardColumn::Implement,
+                    stage_label: Some("Implement".into()),
+                    attempt_no: 1,
+                    parent_attempt_id: None,
+                    transition_reason: reason,
+                    node_id: Some(NodeId::local()),
+                    persona_id: Some("careful-implementer".into()),
+                    mux_handle: None,
+                    last_event_offset: 0,
+                    status: StageAttemptStatus::Queued,
+                    verdict: None,
+                    outcome_transition: None,
+                    started_at_ms: 1,
+                    ended_at_ms: None,
+                })
+                .unwrap();
+        }
+        let state = AppState::new(
+            store,
+            Arc::new(factory_transport::LocalTransport::new(NodeId::local())),
+            Arc::new(factory_mux::RexAdapter::local()),
+            Arc::new(factory_harness::PiHarnessAdapter::new()),
+            base_dir,
+            false,
+        );
+        let escalated = reconcile_stranded_launch_intents(&state).unwrap();
+        assert_eq!(escalated, 1);
+        let s = state.store.lock().unwrap();
+        let v1_att = s
+            .list_stage_attempts(Some("run-v1-parked"))
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(v1_att.status, StageAttemptStatus::Queued);
+        let m0_att = s
+            .list_stage_attempts(Some("run-m0-stranded"))
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(m0_att.status, StageAttemptStatus::NeedsIntervention);
+    }
 }

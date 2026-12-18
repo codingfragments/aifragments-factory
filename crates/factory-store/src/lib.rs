@@ -841,11 +841,10 @@ impl FactoryStore {
                 mux_handle_json: Option<String>,
                 started_at_ms: i64,
                 rowid: i64,
-                transition_reason: Option<String>,
             }
             let att_row: Option<AttemptAdmissionRow> = tx
                 .query_row(
-                    "SELECT status, admitted_at_ms, mux_handle_json, started_at_ms, rowid, transition_reason
+                    "SELECT status, admitted_at_ms, mux_handle_json, started_at_ms, rowid
                      FROM stage_attempts WHERE id = ?1",
                     params![attempt_id],
                     |r| {
@@ -855,7 +854,6 @@ impl FactoryStore {
                             mux_handle_json: r.get(2)?,
                             started_at_ms: r.get(3)?,
                             rowid: r.get(4)?,
-                            transition_reason: r.get(5)?,
                         })
                     },
                 )
@@ -866,7 +864,6 @@ impl FactoryStore {
                 mux_handle_json: cur_mux,
                 started_at_ms: cur_started,
                 rowid: cur_rowid,
-                transition_reason: cur_reason,
             }) = att_row
             else {
                 return Ok(HarnessAdmissionOutcome::AlreadyNotQueued);
@@ -874,10 +871,10 @@ impl FactoryStore {
             if cur_status != "queued" || cur_admitted.is_some() || cur_mux.is_some() {
                 return Ok(HarnessAdmissionOutcome::AlreadyNotQueued);
             }
-            let is_manual = cur_reason.as_deref() == Some("manual_m0_launch");
 
             // 4. Enforce per-Node cap summed across ALL active/admitted Runs on `node_id`, PLUS
-            //    strict Node FIFO precedence across eligible non-plan-capped older attempts (P1 #3)!
+            //    strict Node FIFO precedence across ALL incoming requests (including manual M0
+            //    launches!) against older eligible automatic work (P1 #2 & P1 #3)!
             if let Some(cap) = node_cap {
                 let active_node =
                     self.count_active_harness_attempts_on_node(node_id, Some(attempt_id))?;
@@ -887,50 +884,48 @@ impl FactoryStore {
                         cap: cap as usize,
                     });
                 }
-                if !is_manual {
-                    let remaining_slots = (cap as usize).saturating_sub(active_node);
-                    let mut older_stmt = tx.prepare(
-                        "SELECT c.plan_id
-                         FROM stage_attempts a
-                         JOIN runs r ON r.id = a.run_id
-                         LEFT JOIN changes c ON c.id = a.change_id
-                         LEFT JOIN plans p ON p.id = c.plan_id
-                         WHERE COALESCE(a.node_id, 'local') = ?1
-                           AND a.id != ?2
-                           AND a.status = 'queued'
-                           AND a.stage_kind = 'harness'
-                           AND a.admitted_at_ms IS NULL
-                           AND a.mux_handle_json IS NULL
-                           AND COALESCE(a.transition_reason, '') != 'manual_m0_launch'
-                           AND r.status IN ('queued', 'running', 'waiting_for_external', 'waiting_for_human')
-                           AND (
-                             a.change_id IS NULL
-                             OR (
-                               p.status = 'active'
-                               AND c.status IN ('queued', 'running', 'waiting_for_external', 'waiting_for_human')
-                             )
-                           )
-                           AND (a.started_at_ms < ?3 OR (a.started_at_ms = ?3 AND a.rowid < ?4))",
-                    )?;
-                    let older_eligible = older_stmt
-                        .query_map(
-                            params![node_id, attempt_id, cur_started, cur_rowid],
-                            |r| r.get::<_, Option<String>>(0),
-                        )?
-                        .filter_map(|r| r.ok())
-                        .filter(|pid_opt| {
-                            pid_opt
-                                .as_ref()
-                                .map(|pid| !blocked_plan_ids.iter().any(|b| b == pid))
-                                .unwrap_or(true)
-                        })
-                        .count();
-                    if older_eligible >= remaining_slots {
-                        return Ok(HarnessAdmissionOutcome::ParkedNodeCap {
-                            active: active_node,
-                            cap: cap as usize,
-                        });
-                    }
+                let remaining_slots = (cap as usize).saturating_sub(active_node);
+                let mut older_stmt = tx.prepare(
+                    "SELECT c.plan_id
+                     FROM stage_attempts a
+                     JOIN runs r ON r.id = a.run_id
+                     LEFT JOIN changes c ON c.id = a.change_id
+                     LEFT JOIN plans p ON p.id = c.plan_id
+                     WHERE COALESCE(a.node_id, 'local') = ?1
+                       AND a.id != ?2
+                       AND a.status = 'queued'
+                       AND a.stage_kind = 'harness'
+                       AND a.admitted_at_ms IS NULL
+                       AND a.mux_handle_json IS NULL
+                       AND COALESCE(a.transition_reason, '') != 'manual_m0_launch'
+                       AND r.status IN ('queued', 'running', 'waiting_for_external', 'waiting_for_human')
+                       AND (
+                         a.change_id IS NULL
+                         OR (
+                           p.status = 'active'
+                           AND c.status IN ('queued', 'running', 'waiting_for_external', 'waiting_for_human')
+                         )
+                       )
+                       AND (a.started_at_ms < ?3 OR (a.started_at_ms = ?3 AND a.rowid < ?4))",
+                )?;
+                let older_eligible = older_stmt
+                    .query_map(
+                        params![node_id, attempt_id, cur_started, cur_rowid],
+                        |r| r.get::<_, Option<String>>(0),
+                    )?
+                    .filter_map(|r| r.ok())
+                    .filter(|pid_opt| {
+                        pid_opt
+                            .as_ref()
+                            .map(|pid| !blocked_plan_ids.iter().any(|b| b == pid))
+                            .unwrap_or(true)
+                    })
+                    .count();
+                if older_eligible >= remaining_slots {
+                    return Ok(HarnessAdmissionOutcome::ParkedNodeCap {
+                        active: active_node,
+                        cap: cap as usize,
+                    });
                 }
             }
 
@@ -984,6 +979,33 @@ impl FactoryStore {
                 return Ok(HarnessAdmissionOutcome::AlreadyNotQueued);
             }
             Ok(HarnessAdmissionOutcome::Admitted)
+        })
+    }
+
+    /// Atomically quarantine BOTH the Run AND its Change (when Change-scoped) as
+    /// `NeedsIntervention` on a post-spawn `finalize_stage_launch` failure WITHOUT releasing
+    /// `admitted_at_ms` so neither reconciliation nor startup recovery can ever overwrite the
+    /// quarantine or double-spawn a duplicate harness session (P0 #1).
+    pub fn quarantine_post_spawn_failure_atomic(
+        &self,
+        run_id: &str,
+        change_id: Option<&str>,
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        let run_ni = encode_enum(&RunStatus::NeedsIntervention)?;
+        let ch_ni = encode_enum(&ChangeStatus::NeedsIntervention)?;
+        self.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                params![run_ni, now_ms, run_id],
+            )?;
+            if let Some(cid) = change_id {
+                tx.execute(
+                    "UPDATE changes SET status = ?1, updated_at_ms = ?2 WHERE id = ?3 AND run_id = ?4",
+                    params![ch_ni, now_ms, cid, run_id],
+                )?;
+            }
+            Ok(())
         })
     }
 

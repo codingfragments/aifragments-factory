@@ -200,6 +200,8 @@ pub enum GateModalKind {
         concurrency_report: Option<PlanConcurrencyReport>,
         /// Visible error if structured concurrency report failed to load (never silently ignored — P1 #9).
         concurrency_error: Option<String>,
+        /// Manual scroll position (`None` = auto-follow transition cursor; `Some(y)` = explicit report scroll — P1 #7).
+        report_scroll: Option<u16>,
         /// Explicit operator acknowledgment toggle (`b`) for `Blocker` findings under `block_on_overlap`.
         acknowledge_blockers: bool,
         note: String,
@@ -263,6 +265,7 @@ impl GateModalState {
                 selected_idx: None,
                 concurrency_report: None,
                 concurrency_error: None,
+                report_scroll: None,
                 acknowledge_blockers: false,
                 note: String::new(),
                 editing_note: false,
@@ -1510,6 +1513,8 @@ impl App {
                 transitions,
                 cursor,
                 selected_idx,
+                concurrency_report,
+                report_scroll,
                 acknowledge_blockers,
                 note,
                 editing_note,
@@ -1517,19 +1522,41 @@ impl App {
             } => match key.code {
                 KeyCode::Tab => {
                     *editing_note = !*editing_note;
+                    *report_scroll = None;
+                    None
+                }
+                KeyCode::PageUp | KeyCode::Char('[') if !*editing_note => {
+                    *report_scroll = Some(match *report_scroll {
+                        None => 0,
+                        Some(y) => y.saturating_sub(3),
+                    });
+                    None
+                }
+                KeyCode::PageDown | KeyCode::Char(']') if !*editing_note => {
+                    *report_scroll = Some(report_scroll.unwrap_or(0).saturating_add(3));
                     None
                 }
                 KeyCode::Char('b') if !*editing_note => {
-                    *acknowledge_blockers = !*acknowledge_blockers;
+                    // P1 #7: Only allow blocker acknowledgment when a loaded report actually has Blockers!
+                    let has_blockers = concurrency_report.as_ref().is_some_and(|r| {
+                        r.findings
+                            .iter()
+                            .any(|f| f.severity == ConcurrencyFindingSeverity::Blocker)
+                    });
+                    if has_blockers {
+                        *acknowledge_blockers = !*acknowledge_blockers;
+                    }
                     None
                 }
                 KeyCode::Up | KeyCode::Left | KeyCode::Char('k') if !*editing_note => {
+                    *report_scroll = None;
                     if *cursor > 0 {
                         *cursor -= 1;
                     }
                     None
                 }
                 KeyCode::Down | KeyCode::Right | KeyCode::Char('j') if !*editing_note => {
+                    *report_scroll = None;
                     if *cursor + 1 < transitions.len() {
                         *cursor += 1;
                     }

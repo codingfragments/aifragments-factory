@@ -2428,7 +2428,9 @@ impl FactoryStore {
     }
 
     /// Atomically commit Change-loop fan-out (Plan + Changes + Queued initial attempts + optional
-    /// deletion of `control/pending_action/schedule_loop`) in ONE `BEGIN IMMEDIATE` transaction (P0 #1).
+    /// deletion of `control/pending_action/schedule_loop`) in ONE `BEGIN IMMEDIATE` transaction
+    /// (P0 #1: authoritatively refuses to overwrite a `NeedsIntervention`, `PausedForTakeover`,
+    /// or terminal Run!).
     pub fn commit_change_loop_fanout_atomic(
         &self,
         run_id: &str,
@@ -2439,6 +2441,28 @@ impl FactoryStore {
         now_ms: i64,
     ) -> StoreResult<()> {
         self.with_write_tx(|tx| {
+            let run_status: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM runs WHERE id = ?1",
+                    params![run_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if matches!(
+                run_status.as_deref(),
+                None | Some(
+                    "needs_intervention"
+                        | "paused_for_takeover"
+                        | "completed"
+                        | "failed"
+                        | "cancelled"
+                )
+            ) {
+                return Err(StoreError::TransitionConflict(format!(
+                    "cannot commit change_loop fanout for run `{run_id}` in status {:?}",
+                    run_status
+                )));
+            }
             self.upsert_plan(plan)?;
             for ch in changes {
                 self.upsert_change(ch)?;

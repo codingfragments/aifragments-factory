@@ -953,10 +953,11 @@ mod tests {
         assert_eq!(after_finalize.status, StageAttemptStatus::PausedForTakeover);
         assert_eq!(after_finalize.mux_handle, Some(attached_handle));
 
-        // P1-4: Stranded Queued launch intent with no mux_handle is reconciled on startup!
+        // P1-4: Stranded manual M0 Queued launch intent with no mux_handle is reconciled on startup!
         let mut att_stranded = att.clone();
         att_stranded.id = "att-stranded-1".into();
         att_stranded.stage_id = "test".into();
+        att_stranded.transition_reason = Some("manual_m0_launch".into());
         att_stranded.status = StageAttemptStatus::Queued;
         att_stranded.mux_handle = None;
         store.upsert_stage_attempt(&att_stranded).unwrap();

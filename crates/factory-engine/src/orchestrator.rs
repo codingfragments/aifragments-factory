@@ -1312,15 +1312,15 @@ impl FactoryEngine {
             Ok(finalized) => Ok((finalized, bundle_hash)),
             Err(err) => {
                 // P0 #1: Post-spawn DB persistence failed AFTER a live mux handle was created!
-                // Best-effort terminate the orphaned block AND fail closed by quarantining the
-                // Run (`NeedsIntervention`) WITHOUT releasing `admitted_at_ms` so NO watcher or
-                // startup recovery can ever double-spawn a duplicate live harness session!
+                // Best-effort terminate the orphaned block AND fail closed by quarantining BOTH
+                // the Run AND its Change (`NeedsIntervention`) WITHOUT releasing `admitted_at_ms`
+                // so neither reconciliation nor startup recovery can ever overwrite quarantine or
+                // double-spawn a duplicate live harness session!
                 let _ = self.mux.kill_block(&mux_handle).await;
                 let _ = with_store(store, |s| {
-                    let _ = s.update_run_status(
+                    let _ = s.quarantine_post_spawn_failure_atomic(
                         &run.id,
-                        RunStatus::NeedsIntervention,
-                        None,
+                        attempt.change_id.as_deref(),
                         chrono::Utc::now().timestamp_millis(),
                     );
                     Ok(())
@@ -3304,7 +3304,7 @@ impl FactoryEngine {
                                 &run,
                                 &workflow,
                                 next_stage,
-                                &gated_attempt.id,
+                                Some(&gated_attempt.id),
                                 gated_attempt.change_id.as_deref(),
                                 now_ms,
                             )
@@ -4018,7 +4018,18 @@ impl FactoryEngine {
                         Ok(proj.zip(req).zip(run))
                     })?;
                     if let Some(((project, requirement), run)) = ctx_opt {
-                        if run.status != RunStatus::PausedForTakeover {
+                        // P0 #1: Strictly skip scheduling when the Run is `PausedForTakeover` OR
+                        // quarantined in `NeedsIntervention` (preserving intent until resolved);
+                        // clear obsolete intent only on terminal Runs!
+                        if matches!(
+                            run.status,
+                            RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
+                        ) {
+                            clear_intent = true;
+                        } else if !matches!(
+                            run.status,
+                            RunStatus::PausedForTakeover | RunStatus::NeedsIntervention
+                        ) {
                             // P1 #3: Drain older parked eligible attempts FIRST so newly scheduled
                             // Changes NEVER jump ahead of older queued work!
                             let _ = self
@@ -4717,7 +4728,7 @@ impl FactoryEngine {
                         run,
                         workflow,
                         next_stage,
-                        &parent_attempt.id,
+                        Some(&parent_attempt.id),
                         change_id,
                         now_ms,
                     )
@@ -5508,60 +5519,18 @@ impl FactoryEngine {
         run: &Run,
         workflow: &WorkflowSpecV2,
         next_stage: &WorkflowStageSpecV2,
-        parent_attempt_id: &str,
+        parent_attempt_id: Option<&str>,
         change_id: Option<&str>,
         now_ms: i64,
     ) -> EngineResult<Vec<String>> {
         let mut gate_artifact_ids: Vec<String> = with_store(store, |s| {
-            let run_attempts = s.list_stage_attempts(Some(&run.id))?;
-            let all_arts = s.list_artifacts()?;
-            let mut ids = Vec::new();
-            if next_stage.review_artifacts.is_empty() {
-                for art in all_arts {
-                    if art.attempt_id == parent_attempt_id {
-                        ids.push(art.id);
-                    }
-                }
-            } else {
-                // Index eligible producer attempts in this Run (immediate parent + Succeeded attempts)
-                let attempt_by_id: std::collections::BTreeMap<&str, &StageAttempt> =
-                    run_attempts.iter().map(|a| (a.id.as_str(), a)).collect();
-                for wanted_name in &next_stage.review_artifacts {
-                    // Prefer same-scope (matching `change_id`), then Run-level (`change_id: None`)
-                    let mut best_same: Option<(&ArtifactRecord, i64, u32)> = None;
-                    let mut best_run: Option<(&ArtifactRecord, i64, u32)> = None;
-                    for art in &all_arts {
-                        if art.name != *wanted_name {
-                            continue;
-                        }
-                        let Some(att) = attempt_by_id.get(art.attempt_id.as_str()) else {
-                            continue;
-                        };
-                        let producer_ok = att.id == parent_attempt_id
-                            || att.status == StageAttemptStatus::Succeeded;
-                        if !producer_ok {
-                            continue;
-                        }
-                        let key = (art.created_at_ms, att.attempt_no);
-                        if att.change_id.as_deref() == change_id {
-                            if best_same.map(|b| key > (b.1, b.2)).unwrap_or(true) {
-                                best_same = Some((art, key.0, key.1));
-                            }
-                        } else if change_id.is_some()
-                            && att.change_id.is_none()
-                            && best_run.map(|b| key > (b.1, b.2)).unwrap_or(true)
-                        {
-                            best_run = Some((art, key.0, key.1));
-                        }
-                    }
-                    if let Some((art, _, _)) = best_same.or(best_run)
-                        && !ids.contains(&art.id)
-                    {
-                        ids.push(art.id.clone());
-                    }
-                }
-            }
-            Ok(ids)
+            resolve_declared_review_artifact_ids(
+                s,
+                &run.id,
+                change_id,
+                parent_attempt_id,
+                &next_stage.review_artifacts,
+            )
         })?;
 
         // P1 #7: Generate pinned `plan-concurrency-report.json` for BOTH editable plan signoff
@@ -5599,9 +5568,17 @@ impl FactoryEngine {
                     .into_iter()
                     .filter(|r| r.project_id == project.id)
                     .collect();
-                Ok((plan_opt, repos))
+                let owner_att = parent_attempt_id.map(ToOwned::to_owned).or_else(|| {
+                    s.list_stage_attempts(Some(&run.id))
+                        .ok()?
+                        .into_iter()
+                        .rev()
+                        .map(|a| a.id)
+                        .next()
+                });
+                Ok((plan_opt, repos, owner_att))
             })?;
-            if let (Some(plan_row), proj_repos) = maybe_plan_and_repos {
+            if let (Some(plan_row), proj_repos, Some(owner_att_id)) = maybe_plan_and_repos {
                 let plan_spec = parse_and_validate_plan_yaml(&plan_row.plan_yaml)?;
                 let topology = load_optional_topology(project)?;
                 let exec_mode = cl_stage
@@ -5618,7 +5595,7 @@ impl FactoryEngine {
                 let art_dir = self
                     .work_root
                     .join("stages")
-                    .join(parent_attempt_id)
+                    .join(&owner_att_id)
                     .join("artifacts");
                 self.transport.ensure_dir(&art_dir).await?;
                 let art_path = art_dir.join("plan-concurrency-report.json");
@@ -5626,7 +5603,7 @@ impl FactoryEngine {
                 let art_id = format!("art-{}", Uuid::new_v4().simple());
                 let art_record = ArtifactRecord {
                     id: art_id.clone(),
-                    attempt_id: parent_attempt_id.to_string(),
+                    attempt_id: owner_att_id,
                     name: "plan-concurrency-report.json".into(),
                     sha256: factory_memory::sha256_hex(&bytes),
                     rel_path: "artifacts/plan-concurrency-report.json".into(),
@@ -5796,6 +5773,22 @@ impl FactoryEngine {
                             Ok(Some(att_id))
                         }
                         StageKind::Human => {
+                            // P1 #6: Resolve declared `review_artifacts` + existing concurrency
+                            // report for outer `all_merged` Human successors too!
+                            let mut art_ids = resolve_declared_review_artifact_ids(
+                                s,
+                                run_id,
+                                None,
+                                None,
+                                &outer_stage.review_artifacts,
+                            )?;
+                            attach_existing_concurrency_artifact_if_needed(
+                                s,
+                                run_id,
+                                workflow,
+                                outer_stage,
+                                &mut art_ids,
+                            )?;
                             let (att, gate) = build_human_stage_and_gate(
                                 &prior,
                                 run_id,
@@ -5803,7 +5796,7 @@ impl FactoryEngine {
                                 outer_stage,
                                 None,
                                 Some("all_changes_merged"),
-                                vec![],
+                                art_ids,
                                 now_ms,
                             );
                             s.open_human_stage_and_gate_atomic(&att, &gate, now_ms)?;
@@ -5940,6 +5933,20 @@ impl FactoryEngine {
                     )
                 }
                 StageKind::Human => {
+                    // P1 #6 & P1 #7: Resolve declared `review_artifacts` + pinned concurrency
+                    // report for outer `all_merged` Human successors reached via human merge!
+                    let art_ids = self
+                        .collect_human_gate_artifact_ids(
+                            store,
+                            project,
+                            run,
+                            workflow,
+                            outer_stage,
+                            Some(&gated_attempt.id),
+                            None,
+                            now_ms,
+                        )
+                        .await?;
                     let (att, g) = build_human_stage_and_gate(
                         prior_attempts,
                         &run.id,
@@ -5947,7 +5954,7 @@ impl FactoryEngine {
                         outer_stage,
                         Some(&gated_attempt.id),
                         Some("all_changes_merged"),
-                        vec![],
+                        art_ids,
                         now_ms,
                     );
                     (att, Some(g), None)
@@ -7547,6 +7554,103 @@ fn sanitize_fts_query(text: &str) -> String {
         }
     }
     terms.join(" OR ")
+}
+
+/// Shared scope-aware resolver for declared `review_artifacts` across ALL Human-stage entry paths
+/// (Harness->Human, Human->Human, Sensor->Human, outer `all_merged`->Human — P1 #6).
+pub(crate) fn resolve_declared_review_artifact_ids(
+    s: &FactoryStore,
+    run_id: &str,
+    change_id: Option<&str>,
+    parent_attempt_id: Option<&str>,
+    review_artifacts: &[String],
+) -> EngineResult<Vec<String>> {
+    let run_attempts = s.list_stage_attempts(Some(run_id))?;
+    let all_arts = s.list_artifacts()?;
+    let mut ids = Vec::new();
+    if review_artifacts.is_empty() {
+        if let Some(pid) = parent_attempt_id {
+            for art in all_arts {
+                if art.attempt_id == pid {
+                    ids.push(art.id);
+                }
+            }
+        }
+        return Ok(ids);
+    }
+    let attempt_by_id: std::collections::BTreeMap<&str, &StageAttempt> =
+        run_attempts.iter().map(|a| (a.id.as_str(), a)).collect();
+    for wanted_name in review_artifacts {
+        let mut best_same: Option<(&ArtifactRecord, i64, u32)> = None;
+        let mut best_run: Option<(&ArtifactRecord, i64, u32)> = None;
+        for art in &all_arts {
+            if art.name != *wanted_name {
+                continue;
+            }
+            let Some(att) = attempt_by_id.get(art.attempt_id.as_str()) else {
+                continue;
+            };
+            let producer_ok = parent_attempt_id == Some(att.id.as_str())
+                || att.status == StageAttemptStatus::Succeeded;
+            if !producer_ok {
+                continue;
+            }
+            let key = (art.created_at_ms, att.attempt_no);
+            if att.change_id.as_deref() == change_id {
+                if best_same.map(|b| key > (b.1, b.2)).unwrap_or(true) {
+                    best_same = Some((art, key.0, key.1));
+                }
+            } else if change_id.is_some()
+                && att.change_id.is_none()
+                && best_run.map(|b| key > (b.1, b.2)).unwrap_or(true)
+            {
+                best_run = Some((art, key.0, key.1));
+            }
+        }
+        if let Some((art, _, _)) = best_same.or(best_run)
+            && !ids.contains(&art.id)
+        {
+            ids.push(art.id.clone());
+        }
+    }
+    Ok(ids)
+}
+
+/// For synchronous Human-stage entry paths (sensor / outer `all_merged`), attach the latest
+/// `plan-concurrency-report.json` artifact in `run_id` whenever `stage` allows plan edits or
+/// transitions into a `StageKind::ChangeLoop` (P1 #6 & P1 #7).
+pub(crate) fn attach_existing_concurrency_artifact_if_needed(
+    s: &FactoryStore,
+    run_id: &str,
+    workflow: &WorkflowSpecV2,
+    stage: &WorkflowStageSpecV2,
+    art_ids: &mut Vec<String>,
+) -> EngineResult<()> {
+    let enters_change_loop = stage.allow_plan_edit
+        || stage.transitions.values().any(|tid| {
+            workflow
+                .stages
+                .iter()
+                .any(|st| st.id == *tid && st.kind == StageKind::ChangeLoop)
+        });
+    if !enters_change_loop {
+        return Ok(());
+    }
+    let run_att_ids: std::collections::BTreeSet<String> = s
+        .list_stage_attempts(Some(run_id))?
+        .into_iter()
+        .map(|a| a.id)
+        .collect();
+    if let Some(latest_conc) = s
+        .list_artifacts()?
+        .into_iter()
+        .filter(|a| a.name == "plan-concurrency-report.json" && run_att_ids.contains(&a.attempt_id))
+        .max_by_key(|a| a.created_at_ms)
+        && !art_ids.contains(&latest_conc.id)
+    {
+        art_ids.push(latest_conc.id);
+    }
+    Ok(())
 }
 
 fn slugify_short(input: &str) -> String {

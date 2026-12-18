@@ -1374,19 +1374,218 @@ stages:
         assert_eq!(run_after.status, RunStatus::Running);
     }
 
-    // P0 #1: Post-spawn quarantined Run (`NeedsIntervention`) is NEVER cleared by
-    // `clear_stale_harness_admissions()` so startup recovery can never double-spawn!
+    // P0 #1: Real admitted reservation + post-spawn quarantine survives `commit_change_loop_fanout_atomic`
+    // AND `clear_stale_harness_admissions()` (count stays active, zero double-spawn possible)!
     {
         let s = store.lock().unwrap();
-        s.update_run_status("run-fifo", RunStatus::NeedsIntervention, None, 40)
+        // Complete `att-b` so `att-c` can obtain a REAL admitted reservation (`admitted_at_ms = Some(...)`)
+        let mut att_b = s
+            .list_stage_attempts(Some("run-fifo"))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == "att-b")
             .unwrap();
-        // Force `att-c` into a simulated post-spawn quarantined reservation state
-        let _ = s.clear_stale_harness_admissions().unwrap();
+        att_b.status = StageAttemptStatus::Succeeded;
+        att_b.ended_at_ms = Some(35);
+        s.upsert_stage_attempt(&att_b).unwrap();
+    }
+    assert_eq!(
+        StageAdmissionController::admit_or_park(&store, "run-fifo", "att-c", 36).unwrap(),
+        AdmissionDecision::Admitted
+    );
+    {
+        let s = store.lock().unwrap();
+        assert_eq!(
+            s.count_active_harness_attempts_on_node(NodeId::local().as_str(), None)
+                .unwrap(),
+            1
+        );
+        // Simulate post-spawn `finalize_stage_launch` failure quarantine!
+        s.quarantine_post_spawn_failure_atomic("run-fifo", Some("ch-c"), 40)
+            .unwrap();
+        // `commit_change_loop_fanout_atomic` MUST authoritatively reject overwriting the quarantined Run!
+        let plan_fifo = s
+            .list_plans(Some("run-fifo"))
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
         assert!(
-            !s.list_eligible_queued_harness_attempts_fifo()
+            s.commit_change_loop_fanout_atomic("run-fifo", &plan_fifo, &[], &[], true, 41)
+                .is_err()
+        );
+        // Startup `clear_stale_harness_admissions()` MUST NOT release the quarantined reservation!
+        assert_eq!(s.clear_stale_harness_admissions().unwrap(), 0);
+        assert_eq!(
+            s.count_active_harness_attempts_on_node(NodeId::local().as_str(), None)
+                .unwrap(),
+            1
+        );
+        let run_q = s
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == "run-fifo")
+            .unwrap();
+        assert_eq!(run_q.status, RunStatus::NeedsIntervention);
+        let ch_q = s
+            .list_changes(Some("run-fifo"), None)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == "ch-c")
+            .unwrap();
+        assert_eq!(ch_q.status, ChangeStatus::NeedsIntervention);
+    }
+
+    // P1 #2: Incoming `manual_m0_launch` MUST respect strict Node FIFO precedence against older
+    // eligible automatic work when `node_cap = 1`!
+    {
+        let s = store.lock().unwrap();
+        let mut node = s.list_nodes().unwrap().pop().unwrap();
+        // 1 quarantined reservation on local + 1 free slot -> set cap = 2 (1 remaining slot!)
+        node.max_concurrent_stages = Some(2);
+        s.upsert_node(&node).unwrap();
+        for (req_id, run_id, att_id, started, reason) in [
+            (
+                "req-auto-older",
+                "run-auto-older",
+                "att-auto-older",
+                100i64,
+                None,
+            ),
+            (
+                "req-man-newer",
+                "run-man-newer",
+                "att-man-newer",
+                110i64,
+                Some("manual_m0_launch".to_string()),
+            ),
+        ] {
+            s.upsert_requirement(&Requirement {
+                id: req_id.into(),
+                project_id: "proj-fifo".into(),
+                slug: req_id.into(),
+                title: req_id.into(),
+                description: "desc".into(),
+                target_repo_ids: vec!["repo-fifo".into()],
+                workflow_family: "bmad-agile".into(),
+                status: RequirementStatus::Active,
+                external_ref: None,
+                priority: RequirementPriority::Normal,
+                labels: vec![],
+                preferred_workflow_id: None,
+                external_metadata_json: None,
+                created_at_ms: started,
+            })
+            .unwrap();
+            s.upsert_run(&Run {
+                id: run_id.into(),
+                requirement_id: req_id.into(),
+                workflow_id: "cap1-fifo-v2".into(),
+                workflow_yaml: CAP1_WF.into(),
+                status: RunStatus::Queued,
+                current_stage: "implement".into(),
+                workspace: ws.clone(),
+                workspace_materialized: true,
+                pr_set: vec![],
+                created_at_ms: started,
+                updated_at_ms: started,
+            })
+            .unwrap();
+            s.upsert_stage_attempt(&StageAttempt {
+                id: att_id.into(),
+                run_id: run_id.into(),
+                change_id: None,
+                stage_id: "implement".into(),
+                stage_kind: StageKind::Harness,
+                board_column: SemanticBoardColumn::Implement,
+                stage_label: Some("Implement".into()),
+                attempt_no: 1,
+                parent_attempt_id: None,
+                transition_reason: reason,
+                node_id: Some(NodeId::local()),
+                persona_id: Some("careful-implementer".into()),
+                mux_handle: None,
+                last_event_offset: 0,
+                status: StageAttemptStatus::Queued,
+                verdict: None,
+                outcome_transition: None,
+                started_at_ms: started,
+                ended_at_ms: None,
+            })
+            .unwrap();
+        }
+    }
+    // Newer manual launch CANNOT jump ahead of older eligible automatic attempt on the same Node!
+    assert_eq!(
+        StageAdmissionController::admit_or_park(&store, "run-man-newer", "att-man-newer", 120)
+            .unwrap(),
+        AdmissionDecision::ParkedNodeCap { active: 1, cap: 2 }
+    );
+    // Older automatic attempt IS admitted!
+    assert_eq!(
+        StageAdmissionController::admit_or_park(&store, "run-auto-older", "att-auto-older", 121)
+            .unwrap(),
+        AdmissionDecision::Admitted
+    );
+
+    // P1 #4: BOTH Harness->Wait (`transition_completed_attempt_to_external_wait_atomic`) AND
+    // Human->Wait (`consume_human_stage_decision_and_transition_atomic`) durably persist
+    // `control/pending_action/schedule_loop` inside the Wait commit transaction!
+    {
+        let s = store.lock().unwrap();
+        // Reset `run-fifo` to Running and set `att-b` as unconsumed Succeeded for Harness->Wait
+        s.update_run_status("run-fifo", RunStatus::Running, None, 200)
+            .unwrap();
+        let mut att_b = s
+            .list_stage_attempts(Some("run-fifo"))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == "att-b")
+            .unwrap();
+        att_b.verdict = Some(StageVerdict::Pass);
+        s.upsert_stage_attempt(&att_b).unwrap();
+        let wait_att = StageAttempt {
+            id: "att-b-wait".into(),
+            run_id: "run-fifo".into(),
+            change_id: Some("ch-b".into()),
+            stage_id: "pr_wait".into(),
+            stage_kind: StageKind::Wait,
+            board_column: SemanticBoardColumn::PrAndMerge,
+            stage_label: Some("PR Wait".into()),
+            attempt_no: 1,
+            parent_attempt_id: Some("att-b".into()),
+            transition_reason: Some("pass".into()),
+            node_id: Some(NodeId::local()),
+            persona_id: None,
+            mux_handle: None,
+            last_event_offset: 0,
+            status: StageAttemptStatus::WaitingForExternal,
+            verdict: None,
+            outcome_transition: None,
+            started_at_ms: 205,
+            ended_at_ms: None,
+        };
+        let ext_wait = ExternalWait {
+            id: "wait-b".into(),
+            run_id: "run-fifo".into(),
+            attempt_id: "att-b-wait".into(),
+            plugin_id: "pr-sensor".into(),
+            status: ExternalWaitStatus::Pending,
+            sensor_config_json: "{}".into(),
+            created_at_ms: 205,
+            resolved_at_ms: None,
+            consumed_at_ms: None,
+        };
+        s.transition_completed_attempt_to_external_wait_atomic(
+            "run-fifo", "att-b", &wait_att, &ext_wait, true, 205,
+        )
+        .unwrap();
+        assert!(
+            s.list_task_memory_entries("run-fifo", None)
                 .unwrap()
                 .iter()
-                .any(|a| a.run_id == "run-fifo")
+                .any(|e| e.mem_key == "control/pending_action/schedule_loop")
         );
     }
 }

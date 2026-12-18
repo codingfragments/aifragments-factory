@@ -51,8 +51,10 @@
 	let acknowledgedForYaml = $state<Record<string, string>>({});
 	let refreshedConcurrency = $state<Record<string, PlanConcurrencyReport | null>>({});
 	let analyzedPlanYaml = $state<Record<string, string>>({});
-	let structuredRunConcurrency = $state<PlanConcurrencyReport | null>(null);
-	let structuredConcurrencyError = $state<string | null>(null);
+	// P1 #5: Key structured reports & errors strictly by `runId` so navigating between Runs
+	// NEVER leaks a previous Run's findings or suppresses a failed fetch!
+	let structuredConcurrencyByRun = $state<Record<string, PlanConcurrencyReport | null>>({});
+	let structuredConcurrencyErrorByRun = $state<Record<string, string | null>>({});
 	let analyzePlanError = $state<Record<string, string | null>>({});
 	let analyzingGateId = $state<string | null>(null);
 	let historyView = $state<'dag' | 'list'>('dag');
@@ -121,22 +123,34 @@
 				}
 			}
 		}
-		// P1 #9: Load full untruncated structured concurrency report via dedicated API endpoint
-		// so large plans (>256 KiB artifact cap) never silently lose blockers!
-		if (needsStructuredConcurrency && runId && !missionStore.staticMode) {
+		// P1 #4 & P1 #5: Load full untruncated structured concurrency report keyed by `reqRunId`
+		// so large plans (>256 KiB artifact cap) render ALL structured findings and Run navigation
+		// never leaks stale reports or suppresses errors!
+		const reqRunId = runId;
+		if (needsStructuredConcurrency && reqRunId && !missionStore.staticMode) {
 			let cancelled = false;
 			factoryApi
-				.getRunConcurrencyReport(runId)
+				.getRunConcurrencyReport(reqRunId)
 				.then((rep) => {
 					if (!cancelled) {
-						structuredRunConcurrency = rep;
-						structuredConcurrencyError = null;
+						structuredConcurrencyByRun = { ...structuredConcurrencyByRun, [reqRunId]: rep };
+						structuredConcurrencyErrorByRun = {
+							...structuredConcurrencyErrorByRun,
+							[reqRunId]: null
+						};
 					}
 				})
 				.catch((err) => {
 					if (!cancelled) {
-						structuredConcurrencyError =
-							err instanceof Error ? err.message : 'Failed to load structured concurrency report';
+						// Clear any stale cached report for this Run so the error banner is never suppressed!
+						structuredConcurrencyByRun = { ...structuredConcurrencyByRun, [reqRunId]: null };
+						structuredConcurrencyErrorByRun = {
+							...structuredConcurrencyErrorByRun,
+							[reqRunId]:
+								err instanceof Error
+									? err.message
+									: 'Failed to load structured concurrency report'
+						};
 					}
 				});
 			return () => {
@@ -709,14 +723,22 @@
 							{@const hasConcurrencyArtifact = linkedArts.some(
 								(a) => a.name === 'plan-concurrency-report.json'
 							)}
-							{@const baseConc =
-								structuredRunConcurrency ??
-								linkedArts
-									.map((a) =>
-										tryParseConcurrencyReport(missionStore.artifactContents[a.id]?.content)
-									)
-									.find((r) => r !== null) ??
-								null}
+							{@const gateRequiresConcurrency = hsd.allow_plan_edit || hasConcurrencyArtifact}
+							{@const runStructuredConc = gateRequiresConcurrency
+								? (structuredConcurrencyByRun[runId] ?? null)
+								: null}
+							{@const runStructuredErr = gateRequiresConcurrency
+								? (structuredConcurrencyErrorByRun[runId] ?? null)
+								: null}
+							{@const baseConc = gateRequiresConcurrency
+								? (runStructuredConc ??
+									linkedArts
+										.map((a) =>
+											tryParseConcurrencyReport(missionStore.artifactContents[a.id]?.content)
+										)
+										.find((r) => r !== null) ??
+									null)
+								: null}
 							{@const activeConc = hasEditedYaml
 								? hasFreshEditedAnalysis
 									? refreshedConcurrency[gate.id]!
@@ -725,7 +747,9 @@
 							{@const hasBlockers =
 								activeConc?.findings.some((f) => f.severity === 'blocker') ?? false}
 							{@const canAckCurrentRevision =
-								hasBlockers && (!hasEditedYaml || hasFreshEditedAnalysis)}
+								gateRequiresConcurrency &&
+								hasBlockers &&
+								(!hasEditedYaml || hasFreshEditedAnalysis)}
 							<div class="space-y-3">
 								<div class="space-y-1">
 									<div class="text-xs font-semibold text-ctp-text">
@@ -741,7 +765,10 @@
 										{#each linkedArts as art (art.id)}
 											{@const loaded = missionStore.artifactContents[art.id]}
 											{@const arch = tryParseArchReport(loaded?.content)}
-											{@const conc = tryParseConcurrencyReport(loaded?.content)}
+											{@const conc =
+												art.name === 'plan-concurrency-report.json'
+													? (runStructuredConc ?? tryParseConcurrencyReport(loaded?.content))
+													: tryParseConcurrencyReport(loaded?.content)}
 											<div class="rounded border border-ctp-surface0 bg-ctp-base p-2.5 space-y-1.5">
 												<div class="flex items-center justify-between text-[11px] font-mono">
 													<span class="text-ctp-lavender font-semibold">{art.name}</span>
@@ -794,9 +821,44 @@
 									</div>
 								{/if}
 
-								{#if hasConcurrencyArtifact && structuredConcurrencyError && !baseConc}
+								{#if gateRequiresConcurrency && !hasConcurrencyArtifact && baseConc}
+									<div class="rounded border border-ctp-surface0 bg-ctp-base p-2.5 space-y-2 text-xs">
+										<div class="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+											<span class="text-ctp-lavender font-semibold">plan-concurrency-report</span>
+											<span class="rounded bg-ctp-surface0 px-1.5 py-0.5 text-ctp-text">
+												{baseConc.waves.length} wave(s)
+											</span>
+											<span class="rounded bg-ctp-surface0 px-1.5 py-0.5 text-ctp-subtext1">
+												max parallel: {baseConc.effective_max_parallelism}/{baseConc.theoretical_max_parallelism}
+											</span>
+											<span class="rounded bg-ctp-surface0 px-1.5 py-0.5 text-ctp-subtext1">
+												{baseConc.findings.length} finding(s)
+											</span>
+										</div>
+										{#each baseConc.findings as finding, fi (fi)}
+											<div
+												class="rounded border px-2 py-1.5 space-y-0.5 text-[11px] {finding.severity ===
+												'blocker'
+													? 'border-ctp-red/50 bg-ctp-red/12 text-ctp-status-red'
+													: finding.severity === 'warning'
+														? 'border-ctp-yellow/50 bg-ctp-yellow/12 text-ctp-status-yellow'
+														: 'border-ctp-surface1 bg-ctp-mantle text-ctp-subtext1'}"
+											>
+												<div class="font-mono font-semibold uppercase">
+													{finding.severity} · {finding.kind} ({finding.change_ids.join(', ')})
+												</div>
+												<div>{finding.detail}</div>
+												<div class="text-ctp-subtext0">
+													Suggested: {finding.suggested_action}
+												</div>
+											</div>
+										{/each}
+									</div>
+								{/if}
+
+								{#if gateRequiresConcurrency && runStructuredErr && !baseConc}
 									<div class="rounded border border-ctp-red/50 bg-ctp-red/12 px-2.5 py-2 text-xs text-ctp-status-red">
-										Concurrency report error: {structuredConcurrencyError}
+										Concurrency report error: {runStructuredErr}
 									</div>
 								{/if}
 

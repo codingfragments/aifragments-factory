@@ -1333,7 +1333,7 @@ fn render_gate_modal(
                 body.push(Line::raw(""));
                 body.push(Line::from(Span::styled(
                     format!(
-                        "BMAD Concurrency: {} wave(s) · max parallel {}/{} · {} finding(s)",
+                        "BMAD Concurrency: {} wave(s) · max parallel {}/{} · {} finding(s)  (PgUp/PgDn or [/] scroll)",
                         conc.waves.len(),
                         conc.effective_max_parallelism,
                         conc.theoretical_max_parallelism,
@@ -1602,8 +1602,16 @@ fn render_gate_modal(
     let focus_end_slice = &body[..(focus_line_idx + 1).min(body.len())];
     let focus_end_row = exact_wrapped_rows(focus_end_slice, modal_rows[1].width);
     let total_body_rows = exact_wrapped_rows(&body, modal_rows[1].width);
-    let body_scroll =
-        scroll_to_keep_focus_end_visible(focus_end_row, total_body_rows, modal_rows[1].height);
+    let max_body_scroll =
+        u16::try_from(total_body_rows.saturating_sub(usize::from(modal_rows[1].height)))
+            .unwrap_or(u16::MAX);
+    let body_scroll = match &gm.kind {
+        GateModalKind::HumanStageDecision {
+            report_scroll: Some(y),
+            ..
+        } => (*y).min(max_body_scroll),
+        _ => scroll_to_keep_focus_end_visible(focus_end_row, total_body_rows, modal_rows[1].height),
+    };
 
     frame.render_widget(
         Paragraph::new(body)
