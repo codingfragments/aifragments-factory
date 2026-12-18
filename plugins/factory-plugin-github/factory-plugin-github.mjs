@@ -237,10 +237,36 @@ function handleTrackerPollIssues(params) {
 	}
 
 	const subtractOneSecondIso = (iso) => new Date(Date.parse(iso) - 1000).toISOString();
+	const bucketPages = Math.ceil(curSeen.size / FIXED_UPSTREAM_PER_PAGE);
+	const maxRequestsThisPoll = 3 * bucketPages + MAX_PAGES_PER_POLL + 8;
+	let page = 1;
+	let pageSince = curSince ? subtractOneSecondIso(curSince) : null;
+	let hitLimit = false;
+	let traversedMultiPageBucket = false;
+	let prevStableBucketTs = null;
+	let prevStableBucketSig = null;
+	let curPassBucketTs = curSince;
+	let curPassSeenNums = new Set();
+	let curPassBucketIds = [];
+	let curPassHadDupOrUnseen = false;
+
+	const resetPassTracking = (bucketTs) => {
+		curPassBucketTs = bucketTs;
+		curPassSeenNums = new Set();
+		curPassBucketIds = [];
+		curPassHadDupOrUnseen = false;
+	};
+
 	const advanceWatermark = (updatedAt, issueNumber) => {
 		if (!curSince || updatedAt > curSince) {
 			curSince = updatedAt;
 			curSeen = new Set([issueNumber]);
+			// Pass 12 P1: Immediately clear multi-page bucket reconciliation state once `curSince`
+			// advances to a strictly newer timestamp so subsequent distinct timestamps on the SAME
+			// page never spuriously re-trigger reconciliation!
+			traversedMultiPageBucket = false;
+			prevStableBucketTs = null;
+			prevStableBucketSig = null;
 		} else if (updatedAt === curSince) {
 			curSeen.add(issueNumber);
 		}
@@ -271,7 +297,7 @@ function handleTrackerPollIssues(params) {
 			: null;
 
 	const issues = [];
-	// Pass 5..Pass 10 P1:
+	// Pass 5..Pass 12 P1:
 	// - Send a conservative 1-second overlap (`since = curSince - 1s`) so equal-timestamp items are
 	//   ALWAYS returned even under strict `updated_at > since` GitHub REST semantics.
 	// - Rebase pagination back to `page = 1` whenever `curSince` advances during a page.
@@ -281,25 +307,6 @@ function handleTrackerPollIssues(params) {
 	//   Static buckets confirm in 2 passes (initial + 1 verification pass); ANY mid-poll closure,
 	//   edit, insertion, or reorder invalidates the signature and re-scans until stable (or retains
 	//   `T` if the bounded request budget expires, never skipping an issue!).
-	const bucketPages = Math.ceil(curSeen.size / FIXED_UPSTREAM_PER_PAGE);
-	const maxRequestsThisPoll = 3 * bucketPages + MAX_PAGES_PER_POLL + 8;
-	let page = 1;
-	let pageSince = curSince ? subtractOneSecondIso(curSince) : null;
-	let hitLimit = false;
-	let traversedMultiPageBucket = false;
-	let prevStableBucketTs = null;
-	let prevStableBucketSig = null;
-	let curPassBucketTs = curSince;
-	let curPassSeenNums = new Set();
-	let curPassBucketIds = [];
-	let curPassHadDupOrUnseen = false;
-
-	const resetPassTracking = (bucketTs) => {
-		curPassBucketTs = bucketTs;
-		curPassSeenNums = new Set();
-		curPassBucketIds = [];
-		curPassHadDupOrUnseen = false;
-	};
 
 	for (let reqNo = 0; reqNo < maxRequestsThisPoll; reqNo++) {
 		const sinceBeforePage = curSince;

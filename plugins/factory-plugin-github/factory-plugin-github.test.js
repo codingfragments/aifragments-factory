@@ -177,6 +177,44 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 				process.exit(0);
 			}
 
+			if (mode === 'bucket_then_20_distinct') {
+				// Pass 12 P1 reproduction: 100 seen issues at T, followed by 20 distinct timestamps on page 2!
+				// After 2 clean scans of T (4 requests total), ALL 20 issues MUST be imported in ONE poll!
+				const fs = require('node:fs');
+				const callFile = process.env.GH_CALL_COUNT_FILE;
+				const calls = fs.existsSync(callFile) ? Number(fs.readFileSync(callFile, 'utf8')) : 0;
+				fs.writeFileSync(callFile, String(calls + 1), 'utf8');
+				const full = [];
+				for (let n = 1; n <= 100; n++) {
+					full.push({
+						number: n,
+						node_id: 'I_' + n,
+						title: 'Seen ' + n,
+						body: '',
+						html_url: 'https://github.com/acme/api/issues/' + n,
+						labels: [],
+						state: 'open',
+						updated_at: '2026-12-10T10:00:00Z'
+					});
+				}
+				for (let k = 1; k <= 20; k++) {
+					const n = 100 + k;
+					const ts = new Date(Date.UTC(2026, 11, 10, 10, 0, k)).toISOString();
+					full.push({
+						number: n,
+						node_id: 'I_' + n,
+						title: 'Distinct ' + n,
+						body: '',
+						html_url: 'https://github.com/acme/api/issues/' + n,
+						labels: [],
+						state: 'open',
+						updated_at: ts
+					});
+				}
+				const out = applyStrictSince(full).slice((page - 1) * perPage, page * perPage);
+				process.stdout.write(JSON.stringify(out));
+				process.exit(0);
+			}
 			if (mode === 'reconcile_shrink_100_to_99') {
 				// Pass 11 P1 reproduction:
 				// Initial p1=#1..#100(T), p2=[#102(T+1)] -> records 1st stable sig (#1..#100), restarts p1;
@@ -808,6 +846,31 @@ describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 			// Call 0 (p1: 1..100), Call 1 (p2: 102 -> sig1=1..100), Call 2 (p1: 2..100,102 -> mismatch, sig2=2..100),
 			// Call 3 (p1: 2..100,102 -> match -> advance to T+1s), Call 4 (rebased p1 since T: [102] -> done!)
 			expect(Number(require('node:fs').readFileSync(shrinkCalls, 'utf8'))).toBe(5);
+
+			// 1g4c. Pass 12 P1: 100 seen issues at T followed by 20 distinct timestamps on page 2 (`limit=50`)
+			//       MUST import ALL 20 issues in exactly 4 upstream requests (zero spurious reconciliations)!
+			const d20Calls = join(fakeDir, 'bucket-then-20-calls.txt');
+			const seen100 = Array.from({ length: 100 }, (_, i) => i + 1);
+			const d20Res = invokePlugin(
+				{
+					jsonrpc: '2.0',
+					id: 3173,
+					method: 'tracker.poll_issues',
+					params: {
+						cursor_json: JSON.stringify({
+							since: '2026-12-10T10:00:00.000Z',
+							seen_at_since: seen100
+						}),
+						limit: 50,
+						config: { repo: 'acme/api' }
+					}
+				},
+				fakeDir,
+				{ GH_MODE: 'bucket_then_20_distinct', GH_CALL_COUNT_FILE: d20Calls }
+			);
+			expect(d20Res.error).toBeUndefined();
+			expect(d20Res.result.issues).toHaveLength(20);
+			expect(Number(require('node:fs').readFileSync(d20Calls, 'utf8'))).toBe(4);
 
 			// 1g5. Pass 9 & Pass 10 P2: Reject invalid limits (`0`, fractional `1.5`, `201`, `-1`)!
 			for (const badLim of [0, 1.5, 201, -1]) {
