@@ -225,11 +225,12 @@ impl NodeRepoResolver {
             if let Some(parent) = mirror_path.parent() {
                 transport.ensure_dir(parent).await?;
             }
-            // P1 #5: Race-safe atomic POSIX `mkdir` lock directory (`<mirror>.initlock`) ensures
-            // two concurrent initializers NEVER `mv` one bare repo inside another!
+            // P1 #5 & P2 #5: Race-safe atomic POSIX `mkdir` lock directory with non-blocking async
+            // retry aligned to `MIRROR_GIT_TIMEOUT` so concurrent initializers never block an executor thread!
             let init_lock = format!("{}.initlock", resolved.git_dir);
             let mut lock_acquired = false;
-            for _ in 0..50 {
+            let lock_deadline = std::time::Instant::now() + MIRROR_GIT_TIMEOUT;
+            while std::time::Instant::now() < lock_deadline {
                 if transport.path_exists(&head_file).await? {
                     break;
                 }
@@ -244,7 +245,7 @@ impl NodeRepoResolver {
                     lock_acquired = true;
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
 
             if lock_acquired {

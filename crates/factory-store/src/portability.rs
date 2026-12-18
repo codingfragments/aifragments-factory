@@ -793,8 +793,12 @@ impl FactoryStore {
             .into_iter()
             .map(|a| (a.id.clone(), a))
             .collect();
-        let existing_artifact_ids: BTreeSet<String> =
-            self.list_artifacts()?.into_iter().map(|a| a.id).collect();
+        let existing_artifacts: BTreeMap<String, ArtifactRecord> = self
+            .list_artifacts()?
+            .into_iter()
+            .map(|a| (a.id.clone(), a))
+            .collect();
+        let existing_artifact_ids: BTreeSet<String> = existing_artifacts.keys().cloned().collect();
         let existing_gates: BTreeMap<String, GateRecord> = self
             .list_gates(false)?
             .into_iter()
@@ -899,41 +903,80 @@ impl FactoryStore {
             }
         }
 
-        // P0 #2: Collect ALL referenced Run & Attempt IDs across EVERY imported table (incl. partial
-        // telemetry/artifact/task_memory/plan/change/PR bundles) and reject collisions with live work!
-        let mut referenced_run_ids: BTreeSet<&str> = BTreeSet::new();
-        let mut referenced_attempt_ids: BTreeSet<&str> = BTreeSet::new();
+        // P0 #1 & P0 #2 (Pass 3): Collect ALL referenced Run & Attempt IDs across EVERY imported
+        // table (including `parent_attempt_id`), enforce immutable ownership on conflicting artifact/
+        // attempt/gate IDs, resolve referenced attempts to their destination `run_id`s, and reject
+        // ANY direct or indirect reference to non-terminal destination work!
+        let mut referenced_run_ids: BTreeSet<String> = BTreeSet::new();
+        let mut referenced_attempt_ids: BTreeSet<String> = BTreeSet::new();
         for r in &bundle.data.runs {
-            referenced_run_ids.insert(&r.id);
+            referenced_run_ids.insert(r.id.clone());
         }
         for p in &bundle.data.plans {
-            referenced_run_ids.insert(&p.run_id);
+            referenced_run_ids.insert(p.run_id.clone());
         }
         for c in &bundle.data.changes {
-            referenced_run_ids.insert(&c.run_id);
+            referenced_run_ids.insert(c.run_id.clone());
         }
         for pr in &bundle.data.change_repo_prs {
-            referenced_run_ids.insert(&pr.run_id);
+            referenced_run_ids.insert(pr.run_id.clone());
         }
         for a in &bundle.data.stage_attempts {
-            referenced_run_ids.insert(&a.run_id);
-            referenced_attempt_ids.insert(&a.id);
+            if let Some(existing_a) = existing_attempts.get(&a.id)
+                && existing_a.run_id != a.run_id
+            {
+                return Err(StoreError::TransitionConflict(format!(
+                    "stage_attempt `{}` already belongs to destination run `{}` (cannot reassign to `{}`)",
+                    a.id, existing_a.run_id, a.run_id
+                )));
+            }
+            referenced_run_ids.insert(a.run_id.clone());
+            referenced_attempt_ids.insert(a.id.clone());
+            if let Some(ref parent_aid) = a.parent_attempt_id {
+                referenced_attempt_ids.insert(parent_aid.clone());
+            }
         }
         for art in &bundle.data.artifacts {
-            referenced_attempt_ids.insert(&art.attempt_id);
+            if let Some(existing_art) = existing_artifacts.get(&art.id) {
+                if existing_art.attempt_id != art.attempt_id {
+                    return Err(StoreError::TransitionConflict(format!(
+                        "artifact `{}` already belongs to destination attempt `{}` (cannot reassign to `{}`)",
+                        art.id, existing_art.attempt_id, art.attempt_id
+                    )));
+                }
+                referenced_attempt_ids.insert(existing_art.attempt_id.clone());
+            }
+            referenced_attempt_ids.insert(art.attempt_id.clone());
         }
         for g in &bundle.data.gates {
-            referenced_run_ids.insert(&g.run_id);
-            referenced_attempt_ids.insert(&g.attempt_id);
+            if let Some(existing_g) = existing_gates.get(&g.id)
+                && (existing_g.run_id != g.run_id || existing_g.attempt_id != g.attempt_id)
+            {
+                return Err(StoreError::TransitionConflict(format!(
+                    "gate `{}` already belongs to destination ({}, {}) (cannot reassign)",
+                    g.id, existing_g.run_id, existing_g.attempt_id
+                )));
+            }
+            referenced_run_ids.insert(g.run_id.clone());
+            referenced_attempt_ids.insert(g.attempt_id.clone());
         }
         for tm in &bundle.data.task_memory_entries {
-            referenced_run_ids.insert(&tm.run_id);
+            referenced_run_ids.insert(tm.run_id.clone());
         }
         for ev in &bundle.data.telemetry_events {
-            referenced_run_ids.insert(&ev.run_id);
-            referenced_attempt_ids.insert(&ev.attempt_id);
+            referenced_run_ids.insert(ev.run_id.clone());
+            referenced_attempt_ids.insert(ev.attempt_id.clone());
         }
-        for rid in referenced_run_ids {
+
+        // Resolve EVERY referenced attempt ID to its destination `run_id` so even an artifact-only
+        // import pointing to a completed attempt owned by a still-Running Run is caught!
+        for aid in &referenced_attempt_ids {
+            if let Some(dest_att) = existing_attempts.get(aid) {
+                referenced_run_ids.insert(dest_att.run_id.clone());
+            }
+        }
+
+        for rid in &referenced_run_ids {
             if let Some(live) = existing_runs.get(rid)
                 && is_non_terminal_run_status(live.status)
             {
@@ -943,7 +986,7 @@ impl FactoryStore {
                 )));
             }
         }
-        for aid in referenced_attempt_ids {
+        for aid in &referenced_attempt_ids {
             if let Some(live) = existing_attempts.get(aid)
                 && !matches!(
                     live.status,
@@ -966,6 +1009,48 @@ impl FactoryStore {
                     "refusing to import historical gate `{}` over live Pending gate",
                     g.id
                 )));
+            }
+        }
+
+        // P1 #2 (Pass 3): In `ReplaceProject`, verify EVERY imported Run and referenced destination Run
+        // belongs strictly to the single resolved target project (never appending history to another project!).
+        if let Some(ref target_pid) = replace_target_pid {
+            let mut req_to_proj: BTreeMap<String, String> = existing_reqs
+                .iter()
+                .map(|r| (r.id.clone(), r.project_id.clone()))
+                .collect();
+            for r in &bundle.data.requirements {
+                req_to_proj.insert(r.id.clone(), preview_proj_id(&r.project_id));
+            }
+            let mut run_to_proj: BTreeMap<String, String> = BTreeMap::new();
+            for run in existing_runs.values() {
+                if let Some(pid) = req_to_proj.get(&run.requirement_id) {
+                    run_to_proj.insert(run.id.clone(), pid.clone());
+                }
+            }
+            for run in &bundle.data.runs {
+                let owner_pid = req_to_proj.get(&run.requirement_id).ok_or_else(|| {
+                    StoreError::TransitionConflict(format!(
+                        "`replace-project` run `{}` references unknown requirement `{}`",
+                        run.id, run.requirement_id
+                    ))
+                })?;
+                if owner_pid != target_pid {
+                    return Err(StoreError::TransitionConflict(format!(
+                        "`replace-project` run `{}` references requirement `{}` belonging to foreign project `{owner_pid}`",
+                        run.id, run.requirement_id
+                    )));
+                }
+                run_to_proj.insert(run.id.clone(), owner_pid.clone());
+            }
+            for rid in &referenced_run_ids {
+                if let Some(owner_pid) = run_to_proj.get(rid)
+                    && owner_pid != target_pid
+                {
+                    return Err(StoreError::TransitionConflict(format!(
+                        "`replace-project` bundle references run `{rid}` belonging to foreign project `{owner_pid}`"
+                    )));
+                }
             }
         }
 

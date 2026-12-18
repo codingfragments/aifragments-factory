@@ -76,7 +76,7 @@ pub async fn poll_and_evaluate_external_wait_on_node(
     target_node_id: &NodeId,
     now_ms: i64,
 ) -> EngineResult<SensorEvaluationOutcome> {
-    let (wait, attempt, change, repo_prs, repos_by_id) = {
+    let (wait, attempt, change, repo_prs, repos_by_id, is_local_node) = {
         let s = store
             .lock()
             .map_err(|_| EngineError::InvalidState("store mutex poisoned".into()))?;
@@ -157,7 +157,15 @@ pub async fn poll_and_evaluate_external_wait_on_node(
             .into_iter()
             .map(|r| (r.id.clone(), r))
             .collect();
-        (wait, attempt, change, repo_prs, repos_by_id)
+        // P1 #3: Determine locality strictly from the authoritative Node record's `transport_kind`
+        // (supporting custom-ID local transports AND refusing local fallback for non-local nodes!).
+        let is_local_node = s
+            .list_nodes()?
+            .into_iter()
+            .find(|n| &n.id == target_node_id)
+            .map(|n| n.transport_kind == TransportKind::Local)
+            .unwrap_or_else(|| target_node_id == &NodeId::local());
+        (wait, attempt, change, repo_prs, repos_by_id, is_local_node)
     };
 
     if repo_prs.is_empty() {
@@ -179,7 +187,6 @@ pub async fn poll_and_evaluate_external_wait_on_node(
         let Some(pr_number) = pr.pr_number else {
             continue;
         };
-        let is_local_node = target_node_id == &NodeId::local();
         let repo_path = crate::repo_resolver::resolve_change_pr_repo_path(
             &change,
             &pr.repo_id,
