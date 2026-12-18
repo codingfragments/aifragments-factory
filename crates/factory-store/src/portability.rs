@@ -618,6 +618,51 @@ impl FactoryStore {
             )));
         }
 
+        // Validate unique incoming entity IDs up front so planning and execution can never disagree on duplicates!
+        let mut seen_proj_ids = BTreeSet::new();
+        let mut seen_proj_slugs = BTreeSet::new();
+        for p in &bundle.data.projects {
+            if !seen_proj_ids.insert(p.id.as_str()) {
+                return Err(StoreError::CorruptRecord(format!(
+                    "export bundle contains duplicate project id `{}`",
+                    p.id
+                )));
+            }
+            if !seen_proj_slugs.insert(p.slug.as_str()) {
+                return Err(StoreError::CorruptRecord(format!(
+                    "export bundle contains duplicate project slug `{}`",
+                    p.slug
+                )));
+            }
+        }
+        let mut seen_repo_ids = BTreeSet::new();
+        for r in &bundle.data.repositories {
+            if !seen_repo_ids.insert(r.id.as_str()) {
+                return Err(StoreError::CorruptRecord(format!(
+                    "export bundle contains duplicate repository id `{}`",
+                    r.id
+                )));
+            }
+        }
+        let mut seen_req_ids = BTreeSet::new();
+        for req in &bundle.data.requirements {
+            if !seen_req_ids.insert(req.id.as_str()) {
+                return Err(StoreError::CorruptRecord(format!(
+                    "export bundle contains duplicate requirement id `{}`",
+                    req.id
+                )));
+            }
+        }
+        let mut seen_run_ids = BTreeSet::new();
+        for run in &bundle.data.runs {
+            if !seen_run_ids.insert(run.id.as_str()) {
+                return Err(StoreError::CorruptRecord(format!(
+                    "export bundle contains duplicate run id `{}`",
+                    run.id
+                )));
+            }
+        }
+
         // Validate every repository & persona up front (shared strict contract — P1 #12)!
         for repo in &bundle.data.repositories {
             if let Some(ref url) = repo.git_url {
@@ -1032,9 +1077,13 @@ impl FactoryStore {
         }
         for run in &bundle.data.runs {
             if let Some(dest_pid) = dest_run_to_proj.get(&run.id) {
-                if let Some(incoming_pid) = req_to_proj.get(&run.requirement_id)
-                    && dest_pid != incoming_pid
-                {
+                let incoming_pid = req_to_proj.get(&run.requirement_id).ok_or_else(|| {
+                    StoreError::TransitionConflict(format!(
+                        "run `{}` collides with destination project `{dest_pid}` run but references unknown requirement `{}`",
+                        run.id, run.requirement_id
+                    ))
+                })?;
+                if dest_pid != incoming_pid {
                     return Err(StoreError::TransitionConflict(format!(
                         "run `{}` already belongs to destination project `{dest_pid}` (cannot reassign to `{incoming_pid}`)",
                         run.id

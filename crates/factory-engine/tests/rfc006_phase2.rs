@@ -1178,6 +1178,51 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
     );
     assert_eq!(dest.list_runs().unwrap().len(), 2);
 
+    // P1 (Pass 5): Unknown requirement on colliding Run in `Merge` mode -> rejected with TransitionConflict!
+    let mut unknown_req_run_bundle = cfg_only_bundle.clone();
+    unknown_req_run_bundle.data.runs.push(Run {
+        id: "run-beta-owned".into(),
+        requirement_id: "req-does-not-exist".into(),
+        workflow_id: "feature-sdlc-v2".into(),
+        workflow_yaml: factory_engine::FEATURE_SDLC_V2_YAML.into(),
+        status: RunStatus::Completed,
+        current_stage: "discover".into(),
+        workspace: ws.clone(),
+        workspace_materialized: false,
+        pr_set: vec![],
+        created_at_ms: 710,
+        updated_at_ms: 710,
+    });
+    for dry_run in [true, false] {
+        assert!(matches!(
+            dest.import_bundle(
+                &unknown_req_run_bundle,
+                &ImportBundleOptions {
+                    dry_run,
+                    mode: ImportMode::Merge,
+                    remap_nodes: BTreeMap::new(),
+                },
+            ),
+            Err(factory_store::StoreError::TransitionConflict(_))
+        ));
+    }
+
+    // P1 (Pass 5): Duplicate incoming project IDs in a bundle -> rejected with CorruptRecord!
+    let mut dup_proj_bundle = cfg_only_bundle.clone();
+    let dup_p = dup_proj_bundle.data.projects[0].clone();
+    dup_proj_bundle.data.projects.push(dup_p);
+    assert!(matches!(
+        dest.import_bundle(
+            &dup_proj_bundle,
+            &ImportBundleOptions {
+                dry_run: true,
+                mode: ImportMode::Merge,
+                remap_nodes: BTreeMap::new(),
+            },
+        ),
+        Err(factory_store::StoreError::CorruptRecord(_))
+    ));
+
     // P0 #4 (Pass 2 & 3): Credential-bearing query string AND fragment in MCP URL are rejected!
     assert!(!is_valid_credential_free_http_url(
         "https://mcp.example.org/sse?token=SUPER_SECRET_MCP_999"
