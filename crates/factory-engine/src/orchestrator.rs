@@ -917,7 +917,8 @@ impl FactoryEngine {
         let v2_mem_target = if is_v2_workflow
             && let Ok(wf_v2) = parse_and_validate_workflow_v2(&run.workflow_yaml)
         {
-            let in_loop = stage_is_inside_change_loop(&wf_v2, &attempt.stage_id);
+            let in_loop = attempt.change_id.is_some()
+                && stage_is_inside_change_loop(&wf_v2, &attempt.stage_id);
             find_stage_v2(&wf_v2, &attempt.stage_id, in_loop)
                 .ok()
                 .and_then(|st| st.memory.clone())
@@ -5556,8 +5557,8 @@ impl FactoryEngine {
         //     `change_loop` membership so flat singleton workflows with an implicit Change ID still
         //     persist outer initiative writes cleanly!), workflow-owned key namespace safety,
         //     fail-closed truncation rejection, and replay idempotency (skipping unchanged SHA-256).
-        let is_inner_change_stage =
-            stage_is_inside_change_loop(workflow, &completed_attempt.stage_id);
+        let is_inner_change_stage = completed_attempt.change_id.is_some()
+            && stage_is_inside_change_loop(workflow, &completed_attempt.stage_id);
         if let Ok(stage_spec) =
             find_stage_v2(workflow, &completed_attempt.stage_id, is_inner_change_stage)
             && let Some(mem_cfg) = stage_spec.memory.as_ref()

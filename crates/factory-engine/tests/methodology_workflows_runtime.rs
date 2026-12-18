@@ -1578,5 +1578,104 @@ stages:
         "v2 fallback bundle without explicit memory.read rules must still emit manifest-hashed memory-provenance.json"
     );
 
+    // 3. Matching outer & inner stage IDs: outer `check` (change_id=None) writes `task.initiative.outer_note`
+    //    while inner `check` inside `change_loop` (change_id=Some) reads `initiative.outer_note` & writes `task.change.inner_note`!
+    let same_id_yaml = r#"id: matching-outer-inner-id-v2
+version: 2
+workflow_family: custom-test
+task_memory:
+  initiative:
+    - { key: outer_note, file: outer-note.md }
+  change:
+    - { key: inner_note, file: inner-note.md }
+stages:
+  - id: check
+    label: "Outer Check"
+    kind: harness
+    board_column: discover
+    persona: staff-explorer
+    max_retries: 2
+    memory:
+      write: [task.initiative.outer_note]
+    outputs: [outer-note.md, plan.yaml]
+    transitions:
+      pass: loop_changes
+  - id: loop_changes
+    label: "Loop"
+    kind: change_loop
+    board_column: implement
+    source: plan.yaml#changes
+    execution: sequential
+    transitions:
+      all_merged: $completed
+      plan_invalidated: check
+    stages:
+      - id: check
+        label: "Inner Check"
+        kind: harness
+        board_column: implement
+        persona: careful-implementer
+        max_retries: 2
+        memory:
+          read:
+            - { scope: task, keys: [initiative.outer_note], max_bytes: 4096 }
+          write: [task.change.inner_note]
+        outputs: [inner-note.md]
+        transitions:
+          pass: $change_done
+"#;
+    let started_same = env
+        .engine
+        .start_requirement(
+            &env.store,
+            StartRequirementInput {
+                project_id: "proj-test".into(),
+                title: "Matching outer/inner stage IDs".into(),
+                description: "Outer `check` must not be misclassified as inner `check`.".into(),
+                target_repo_ids: vec!["repo-api".into()],
+                workflow_yaml: Some(same_id_yaml.into()),
+            },
+        )
+        .await
+        .unwrap();
+    let run_same = started_same.run.id.clone();
+    let outer_check = started_same.initial_attempt;
+    assert_eq!(outer_check.stage_id, "check");
+    assert!(outer_check.change_id.is_none());
+    write_stage_artifact(
+        &env.work_root,
+        &outer_check.id,
+        "outer-note.md",
+        "OUTER_STAGE_NOTE_PRESERVED",
+    );
+    write_stage_artifact(
+        &env.work_root,
+        &outer_check.id,
+        "plan.yaml",
+        "plan_version: 1\nsummary: same-id\nchanges:\n  - id: ch-same\n    title: Same\n    target_repos: [api]\n",
+    );
+    mark_attempt_done(&env.store, &outer_check.id, StageVerdict::Pass);
+    let inner_check = env
+        .engine
+        .advance_after_stage_completion(&env.store, &run_same, &outer_check.id, None, None, None)
+        .await
+        .unwrap()
+        .launched_attempt
+        .unwrap();
+    assert_eq!(inner_check.stage_id, "check");
+    assert!(inner_check.change_id.is_some());
+    let inner_launch = env
+        .harness
+        .take_launches()
+        .into_iter()
+        .find(|l| l.attempt_id == inner_check.id)
+        .unwrap();
+    assert!(
+        inner_launch
+            .memory_slice_markdown
+            .contains("OUTER_STAGE_NOTE_PRESERVED"),
+        "outer `check` initiative write must persist and flow into inner `check` even when both share stage ID `check`"
+    );
+
     let _ = fs::remove_dir_all(&env.tmp);
 }
