@@ -1231,7 +1231,7 @@ async fn post_create_persona(
         )));
     }
     if let Some(dir) = cfg_dir
-        && let Err(err) = crate::config_dir::write_persona_file_atomic(&dir, &persona)
+        && let Err(err) = crate::config_dir::create_persona_file_exclusive(&dir, &persona)
     {
         let empty_protected = std::collections::BTreeSet::new();
         let rollback_err =
@@ -1240,17 +1240,29 @@ async fn post_create_persona(
                 Ok(other) => Some(format!("unexpected rollback outcome: {other:?}")),
                 Err(e) => Some(e.to_string()),
             };
-        let detail = match rollback_err {
-            Some(rb) => format!(
-                "failed to persist persona `{}` YAML to config directory ({err}); DB rollback also failed ({rb})",
-                persona.id
-            ),
-            None => format!(
-                "failed to persist persona `{}` YAML to config directory: {err}",
-                persona.id
-            ),
+        return match (err, rollback_err) {
+            (crate::config_dir::CreatePersonaFileError::Conflict(msg), None) => {
+                Err(ApiError::Conflict(msg))
+            }
+            (crate::config_dir::CreatePersonaFileError::Conflict(msg), Some(rb)) => {
+                Err(ApiError::Internal(format!(
+                    "persona `{}` conflicted on disk ({msg}); DB rollback also failed ({rb})",
+                    persona.id
+                )))
+            }
+            (crate::config_dir::CreatePersonaFileError::Io(msg), None) => {
+                Err(ApiError::Internal(format!(
+                    "failed to persist persona `{}` YAML to config directory: {msg}",
+                    persona.id
+                )))
+            }
+            (crate::config_dir::CreatePersonaFileError::Io(msg), Some(rb)) => {
+                Err(ApiError::Internal(format!(
+                    "failed to persist persona `{}` YAML to config directory ({msg}); DB rollback also failed ({rb})",
+                    persona.id
+                )))
+            }
         };
-        return Err(ApiError::Internal(detail));
     }
     drop(store);
     state.broadcast(DaemonSseEvent::StateUpdated {

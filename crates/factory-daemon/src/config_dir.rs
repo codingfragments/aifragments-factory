@@ -657,6 +657,91 @@ pub fn resolve_persona_file_path(
     resolve_non_colliding_yaml_path(&p_dir, "persona", persona_id, &indexed)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreatePersonaFileError {
+    Conflict(String),
+    Io(String),
+}
+
+/// Crash-durable **create-only** atomic file publication: writes + `sync_all`s an exclusive temp
+/// file, then links it to `path` via `fs::hard_link` (strictly non-replacing `EEXIST`, closing any
+/// TOCTOU window against externally created files), removes the temp name, and syncs the parent dir.
+fn write_file_create_new(path: &Path, content: &[u8]) -> Result<(), CreatePersonaFileError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            CreatePersonaFileError::Io(format!(
+                "failed to create directory {}: {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    let seq = TMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("factory-config");
+    let nonce = Uuid::new_v4().simple();
+    let tmp = path.with_file_name(format!(".{fname}.tmp.{}.{seq}.{nonce}", std::process::id()));
+
+    let write_res = (|| -> Result<(), String> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("failed to create temp file {}: {e}", tmp.display()))?;
+        f.write_all(content)
+            .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("failed to sync {}: {e}", tmp.display()))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(CreatePersonaFileError::Io(err));
+    }
+
+    let link_res = fs::hard_link(&tmp, path);
+    let _ = fs::remove_file(&tmp);
+    match link_res {
+        Ok(()) => {
+            sync_parent_dir(path);
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(CreatePersonaFileError::Conflict(format!(
+                "refusing to overwrite concurrently created file `{}`",
+                path.display()
+            )))
+        }
+        Err(err) => Err(CreatePersonaFileError::Io(format!(
+            "failed to publish new file {}: {err}",
+            path.display()
+        ))),
+    }
+}
+
+/// Create-only persona YAML publication used by `POST /api/personas`: rejects any pre-existing
+/// same-ID file (regardless of filename) AND publishes the canonical file without replacement.
+pub fn create_persona_file_exclusive(
+    config_dir: &Path,
+    persona: &ResolvedPersona,
+) -> Result<PathBuf, CreatePersonaFileError> {
+    validate_safe_identifier(&persona.id, "persona.id").map_err(CreatePersonaFileError::Io)?;
+    let (path, existed) = resolve_persona_file_path(config_dir, &persona.id)
+        .map_err(CreatePersonaFileError::Conflict)?;
+    if existed {
+        return Err(CreatePersonaFileError::Conflict(format!(
+            "persona `{}` already exists on disk at `{}` — restart the daemon to sync it or update/remove that file first",
+            persona.id,
+            path.display()
+        )));
+    }
+    let yaml = serialize_persona_yaml(persona).map_err(CreatePersonaFileError::Io)?;
+    write_file_create_new(&path, yaml.as_bytes())?;
+    Ok(path)
+}
+
 pub fn write_persona_file_atomic(
     config_dir: &Path,
     persona: &ResolvedPersona,
@@ -2337,7 +2422,7 @@ mod tests {
             orig_charlie_bytes
         );
 
-        // 8. P1 #3 (Pass 3): Reserved legacy workflow ID `default-sdlc-v1` is rejected in workflows/ dir!
+        // 8. P1 #3 & P2 (Pass 4): Reserved legacy workflow ID `default-sdlc-v1` (exact AND padded!) rejected!
         let reserved_wf = factory_engine::RESEARCH_SPIKE_V2_YAML
             .replace("id: research-spike-v2", "id: default-sdlc-v1");
         fs::write(
@@ -2347,6 +2432,40 @@ mod tests {
         .unwrap();
         let reserved_err = load_config_workflows(&disk_only_dir).unwrap_err();
         assert!(reserved_err.contains("reserved"), "{reserved_err}");
+        let padded_wf = factory_engine::RESEARCH_SPIKE_V2_YAML
+            .replace("id: research-spike-v2", "id: \" default-sdlc-v1 \"");
+        fs::write(
+            workflows_dir(&disk_only_dir).join("reserved.yaml"),
+            padded_wf,
+        )
+        .unwrap();
+        let padded_err = load_config_workflows(&disk_only_dir).unwrap_err();
+        assert!(padded_err.contains("whitespace"), "{padded_err}");
+        fs::remove_file(workflows_dir(&disk_only_dir).join("reserved.yaml")).unwrap();
+
+        // 8b. P1 (Pass 4): `create_persona_file_exclusive` NEVER overwrites a concurrently created file!
+        let mut dave = bob.clone();
+        dave.id = "dave".into();
+        dave.name = "API Dave".into();
+        let dave_path = personas_dir(&disk_only_dir).join("dave.yaml");
+        fs::write(&dave_path, "# external concurrent user file\n").unwrap();
+        match write_file_create_new(&dave_path, b"# api overwrite attempt\n") {
+            Err(CreatePersonaFileError::Conflict(_)) => {}
+            other => panic!("expected Conflict on existing file, got {other:?}"),
+        }
+        assert_eq!(
+            fs::read_to_string(&dave_path).unwrap(),
+            "# external concurrent user file\n"
+        );
+        fs::remove_file(&dave_path).unwrap();
+        assert!(create_persona_file_exclusive(&disk_only_dir, &dave).is_ok());
+        let orig_dave = fs::read_to_string(&dave_path).unwrap();
+        dave.name = "Second Attempt".into();
+        assert!(matches!(
+            create_persona_file_exclusive(&disk_only_dir, &dave),
+            Err(CreatePersonaFileError::Conflict(_))
+        ));
+        assert_eq!(fs::read_to_string(&dave_path).unwrap(), orig_dave);
 
         // 9. P2 #4 (Pass 3): Case-insensitive export collision (`Alice` vs `alice`) rejected before writes!
         let case_dir = fresh_tmp_dir("case-collision");

@@ -1860,6 +1860,15 @@ pub fn load_workflows_with_paths(
                 workflow_id: path.display().to_string(),
                 reason: e.to_string(),
             })?;
+        if spec.id != spec.id.trim() {
+            return Err(EngineError::InvalidWorkflow {
+                workflow_id: spec.id,
+                reason: format!(
+                    "workflow id in `{}` must not contain leading or trailing whitespace",
+                    path.display()
+                ),
+            });
+        }
         if spec.id == "default-sdlc-v1" {
             return Err(EngineError::InvalidWorkflow {
                 workflow_id: spec.id,
