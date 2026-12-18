@@ -29,6 +29,20 @@ run = "cargo test -p factory-domain export_ts_bindings_to_web"
 description = "Compile the factoryd coordinator binary"
 run = "cargo build -p factory-daemon"
 
+[tasks.build-tui]
+description = "Compile the native Ratatui factory-tui cockpit binary"
+run = "cargo build -p factory-tui"
+
+[tasks.tui]
+description = "Run the native Ratatui factory-tui cockpit against live factoryd"
+depends = ["build-tui"]
+run = "./target/debug/factory-tui"
+
+[tasks.tui-demo]
+description = "Run the native Ratatui factory-tui cockpit in standalone --demo mode"
+depends = ["build-tui"]
+run = "./target/debug/factory-tui --demo"
+
 [tasks.web-install]
 description = "Install SvelteKit frontend dependencies via pnpm"
 run = "pnpm --dir web install"
@@ -50,8 +64,8 @@ description = "Run SvelteKit dev server on http://localhost:5173"
 run = "pnpm --dir web dev"
 
 [tasks.build]
-description = "Build both factoryd and the SvelteKit web UI"
-depends = ["build-daemon", "web-build"]
+description = "Build factoryd, factory-tui, and the SvelteKit web UI"
+depends = ["build-daemon", "build-tui", "web-build"]
 
 [tasks.test]
 description = "Run Rust, Pi bridge, and frontend test suites"
@@ -62,8 +76,8 @@ description = "Run Rust formatting, Clippy, Rust tests (incl. ts-rs typegen), an
 depends = ["fmt-check", "clippy", "test-rust", "test-bridge"]
 
 [tasks.check-web]
-description = "Run SvelteKit type-check, Vitest tests, and static build (after Rust ts-rs export)"
-depends = ["web-check", "web-test", "web-build"]
+description = "Run SvelteKit type-check, Vitest tests, and static build sequentially (after Rust ts-rs export)"
+run = ["mise run web-check", "mise run web-test", "mise run web-build"]
 
 [tasks.check]
 description = "Run the full pre-PR verification gate (backend + typegen first, then frontend)"
