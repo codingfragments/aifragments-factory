@@ -3168,6 +3168,51 @@ mcp_allowlist:
         assert!(dispatch(up_mismatch).await.is_err());
 
         srv.abort();
+
+        // 8. P2 #7: Consecutive `factory up --config-dir <legacy_dir>` reuses a live daemon serving
+        //    an uninitialized legacy directory (`set_live_data_root` without `config.yaml`)!
+        let legacy_store = factory_store::FactoryStore::open(other_dir.join("state.db")).unwrap();
+        let legacy_state = factory_daemon::AppState::new(
+            legacy_store,
+            std::sync::Arc::new(factory_transport::LocalTransport::local()),
+            std::sync::Arc::new(factory_mux::RexAdapter::local()),
+            std::sync::Arc::new(factory_harness::PiHarnessAdapter::new()),
+            other_dir.join("work"),
+            false,
+        );
+        legacy_state.set_live_data_root(other_dir.clone());
+        let legacy_app = factory_daemon::build_app(legacy_state);
+        let legacy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let legacy_url = format!("http://{}", legacy_listener.local_addr().unwrap());
+        let legacy_srv = tokio::spawn(async move {
+            let _ = axum::serve(legacy_listener, legacy_app).await;
+        });
+
+        let up_legacy_same = FactoryCli::try_parse_from([
+            "factory",
+            "--url",
+            &legacy_url,
+            "--config-dir",
+            other_dir.to_str().unwrap(),
+            "up",
+            "--no-open",
+        ])
+        .unwrap();
+        assert_eq!(dispatch(up_legacy_same).await.unwrap(), 0);
+
+        let up_legacy_mismatch = FactoryCli::try_parse_from([
+            "factory",
+            "--url",
+            &legacy_url,
+            "--config-dir",
+            dir_str,
+            "up",
+            "--no-open",
+        ])
+        .unwrap();
+        assert!(dispatch(up_legacy_mismatch).await.is_err());
+
+        legacy_srv.abort();
         let _ = std::fs::remove_dir_all(&other_dir);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -527,6 +527,14 @@ pub async fn run_foreground(args: RunArgs) -> Result<(), Box<dyn std::error::Err
     let bound_addr = listener.local_addr()?;
 
     let data_root = lifecycle::resolve_data_root(args.config_dir.as_deref());
+    // P1 #2: Acquire config-directory-scoped ownership lock for EVERY live daemon (foreground
+    // `run`, custom `--pid-file`, and background `start`) BEFORE opening SQLite so legacy
+    // bootstrap can never race an active foreground daemon!
+    let _config_dir_lock = if !args.demo {
+        Some(crate::config_dir::ConfigDirLock::acquire(&data_root).map_err(std::io::Error::other)?)
+    } else {
+        None
+    };
     let initialized_manifest =
         if !args.demo && crate::config_dir::is_initialized_config_dir(&data_root) {
             Some(crate::config_dir::load_manifest(&data_root).map_err(std::io::Error::other)?)
@@ -607,6 +615,9 @@ pub async fn run_foreground(args: RunArgs) -> Result<(), Box<dyn std::error::Err
             args.demo,
         )
     };
+    if !args.demo {
+        state.set_live_data_root(data_root.clone());
+    }
     if !args.demo && initialized_manifest.is_some() {
         state
             .configure_local_config_dir(data_root.clone())

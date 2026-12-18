@@ -106,6 +106,8 @@ pub struct AppState {
     pub shutdown_tx: watch::Sender<bool>,
     pub work_root: PathBuf,
     pub demo_mode: bool,
+    /// Resolved live data/config root served by this daemon (both initialized AND legacy live modes).
+    live_data_root: Mutex<Option<PathBuf>>,
     /// Active initialized local config directory (`config.yaml` present), if any.
     config_dir: Mutex<Option<PathBuf>>,
     /// Workflows loaded strictly from `<config_dir>/workflows/*.yaml` when `config_dir` is set.
@@ -177,6 +179,7 @@ impl AppState {
             shutdown_tx,
             work_root,
             demo_mode,
+            live_data_root: Mutex::new(None),
             config_dir: Mutex::new(None),
             loaded_workflows: Mutex::new(None),
             persona_crud_lock: Mutex::new(()),
@@ -1179,10 +1182,27 @@ impl AppState {
         Ok(())
     }
 
+    /// Record the resolved live data root served by this daemon (independent of whether
+    /// `config.yaml` is initialized) so `/api/health` always reports config-dir identity accurately.
+    pub fn set_live_data_root(&self, dir: PathBuf) {
+        if let Ok(mut guard) = self.live_data_root.lock() {
+            *guard = Some(dir);
+        }
+    }
+
+    pub fn live_data_root(&self) -> Option<PathBuf> {
+        self.live_data_root
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| self.active_config_dir())
+    }
+
     /// Attach an initialized local config directory and load its `<config_dir>/workflows/*.yaml`
     /// catalog into memory. Fails loudly if any workflow file in the directory is invalid.
     pub fn configure_local_config_dir(&self, dir: PathBuf) -> Result<(), String> {
         let workflows = crate::config_dir::load_config_workflows(&dir)?;
+        self.set_live_data_root(dir.clone());
         *self
             .config_dir
             .lock()

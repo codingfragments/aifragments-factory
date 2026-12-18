@@ -90,7 +90,11 @@ async fn get_health(State(state): State<Arc<AppState>>) -> ApiResult<Json<Health
         version: env!("CARGO_PKG_VERSION").to_string(),
         demo_mode: state.demo_mode,
         local_node,
-        config_dir: state.active_config_dir().map(|p| p.display().to_string()),
+        config_dir: if state.demo_mode {
+            None
+        } else {
+            state.live_data_root().map(|p| p.display().to_string())
+        },
     }))
 }
 
@@ -1189,39 +1193,46 @@ async fn post_create_persona(
     let persona =
         crate::config_dir::validate_and_normalize_persona(payload).map_err(ApiError::BadRequest)?;
 
-    // P1 #5: Serialize Persona CRUD mutations across SQLite + YAML write-through + compensation.
+    // P1 #3 & #5: Hold both `persona_crud_lock` and `store` lock across SQLite + YAML write-through
+    // + rollback so no concurrent store consumer can observe a transient insert and every rollback
+    // outcome is checked explicitly.
     let _crud_guard = state
         .persona_crud_lock
         .lock()
         .map_err(|_| ApiError::Internal("persona_crud_lock poisoned".into()))?;
-
-    let inserted = {
-        let store = state
-            .store
-            .lock()
-            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-        store.insert_persona_if_absent(&persona)?
+    let cfg_dir = if state.demo_mode {
+        None
+    } else {
+        state.active_config_dir()
     };
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+
+    // Check target path collision BEFORE mutating SQLite so conflicting filenames fail cleanly.
+    if let Some(ref dir) = cfg_dir {
+        crate::config_dir::resolve_persona_file_path(dir, &persona.id)
+            .map_err(ApiError::Conflict)?;
+    }
+
+    let inserted = store.insert_persona_if_absent(&persona)?;
     if !inserted {
         return Err(ApiError::Conflict(format!(
             "persona `{}` already exists",
             persona.id
         )));
     }
-    if !state.demo_mode
-        && let Some(cfg_dir) = state.active_config_dir()
-        && let Err(err) = crate::config_dir::write_persona_file_atomic(&cfg_dir, &persona)
+    if let Some(dir) = cfg_dir
+        && let Err(err) = crate::config_dir::write_persona_file_atomic(&dir, &persona)
     {
-        let rollback_err = match state.store.lock() {
-            Ok(store) => {
-                let empty_protected = std::collections::BTreeSet::new();
-                store
-                    .delete_persona_with_protected_ids(&persona.id, &empty_protected)
-                    .err()
-                    .map(|e| e.to_string())
-            }
-            Err(_) => Some("store mutex poisoned during rollback".into()),
-        };
+        let empty_protected = std::collections::BTreeSet::new();
+        let rollback_err =
+            match store.delete_persona_with_protected_ids(&persona.id, &empty_protected) {
+                Ok(PersonaDeleteOutcome::Deleted) => None,
+                Ok(other) => Some(format!("unexpected rollback outcome: {other:?}")),
+                Err(e) => Some(e.to_string()),
+            };
         let detail = match rollback_err {
             Some(rb) => format!(
                 "failed to persist persona `{}` YAML to config directory ({err}); DB rollback also failed ({rb})",
@@ -1234,6 +1245,7 @@ async fn post_create_persona(
         };
         return Err(ApiError::Internal(detail));
     }
+    drop(store);
     state.broadcast(DaemonSseEvent::StateUpdated {
         reason: "persona_created".into(),
         ts_ms: chrono::Utc::now().timestamp_millis(),
@@ -1257,32 +1269,36 @@ async fn put_update_persona(
         )));
     }
 
-    // P1 #5: Serialize Persona CRUD mutations across SQLite + YAML write-through + compensation.
     let _crud_guard = state
         .persona_crud_lock
         .lock()
         .map_err(|_| ApiError::Internal("persona_crud_lock poisoned".into()))?;
-
-    let (previous, updated) = {
-        let store = state
-            .store
-            .lock()
-            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-        let prev = store.get_persona(&persona_id)?;
-        let ok = store.update_persona_if_exists(&persona)?;
-        (prev, ok)
+    let cfg_dir = if state.demo_mode {
+        None
+    } else {
+        state.active_config_dir()
     };
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+
+    if let Some(ref dir) = cfg_dir {
+        crate::config_dir::resolve_persona_file_path(dir, &persona.id)
+            .map_err(ApiError::Conflict)?;
+    }
+
+    let previous = store.get_persona(&persona_id)?;
+    let updated = store.update_persona_if_exists(&persona)?;
     if !updated {
         return Err(ApiError::NotFound(format!("persona `{persona_id}`")));
     }
-    if !state.demo_mode
-        && let Some(cfg_dir) = state.active_config_dir()
-        && let Err(err) = crate::config_dir::write_persona_file_atomic(&cfg_dir, &persona)
+    if let Some(dir) = cfg_dir
+        && let Err(err) = crate::config_dir::write_persona_file_atomic(&dir, &persona)
     {
-        let rollback_err = match (previous, state.store.lock()) {
-            (Some(prev), Ok(store)) => store.upsert_persona(&prev).err().map(|e| e.to_string()),
-            (None, _) => None,
-            (_, Err(_)) => Some("store mutex poisoned during rollback".into()),
+        let rollback_err = match previous {
+            Some(prev) => store.upsert_persona(&prev).err().map(|e| e.to_string()),
+            None => Some("missing previous persona snapshot for rollback".into()),
         };
         let detail = match rollback_err {
             Some(rb) => format!(
@@ -1296,6 +1312,7 @@ async fn put_update_persona(
         };
         return Err(ApiError::Internal(detail));
     }
+    drop(store);
     state.broadcast(DaemonSseEvent::StateUpdated {
         reason: "persona_updated".into(),
         ts_ms: chrono::Utc::now().timestamp_millis(),
@@ -1309,7 +1326,6 @@ async fn delete_persona(
 ) -> ApiResult<Json<DeletePersonaResponse>> {
     validate_safe_id(&persona_id, "persona_id")?;
 
-    // P1 #4 & #5: Serialize Persona DELETE across SQLite + recoverable staged file removal!
     let _crud_guard = state
         .persona_crud_lock
         .lock()
@@ -1322,18 +1338,14 @@ async fn delete_persona(
         state.active_config_dir()
     };
 
-    // Snapshot previous persona row before deleting so disk failure can restore SQLite cleanly.
-    let (previous_row, outcome) = {
-        let store = state
-            .store
-            .lock()
-            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-        let prev = store.get_persona(&persona_id)?;
-        let out = match protected_ids {
-            Some(ref ids) => store.delete_persona_with_protected_ids(&persona_id, ids)?,
-            None => store.delete_persona_if_unreferenced(&persona_id)?,
-        };
-        (prev, out)
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+    let previous_row = store.get_persona(&persona_id)?;
+    let outcome = match protected_ids {
+        Some(ref ids) => store.delete_persona_with_protected_ids(&persona_id, ids)?,
+        None => store.delete_persona_if_unreferenced(&persona_id)?,
     };
     match outcome {
         PersonaDeleteOutcome::Deleted => {
@@ -1344,12 +1356,9 @@ async fn delete_persona(
                     }
                     Ok(None) => {}
                     Err(err) => {
-                        let rollback_err = match (previous_row, state.store.lock()) {
-                            (Some(prev), Ok(store)) => {
-                                store.upsert_persona(&prev).err().map(|e| e.to_string())
-                            }
-                            (None, _) => None,
-                            (_, Err(_)) => Some("store mutex poisoned during rollback".into()),
+                        let rollback_err = match previous_row {
+                            Some(prev) => store.upsert_persona(&prev).err().map(|e| e.to_string()),
+                            None => Some("missing previous persona snapshot for rollback".into()),
                         };
                         let detail = match rollback_err {
                             Some(rb) => format!(
@@ -1363,6 +1372,7 @@ async fn delete_persona(
                     }
                 }
             }
+            drop(store);
             state.broadcast(DaemonSseEvent::StateUpdated {
                 reason: "persona_deleted".into(),
                 ts_ms: chrono::Utc::now().timestamp_millis(),

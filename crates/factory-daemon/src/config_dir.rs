@@ -21,6 +21,8 @@ pub const PERSONAS_SUBDIR: &str = "personas";
 pub const DEFAULT_DB_FILENAME: &str = "state.db";
 pub const DEFAULT_WORK_SUBDIR: &str = "work";
 
+pub const CONFIG_DIR_LOCK_FILE: &str = ".factory-daemon.lock";
+
 const DEFAULT_GITIGNORE: &str = "\
 # Runtime state (keep config.yaml, workflows/, and personas/ in Git)
 state.db
@@ -30,7 +32,46 @@ work/
 factoryd.log
 factoryd.pid.json
 factoryd.pid.json.lock
+.factory-daemon.lock
 ";
+
+/// Exclusive OS-backed ownership lock for a config/data directory (`<config-dir>/.factory-daemon.lock`).
+/// Held by EVERY live daemon (foreground `run`, custom `--pid-file`, and background `start`) and
+/// acquired exclusively during legacy directory bootstrap so a live foreground daemon can never
+/// race a legacy `factory config update`.
+pub struct ConfigDirLock {
+    lock_file: File,
+}
+
+impl ConfigDirLock {
+    pub fn acquire(config_dir: &Path) -> Result<Self, String> {
+        fs::create_dir_all(config_dir)
+            .map_err(|e| format!("failed to create {}: {e}", config_dir.display()))?;
+        let lock_path = config_dir.join(CONFIG_DIR_LOCK_FILE);
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| format!("failed to open {}: {e}", lock_path.display()))?;
+        match lock_file.try_lock() {
+            Ok(()) => Ok(Self { lock_file }),
+            Err(fs::TryLockError::WouldBlock) => Err(format!(
+                "another factoryd instance or config bootstrap is currently active for `{}` (lock held on {}) — stop it first (`factory daemon stop`) before running `factory config update`",
+                config_dir.display(),
+                lock_path.display()
+            )),
+            Err(err) => Err(format!("failed to lock {}: {err}", lock_path.display())),
+        }
+    }
+}
+
+impl Drop for ConfigDirLock {
+    fn drop(&mut self) {
+        let _ = self.lock_file.unlock();
+    }
+}
 
 static TMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -579,19 +620,41 @@ pub fn serialize_persona_yaml(persona: &ResolvedPersona) -> Result<String, Strin
         .map_err(|e| format!("failed to serialize persona `{}` to YAML: {e}", persona.id))
 }
 
+/// Resolve a non-colliding YAML path for `id` inside `dir`: returns the existing indexed file path
+/// if `id` already lives on disk (honoring `.yml` / renamed files), or `<dir>/<id>.yaml` ONLY if
+/// that canonical filename is not already occupied on disk by an unrelated record.
+fn resolve_non_colliding_yaml_path(
+    dir: &Path,
+    kind: &str,
+    id: &str,
+    existing_paths: &BTreeMap<String, PathBuf>,
+) -> Result<(PathBuf, bool), String> {
+    if let Some(existing) = existing_paths.get(id) {
+        return Ok((existing.clone(), true));
+    }
+    let canonical = dir.join(format!("{id}.yaml"));
+    if canonical.exists() {
+        return Err(format!(
+            "cannot write {kind} `{id}` to `{}`: file already exists and belongs to a different {kind} ID (rename or remove it first)",
+            canonical.display()
+        ));
+    }
+    Ok((canonical, false))
+}
+
 /// Resolve the existing YAML path for `persona_id` (honoring `.yml` or custom filenames),
-/// or return the canonical `<config_dir>/personas/<persona_id>.yaml` path if not yet on disk.
+/// or return the canonical `<config_dir>/personas/<persona_id>.yaml` path ONLY if unoccupied.
 pub fn resolve_persona_file_path(
     config_dir: &Path,
     persona_id: &str,
 ) -> Result<(PathBuf, bool), String> {
     validate_safe_identifier(persona_id, "persona_id")?;
     let p_dir = personas_dir(config_dir);
-    let indexed = load_personas_with_paths(&p_dir)?;
-    if let Some((_, existing)) = indexed.into_iter().find(|(p, _)| p.id == persona_id) {
-        return Ok((existing, true));
-    }
-    Ok((p_dir.join(format!("{persona_id}.yaml")), false))
+    let indexed: BTreeMap<String, PathBuf> = load_personas_with_paths(&p_dir)?
+        .into_iter()
+        .map(|(p, path)| (p.id, path))
+        .collect();
+    resolve_non_colliding_yaml_path(&p_dir, "persona", persona_id, &indexed)
 }
 
 pub fn write_persona_file_atomic(
@@ -872,6 +935,10 @@ pub fn update_config_dir(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+    // P1 #4: Explicitly passed `--only ""` or `--only ","` MUST fail instead of widening to all defaults!
+    if !opts.only.is_empty() && only_set.is_empty() {
+        return Err("`--only` filter was provided but contained no non-empty built-in IDs".into());
+    }
     if !only_set.is_empty() {
         if !do_workflows && !do_personas {
             return Err(
@@ -891,7 +958,9 @@ pub fn update_config_dir(
     }
 
     let now_ms = chrono::Utc::now().timestamp_millis();
+    let _bootstrap_lock: Option<ConfigDirLock>;
     let (mut manifest, bootstrapped_manifest) = if is_initialized_config_dir(config_dir) {
+        _bootstrap_lock = None;
         (load_manifest(config_dir)?, false)
     } else {
         // P1 #6: Never bootstrap a legacy directory with partial scope flags or `--only`,
@@ -902,15 +971,18 @@ pub fn update_config_dir(
                 config_dir.display()
             ));
         }
-        // P1 #7: Never bootstrap a legacy directory while a legacy daemon is actively running on it
-        // (subsequent SQLite edits in the running daemon would be overwritten on next restart).
-        if !opts.dry_run
-            && let Some(pid) = running_daemon_pid_for_dir(config_dir)?
-        {
-            return Err(format!(
-                "factoryd (pid={pid}) is currently running in legacy mode for `{}` — stop it first (`factory daemon stop`), run `factory config update`, then restart (`factory up`)",
-                config_dir.display()
-            ));
+        // P1 #2 & #7: Never bootstrap a legacy directory while ANY live daemon (foreground `run`,
+        // custom `--pid-file`, or background `start`) is active on it!
+        if !opts.dry_run {
+            if let Some(pid) = running_daemon_pid_for_dir(config_dir)? {
+                return Err(format!(
+                    "factoryd (pid={pid}) is currently running in legacy mode for `{}` — stop it first (`factory daemon stop`), run `factory config update`, then restart (`factory up`)",
+                    config_dir.display()
+                ));
+            }
+            _bootstrap_lock = Some(ConfigDirLock::acquire(config_dir)?);
+        } else {
+            _bootstrap_lock = None;
         }
         (ConfigManifest::new(now_ms), true)
     };
@@ -976,12 +1048,10 @@ pub fn update_config_dir(
             if !only_set.is_empty() && !only_set.contains(*id) {
                 continue;
             }
-            let path = existing_wf_paths
-                .get(*id)
-                .cloned()
-                .unwrap_or_else(|| wf_dir.join(format!("{id}.yaml")));
+            let (path, existed) =
+                resolve_non_colliding_yaml_path(&wf_dir, "workflow", id, &existing_wf_paths)?;
             let new_hash = sha256_hex(builtin_yaml);
-            let (action, detail) = if !path.exists() {
+            let (action, detail) = if !existed {
                 pending_workflow_writes.push((
                     path.clone(),
                     (*id).to_string(),
@@ -1048,14 +1118,16 @@ pub fn update_config_dir(
             if !only_set.is_empty() && !only_set.contains(&persona.id) {
                 continue;
             }
-            let path = existing_persona_paths
-                .get(&persona.id)
-                .cloned()
-                .unwrap_or_else(|| p_dir.join(format!("{}.yaml", persona.id)));
+            let (path, existed) = resolve_non_colliding_yaml_path(
+                &p_dir,
+                "persona",
+                &persona.id,
+                &existing_persona_paths,
+            )?;
             let builtin_yaml = serialize_persona_yaml(persona)?;
             let new_hash = sha256_hex(&builtin_yaml);
 
-            let (action, detail) = if !path.exists() {
+            let (action, detail) = if !existed {
                 if let Some(db_persona) = existing_db_personas.get(&persona.id)
                     && db_persona != persona
                     && !opts.force
@@ -1160,7 +1232,7 @@ pub fn update_config_dir(
         }
 
         // P1 #6: Retryably export any custom (non-built-in) DB persona that has no file on disk yet
-        // (regardless of whether `bootstrapped_manifest` is true!).
+        // (regardless of whether `bootstrapped_manifest` is true!), failing cleanly on filename collision.
         if only_set.is_empty() {
             for (db_id, db_persona) in &existing_db_personas {
                 if builtin_persona_ids.contains(db_id.as_str())
@@ -1169,10 +1241,12 @@ pub fn update_config_dir(
                     continue;
                 }
                 validate_safe_identifier(db_id, "persona.id")?;
-                let path = p_dir.join(format!("{db_id}.yaml"));
-                if path.exists() {
-                    continue;
-                }
+                let (path, _) = resolve_non_colliding_yaml_path(
+                    &p_dir,
+                    "persona",
+                    db_id,
+                    &existing_persona_paths,
+                )?;
                 let yaml = serialize_persona_yaml(db_persona)?;
                 pending_persona_writes.push((path.clone(), db_persona.clone(), yaml, true, false));
                 items.push(ConfigItemChange {
@@ -1392,9 +1466,18 @@ fn read_and_validate_personas_from_db_readonly(
         .map_err(|e| format!("failed to read personas from {}: {e}", db_path.display()))?;
     let mut map = BTreeMap::new();
     for p in personas {
+        // P2 #6: Validate the original stored ID BEFORE trimming/normalization so rows like
+        // `"alice "` fail loudly instead of silently collapsing into `"alice"`.
+        validate_safe_identifier(&p.id, "persona.id")
+            .map_err(|e| format!("invalid persona id stored in {}: {e}", db_path.display()))?;
         let validated = validate_and_normalize_persona(p)
             .map_err(|e| format!("invalid persona stored in {}: {e}", db_path.display()))?;
-        map.insert(validated.id.clone(), validated);
+        if map.insert(validated.id.clone(), validated).is_some() {
+            return Err(format!(
+                "duplicate normalized persona id found in {}",
+                db_path.display()
+            ));
+        }
     }
     Ok(map)
 }
@@ -1768,12 +1851,14 @@ mod tests {
         store.upsert_persona(&bad_persona).unwrap();
         drop(store);
 
-        let before_snap = snapshot_dir_entries(&dir);
+        let before_db_bytes = fs::read(&db_path).unwrap();
         let err = update_config_dir(&dir, &ConfigUpdateOptions::default()).unwrap_err();
         assert!(err.contains("invalid persona"), "unexpected err: {err}");
-        // Neither config.yaml nor workflows/personas were created on failure!
+        // Neither config.yaml, workflows/, personas/, nor state.db were modified on failure!
         assert!(!is_initialized_config_dir(&dir));
-        assert_eq!(snapshot_dir_entries(&dir), before_snap);
+        assert!(!workflows_dir(&dir).exists());
+        assert!(!personas_dir(&dir).exists());
+        assert_eq!(fs::read(&db_path).unwrap(), before_db_bytes);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2031,5 +2116,140 @@ mod tests {
         assert_eq!(del_protected.status(), StatusCode::CONFLICT);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn regression_canonical_collision_empty_only_foreground_lock_unicode_path_and_whitespace_id()
+     {
+        // 1. P2 #5: Non-ASCII Unicode directory (`café`) works for closed-WAL status & dry-run!
+        let unicode_dir = fresh_tmp_dir("café-unicode");
+        init_config_dir(&unicode_dir, &ConfigInitOptions { empty: true }).unwrap();
+        let before_unicode = snapshot_dir_entries(&unicode_dir);
+        let st = inspect_config_status(&unicode_dir).unwrap();
+        assert!(st.initialized);
+        assert_eq!(
+            st.db_schema_version,
+            Some(FactoryStore::latest_schema_version())
+        );
+        assert_eq!(snapshot_dir_entries(&unicode_dir), before_unicode);
+
+        // 2. P1 #4: Empty / whitespace / comma-only `--only` filters MUST error without mutating!
+        for bad_only in ["", "   ", " , , "] {
+            let err = update_config_dir(
+                &unicode_dir,
+                &ConfigUpdateOptions {
+                    only: vec![bad_only.into()],
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(err.contains("--only"), "unexpected err: {err}");
+        }
+        assert_eq!(snapshot_dir_entries(&unicode_dir), before_unicode);
+
+        // 3. P1 #1: Canonical filename collision (`personas/alice.yaml` holds `id: bob`):
+        //    - POST `alice` MUST fail with 409 Conflict without overwriting Bob's file!
+        //    - `update --workflows --force` MUST fail without overwriting unrelated `bugfix-fast-v2.yaml`
+        //      holding a different workflow ID!
+        let bob = ResolvedPersona {
+            id: "bob".into(),
+            name: "Bob".into(),
+            role: "Original owner of alice.yaml".into(),
+            system_instructions: "Stay intact.".into(),
+            models: vec![ModelSpec {
+                provider: "openai".into(),
+                id: "gpt-6.3-astra".into(),
+                thinking: ThinkingLevel::Low,
+            }],
+            max_transient_errors_before_failover: 2,
+            stage_budget_cap_usd: None,
+            skills: vec![],
+            extensions: vec!["factory-bridge.ts".into()],
+            mcp_allowlist: McpAllowlist::default(),
+        };
+        let alice_file = personas_dir(&unicode_dir).join("alice.yaml");
+        fs::write(&alice_file, serialize_persona_yaml(&bob).unwrap()).unwrap();
+
+        let store = FactoryStore::open(unicode_dir.join("state.db")).unwrap();
+        let state = crate::AppState::new(
+            store,
+            Arc::new(LocalTransport::local()),
+            Arc::new(RexAdapter::local()),
+            Arc::new(PiHarnessAdapter::new()),
+            unicode_dir.join("work"),
+            false,
+        );
+        state
+            .configure_local_config_dir(unicode_dir.clone())
+            .unwrap();
+        state.ensure_live_defaults().unwrap();
+        let app = crate::build_app(state);
+
+        let mut alice = bob.clone();
+        alice.id = "alice".into();
+        alice.name = "Alice".into();
+        let post_collision = app
+            .oneshot(
+                Request::post("/api/personas")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_string(&alice).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_collision.status(), StatusCode::CONFLICT);
+        // Bob's file MUST be untouched!
+        assert!(fs::read_to_string(&alice_file).unwrap().contains("id: bob"));
+
+        // Workflow filename collision: `workflows/bugfix-fast-v2.yaml` holds `id: my-other-wf`.
+        let other_wf = factory_engine::RESEARCH_SPIKE_V2_YAML
+            .replace("id: research-spike-v2", "id: my-other-wf");
+        let colliding_wf_path = workflows_dir(&unicode_dir).join("bugfix-fast-v2.yaml");
+        fs::write(&colliding_wf_path, &other_wf).unwrap();
+        let wf_collision_err = update_config_dir(
+            &unicode_dir,
+            &ConfigUpdateOptions {
+                workflows: true,
+                only: vec!["bugfix-fast-v2".into()],
+                force: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            wf_collision_err.contains("belongs to a different workflow ID"),
+            "{wf_collision_err}"
+        );
+        assert!(
+            fs::read_to_string(&colliding_wf_path)
+                .unwrap()
+                .contains("id: my-other-wf")
+        );
+
+        // 4. P1 #2: Foreground daemon holding `ConfigDirLock` (with ZERO pid file!) blocks legacy bootstrap!
+        let fg_dir = fresh_tmp_dir("foreground-lock");
+        fs::create_dir_all(&fg_dir).unwrap();
+        let _ = FactoryStore::open(fg_dir.join("state.db")).unwrap();
+        let _fg_lock = ConfigDirLock::acquire(&fg_dir).unwrap();
+        let lock_err = update_config_dir(&fg_dir, &ConfigUpdateOptions::default()).unwrap_err();
+        assert!(lock_err.contains("currently active"), "{lock_err}");
+        drop(_fg_lock);
+        assert!(update_config_dir(&fg_dir, &ConfigUpdateOptions::default()).is_ok());
+
+        // 5. P2 #6: Trailing whitespace stored persona ID (`"alice "`) rejected before normalization!
+        let ws_dir = fresh_tmp_dir("whitespace-id");
+        fs::create_dir_all(&ws_dir).unwrap();
+        let ws_store = FactoryStore::open(ws_dir.join("state.db")).unwrap();
+        let mut ws_persona = bob.clone();
+        ws_persona.id = "alice ".into();
+        ws_store.upsert_persona(&ws_persona).unwrap();
+        drop(ws_store);
+        let ws_err = update_config_dir(&ws_dir, &ConfigUpdateOptions::default()).unwrap_err();
+        assert!(ws_err.contains("invalid persona id"), "{ws_err}");
+
+        let _ = fs::remove_dir_all(&unicode_dir);
+        let _ = fs::remove_dir_all(&fg_dir);
+        let _ = fs::remove_dir_all(&ws_dir);
     }
 }

@@ -108,16 +108,16 @@ impl FactoryStore {
         let has_live_wal = Path::new(&wal_os).exists() || Path::new(&shm_os).exists();
 
         if !has_live_wal {
-            // Percent-encode path for SQLite URI (`immutable=1` guarantees zero sidecar creation).
+            // Escape SQLite URI delimiters while preserving multi-byte UTF-8 characters (`café` etc.).
             let raw = path.to_string_lossy();
             let mut encoded = String::with_capacity(raw.len() + 16);
             encoded.push_str("file:");
-            for b in raw.bytes() {
-                match b {
-                    b'?' => encoded.push_str("%3F"),
-                    b'#' => encoded.push_str("%23"),
-                    b'%' => encoded.push_str("%25"),
-                    _ => encoded.push(b as char),
+            for ch in raw.chars() {
+                match ch {
+                    '?' => encoded.push_str("%3F"),
+                    '#' => encoded.push_str("%23"),
+                    '%' => encoded.push_str("%25"),
+                    _ => encoded.push(ch),
                 }
             }
             encoded.push_str("?immutable=1");
