@@ -514,10 +514,17 @@ stages:
     // P1 #3: Preflight rejects unknown repo & empty repo list BEFORE `resolve_gate` commits!
     {
         let s = store.lock().unwrap();
+        let g = s
+            .list_gates(true)
+            .unwrap()
+            .into_iter()
+            .find(|g| g.run_id == started_wait.run.id)
+            .unwrap();
         assert!(
             FactoryEngine::preflight_validate_human_stage_decision(
                 &s,
                 &started_wait.run.id,
+                &g.id,
                 &serde_json::json!({ "transition": "start", "target_repo_ids": ["nonexistent"] }),
             )
             .is_err()
@@ -526,6 +533,7 @@ stages:
             FactoryEngine::preflight_validate_human_stage_decision(
                 &s,
                 &started_wait.run.id,
+                &g.id,
                 &serde_json::json!({ "transition": "start", "target_repo_ids": [] }),
             )
             .is_err()
@@ -546,8 +554,13 @@ stages:
             "target_repo_ids": ["web"],
             "delivery_override": stacked_delivery,
         });
-        FactoryEngine::preflight_validate_human_stage_decision(&s, &started_wait.run.id, &resp)
-            .unwrap();
+        FactoryEngine::preflight_validate_human_stage_decision(
+            &s,
+            &started_wait.run.id,
+            &g.id,
+            &resp,
+        )
+        .unwrap();
         s.resolve_gate(&g.id, &resp, 60).unwrap();
         g.id
     };

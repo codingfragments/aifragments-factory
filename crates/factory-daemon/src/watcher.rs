@@ -149,6 +149,9 @@ pub fn reconcile_stranded_launch_intents(state: &AppState) -> Result<usize, Stri
             .store
             .lock()
             .map_err(|_| "store mutex poisoned".to_string())?;
+        // P0 #1: Reclaim any interrupted pre-spawn `admitted_at_ms` reservations on startup so
+        // an abrupt daemon crash between admission and spawn can NEVER permanently leak capacity!
+        let _ = store.clear_stale_harness_admissions();
         let v2_run_ids: BTreeSet<String> = store
             .list_runs()
             .map_err(|e| e.to_string())?
@@ -398,13 +401,15 @@ pub async fn reconcile_queued_v2_harness_attempts(state: &AppState) -> Result<us
     if state.demo_mode {
         return Ok(0);
     }
+    // P0 #2 & P1 #7: Use the single canonical eligible FIFO+Plan-order queue query, dispatching
+    // each attempt strictly under its target Run's own `run_lock`!
     let queued = {
         let store = state
             .store
             .lock()
             .map_err(|_| "store mutex poisoned".to_string())?;
         store
-            .list_queued_harness_attempts()
+            .list_eligible_queued_harness_attempts_fifo()
             .map_err(|e| e.to_string())?
     };
 

@@ -1305,6 +1305,8 @@ fn render_gate_modal(
             transitions,
             cursor,
             selected_idx,
+            concurrency_report,
+            acknowledge_blockers,
             note,
             editing_note,
             ..
@@ -1318,6 +1320,52 @@ fn render_gate_modal(
                     pr.clone(),
                     Style::default().fg(p.subtext1),
                 )));
+            }
+            if let Some(conc) = concurrency_report {
+                body.push(Line::raw(""));
+                body.push(Line::from(Span::styled(
+                    format!(
+                        "BMAD Concurrency: {} wave(s) · max parallel {}/{} · {} finding(s)",
+                        conc.waves.len(),
+                        conc.effective_max_parallelism,
+                        conc.theoretical_max_parallelism,
+                        conc.findings.len()
+                    ),
+                    Style::default().fg(p.teal).add_modifier(Modifier::BOLD),
+                )));
+                for f in conc.findings.iter().take(4) {
+                    let sev_color = match f.severity {
+                        ConcurrencyFindingSeverity::Blocker => p.status_red,
+                        ConcurrencyFindingSeverity::Warning => p.status_yellow,
+                        ConcurrencyFindingSeverity::Advisory => p.subtext1,
+                    };
+                    body.push(Line::from(Span::styled(
+                        format!(
+                            "  [{:?}] {}: {}",
+                            f.severity,
+                            f.change_ids.join(","),
+                            f.detail
+                        ),
+                        Style::default().fg(sev_color),
+                    )));
+                }
+                if conc
+                    .findings
+                    .iter()
+                    .any(|f| f.severity == ConcurrencyFindingSeverity::Blocker)
+                {
+                    body.push(Line::from(Span::styled(
+                        format!(
+                            "  [{}] Acknowledge concurrency blocker(s) (press 'b' to toggle)",
+                            if *acknowledge_blockers { "x" } else { " " }
+                        ),
+                        Style::default().fg(if *acknowledge_blockers {
+                            p.status_green
+                        } else {
+                            p.status_red
+                        }),
+                    )));
+                }
             }
             body.push(Line::raw(""));
             body.push(Line::from(Span::styled(

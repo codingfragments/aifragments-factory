@@ -120,6 +120,19 @@ fn spawn_command(
                         .map_err(|e| e.to_string()),
                 }
             }
+            AppCommand::LoadConcurrencyReport {
+                gate_id,
+                artifact_id,
+            } => CommandResult::ConcurrencyReportLoaded {
+                gate_id,
+                result: match backend.fetch_artifact_content(&artifact_id).await {
+                    Ok(art) => {
+                        serde_json::from_str::<factory_domain::PlanConcurrencyReport>(&art.content)
+                            .map_err(|e| e.to_string())
+                    }
+                    Err(e) => Err(e.to_string()),
+                },
+            },
             AppCommand::Quit => return,
         };
         let _ = res_tx.send(result);

@@ -125,4 +125,13 @@ impl StageAdmissionController {
             HarnessAdmissionOutcome::AlreadyNotQueued => AdmissionDecision::AlreadyNotQueued,
         })
     }
+
+    /// Release an un-spawned admission reservation (`admitted_at_ms = NULL`) on pre-spawn failure (P0 #1).
+    pub fn release_reservation(store: &Mutex<FactoryStore>, attempt_id: &str) -> EngineResult<()> {
+        let s = store
+            .lock()
+            .map_err(|_| EngineError::InvalidState("store mutex poisoned".into()))?;
+        let _ = s.release_harness_admission_atomic(attempt_id)?;
+        Ok(())
+    }
 }

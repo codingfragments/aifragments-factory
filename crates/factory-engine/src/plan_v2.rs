@@ -257,11 +257,6 @@ pub fn analyze_plan_concurrency(
     for (i, ch) in plan.changes.iter().enumerate() {
         waves[depth[i]].push(ch.id.clone());
     }
-    let theoretical_max = waves.iter().map(|w| w.len() as u32).max().unwrap_or(1);
-    let effective_max = match effective_cap {
-        Some(cap) => theoretical_max.min(cap).max(1),
-        None => theoretical_max,
-    };
 
     if effective_mode == ChangeExecutionMode::Sequential {
         return PlanConcurrencyReport {
@@ -294,6 +289,14 @@ pub fn analyze_plan_concurrency(
             }
         }
     }
+
+    // P2 #2: Exact DAG width (maximum antichain size via Dilworth's theorem: `n - max_bipartite_matching(reaches)`),
+    // so e.g. `A -> C`, `A -> D`, plus independent `B` accurately reports theoretical max parallelism = 3 (`{B, C, D}`)!
+    let theoretical_max = compute_dag_width(&reaches).max(1);
+    let effective_max = match effective_cap {
+        Some(cap) => theoretical_max.min(cap).max(1),
+        None => theoretical_max,
+    };
 
     // Map repo ID or slug -> canonical repo slug.
     let canonical_repo_slug = |raw: &str| -> String {
@@ -556,15 +559,61 @@ fn hotspot_bucket(pattern: &str) -> Option<&'static str> {
     }
 }
 
-/// Conservative glob/prefix overlap detector supporting exact paths, `*` single-segment wildcards,
-/// and `**` recursive globs (returns `true` whenever a concrete file could match both patterns).
-fn glob_patterns_may_overlap(a: &str, b: &str) -> bool {
-    let segs_a: Vec<&str> = a
+/// Exact DAG width (maximum antichain size) via Dilworth's theorem (`n - max_matching(transitive_closure)`).
+fn compute_dag_width(reaches: &[Vec<bool>]) -> u32 {
+    let n = reaches.len();
+    let mut match_right: Vec<Option<usize>> = vec![None; n];
+
+    fn dfs(
+        u: usize,
+        reaches: &[Vec<bool>],
+        visited: &mut [bool],
+        match_right: &mut [Option<usize>],
+    ) -> bool {
+        for v in 0..reaches.len() {
+            if reaches[u][v] && !visited[v] {
+                visited[v] = true;
+                if match_right[v].is_none()
+                    || dfs(match_right[v].unwrap(), reaches, visited, match_right)
+                {
+                    match_right[v] = Some(u);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    let mut matched = 0usize;
+    for u in 0..n {
+        let mut visited = vec![false; n];
+        if dfs(u, reaches, &mut visited, &mut match_right) {
+            matched += 1;
+        }
+    }
+    (n - matched) as u32
+}
+
+/// Conservative glob & directory-prefix intersection detector (P1 #8):
+/// - Handles arbitrary multiple `*` wildcards in BOTH patterns symmetrically (`a*.rs` vs `*b.rs`,
+///   `*foo*.rs` vs `myfoo.rs`, `schema.*` vs `*.sql`).
+/// - Handles recursive `**` wildcards and bare directory prefixes (`src/contracts` vs `src/contracts/api.rs`).
+pub fn glob_patterns_may_overlap(a: &str, b: &str) -> bool {
+    let trim_a = a.trim();
+    let trim_b = b.trim();
+    let is_dir_prefix = |raw: &str, segs: &[&str]| -> bool {
+        if raw.ends_with('/') {
+            return true;
+        }
+        segs.last()
+            .is_some_and(|last| !last.contains('.') && !last.contains('*') && *last != "**")
+    };
+    let mut segs_a: Vec<&str> = trim_a
         .trim_matches('/')
         .split('/')
         .filter(|s| !s.is_empty())
         .collect();
-    let segs_b: Vec<&str> = b
+    let mut segs_b: Vec<&str> = trim_b
         .trim_matches('/')
         .split('/')
         .filter(|s| !s.is_empty())
@@ -572,19 +621,39 @@ fn glob_patterns_may_overlap(a: &str, b: &str) -> bool {
     if segs_a.is_empty() || segs_b.is_empty() {
         return false;
     }
+    if is_dir_prefix(trim_a, &segs_a) {
+        segs_a.push("**");
+    }
+    if is_dir_prefix(trim_b, &segs_b) {
+        segs_b.push("**");
+    }
 
     fn seg_overlap(x: &str, y: &str) -> bool {
-        if x == "*" || y == "*" || x == y {
-            return true;
+        let xb: Vec<char> = x.chars().collect();
+        let yb: Vec<char> = y.chars().collect();
+        let (lx, ly) = (xb.len(), yb.len());
+        let mut dp = vec![vec![false; ly + 1]; lx + 1];
+        dp[lx][ly] = true;
+        for i in (0..=lx).rev() {
+            for j in (0..=ly).rev() {
+                if i == lx && j == ly {
+                    continue;
+                }
+                let cx = xb.get(i).copied();
+                let cy = yb.get(j).copied();
+                let ok = match (cx, cy) {
+                    (Some('*'), Some('*')) => dp[i + 1][j] || dp[i][j + 1] || dp[i + 1][j + 1],
+                    (Some('*'), Some(_)) => dp[i + 1][j] || dp[i][j + 1],
+                    (Some('*'), None) => dp[i + 1][j],
+                    (Some(_), Some('*')) => dp[i][j + 1] || dp[i + 1][j],
+                    (None, Some('*')) => dp[i][j + 1],
+                    (Some(a), Some(b)) => a == b && dp[i + 1][j + 1],
+                    _ => false,
+                };
+                dp[i][j] = ok;
+            }
         }
-        // Simple wildcard matching within a single path segment (e.g. `schema.*` vs `schema.sql`).
-        if let Some((xp, xs)) = x.split_once('*') {
-            return y.starts_with(xp) && y.ends_with(xs) && y.len() + 1 >= xp.len() + xs.len();
-        }
-        if let Some((yp, ys)) = y.split_once('*') {
-            return x.starts_with(yp) && x.ends_with(ys) && x.len() + 1 >= yp.len() + ys.len();
-        }
-        false
+        dp[0][0]
     }
 
     fn dp(

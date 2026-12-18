@@ -40,6 +40,10 @@ pub fn api_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/events", get(get_events_sse))
         .route("/api/runs/{run_id}/events", get(get_run_events))
+        .route(
+            "/api/runs/{run_id}/analyze-plan",
+            post(post_analyze_run_plan),
+        )
         .route("/api/projects", post(post_create_project))
         .route(
             "/api/requirements",
@@ -481,6 +485,29 @@ async fn post_launch_stage(
         )?
     };
 
+    // P0 #3: Route manual harness launches through the exact same atomic `StageAdmissionController`
+    // so they strictly honor `Node.max_concurrent_stages` and NEVER race automatic dispatch!
+    match factory_engine::StageAdmissionController::admit_or_park(
+        &state.store,
+        &run_id,
+        &attempt_id,
+        now_ms,
+    )? {
+        factory_engine::AdmissionDecision::Admitted => {}
+        other => {
+            let cancel_ts = chrono::Utc::now().timestamp_millis();
+            if let Ok(store) = state.store.lock() {
+                attempt_record.status = StageAttemptStatus::Aborted;
+                attempt_record.ended_at_ms = Some(cancel_ts);
+                let _ = store.upsert_stage_attempt(&attempt_record);
+                let _ = store.update_run_status(&run_id, RunStatus::Cancelled, None, cancel_ts);
+            }
+            return Err(ApiError::Conflict(format!(
+                "manual stage launch rejected by admission controller ({other:?}); wait for an active stage to finish"
+            )));
+        }
+    }
+
     // Resolve Pi trust from persisted project policy unless explicitly requested for a new project.
     let effective_trust = resolved_project.trust_project_pi;
     let stage_dir = state.stage_dir(&attempt_id)?;
@@ -523,6 +550,10 @@ async fn post_launch_stage(
         Ok(handle) => handle,
         Err(err) => {
             let fail_ts = chrono::Utc::now().timestamp_millis();
+            let _ = factory_engine::StageAdmissionController::release_reservation(
+                &state.store,
+                &attempt_id,
+            );
             if let Ok(store) = state.store.lock() {
                 attempt_record.status = StageAttemptStatus::Failed;
                 attempt_record.ended_at_ms = Some(fail_ts);
@@ -803,6 +834,7 @@ async fn post_resolve_gate(
                     FactoryEngine::preflight_validate_human_stage_decision(
                         &store,
                         &run_id,
+                        &gate_id,
                         &req.response,
                     )?;
                 }
@@ -1844,6 +1876,72 @@ async fn post_promote_feedback(
         requirement,
         deduped,
     }))
+}
+
+#[derive(Debug, Deserialize)]
+struct AnalyzeRunPlanRequest {
+    plan_yaml: String,
+}
+
+/// Pure live concurrency re-analysis endpoint for edited `plan.yaml` inside `plan_signoff` (P1 #10).
+async fn post_analyze_run_plan(
+    State(state): State<Arc<AppState>>,
+    Path(run_id): Path<String>,
+    payload: Result<Json<AnalyzeRunPlanRequest>, JsonRejection>,
+) -> ApiResult<Json<PlanConcurrencyReport>> {
+    validate_safe_id(&run_id, "run_id")?;
+    let Json(req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+    let plan_spec = factory_engine::parse_and_validate_plan_yaml(&req.plan_yaml)?;
+    let report = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let run = store
+            .list_runs()?
+            .into_iter()
+            .find(|r| r.id == run_id)
+            .ok_or_else(|| ApiError::NotFound(format!("run `{run_id}`")))?;
+        let req_row = store
+            .get_requirement(&run.requirement_id)?
+            .ok_or_else(|| ApiError::NotFound(format!("requirement `{}`", run.requirement_id)))?;
+        let project = store
+            .list_projects()?
+            .into_iter()
+            .find(|p| p.id == req_row.project_id);
+        let repos: Vec<Repository> = store
+            .list_repositories()?
+            .into_iter()
+            .filter(|r| r.project_id == req_row.project_id)
+            .collect();
+        let topo = project.as_ref().and_then(|p| {
+            let root = StdPath::new(&p.memory_root);
+            if root.is_dir() {
+                factory_memory::MemoryRepository::open(root)
+                    .ok()
+                    .and_then(|m| factory_memory::TopologyConfig::load_from_repo(&m, &p.slug).ok())
+                    .flatten()
+            } else {
+                None
+            }
+        });
+        let wf = factory_engine::parse_and_validate_workflow_v2(&run.workflow_yaml).ok();
+        let cl = wf
+            .as_ref()
+            .and_then(|w| w.stages.iter().find(|s| s.kind == StageKind::ChangeLoop));
+        let max_cap = cl.and_then(|s| s.max_concurrent_changes);
+        let exec_mode = cl
+            .and_then(|s| s.execution)
+            .unwrap_or(ChangeExecutionMode::Sequential);
+        factory_engine::analyze_plan_concurrency(
+            &plan_spec,
+            &repos,
+            topo.as_ref(),
+            max_cap,
+            exec_mode,
+        )
+    };
+    Ok(Json(report))
 }
 
 async fn get_artifact_content(

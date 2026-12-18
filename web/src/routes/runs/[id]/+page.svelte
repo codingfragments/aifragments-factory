@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { page } from '$app/state';
+	import { factoryApi } from '$lib/api';
 	import { formatRunStatus, statusBadgeClasses } from '$lib/board';
 	import TaskHistoryDag from '$lib/components/TaskHistoryDag.svelte';
 	import type {
@@ -45,7 +46,29 @@
 	let customText = $state<Record<string, string>>({});
 	let briefNotes = $state<Record<string, string>>({});
 	let editedPlanYaml = $state<Record<string, string>>({});
+	let acknowledgeBlockers = $state<Record<string, boolean>>({});
+	let refreshedConcurrency = $state<Record<string, PlanConcurrencyReport | null>>({});
+	let analyzePlanError = $state<Record<string, string | null>>({});
+	let analyzingGateId = $state<string | null>(null);
 	let historyView = $state<'dag' | 'list'>('dag');
+
+	async function handleReanalyzeEditedPlan(gateId: string) {
+		const yaml = (editedPlanYaml[gateId] ?? '').trim();
+		if (!yaml || !runId) return;
+		analyzingGateId = gateId;
+		analyzePlanError = { ...analyzePlanError, [gateId]: null };
+		try {
+			const report = await factoryApi.analyzeRunPlan(runId, yaml);
+			refreshedConcurrency = { ...refreshedConcurrency, [gateId]: report };
+		} catch (err) {
+			analyzePlanError = {
+				...analyzePlanError,
+				[gateId]: err instanceof Error ? err.message : 'Failed to analyze edited plan.yaml'
+			};
+		} finally {
+			analyzingGateId = null;
+		}
+	}
 
 	$effect(() => {
 		missionStore.setActiveRunId(runId || null);
@@ -684,17 +707,69 @@
 								{/if}
 
 								{#if hsd.allow_plan_edit}
-									<label class="block space-y-1 text-xs">
-										<span class="text-[11px] font-semibold text-ctp-subtext0">
-											Optional `plan.yaml` Override (validated before resolution):
-										</span>
-										<textarea
-											rows="5"
-											bind:value={editedPlanYaml[gate.id]}
-											placeholder="Leave blank to approve the drafted plan.yaml as-is..."
-											class="w-full rounded border border-ctp-surface1 bg-ctp-base p-2.5 font-mono text-[11px] text-ctp-text placeholder:text-ctp-overlay0"
-										></textarea>
-									</label>
+									{@const liveConc =
+										refreshedConcurrency[gate.id] ??
+										linkedArts
+											.map((a) => tryParseConcurrencyReport(missionStore.artifactContents[a.id]?.content))
+											.find((r) => r !== null) ??
+										null}
+									{@const hasBlockers =
+										liveConc?.findings.some((f) => f.severity === 'blocker') ?? false}
+									<div class="space-y-2">
+										<label class="block space-y-1 text-xs">
+											<span class="text-[11px] font-semibold text-ctp-subtext0">
+												Optional `plan.yaml` Override (validated before resolution):
+											</span>
+											<textarea
+												rows="5"
+												bind:value={editedPlanYaml[gate.id]}
+												placeholder="Leave blank to approve the drafted plan.yaml as-is..."
+												class="w-full rounded border border-ctp-surface1 bg-ctp-base p-2.5 font-mono text-[11px] text-ctp-text placeholder:text-ctp-overlay0"
+											></textarea>
+										</label>
+										{#if !missionStore.staticMode && (editedPlanYaml[gate.id] ?? '').trim().length > 0}
+											<div class="flex items-center gap-2">
+												<button
+													type="button"
+													disabled={analyzingGateId === gate.id}
+													onclick={() => void handleReanalyzeEditedPlan(gate.id)}
+													class="rounded border border-ctp-lavender/50 bg-ctp-lavender/15 hover:bg-ctp-lavender/25 px-2.5 py-1 text-[11px] font-medium text-ctp-lavender cursor-pointer disabled:opacity-40"
+												>
+													{analyzingGateId === gate.id
+														? 'Analyzing…'
+														: 'Re-analyze Edited plan.yaml'}
+												</button>
+												{#if analyzePlanError[gate.id]}
+													<span class="text-[11px] text-ctp-status-red">
+														{analyzePlanError[gate.id]}
+													</span>
+												{/if}
+											</div>
+										{/if}
+										{#if refreshedConcurrency[gate.id]}
+											{@const rc = refreshedConcurrency[gate.id]!}
+											<div class="rounded border border-ctp-lavender/40 bg-ctp-base p-2.5 space-y-1.5 text-xs">
+												<div class="font-mono text-[11px] font-semibold text-ctp-lavender">
+													Refreshed Edited-Plan Concurrency ({rc.waves.length} wave(s), max parallel {rc.effective_max_parallelism}/{rc.theoretical_max_parallelism}, {rc.findings.length} finding(s))
+												</div>
+												{#each rc.findings as f, idx (idx)}
+													<div class="text-[11px] text-ctp-subtext1">
+														<span class="font-mono uppercase font-semibold">{f.severity}</span> · {f.detail}
+													</div>
+												{/each}
+											</div>
+										{/if}
+										{#if hasBlockers}
+											<label class="inline-flex items-center gap-2 text-xs text-ctp-status-red cursor-pointer">
+												<input
+													type="checkbox"
+													bind:checked={acknowledgeBlockers[gate.id]}
+													class="rounded border-ctp-red accent-ctp-red"
+												/>
+												<span>Acknowledge concurrency blocker(s) and allow approval</span>
+											</label>
+										{/if}
+									</div>
 								{/if}
 
 								<div class="flex flex-wrap gap-2">
@@ -706,6 +781,9 @@
 												const payload: Record<string, JsonValue> = { transition: tr };
 												if (hsd.allow_plan_edit && yaml.length > 0) {
 													payload.plan_yaml = yaml;
+												}
+												if (acknowledgeBlockers[gate.id]) {
+													payload.acknowledge_blockers = true;
 												}
 												void missionStore.resolveGate(gate.id, payload);
 											}}

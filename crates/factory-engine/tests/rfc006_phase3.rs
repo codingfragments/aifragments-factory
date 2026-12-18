@@ -232,7 +232,14 @@ stages:
         persona: careful-implementer
         max_retries: 2
         transitions:
-          pass: pr_wait
+          pass: pr_signoff
+      - id: pr_signoff
+        label: "PR Signoff"
+        kind: human
+        board_column: pr_and_merge
+        max_cycles: 3
+        transitions:
+          approve: pr_wait
       - id: pr_wait
         label: "PR Wait"
         kind: wait
@@ -404,6 +411,31 @@ changes:
             })
             .unwrap();
         }
+        // Seed active Running harness attempts for ch-1 & ch-2 (exact active plan_cap = 2 state!)
+        for (aid, cid) in [("att-ch1-impl", "ch-1"), ("att-ch2-impl", "ch-2")] {
+            s.upsert_stage_attempt(&StageAttempt {
+                id: aid.into(),
+                run_id: "run-1".into(),
+                change_id: Some(cid.into()),
+                stage_id: "implement".into(),
+                stage_kind: StageKind::Harness,
+                board_column: SemanticBoardColumn::Implement,
+                stage_label: Some("Implement".into()),
+                attempt_no: 1,
+                parent_attempt_id: None,
+                transition_reason: None,
+                node_id: Some(NodeId::local()),
+                persona_id: Some("careful-implementer".into()),
+                mux_handle: None,
+                last_event_offset: 0,
+                status: StageAttemptStatus::Running,
+                verdict: None,
+                outcome_transition: None,
+                started_at_ms: 5,
+                ended_at_ms: None,
+            })
+            .unwrap();
+        }
         // Resumed `implement` attempt for `ch-3` (e.g. PR got `changes_requested` while `ch-1` & `ch-2` are Running!)
         s.upsert_stage_attempt(&StageAttempt {
             id: "att-ch3-resume".into(),
@@ -434,10 +466,20 @@ changes:
         StageAdmissionController::admit_or_park(&store, "run-1", "att-ch3-resume", 20).unwrap();
     assert_eq!(res1, AdmissionDecision::ParkedPlanCap { active: 2, cap: 2 });
 
-    // 2. When `ch-1` enters `WaitingForExternal` (0-token PR wait, `count_external_waits_toward_cap = false`),
-    //    `att-ch3-resume` is immediately ADMITTED and atomically transitions to `Running`!
+    // 2. When `ch-1` completes its harness stage & enters `WaitingForExternal` (0-token PR wait,
+    //    `count_external_waits_toward_cap = false`), `att-ch3-resume` is immediately ADMITTED
+    //    with a pre-spawn reservation (`status` remains `Queued`, `admitted_at_ms` set — P0 #1)!
     {
         let s = store.lock().unwrap();
+        let mut att1 = s
+            .list_stage_attempts(Some("run-1"))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == "att-ch1-impl")
+            .unwrap();
+        att1.status = StageAttemptStatus::Succeeded;
+        att1.ended_at_ms = Some(25);
+        s.upsert_stage_attempt(&att1).unwrap();
         let mut ch1 = s
             .list_changes(Some("run-1"), Some("plan-1"))
             .unwrap()
@@ -458,13 +500,14 @@ changes:
         .into_iter()
         .find(|a| a.id == "att-ch3-resume")
         .unwrap();
-    assert_eq!(att_after.status, StageAttemptStatus::Running);
+    assert_eq!(att_after.status, StageAttemptStatus::Queued);
 
-    // 3. Multi-Run per-Node cap (`max_concurrent_stages = 1`): Run 2's queued attempt is PARKED by Node cap!
+    // 3. Multi-Run per-Node cap (`max_concurrent_stages = 2`): active Node slots are `att-ch2-impl` (Running)
+    //    + `att-ch3-resume` (Reserved) = 2 -> Run 2's queued attempt is PARKED by Node cap!
     {
         let s = store.lock().unwrap();
         let mut node = s.list_nodes().unwrap().pop().unwrap();
-        node.max_concurrent_stages = Some(1);
+        node.max_concurrent_stages = Some(2);
         s.upsert_node(&node).unwrap();
 
         s.upsert_requirement(&Requirement {
@@ -525,7 +568,7 @@ changes:
         StageAdmissionController::admit_or_park(&store, "run-2", "att-run2-plan", 45).unwrap();
     assert_eq!(
         node_parked,
-        AdmissionDecision::ParkedNodeCap { active: 1, cap: 1 }
+        AdmissionDecision::ParkedNodeCap { active: 2, cap: 2 }
     );
 
     // 4. Strict `PausedForTakeover` veto takes precedence even when Node cap has free slots!
@@ -541,13 +584,183 @@ changes:
         StageAdmissionController::admit_or_park(&store, "run-2", "att-run2-plan", 50).unwrap();
     assert_eq!(veto, AdmissionDecision::DeferredForTakeover);
 
-    // 5. `concurrency_policy: block_on_overlap` blocks `plan_signoff` approval on Blocker overlaps
-    //    until resolved in `plan_yaml` OR explicitly acknowledged (`acknowledge_blockers: true`)!
+    // P0 #1: Reservation stays `Queued` (with `admitted_at_ms` set), releases cleanly on error,
+    // and is reclaimed by `clear_stale_harness_admissions` after an interrupted daemon crash!
     {
         let s = store.lock().unwrap();
+        s.update_run_status("run-2", RunStatus::Running, None, 51)
+            .unwrap();
+        // Node cap = 3 (att-ch2-impl Running + att-ch3-resume Reserved = 2; admitting att-run2-plan takes slot 3)
+        let mut node = s.list_nodes().unwrap().pop().unwrap();
+        node.max_concurrent_stages = Some(3);
+        s.upsert_node(&node).unwrap();
+    }
+    let d_r2 =
+        StageAdmissionController::admit_or_park(&store, "run-2", "att-run2-plan", 52).unwrap();
+    assert_eq!(d_r2, AdmissionDecision::Admitted);
+    {
+        let s = store.lock().unwrap();
+        let att = s
+            .list_stage_attempts(Some("run-2"))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == "att-run2-plan")
+            .unwrap();
+        // Still `Queued` until `finalize_stage_launch` attaches mux_handle!
+        assert_eq!(att.status, StageAttemptStatus::Queued);
+        assert_eq!(
+            s.count_active_harness_attempts_on_node(NodeId::local().as_str(), None)
+                .unwrap(),
+            3
+        );
+    }
+    // Releasing reservation on pre-spawn failure immediately returns Node active count to 2!
+    StageAdmissionController::release_reservation(&store, "att-run2-plan").unwrap();
+    {
+        let s = store.lock().unwrap();
+        assert_eq!(
+            s.count_active_harness_attempts_on_node(NodeId::local().as_str(), None)
+                .unwrap(),
+            2
+        );
+    }
+    // Re-admit and verify startup `clear_stale_harness_admissions()` reclaims BOTH stranded reservations
+    // (`att-ch3-resume` + `att-run2-plan`), leaving only `att-ch2-impl` (Running = 1)!
+    assert_eq!(
+        StageAdmissionController::admit_or_park(&store, "run-2", "att-run2-plan", 55).unwrap(),
+        AdmissionDecision::Admitted
+    );
+    {
+        let s = store.lock().unwrap();
+        assert_eq!(s.clear_stale_harness_admissions().unwrap(), 2);
+        assert_eq!(
+            s.count_active_harness_attempts_on_node(NodeId::local().as_str(), None)
+                .unwrap(),
+            1
+        );
+    }
+
+    // P0 #2: Cancelled / InterventionNeeded Runs are strictly excluded from FIFO queue & admission!
+    {
+        let s = store.lock().unwrap();
+        s.update_run_status("run-2", RunStatus::Cancelled, None, 58)
+            .unwrap();
+        let eligible = s.list_eligible_queued_harness_attempts_fifo().unwrap();
+        assert!(!eligible.iter().any(|a| a.id == "att-run2-plan"));
+    }
+    assert_eq!(
+        StageAdmissionController::admit_or_park(&store, "run-2", "att-run2-plan", 60).unwrap(),
+        AdmissionDecision::AlreadyNotQueued
+    );
+
+    // P1 #5: Parked `conflict_resolve` attempt on a `Running` Change does NOT self-block Plan cap!
+    {
+        let s = store.lock().unwrap();
+        // Mark `ch-1` as `Running` (exact restack conflict_resolve state — no active harness attempt yet!)
+        let mut ch1 = s
+            .list_changes(Some("run-1"), Some("plan-1"))
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == "ch-1")
+            .unwrap();
+        ch1.status = ChangeStatus::Running;
+        s.upsert_change(&ch1).unwrap();
+        // Complete `att-ch2-impl` so Plan has 0 active harness Changes while `ch-1` is `Running` and `ch-3` is `WaitingForExternal`
+        let mut att2 = s
+            .list_stage_attempts(Some("run-1"))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == "att-ch2-impl")
+            .unwrap();
+        att2.status = StageAttemptStatus::Succeeded;
+        att2.ended_at_ms = Some(62);
+        s.upsert_stage_attempt(&att2).unwrap();
+        s.upsert_stage_attempt(&StageAttempt {
+            id: "att-ch1-conflict".into(),
+            run_id: "run-1".into(),
+            change_id: Some("ch-1".into()),
+            stage_id: "conflict_resolve".into(),
+            stage_kind: StageKind::Harness,
+            board_column: SemanticBoardColumn::Implement,
+            stage_label: Some("Conflict Resolve".into()),
+            attempt_no: 2,
+            parent_attempt_id: Some("att-ch1-impl".into()),
+            transition_reason: Some("restack_conflict".into()),
+            node_id: Some(NodeId::local()),
+            persona_id: Some("careful-implementer".into()),
+            mux_handle: None,
+            last_event_offset: 0,
+            status: StageAttemptStatus::Queued,
+            verdict: None,
+            outcome_transition: None,
+            started_at_ms: 63,
+            ended_at_ms: None,
+        })
+        .unwrap();
+        assert_eq!(
+            s.count_active_changes_in_plan("plan-1", false, None)
+                .unwrap(),
+            0
+        );
+        // With `count_external_waits = true`, ch-3 (`WaitingForExternal`) DOES count (P1 #4)
+        assert_eq!(
+            s.count_active_changes_in_plan("plan-1", true, None)
+                .unwrap(),
+            1
+        );
+    }
+    assert_eq!(
+        StageAdmissionController::admit_or_park(&store, "run-1", "att-ch1-conflict", 64).unwrap(),
+        AdmissionDecision::Admitted
+    );
+
+    // 5. P1 #6: `concurrency_policy: block_on_overlap` blocks ONLY gates whose chosen transition
+    //    enters a `StageKind::ChangeLoop` stage — NEVER unrelated `pr_signoff -> push_pr` gates!
+    {
+        let s = store.lock().unwrap();
+        s.register_gate_request(&GateRecord {
+            id: "gate-plan-signoff".into(),
+            run_id: "run-1".into(),
+            attempt_id: "att-ch1-impl".into(),
+            gate_type: GateType::HumanStageDecision,
+            status: GateStatus::Pending,
+            request: GatePayload::HumanStageDecision {
+                stage_id: "plan_signoff".into(),
+                stage_label: Some("Plan Signoff".into()),
+                prompt: Some("Approve plan?".into()),
+                transitions: vec!["approve".into(), "revise".into()],
+                artifact_ids: vec![],
+                allow_plan_edit: true,
+            },
+            response: None,
+            created_at_ms: 65,
+            resolved_at_ms: None,
+        })
+        .unwrap();
+        s.register_gate_request(&GateRecord {
+            id: "gate-pr-signoff".into(),
+            run_id: "run-1".into(),
+            attempt_id: "att-ch1-impl".into(),
+            gate_type: GateType::HumanStageDecision,
+            status: GateStatus::Pending,
+            request: GatePayload::HumanStageDecision {
+                stage_id: "pr_signoff".into(),
+                stage_label: Some("PR Signoff".into()),
+                prompt: Some("Push PR?".into()),
+                transitions: vec!["approve".into()],
+                artifact_ids: vec![],
+                allow_plan_edit: false,
+            },
+            response: None,
+            created_at_ms: 66,
+            resolved_at_ms: None,
+        })
+        .unwrap();
+
         let blocked = FactoryEngine::preflight_validate_human_stage_decision(
             &s,
             "run-1",
+            "gate-plan-signoff",
             &serde_json::json!({ "transition": "approve" }),
         );
         assert!(blocked.is_err());
@@ -558,11 +771,23 @@ changes:
                 .contains("block_on_overlap")
         );
 
-        // Explicit `acknowledge_blockers: true` succeeds
+        // Unrelated `pr_signoff` gate (does NOT enter ChangeLoop) is NOT blocked!
         assert!(
             FactoryEngine::preflight_validate_human_stage_decision(
                 &s,
                 "run-1",
+                "gate-pr-signoff",
+                &serde_json::json!({ "transition": "approve" }),
+            )
+            .is_ok()
+        );
+
+        // Explicit `acknowledge_blockers: true` succeeds on `plan_signoff`
+        assert!(
+            FactoryEngine::preflight_validate_human_stage_decision(
+                &s,
+                "run-1",
+                "gate-plan-signoff",
                 &serde_json::json!({ "transition": "approve", "acknowledge_blockers": true }),
             )
             .is_ok()
@@ -586,9 +811,90 @@ changes:
             FactoryEngine::preflight_validate_human_stage_decision(
                 &s,
                 "run-1",
+                "gate-plan-signoff",
                 &serde_json::json!({ "transition": "approve", "plan_yaml": fixed_plan_yaml }),
             )
             .is_ok()
         );
     }
+}
+
+#[test]
+fn glob_overlap_symmetric_multi_wildcard_and_dilworth_dag_width() {
+    // P1 #8: Symmetric multi-wildcard + bare directory prefix matching
+    assert!(factory_engine::glob_patterns_may_overlap(
+        "crates/**/src/*.rs",
+        "crates/foo/src/lib.rs"
+    ));
+    assert!(factory_engine::glob_patterns_may_overlap(
+        "crates/foo/src/lib.rs",
+        "crates/**/src/*.rs"
+    ));
+    assert!(factory_engine::glob_patterns_may_overlap(
+        "src/",
+        "src/lib.rs"
+    ));
+    assert!(factory_engine::glob_patterns_may_overlap(
+        "src/lib.rs",
+        "src/"
+    ));
+    assert!(factory_engine::glob_patterns_may_overlap(
+        "a/*/b/*", "a/x/b/y"
+    ));
+    assert!(!factory_engine::glob_patterns_may_overlap(
+        "src/*.rs",
+        "docs/*.md"
+    ));
+
+    // P2 #2: Exact Dilworth DAG width vs naive earliest-wave width!
+    // DAG:
+    //   c1 (wave 0) -> c3 (wave 1)
+    //   c2 (wave 0) -> c4 (wave 1)
+    //   c5 (wave 0, isolated) — wait: wave 0 has {c1, c2, c5} (size 3).
+    // Even better classic counterexample where naive wave max == 2 but Dilworth width == 3:
+    //   a -> b -> c   (waves: a=0, b=1, c=2)
+    //   a -> d        (wave 1)
+    //   e -> c        (wave 0)
+    // Waves: W0={a,e} (2), W1={b,d} (2), W2={c} (1) -> naive max wave = 2!
+    // True antichain: {b, d, e} (mutually incomparable!) -> Dilworth width = 3!
+    let dag_yaml = r#"plan_version: 1
+summary: Dilworth counterexample DAG
+changes:
+  - id: a
+    title: A
+    target_repos: [api]
+    touched_paths: ["api:src/a.rs"]
+  - id: e
+    title: E
+    target_repos: [api]
+    touched_paths: ["api:src/e.rs"]
+  - id: b
+    title: B
+    target_repos: [api]
+    depends_on: [a]
+    touched_paths: ["api:src/b.rs"]
+  - id: d
+    title: D
+    target_repos: [api]
+    depends_on: [a]
+    touched_paths: ["api:src/d.rs"]
+  - id: c
+    title: C
+    target_repos: [api]
+    depends_on: [b, e]
+    touched_paths: ["api:src/c.rs"]
+"#;
+    let spec = parse_and_validate_plan_yaml(dag_yaml).unwrap();
+    let repos = sample_repos();
+    let report = analyze_plan_concurrency(
+        &spec,
+        &repos,
+        None,
+        None,
+        ChangeExecutionMode::DependencyDag,
+    );
+    // Naive wave max is 2, exact Dilworth width is 3!
+    assert_eq!(report.waves.iter().map(|w| w.len()).max().unwrap(), 2);
+    assert_eq!(report.theoretical_max_parallelism, 3);
+    assert_eq!(report.effective_max_parallelism, 3);
 }

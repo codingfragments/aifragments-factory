@@ -27,9 +27,9 @@ pub use orchestrator::{FactoryEngine, StageAdvanceOutcome, StartRequirementInput
 pub use plan_v2::{
     PlanChangeSpecYaml, PlanDeliveryOverrideYaml, PlanSpecYaml, ReplanOutcome,
     analyze_plan_concurrency, apply_plan_delivery_override, build_change_workspace,
-    effective_max_concurrent_changes, extract_plan_delivery_override, order_changes_by_plan,
-    parse_and_validate_plan_yaml, select_ready_changes, supersede_active_plan_for_replan,
-    supersede_active_plan_with_optional_draft,
+    effective_max_concurrent_changes, extract_plan_delivery_override, glob_patterns_may_overlap,
+    order_changes_by_plan, parse_and_validate_plan_yaml, select_ready_changes,
+    supersede_active_plan_for_replan, supersede_active_plan_with_optional_draft,
 };
 pub use repo_resolver::{
     MIRROR_FETCH_REFSPEC, NodeRepoResolver, ResolvedNodeRepo, normalize_git_remote_for_compare,

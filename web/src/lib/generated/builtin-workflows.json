@@ -4845,7 +4845,7 @@
         "kind": "harness",
         "board_column": "plan",
         "persona": "staff-architect",
-        "prompt": "Act as BMAD Scrum Master: shard prd.md and architecture.md into self-contained, ordered Story Changes in plan.yaml and plan.md with explicit acceptance_criteria.",
+        "prompt": "Act as BMAD Scrum Master: shard prd.md and architecture.md into self-contained, ordered Story Changes in plan.yaml and plan.md with explicit acceptance_criteria, touched_paths (identifying migrations, lockfiles, generated bindings, schemas, and shared routes), shared_resources, and depends_on edges whenever two Changes cannot safely merge concurrently.",
         "max_retries": 4,
         "max_cycles": null,
         "interactive_tools": [],
