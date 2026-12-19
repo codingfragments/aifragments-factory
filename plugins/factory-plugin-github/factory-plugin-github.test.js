@@ -9,7 +9,7 @@ const PLUGIN_PATH = resolve(import.meta.dir, 'factory-plugin-github.mjs');
 function makeFakeGhDir(scriptBody) {
 	const dir = mkdtempSync(join(tmpdir(), 'factory-gh-plugin-test-'));
 	const ghBin = join(dir, 'gh');
-	writeFileSync(ghBin, `#!/usr/bin/env node\n${scriptBody}\n`, 'utf8');
+	writeFileSync(ghBin, `#!${process.execPath}\n${scriptBody}\n`, 'utf8');
 	chmodSync(ghBin, 0o755);
 	return dir;
 }
