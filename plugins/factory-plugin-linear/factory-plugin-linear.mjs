@@ -29,6 +29,8 @@ const REQUEST_TIMEOUT_MS = 15_000;
 const MAX_RESPONSE_BYTES = 850 * 1024;
 const MAX_TITLE_BYTES = 300;
 const MAX_DESCRIPTION_BYTES = 65_536;
+const MAX_LABELS = 32;
+const MAX_LABEL_BYTES = 64;
 const DESCRIPTION_TRUNCATION_SUFFIX =
 	'\n\n[Truncated by factory-plugin-linear — see full issue in Linear]';
 const TITLE_TRUNCATION_SUFFIX = '...';
@@ -75,6 +77,31 @@ function truncateUtf8Bytes(raw, maxBytes, suffix) {
 		used += chBytes;
 	}
 	return { text: `${out.trimEnd()}${suffix}`, truncated: true };
+}
+
+function normalizeLinearLabels(rawNodes) {
+	if (!Array.isArray(rawNodes)) return { labels: [], modified: false };
+	const out = [];
+	const seen = new Set();
+	let modified = false;
+	for (const item of rawNodes) {
+		if (!item || typeof item.name !== 'string') continue;
+		// Strip C0/DEL/C1 Unicode control characters (matches Rust `char::is_control()` in `routes.rs`)
+		const cleaned = item.name.replace(/\p{Cc}+/gu, ' ').trim();
+		if (cleaned !== item.name.trim()) modified = true;
+		if (!cleaned) continue;
+		const { text: bounded, truncated } = truncateUtf8Bytes(cleaned, MAX_LABEL_BYTES, '');
+		const finalLabel = bounded.trim();
+		if (truncated) modified = true;
+		if (!finalLabel || seen.has(finalLabel)) continue;
+		if (out.length >= MAX_LABELS) {
+			modified = true;
+			continue;
+		}
+		seen.add(finalLabel);
+		out.push(finalLabel);
+	}
+	return { labels: out, modified };
 }
 
 function validateSafeArg(value, field) {
@@ -704,11 +731,7 @@ async function handleTrackerPollIssues(params) {
 	const issues = [];
 	let approxBytes = 256; // JSON-RPC envelope + cursor baseline overhead
 	for (const node of candidates) {
-		const labels = Array.isArray(node.labels?.nodes)
-			? node.labels.nodes
-					.map((l) => (l && typeof l.name === 'string' ? l.name.trim() : ''))
-					.filter((n) => n.length > 0)
-			: [];
+		const { labels, modified: labelsTruncated } = normalizeLinearLabels(node.labels?.nodes);
 		let urlStr = null;
 		if (node.url !== undefined && node.url !== null) {
 			if (typeof node.url !== 'string') {
@@ -751,7 +774,8 @@ async function handleTrackerPollIssues(params) {
 				created_at: node.createdAt || null,
 				updated_at: node.updatedAt,
 				...(titleTruncated ? { title_truncated: true } : {}),
-				...(descriptionTruncated ? { description_truncated: true } : {})
+				...(descriptionTruncated ? { description_truncated: true } : {}),
+				...(labelsTruncated ? { labels_truncated: true } : {})
 			}
 		};
 		// Pass 2 P1: Bound serialized UTF-8 response size strictly below coordinator's 1 MiB cap!

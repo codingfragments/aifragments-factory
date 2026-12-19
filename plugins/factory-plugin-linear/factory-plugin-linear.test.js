@@ -206,11 +206,23 @@ beforeAll(async () => {
 					dataset.push(makeIssue(n, ts, { description: bigDesc }));
 				}
 			} else if (mode === 'over_64kb_multibyte_description') {
-				// Issue exceeding coordinator's 65,536-byte description cap & 300-byte title cap with 4-byte emoji
+				// Issue exceeding coordinator's 65,536-byte description cap, 300-byte title cap,
+				// 32-label cap, 64-byte label cap (17 four-byte emoji = 68 bytes), and control-char rule,
+				// followed by a second normal issue to confirm batch delivery & cursor advancement!
+				const manyLabels = [
+					{ name: '🚀'.repeat(17) },
+					{ name: 'ctrl\u0007\u0085label' },
+					{ name: 'ctrl\u0007\u0085label' }, // duplicate after normalization
+					...Array.from({ length: 35 }, (_, i) => ({ name: `lbl-${i + 1}` }))
+				];
 				dataset = [
 					makeIssue(1, '2026-12-01T00:00:01.000Z', {
 						title: '🚀'.repeat(90),
-						description: '🚀'.repeat(20_000)
+						description: '🚀'.repeat(20_000),
+						labels: { nodes: manyLabels }
+					}),
+					makeIssue(2, '2026-12-01T00:00:02.000Z', {
+						title: 'Follow-up normal issue'
 					})
 				];
 			} else if (mode === 'oversized_1001_single_ms') {
@@ -585,11 +597,23 @@ describe('factory-plugin-linear JSON-RPC 2.0 tracker plugin', () => {
 			params: { cursor_json: '', limit: 50, config: { team: 'ENG' } }
 		});
 		expect(truncRes.error).toBeUndefined();
+		expect(truncRes.result.issues).toHaveLength(2);
 		const truncIssue = truncRes.result.issues[0];
 		expect(Buffer.byteLength(truncIssue.title, 'utf8')).toBeLessThanOrEqual(300);
 		expect(Buffer.byteLength(truncIssue.description, 'utf8')).toBeLessThanOrEqual(65_536);
+		expect(truncIssue.labels.length).toBeLessThanOrEqual(32);
+		for (const lbl of truncIssue.labels) {
+			expect(Buffer.byteLength(lbl, 'utf8')).toBeGreaterThanOrEqual(1);
+			expect(Buffer.byteLength(lbl, 'utf8')).toBeLessThanOrEqual(64);
+			expect(/\p{Cc}/u.test(lbl)).toBe(false);
+		}
+		expect(truncIssue.labels[0]).toBe('🚀'.repeat(16));
+		expect(truncIssue.labels[1]).toBe('ctrl label');
+		expect(new Set(truncIssue.labels).size).toBe(truncIssue.labels.length);
 		expect(truncIssue.metadata_json.title_truncated).toBe(true);
 		expect(truncIssue.metadata_json.description_truncated).toBe(true);
+		expect(truncIssue.metadata_json.labels_truncated).toBe(true);
+		expect(truncRes.result.issues[1].external_key).toBe('LIN-2');
 		// Verify zero lone UTF-16 surrogates after truncation
 		expect(/[\uD800-\uDFFF]/.test(truncIssue.description.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, ''))).toBe(false);
 
