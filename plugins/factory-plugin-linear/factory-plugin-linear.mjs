@@ -24,6 +24,21 @@ const MAX_DNS_HOST_LEN = 253;
 const PAGE_SIZE = 100;
 const MAX_PAGES_PER_POLL = 10;
 const REQUEST_TIMEOUT_MS = 15_000;
+// Stay comfortably under coordinator's 1 MiB (`MAX_PLUGIN_RESPONSE_BYTES`) hard stdout cap!
+const MAX_RESPONSE_BYTES = 850 * 1024;
+const ALLOWED_POLL_CONFIG_KEYS = new Set([
+	'team',
+	'project',
+	'state',
+	'states',
+	'label',
+	'labels',
+	'assignee',
+	'target_repo_slugs',
+	'preferred_workflow_id',
+	'limit'
+]);
+const ALLOWED_COMMENT_CONFIG_KEYS = new Set([]);
 // Canonicalized (lowercased, non-alphanumeric stripped) secret key names forbidden in config JSON!
 const FORBIDDEN_CANONICAL_SECRET_KEYS = new Set([
 	'apikey',
@@ -351,7 +366,18 @@ mutation FactoryCommentCreate($input: CommentCreateInput!) {
 }
 `;
 
-function buildLinearFilter(cfg, lowerBoundIso, strictGtLower, upperBoundIso) {
+function validateAllowedConfigKeys(cfg, allowedKeys, method) {
+	for (const key of Object.keys(cfg)) {
+		if (!allowedKeys.has(key)) {
+			const supported = Array.from(allowedKeys).sort().join(', ');
+			throw new Error(
+				`${method} does not support config.${key} on Linear (supported keys: ${supported || 'none'})`
+			);
+		}
+	}
+}
+
+function buildLinearFilter(cfg, lowerBoundIso, strictGtLower, upperBoundIso, upperBoundExclusive) {
 	const filter = {};
 	if (lowerBoundIso || upperBoundIso) {
 		filter.updatedAt = {};
@@ -363,7 +389,11 @@ function buildLinearFilter(cfg, lowerBoundIso, strictGtLower, upperBoundIso) {
 			}
 		}
 		if (upperBoundIso) {
-			filter.updatedAt.lte = upperBoundIso;
+			if (upperBoundExclusive) {
+				filter.updatedAt.lt = upperBoundIso;
+			} else {
+				filter.updatedAt.lte = upperBoundIso;
+			}
 		}
 	}
 
@@ -416,6 +446,7 @@ async function handleTrackerPollIssues(params) {
 	}
 	const cfg = params?.config || {};
 	rejectSecretsInConfig(cfg);
+	validateAllowedConfigKeys(cfg, ALLOWED_POLL_CONFIG_KEYS, 'tracker.poll_issues');
 
 	const rawLimit =
 		params?.limit !== undefined && params?.limit !== null
@@ -456,6 +487,7 @@ async function handleTrackerPollIssues(params) {
 	let curSeen = new Set();
 	let strictGtSince = false;
 	let upperBound = null;
+	let upperBoundExclusive = false;
 	if (typeof params?.cursor_json === 'string' && params.cursor_json.trim().length > 0) {
 		const parsedCursor = JSON.parse(params.cursor_json);
 		if (parsedCursor && typeof parsedCursor === 'object' && !Array.isArray(parsedCursor)) {
@@ -480,10 +512,13 @@ async function handleTrackerPollIssues(params) {
 					'cursor.upper_bound'
 				);
 			}
+			if (typeof parsedCursor.upper_bound_exclusive === 'boolean') {
+				upperBoundExclusive = parsedCursor.upper_bound_exclusive;
+			}
 		}
 	}
 
-	const filter = buildLinearFilter(cfg, curSince, strictGtSince, upperBound);
+	const filter = buildLinearFilter(cfg, curSince, strictGtSince, upperBound, upperBoundExclusive);
 
 	const collectedById = new Map();
 	let after = null;
@@ -547,21 +582,46 @@ async function handleTrackerPollIssues(params) {
 			throw new Error('Linear pagination exceeded page cap without valid updatedAt');
 		}
 		if (upperBound && oldestFetchedTs >= upperBound) {
+			// Pass 2 P0: Distinguish a full 1,000-item bucket at `upperBound` that still has older
+			// issues (`< upperBound`) from a genuinely >1,000-item single-millisecond bucket!
+			// First switch `lte` -> `lt` (`upper_bound_exclusive = true`) to drain strictly older
+			// issues; if we were ALREADY in an exclusive `< upperBound` window OR equality window,
+			// the bucket demonstrably exceeds the 1,000-issue single-millisecond cap!
+			if (!upperBoundExclusive && (!curSince || oldestFetchedTs > curSince)) {
+				return {
+					issues: [],
+					next_cursor_json: JSON.stringify({
+						since: curSince,
+						seen_at_since: Array.from(curSeen).sort(),
+						strict_gt_since: strictGtSince,
+						upper_bound: oldestFetchedTs,
+						upper_bound_exclusive: true
+					})
+				};
+			}
 			throw new Error(
 				`Linear timestamp bucket '${upperBound}' exceeds ${MAX_PAGES_PER_POLL * PAGE_SIZE} issues in a single millisecond`
 			);
 		}
-		// Drill down strictly into `[curSince, oldestFetchedTs]` (including equality bucket `oldestFetchedTs === curSince`
-		// so all unseen ties at `curSince` are guaranteed to be scanned before advancing!)
 		return {
 			issues: [],
 			next_cursor_json: JSON.stringify({
 				since: curSince,
 				seen_at_since: Array.from(curSeen).sort(),
 				strict_gt_since: strictGtSince,
-				upper_bound: oldestFetchedTs
+				upper_bound: oldestFetchedTs,
+				upper_bound_exclusive: false
 			})
 		};
+	}
+
+	// Pass 2 P0: If an exclusive `< upperBound` probe returned ZERO items, then ALL remaining
+	// truncated records from the previous `<= upperBound` sweep lived strictly AT `upperBound`
+	// (>1,000 issues in one millisecond) -> fail closed explicitly!
+	if (upperBound && upperBoundExclusive && collectedById.size === 0) {
+		throw new Error(
+			`Linear timestamp bucket '${upperBound}' exceeds ${MAX_PAGES_PER_POLL * PAGE_SIZE} issues in a single millisecond`
+		);
 	}
 
 	// Complete window fetched -> sort ascending by `(updatedAt, canonicalId)` for deterministic oldest-first emission
@@ -577,8 +637,8 @@ async function handleTrackerPollIssues(params) {
 		return n.updatedAt > curSince || (n.updatedAt === curSince && !curSeen.has(n.canonicalId));
 	});
 
-	const emitted = eligible.slice(0, limit);
-	const hadMoreEligible = eligible.length > limit;
+	const candidates = eligible.slice(0, limit);
+	let hadMoreEligible = eligible.length > limit;
 
 	const advanceWatermark = (updatedAt, canonicalId) => {
 		if (!curSince || updatedAt > curSince) {
@@ -591,8 +651,8 @@ async function handleTrackerPollIssues(params) {
 	};
 
 	const issues = [];
-	for (const node of emitted) {
-		advanceWatermark(node.updatedAt, node.canonicalId);
+	let approxBytes = 256; // JSON-RPC envelope + cursor baseline overhead
+	for (const node of candidates) {
 		const labels = Array.isArray(node.labels?.nodes)
 			? node.labels.nodes
 					.map((l) => (l && typeof l.name === 'string' ? l.name.trim() : ''))
@@ -608,7 +668,7 @@ async function handleTrackerPollIssues(params) {
 				urlStr = validateSafeHttpsUrl(trimmedUrl, `issue ${node.identifier}.url`);
 			}
 		}
-		issues.push({
+		const mapped = {
 			external_id: `${LINEAR_ID_PREFIX}${node.canonicalId}`,
 			external_key: node.identifier.trim(),
 			external_url: urlStr,
@@ -630,7 +690,21 @@ async function handleTrackerPollIssues(params) {
 				created_at: node.createdAt || null,
 				updated_at: node.updatedAt
 			}
-		});
+		};
+		// Pass 2 P1: Bound serialized UTF-8 response size strictly below coordinator's 1 MiB cap!
+		const itemBytes = Buffer.byteLength(JSON.stringify(mapped), 'utf8') + 2;
+		if (approxBytes + itemBytes > MAX_RESPONSE_BYTES) {
+			if (issues.length === 0) {
+				throw new Error(
+					`Linear issue ${node.identifier} exceeds maximum single-response payload budget (${MAX_RESPONSE_BYTES} bytes)`
+				);
+			}
+			hadMoreEligible = true;
+			break;
+		}
+		approxBytes += itemBytes;
+		advanceWatermark(node.updatedAt, node.canonicalId);
+		issues.push(mapped);
 	}
 
 	const nextCursorObj = {};
@@ -639,14 +713,15 @@ async function handleTrackerPollIssues(params) {
 		nextCursorObj.seen_at_since = Array.from(curSeen).sort();
 	}
 	if (hadMoreEligible && upperBound) {
-		// Still draining the bounded sub-window `[curSince, upperBound]`
 		nextCursorObj.upper_bound = upperBound;
+		if (upperBoundExclusive) nextCursorObj.upper_bound_exclusive = true;
 		if (strictGtSince) nextCursorObj.strict_gt_since = true;
-	} else if (!hadMoreEligible && upperBound && curSince && upperBound === curSince) {
-		// Every issue at `<= upperBound === curSince` has been completely scanned and emitted;
-		// flip `strict_gt_since = true` so the next open-ended sweep starts strictly AFTER `curSince`
-		// and NEVER cycles back into already-drained records at `curSince`!
-		nextCursorObj.strict_gt_since = true;
+	} else if (!hadMoreEligible && upperBound && curSince) {
+		if (upperBound === curSince || upperBoundExclusive) {
+			// Entire window `< upperBound` (or `<= curSince`) has been completely drained!
+			// Flip `strict_gt_since = true` so the next open sweep begins strictly AFTER `curSince`!
+			nextCursorObj.strict_gt_since = true;
+		}
 	} else if (!hadMoreEligible && strictGtSince && curSince) {
 		nextCursorObj.strict_gt_since = true;
 	}
@@ -665,6 +740,7 @@ async function handleTrackerCommentPrLink(params) {
 	}
 	const cfg = params?.config || {};
 	rejectSecretsInConfig(cfg);
+	validateAllowedConfigKeys(cfg, ALLOWED_COMMENT_CONFIG_KEYS, 'tracker.comment_pr_link');
 	const prUrl = validateSafeHttpsUrl(params?.pr_url, 'pr_url');
 
 	const rawExtId = typeof params?.external_id === 'string' ? params.external_id.trim() : '';

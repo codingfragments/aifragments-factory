@@ -165,6 +165,7 @@ beforeAll(async () => {
 			const filter = body.variables?.filter || {};
 			const gt = filter.updatedAt?.gt ? Date.parse(filter.updatedAt.gt) : null;
 			const gte = filter.updatedAt?.gte ? Date.parse(filter.updatedAt.gte) : null;
+			const lt = filter.updatedAt?.lt ? Date.parse(filter.updatedAt.lt) : null;
 			const lte = filter.updatedAt?.lte ? Date.parse(filter.updatedAt.lte) : null;
 			const afterIdx = body.variables?.after ? Number(body.variables.after) : 0;
 			const first = Number(body.variables?.first || 100);
@@ -184,6 +185,25 @@ beforeAll(async () => {
 					const ts = new Date(Date.UTC(2026, 11, 1, 0, 0, sec)).toISOString();
 					dataset.push(makeIssue(n, ts, { priority: 2 }));
 				}
+			} else if (mode === 'one_older_plus_1000_tied') {
+				// Pass 2 P0 reproduction: 1 older issue at T0 + EXACTLY 1,000 tied newer issues at T1!
+				dataset.push(makeIssue(1, '2026-12-01T00:00:00.000Z', { priority: 1 }));
+				for (let n = 2; n <= 1001; n++) {
+					dataset.push(makeIssue(n, '2026-12-10T10:00:00.000Z', { priority: 2 }));
+				}
+			} else if (mode === 'large_descriptions_10x120kb') {
+				// Pass 2 P1: 10 valid issues each carrying a 120 KiB description (> 1 MiB combined!)
+				const bigDesc = 'D'.repeat(120 * 1024);
+				for (let n = 1; n <= 10; n++) {
+					const ts = new Date(Date.UTC(2026, 11, 1, 0, 0, n)).toISOString();
+					dataset.push(makeIssue(n, ts, { description: bigDesc }));
+				}
+			} else if (mode === 'single_oversized_issue') {
+				dataset = [makeIssue(1, '2026-12-01T00:00:01.000Z', { description: 'X'.repeat(900 * 1024) })];
+			} else if (mode === 'oversized_1001_single_ms') {
+				for (let n = 1; n <= 1001; n++) {
+					dataset.push(makeIssue(n, '2026-12-10T10:00:00.000Z', { priority: 2 }));
+				}
 			} else if (mode === 'bad_calendar_date') {
 				dataset = [makeIssue(900, '2026-02-30T00:00:00Z')];
 			}
@@ -193,6 +213,7 @@ beforeAll(async () => {
 				const t = Date.parse(it.updatedAt);
 				if (gt !== null && !(t > gt)) return false;
 				if (gte !== null && !(t >= gte)) return false;
+				if (lt !== null && !(t < lt)) return false;
 				if (lte !== null && !(t <= lte)) return false;
 				return true;
 			});
@@ -434,9 +455,10 @@ describe('factory-plugin-linear JSON-RPC 2.0 tracker plugin', () => {
 			if (seenKeys.length === 1050) break;
 		}
 		expect(seenKeys).toHaveLength(1050);
-		expect(seenKeys[0]).toBe('LIN-1');
-		expect(seenKeys[1049]).toBe('LIN-1050');
-		// Subsequent poll returns 0 issues and stable cursor
+		// Pass 2 P2: Verify the COMPLETE exact ascending sequence of all 1,050 keys!
+		const expected1050 = Array.from({ length: 1050 }, (_, i) => `LIN-${i + 1}`);
+		expect(seenKeys).toEqual(expected1050);
+		// Subsequent poll returns 0 issues and preserves identical cursor!
 		const afterDrain = await invokePlugin({
 			jsonrpc: '2.0',
 			id: 199,
@@ -445,15 +467,95 @@ describe('factory-plugin-linear JSON-RPC 2.0 tracker plugin', () => {
 		});
 		expect(afterDrain.error).toBeUndefined();
 		expect(afterDrain.result.issues).toHaveLength(0);
+		expect(afterDrain.result.next_cursor_json).toBe(cursor);
 
-		// 4. Malformed filter types MUST fail closed instead of silently widening workspace scope!
+		// 3b. Pass 2 P0: 1 older issue at T0 + EXACTLY 1,000 tied newer issues at T1 ->
+		//     drains ALL 1,001 distinct issues cleanly without throwing or stalling!
+		mode = 'one_older_plus_1000_tied';
+		let c1001 = '';
+		const keys1001 = [];
+		const set1001 = new Set();
+		for (let round = 0; round < 15; round++) {
+			const r = await invokePlugin({
+				jsonrpc: '2.0',
+				id: 150 + round,
+				method: 'tracker.poll_issues',
+				params: { cursor_json: c1001, limit: 200, config: { team: 'ENG' } }
+			});
+			expect(r.error).toBeUndefined();
+			for (const it of r.result.issues) {
+				expect(set1001.has(it.external_key)).toBe(false);
+				set1001.add(it.external_key);
+				keys1001.push(it.external_key);
+			}
+			c1001 = r.result.next_cursor_json;
+			if (keys1001.length === 1001) break;
+		}
+		expect(keys1001).toHaveLength(1001);
+		expect(keys1001[0]).toBe('LIN-1');
+		expect(keys1001[1000]).toBe('LIN-1001');
+
+		// 3c. Pass 2 P1: 10 valid issues each with 120 KiB descriptions (> 1 MiB combined) split
+		//     automatically into < 1 MiB responses and deliver all 10 cleanly across polls!
+		mode = 'large_descriptions_10x120kb';
+		let bigCursor = '';
+		const bigKeys = [];
+		for (let round = 0; round < 5 && bigKeys.length < 10; round++) {
+			const r = await invokePlugin({
+				jsonrpc: '2.0',
+				id: 180 + round,
+				method: 'tracker.poll_issues',
+				params: { cursor_json: bigCursor, limit: 200, config: { team: 'ENG' } }
+			});
+			expect(r.error).toBeUndefined();
+			expect(Buffer.byteLength(JSON.stringify(r), 'utf8')).toBeLessThan(1024 * 1024);
+			for (const it of r.result.issues) bigKeys.push(it.external_key);
+			bigCursor = r.result.next_cursor_json;
+		}
+		expect(bigKeys).toEqual(Array.from({ length: 10 }, (_, i) => `LIN-${i + 1}`));
+
+		// 3d. Single issue exceeding payload budget AND genuinely >1,000-issue single-ms bucket fail closed explicitly!
+		mode = 'single_oversized_issue';
+		const singleTooBig = await invokePlugin({
+			jsonrpc: '2.0',
+			id: 190,
+			method: 'tracker.poll_issues',
+			params: { cursor_json: '', limit: 50, config: { team: 'ENG' } }
+		});
+		expect(singleTooBig.error).toBeDefined();
+		expect(singleTooBig.error.message).toContain('payload budget');
+
+		mode = 'oversized_1001_single_ms';
+		let overCursor = '';
+		let overErr = null;
+		for (let round = 0; round < 5; round++) {
+			const r = await invokePlugin({
+				jsonrpc: '2.0',
+				id: 191 + round,
+				method: 'tracker.poll_issues',
+				params: { cursor_json: overCursor, limit: 200, config: { team: 'ENG' } }
+			});
+			if (r.error) {
+				overErr = r.error;
+				break;
+			}
+			overCursor = r.result.next_cursor_json;
+		}
+		expect(overErr).not.toBeNull();
+		expect(overErr.message).toContain('exceeds 1000 issues in a single millisecond');
+
+		// 4. Malformed filter types AND unsupported CLI filters (`repo`, `milestone`) MUST fail closed
+		//    with ZERO outbound HTTP requests!
 		mode = 'normal';
+		const reqCountBeforeBadCfg = recordedRequests.length;
 		for (const badCfg of [
 			{ team: ['ENG'] },
 			{ states: 'Todo' },
 			{ labels: 'factory-intake' },
 			{ target_repo_slugs: 'api' },
-			{ assignee: 123 }
+			{ assignee: 123 },
+			{ repo: 'acme/api' },
+			{ milestone: 'Sprint-12' }
 		]) {
 			const r = await invokePlugin({
 				jsonrpc: '2.0',
@@ -463,6 +565,7 @@ describe('factory-plugin-linear JSON-RPC 2.0 tracker plugin', () => {
 			});
 			expect(r.error).toBeDefined();
 		}
+		expect(recordedRequests.length).toBe(reqCountBeforeBadCfg);
 
 		// 5. Reject camelCase, separator, and nested secret keys in config JSON!
 		for (const secCfg of [
