@@ -304,9 +304,20 @@
 										queued
 									</span>
 									{#if queued.external_ref?.external_key}
-										<span class="font-mono text-ctp-subtext0">
-											{queued.external_ref.external_key}
-										</span>
+										{#if queued.external_ref.external_url?.startsWith('https://')}
+											<a
+												href={queued.external_ref.external_url}
+												target="_blank"
+												rel="noopener noreferrer"
+												class="font-mono text-ctp-blue hover:underline"
+											>
+												{queued.external_ref.external_key}
+											</a>
+										{:else}
+											<span class="font-mono text-ctp-subtext0">
+												{queued.external_ref.external_key}
+											</span>
+										{/if}
 									{/if}
 								</div>
 								{#if backlogErrors[queued.id]}

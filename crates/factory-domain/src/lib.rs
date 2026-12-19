@@ -585,6 +585,12 @@ mod tests {
         MemorySearchResponse::export_all_to(&out_dir).expect("export MemorySearchResponse");
         PersonaActionResponse::export_all_to(&out_dir).expect("export PersonaActionResponse");
         DeletePersonaResponse::export_all_to(&out_dir).expect("export DeletePersonaResponse");
+        SyncTrackerRequest::export_all_to(&out_dir).expect("export SyncTrackerRequest");
+        SyncTrackerResponse::export_all_to(&out_dir).expect("export SyncTrackerResponse");
+        CommentTrackerPrLinkRequest::export_all_to(&out_dir)
+            .expect("export CommentTrackerPrLinkRequest");
+        CommentTrackerPrLinkResponse::export_all_to(&out_dir)
+            .expect("export CommentTrackerPrLinkResponse");
 
         let mut stems = vec![
             "ArchCheckReport",
@@ -738,6 +744,10 @@ mod tests {
             "PromoteFeedbackResponse",
             "RequirementPriority",
             "StartQueuedRequirementRequest",
+            "SyncTrackerRequest",
+            "SyncTrackerResponse",
+            "CommentTrackerPrLinkRequest",
+            "CommentTrackerPrLinkResponse",
             "WorkflowSpec",
             "WorkflowSpecV2",
             "WorkflowStageSpec",

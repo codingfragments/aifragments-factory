@@ -21,6 +21,10 @@ run = "cargo test --workspace"
 description = "Run Pi factory-bridge runtime test suite (Bun)"
 run = "bun test extensions/pi-factory-bridge/factory-bridge.test.ts"
 
+[tasks.test-plugins]
+description = "Run external out-of-process JSON-RPC plugin test suites (Bun)"
+run = "bun test plugins/factory-plugin-github/factory-plugin-github.test.js"
+
 [tasks.typegen]
 description = "Regenerate TypeScript API & domain contracts from factory-domain (ts-rs)"
 run = "cargo test -p factory-domain export_ts_bindings_to_web"
@@ -80,12 +84,12 @@ description = "Build factoryd, factory-tui, factory CLI, and the SvelteKit web U
 depends = ["build-daemon", "build-tui", "build-cli", "web-build"]
 
 [tasks.test]
-description = "Run Rust, Pi bridge, and frontend test suites"
-depends = ["test-rust", "test-bridge", "web-test"]
+description = "Run Rust, Pi bridge, plugin, and frontend test suites"
+depends = ["test-rust", "test-bridge", "test-plugins", "web-test"]
 
 [tasks.check-backend]
-description = "Run Rust formatting, Clippy, Rust tests (incl. ts-rs typegen), and Pi bridge tests"
-depends = ["fmt-check", "clippy", "test-rust", "test-bridge"]
+description = "Run Rust formatting, Clippy, Rust tests (incl. ts-rs typegen), Pi bridge tests, and plugin tests"
+depends = ["fmt-check", "clippy", "test-rust", "test-bridge", "test-plugins"]
 
 [tasks.check-web]
 description = "Run SvelteKit type-check, Vitest tests, and static build sequentially (after Rust ts-rs export)"

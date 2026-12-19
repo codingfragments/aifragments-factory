@@ -27,17 +27,42 @@
 
 ## 3. Shipped JSON-RPC 2.0 Stdio Host & Reference Plugin
 
-The vendor-neutral plugin host lives in **`crates/factory-plugins`** (`JsonRpcStdioPrPlugin`), enforcing:
+The vendor-neutral plugin host lives in **`crates/factory-plugins`** (`JsonRpcStdioPrPlugin` & `JsonRpcStdioTrackerPlugin`), enforcing:
 - **Unified Post-Spawn Deadline:** Bounded timeout covering stdin request delivery, stdout/stderr draining, and child exit wait after spawning the plugin process.
-- **Bounded Output & Overflow Termination:** Enforces a strict stdout byte cap, immediately killing and reaping any child process that overflows the buffer.
+- **Bounded Output & Overflow Termination:** Enforces a strict stdout byte cap (1 MiB), immediately killing and reaping any child process that overflows the buffer.
 - **Zero Vendor Code in Core:** `crates/factory-*` has zero `gh` / GitHub / Linear / Datadog dependencies.
 
 The first external reference plugin ships at **`plugins/factory-plugin-github/factory-plugin-github.mjs`** (requires an installed, authenticated `gh` CLI) and implements:
-- `pr.poll` — Inspects PR state, review comments, strict check conclusions, `approved_and_green_for_head_and_base`, and external merge event detection, returning bounded cursor metadata (head SHA and timestamp).
-- `pr.retarget_base` — Updates a stacked child PR's base branch after its parent squash-merges.
-- `pr.merge` — Executes ordered squash/merge/rebase with `mergeCommit.oid` confirmation and head-matched `already_merged_externally` handling.
+- **PR Sensor & Operations (`PrSensorPlugin`):**
+  - `pr.poll` — Inspects PR state, review comments, strict check conclusions, `approved_and_green_for_head_and_base`, and external merge event detection, returning bounded cursor metadata (head SHA and timestamp).
+  - `pr.retarget_base` — Updates a stacked child PR's base branch after its parent squash-merges.
+  - `pr.merge` — Executes ordered squash/merge/rebase with `mergeCommit.oid` confirmation and head-matched `already_merged_externally` handling.
+- **External Issue Tracker (`TrackerPlugin`, RFC-006 Phase 4):**
+  - `tracker.poll_issues` — Paginates GitHub Issues ascending by `updated_at` (`sort=updated&direction=asc` + `since` + `page`) via `gh api`, filtered by `config.repo` (`owner/repo`), `config.labels` (e.g. `["factory-intake"]`), `config.milestone`, `config.assignee`, and `config.state`, mapping priority labels (`priority:urgent`/`p0`, `priority:high`/`p1`, `priority:low`/`p3`) and returning case-normalized `external_id` (`github:issue:<lowercase-owner/repo>#N`), display `external_key` (`owner/repo#N`), and resumable `next_cursor_json`.
+  - `tracker.comment_pr_link` — Checks the complete paginated comment history (`gh api --paginate --slurp`) for an embedded HTML marker (`<!-- aifragments-factory:pr-link:<url> -->`), validates a credential-free HTTPS URL without query/fragment, and posts once via `gh issue comment --body-file -` on stdin.
 
-Wire it into `factoryd` at the composition root via `FACTORY_PR_PLUGIN_CMD` and `FACTORY_PR_PLUGIN_ARGS` (see [Quickstart](quickstart.md)).
+### Discovering & Running External Tracker Plugins
+
+The coordinator discovers installed tracker plugins strictly on the local host (rejecting symlinked plugin folders/executables escaping the trusted plugin directory; HTTP callers select only pre-registered `plugin_id` slugs and both `/api/requirements/sync-tracker` and `/api/requirements/{id}/comment-pr-link` are loopback-only, never callable by scoped `intake:write` tokens):
+1. Explicit env override: `FACTORY_TRACKER_PLUGIN_ID` + `FACTORY_TRACKER_PLUGIN_CMD` (+ optional `FACTORY_TRACKER_PLUGIN_ARGS`)
+2. `FACTORY_PLUGINS_DIR/factory-plugin-<id>/factory-plugin-<id>.mjs`
+3. `<config_dir>/plugins/factory-plugin-<id>/factory-plugin-<id>.mjs`
+4. `./plugins/factory-plugin-<id>/factory-plugin-<id>.mjs`
+
+Example usage with the shipped GitHub Issues plugin (fish shell):
+
+```fish
+# Preview labeled GitHub Issues without mutating SQLite or advancing cursor
+factory req sync --project atlas --plugin github --repo acme/api --label factory-intake --dry-run
+
+# Import idempotently into the Queued backlog (0 worktrees, 0 tokens, org/repo#N badge)
+factory req sync --project atlas --plugin github --repo acme/api --label factory-intake --target-repo api
+
+# Optionally post an idempotent PR link comment back to the upstream issue
+factory req comment-pr req-1234abcd --pr-url https://github.com/acme/api/pull/99 --pr-number 99
+```
+
+Wire PR sensors into `factoryd` at the composition root via `FACTORY_PR_PLUGIN_CMD` and `FACTORY_PR_PLUGIN_ARGS` (see [Quickstart](quickstart.md)).
 
 ---
 

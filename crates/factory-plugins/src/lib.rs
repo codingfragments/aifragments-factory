@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use factory_domain::{ChangePrState, ExternalEvent, MergeMode};
+use factory_domain::{ChangePrState, ExternalEvent, MergeMode, RequirementPriority};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -368,6 +368,139 @@ impl PrSensorPlugin for JsonRpcStdioPrPlugin {
     }
 }
 
+// ---- RFC-006 Phase 4/5: Vendor-Neutral External Issue Tracker Plugin Seam ----
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackerPollIssuesRequest {
+    #[serde(default)]
+    pub cursor_json: String,
+    #[serde(default)]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub config: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackerIssueItem {
+    pub external_id: String,
+    pub external_key: String,
+    #[serde(default)]
+    pub external_url: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub priority: Option<RequirementPriority>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub target_repo_slugs: Vec<String>,
+    #[serde(default)]
+    pub preferred_workflow_id: Option<String>,
+    #[serde(default)]
+    pub metadata_json: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackerPollIssuesResponse {
+    /// Explicit issue list required in every successful poll response (never silently defaulted
+    /// to empty on malformed payloads — P1 #6).
+    pub issues: Vec<TrackerIssueItem>,
+    #[serde(default)]
+    pub next_cursor_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackerCommentPrLinkRequest {
+    pub external_id: String,
+    pub external_key: String,
+    pub pr_url: String,
+    #[serde(default)]
+    pub pr_number: Option<u32>,
+    #[serde(default)]
+    pub repo_slug: Option<String>,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub change_slug: Option<String>,
+    #[serde(default)]
+    pub config: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackerCommentPrLinkResponse {
+    pub commented: bool,
+    #[serde(default)]
+    pub already_linked: bool,
+    #[serde(default)]
+    pub comment_url: Option<String>,
+}
+
+/// Vendor-neutral external issue tracker plugin contract (RFC-006 §2.5 & §6).
+/// Implemented out-of-process over JSON-RPC 2.0 stdio by tracker plugins (e.g. GitHub Issues, Linear).
+#[async_trait]
+pub trait TrackerPlugin: Send + Sync {
+    fn plugin_id(&self) -> &str;
+
+    async fn poll_issues(
+        &self,
+        req: &TrackerPollIssuesRequest,
+    ) -> PluginResult<TrackerPollIssuesResponse>;
+
+    async fn comment_pr_link(
+        &self,
+        req: &TrackerCommentPrLinkRequest,
+    ) -> PluginResult<TrackerCommentPrLinkResponse>;
+}
+
+/// Out-of-process JSON-RPC 2.0 stdio tracker plugin client reusing the bounded stdio transport.
+#[derive(Debug)]
+pub struct JsonRpcStdioTrackerPlugin {
+    inner: JsonRpcStdioPrPlugin,
+}
+
+impl JsonRpcStdioTrackerPlugin {
+    pub fn new(
+        plugin_id: impl Into<String>,
+        program: impl Into<PathBuf>,
+        args: Vec<String>,
+    ) -> Self {
+        Self {
+            inner: JsonRpcStdioPrPlugin::new(plugin_id, program, args),
+        }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.inner = self.inner.with_timeout(timeout);
+        self
+    }
+
+    pub fn program(&self) -> &Path {
+        self.inner.program()
+    }
+}
+
+#[async_trait]
+impl TrackerPlugin for JsonRpcStdioTrackerPlugin {
+    fn plugin_id(&self) -> &str {
+        self.inner.plugin_id()
+    }
+
+    async fn poll_issues(
+        &self,
+        req: &TrackerPollIssuesRequest,
+    ) -> PluginResult<TrackerPollIssuesResponse> {
+        self.inner.call("tracker.poll_issues", req).await
+    }
+
+    async fn comment_pr_link(
+        &self,
+        req: &TrackerCommentPrLinkRequest,
+    ) -> PluginResult<TrackerCommentPrLinkResponse> {
+        self.inner.call("tracker.comment_pr_link", req).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -546,6 +679,132 @@ esac
             .unwrap();
         assert!(!m103.merged);
         assert!(m103.pending);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn json_rpc_stdio_tracker_plugin_handles_poll_comment_and_malformed_envelope() {
+        let tmp = std::env::temp_dir().join(format!(
+            "factory-generic-tracker-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let state_file = tmp.join("linked.flag");
+        let mock_plugin = tmp.join("mock-tracker.mjs");
+        let script = format!(
+            r#"import {{ existsSync, readFileSync, writeFileSync }} from 'node:fs';
+const req = JSON.parse(readFileSync(0, 'utf8').trim());
+if (req.method === 'tracker.poll_issues') {{
+  if (req.params?.config?.emit_missing_issues) {{
+    process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result: {{ next_cursor_json: '{{"seq":9}}' }} }}) + '\n');
+    process.exit(0);
+  }}
+  process.stdout.write(JSON.stringify({{
+    jsonrpc: '2.0',
+    id: req.id,
+    result: {{
+      issues: [{{
+        external_id: 'mock:issue:42',
+        external_key: 'PROJ-42',
+        external_url: 'https://tracker.example.test/issues/PROJ-42',
+        title: 'Support webhook DLQ',
+        description: 'Implement DLQ replay.',
+        priority: 'urgent',
+        labels: ['intake'],
+        target_repo_slugs: ['api'],
+        metadata_json: {{ key: 'PROJ-42' }}
+      }}],
+      next_cursor_json: '{{"seq":42}}'
+    }}
+  }}) + '\n');
+}} else if (req.method === 'tracker.comment_pr_link') {{
+  const flag = {sf};
+  if (existsSync(flag)) {{
+    process.stdout.write(JSON.stringify({{
+      jsonrpc: '2.0',
+      id: req.id,
+      result: {{ commented: false, already_linked: true, comment_url: 'https://tracker.example.test/comments/1' }}
+    }}) + '\n');
+  }} else {{
+    writeFileSync(flag, req.params.pr_url, 'utf8');
+    process.stdout.write(JSON.stringify({{
+      jsonrpc: '2.0',
+      id: req.id,
+      result: {{ commented: true, already_linked: false, comment_url: 'https://tracker.example.test/comments/1' }}
+    }}) + '\n');
+  }}
+}} else {{
+  process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, error: {{ code: -32601, message: 'unknown' }} }}) + '\n');
+}}
+"#,
+            sf = serde_json::to_string(&state_file.to_string_lossy().into_owned()).unwrap()
+        );
+        fs::write(&mock_plugin, script).unwrap();
+
+        let tracker = JsonRpcStdioTrackerPlugin::new(
+            "mock-tracker",
+            "node",
+            vec![mock_plugin.to_string_lossy().into_owned()],
+        );
+
+        let poll = tracker
+            .poll_issues(&TrackerPollIssuesRequest {
+                cursor_json: String::new(),
+                limit: Some(10),
+                config: serde_json::json!({ "scope": "PROJ" }),
+            })
+            .await
+            .unwrap();
+        assert_eq!(poll.issues.len(), 1);
+        assert_eq!(poll.issues[0].external_id, "mock:issue:42");
+        assert_eq!(poll.issues[0].external_key, "PROJ-42");
+        assert_eq!(poll.issues[0].priority, Some(RequirementPriority::Urgent));
+        assert_eq!(poll.next_cursor_json, r#"{"seq":42}"#);
+
+        // Missing `issues` field in result MUST fail closed with `PluginError::Protocol` (P1 #6)!
+        let malformed = tracker
+            .poll_issues(&TrackerPollIssuesRequest {
+                cursor_json: String::new(),
+                limit: Some(10),
+                config: serde_json::json!({ "emit_missing_issues": true }),
+            })
+            .await;
+        assert!(matches!(malformed, Err(PluginError::Protocol { .. })));
+
+        // First PR-link comment posts cleanly, second deduplicates
+        let c1 = tracker
+            .comment_pr_link(&TrackerCommentPrLinkRequest {
+                external_id: "mock:issue:42".into(),
+                external_key: "PROJ-42".into(),
+                pr_url: "https://git.example.test/org/api/pull/77".into(),
+                pr_number: Some(77),
+                repo_slug: Some("api".into()),
+                run_id: Some("run-1".into()),
+                change_slug: Some("ch-1".into()),
+                config: serde_json::json!({}),
+            })
+            .await
+            .unwrap();
+        assert!(c1.commented);
+        assert!(!c1.already_linked);
+
+        let c2 = tracker
+            .comment_pr_link(&TrackerCommentPrLinkRequest {
+                external_id: "mock:issue:42".into(),
+                external_key: "PROJ-42".into(),
+                pr_url: "https://git.example.test/org/api/pull/77".into(),
+                pr_number: Some(77),
+                repo_slug: Some("api".into()),
+                run_id: Some("run-1".into()),
+                change_slug: Some("ch-1".into()),
+                config: serde_json::json!({}),
+            })
+            .await
+            .unwrap();
+        assert!(!c2.commented);
+        assert!(c2.already_linked);
 
         let _ = fs::remove_dir_all(&tmp);
     }

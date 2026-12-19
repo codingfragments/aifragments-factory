@@ -20,13 +20,590 @@ const FAILED_CONCLUSIONS = new Set([
 ]);
 const PENDING_STATES = new Set(['IN_PROGRESS', 'QUEUED', 'PENDING', 'EXPECTED', 'WAITING']);
 
-function runGh(args, cwd) {
+const GH_REPO_RE = /^[A-Za-z0-9._-]{1,100}\/[A-Za-z0-9._-]{1,100}$/;
+const GH_ISSUE_KEY_RE = /^([A-Za-z0-9._-]{1,100}\/[A-Za-z0-9._-]{1,100})#([1-9][0-9]*)$/;
+const GH_ISSUE_URL_RE =
+	/^https:\/\/[^/\s]+\/([A-Za-z0-9._-]{1,100}\/[A-Za-z0-9._-]{1,100})\/issues\/([1-9][0-9]*)$/;
+const ISO_8601_PARTS_RE =
+	/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|([+-])(\d{2}):(\d{2}))$/;
+const MAX_URL_BYTES = 400;
+const FIXED_UPSTREAM_PER_PAGE = 100;
+const MAX_PAGES_PER_POLL = 10;
+
+function runGh(args, cwd, stdinText) {
 	return execFileSync('gh', args, {
-		cwd,
+		cwd: cwd || undefined,
+		input: stdinText !== undefined ? stdinText : undefined,
 		encoding: 'utf8',
-		stdio: ['ignore', 'pipe', 'pipe'],
+		stdio: [stdinText !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
 		maxBuffer: 8 * 1024 * 1024
 	});
+}
+
+function validateSafeArg(value, field) {
+	if (typeof value !== 'string') {
+		throw new Error(`${field} must be a string`);
+	}
+	const trimmed = value.trim();
+	if (!trimmed || trimmed.length > 200) {
+		throw new Error(`${field} must be non-empty and <= 200 chars`);
+	}
+	if (trimmed.startsWith('-')) {
+		throw new Error(`${field} must not start with '-'`);
+	}
+	if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+		throw new Error(`${field} must not contain control characters`);
+	}
+	return trimmed;
+}
+
+function validateGhRepo(repo) {
+	const trimmed = validateSafeArg(repo, 'config.repo');
+	if (!GH_REPO_RE.test(trimmed) || trimmed.includes('..')) {
+		throw new Error(`invalid GitHub repository slug '${trimmed}' (expected owner/repo)`);
+	}
+	return trimmed;
+}
+
+function validateSafeHttpsUrl(rawUrl, field) {
+	if (
+		typeof rawUrl !== 'string' ||
+		!rawUrl.startsWith('https://') ||
+		Buffer.byteLength(rawUrl, 'utf8') > MAX_URL_BYTES ||
+		/[\x00-\x1f\x7f\s]/.test(rawUrl) ||
+		rawUrl.includes('?') ||
+		rawUrl.includes('#')
+	) {
+		throw new Error(
+			`${field} must be a valid credential-free https:// URL (<= ${MAX_URL_BYTES} bytes, no query/fragment)`
+		);
+	}
+	const rest = rawUrl.slice('https://'.length);
+	const slashIdx = rest.indexOf('/');
+	const authority = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
+	// Reject any userinfo (`@` including empty `https://@host`), empty host, or explicit port 0!
+	if (!authority || authority.includes('@')) {
+		throw new Error(`${field} must not contain userinfo or empty authority`);
+	}
+	const colonIdx = authority.lastIndexOf(':');
+	let host = authority;
+	if (colonIdx !== -1 && !authority.endsWith(']')) {
+		host = authority.slice(0, colonIdx);
+		const portStr = authority.slice(colonIdx + 1);
+		const portNum = Number(portStr);
+		if (!/^\d+$/.test(portStr) || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+			throw new Error(`${field} has invalid port '${portStr}'`);
+		}
+	}
+	// GitHub PR URLs use DNS hostnames: enforce strict ASCII DNS labels (1..=63 chars, no
+	// underscores, no trailing dot or `..`, no leading/trailing hyphen, no raw IPv6 literals).
+	if (
+		!host ||
+		host.startsWith('.') ||
+		host.endsWith('.') ||
+		host.includes('..') ||
+		!host.split('.').every((lbl) => /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(lbl))
+	) {
+		throw new Error(`${field} has invalid hostname '${host}'`);
+	}
+	let parsed;
+	try {
+		parsed = new URL(rawUrl);
+	} catch {
+		throw new Error(`${field} is not a valid URL`);
+	}
+	if (parsed.protocol !== 'https:' || parsed.username || parsed.password || !parsed.hostname) {
+		throw new Error(`${field} must be a credential-free https:// URL without query or fragment`);
+	}
+	return rawUrl;
+}
+
+/**
+ * Strictly validate calendar components (rejecting e.g. `2026-02-30`) and normalize to canonical
+ * UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SS.sssZ`) so lexicographic watermark comparisons are always
+ * chronologically exact across timezone offsets and fractional seconds (Pass 3 P1 #2).
+ */
+function validateAndNormalizeIsoTimestamp(raw, field) {
+	if (typeof raw !== 'string') {
+		throw new Error(`${field} must be a valid ISO-8601 timestamp (got ${JSON.stringify(raw)})`);
+	}
+	const m = raw.match(ISO_8601_PARTS_RE);
+	if (!m) {
+		throw new Error(`${field} must be a valid ISO-8601 timestamp (got ${JSON.stringify(raw)})`);
+	}
+	const year = Number(m[1]);
+	const month = Number(m[2]);
+	const day = Number(m[3]);
+	const hour = Number(m[4]);
+	const minute = Number(m[5]);
+	const second = Number(m[6]);
+	const fracStr = m[7] || '0';
+	const ms = Number(fracStr.slice(0, 3).padEnd(3, '0'));
+	if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+		throw new Error(`${field} contains out-of-range calendar/time component: ${raw}`);
+	}
+	// Verify exact calendar validity (catches Feb 29 on non-leap years, Feb 30, Apr 31, etc.)
+	const check = new Date(Date.UTC(year, month - 1, day, hour, minute, second, ms));
+	if (
+		check.getUTCFullYear() !== year ||
+		check.getUTCMonth() !== month - 1 ||
+		check.getUTCDate() !== day ||
+		check.getUTCHours() !== hour ||
+		check.getUTCMinutes() !== minute ||
+		check.getUTCSeconds() !== second
+	) {
+		throw new Error(`${field} is not a valid calendar date: ${raw}`);
+	}
+	let offsetMs = 0;
+	if (m[8] !== 'Z') {
+		const sign = m[9] === '+' ? 1 : -1;
+		const tzH = Number(m[10]);
+		const tzM = Number(m[11]);
+		if (tzH > 23 || tzM > 59) {
+			throw new Error(`${field} has invalid timezone offset: ${raw}`);
+		}
+		offsetMs = sign * (tzH * 60 + tzM) * 60 * 1000;
+	}
+	const utcMs = check.getTime() - offsetMs;
+	return new Date(utcMs).toISOString();
+}
+
+function mapLabelsToPriority(labelNames) {
+	for (const raw of labelNames) {
+		const lower = String(raw || '').trim().toLowerCase();
+		if (lower === 'urgent' || lower === 'priority:urgent' || lower === 'p0') return 'urgent';
+		if (lower === 'high' || lower === 'priority:high' || lower === 'p1') return 'high';
+		if (lower === 'low' || lower === 'priority:low' || lower === 'p3') return 'low';
+	}
+	return 'normal';
+}
+
+function handleTrackerPollIssues(params) {
+	const cfg = (params && params.config && typeof params.config === 'object') ? params.config : {};
+	let repoSlug = cfg.repo ? validateGhRepo(cfg.repo) : null;
+	const repoPath = cfg.repo_path ? validateSafeArg(cfg.repo_path, 'config.repo_path') : null;
+	if (!repoSlug && !repoPath) {
+		throw new Error('tracker.poll_issues requires config.repo ("owner/repo") or config.repo_path');
+	}
+	if (!repoSlug && repoPath) {
+		const resolved = runGh(
+			['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'],
+			repoPath
+		).trim();
+		repoSlug = validateGhRepo(resolved);
+	}
+
+	const rawState = cfg.state ? validateSafeArg(cfg.state, 'config.state').toLowerCase() : 'open';
+	if (!['open', 'closed', 'all'].includes(rawState)) {
+		throw new Error(`invalid config.state '${rawState}' (expected open, closed, or all)`);
+	}
+
+	const rawLimit =
+		params?.limit !== undefined && params?.limit !== null
+			? params.limit
+			: cfg.limit !== undefined && cfg.limit !== null
+				? cfg.limit
+				: 50;
+	if (typeof rawLimit !== 'number' || !Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 200) {
+		throw new Error(`limit must be an integer between 1 and 200 (got ${JSON.stringify(rawLimit)})`);
+	}
+	const limit = rawLimit;
+
+	// Mutation-proof, limit-independent timestamp-bucket cursor (ZERO positional offsets!):
+	// `{ since?: UTC-ISO, seen_at_since: number[] }`
+	// - Always polls upstream from `page = 1` with `sort=updated&direction=asc&per_page=100` + `since`.
+	// - Deduplicates only exact `(updated_at === since && seen_at_since.includes(number))` records,
+	//   so ANY upstream closure, deletion, insertion, or equal-timestamp reorder (mid-page OR across
+	//   page boundaries!) can NEVER silently skip an eligible issue!
+	// - Automatically budgets `Math.floor(seen_at_since.length / 100) + MAX_PAGES_PER_POLL` pages so
+	//   even 10+ full pages of same-second filtered records advance cleanly without stalling!
+	let curSince = null;
+	let curSeen = new Set();
+	if (typeof params?.cursor_json === 'string' && params.cursor_json.trim().length > 0) {
+		const parsedCursor = JSON.parse(params.cursor_json);
+		if (parsedCursor && typeof parsedCursor === 'object') {
+			const rawSince = parsedCursor.since ?? parsedCursor.last_updated_at ?? null;
+			if (rawSince !== null) {
+				curSince = validateAndNormalizeIsoTimestamp(rawSince, 'cursor.since');
+			}
+			if (Array.isArray(parsedCursor.seen_at_since)) {
+				for (const num of parsedCursor.seen_at_since) {
+					if (typeof num === 'number' && Number.isSafeInteger(num) && num > 0) {
+						curSeen.add(num);
+					}
+				}
+			}
+		}
+	}
+
+	const subtractOneSecondIso = (iso) => new Date(Date.parse(iso) - 1000).toISOString();
+	const bucketPages = Math.ceil(curSeen.size / FIXED_UPSTREAM_PER_PAGE);
+	const maxRequestsThisPoll = 3 * bucketPages + MAX_PAGES_PER_POLL + 8;
+	let page = 1;
+	let pageSince = curSince ? subtractOneSecondIso(curSince) : null;
+	let hitLimit = false;
+	let traversedMultiPageBucket = false;
+	let prevStableBucketTs = null;
+	let prevStableBucketSig = null;
+	let curPassBucketTs = curSince;
+	let curPassSeenNums = new Set();
+	let curPassBucketIds = [];
+	let curPassHadDupOrUnseen = false;
+
+	const resetPassTracking = (bucketTs) => {
+		curPassBucketTs = bucketTs;
+		curPassSeenNums = new Set();
+		curPassBucketIds = [];
+		curPassHadDupOrUnseen = false;
+	};
+
+	const advanceWatermark = (updatedAt, issueNumber) => {
+		if (!curSince || updatedAt > curSince) {
+			curSince = updatedAt;
+			curSeen = new Set([issueNumber]);
+			// Pass 12 P1: Immediately clear multi-page bucket reconciliation state once `curSince`
+			// advances to a strictly newer timestamp so subsequent distinct timestamps on the SAME
+			// page never spuriously re-trigger reconciliation!
+			traversedMultiPageBucket = false;
+			prevStableBucketTs = null;
+			prevStableBucketSig = null;
+		} else if (updatedAt === curSince) {
+			curSeen.add(issueNumber);
+		}
+	};
+
+	const labelFilters = [];
+	if (Array.isArray(cfg.labels)) {
+		for (const lbl of cfg.labels) {
+			labelFilters.push(validateSafeArg(lbl, 'config.labels[]'));
+		}
+	} else if (typeof cfg.label === 'string' && cfg.label.trim().length > 0) {
+		labelFilters.push(validateSafeArg(cfg.label, 'config.label'));
+	}
+	const milestoneFilter =
+		typeof cfg.milestone === 'string' && cfg.milestone.trim().length > 0
+			? validateSafeArg(cfg.milestone, 'config.milestone')
+			: null;
+	const assigneeFilter =
+		typeof cfg.assignee === 'string' && cfg.assignee.trim().length > 0
+			? validateSafeArg(cfg.assignee, 'config.assignee')
+			: null;
+	const targetRepoSlugs = Array.isArray(cfg.target_repo_slugs)
+		? cfg.target_repo_slugs.map((s) => validateSafeArg(s, 'config.target_repo_slugs[]'))
+		: [];
+	const preferredWorkflowId =
+		typeof cfg.preferred_workflow_id === 'string' && cfg.preferred_workflow_id.trim().length > 0
+			? validateSafeArg(cfg.preferred_workflow_id, 'config.preferred_workflow_id')
+			: null;
+
+	const issues = [];
+	// Pass 5..Pass 12 P1:
+	// - Send a conservative 1-second overlap (`since = curSince - 1s`) so equal-timestamp items are
+	//   ALWAYS returned even under strict `updated_at > since` GitHub REST semantics.
+	// - Rebase pagination back to `page = 1` whenever `curSince` advances during a page.
+	// - When pagination steps to `page > 1` within a single timestamp bucket `T`, NEVER advance past
+	//   `T` until TWO consecutive duplicate-free, unseen-free complete scans of bucket `T` from
+	//   `page = 1` produce the EXACT same ordered membership signature (`passBucketIds === prevStableSig`)!
+	//   Static buckets confirm in 2 passes (initial + 1 verification pass); ANY mid-poll closure,
+	//   edit, insertion, or reorder invalidates the signature and re-scans until stable (or retains
+	//   `T` if the bounded request budget expires, never skipping an issue!).
+
+	for (let reqNo = 0; reqNo < maxRequestsThisPoll; reqNo++) {
+		const sinceBeforePage = curSince;
+		let needBucketReconcile = false;
+		const apiArgs = [
+			'api',
+			'-X',
+			'GET',
+			`repos/${repoSlug}/issues`,
+			'-f',
+			`state=${rawState}`,
+			'-f',
+			'sort=updated',
+			'-f',
+			'direction=asc',
+			'-f',
+			`per_page=${FIXED_UPSTREAM_PER_PAGE}`,
+			'-f',
+			`page=${page}`
+		];
+		if (pageSince) {
+			apiArgs.push('-f', `since=${pageSince}`);
+		}
+		if (labelFilters.length > 0) {
+			apiArgs.push('-f', `labels=${labelFilters.join(',')}`);
+		}
+		if (assigneeFilter) {
+			apiArgs.push('-f', `assignee=${assigneeFilter}`);
+		}
+
+		const raw = runGh(apiArgs, repoPath);
+		const list = JSON.parse(raw);
+		if (!Array.isArray(list)) {
+			throw new Error('gh api repos/:owner/:repo/issues returned non-array JSON');
+		}
+
+		// Preflight the entire page for ANY duplicate issue ID across ALL timestamps within the
+		// current pass BEFORE any record on this page can advance the watermark!
+		if (curPassBucketTs !== null) {
+			const pageNums = new Set();
+			for (const item of list) {
+				if (
+					item &&
+					typeof item === 'object' &&
+					!Array.isArray(item) &&
+					typeof item.number === 'number' &&
+					Number.isSafeInteger(item.number) &&
+					item.number > 0
+				) {
+					if (curPassSeenNums.has(item.number) || pageNums.has(item.number)) {
+						curPassHadDupOrUnseen = true;
+						break;
+					}
+					pageNums.add(item.number);
+				}
+			}
+			for (const n of pageNums) {
+				curPassSeenNums.add(n);
+			}
+		}
+
+		for (let idx = 0; idx < list.length; idx++) {
+			const item = list[idx];
+			if (!item || typeof item !== 'object' || Array.isArray(item)) {
+				throw new Error('gh api returned malformed non-object issue record');
+			}
+			// Validate strict JSON number & calendar-valid UTC ISO-8601 timestamp BEFORE advancing watermark!
+			if (
+				typeof item.number !== 'number' ||
+				!Number.isSafeInteger(item.number) ||
+				item.number <= 0
+			) {
+				throw new Error(
+					`gh api returned invalid issue number: ${JSON.stringify(item.number)}`
+				);
+			}
+			const updatedAt = validateAndNormalizeIsoTimestamp(
+				item.updated_at,
+				`issue #${item.number}.updated_at`
+			);
+
+			if (curPassBucketTs !== null && updatedAt === curPassBucketTs) {
+				curPassBucketIds.push(item.number);
+			}
+
+			// Skip records strictly older than `curSince` OR already consumed in the `curSince` bucket
+			if (curSince && (updatedAt < curSince || (updatedAt === curSince && curSeen.has(item.number)))) {
+				continue;
+			}
+
+			// Pass 10 P1: Before advancing past a multi-page timestamp bucket `curSince`, require
+			// TWO consecutive duplicate-free, unseen-free complete scans of `curSince` with identical
+			// membership (`curSig === prevStableBucketSig`)!
+			if (traversedMultiPageBucket && curSince && updatedAt > curSince) {
+				const curSig = curPassBucketIds.join(',');
+				const passClean =
+					!curPassHadDupOrUnseen &&
+					curPassBucketTs === curSince &&
+					prevStableBucketTs === curSince &&
+					prevStableBucketSig === curSig;
+				if (!passClean) {
+					if (!curPassHadDupOrUnseen && curPassBucketTs === curSince) {
+						prevStableBucketTs = curSince;
+						prevStableBucketSig = curSig;
+					} else {
+						prevStableBucketTs = null;
+						prevStableBucketSig = null;
+					}
+					needBucketReconcile = true;
+					break;
+				}
+			}
+
+			if (curSince && updatedAt === curSince) {
+				curPassHadDupOrUnseen = true;
+				prevStableBucketTs = null;
+				prevStableBucketSig = null;
+			}
+
+			// GitHub REST `/issues` includes PR objects; track watermark and skip PR items
+			if (item.pull_request) {
+				advanceWatermark(updatedAt, item.number);
+				continue;
+			}
+			if (milestoneFilter && item.milestone?.title !== milestoneFilter) {
+				advanceWatermark(updatedAt, item.number);
+				continue;
+			}
+
+			if (issues.length >= limit) {
+				hitLimit = true;
+				break;
+			}
+
+			advanceWatermark(updatedAt, item.number);
+
+			const issueNumber = item.number;
+			const urlStr = typeof item.html_url === 'string' ? item.html_url : null;
+			let resolvedRepo = repoSlug;
+			if (urlStr) {
+				const m = urlStr.match(GH_ISSUE_URL_RE);
+				if (m) resolvedRepo = m[1];
+			}
+			const canonicalRepo = resolvedRepo.toLowerCase();
+			const externalKey = `${resolvedRepo}#${issueNumber}`;
+
+			const labels = Array.isArray(item.labels)
+				? item.labels
+						.map((l) => (typeof l === 'string' ? l : l?.name))
+						.filter((n) => typeof n === 'string' && n.trim().length > 0)
+				: [];
+			const assignees = Array.isArray(item.assignees)
+				? item.assignees
+						.map((a) => (typeof a === 'string' ? a : a?.login))
+						.filter((n) => typeof n === 'string' && n.trim().length > 0)
+				: [];
+
+			issues.push({
+				external_id: `github:issue:${canonicalRepo}#${issueNumber}`,
+				external_key: externalKey,
+				external_url: urlStr,
+				title: String(item.title || `Issue #${issueNumber}`).trim(),
+				description: String(item.body || '').trim(),
+				priority: mapLabelsToPriority(labels),
+				labels,
+				target_repo_slugs: targetRepoSlugs,
+				preferred_workflow_id: preferredWorkflowId,
+				metadata_json: {
+					number: issueNumber,
+					node_id: item.node_id || null,
+					repo: canonicalRepo,
+					state: item.state || null,
+					milestone: item.milestone?.title || null,
+					assignees,
+					created_at: item.created_at || null,
+					updated_at: updatedAt
+				}
+			});
+		}
+
+		if (hitLimit) {
+			break;
+		}
+		if (needBucketReconcile) {
+			// Pass 11 P1: Keep `traversedMultiPageBucket = true` active across reconciliation
+			// restarts for the same timestamp so a bucket shrinking from 100 -> 99 members STILL
+			// requires two consecutive identical clean scans before advancing!
+			resetPassTracking(curSince);
+			page = 1;
+			pageSince = subtractOneSecondIso(curSince);
+			continue;
+		}
+		if (list.length < FIXED_UPSTREAM_PER_PAGE) {
+			break;
+		}
+		if (curSince && curSince !== sinceBeforePage) {
+			// Watermark advanced -> rebase to page 1 with 1s conservative overlap (mutation-proof mid-poll!)
+			prevStableBucketTs = null;
+			prevStableBucketSig = null;
+			resetPassTracking(curSince);
+			traversedMultiPageBucket = false;
+			page = 1;
+			pageSince = subtractOneSecondIso(curSince);
+		} else {
+			if (curPassBucketTs !== curSince) {
+				curPassBucketTs = curSince;
+			}
+			traversedMultiPageBucket = true;
+			page += 1;
+		}
+	}
+
+	const nextCursorObj = curSince
+		? { since: curSince, seen_at_since: Array.from(curSeen).sort((a, b) => a - b) }
+		: {};
+
+	return {
+		issues,
+		next_cursor_json: JSON.stringify(nextCursorObj)
+	};
+}
+
+function handleTrackerCommentPrLink(params) {
+	const cfg = (params && params.config && typeof params.config === 'object') ? params.config : {};
+	const repoPath = cfg.repo_path ? validateSafeArg(cfg.repo_path, 'config.repo_path') : null;
+	const prUrl = validateSafeHttpsUrl(params?.pr_url, 'pr_url');
+
+	const extKey = typeof params?.external_key === 'string' ? params.external_key.trim() : '';
+	const match = extKey.match(GH_ISSUE_KEY_RE);
+	if (!match) {
+		throw new Error(
+			`tracker.comment_pr_link requires external_key in 'owner/repo#N' format (got '${extKey}')`
+		);
+	}
+	const repoSlug = validateGhRepo(match[1]);
+	const issueNumber = match[2];
+
+	const marker = `<!-- aifragments-factory:pr-link:${prUrl} -->`;
+	// P1 #5: Strict fail-closed `--slurp` validation — every outer element MUST be a page array,
+	// and every comment record MUST have a string `body` before concluding the marker is absent!
+	const viewRaw = runGh(
+		['api', '--paginate', '--slurp', `repos/${repoSlug}/issues/${issueNumber}/comments`],
+		repoPath
+	);
+	const parsedPages = JSON.parse(viewRaw);
+	if (!Array.isArray(parsedPages)) {
+		throw new Error('gh api --slurp comments response must be a JSON array of pages');
+	}
+	for (const pageChunk of parsedPages) {
+		if (!Array.isArray(pageChunk)) {
+			throw new Error('gh api --slurp comments page entry must be a JSON array');
+		}
+		for (const c of pageChunk) {
+			if (!c || typeof c !== 'object' || Array.isArray(c) || typeof c.body !== 'string') {
+				throw new Error('malformed comment record in gh api comments response');
+			}
+			if (c.body.includes(marker)) {
+				return {
+					commented: false,
+					already_linked: true,
+					comment_url:
+						typeof c.html_url === 'string'
+							? c.html_url
+							: typeof c.url === 'string'
+								? c.url
+								: null
+				};
+			}
+		}
+	}
+
+	const prLabel = params?.pr_number ? `PR #${Number(params.pr_number)}` : 'Pull Request';
+	const contextParts = [];
+	if (params?.repo_slug) contextParts.push(`repo \`${validateSafeArg(params.repo_slug, 'repo_slug')}\``);
+	if (params?.change_slug) {
+		contextParts.push(`change \`${validateSafeArg(params.change_slug, 'change_slug')}\``);
+	}
+	if (params?.run_id) contextParts.push(`run \`${validateSafeArg(params.run_id, 'run_id')}\``);
+	const suffix = contextParts.length > 0 ? ` (${contextParts.join(' · ')})` : '';
+	const body = `Linked ${prLabel} from **aifragments-factory**: ${prUrl}${suffix}\n\n${marker}\n`;
+
+	const commentArgs = [
+		'issue',
+		'comment',
+		issueNumber,
+		'--repo',
+		repoSlug,
+		'--body-file',
+		'-'
+	];
+	const out = runGh(commentArgs, repoPath, body).trim();
+	const commentUrl = out.startsWith('https://') ? out.split(/\s+/)[0] : null;
+	return {
+		commented: true,
+		already_linked: false,
+		comment_url: commentUrl
+	};
 }
 
 function fetchInlineReviewComments(prNumber, cwd) {
@@ -281,7 +858,10 @@ function main() {
 		if (req.method === 'pr.poll') result = handlePoll(req.params);
 		else if (req.method === 'pr.retarget_base') result = handleRetargetBase(req.params);
 		else if (req.method === 'pr.merge') result = handleMerge(req.params);
-		else {
+		else if (req.method === 'tracker.poll_issues') result = handleTrackerPollIssues(req.params);
+		else if (req.method === 'tracker.comment_pr_link') {
+			result = handleTrackerCommentPrLink(req.params);
+		} else {
 			process.stdout.write(
 				JSON.stringify({
 					jsonrpc: '2.0',
