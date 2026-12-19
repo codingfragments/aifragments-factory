@@ -23,7 +23,7 @@ run = "bun test extensions/pi-factory-bridge/factory-bridge.test.ts"
 
 [tasks.test-plugins]
 description = "Run external out-of-process JSON-RPC plugin test suites (Bun)"
-run = "bun test plugins/factory-plugin-github/factory-plugin-github.test.js"
+run = "bun test plugins/factory-plugin-github/factory-plugin-github.test.js plugins/factory-plugin-linear/factory-plugin-linear.test.js"
 
 [tasks.typegen]
 description = "Regenerate TypeScript API & domain contracts from factory-domain (ts-rs)"

@@ -18,7 +18,7 @@
 | Interface | Responsibility | Core Built-Ins | Example External / Optional Plugins |
 |---|---|---|---|
 | **`ComputePlugin`** | Provision, discover, start/stop, and resolve SSH endpoints for worker nodes | `local`, `generic-ssh` | Datadog Workspaces, AWS EC2/SSM, GCP, DevPod, Tailscale SSH |
-| **`VcsAndTrackerPlugin`** | Poll PR review/CI/merge state (`pr.poll`), retarget stacked PR bases (`pr.retarget_base`), execute ordered merges (`pr.merge`), and sync trackers | `git-local` (core) | **`plugins/factory-plugin-github/`** *(shipped external JSON-RPC plugin)*, Linear, Jira, GitLab, Bitbucket, Buildkite |
+| **`VcsAndTrackerPlugin`** | Poll PR review/CI/merge state (`pr.poll`), retarget stacked PR bases (`pr.retarget_base`), execute ordered merges (`pr.merge`), and sync trackers (`tracker.poll_issues`, `tracker.comment_pr_link`) | `git-local` (core) | **`plugins/factory-plugin-github/`** & **`plugins/factory-plugin-linear/`** *(shipped external JSON-RPC plugins)*, Jira, GitLab, Bitbucket, Buildkite |
 | **`CliToolPlugin`** | Inject curated CLI tools, credentials hints, and tool schemas into stage bundles | — | `pup` CLI, internal deploy/migration CLIs, cloud CLIs |
 | **`TelemetryAndCostPlugin`** | Consume normalized run/stage/token/cost events for dashboards, alerts, and budgets | `sqlite-ledger` | OpenTelemetry (OTLP), Datadog LLM Observability & Cost Tracking, Prometheus |
 | **`HarnessPlugin`** | Drive additional coding-agent runtimes behind `HarnessAdapter` | `pi.dev`, `generic-pty` | Claude Code, OpenAI Codex CLI, OpenCode, Aider |
@@ -60,6 +60,22 @@ factory req sync --project atlas --plugin github --repo acme/api --label factory
 
 # Optionally post an idempotent PR link comment back to the upstream issue
 factory req comment-pr req-1234abcd --pr-url https://github.com/acme/api/pull/99 --pr-number 99
+```
+
+The second shipped external tracker plugin lives at **`plugins/factory-plugin-linear/factory-plugin-linear.mjs`** (RFC-006 Phase 5 — zero Linear code inside `crates/factory-*`). It authenticates strictly via the coordinator environment variable `LINEAR_API_KEY` (never in CLI argv or `config` JSON), maps Linear's immutable issue UUID to `linear:issue:<uuid>` and `LIN-NNN` to `external_key`, maps Linear priorities `1/2/3/4` to `urgent/high/normal/low`, safely truncates titles (`> 300` UTF-8 bytes) and descriptions (`> 65,536` UTF-8 bytes) on Unicode code-point boundaries and normalizes/deduplicates labels (`<= 32` labels, `<= 64` UTF-8 bytes each, control characters stripped) to match coordinator intake bounds (`metadata_json.title_truncated` / `description_truncated` / `labels_truncated`), bounds aggregate responses below the coordinator's 1 MiB JSON-RPC cap, and implements bounded descending-window GraphQL pagination plus idempotent PR-link comments:
+
+```fish
+# Set Linear API key in the coordinator environment (never in config JSON or argv)
+set -x LINEAR_API_KEY lin_api_...
+
+# Preview labeled Linear issues for team ENG without mutating SQLite
+factory req sync --project atlas --plugin linear --config-json '{"team":"ENG","states":["Todo","Backlog"],"labels":["factory-intake"]}' --target-repo api --dry-run
+
+# Import idempotently into the Queued backlog with LIN-NNN badges
+factory req sync --project atlas --plugin linear --config-json '{"team":"ENG","states":["Todo","Backlog"],"labels":["factory-intake"]}' --target-repo api
+
+# Post an idempotent PR link comment back to the Linear issue
+factory req comment-pr req-5678efgh --pr-url https://github.com/acme/api/pull/99 --pr-number 99
 ```
 
 Wire PR sensors into `factoryd` at the composition root via `FACTORY_PR_PLUGIN_CMD` and `FACTORY_PR_PLUGIN_ARGS` (see [Quickstart](quickstart.md)).
