@@ -62,7 +62,7 @@ factory req sync --project atlas --plugin github --repo acme/api --label factory
 factory req comment-pr req-1234abcd --pr-url https://github.com/acme/api/pull/99 --pr-number 99
 ```
 
-The second shipped external tracker plugin lives at **`plugins/factory-plugin-linear/factory-plugin-linear.mjs`** (RFC-006 Phase 5 — zero Linear code inside `crates/factory-*`). It authenticates strictly via the coordinator environment variable `LINEAR_API_KEY` (never in CLI argv or `config` JSON), maps Linear's immutable issue UUID to `linear:issue:<uuid>` and `LIN-NNN` to `external_key`, maps Linear priorities `1/2/3/4` to `urgent/high/normal/low`, and implements bounded descending-window GraphQL pagination plus idempotent PR-link comments:
+The second shipped external tracker plugin lives at **`plugins/factory-plugin-linear/factory-plugin-linear.mjs`** (RFC-006 Phase 5 — zero Linear code inside `crates/factory-*`). It authenticates strictly via the coordinator environment variable `LINEAR_API_KEY` (never in CLI argv or `config` JSON), maps Linear's immutable issue UUID to `linear:issue:<uuid>` and `LIN-NNN` to `external_key`, maps Linear priorities `1/2/3/4` to `urgent/high/normal/low`, safely truncates titles (`> 300` UTF-8 bytes) and descriptions (`> 65,536` UTF-8 bytes) on Unicode code-point boundaries to match coordinator intake bounds (`metadata_json.title_truncated` / `description_truncated`), bounds aggregate responses below the coordinator's 1 MiB JSON-RPC cap, and implements bounded descending-window GraphQL pagination plus idempotent PR-link comments:
 
 ```fish
 # Set Linear API key in the coordinator environment (never in config JSON or argv)

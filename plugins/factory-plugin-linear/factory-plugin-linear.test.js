@@ -191,15 +191,28 @@ beforeAll(async () => {
 				for (let n = 2; n <= 1001; n++) {
 					dataset.push(makeIssue(n, '2026-12-10T10:00:00.000Z', { priority: 2 }));
 				}
-			} else if (mode === 'large_descriptions_10x120kb') {
-				// Pass 2 P1: 10 valid issues each carrying a 120 KiB description (> 1 MiB combined!)
-				const bigDesc = 'D'.repeat(120 * 1024);
-				for (let n = 1; n <= 10; n++) {
+			} else if (mode === 'one_older_moved_to_t2_plus_1000_tied') {
+				// Pass 3 P1 dynamic mutation: issue #1 moved from T0 -> T2 between inclusive & exclusive probes!
+				for (let n = 2; n <= 1001; n++) {
+					dataset.push(makeIssue(n, '2026-12-10T10:00:00.000Z', { priority: 2 }));
+				}
+				dataset.push(makeIssue(1, '2026-12-12T00:00:00.000Z', { priority: 1 }));
+			} else if (mode === 'large_descriptions_20x60kb') {
+				// Pass 3 P1: 20 coordinator-valid issues each carrying a 60 KiB description (<= 65,536 B
+				// per-item coordinator cap, ~1.2 MiB combined > 1 MiB JSON-RPC transport cap!)
+				const bigDesc = 'D'.repeat(60 * 1024);
+				for (let n = 1; n <= 20; n++) {
 					const ts = new Date(Date.UTC(2026, 11, 1, 0, 0, n)).toISOString();
 					dataset.push(makeIssue(n, ts, { description: bigDesc }));
 				}
-			} else if (mode === 'single_oversized_issue') {
-				dataset = [makeIssue(1, '2026-12-01T00:00:01.000Z', { description: 'X'.repeat(900 * 1024) })];
+			} else if (mode === 'over_64kb_multibyte_description') {
+				// Issue exceeding coordinator's 65,536-byte description cap & 300-byte title cap with 4-byte emoji
+				dataset = [
+					makeIssue(1, '2026-12-01T00:00:01.000Z', {
+						title: '🚀'.repeat(90),
+						description: '🚀'.repeat(20_000)
+					})
+				];
 			} else if (mode === 'oversized_1001_single_ms') {
 				for (let n = 1; n <= 1001; n++) {
 					dataset.push(makeIssue(n, '2026-12-10T10:00:00.000Z', { priority: 2 }));
@@ -495,12 +508,55 @@ describe('factory-plugin-linear JSON-RPC 2.0 tracker plugin', () => {
 		expect(keys1001[0]).toBe('LIN-1');
 		expect(keys1001[1000]).toBe('LIN-1001');
 
-		// 3c. Pass 2 P1: 10 valid issues each with 120 KiB descriptions (> 1 MiB combined) split
-		//     automatically into < 1 MiB responses and deliver all 10 cleanly across polls!
-		mode = 'large_descriptions_10x120kb';
+		// 3b-ii. Pass 3 P1 dynamic mutation: older issue #1 moves from T0 -> T2 right before the
+		//        exclusive `< T1` probe! Plugin transitions cleanly to `verify_equality_ts: T1`,
+		//        drains all 1,000 tied issues at T1, then picks up moved #1 at T2 with ZERO stranding!
+		mode = 'one_older_plus_1000_tied';
+		const dynP1 = await invokePlugin({
+			jsonrpc: '2.0',
+			id: 170,
+			method: 'tracker.poll_issues',
+			params: { cursor_json: '', limit: 200, config: { team: 'ENG' } }
+		});
+		expect(dynP1.error).toBeUndefined();
+		const dynP2 = await invokePlugin({
+			jsonrpc: '2.0',
+			id: 171,
+			method: 'tracker.poll_issues',
+			params: { cursor_json: dynP1.result.next_cursor_json, limit: 200, config: { team: 'ENG' } }
+		});
+		expect(dynP2.error).toBeUndefined();
+		expect(JSON.parse(dynP2.result.next_cursor_json).upper_bound_exclusive).toBe(true);
+		// Mutate upstream between inclusive and exclusive probes: move #1 from T0 -> T2!
+		mode = 'one_older_moved_to_t2_plus_1000_tied';
+		let dynCursor = dynP2.result.next_cursor_json;
+		const dynSet = new Set();
+		for (let round = 0; round < 15 && dynSet.size < 1001; round++) {
+			const r = await invokePlugin({
+				jsonrpc: '2.0',
+				id: 172 + round,
+				method: 'tracker.poll_issues',
+				params: { cursor_json: dynCursor, limit: 200, config: { team: 'ENG' } }
+			});
+			expect(r.error).toBeUndefined();
+			for (const it of r.result.issues) {
+				expect(dynSet.has(it.external_key)).toBe(false);
+				dynSet.add(it.external_key);
+			}
+			dynCursor = r.result.next_cursor_json;
+		}
+		expect(dynSet.size).toBe(1001);
+		expect(dynSet.has('LIN-1')).toBe(true);
+		expect(dynSet.has('LIN-1001')).toBe(true);
+
+		// 3c. Pass 3 P1: 20 coordinator-valid issues each with 60 KiB descriptions (<= 65,536 B each,
+		//     ~1.2 MiB combined) split automatically into < 1 MiB JSON-RPC responses across polls!
+		mode = 'large_descriptions_20x60kb';
 		let bigCursor = '';
 		const bigKeys = [];
-		for (let round = 0; round < 5 && bigKeys.length < 10; round++) {
+		let bigRounds = 0;
+		for (let round = 0; round < 5 && bigKeys.length < 20; round++) {
+			bigRounds += 1;
 			const r = await invokePlugin({
 				jsonrpc: '2.0',
 				id: 180 + round,
@@ -509,26 +565,38 @@ describe('factory-plugin-linear JSON-RPC 2.0 tracker plugin', () => {
 			});
 			expect(r.error).toBeUndefined();
 			expect(Buffer.byteLength(JSON.stringify(r), 'utf8')).toBeLessThan(1024 * 1024);
-			for (const it of r.result.issues) bigKeys.push(it.external_key);
+			for (const it of r.result.issues) {
+				expect(Buffer.byteLength(it.description, 'utf8')).toBeLessThanOrEqual(65_536);
+				bigKeys.push(it.external_key);
+			}
 			bigCursor = r.result.next_cursor_json;
 		}
-		expect(bigKeys).toEqual(Array.from({ length: 10 }, (_, i) => `LIN-${i + 1}`));
+		expect(bigRounds).toBeGreaterThanOrEqual(2);
+		expect(bigKeys).toEqual(Array.from({ length: 20 }, (_, i) => `LIN-${i + 1}`));
 
-		// 3d. Single issue exceeding payload budget AND genuinely >1,000-issue single-ms bucket fail closed explicitly!
-		mode = 'single_oversized_issue';
-		const singleTooBig = await invokePlugin({
+		// 3d. Over-65,536-byte multibyte descriptions & >300-byte titles are UTF-8-safely truncated
+		//     to coordinator intake bounds (`<= 65,536 B` / `<= 300 B`) without splitting surrogate pairs,
+		//     AND genuinely >1,000-issue single-ms buckets fail closed via `verify_equality_ts`!
+		mode = 'over_64kb_multibyte_description';
+		const truncRes = await invokePlugin({
 			jsonrpc: '2.0',
 			id: 190,
 			method: 'tracker.poll_issues',
 			params: { cursor_json: '', limit: 50, config: { team: 'ENG' } }
 		});
-		expect(singleTooBig.error).toBeDefined();
-		expect(singleTooBig.error.message).toContain('payload budget');
+		expect(truncRes.error).toBeUndefined();
+		const truncIssue = truncRes.result.issues[0];
+		expect(Buffer.byteLength(truncIssue.title, 'utf8')).toBeLessThanOrEqual(300);
+		expect(Buffer.byteLength(truncIssue.description, 'utf8')).toBeLessThanOrEqual(65_536);
+		expect(truncIssue.metadata_json.title_truncated).toBe(true);
+		expect(truncIssue.metadata_json.description_truncated).toBe(true);
+		// Verify zero lone UTF-16 surrogates after truncation
+		expect(/[\uD800-\uDFFF]/.test(truncIssue.description.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, ''))).toBe(false);
 
 		mode = 'oversized_1001_single_ms';
 		let overCursor = '';
 		let overErr = null;
-		for (let round = 0; round < 5; round++) {
+		for (let round = 0; round < 6; round++) {
 			const r = await invokePlugin({
 				jsonrpc: '2.0',
 				id: 191 + round,

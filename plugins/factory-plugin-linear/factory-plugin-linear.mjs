@@ -24,8 +24,14 @@ const MAX_DNS_HOST_LEN = 253;
 const PAGE_SIZE = 100;
 const MAX_PAGES_PER_POLL = 10;
 const REQUEST_TIMEOUT_MS = 15_000;
-// Stay comfortably under coordinator's 1 MiB (`MAX_PLUGIN_RESPONSE_BYTES`) hard stdout cap!
+// Stay comfortably under coordinator's 1 MiB (`MAX_PLUGIN_RESPONSE_BYTES`) hard stdout cap
+// and per-requirement intake bounds (`routes.rs`: title <= 300 bytes, description <= 65,536 bytes).
 const MAX_RESPONSE_BYTES = 850 * 1024;
+const MAX_TITLE_BYTES = 300;
+const MAX_DESCRIPTION_BYTES = 65_536;
+const DESCRIPTION_TRUNCATION_SUFFIX =
+	'\n\n[Truncated by factory-plugin-linear — see full issue in Linear]';
+const TITLE_TRUNCATION_SUFFIX = '...';
 const ALLOWED_POLL_CONFIG_KEYS = new Set([
 	'team',
 	'project',
@@ -52,6 +58,24 @@ const FORBIDDEN_CANONICAL_SECRET_KEYS = new Set([
 	'bearer',
 	'cookie'
 ]);
+
+function truncateUtf8Bytes(raw, maxBytes, suffix) {
+	const trimmed = String(raw ?? '').trim();
+	if (Buffer.byteLength(trimmed, 'utf8') <= maxBytes) {
+		return { text: trimmed, truncated: false };
+	}
+	const suffixBytes = Buffer.byteLength(suffix, 'utf8');
+	const targetBytes = Math.max(0, maxBytes - suffixBytes);
+	let out = '';
+	let used = 0;
+	for (const ch of trimmed) {
+		const chBytes = Buffer.byteLength(ch, 'utf8');
+		if (used + chBytes > targetBytes) break;
+		out += ch;
+		used += chBytes;
+	}
+	return { text: `${out.trimEnd()}${suffix}`, truncated: true };
+}
 
 function validateSafeArg(value, field) {
 	if (typeof value !== 'string') {
@@ -488,6 +512,7 @@ async function handleTrackerPollIssues(params) {
 	let strictGtSince = false;
 	let upperBound = null;
 	let upperBoundExclusive = false;
+	let verifyEqualityTs = null;
 	if (typeof params?.cursor_json === 'string' && params.cursor_json.trim().length > 0) {
 		const parsedCursor = JSON.parse(params.cursor_json);
 		if (parsedCursor && typeof parsedCursor === 'object' && !Array.isArray(parsedCursor)) {
@@ -515,10 +540,18 @@ async function handleTrackerPollIssues(params) {
 			if (typeof parsedCursor.upper_bound_exclusive === 'boolean') {
 				upperBoundExclusive = parsedCursor.upper_bound_exclusive;
 			}
+			if (parsedCursor.verify_equality_ts != null) {
+				verifyEqualityTs = validateAndNormalizeIsoTimestamp(
+					parsedCursor.verify_equality_ts,
+					'cursor.verify_equality_ts'
+				);
+			}
 		}
 	}
 
-	const filter = buildLinearFilter(cfg, curSince, strictGtSince, upperBound, upperBoundExclusive);
+	const filter = verifyEqualityTs
+		? buildLinearFilter(cfg, verifyEqualityTs, false, verifyEqualityTs, false)
+		: buildLinearFilter(cfg, curSince, strictGtSince, upperBound, upperBoundExclusive);
 
 	const collectedById = new Map();
 	let after = null;
@@ -581,12 +614,16 @@ async function handleTrackerPollIssues(params) {
 		if (!oldestFetchedTs) {
 			throw new Error('Linear pagination exceeded page cap without valid updatedAt');
 		}
+		if (verifyEqualityTs) {
+			// Isolated equality slice `[T, T]` ITSELF exceeded 1,000 issues -> demonstrably oversized!
+			throw new Error(
+				`Linear timestamp bucket '${verifyEqualityTs}' exceeds ${MAX_PAGES_PER_POLL * PAGE_SIZE} issues in a single millisecond`
+			);
+		}
 		if (upperBound && oldestFetchedTs >= upperBound) {
-			// Pass 2 P0: Distinguish a full 1,000-item bucket at `upperBound` that still has older
-			// issues (`< upperBound`) from a genuinely >1,000-item single-millisecond bucket!
-			// First switch `lte` -> `lt` (`upper_bound_exclusive = true`) to drain strictly older
-			// issues; if we were ALREADY in an exclusive `< upperBound` window OR equality window,
-			// the bucket demonstrably exceeds the 1,000-issue single-millisecond cap!
+			// Pass 2/3 P0/P1: First switch `lte` -> `lt` (`upper_bound_exclusive = true`) to drain
+			// strictly older issues; if we were ALREADY on `lt` or at `curSince`, verify the exact
+			// equality bucket `[oldestFetchedTs, oldestFetchedTs]` before declaring overflow!
 			if (!upperBoundExclusive && (!curSince || oldestFetchedTs > curSince)) {
 				return {
 					issues: [],
@@ -599,9 +636,15 @@ async function handleTrackerPollIssues(params) {
 					})
 				};
 			}
-			throw new Error(
-				`Linear timestamp bucket '${upperBound}' exceeds ${MAX_PAGES_PER_POLL * PAGE_SIZE} issues in a single millisecond`
-			);
+			return {
+				issues: [],
+				next_cursor_json: JSON.stringify({
+					since: curSince,
+					seen_at_since: Array.from(curSeen).sort(),
+					strict_gt_since: strictGtSince,
+					verify_equality_ts: oldestFetchedTs
+				})
+			};
 		}
 		return {
 			issues: [],
@@ -615,13 +658,21 @@ async function handleTrackerPollIssues(params) {
 		};
 	}
 
-	// Pass 2 P0: If an exclusive `< upperBound` probe returned ZERO items, then ALL remaining
-	// truncated records from the previous `<= upperBound` sweep lived strictly AT `upperBound`
-	// (>1,000 issues in one millisecond) -> fail closed explicitly!
+	// Pass 3 P1: If an exclusive `< upperBound` probe returned ZERO items (e.g. older issues moved
+	// out of the window between polls OR the bucket genuinely has >1,000 items), transition to an
+	// explicit `verify_equality_ts` cursor state so the next poll verifies `[upperBound, upperBound]`
+	// directly — draining cleanly if `<= 1,000` and failing closed ONLY if `[upperBound, upperBound]`
+	// itself is truncated!
 	if (upperBound && upperBoundExclusive && collectedById.size === 0) {
-		throw new Error(
-			`Linear timestamp bucket '${upperBound}' exceeds ${MAX_PAGES_PER_POLL * PAGE_SIZE} issues in a single millisecond`
-		);
+		return {
+			issues: [],
+			next_cursor_json: JSON.stringify({
+				since: curSince,
+				seen_at_since: Array.from(curSeen).sort(),
+				strict_gt_since: strictGtSince,
+				verify_equality_ts: upperBound
+			})
+		};
 	}
 
 	// Complete window fetched -> sort ascending by `(updatedAt, canonicalId)` for deterministic oldest-first emission
@@ -668,12 +719,22 @@ async function handleTrackerPollIssues(params) {
 				urlStr = validateSafeHttpsUrl(trimmedUrl, `issue ${node.identifier}.url`);
 			}
 		}
+		const { text: safeTitle, truncated: titleTruncated } = truncateUtf8Bytes(
+			node.title || node.identifier,
+			MAX_TITLE_BYTES,
+			TITLE_TRUNCATION_SUFFIX
+		);
+		const { text: safeDescription, truncated: descriptionTruncated } = truncateUtf8Bytes(
+			node.description || '',
+			MAX_DESCRIPTION_BYTES,
+			DESCRIPTION_TRUNCATION_SUFFIX
+		);
 		const mapped = {
 			external_id: `${LINEAR_ID_PREFIX}${node.canonicalId}`,
 			external_key: node.identifier.trim(),
 			external_url: urlStr,
-			title: String(node.title || node.identifier).trim(),
-			description: String(node.description || '').trim(),
+			title: safeTitle,
+			description: safeDescription,
 			priority: mapLinearPriority(node.priority),
 			labels,
 			target_repo_slugs: targetRepoSlugs,
@@ -688,7 +749,9 @@ async function handleTrackerPollIssues(params) {
 				project_name: node.project?.name || null,
 				assignee: node.assignee?.email || node.assignee?.name || null,
 				created_at: node.createdAt || null,
-				updated_at: node.updatedAt
+				updated_at: node.updatedAt,
+				...(titleTruncated ? { title_truncated: true } : {}),
+				...(descriptionTruncated ? { description_truncated: true } : {})
 			}
 		};
 		// Pass 2 P1: Bound serialized UTF-8 response size strictly below coordinator's 1 MiB cap!
@@ -712,14 +775,22 @@ async function handleTrackerPollIssues(params) {
 		nextCursorObj.since = curSince;
 		nextCursorObj.seen_at_since = Array.from(curSeen).sort();
 	}
-	if (hadMoreEligible && upperBound) {
+	if (verifyEqualityTs) {
+		if (hadMoreEligible) {
+			nextCursorObj.verify_equality_ts = verifyEqualityTs;
+			if (strictGtSince) nextCursorObj.strict_gt_since = true;
+		} else {
+			// Entire verified equality slice `[verifyEqualityTs, verifyEqualityTs]` has been drained!
+			nextCursorObj.since = curSince && curSince > verifyEqualityTs ? curSince : verifyEqualityTs;
+			nextCursorObj.seen_at_since = Array.from(curSeen).sort();
+			nextCursorObj.strict_gt_since = true;
+		}
+	} else if (hadMoreEligible && upperBound) {
 		nextCursorObj.upper_bound = upperBound;
 		if (upperBoundExclusive) nextCursorObj.upper_bound_exclusive = true;
 		if (strictGtSince) nextCursorObj.strict_gt_since = true;
 	} else if (!hadMoreEligible && upperBound && curSince) {
 		if (upperBound === curSince || upperBoundExclusive) {
-			// Entire window `< upperBound` (or `<= curSince`) has been completely drained!
-			// Flip `strict_gt_since = true` so the next open sweep begins strictly AFTER `curSince`!
 			nextCursorObj.strict_gt_since = true;
 		}
 	} else if (!hadMoreEligible && strictGtSince && curSince) {
