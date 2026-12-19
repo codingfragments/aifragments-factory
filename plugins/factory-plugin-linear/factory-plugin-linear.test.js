@@ -9,11 +9,17 @@ let server;
 let serverUrl;
 let mode = 'normal';
 let postedComments = [];
-let recordedHeaders = [];
+let recordedRequests = [];
+let commentPageCalls = 0;
+
+function makeUuid(n) {
+	const hex = n.toString(16).padStart(12, '0');
+	return `11111111-2222-4333-8444-${hex}`;
+}
 
 function makeIssue(n, updatedAt, overrides = {}) {
 	return {
-		id: `uuid-issue-${n}`,
+		id: makeUuid(n),
 		identifier: `LIN-${n}`,
 		title: `Linear Issue ${n}`,
 		description: `Body for LIN-${n}`,
@@ -71,7 +77,7 @@ beforeAll(async () => {
 		const chunks = [];
 		for await (const ch of req) chunks.push(ch);
 		const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-		recordedHeaders.push({ auth: req.headers.authorization, variables: body.variables });
+		recordedRequests.push({ auth: req.headers.authorization, variables: body.variables });
 
 		if (mode === 'redirect') {
 			res.writeHead(302, { location: 'https://evil.example/steal' });
@@ -86,7 +92,78 @@ beforeAll(async () => {
 
 		const query = String(body.query || '');
 		if (query.includes('FactoryPollIssues')) {
+			if (mode === 'missing_page_info') {
+				res.writeHead(200, { 'content-type': 'application/json' });
+				res.end(
+					JSON.stringify({
+						data: {
+							issues: {
+								nodes: [makeIssue(412, '2026-12-10T10:00:00.000Z')]
+							}
+						}
+					})
+				);
+				return;
+			}
+			if (mode === 'repeated_end_cursor') {
+				res.writeHead(200, { 'content-type': 'application/json' });
+				res.end(
+					JSON.stringify({
+						data: {
+							issues: {
+								nodes: [makeIssue(412, '2026-12-10T10:00:00.000Z')],
+								pageInfo: { hasNextPage: true, endCursor: 'stuck-cursor' }
+							}
+						}
+					})
+				);
+				return;
+			}
+			if (mode === 'non_uuid_id') {
+				res.writeHead(200, { 'content-type': 'application/json' });
+				res.end(
+					JSON.stringify({
+						data: {
+							issues: {
+								nodes: [makeIssue(412, '2026-12-10T10:00:00.000Z', { id: 'LIN-412' })],
+								pageInfo: { hasNextPage: false, endCursor: null }
+							}
+						}
+					})
+				);
+				return;
+			}
+			if (mode === 'non_string_url') {
+				res.writeHead(200, { 'content-type': 'application/json' });
+				res.end(
+					JSON.stringify({
+						data: {
+							issues: {
+								nodes: [makeIssue(412, '2026-12-10T10:00:00.000Z', { url: 12345 })],
+								pageInfo: { hasNextPage: false, endCursor: null }
+							}
+						}
+					})
+				);
+				return;
+			}
+			if (mode === 'sub_ms_timestamp') {
+				res.writeHead(200, { 'content-type': 'application/json' });
+				res.end(
+					JSON.stringify({
+						data: {
+							issues: {
+								nodes: [makeIssue(412, '2026-12-10T10:00:00.123456Z')],
+								pageInfo: { hasNextPage: false, endCursor: null }
+							}
+						}
+					})
+				);
+				return;
+			}
+
 			const filter = body.variables?.filter || {};
+			const gt = filter.updatedAt?.gt ? Date.parse(filter.updatedAt.gt) : null;
 			const gte = filter.updatedAt?.gte ? Date.parse(filter.updatedAt.gte) : null;
 			const lte = filter.updatedAt?.lte ? Date.parse(filter.updatedAt.lte) : null;
 			const afterIdx = body.variables?.after ? Number(body.variables.after) : 0;
@@ -100,10 +177,11 @@ beforeAll(async () => {
 					makeIssue(414, '2026-12-10T10:00:00.000Z', { priority: 3 }),
 					makeIssue(415, '2026-12-15T12:00:00.000Z', { priority: 4 })
 				];
-			} else if (mode === 'large_1050') {
-				// 1,050 issues with distinct ascending timestamps (> 10 pages of 100 -> triggers upper_bound drill-down!)
+			} else if (mode === 'large_1050_with_boundary_tie') {
+				// 1,050 issues where #49..#53 share the EXACT page-cap boundary timestamp T(51)!
 				for (let n = 1; n <= 1050; n++) {
-					const ts = new Date(Date.UTC(2026, 11, 1, 0, 0, n)).toISOString();
+					const sec = n >= 49 && n <= 53 ? 51 : n;
+					const ts = new Date(Date.UTC(2026, 11, 1, 0, 0, sec)).toISOString();
 					dataset.push(makeIssue(n, ts, { priority: 2 }));
 				}
 			} else if (mode === 'bad_calendar_date') {
@@ -111,10 +189,11 @@ beforeAll(async () => {
 			}
 
 			// Linear `orderBy: updatedAt` returns DESCENDING order!
-			let filtered = dataset.filter((it) => {
+			const filtered = dataset.filter((it) => {
 				const t = Date.parse(it.updatedAt);
-				if (gte !== null && t < gte) return false;
-				if (lte !== null && t > lte) return false;
+				if (gt !== null && !(t > gt)) return false;
+				if (gte !== null && !(t >= gte)) return false;
+				if (lte !== null && !(t <= lte)) return false;
 				return true;
 			});
 			filtered.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
@@ -140,17 +219,58 @@ beforeAll(async () => {
 		}
 
 		if (query.includes('FactoryIssueComments')) {
+			commentPageCalls += 1;
 			if (mode === 'bad_comment_body') {
 				res.writeHead(200, { 'content-type': 'application/json' });
 				res.end(
 					JSON.stringify({
 						data: {
 							issue: {
-								id: 'uuid-issue-412',
+								id: makeUuid(412),
 								identifier: 'LIN-412',
 								comments: {
 									nodes: [{ id: 'c-bad', body: null, url: null }],
 									pageInfo: { hasNextPage: false, endCursor: null }
+								}
+							}
+						}
+					})
+				);
+				return;
+			}
+			if (mode === 'missing_comment_page_info') {
+				res.writeHead(200, { 'content-type': 'application/json' });
+				res.end(
+					JSON.stringify({
+						data: {
+							issue: {
+								id: makeUuid(412),
+								identifier: 'LIN-412',
+								comments: {
+									nodes: [{ id: 'c1', body: 'hi', url: null }],
+									pageInfo: { hasNextPage: null, endCursor: null }
+								}
+							}
+						}
+					})
+				);
+				return;
+			}
+			if (mode === 'inconsistent_issue_uuid_across_pages') {
+				const afterIdx = body.variables?.after ? Number(body.variables.after) : 0;
+				res.writeHead(200, { 'content-type': 'application/json' });
+				res.end(
+					JSON.stringify({
+						data: {
+							issue: {
+								id: afterIdx === 0 ? makeUuid(412) : makeUuid(999),
+								identifier: 'LIN-412',
+								comments: {
+									nodes: [{ id: `c-${afterIdx}`, body: 'hello', url: null }],
+									pageInfo: {
+										hasNextPage: afterIdx === 0,
+										endCursor: afterIdx === 0 ? '1' : null
+									}
 								}
 							}
 						}
@@ -170,7 +290,6 @@ beforeAll(async () => {
 							}
 						]
 					: postedComments;
-			// Paginate 1 comment per page in `page2_marker` mode to prove multi-page comment traversal!
 			const pageSize = mode === 'page2_marker' ? 1 : 100;
 			const slice = allComments.slice(afterIdx, afterIdx + pageSize);
 			const nextAfter = afterIdx + slice.length;
@@ -180,7 +299,7 @@ beforeAll(async () => {
 				JSON.stringify({
 					data: {
 						issue: {
-							id: 'uuid-issue-412',
+							id: makeUuid(412),
 							identifier: 'LIN-412',
 							comments: {
 								nodes: slice,
@@ -232,11 +351,11 @@ afterAll(async () => {
 });
 
 describe('factory-plugin-linear JSON-RPC 2.0 tracker plugin', () => {
-	test('tracker.poll_issues maps Linear priorities/UUIDs, paginates equal timestamps & >1000-issue windows, and enforces secret/limit guards', async () => {
+	test('tracker.poll_issues sends exact filters, drains all 1,050 issues w/ boundary ties with zero stalls/dups, and enforces strict validation', async () => {
 		mode = 'normal';
-		recordedHeaders = [];
+		recordedRequests = [];
 
-		// 1. Poll first 2 of 3 equal-timestamp issues (oldest-first!)
+		// 1. Poll with full team + states + labels + assignee + project filters and verify exact GraphQL filter variables!
 		const p1 = await invokePlugin({
 			jsonrpc: '2.0',
 			id: 1,
@@ -246,17 +365,29 @@ describe('factory-plugin-linear JSON-RPC 2.0 tracker plugin', () => {
 				limit: 2,
 				config: {
 					team: 'ENG',
+					project: 'Atlas',
 					states: ['Todo', 'Backlog'],
-					labels: ['factory-intake'],
+					labels: ['factory-intake', 'backend'],
+					assignee: 'alice@acme.test',
 					target_repo_slugs: ['api']
 				}
 			}
 		});
 		expect(p1.error).toBeUndefined();
-		expect(recordedHeaders[0].auth).toBe('lin_api_test_secret_key');
+		expect(recordedRequests[0].auth).toBe('lin_api_test_secret_key');
+		expect(recordedRequests[0].variables.filter).toEqual({
+			team: { key: { eqIgnoreCase: 'ENG' } },
+			project: { name: { eqIgnoreCase: 'Atlas' } },
+			state: { name: { in: ['Todo', 'Backlog'] } },
+			and: [
+				{ labels: { some: { name: { eqIgnoreCase: 'factory-intake' } } } },
+				{ labels: { some: { name: { eqIgnoreCase: 'backend' } } } }
+			],
+			assignee: { email: { eqIgnoreCase: 'alice@acme.test' } }
+		});
 		expect(p1.result.issues).toHaveLength(2);
 		expect(p1.result.issues[0]).toMatchObject({
-			external_id: 'linear:issue:uuid-issue-412',
+			external_id: `linear:issue:${makeUuid(412)}`,
 			external_key: 'LIN-412',
 			external_url: 'https://linear.app/acme/issue/LIN-412',
 			priority: 'urgent',
@@ -264,7 +395,7 @@ describe('factory-plugin-linear JSON-RPC 2.0 tracker plugin', () => {
 		});
 		expect(p1.result.issues[1].priority).toBe('high');
 
-		// 2. Follow-up poll with cursor picks up tied #414 (normal) and newer #415 (low) with ZERO duplicates!
+		// 2. Follow-up poll with cursor picks up tied #414 and newer #415 with ZERO duplicates!
 		const p2 = await invokePlugin({
 			jsonrpc: '2.0',
 			id: 2,
@@ -280,93 +411,129 @@ describe('factory-plugin-linear JSON-RPC 2.0 tracker plugin', () => {
 		expect(p2.result.issues[0].priority).toBe('normal');
 		expect(p2.result.issues[1].priority).toBe('low');
 
-		// 3. Large >1,000-issue descending window narrows `upper_bound` and emits oldest issue #1 first without skipping!
-		mode = 'large_1050';
-		const lg1 = await invokePlugin({
-			jsonrpc: '2.0',
-			id: 3,
-			method: 'tracker.poll_issues',
-			params: { cursor_json: '', limit: 10, config: { team: 'ENG' } }
-		});
-		expect(lg1.error).toBeUndefined();
-		expect(lg1.result.issues).toHaveLength(0);
-		expect(JSON.parse(lg1.result.next_cursor_json).upper_bound).toBeDefined();
-
-		const lg2 = await invokePlugin({
-			jsonrpc: '2.0',
-			id: 4,
-			method: 'tracker.poll_issues',
-			params: { cursor_json: lg1.result.next_cursor_json, limit: 10, config: { team: 'ENG' } }
-		});
-		expect(lg2.error).toBeUndefined();
-		expect(lg2.result.issues).toHaveLength(10);
-		expect(lg2.result.issues[0].external_key).toBe('LIN-1');
-		expect(lg2.result.issues[9].external_key).toBe('LIN-10');
-
-		// 4. Reject forbidden secret keys inside config JSON, missing LINEAR_API_KEY, bad calendar dates, bad limits, GraphQL errors & redirects!
-		mode = 'normal';
-		const secCfg = await invokePlugin({
-			jsonrpc: '2.0',
-			id: 5,
-			method: 'tracker.poll_issues',
-			params: { cursor_json: '', config: { team: 'ENG', api_key: 'lin_api_leaked' } }
-		});
-		expect(secCfg.error).toBeDefined();
-		expect(secCfg.error.message).toContain('LINEAR_API_KEY');
-
-		const noKey = await invokePlugin(
-			{
+		// 3. Pass 1 P0: Full drain of ALL 1,050 issues with a 5-issue tie (#49..#53) spanning the 1,000-item
+		//    page-cap boundary -> every issue emitted EXACTLY ONCE, then subsequent poll is empty & stable!
+		mode = 'large_1050_with_boundary_tie';
+		let cursor = '';
+		const seenKeys = [];
+		const seenSet = new Set();
+		for (let round = 0; round < 20; round++) {
+			const r = await invokePlugin({
 				jsonrpc: '2.0',
-				id: 6,
+				id: 100 + round,
 				method: 'tracker.poll_issues',
-				params: { cursor_json: '', config: { team: 'ENG' } }
-			},
+				params: { cursor_json: cursor, limit: 200, config: { team: 'ENG' } }
+			});
+			expect(r.error).toBeUndefined();
+			for (const it of r.result.issues) {
+				expect(seenSet.has(it.external_key)).toBe(false);
+				seenSet.add(it.external_key);
+				seenKeys.push(it.external_key);
+			}
+			cursor = r.result.next_cursor_json;
+			if (seenKeys.length === 1050) break;
+		}
+		expect(seenKeys).toHaveLength(1050);
+		expect(seenKeys[0]).toBe('LIN-1');
+		expect(seenKeys[1049]).toBe('LIN-1050');
+		// Subsequent poll returns 0 issues and stable cursor
+		const afterDrain = await invokePlugin({
+			jsonrpc: '2.0',
+			id: 199,
+			method: 'tracker.poll_issues',
+			params: { cursor_json: cursor, limit: 200, config: { team: 'ENG' } }
+		});
+		expect(afterDrain.error).toBeUndefined();
+		expect(afterDrain.result.issues).toHaveLength(0);
+
+		// 4. Malformed filter types MUST fail closed instead of silently widening workspace scope!
+		mode = 'normal';
+		for (const badCfg of [
+			{ team: ['ENG'] },
+			{ states: 'Todo' },
+			{ labels: 'factory-intake' },
+			{ target_repo_slugs: 'api' },
+			{ assignee: 123 }
+		]) {
+			const r = await invokePlugin({
+				jsonrpc: '2.0',
+				id: 200,
+				method: 'tracker.poll_issues',
+				params: { cursor_json: '', config: badCfg }
+			});
+			expect(r.error).toBeDefined();
+		}
+
+		// 5. Reject camelCase, separator, and nested secret keys in config JSON!
+		for (const secCfg of [
+			{ team: 'ENG', api_key: 'x' },
+			{ team: 'ENG', apiKey: 'x' },
+			{ team: 'ENG', 'api-key': 'x' },
+			{ team: 'ENG', accessToken: 'x' },
+			{ team: 'ENG', linearApiKey: 'x' },
+			{ team: 'ENG', nested: [{ Authorization: 'Bearer x' }] }
+		]) {
+			const r = await invokePlugin({
+				jsonrpc: '2.0',
+				id: 201,
+				method: 'tracker.poll_issues',
+				params: { cursor_json: '', config: secCfg }
+			});
+			expect(r.error).toBeDefined();
+			expect(r.error.message).toContain('LINEAR_API_KEY');
+		}
+
+		// 6. Reject missing API key, bad endpoint URL (?/#), bad limits, missing pageInfo, repeated cursor, non-UUID id, non-string url, sub-ms timestamp, bad calendar date, GraphQL errors & redirects!
+		const noKey = await invokePlugin(
+			{ jsonrpc: '2.0', id: 202, method: 'tracker.poll_issues', params: { cursor_json: '', config: { team: 'ENG' } } },
 			{ LINEAR_API_KEY: null }
 		);
 		expect(noKey.error).toBeDefined();
 
+		for (const badEndpoint of [`${serverUrl}?`, `${serverUrl}#`, 'http://example.com/graphql']) {
+			const r = await invokePlugin(
+				{ jsonrpc: '2.0', id: 203, method: 'tracker.poll_issues', params: { cursor_json: '', config: { team: 'ENG' } } },
+				{ LINEAR_API_URL: badEndpoint }
+			);
+			expect(r.error).toBeDefined();
+		}
+
 		for (const badLim of [0, 1.5, 201, -1]) {
 			const r = await invokePlugin({
 				jsonrpc: '2.0',
-				id: 7,
+				id: 204,
 				method: 'tracker.poll_issues',
 				params: { cursor_json: '', limit: badLim, config: { team: 'ENG' } }
 			});
 			expect(r.error).toBeDefined();
 		}
 
-		mode = 'bad_calendar_date';
-		const badDate = await invokePlugin({
-			jsonrpc: '2.0',
-			id: 8,
-			method: 'tracker.poll_issues',
-			params: { cursor_json: '', config: { team: 'ENG' } }
-		});
-		expect(badDate.error).toBeDefined();
-
-		mode = 'graphql_error';
-		const gqlErr = await invokePlugin({
-			jsonrpc: '2.0',
-			id: 9,
-			method: 'tracker.poll_issues',
-			params: { cursor_json: '', config: { team: 'ENG' } }
-		});
-		expect(gqlErr.error).toBeDefined();
-
-		mode = 'redirect';
-		const redirErr = await invokePlugin({
-			jsonrpc: '2.0',
-			id: 10,
-			method: 'tracker.poll_issues',
-			params: { cursor_json: '', config: { team: 'ENG' } }
-		});
-		expect(redirErr.error).toBeDefined();
+		for (const badMode of [
+			'missing_page_info',
+			'repeated_end_cursor',
+			'non_uuid_id',
+			'non_string_url',
+			'sub_ms_timestamp',
+			'bad_calendar_date',
+			'graphql_error',
+			'redirect'
+		]) {
+			mode = badMode;
+			const r = await invokePlugin({
+				jsonrpc: '2.0',
+				id: 205,
+				method: 'tracker.poll_issues',
+				params: { cursor_json: '', config: { team: 'ENG' } }
+			});
+			expect(r.error).toBeDefined();
+		}
 	});
 
-	test('tracker.comment_pr_link inspects paginated comments fail-closed, deduplicates via HTML marker, and validates URLs', async () => {
+	test('tracker.comment_pr_link validates UUID pinning, pageInfo, comments fail-closed, marker dedup & strict URLs', async () => {
 		postedComments = [];
+		commentPageCalls = 0;
 		const reqParams = {
-			external_id: 'linear:issue:uuid-issue-412',
+			external_id: `linear:issue:${makeUuid(412)}`,
 			external_key: 'LIN-412',
 			pr_url: 'https://github.com/acme/api/pull/99',
 			pr_number: 99,
@@ -376,22 +543,46 @@ describe('factory-plugin-linear JSON-RPC 2.0 tracker plugin', () => {
 			config: {}
 		};
 
-		// 1. Malformed comment body fails closed with zero writes
-		mode = 'bad_comment_body';
-		const badC = await invokePlugin({
-			jsonrpc: '2.0',
-			id: 20,
-			method: 'tracker.comment_pr_link',
-			params: reqParams
-		});
-		expect(badC.error).toBeDefined();
-		expect(postedComments).toHaveLength(0);
+		// 1. Malformed comments, missing pageInfo, and inconsistent UUID across pages MUST fail closed with ZERO writes!
+		for (const badMode of [
+			'bad_comment_body',
+			'missing_comment_page_info',
+			'inconsistent_issue_uuid_across_pages'
+		]) {
+			mode = badMode;
+			const res = await invokePlugin({
+				jsonrpc: '2.0',
+				id: 300,
+				method: 'tracker.comment_pr_link',
+				params: reqParams
+			});
+			expect(res.error).toBeDefined();
+			expect(postedComments).toHaveLength(0);
+		}
 
-		// 2. Marker on page 2 is detected cleanly (zero writes!)
+		// 2. Reject non-UUID external_id and forbidden secret keys in comment config
+		mode = 'normal';
+		const badExtId = await invokePlugin({
+			jsonrpc: '2.0',
+			id: 301,
+			method: 'tracker.comment_pr_link',
+			params: { ...reqParams, external_id: 'linear:issue:not-a-uuid' }
+		});
+		expect(badExtId.error).toBeDefined();
+
+		const secComment = await invokePlugin({
+			jsonrpc: '2.0',
+			id: 302,
+			method: 'tracker.comment_pr_link',
+			params: { ...reqParams, config: { accessToken: 'leak' } }
+		});
+		expect(secComment.error).toBeDefined();
+
+		// 3. Marker on page 2 is detected cleanly (zero writes!)
 		mode = 'page2_marker';
 		const onP2 = await invokePlugin({
 			jsonrpc: '2.0',
-			id: 21,
+			id: 303,
 			method: 'tracker.comment_pr_link',
 			params: reqParams
 		});
@@ -403,11 +594,11 @@ describe('factory-plugin-linear JSON-RPC 2.0 tracker plugin', () => {
 		});
 		expect(postedComments).toHaveLength(0);
 
-		// 3. Normal post + idempotent retry
+		// 4. Normal post + idempotent retry
 		mode = 'normal';
 		const c1 = await invokePlugin({
 			jsonrpc: '2.0',
-			id: 22,
+			id: 304,
 			method: 'tracker.comment_pr_link',
 			params: reqParams
 		});
@@ -417,7 +608,7 @@ describe('factory-plugin-linear JSON-RPC 2.0 tracker plugin', () => {
 
 		const c2 = await invokePlugin({
 			jsonrpc: '2.0',
-			id: 23,
+			id: 305,
 			method: 'tracker.comment_pr_link',
 			params: reqParams
 		});
@@ -426,17 +617,19 @@ describe('factory-plugin-linear JSON-RPC 2.0 tracker plugin', () => {
 		expect(c2.result.already_linked).toBe(true);
 		expect(postedComments).toHaveLength(1);
 
-		// 4. Reject invalid PR URLs
+		// 5. Reject invalid PR URLs including >253-char DNS hostname
+		const longHost = `${'a'.repeat(60)}.${'b'.repeat(60)}.${'c'.repeat(60)}.${'d'.repeat(60)}.${'e'.repeat(30)}.com`;
 		for (const bad of [
 			'https://tok@github.com/acme/api/pull/99',
 			'https://github.com/acme/api/pull/99?x=1',
 			'https://github.com/acme/api/pull/99#frag',
 			'https://bad_host.example/acme/api/pull/99',
-			'https://github.com:0/acme/api/pull/99'
+			'https://github.com:0/acme/api/pull/99',
+			`https://${longHost}/pull/1`
 		]) {
 			const r = await invokePlugin({
 				jsonrpc: '2.0',
-				id: 24,
+				id: 306,
 				method: 'tracker.comment_pr_link',
 				params: { ...reqParams, pr_url: bad }
 			});

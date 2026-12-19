@@ -12,22 +12,30 @@
 import { readFileSync } from 'node:fs';
 
 const DEFAULT_LINEAR_API_URL = 'https://api.linear.app/graphql';
+// Strictly accept whole-second or millisecond precision (1..=3 fractional digits) so sub-ms
+// precision is never silently truncated during normalization (Pass 1 P2).
 const ISO_8601_PARTS_RE =
-	/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|([+-])(\d{2}):(\d{2}))$/;
+	/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?(Z|([+-])(\d{2}):(\d{2}))$/;
 const LINEAR_ID_PREFIX = 'linear:issue:';
-const SAFE_ISSUE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const LINEAR_DISPLAY_KEY_RE = /^[A-Z][A-Z0-9]{0,19}-[1-9][0-9]*$/;
 const MAX_URL_BYTES = 400;
+const MAX_DNS_HOST_LEN = 253;
 const PAGE_SIZE = 100;
 const MAX_PAGES_PER_POLL = 10;
 const REQUEST_TIMEOUT_MS = 15_000;
-const FORBIDDEN_SECRET_KEYS = new Set([
-	'api_key',
+// Canonicalized (lowercased, non-alphanumeric stripped) secret key names forbidden in config JSON!
+const FORBIDDEN_CANONICAL_SECRET_KEYS = new Set([
 	'apikey',
 	'token',
-	'access_token',
-	'linear_api_key',
+	'accesstoken',
+	'refreshtoken',
+	'linearapikey',
 	'authorization',
-	'secret'
+	'secret',
+	'password',
+	'bearer',
+	'cookie'
 ]);
 
 function validateSafeArg(value, field) {
@@ -42,6 +50,13 @@ function validateSafeArg(value, field) {
 		throw new Error(`${field} must not contain control characters`);
 	}
 	return trimmed;
+}
+
+function validateSafeStringArray(value, field) {
+	if (!Array.isArray(value)) {
+		throw new Error(`${field} must be an array of non-empty strings`);
+	}
+	return value.map((item, idx) => validateSafeArg(item, `${field}[${idx}]`));
 }
 
 function validateSafeHttpsUrl(rawUrl, field) {
@@ -75,6 +90,7 @@ function validateSafeHttpsUrl(rawUrl, field) {
 	}
 	if (
 		!host ||
+		host.length > MAX_DNS_HOST_LEN ||
 		host.startsWith('.') ||
 		host.endsWith('.') ||
 		host.includes('..') ||
@@ -102,7 +118,9 @@ function validateAndNormalizeIsoTimestamp(raw, field) {
 	}
 	const m = raw.match(ISO_8601_PARTS_RE);
 	if (!m) {
-		throw new Error(`${field} must be a valid ISO-8601 timestamp (got ${JSON.stringify(raw)})`);
+		throw new Error(
+			`${field} must be a valid ISO-8601 timestamp with up to millisecond precision (got ${JSON.stringify(raw)})`
+		);
 	}
 	const year = Number(m[1]);
 	const month = Number(m[2]);
@@ -111,7 +129,7 @@ function validateAndNormalizeIsoTimestamp(raw, field) {
 	const minute = Number(m[5]);
 	const second = Number(m[6]);
 	const fracStr = m[7] || '0';
-	const ms = Number(fracStr.slice(0, 3).padEnd(3, '0'));
+	const ms = Number(fracStr.padEnd(3, '0'));
 	if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
 		throw new Error(`${field} contains out-of-range calendar/time component: ${raw}`);
 	}
@@ -148,7 +166,8 @@ function rejectSecretsInConfig(obj, path = 'config') {
 		return;
 	}
 	for (const [k, v] of Object.entries(obj)) {
-		if (FORBIDDEN_SECRET_KEYS.has(k.toLowerCase())) {
+		const canonicalKey = k.toLowerCase().replace(/[^a-z0-9]/g, '');
+		if (FORBIDDEN_CANONICAL_SECRET_KEYS.has(canonicalKey)) {
 			throw new Error(
 				`${path}.${k} is forbidden in config JSON; supply credentials exclusively via LINEAR_API_KEY env var`
 			);
@@ -159,14 +178,34 @@ function rejectSecretsInConfig(obj, path = 'config') {
 
 function resolveLinearApiUrl() {
 	const raw = (process.env.LINEAR_API_URL || DEFAULT_LINEAR_API_URL).trim();
+	if (
+		!raw ||
+		Buffer.byteLength(raw, 'utf8') > MAX_URL_BYTES ||
+		/[\x00-\x1f\x7f\s]/.test(raw) ||
+		raw.includes('?') ||
+		raw.includes('#')
+	) {
+		throw new Error(
+			'LINEAR_API_URL must be a valid credential-free URL without query strings or fragments'
+		);
+	}
+	if (!raw.startsWith('https://') && !raw.startsWith('http://')) {
+		throw new Error('LINEAR_API_URL must start with https:// (or loopback http://)');
+	}
+	const schemeEnd = raw.indexOf('://') + 3;
+	const slashIdx = raw.indexOf('/', schemeEnd);
+	const authority = slashIdx === -1 ? raw.slice(schemeEnd) : raw.slice(schemeEnd, slashIdx);
+	if (!authority || authority.includes('@')) {
+		throw new Error('LINEAR_API_URL must not contain userinfo or empty authority');
+	}
 	let parsed;
 	try {
 		parsed = new URL(raw);
 	} catch {
 		throw new Error(`invalid LINEAR_API_URL '${raw}'`);
 	}
-	if (parsed.username || parsed.password || parsed.search || parsed.hash) {
-		throw new Error('LINEAR_API_URL must not contain credentials, query strings, or fragments');
+	if (parsed.username || parsed.password) {
+		throw new Error('LINEAR_API_URL must not contain credentials');
 	}
 	if (parsed.protocol === 'https:') {
 		return raw;
@@ -207,7 +246,7 @@ async function linearGraphql(query, variables) {
 		throw new Error(`Linear GraphQL HTTP ${resp.status} ${resp.statusText}`);
 	}
 	const payload = await resp.json();
-	if (!payload || typeof payload !== 'object') {
+	if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
 		throw new Error('Linear GraphQL returned non-object JSON');
 	}
 	if (Array.isArray(payload.errors) && payload.errors.length > 0) {
@@ -216,10 +255,28 @@ async function linearGraphql(query, variables) {
 			.join('; ');
 		throw new Error(`Linear GraphQL error: ${msgs}`);
 	}
-	if (!payload.data || typeof payload.data !== 'object') {
+	if (!payload.data || typeof payload.data !== 'object' || Array.isArray(payload.data)) {
 		throw new Error('Linear GraphQL response missing `data` object');
 	}
 	return payload.data;
+}
+
+function validatePageInfo(pageInfo, context) {
+	if (!pageInfo || typeof pageInfo !== 'object' || Array.isArray(pageInfo)) {
+		throw new Error(`${context} response missing valid pageInfo object`);
+	}
+	if (typeof pageInfo.hasNextPage !== 'boolean') {
+		throw new Error(`${context} pageInfo.hasNextPage must be a boolean`);
+	}
+	const hasNextPage = pageInfo.hasNextPage;
+	let endCursor = null;
+	if (hasNextPage) {
+		if (typeof pageInfo.endCursor !== 'string' || pageInfo.endCursor.trim().length === 0) {
+			throw new Error(`${context} returned hasNextPage=true without non-empty endCursor`);
+		}
+		endCursor = pageInfo.endCursor;
+	}
+	return { hasNextPage, endCursor };
 }
 
 function mapLinearPriority(priorityNum) {
@@ -234,10 +291,6 @@ function mapLinearPriority(priorityNum) {
 		default:
 			return 'normal';
 	}
-}
-
-function subtractOneSecondIso(iso) {
-	return new Date(Date.parse(iso) - 1000).toISOString();
 }
 
 const POLL_ISSUES_QUERY = `
@@ -298,51 +351,70 @@ mutation FactoryCommentCreate($input: CommentCreateInput!) {
 }
 `;
 
-function buildLinearFilter(cfg, gteIso, lteIso) {
+function buildLinearFilter(cfg, lowerBoundIso, strictGtLower, upperBoundIso) {
 	const filter = {};
-	if (gteIso || lteIso) {
+	if (lowerBoundIso || upperBoundIso) {
 		filter.updatedAt = {};
-		if (gteIso) filter.updatedAt.gte = gteIso;
-		if (lteIso) filter.updatedAt.lte = lteIso;
+		if (lowerBoundIso) {
+			if (strictGtLower) {
+				filter.updatedAt.gt = lowerBoundIso;
+			} else {
+				filter.updatedAt.gte = lowerBoundIso;
+			}
+		}
+		if (upperBoundIso) {
+			filter.updatedAt.lte = upperBoundIso;
+		}
 	}
-	if (typeof cfg.team === 'string' && cfg.team.trim().length > 0) {
+
+	if (cfg.team !== undefined && cfg.team !== null) {
 		const team = validateSafeArg(cfg.team, 'config.team');
 		filter.team = { key: { eqIgnoreCase: team } };
 	}
-	if (typeof cfg.project === 'string' && cfg.project.trim().length > 0) {
+	if (cfg.project !== undefined && cfg.project !== null) {
 		const project = validateSafeArg(cfg.project, 'config.project');
 		filter.project = { name: { eqIgnoreCase: project } };
 	}
+
 	const states = [];
-	if (Array.isArray(cfg.states)) {
-		for (const st of cfg.states) states.push(validateSafeArg(st, 'config.states[]'));
-	} else if (typeof cfg.state === 'string' && cfg.state.trim().length > 0) {
+	if (cfg.states !== undefined && cfg.states !== null) {
+		states.push(...validateSafeStringArray(cfg.states, 'config.states'));
+	}
+	if (cfg.state !== undefined && cfg.state !== null) {
 		states.push(validateSafeArg(cfg.state, 'config.state'));
 	}
 	if (states.length > 0) {
 		filter.state = { name: { in: states } };
 	}
+
 	const labels = [];
-	if (Array.isArray(cfg.labels)) {
-		for (const lbl of cfg.labels) labels.push(validateSafeArg(lbl, 'config.labels[]'));
-	} else if (typeof cfg.label === 'string' && cfg.label.trim().length > 0) {
+	if (cfg.labels !== undefined && cfg.labels !== null) {
+		labels.push(...validateSafeStringArray(cfg.labels, 'config.labels'));
+	}
+	if (cfg.label !== undefined && cfg.label !== null) {
 		labels.push(validateSafeArg(cfg.label, 'config.label'));
 	}
 	if (labels.length > 0) {
-		// Require every specified label to be present on the issue
 		filter.and = labels.map((lbl) => ({ labels: { some: { name: { eqIgnoreCase: lbl } } } }));
 	}
-	if (typeof cfg.assignee === 'string' && cfg.assignee.trim().length > 0) {
+
+	if (cfg.assignee !== undefined && cfg.assignee !== null) {
 		const assignee = validateSafeArg(cfg.assignee, 'config.assignee');
 		filter.assignee = assignee.includes('@')
 			? { email: { eqIgnoreCase: assignee } }
 			: { name: { eqIgnoreCase: assignee } };
 	}
+
 	return filter;
 }
 
 async function handleTrackerPollIssues(params) {
-	const cfg = params && params.config && typeof params.config === 'object' ? params.config : {};
+	if (params?.config !== undefined && params?.config !== null) {
+		if (typeof params.config !== 'object' || Array.isArray(params.config)) {
+			throw new Error('config must be a JSON object');
+		}
+	}
+	const cfg = params?.config || {};
 	rejectSecretsInConfig(cfg);
 
 	const rawLimit =
@@ -361,38 +433,46 @@ async function handleTrackerPollIssues(params) {
 	}
 	const limit = rawLimit;
 
-	const targetRepoSlugs = Array.isArray(cfg.target_repo_slugs)
-		? cfg.target_repo_slugs.map((s) => validateSafeArg(s, 'config.target_repo_slugs[]'))
-		: [];
+	const targetRepoSlugs =
+		cfg.target_repo_slugs !== undefined && cfg.target_repo_slugs !== null
+			? validateSafeStringArray(cfg.target_repo_slugs, 'config.target_repo_slugs')
+			: [];
 	const preferredWorkflowId =
-		typeof cfg.preferred_workflow_id === 'string' && cfg.preferred_workflow_id.trim().length > 0
+		cfg.preferred_workflow_id !== undefined && cfg.preferred_workflow_id !== null
 			? validateSafeArg(cfg.preferred_workflow_id, 'config.preferred_workflow_id')
 			: null;
 
-	// Mutation-proof timestamp-bucket + bounded descending-window cursor:
-	// `{ since?: UTC-ISO, seen_at_since: string[], upper_bound?: UTC-ISO }`
-	// Linear GraphQL `orderBy: updatedAt` returns newest-first; if a window `[since - 1s, upper_bound]`
-	// has > MAX_PAGES_PER_POLL pages (1,000+ issues), we narrow `upper_bound` to the oldest fetched
-	// timestamp and return `issues: []` (drilling down to the oldest window BEFORE advancing `since`,
-	// guaranteeing ZERO skipped older issues!). Once a window fits completely within MAX_PAGES_PER_POLL,
-	// we sort ascending by `(updatedAt, id)`, deduplicate via `(updatedAt < curSince || (updatedAt === curSince && curSeen.has(id)))`,
-	// emit up to `limit` oldest-first issues, and advance `since` strictly to the last emitted item!
+	// Bounded descending-window cursor with guaranteed monotonic progress (Pass 1 P0):
+	// `{ since?: UTC-ISO, seen_at_since: UUID[], strict_gt_since?: boolean, upper_bound?: UTC-ISO }`
+	// - Queries Linear GraphQL with inclusive `gte: curSince` (or `gt: curSince` ONLY once the
+	//   exact timestamp bucket `curSince` was verified completely drained via `lte: curSince`!).
+	// - When a window `[since, upper_bound]` has > MAX_PAGES_PER_POLL (1,000+) items:
+	//   * If `!curSince || oldestFetchedTs > curSince`: narrow `upper_bound = oldestFetchedTs` and
+	//     drill down into the older half without advancing `curSince`.
+	//   * If `curSince && oldestFetchedTs === curSince`: narrow `upper_bound = curSince` (`gte=curSince, lte=curSince`)
+	//     so the equality bucket drains completely and flips `strict_gt_since = true` on completion —
+	//     ZERO cycles, ZERO skipped issues, even when ties span index 1,000!
 	let curSince = null;
 	let curSeen = new Set();
+	let strictGtSince = false;
 	let upperBound = null;
 	if (typeof params?.cursor_json === 'string' && params.cursor_json.trim().length > 0) {
 		const parsedCursor = JSON.parse(params.cursor_json);
-		if (parsedCursor && typeof parsedCursor === 'object') {
+		if (parsedCursor && typeof parsedCursor === 'object' && !Array.isArray(parsedCursor)) {
 			const rawSince = parsedCursor.since ?? parsedCursor.last_updated_at ?? null;
 			if (rawSince !== null) {
 				curSince = validateAndNormalizeIsoTimestamp(rawSince, 'cursor.since');
 			}
 			if (Array.isArray(parsedCursor.seen_at_since)) {
 				for (const id of parsedCursor.seen_at_since) {
-					if (typeof id === 'string' && SAFE_ISSUE_ID_RE.test(id)) {
-						curSeen.add(id.toLowerCase());
+					if (typeof id !== 'string' || !UUID_RE.test(id)) {
+						throw new Error(`cursor.seen_at_since contains invalid UUID: ${JSON.stringify(id)}`);
 					}
+					curSeen.add(id.toLowerCase());
 				}
+			}
+			if (typeof parsedCursor.strict_gt_since === 'boolean') {
+				strictGtSince = parsedCursor.strict_gt_since;
 			}
 			if (parsedCursor.upper_bound != null) {
 				upperBound = validateAndNormalizeIsoTimestamp(
@@ -403,11 +483,11 @@ async function handleTrackerPollIssues(params) {
 		}
 	}
 
-	const gteIso = curSince ? subtractOneSecondIso(curSince) : null;
-	const filter = buildLinearFilter(cfg, gteIso, upperBound);
+	const filter = buildLinearFilter(cfg, curSince, strictGtSince, upperBound);
 
 	const collectedById = new Map();
 	let after = null;
+	const seenAfterCursors = new Set();
 	let truncatedWindow = false;
 	let oldestFetchedTs = null;
 
@@ -418,19 +498,21 @@ async function handleTrackerPollIssues(params) {
 			filter
 		});
 		const conn = data.issues;
-		if (!conn || typeof conn !== 'object' || !Array.isArray(conn.nodes)) {
+		if (!conn || typeof conn !== 'object' || Array.isArray(conn) || !Array.isArray(conn.nodes)) {
 			throw new Error('Linear GraphQL `issues.nodes` must be an array');
 		}
 		for (const node of conn.nodes) {
-			if (!node || typeof node !== 'object') {
+			if (!node || typeof node !== 'object' || Array.isArray(node)) {
 				throw new Error('Linear GraphQL returned malformed issue node');
 			}
-			if (typeof node.id !== 'string' || !SAFE_ISSUE_ID_RE.test(node.id.trim())) {
-				throw new Error(`Linear issue missing valid id: ${JSON.stringify(node.id)}`);
+			if (typeof node.id !== 'string' || !UUID_RE.test(node.id.trim())) {
+				throw new Error(`Linear issue id must be a valid UUID (got ${JSON.stringify(node.id)})`);
 			}
 			const canonicalId = node.id.trim().toLowerCase();
-			if (typeof node.identifier !== 'string' || !node.identifier.trim()) {
-				throw new Error(`Linear issue '${canonicalId}' missing identifier`);
+			if (typeof node.identifier !== 'string' || !LINEAR_DISPLAY_KEY_RE.test(node.identifier.trim())) {
+				throw new Error(
+					`Linear issue '${canonicalId}' has invalid identifier: ${JSON.stringify(node.identifier)}`
+				);
 			}
 			const updatedAt = validateAndNormalizeIsoTimestamp(
 				node.updatedAt,
@@ -439,20 +521,20 @@ async function handleTrackerPollIssues(params) {
 			if (!oldestFetchedTs || updatedAt < oldestFetchedTs) {
 				oldestFetchedTs = updatedAt;
 			}
-			// Keep newest version if an issue shifted across pages during the sweep
 			const prev = collectedById.get(canonicalId);
 			if (!prev || updatedAt >= prev.updatedAt) {
 				collectedById.set(canonicalId, { ...node, canonicalId, updatedAt });
 			}
 		}
-		const hasNext = Boolean(conn.pageInfo?.hasNextPage);
-		const endCursor = typeof conn.pageInfo?.endCursor === 'string' ? conn.pageInfo.endCursor : null;
-		if (!hasNext) {
+
+		const { hasNextPage, endCursor } = validatePageInfo(conn.pageInfo, 'Linear issues');
+		if (!hasNextPage) {
 			break;
 		}
-		if (!endCursor) {
-			throw new Error('Linear GraphQL returned hasNextPage=true without endCursor');
+		if (seenAfterCursors.has(endCursor)) {
+			throw new Error(`Linear issues pagination repeated endCursor '${endCursor}'`);
 		}
+		seenAfterCursors.add(endCursor);
 		if (p === MAX_PAGES_PER_POLL - 1) {
 			truncatedWindow = true;
 			break;
@@ -466,15 +548,17 @@ async function handleTrackerPollIssues(params) {
 		}
 		if (upperBound && oldestFetchedTs >= upperBound) {
 			throw new Error(
-				`Linear timestamp bucket '${upperBound}' exceeds ${MAX_PAGES_PER_POLL * PAGE_SIZE} issues in a single instant`
+				`Linear timestamp bucket '${upperBound}' exceeds ${MAX_PAGES_PER_POLL * PAGE_SIZE} issues in a single millisecond`
 			);
 		}
-		// Drill down into the older sub-window `[curSince - 1s, oldestFetchedTs]` without advancing `curSince`!
+		// Drill down strictly into `[curSince, oldestFetchedTs]` (including equality bucket `oldestFetchedTs === curSince`
+		// so all unseen ties at `curSince` are guaranteed to be scanned before advancing!)
 		return {
 			issues: [],
 			next_cursor_json: JSON.stringify({
 				since: curSince,
 				seen_at_since: Array.from(curSeen).sort(),
+				strict_gt_since: strictGtSince,
 				upper_bound: oldestFetchedTs
 			})
 		};
@@ -487,9 +571,11 @@ async function handleTrackerPollIssues(params) {
 		return a.canonicalId.localeCompare(b.canonicalId);
 	});
 
-	const eligible = sorted.filter(
-		(n) => !curSince || n.updatedAt > curSince || (n.updatedAt === curSince && !curSeen.has(n.canonicalId))
-	);
+	const eligible = sorted.filter((n) => {
+		if (!curSince) return true;
+		if (strictGtSince) return n.updatedAt > curSince;
+		return n.updatedAt > curSince || (n.updatedAt === curSince && !curSeen.has(n.canonicalId));
+	});
 
 	const emitted = eligible.slice(0, limit);
 	const hadMoreEligible = eligible.length > limit;
@@ -498,6 +584,7 @@ async function handleTrackerPollIssues(params) {
 		if (!curSince || updatedAt > curSince) {
 			curSince = updatedAt;
 			curSeen = new Set([canonicalId]);
+			strictGtSince = false;
 		} else if (updatedAt === curSince) {
 			curSeen.add(canonicalId);
 		}
@@ -511,9 +598,15 @@ async function handleTrackerPollIssues(params) {
 					.map((l) => (l && typeof l.name === 'string' ? l.name.trim() : ''))
 					.filter((n) => n.length > 0)
 			: [];
-		const urlStr = typeof node.url === 'string' && node.url.trim() ? node.url.trim() : null;
-		if (urlStr) {
-			validateSafeHttpsUrl(urlStr, `issue ${node.identifier}.url`);
+		let urlStr = null;
+		if (node.url !== undefined && node.url !== null) {
+			if (typeof node.url !== 'string') {
+				throw new Error(`issue ${node.identifier}.url must be a string when present`);
+			}
+			const trimmedUrl = node.url.trim();
+			if (trimmedUrl.length > 0) {
+				urlStr = validateSafeHttpsUrl(trimmedUrl, `issue ${node.identifier}.url`);
+			}
 		}
 		issues.push({
 			external_id: `${LINEAR_ID_PREFIX}${node.canonicalId}`,
@@ -545,10 +638,17 @@ async function handleTrackerPollIssues(params) {
 		nextCursorObj.since = curSince;
 		nextCursorObj.seen_at_since = Array.from(curSeen).sort();
 	}
-	// Preserve `upper_bound` ONLY while more eligible items remain inside the bounded sub-window;
-	// clear it once the sub-window is completely drained so the next poll sweeps `[curSince, ∞)`!
 	if (hadMoreEligible && upperBound) {
+		// Still draining the bounded sub-window `[curSince, upperBound]`
 		nextCursorObj.upper_bound = upperBound;
+		if (strictGtSince) nextCursorObj.strict_gt_since = true;
+	} else if (!hadMoreEligible && upperBound && curSince && upperBound === curSince) {
+		// Every issue at `<= upperBound === curSince` has been completely scanned and emitted;
+		// flip `strict_gt_since = true` so the next open-ended sweep starts strictly AFTER `curSince`
+		// and NEVER cycles back into already-drained records at `curSince`!
+		nextCursorObj.strict_gt_since = true;
+	} else if (!hadMoreEligible && strictGtSince && curSince) {
+		nextCursorObj.strict_gt_since = true;
 	}
 
 	return {
@@ -558,29 +658,47 @@ async function handleTrackerPollIssues(params) {
 }
 
 async function handleTrackerCommentPrLink(params) {
-	const cfg = params && params.config && typeof params.config === 'object' ? params.config : {};
+	if (params?.config !== undefined && params?.config !== null) {
+		if (typeof params.config !== 'object' || Array.isArray(params.config)) {
+			throw new Error('config must be a JSON object');
+		}
+	}
+	const cfg = params?.config || {};
 	rejectSecretsInConfig(cfg);
 	const prUrl = validateSafeHttpsUrl(params?.pr_url, 'pr_url');
 
 	const rawExtId = typeof params?.external_id === 'string' ? params.external_id.trim() : '';
 	const rawExtKey = typeof params?.external_key === 'string' ? params.external_key.trim() : '';
 	let issueLookupId = '';
+	let expectedUuid = null;
 	if (rawExtId.toLowerCase().startsWith(LINEAR_ID_PREFIX)) {
-		issueLookupId = rawExtId.slice(LINEAR_ID_PREFIX.length).trim();
+		const candUuid = rawExtId.slice(LINEAR_ID_PREFIX.length).trim();
+		if (!UUID_RE.test(candUuid)) {
+			throw new Error(
+				`tracker.comment_pr_link external_id must contain a valid UUID after '${LINEAR_ID_PREFIX}' (got '${rawExtId}')`
+			);
+		}
+		issueLookupId = candUuid.toLowerCase();
+		expectedUuid = issueLookupId;
 	} else if (rawExtKey) {
+		if (!LINEAR_DISPLAY_KEY_RE.test(rawExtKey)) {
+			throw new Error(
+				`tracker.comment_pr_link external_key must match Linear display key format e.g. 'LIN-412' (got '${rawExtKey}')`
+			);
+		}
 		issueLookupId = rawExtKey;
-	}
-	if (!issueLookupId || !SAFE_ISSUE_ID_RE.test(issueLookupId)) {
+	} else {
 		throw new Error(
-			`tracker.comment_pr_link requires valid Linear external_id ('linear:issue:<id>') or external_key (got '${rawExtId}' / '${rawExtKey}')`
+			"tracker.comment_pr_link requires Linear external_id ('linear:issue:<uuid>') or external_key ('LIN-412')"
 		);
 	}
 
 	const marker = `<!-- aifragments-factory:pr-link:${prUrl} -->`;
 
-	// Fail-closed complete paginated comment inspection before posting!
-	let resolvedIssueId = null;
+	// Fail-closed complete paginated comment inspection pinning the resolved UUID across every page!
+	let resolvedIssueId = expectedUuid;
 	let after = null;
+	const seenAfterCursors = new Set();
 	for (let p = 0; p < MAX_PAGES_PER_POLL; p++) {
 		const data = await linearGraphql(ISSUE_COMMENTS_QUERY, {
 			id: issueLookupId,
@@ -588,16 +706,27 @@ async function handleTrackerCommentPrLink(params) {
 			after
 		});
 		const issue = data.issue;
-		if (!issue || typeof issue !== 'object' || typeof issue.id !== 'string') {
+		if (!issue || typeof issue !== 'object' || Array.isArray(issue)) {
 			throw new Error(`Linear issue '${issueLookupId}' not found`);
 		}
-		resolvedIssueId = issue.id;
+		if (typeof issue.id !== 'string' || !UUID_RE.test(issue.id.trim())) {
+			throw new Error(`Linear issue response returned invalid UUID: ${JSON.stringify(issue.id)}`);
+		}
+		const pageUuid = issue.id.trim().toLowerCase();
+		if (resolvedIssueId === null) {
+			resolvedIssueId = pageUuid;
+		} else if (resolvedIssueId !== pageUuid) {
+			throw new Error(
+				`Linear issue UUID changed across comment pages (expected '${resolvedIssueId}', got '${pageUuid}')`
+			);
+		}
+
 		const conn = issue.comments;
-		if (!conn || typeof conn !== 'object' || !Array.isArray(conn.nodes)) {
+		if (!conn || typeof conn !== 'object' || Array.isArray(conn) || !Array.isArray(conn.nodes)) {
 			throw new Error('Linear GraphQL `issue.comments.nodes` must be an array');
 		}
 		for (const c of conn.nodes) {
-			if (!c || typeof c !== 'object' || typeof c.body !== 'string') {
+			if (!c || typeof c !== 'object' || Array.isArray(c) || typeof c.body !== 'string') {
 				throw new Error('malformed comment record in Linear GraphQL comments response');
 			}
 			if (c.body.includes(marker)) {
@@ -608,14 +737,15 @@ async function handleTrackerCommentPrLink(params) {
 				};
 			}
 		}
-		const hasNext = Boolean(conn.pageInfo?.hasNextPage);
-		const endCursor = typeof conn.pageInfo?.endCursor === 'string' ? conn.pageInfo.endCursor : null;
-		if (!hasNext) {
+
+		const { hasNextPage, endCursor } = validatePageInfo(conn.pageInfo, 'Linear comments');
+		if (!hasNextPage) {
 			break;
 		}
-		if (!endCursor) {
-			throw new Error('Linear comments returned hasNextPage=true without endCursor');
+		if (seenAfterCursors.has(endCursor)) {
+			throw new Error(`Linear comments pagination repeated endCursor '${endCursor}'`);
 		}
+		seenAfterCursors.add(endCursor);
 		if (p === MAX_PAGES_PER_POLL - 1) {
 			throw new Error('Linear issue has too many comment pages to verify PR link safely');
 		}
