@@ -1429,7 +1429,7 @@ fn build_queued_requirement_from_request(
     store: &factory_store::FactoryStore,
     req: CreateRequirementRequest,
     now_ms: i64,
-) -> ApiResult<Requirement> {
+) -> ApiResult<(Requirement, bool)> {
     let title = req.title.trim().to_string();
     if title.is_empty() || title.len() > 300 {
         return Err(ApiError::BadRequest(
@@ -1493,28 +1493,32 @@ fn build_queued_requirement_from_request(
         .map(|s| s.workflow_family)
         .unwrap_or_else(|| "feature-sdlc".to_string());
 
-    let work_kind = req
+    let explicit_or_inferred = req
         .work_kind
-        .or_else(|| RequirementWorkKind::infer_from_labels(&labels))
-        .unwrap_or_default();
+        .or_else(|| RequirementWorkKind::infer_from_labels(&labels));
+    let has_work_kind = explicit_or_inferred.is_some();
+    let work_kind = explicit_or_inferred.unwrap_or_default();
 
-    Ok(Requirement {
-        id: req_id,
-        project_id: project.id,
-        slug: req_slug,
-        title,
-        description,
-        target_repo_ids,
-        workflow_family,
-        status: RequirementStatus::Queued,
-        external_ref,
-        work_kind,
-        priority: req.priority,
-        labels,
-        preferred_workflow_id,
-        external_metadata_json,
-        created_at_ms: now_ms,
-    })
+    Ok((
+        Requirement {
+            id: req_id,
+            project_id: project.id,
+            slug: req_slug,
+            title,
+            description,
+            target_repo_ids,
+            workflow_family,
+            status: RequirementStatus::Queued,
+            external_ref,
+            work_kind,
+            priority: req.priority,
+            labels,
+            preferred_workflow_id,
+            external_metadata_json,
+            created_at_ms: now_ms,
+        },
+        has_work_kind,
+    ))
 }
 
 async fn post_create_requirement(
@@ -1562,8 +1566,9 @@ async fn post_create_requirement(
             .store
             .lock()
             .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-        let candidate = build_queued_requirement_from_request(&store, req, now_ms)?;
-        store.enqueue_or_upsert_requirement_atomic(&candidate, false)?
+        let (candidate, has_work_kind) =
+            build_queued_requirement_from_request(&store, req, now_ms)?;
+        store.enqueue_or_upsert_requirement_with_kind_atomic(&candidate, has_work_kind, false)?
     };
     state.broadcast(DaemonSseEvent::StateUpdated {
         reason: if deduped {
@@ -1650,9 +1655,13 @@ async fn post_import_requirements(
         for item in req.items {
             candidates.push(build_queued_requirement_from_request(&store, item, now_ms)?);
         }
-        for candidate in candidates {
+        for (candidate, has_work_kind) in candidates {
             let (requirement, deduped, was_updated) = store
-                .enqueue_or_upsert_requirement_atomic(&candidate, req.force_update_non_queued)?;
+                .enqueue_or_upsert_requirement_with_kind_atomic(
+                    &candidate,
+                    has_work_kind,
+                    req.force_update_non_queued,
+                )?;
             if !deduped {
                 created += 1;
             } else if was_updated {
@@ -1894,7 +1903,7 @@ async fn post_sync_tracker_requirements(
                     Some(((er.source_plugin.clone(), er.external_id.clone()), r))
                 })
                 .collect();
-            for cand in candidates {
+            for (cand, has_work_kind) in candidates {
                 let key_opt = cand
                     .external_ref
                     .as_ref()
@@ -1902,7 +1911,12 @@ async fn post_sync_tracker_requirements(
                 if let Some(key) = key_opt {
                     if let Some(ex) = by_ext.get(&key) {
                         let (merged, changed) =
-                            factory_store::merge_requirement_for_upsert(ex, &cand, false);
+                            factory_store::merge_requirement_for_upsert_with_kind(
+                                ex,
+                                &cand,
+                                has_work_kind,
+                                false,
+                            );
                         if changed {
                             updated += 1;
                             by_ext.insert(key, merged.clone());
@@ -1922,9 +1936,13 @@ async fn post_sync_tracker_requirements(
                 }
             }
         } else {
-            for candidate in candidates {
-                let (requirement, deduped, was_updated) =
-                    store.enqueue_or_upsert_requirement_atomic(&candidate, false)?;
+            for (candidate, has_work_kind) in candidates {
+                let (requirement, deduped, was_updated) = store
+                    .enqueue_or_upsert_requirement_with_kind_atomic(
+                        &candidate,
+                        has_work_kind,
+                        false,
+                    )?;
                 if !deduped {
                     created += 1;
                 } else if was_updated {
@@ -2350,7 +2368,8 @@ async fn post_promote_feedback(
             }),
             external_metadata_json: None,
         };
-        let candidate = build_queued_requirement_from_request(&store, create_req, now_ms)?;
+        let (candidate, _has_work_kind) =
+            build_queued_requirement_from_request(&store, create_req, now_ms)?;
         store.promote_feedback_to_requirement_atomic(&feedback_id, &candidate)?
     };
     state.broadcast(DaemonSseEvent::StateUpdated {

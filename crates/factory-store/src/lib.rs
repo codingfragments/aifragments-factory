@@ -1777,6 +1777,17 @@ impl FactoryStore {
         incoming: &Requirement,
         force_update_non_queued: bool,
     ) -> StoreResult<(Requirement, bool, bool)> {
+        self.enqueue_or_upsert_requirement_with_kind_atomic(incoming, true, force_update_non_queued)
+    }
+
+    /// Same as `enqueue_or_upsert_requirement_atomic`, but preserves `existing.work_kind` when
+    /// `incoming_work_kind_present == false` (e.g. external tracker resync with no type labels).
+    pub fn enqueue_or_upsert_requirement_with_kind_atomic(
+        &self,
+        incoming: &Requirement,
+        incoming_work_kind_present: bool,
+        force_update_non_queued: bool,
+    ) -> StoreResult<(Requirement, bool, bool)> {
         self.with_write_tx(|tx| {
             if let Some(ref er) = incoming.external_ref {
                 let existing_id: Option<String> = tx
@@ -1794,8 +1805,12 @@ impl FactoryStore {
                                 entity: "requirement",
                                 id: eid.clone(),
                             })?;
-                    let (merged, changed) =
-                        merge_requirement_for_upsert(&existing, incoming, force_update_non_queued);
+                    let (merged, changed) = merge_requirement_for_upsert_with_kind(
+                        &existing,
+                        incoming,
+                        incoming_work_kind_present,
+                        force_update_non_queued,
+                    );
                     if changed {
                         self.upsert_requirement(&merged)?;
                     }
@@ -4676,6 +4691,17 @@ pub fn merge_requirement_for_upsert(
     incoming: &Requirement,
     force_update_non_queued: bool,
 ) -> (Requirement, bool) {
+    merge_requirement_for_upsert_with_kind(existing, incoming, true, force_update_non_queued)
+}
+
+/// Shared merge rule preserving `existing.work_kind` when `incoming_work_kind_present == false`
+/// (e.g. a tracker resync carrying no recognized classification labels).
+pub fn merge_requirement_for_upsert_with_kind(
+    existing: &Requirement,
+    incoming: &Requirement,
+    incoming_work_kind_present: bool,
+    force_update_non_queued: bool,
+) -> (Requirement, bool) {
     if existing.status != RequirementStatus::Queued && !force_update_non_queued {
         return (existing.clone(), false);
     }
@@ -4693,7 +4719,7 @@ pub fn merge_requirement_for_upsert(
         merged.target_repo_ids = incoming.target_repo_ids.clone();
         changed = true;
     }
-    if merged.work_kind != incoming.work_kind {
+    if incoming_work_kind_present && merged.work_kind != incoming.work_kind {
         merged.work_kind = incoming.work_kind;
         changed = true;
     }
@@ -5899,12 +5925,30 @@ mod tests {
         // External upsert with updated work_kind updates cleanly
         let incoming = Requirement {
             work_kind: RequirementWorkKind::Bug,
-            ..req
+            ..req.clone()
         };
         let (merged, deduped2, updated2) = store
-            .enqueue_or_upsert_requirement_atomic(&incoming, false)
+            .enqueue_or_upsert_requirement_with_kind_atomic(&incoming, true, false)
             .unwrap();
         assert!(deduped2 && updated2);
         assert_eq!(merged.work_kind, RequirementWorkKind::Bug);
+
+        // Pass 1 P1 #6: Unlabeled tracker resync (`incoming_work_kind_present = false`, defaulted to Story)
+        // MUST preserve the existing/patched `Bug` classification in BOTH live upsert & dry-run merge!
+        let unlabeled_resync = Requirement {
+            work_kind: RequirementWorkKind::Story,
+            labels: vec!["backend".into()],
+            ..req
+        };
+        let (dry_merged, dry_changed) =
+            merge_requirement_for_upsert_with_kind(&merged, &unlabeled_resync, false, false);
+        assert!(dry_changed); // labels changed, work_kind preserved!
+        assert_eq!(dry_merged.work_kind, RequirementWorkKind::Bug);
+
+        let (live_merged, deduped3, updated3) = store
+            .enqueue_or_upsert_requirement_with_kind_atomic(&unlabeled_resync, false, false)
+            .unwrap();
+        assert!(deduped3 && updated3);
+        assert_eq!(live_merged.work_kind, RequirementWorkKind::Bug);
     }
 }

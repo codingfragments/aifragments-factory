@@ -164,7 +164,6 @@ export function recommendWorkflowIdForWorkKind(
 	projectDefaultWorkflowId?: string | null
 ): string {
 	const availableIds = new Set(availableWorkflows.map((w) => w.id));
-	// For Story, prefer the project's configured default workflow when it's a v2 playbook in the catalog
 	if (workKind === 'story' && projectDefaultWorkflowId && availableIds.has(projectDefaultWorkflowId)) {
 		return projectDefaultWorkflowId;
 	}
@@ -176,6 +175,103 @@ export function recommendWorkflowIdForWorkKind(
 		return projectDefaultWorkflowId;
 	}
 	return availableWorkflows[0]?.id ?? 'feature-sdlc-v2';
+}
+
+export interface WorkflowSelectionInput {
+	explicitOverrideId: string | null;
+	workKind: RequirementWorkKind;
+	storedPreferredId?: string | null;
+	projectDefaultId?: string | null;
+	availableWorkflows: readonly WorkflowSpecV2[];
+	catalogReady: boolean;
+	allowLegacyV1?: boolean;
+}
+
+export interface ResolvedWorkflowSelection {
+	effectiveId: string;
+	recommendedId: string | null;
+	recommendedSpec: WorkflowSpecV2 | null;
+	effectiveSpec: WorkflowSpecV2 | null;
+	unresolvedPreferredId: string | null;
+	groupedWithoutRecommended: WorkflowGroupSection[];
+	usingStoredPreferredWithoutOverride: boolean;
+}
+
+/**
+ * Pure, reactive workflow selection resolver (Pass 1 P1 #3 & #4):
+ * - Derives effective selection from nullable explicit user override + live catalog recommendation.
+ * - Preserves an unavailable stored `preferred_workflow_id` (`unresolvedPreferredId`) instead of
+ *   silently substituting another workflow when starting a queued requirement.
+ * - Removes `recommendedId` from `Core`/`Methodology`/`Custom` optgroups so `<select>` never
+ *   renders duplicate `<option value>` elements.
+ */
+export function resolveWorkflowSelection(input: WorkflowSelectionInput): ResolvedWorkflowSelection {
+	const byId = new Map(input.availableWorkflows.map((w) => [w.id, w]));
+	const storedPref = input.storedPreferredId?.trim() || null;
+
+	let unresolvedPreferredId: string | null = null;
+	let recommendedId: string | null = null;
+
+	if (storedPref) {
+		if (byId.has(storedPref)) {
+			recommendedId = storedPref;
+		} else if (input.catalogReady) {
+			unresolvedPreferredId = storedPref;
+			recommendedId = recommendWorkflowIdForWorkKind(
+				input.workKind,
+				input.availableWorkflows,
+				input.projectDefaultId
+			);
+		} else {
+			// Still loading catalog — keep stored preference pending without flashing a substitute
+			recommendedId = null;
+		}
+	} else if (input.availableWorkflows.length > 0) {
+		recommendedId = recommendWorkflowIdForWorkKind(
+			input.workKind,
+			input.availableWorkflows,
+			input.projectDefaultId
+		);
+	}
+
+	const recommendedSpec = recommendedId ? (byId.get(recommendedId) ?? null) : null;
+
+	let effectiveId: string;
+	let usingStoredPreferredWithoutOverride = false;
+	if (input.explicitOverrideId) {
+		effectiveId = input.explicitOverrideId;
+	} else if (unresolvedPreferredId) {
+		// Require explicit user replacement when stored preference vanished from catalog
+		effectiveId = '';
+	} else if (storedPref && byId.has(storedPref)) {
+		effectiveId = storedPref;
+		usingStoredPreferredWithoutOverride = true;
+	} else if (storedPref && !input.catalogReady) {
+		effectiveId = storedPref;
+		usingStoredPreferredWithoutOverride = true;
+	} else {
+		effectiveId = recommendedId ?? (input.allowLegacyV1 ? 'default-sdlc-v1' : '');
+	}
+
+	const effectiveSpec = effectiveId ? (byId.get(effectiveId) ?? null) : null;
+
+	// Deduplicate recommendedId from the remaining optgroups so every `<option value>` is unique
+	const groupedWithoutRecommended = groupWorkflowsForCatalog(input.availableWorkflows)
+		.map((sec) => ({
+			...sec,
+			workflows: sec.workflows.filter((w) => w.id !== recommendedId)
+		}))
+		.filter((sec) => sec.workflows.length > 0);
+
+	return {
+		effectiveId,
+		recommendedId,
+		recommendedSpec,
+		effectiveSpec,
+		unresolvedPreferredId,
+		groupedWithoutRecommended,
+		usingStoredPreferredWithoutOverride
+	};
 }
 
 export function formatStageKindPlain(kind: StageKind): string {
@@ -223,7 +319,7 @@ export function formatTerminalTarget(target: string): string {
 	}
 }
 
-export type WorkflowDagEdgeKind = 'primary' | 'backtrack' | 'recovery' | 'replan';
+export type WorkflowDagEdgeKind = 'primary' | 'skip' | 'backtrack' | 'recovery' | 'replan';
 
 export interface WorkflowDagNode {
 	key: string;
@@ -268,6 +364,8 @@ export interface WorkflowDagEdge {
 	triggers: string[];
 	label: string;
 	path: string;
+	/** Sampled polyline points along `path` for deterministic collision testing. */
+	waypoints: Array<{ x: number; y: number }>;
 	labelX: number;
 	labelY: number;
 }
@@ -287,17 +385,16 @@ const OUTER_W = 154;
 const OUTER_H = 66;
 const INNER_W = 148;
 const INNER_H = 64;
-const OUTER_GAP = 36;
-const INNER_GAP = 28;
+const OUTER_GAP = 42;
+const INNER_GAP = 36;
 const LOOP_PAD_X = 24;
 const LOOP_HEADER_H = 48;
-const LOOP_PAD_TOP = 18;
-const LOOP_PAD_BOTTOM = 24;
-const RECOVERY_GAP_Y = 58;
-const TERMINAL_W = 92;
-const TERMINAL_H = 44;
+const LOOP_PAD_BOTTOM = 28;
+const TERMINAL_W = 96;
+const TERMINAL_H = 46;
 
 const PRIMARY_TRIGGER_PRIORITY = ['pass', 'approve', 'approved_and_green', 'start', 'all_merged'];
+const SUCCESS_TERMINALS = new Set(['$change_done', '$completed']);
 
 function transitionEntries(stage: WorkflowStageSpecV2): Array<[string, string]> {
 	return Object.entries(stage.transitions ?? {}).filter(
@@ -305,6 +402,12 @@ function transitionEntries(stage: WorkflowStageSpecV2): Array<[string, string]> 
 	);
 }
 
+/**
+ * Pass 1 P1 #1: Resolve the highest-priority forward trigger BEFORE filtering destinations.
+ * If that primary trigger terminates the successful path (`$change_done` / `$completed`), stop
+ * happy-path traversal instead of falling back to secondary recovery branches like
+ * `conflict: conflict_resolve`!
+ */
 function pickPrimaryNext(
 	stage: WorkflowStageSpecV2,
 	validIds: Set<string>,
@@ -312,8 +415,11 @@ function pickPrimaryNext(
 ): string | null {
 	const entries = transitionEntries(stage);
 	for (const pref of PRIMARY_TRIGGER_PRIORITY) {
-		const found = entries.find(([k, tgt]) => k === pref && validIds.has(tgt) && !visited.has(tgt));
-		if (found) return found[1];
+		const found = entries.find(([k]) => k === pref);
+		if (!found) continue;
+		const tgt = found[1];
+		if (SUCCESS_TERMINALS.has(tgt)) return null;
+		if (validIds.has(tgt) && !visited.has(tgt)) return tgt;
 	}
 	const fallback = entries.find(
 		([, tgt]) => !tgt.startsWith('$') && validIds.has(tgt) && !visited.has(tgt)
@@ -340,7 +446,6 @@ function partitionSpineAndRecovery(stages: readonly WorkflowStageSpecV2[]): {
 	}
 
 	const remaining = stages.filter((s) => !visited.has(s.id));
-	// Order recovery nodes along their own primary forward chain when present
 	const remVisited = new Set<string>();
 	const remIds = new Set(remaining.map((s) => s.id));
 	const recovery: WorkflowStageSpecV2[] = [];
@@ -376,52 +481,157 @@ function collapseEdgesByEndpoints(
 	return Array.from(map.values());
 }
 
+function sampleCubicBezier(
+	p0: { x: number; y: number },
+	p1: { x: number; y: number },
+	p2: { x: number; y: number },
+	p3: { x: number; y: number },
+	steps = 16
+): Array<{ x: number; y: number }> {
+	const pts: Array<{ x: number; y: number }> = [];
+	for (let i = 0; i <= steps; i++) {
+		const t = i / steps;
+		const mt = 1 - t;
+		pts.push({
+			x: mt ** 3 * p0.x + 3 * mt ** 2 * t * p1.x + 3 * mt * t ** 2 * p2.x + t ** 3 * p3.x,
+			y: mt ** 3 * p0.y + 3 * mt ** 2 * t * p1.y + 3 * mt * t ** 2 * p2.y + t ** 3 * p3.y
+		});
+	}
+	return pts;
+}
+
+/**
+ * Determine structurally whether a flat (no `change_loop`) workflow delivers a PR or is read-only
+ * (Pass 1 P2 #10 — mirrors engine structural detection in `workflow_v2.rs`, never hardcoding IDs).
+ */
+export function isFlatDeliveryWorkflow(workflow: WorkflowSpecV2): boolean {
+	return workflow.stages.some(
+		(s) => s.kind === 'wait' || s.id === 'push_pr' || s.id === 'merge'
+	);
+}
+
 /**
  * Pure deterministic compound SVG DAG layout engine for any Workflow v2 spec (`#44`).
- * - Outer stages flow left-to-right on a clean primary spine.
- * - `change_loop` stages expand into a layered multi-card compound container ("Change (1 PR)")
- *   with Happy Path on the top row and Recovery (`conflict_resolve -> merge_verify`) tucked below.
- * - Backtrack loops route neatly underneath with staggered vertical clearance and collapsed labels.
+ * - Terminal-aware happy-path partitioning keeps recovery chains (`conflict_resolve -> merge_verify`)
+ *   in the muted lower sub-lane across all workflows.
+ * - Non-adjacent forward transitions (e.g. `bugfix-fast-v2` `pr_review_wait -> Done` skipping `merge`)
+ *   route through an elevated overhead clearance lane so zero edges cross unrelated nodes.
+ * - Compound `change_loop` containers expand cleanly to fit the wider of happy/recovery rows and
+ *   all stacked backtrack routing tiers.
  */
 export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayout {
 	const nodes: WorkflowDagNode[] = [];
 	const containers: WorkflowDagContainer[] = [];
 	const edges: WorkflowDagEdge[] = [];
 
-	const hasAnyLoop = workflow.stages.some((s) => s.kind === 'change_loop');
-	const hasAnyReplan = workflow.stages.some(
-		(s) =>
-			s.kind === 'change_loop' &&
-			(Boolean(s.transitions?.plan_invalidated) ||
-				s.stages.some((c) => Object.values(c.transitions ?? {}).includes('$replan')))
-	);
+	const outerOrder = workflow.stages;
+	const outerIdxMap = new Map(outerOrder.map((s, i) => [s.id, i]));
+	const doneOuterIdx = outerOrder.length;
+	const hasAnyLoop = outerOrder.some((s) => s.kind === 'change_loop');
 
-	const topMargin = hasAnyReplan ? 58 : 28;
-	const happyRowY = hasAnyLoop ? topMargin + LOOP_HEADER_H + LOOP_PAD_TOP : topMargin + 12;
+	// Pre-count outer overhead edges (replan + non-adjacent skip edges) to guarantee clean top margin!
+	const preOuterReplanPairs = new Set<string>();
+	const preOuterSkipPairs = new Set<string>();
+	for (const stage of outerOrder) {
+		const fromIdx = outerIdxMap.get(stage.id) ?? 0;
+		for (const [trigger, target] of transitionEntries(stage)) {
+			if (target === '$completed') {
+				if (doneOuterIdx > fromIdx + 1) preOuterSkipPairs.add(`${stage.id}->$completed`);
+				continue;
+			}
+			if (target.startsWith('$')) continue;
+			const toIdx = outerIdxMap.get(target);
+			if (toIdx === undefined) continue;
+			if (stage.kind === 'change_loop' && trigger === 'plan_invalidated') {
+				preOuterReplanPairs.add(`${stage.id}->${target}`);
+			} else if (toIdx > fromIdx + 1) {
+				preOuterSkipPairs.add(`${stage.id}->${target}`);
+			}
+		}
+	}
+
+	// Pre-compute per-loop partition & routing tier counts BEFORE placing ANY coordinates (Pass 1 P1 #5)!
+	const loopPreMetrics = new Map<
+		string,
+		{
+			happy: WorkflowStageSpecV2[];
+			recovery: WorkflowStageSpecV2[];
+			innerSkipCount: number;
+			innerBacktrackCount: number;
+			recBacktrackCount: number;
+		}
+	>();
+	let maxInnerSkipCount = 0;
+	for (const stage of outerOrder) {
+		if (stage.kind !== 'change_loop') continue;
+		const { happy, recovery } = partitionSpineAndRecovery(stage.stages);
+		const happyIdx = new Map(happy.map((s, i) => [s.id, i]));
+		const recIdx = new Map(recovery.map((s, i) => [s.id, i]));
+		const skipSet = new Set<string>();
+		const backSet = new Set<string>();
+		const recBackSet = new Set<string>();
+		for (const child of stage.stages) {
+			const hFrom = happyIdx.get(child.id);
+			const rFrom = recIdx.get(child.id);
+			for (const [, target] of transitionEntries(child)) {
+				if (target.startsWith('$')) continue;
+				const hTo = happyIdx.get(target);
+				const rTo = recIdx.get(target);
+				if (hFrom !== undefined && hTo !== undefined) {
+					if (hTo > hFrom + 1) skipSet.add(`${child.id}->${target}`);
+					else if (hTo <= hFrom) backSet.add(`${child.id}->${target}`);
+				} else if (rFrom !== undefined && rTo !== undefined && rTo <= rFrom) {
+					recBackSet.add(`${child.id}->${target}`);
+				}
+			}
+		}
+		maxInnerSkipCount = Math.max(maxInnerSkipCount, skipSet.size);
+		loopPreMetrics.set(stage.id, {
+			happy,
+			recovery,
+			innerSkipCount: skipSet.size,
+			innerBacktrackCount: backSet.size,
+			recBacktrackCount: recBackSet.size
+		});
+	}
+
+	const outerOverheadArcs = preOuterReplanPairs.size + preOuterSkipPairs.size;
+	const topMargin = 32 + outerOverheadArcs * 24;
+	const loopTopPad = 24 + maxInnerSkipCount * 22;
+	const happyRowY = hasAnyLoop ? topMargin + LOOP_HEADER_H + loopTopPad : topMargin + 16;
 	const outerNodeY = happyRowY + Math.round((INNER_H - OUTER_H) / 2);
 
 	let cursorX = 24;
 	const nodeByKey = new Map<string, WorkflowDagNode>();
 	const outerAnchorByStageId = new Map<
 		string,
-		{ x: number; y: number; width: number; height: number; key: string }
+		{ x: number; y: number; width: number; height: number; key: string; idx: number }
 	>();
-
-	// 1. Place outer stages & compound change_loop containers left-to-right
-	const outerOrder = workflow.stages;
-	const outerIdxMap = new Map(outerOrder.map((s, i) => [s.id, i]));
 	let maxBottomY = outerNodeY + OUTER_H;
 
+	// 1. Place outer stages & dynamically-sized compound change_loop containers
 	for (const stage of outerOrder) {
+		const idx = outerIdxMap.get(stage.id) ?? 0;
 		if (stage.kind === 'change_loop') {
-			const { happy, recovery } = partitionSpineAndRecovery(stage.stages);
+			const metrics = loopPreMetrics.get(stage.id)!;
+			const { happy, recovery, innerBacktrackCount, recBacktrackCount } = metrics;
 			const happyCols = Math.max(happy.length, 1);
-			const innerRowWidth = happyCols * INNER_W + Math.max(0, happyCols - 1) * INNER_GAP;
-			const containerW = Math.max(innerRowWidth + LOOP_PAD_X * 2, 340);
+			const happyRowWidth = happyCols * INNER_W + Math.max(0, happyCols - 1) * INNER_GAP;
+			const recRowWidth =
+				recovery.length > 0
+					? recovery.length * INNER_W + Math.max(0, recovery.length - 1) * INNER_GAP
+					: 0;
+			// Pass 1 P1 #5: Expand container to fit the WIDER of happy and recovery rows!
+			const containerW = Math.max(happyRowWidth, recRowWidth, 292) + LOOP_PAD_X * 2;
 			const hasRec = recovery.length > 0;
-			const recY = happyRowY + INNER_H + RECOVERY_GAP_Y;
-			// Extra bottom room inside loop for tidy backtrack arcs under happy row
-			const containerInnerBottom = hasRec ? recY + INNER_H + LOOP_PAD_BOTTOM : happyRowY + INNER_H + 54;
+			// Pre-allocate full vertical clearance for all inner backtrack tiers!
+			const backtrackBandH = innerBacktrackCount > 0 ? 22 + innerBacktrackCount * 18 : 22;
+			const recSeparatorY = happyRowY + INNER_H + backtrackBandH + 14;
+			const recY = recSeparatorY + 22;
+			const recBottomClearance = recBacktrackCount > 0 ? 24 + recBacktrackCount * 16 : 0;
+			const containerInnerBottom = hasRec
+				? recY + INNER_H + recBottomClearance + LOOP_PAD_BOTTOM
+				: happyRowY + INNER_H + backtrackBandH + LOOP_PAD_BOTTOM;
 			const containerY = topMargin;
 			const containerH = containerInnerBottom - containerY;
 
@@ -449,14 +659,13 @@ export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayo
 				width: containerW,
 				height: containerH,
 				hasRecoveryLane: hasRec,
-				recoveryLaneY: hasRec ? recY - 16 : null,
+				recoveryLaneY: hasRec ? recSeparatorY : null,
 				stage
 			};
 			containers.push(container);
 
-			// Place happy-path inner nodes
-			happy.forEach((child, idx) => {
-				const nx = cursorX + LOOP_PAD_X + idx * (INNER_W + INNER_GAP);
+			happy.forEach((child, cIdx) => {
+				const nx = cursorX + LOOP_PAD_X + cIdx * (INNER_W + INNER_GAP);
 				const key = `inner:${stage.id}:${child.id}`;
 				const n: WorkflowDagNode = {
 					key,
@@ -480,15 +689,13 @@ export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayo
 				nodeByKey.set(key, n);
 			});
 
-			// Place recovery inner nodes cleanly centered under the right half (near PR wait/merge)
 			if (hasRec) {
-				const recWidth = recovery.length * INNER_W + Math.max(0, recovery.length - 1) * INNER_GAP;
 				const recStartX = Math.max(
 					cursorX + LOOP_PAD_X,
-					cursorX + containerW - LOOP_PAD_X - recWidth
+					cursorX + containerW - LOOP_PAD_X - recRowWidth
 				);
-				recovery.forEach((child, idx) => {
-					const nx = recStartX + idx * (INNER_W + INNER_GAP);
+				recovery.forEach((child, rIdx) => {
+					const nx = recStartX + rIdx * (INNER_W + INNER_GAP);
 					const key = `inner:${stage.id}:${child.id}`;
 					const n: WorkflowDagNode = {
 						key,
@@ -515,10 +722,11 @@ export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayo
 
 			outerAnchorByStageId.set(stage.id, {
 				x: container.x,
-				y: happyRowY,
+				y: container.y,
 				width: container.width,
-				height: INNER_H,
-				key: `loop:${stage.id}`
+				height: container.height,
+				key: `loop:${stage.id}`,
+				idx
 			});
 			maxBottomY = Math.max(maxBottomY, containerY + containerH + 14);
 			cursorX += containerW + OUTER_GAP;
@@ -549,13 +757,14 @@ export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayo
 				y: n.y,
 				width: n.width,
 				height: n.height,
-				key
+				key,
+				idx
 			});
 			cursorX += OUTER_W + OUTER_GAP;
 		}
 	}
 
-	// Add compact terminal "Done" node on the right
+	const flatDeliversPr = isFlatDeliveryWorkflow(workflow);
 	const doneKey = 'terminal:done';
 	const doneNode: WorkflowDagNode = {
 		key: doneKey,
@@ -563,7 +772,7 @@ export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayo
 		label: 'Done',
 		kind: 'terminal',
 		kindLabel: 'Completed',
-		costHint: hasAnyLoop ? 'All PRs merged' : workflow.id === 'research-spike-v2' ? '0 PRs · ADR saved' : 'PR merged',
+		costHint: hasAnyLoop ? 'All PRs merged' : flatDeliversPr ? 'PR merged' : '0 PRs · Read-only',
 		boardColumn: 'done',
 		persona: null,
 		scope: 'outer',
@@ -577,9 +786,9 @@ export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayo
 	};
 	nodes.push(doneNode);
 	nodeByKey.set(doneKey, doneNode);
-	cursorX += TERMINAL_W + 24;
+	cursorX += TERMINAL_W + 28;
 
-	// 2. Build outer edges (collapsed by endpoints)
+	// 2. Build outer edges (distinguishing adjacent primary vs non-adjacent skip vs backtrack vs replan)
 	const rawOuterEdges: Array<{
 		fromKey: string;
 		toKey: string;
@@ -589,21 +798,21 @@ export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayo
 	for (const stage of outerOrder) {
 		const fromAnchor = outerAnchorByStageId.get(stage.id);
 		if (!fromAnchor) continue;
-		const fromIdx = outerIdxMap.get(stage.id) ?? 0;
+		const fromIdx = fromAnchor.idx;
 		for (const [trigger, target] of transitionEntries(stage)) {
 			if (target === '$completed') {
 				rawOuterEdges.push({
 					fromKey: fromAnchor.key,
 					toKey: doneKey,
 					trigger,
-					kind: 'primary'
+					kind: doneOuterIdx > fromIdx + 1 ? 'skip' : 'primary'
 				});
 				continue;
 			}
 			if (target.startsWith('$')) continue;
 			const toAnchor = outerAnchorByStageId.get(target);
 			if (!toAnchor) continue;
-			const toIdx = outerIdxMap.get(target) ?? 0;
+			const toIdx = toAnchor.idx;
 			if (stage.kind === 'change_loop' && trigger === 'plan_invalidated') {
 				rawOuterEdges.push({
 					fromKey: fromAnchor.key,
@@ -618,6 +827,13 @@ export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayo
 					trigger,
 					kind: 'backtrack'
 				});
+			} else if (toIdx > fromIdx + 1) {
+				rawOuterEdges.push({
+					fromKey: fromAnchor.key,
+					toKey: toAnchor.key,
+					trigger,
+					kind: 'skip'
+				});
 			} else {
 				rawOuterEdges.push({
 					fromKey: fromAnchor.key,
@@ -629,16 +845,15 @@ export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayo
 		}
 	}
 
+	let outerOverheadTier = 0;
 	let outerBacktrackTier = 0;
 	for (const edge of collapseEdgesByEndpoints(rawOuterEdges)) {
-		const fromBox =
-			edge.fromKey.startsWith('loop:')
-				? containers.find((c) => `loop:${c.loopStageId}` === edge.fromKey)
-				: nodeByKey.get(edge.fromKey);
-		const toBox =
-			edge.toKey.startsWith('loop:')
-				? containers.find((c) => `loop:${c.loopStageId}` === edge.toKey)
-				: nodeByKey.get(edge.toKey);
+		const fromBox = edge.fromKey.startsWith('loop:')
+			? containers.find((c) => `loop:${c.loopStageId}` === edge.fromKey)
+			: nodeByKey.get(edge.fromKey);
+		const toBox = edge.toKey.startsWith('loop:')
+			? containers.find((c) => `loop:${c.loopStageId}` === edge.toKey)
+			: nodeByKey.get(edge.toKey);
 		if (!fromBox || !toBox) continue;
 
 		const fromAnchorY =
@@ -646,22 +861,32 @@ export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayo
 		const toAnchorY =
 			'loopStageId' in toBox ? happyRowY + INNER_H / 2 : toBox.y + toBox.height / 2;
 
-		if (edge.kind === 'replan') {
-			const sx = fromBox.x + Math.min(fromBox.width * 0.25, 160);
+		if (edge.kind === 'replan' || edge.kind === 'skip') {
+			// Pass 1 P1 #2: Route non-adjacent forward skips & replan arcs cleanly ABOVE all intervening nodes!
+			outerOverheadTier += 1;
+			const sx =
+				edge.kind === 'replan'
+					? fromBox.x + Math.min(fromBox.width * 0.25, 160)
+					: fromBox.x + fromBox.width * 0.65;
 			const sy = fromBox.y;
-			const tx = toBox.x + toBox.width / 2;
+			const tx = toBox.x + toBox.width * 0.5;
 			const ty = toBox.y;
-			const archY = Math.max(16, Math.min(sy, ty) - 34);
+			const archY = Math.max(16, Math.min(sy, ty) - 18 - (outerOverheadTier - 1) * 22);
+			const p0 = { x: sx, y: sy };
+			const p1 = { x: sx, y: archY };
+			const p2 = { x: tx, y: archY };
+			const p3 = { x: tx, y: ty };
 			edges.push({
-				id: `outer:${edge.fromKey}:${edge.toKey}:replan`,
+				id: `outer:${edge.fromKey}:${edge.toKey}:${edge.kind}`,
 				fromKey: edge.fromKey,
 				toKey: edge.toKey,
-				kind: 'replan',
+				kind: edge.kind,
 				triggers: edge.triggers,
 				label: edge.triggers.join(' · '),
 				path: `M ${sx} ${sy} C ${sx} ${archY}, ${tx} ${archY}, ${tx} ${ty}`,
+				waypoints: sampleCubicBezier(p0, p1, p2, p3),
 				labelX: (sx + tx) / 2,
-				labelY: archY + 2
+				labelY: archY - 3
 			});
 		} else if (edge.kind === 'backtrack') {
 			outerBacktrackTier += 1;
@@ -669,8 +894,12 @@ export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayo
 			const sy = fromBox.y + fromBox.height;
 			const tx = toBox.x + toBox.width * 0.6;
 			const ty = toBox.y + toBox.height;
-			const dipY = Math.max(sy, ty) + 22 + (outerBacktrackTier - 1) * 18;
-			maxBottomY = Math.max(maxBottomY, dipY + 18);
+			const dipY = Math.max(sy, ty) + 22 + (outerBacktrackTier - 1) * 20;
+			maxBottomY = Math.max(maxBottomY, dipY + 20);
+			const p0 = { x: sx, y: sy };
+			const p1 = { x: sx, y: dipY };
+			const p2 = { x: tx, y: dipY };
+			const p3 = { x: tx, y: ty };
 			edges.push({
 				id: `outer:${edge.fromKey}:${edge.toKey}:backtrack`,
 				fromKey: edge.fromKey,
@@ -679,8 +908,9 @@ export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayo
 				triggers: edge.triggers,
 				label: edge.triggers.join(' · '),
 				path: `M ${sx} ${sy} C ${sx} ${dipY}, ${tx} ${dipY}, ${tx} ${ty}`,
+				waypoints: sampleCubicBezier(p0, p1, p2, p3),
 				labelX: (sx + tx) / 2,
-				labelY: dipY - 3
+				labelY: dipY + 4
 			});
 		} else {
 			const sx = fromBox.x + fromBox.width;
@@ -688,6 +918,11 @@ export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayo
 			const tx = toBox.x;
 			const ty = toAnchorY;
 			const midX = (sx + tx) / 2;
+			const labelClearY = Math.min(fromBox.y, toBox.y) - 10;
+			const p0 = { x: sx, y: sy };
+			const p1 = { x: midX, y: sy };
+			const p2 = { x: midX, y: ty };
+			const p3 = { x: tx, y: ty };
 			edges.push({
 				id: `outer:${edge.fromKey}:${edge.toKey}:primary`,
 				fromKey: edge.fromKey,
@@ -696,8 +931,9 @@ export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayo
 				triggers: edge.triggers,
 				label: edge.triggers.join(' · '),
 				path: `M ${sx} ${sy} C ${midX} ${sy}, ${midX} ${ty}, ${tx} ${ty}`,
+				waypoints: sampleCubicBezier(p0, p1, p2, p3),
 				labelX: midX,
-				labelY: Math.min(sy, ty) - 8
+				labelY: labelClearY
 			});
 		}
 	}
@@ -705,6 +941,9 @@ export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayo
 	// 3. Build inner edges for every `change_loop` container
 	for (const container of containers) {
 		const loopStage = container.stage;
+		const metrics = loopPreMetrics.get(loopStage.id)!;
+		const happyIdx = new Map(metrics.happy.map((s, i) => [s.id, i]));
+		const recIdx = new Map(metrics.recovery.map((s, i) => [s.id, i]));
 		const innerNodes = nodes.filter((n) => n.parentLoopId === loopStage.id);
 		const innerByStageId = new Map(innerNodes.map((n) => [n.stageId, n]));
 		const rawInner: Array<{
@@ -728,25 +967,38 @@ export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayo
 						trigger,
 						kind: 'recovery'
 					});
-				} else if (toNode.x <= fromNode.x) {
-					rawInner.push({
-						fromKey: fromNode.key,
-						toKey: toNode.key,
-						trigger,
-						kind: 'backtrack'
-					});
 				} else {
-					rawInner.push({
-						fromKey: fromNode.key,
-						toKey: toNode.key,
-						trigger,
-						kind: 'primary'
-					});
+					const fIdx = happyIdx.get(child.id) ?? 0;
+					const tIdx = happyIdx.get(target) ?? 0;
+					if (tIdx <= fIdx) {
+						rawInner.push({
+							fromKey: fromNode.key,
+							toKey: toNode.key,
+							trigger,
+							kind: 'backtrack'
+						});
+					} else if (tIdx > fIdx + 1) {
+						rawInner.push({
+							fromKey: fromNode.key,
+							toKey: toNode.key,
+							trigger,
+							kind: 'skip'
+						});
+					} else {
+						rawInner.push({
+							fromKey: fromNode.key,
+							toKey: toNode.key,
+							trigger,
+							kind: 'primary'
+						});
+					}
 				}
 			}
 		}
 
+		let innerSkipTier = 0;
 		let innerBacktrackTier = 0;
+		let recBacktrackTier = 0;
 		for (const edge of collapseEdgesByEndpoints(rawInner)) {
 			const fromNode = nodeByKey.get(edge.fromKey);
 			const toNode = nodeByKey.get(edge.toKey);
@@ -757,7 +1009,6 @@ export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayo
 				const sy = fromNode.y + fromNode.height / 2;
 				const tx = toNode.x;
 				const ty = toNode.y + toNode.height / 2;
-				const midX = (sx + tx) / 2;
 				edges.push({
 					id: `inner:${loopStage.id}:${edge.fromKey}:${edge.toKey}:primary`,
 					fromKey: edge.fromKey,
@@ -766,8 +1017,35 @@ export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayo
 					triggers: edge.triggers,
 					label: edge.triggers.join(' · '),
 					path: `M ${sx} ${sy} L ${tx} ${ty}`,
-					labelX: midX,
-					labelY: sy - 8
+					waypoints: [
+						{ x: sx, y: sy },
+						{ x: tx, y: ty }
+					],
+					labelX: (sx + tx) / 2,
+					labelY: fromNode.y - 10
+				});
+			} else if (edge.kind === 'skip') {
+				innerSkipTier += 1;
+				const sx = fromNode.x + fromNode.width * 0.65;
+				const sy = fromNode.y;
+				const tx = toNode.x + toNode.width * 0.35;
+				const ty = toNode.y;
+				const archY = fromNode.y - 14 - (innerSkipTier - 1) * 18;
+				const p0 = { x: sx, y: sy };
+				const p1 = { x: sx, y: archY };
+				const p2 = { x: tx, y: archY };
+				const p3 = { x: tx, y: ty };
+				edges.push({
+					id: `inner:${loopStage.id}:${edge.fromKey}:${edge.toKey}:skip`,
+					fromKey: edge.fromKey,
+					toKey: edge.toKey,
+					kind: 'skip',
+					triggers: edge.triggers,
+					label: edge.triggers.join(' · '),
+					path: `M ${sx} ${sy} C ${sx} ${archY}, ${tx} ${archY}, ${tx} ${ty}`,
+					waypoints: sampleCubicBezier(p0, p1, p2, p3),
+					labelX: (sx + tx) / 2,
+					labelY: archY - 3
 				});
 			} else if (edge.kind === 'backtrack') {
 				innerBacktrackTier += 1;
@@ -775,7 +1053,11 @@ export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayo
 				const sy = fromNode.y + fromNode.height;
 				const tx = toNode.x + toNode.width * 0.55;
 				const ty = toNode.y + toNode.height;
-				const dipY = fromNode.y + fromNode.height + 16 + (innerBacktrackTier - 1) * 14;
+				const dipY = fromNode.y + fromNode.height + 16 + (innerBacktrackTier - 1) * 18;
+				const p0 = { x: sx, y: sy };
+				const p1 = { x: sx, y: dipY };
+				const p2 = { x: tx, y: dipY };
+				const p3 = { x: tx, y: ty };
 				edges.push({
 					id: `inner:${loopStage.id}:${edge.fromKey}:${edge.toKey}:backtrack`,
 					fromKey: edge.fromKey,
@@ -784,13 +1066,16 @@ export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayo
 					triggers: edge.triggers,
 					label: edge.triggers.join(' · '),
 					path: `M ${sx} ${sy} C ${sx} ${dipY}, ${tx} ${dipY}, ${tx} ${ty}`,
+					waypoints: sampleCubicBezier(p0, p1, p2, p3),
 					labelX: (sx + tx) / 2,
-					labelY: dipY - 2
+					labelY: dipY + 4
 				});
 			} else {
-				// Recovery lane edges: happy -> recovery, recovery -> recovery, recovery -> happy
+				// Recovery lane edges
 				if (fromNode.lane === 'recovery' && toNode.lane === 'recovery') {
-					if (toNode.x > fromNode.x) {
+					const fR = recIdx.get(fromNode.stageId) ?? 0;
+					const tR = recIdx.get(toNode.stageId) ?? 0;
+					if (tR === fR + 1) {
 						const sx = fromNode.x + fromNode.width;
 						const sy = fromNode.y + fromNode.height / 2;
 						const tx = toNode.x;
@@ -803,15 +1088,46 @@ export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayo
 							triggers: edge.triggers,
 							label: edge.triggers.join(' · '),
 							path: `M ${sx} ${sy} L ${tx} ${ty}`,
+							waypoints: [
+								{ x: sx, y: sy },
+								{ x: tx, y: ty }
+							],
 							labelX: (sx + tx) / 2,
-							labelY: sy - 8
+							labelY: fromNode.y - 10
+						});
+					} else if (tR > fR + 1) {
+						const sx = fromNode.x + fromNode.width * 0.65;
+						const sy = fromNode.y;
+						const tx = toNode.x + toNode.width * 0.35;
+						const ty = toNode.y;
+						const archY = fromNode.y - 14;
+						const p0 = { x: sx, y: sy };
+						const p1 = { x: sx, y: archY };
+						const p2 = { x: tx, y: archY };
+						const p3 = { x: tx, y: ty };
+						edges.push({
+							id: `inner:${loopStage.id}:${edge.fromKey}:${edge.toKey}:rec-skip`,
+							fromKey: edge.fromKey,
+							toKey: edge.toKey,
+							kind: 'recovery',
+							triggers: edge.triggers,
+							label: edge.triggers.join(' · '),
+							path: `M ${sx} ${sy} C ${sx} ${archY}, ${tx} ${archY}, ${tx} ${ty}`,
+							waypoints: sampleCubicBezier(p0, p1, p2, p3),
+							labelX: (sx + tx) / 2,
+							labelY: archY - 3
 						});
 					} else {
+						recBacktrackTier += 1;
 						const sx = fromNode.x + fromNode.width * 0.35;
 						const sy = fromNode.y + fromNode.height;
 						const tx = toNode.x + toNode.width * 0.65;
 						const ty = toNode.y + toNode.height;
-						const dipY = sy + 16;
+						const dipY = sy + 16 + (recBacktrackTier - 1) * 16;
+						const p0 = { x: sx, y: sy };
+						const p1 = { x: sx, y: dipY };
+						const p2 = { x: tx, y: dipY };
+						const p3 = { x: tx, y: ty };
 						edges.push({
 							id: `inner:${loopStage.id}:${edge.fromKey}:${edge.toKey}:rec-back`,
 							fromKey: edge.fromKey,
@@ -820,8 +1136,9 @@ export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayo
 							triggers: edge.triggers,
 							label: edge.triggers.join(' · '),
 							path: `M ${sx} ${sy} C ${sx} ${dipY}, ${tx} ${dipY}, ${tx} ${ty}`,
+							waypoints: sampleCubicBezier(p0, p1, p2, p3),
 							labelX: (sx + tx) / 2,
-							labelY: dipY - 2
+							labelY: dipY + 4
 						});
 					}
 				} else if (fromNode.lane === 'happy' && toNode.lane === 'recovery') {
@@ -830,6 +1147,10 @@ export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayo
 					const tx = toNode.x + toNode.width * 0.5;
 					const ty = toNode.y;
 					const midY = (sy + ty) / 2;
+					const p0 = { x: sx, y: sy };
+					const p1 = { x: sx, y: midY };
+					const p2 = { x: tx, y: midY };
+					const p3 = { x: tx, y: ty };
 					edges.push({
 						id: `inner:${loopStage.id}:${edge.fromKey}:${edge.toKey}:to-rec`,
 						fromKey: edge.fromKey,
@@ -838,16 +1159,20 @@ export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayo
 						triggers: edge.triggers,
 						label: edge.triggers.join(' · '),
 						path: `M ${sx} ${sy} C ${sx} ${midY}, ${tx} ${midY}, ${tx} ${ty}`,
+						waypoints: sampleCubicBezier(p0, p1, p2, p3),
 						labelX: (sx + tx) / 2,
-						labelY: midY - 3
+						labelY: midY - 2
 					});
 				} else {
-					// recovery -> happy (e.g. merge_verify -> test_review)
 					const sx = fromNode.x + fromNode.width * 0.25;
 					const sy = fromNode.y;
 					const tx = toNode.x + toNode.width * 0.5;
 					const ty = toNode.y + toNode.height;
 					const midY = (sy + ty) / 2;
+					const p0 = { x: sx, y: sy };
+					const p1 = { x: sx, y: midY };
+					const p2 = { x: tx, y: midY };
+					const p3 = { x: tx, y: ty };
 					edges.push({
 						id: `inner:${loopStage.id}:${edge.fromKey}:${edge.toKey}:from-rec`,
 						fromKey: edge.fromKey,
@@ -856,8 +1181,9 @@ export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayo
 						triggers: edge.triggers,
 						label: edge.triggers.join(' · '),
 						path: `M ${sx} ${sy} C ${sx} ${midY}, ${tx} ${midY}, ${tx} ${ty}`,
+						waypoints: sampleCubicBezier(p0, p1, p2, p3),
 						labelX: (sx + tx) / 2,
-						labelY: midY - 3
+						labelY: midY - 2
 					});
 				}
 			}
@@ -867,14 +1193,14 @@ export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayo
 	const firstLoop = containers[0];
 	const fanOutSummary = firstLoop
 		? `1..N Changes (1 PR each) · ${firstLoop.executionLabel}${firstLoop.concurrencyBadge ? ` · ${firstLoop.concurrencyBadge}` : ''} · ${firstLoop.branchStrategyLabel}`
-		: workflow.id === 'research-spike-v2'
-			? 'Read-only · 0 PRs'
-			: `Single Change (1 PR) · ${workflow.delivery.branch_strategy === 'stacked' ? 'Stacked PRs' : 'Rebase on main'}`;
+		: flatDeliversPr
+			? `Single Change (1 PR) · ${workflow.delivery.branch_strategy === 'stacked' ? 'Stacked PRs' : 'Rebase on main'}`
+			: 'Read-only · 0 PRs';
 
 	return {
 		workflowId: workflow.id,
 		width: Math.max(cursorX, 520),
-		height: Math.max(maxBottomY + 20, 170),
+		height: Math.max(maxBottomY + 24, 176),
 		nodes,
 		containers,
 		edges,

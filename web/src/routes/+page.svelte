@@ -19,9 +19,8 @@
 	import { missionStore } from '$lib/store.svelte';
 	import {
 		getWorkKindMeta,
-		groupWorkflowsForCatalog,
-		recommendWorkflowIdForWorkKind,
-		REQUIREMENT_WORK_KINDS
+		REQUIREMENT_WORK_KINDS,
+		resolveWorkflowSelection
 	} from '$lib/workflow-dag';
 
 	const swimlanes = $derived(buildProjectSwimlanes(missionStore.snapshot));
@@ -34,41 +33,45 @@
 	let prompt = $state('');
 	let launching = $state(false);
 
-	// M1a/v2: Full Requirement launcher with Work Type + Recommended-first Workflow selector & compact DAG
+	// M1a/v2: Full Requirement launcher with Work Type + reactive Recommended-first Workflow selector & compact DAG
 	let newReqOpen = $state(false);
 	let selectedProjectId = $state('');
 	let selectedRepoIds = $state<string[]>([]);
 	let selectedWorkKind = $state<RequirementWorkKind>('story');
-	let selectedWorkflowId = $state('feature-sdlc-v2');
-	let userOverrodeWorkflow = $state(false);
+	let newWorkflowOverrideId = $state<string | null>(null);
 	let newReqTitle = $state('');
 	let newReqDescription = $state('');
 	let newReqError = $state<string | null>(null);
 	let startingReq = $state(false);
 	let queueingReq = $state(false);
 
-	// Start Queued Requirement modal (with Recommended-first workflow + compact DAG preview)
+	// Start Queued Requirement modal (Pass 1 P1 #3 & #4: preserves unresolved preferred_workflow_id & reactive catalog loading!)
 	let startQueuedReq = $state<Requirement | null>(null);
 	let queuedRepoIds = $state<string[]>([]);
-	let queuedWorkflowId = $state('feature-sdlc-v2');
+	let queuedWorkflowOverrideId = $state<string | null>(null);
 	let startingQueuedModal = $state(false);
 	let startQueuedError = $state<string | null>(null);
 	let backlogErrors = $state<Record<string, string>>({});
 
-	const workflowCatalogGroups = $derived(groupWorkflowsForCatalog(missionStore.workflows));
+	const catalogReady = $derived(
+		missionStore.staticMode ||
+			(missionStore.connected && missionStore.workflowsLoaded && !missionStore.workflowsError)
+	);
 	const selectedProject = $derived(
 		missionStore.snapshot.projects.find((p) => p.id === selectedProjectId) ?? null
 	);
-	const recommendedNewWorkflowId = $derived(
-		recommendWorkflowIdForWorkKind(
-			selectedWorkKind,
-			missionStore.workflows,
-			selectedProject?.workflow_id
-		)
+	const newSelection = $derived(
+		resolveWorkflowSelection({
+			explicitOverrideId: newWorkflowOverrideId,
+			workKind: selectedWorkKind,
+			storedPreferredId: null,
+			projectDefaultId: selectedProject?.workflow_id ?? null,
+			availableWorkflows: missionStore.workflows,
+			catalogReady,
+			allowLegacyV1: true
+		})
 	);
-	const recommendedNewWorkflowSpec = $derived(
-		missionStore.workflows.find((w) => w.id === recommendedNewWorkflowId) ?? null
-	);
+	const selectedWorkflowId = $derived(newSelection.effectiveId);
 	const queuedProject = $derived(
 		startQueuedReq
 			? (missionStore.snapshot.projects.find((p) => p.id === startQueuedReq!.project_id) ?? null)
@@ -79,34 +82,23 @@
 			? missionStore.snapshot.repositories.filter((r) => r.project_id === startQueuedReq!.project_id)
 			: []
 	);
-	const recommendedQueuedWorkflowId = $derived(
+	const queuedSelection = $derived(
 		startQueuedReq
-			? (startQueuedReq.preferred_workflow_id &&
-				missionStore.workflows.some((w) => w.id === startQueuedReq!.preferred_workflow_id)
-					? startQueuedReq.preferred_workflow_id
-					: recommendWorkflowIdForWorkKind(
-							startQueuedReq.work_kind,
-							missionStore.workflows,
-							queuedProject?.workflow_id
-						))
-			: 'feature-sdlc-v2'
+			? resolveWorkflowSelection({
+					explicitOverrideId: queuedWorkflowOverrideId,
+					workKind: startQueuedReq.work_kind,
+					storedPreferredId: startQueuedReq.preferred_workflow_id,
+					projectDefaultId: queuedProject?.workflow_id ?? null,
+					availableWorkflows: missionStore.workflows,
+					catalogReady,
+					allowLegacyV1: false
+				})
+			: null
 	);
-	const recommendedQueuedWorkflowSpec = $derived(
-		missionStore.workflows.find((w) => w.id === recommendedQueuedWorkflowId) ?? null
-	);
-	const queuedWorkflowSpec = $derived(
-		missionStore.workflows.find((w) => w.id === queuedWorkflowId) ?? null
-	);
+	const queuedWorkflowSpec = $derived(queuedSelection?.effectiveSpec ?? null);
 
 	function selectWorkKind(kind: RequirementWorkKind) {
 		selectedWorkKind = kind;
-		if (!userOverrodeWorkflow) {
-			selectedWorkflowId = recommendWorkflowIdForWorkKind(
-				kind,
-				missionStore.workflows,
-				selectedProject?.workflow_id
-			);
-		}
 	}
 
 	function openStartQueuedModal(req: Requirement) {
@@ -115,12 +107,7 @@
 			.filter((r) => r.project_id === req.project_id)
 			.map((r) => r.id);
 		queuedRepoIds = req.target_repo_ids.length > 0 ? [...req.target_repo_ids] : projRepos;
-		const proj = missionStore.snapshot.projects.find((p) => p.id === req.project_id);
-		queuedWorkflowId =
-			req.preferred_workflow_id &&
-			missionStore.workflows.some((w) => w.id === req.preferred_workflow_id)
-				? req.preferred_workflow_id
-				: recommendWorkflowIdForWorkKind(req.work_kind, missionStore.workflows, proj?.workflow_id);
+		queuedWorkflowOverrideId = null;
 		startQueuedError = null;
 	}
 
@@ -132,18 +119,34 @@
 
 	async function handleConfirmStartQueued(e: SubmitEvent) {
 		e.preventDefault();
-		if (!startQueuedReq) return;
+		if (!startQueuedReq || !queuedSelection) return;
+		if (!catalogReady) {
+			startQueuedError =
+				missionStore.workflowsError ?? 'Workflow catalog is still loading; please wait or retry.';
+			return;
+		}
+		if (queuedSelection.unresolvedPreferredId && !queuedWorkflowOverrideId) {
+			startQueuedError = `Preferred workflow "${queuedSelection.unresolvedPreferredId}" is not in the catalog. Select an explicit replacement workflow before starting.`;
+			return;
+		}
 		if (queuedRepoIds.length === 0) {
 			startQueuedError = 'Select at least one target repository before starting.';
+			return;
+		}
+		if (!queuedSelection.effectiveId || !queuedWorkflowSpec) {
+			startQueuedError = 'Select a valid workflow before starting.';
 			return;
 		}
 		startingQueuedModal = true;
 		startQueuedError = null;
 		try {
+			// Pass 1 P1 #3: When using the stored preference without override, pass `workflow_id: null` /
+			// `workflow_yaml: null` so the daemon resolves the stored preferred workflow authoritatively.
+			const useDaemonStoredPref = queuedSelection.usingStoredPreferredWithoutOverride;
 			const resp = await factoryApi.startQueuedRequirement(startQueuedReq.id, {
 				target_repo_ids: queuedRepoIds,
-				workflow_id: queuedWorkflowId,
-				workflow_yaml: queuedWorkflowSpec ? JSON.stringify(queuedWorkflowSpec) : null,
+				workflow_id: useDaemonStoredPref ? null : queuedSelection.effectiveId,
+				workflow_yaml: useDaemonStoredPref ? null : JSON.stringify(queuedWorkflowSpec),
 				delivery_override: null,
 				skip_enqueue: false
 			});
@@ -208,9 +211,7 @@
 	const projectRepos = $derived(
 		missionStore.snapshot.repositories.filter((r) => r.project_id === selectedProjectId)
 	);
-	const selectedWorkflowSpec = $derived(
-		missionStore.workflows.find((w) => w.id === selectedWorkflowId)
-	);
+	const selectedWorkflowSpec = $derived(newSelection.effectiveSpec);
 	const selectedWorkflowMeta = $derived(
 		selectedWorkflowId === 'default-sdlc-v1'
 			? LEGACY_V1_WORKFLOW_META
@@ -223,11 +224,7 @@
 	);
 	const selectedWorkflowReady = $derived(
 		selectedWorkflowId === 'default-sdlc-v1' ||
-			missionStore.staticMode ||
-			(missionStore.connected &&
-				missionStore.workflowsLoaded &&
-				!missionStore.workflowsError &&
-				Boolean(selectedWorkflowSpec && selectedWorkflowSpec.stages.length > 0))
+			(catalogReady && Boolean(selectedWorkflowSpec && selectedWorkflowSpec.stages.length > 0))
 	);
 
 	function openNewRequirementModal() {
@@ -237,12 +234,7 @@
 			.filter((r) => r.project_id === selectedProjectId)
 			.map((r) => r.id);
 		selectedWorkKind = 'story';
-		userOverrodeWorkflow = false;
-		selectedWorkflowId = recommendWorkflowIdForWorkKind(
-			'story',
-			missionStore.workflows,
-			firstProj?.workflow_id
-		);
+		newWorkflowOverrideId = null;
 		newReqError = null;
 		newReqOpen = true;
 	}
@@ -252,14 +244,6 @@
 		selectedRepoIds = missionStore.snapshot.repositories
 			.filter((r) => r.project_id === projectId)
 			.map((r) => r.id);
-		if (!userOverrodeWorkflow) {
-			const proj = missionStore.snapshot.projects.find((p) => p.id === projectId);
-			selectedWorkflowId = recommendWorkflowIdForWorkKind(
-				selectedWorkKind,
-				missionStore.workflows,
-				proj?.workflow_id
-			);
-		}
 	}
 
 	function toggleRepoSelection(repoId: string) {
@@ -619,6 +603,7 @@
 							{@const active = selectedWorkKind === wk.kind}
 							<button
 								type="button"
+								aria-pressed={active}
 								onclick={() => selectWorkKind(wk.kind)}
 								class="text-left rounded-md border px-2.5 py-1.5 transition cursor-pointer {active
 									? wk.badgeClass
@@ -637,20 +622,19 @@
 						<select
 							value={selectedWorkflowId}
 							onchange={(e) => {
-								selectedWorkflowId = (e.currentTarget as HTMLSelectElement).value;
-								userOverrodeWorkflow = true;
+								newWorkflowOverrideId = (e.currentTarget as HTMLSelectElement).value;
 							}}
 							class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-ctp-text"
 						>
-							{#if recommendedNewWorkflowSpec}
-								{@const recMeta = getWorkflowDisplayMeta(recommendedNewWorkflowSpec)}
+							{#if newSelection.recommendedSpec}
+								{@const recMeta = getWorkflowDisplayMeta(newSelection.recommendedSpec)}
 								<optgroup label="Recommended for {getWorkKindMeta(selectedWorkKind).label}">
-									<option value={recommendedNewWorkflowSpec.id}>
-										★ {recommendedNewWorkflowSpec.id} — {recMeta.summary}
+									<option value={newSelection.recommendedSpec.id}>
+										★ {newSelection.recommendedSpec.id} — {recMeta.summary}
 									</option>
 								</optgroup>
 							{/if}
-							{#each workflowCatalogGroups as sec (sec.group)}
+							{#each newSelection.groupedWithoutRecommended as sec (sec.group)}
 								<optgroup label={sec.title}>
 									{#each sec.workflows as wf (wf.id)}
 										{@const meta = getWorkflowDisplayMeta(wf)}
@@ -905,8 +889,14 @@
 	</div>
 {/if}
 
-{#if startQueuedReq}
+{#if startQueuedReq && queuedSelection}
 	{@const qKindMeta = getWorkKindMeta(startQueuedReq.work_kind)}
+	{@const queuedCanSubmit =
+		!startingQueuedModal &&
+		catalogReady &&
+		queuedRepoIds.length > 0 &&
+		Boolean(queuedWorkflowSpec) &&
+		!(queuedSelection.unresolvedPreferredId && !queuedWorkflowOverrideId)}
 	<div class="fixed inset-0 z-50 flex items-center justify-center bg-ctp-crust/80 backdrop-blur-xs p-4">
 		<div class="w-full max-w-2xl max-h-[92vh] overflow-y-auto rounded-xl border border-ctp-surface1 bg-ctp-mantle shadow-2xl">
 			<div class="px-5 py-4 border-b border-ctp-surface0 flex items-center justify-between">
@@ -935,6 +925,32 @@
 					</div>
 				{/if}
 
+				{#if !catalogReady}
+					<div class="rounded-md border border-ctp-yellow/50 bg-ctp-yellow/15 px-3 py-2 text-xs text-ctp-status-yellow flex items-center justify-between gap-2">
+						<span>
+							{#if missionStore.workflowsError}
+								Failed to load live Workflow v2 catalog: {missionStore.workflowsError}
+							{:else}
+								Loading live Workflow v2 catalog…
+							{/if}
+						</span>
+						<button
+							type="button"
+							onclick={() => void missionStore.loadWorkflowCatalog()}
+							class="rounded border border-ctp-yellow/50 px-2 py-0.5 text-[11px] font-semibold hover:bg-ctp-yellow/20 cursor-pointer"
+						>
+							Retry
+						</button>
+					</div>
+				{/if}
+
+				{#if queuedSelection.unresolvedPreferredId && !queuedWorkflowOverrideId}
+					<div class="rounded-md border border-ctp-yellow/55 bg-ctp-yellow/15 px-3 py-2 text-xs text-ctp-status-yellow">
+						Stored preferred workflow <code class="font-mono font-semibold">{queuedSelection.unresolvedPreferredId}</code>
+						is no longer available in the loaded catalog. Choose an explicit replacement workflow below before starting.
+					</div>
+				{/if}
+
 				{#if startQueuedReq.description}
 					<p class="rounded-md border border-ctp-surface0 bg-ctp-base/70 px-3 py-2 text-[11px] text-ctp-subtext1 whitespace-pre-wrap max-h-28 overflow-y-auto">
 						{startQueuedReq.description}
@@ -945,18 +961,31 @@
 					<label class="space-y-1 block">
 						<span class="text-ctp-subtext0">Workflow</span>
 						<select
-							bind:value={queuedWorkflowId}
+							value={queuedSelection.effectiveId}
+							onchange={(e) => {
+								const val = (e.currentTarget as HTMLSelectElement).value;
+								queuedWorkflowOverrideId = val || null;
+							}}
 							class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-ctp-text"
 						>
-							{#if recommendedQueuedWorkflowSpec}
-								{@const recMeta = getWorkflowDisplayMeta(recommendedQueuedWorkflowSpec)}
-								<optgroup label="Recommended for this {qKindMeta.label}">
-									<option value={recommendedQueuedWorkflowSpec.id}>
-										★ {recommendedQueuedWorkflowSpec.id} — {recMeta.summary}
+							{#if queuedSelection.unresolvedPreferredId && !queuedWorkflowOverrideId}
+								<option value="">
+									— Select replacement for unavailable "{queuedSelection.unresolvedPreferredId}" —
+								</option>
+							{/if}
+							{#if queuedSelection.recommendedSpec}
+								{@const recMeta = getWorkflowDisplayMeta(queuedSelection.recommendedSpec)}
+								<optgroup
+									label={queuedSelection.usingStoredPreferredWithoutOverride
+										? 'Stored Preferred Workflow'
+										: `Recommended for this ${qKindMeta.label}`}
+								>
+									<option value={queuedSelection.recommendedSpec.id}>
+										★ {queuedSelection.recommendedSpec.id} — {recMeta.summary}
 									</option>
 								</optgroup>
 							{/if}
-							{#each workflowCatalogGroups as sec (sec.group)}
+							{#each queuedSelection.groupedWithoutRecommended as sec (sec.group)}
 								<optgroup label={sec.title}>
 									{#each sec.workflows as wf (wf.id)}
 										{@const meta = getWorkflowDisplayMeta(wf)}
@@ -1005,7 +1034,7 @@
 					</button>
 					<button
 						type="submit"
-						disabled={startingQueuedModal || queuedRepoIds.length === 0 || !queuedWorkflowSpec}
+						disabled={!queuedCanSubmit}
 						class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover disabled:opacity-40 px-4 py-1.5 font-semibold text-ctp-action-primary-text cursor-pointer"
 					>
 						{startingQueuedModal ? 'Starting Pipeline…' : 'Start Pipeline'}

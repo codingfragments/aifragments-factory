@@ -564,7 +564,7 @@
 				</div>
 			{/if}
 
-			<div class="grid lg:grid-cols-[320px_1fr] gap-4 items-start">
+			<div class="grid lg:grid-cols-[320px_minmax(0,1fr)] gap-4 items-start">
 				<div class="space-y-4">
 					{#each groupWorkflowsForCatalog(effectiveWorkflows) as section (section.group)}
 						<div class="space-y-2">
@@ -619,7 +619,7 @@
 
 				{#if selectedWorkflow}
 					{@const selectedMeta = getWorkflowDisplayMeta(selectedWorkflow)}
-					<div class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-5 space-y-4 text-xs">
+					<div class="min-w-0 rounded-xl border border-ctp-surface0 bg-ctp-mantle p-5 space-y-4 text-xs">
 						<div class="flex flex-wrap items-start justify-between gap-3 border-b border-ctp-surface0 pb-3">
 							<div class="space-y-2 w-full">
 								<div class="flex flex-wrap items-center gap-2">

@@ -71,8 +71,8 @@ factory workflow validate ./my-custom-workflow.yaml
 ```
 
 ### Web Mission Control
-- **New & Start Queued Requirement Modals (`/`):** Pick a **Work Type** (`Story`, `Feature`, `Improvement`, `Bug`, `Refactor`, `Spike`, `Docs`) to surface the **Recommended** workflow first (followed by **Core Workflows**, **Methodology Playbooks**, and **Custom Workflows**), complete with an embedded compact **Interactive Workflow Steps DAG** preview strip showing fan-out concurrency, gates, and PR strategy before launching.
-- **Factory Hub (`/hub?tab=workflows`):** Browse workflows grouped into **Core Workflows**, **Methodology Playbooks**, and **Custom Workflows**, inspect any playbook's full interactive compound **Workflow Steps DAG** (left-to-right happy spine, layered `Per-Change Fan-Out · Change (1 PR)` box, muted recovery/conflict sub-lane, `Show all transition labels` toggle, and click-to-inspect step panel).
+- **New Requirement & Start Queued Requirement Modals (`/`):** Pick a **Work Type** (`Story`, `Feature`, `Improvement`, `Bug`, `Refactor`, `Spike`, `Docs`) when creating a new requirement (or inspect the stored Work Type badge when starting a queued requirement) to surface the **Recommended** workflow first (followed by **Core Workflows**, **Methodology Playbooks**, and **Custom Workflows**), complete with a compact read-only **Workflow Steps DAG** preview strip showing fan-out concurrency, gates, and PR strategy before launching.
+- **Factory Hub (`/hub?tab=workflows`):** Browse workflows grouped into **Core Workflows**, **Methodology Playbooks**, and **Custom Workflows**, inspect any playbook's full interactive compound **Workflow Steps DAG** (left-to-right happy spine, layered `Per-Change Fan-Out · Change (1 PR)` box, muted recovery/conflict sub-lane, `Show all transition labels` toggle, and click-to-inspect step panel including memory slices).
 
 ---
 

@@ -16,11 +16,12 @@
 		compact?: boolean;
 	} = $props();
 
+	// Hydration-stable per-instance ID prevents duplicate SVG `<marker>` IDs across multiple mounted DAGs (Pass 1 P2 #8)
+	const instanceUid = $props.id();
 	const dag = $derived(buildWorkflowStepsDag(workflow));
 	let showAllEdgeLabels = $state(false);
 	let selectedKey = $state<string | null>(null);
 
-	// Reset selection cleanly when switching workflows
 	$effect(() => {
 		const _wfId = workflow.id;
 		selectedKey = null;
@@ -58,8 +59,7 @@
 	}
 
 	function nodeFill(node: WorkflowDagNode): string {
-		if (node.kind === 'terminal') return 'var(--ctp-mantle)';
-		if (node.lane === 'recovery') return 'var(--ctp-mantle)';
+		if (node.kind === 'terminal' || node.lane === 'recovery') return 'var(--ctp-mantle)';
 		return 'var(--ctp-base)';
 	}
 
@@ -69,11 +69,12 @@
 	}
 
 	function badgeColor(node: WorkflowDagNode): string {
-		if (node.kind === 'terminal') return 'var(--ctp-green)';
-		if (node.kind === 'human') return 'var(--ctp-yellow)';
+		if (node.kind === 'terminal') return 'var(--ctp-status-green)';
+		if (node.kind === 'human') return 'var(--ctp-status-yellow)';
 		if (node.kind === 'wait') return 'var(--ctp-lavender)';
 		if (node.lane === 'recovery') return 'var(--ctp-peach)';
-		return 'var(--ctp-sky)';
+		// Pass 1 P2 #7: Use defined WCAG AA semantic token `--ctp-status-blue` (present in both themes)
+		return 'var(--ctp-status-blue)';
 	}
 
 	function edgeStroke(edge: WorkflowDagEdge): string {
@@ -84,6 +85,8 @@
 				return 'var(--ctp-mauve)';
 			case 'backtrack':
 				return 'var(--ctp-overlay1)';
+			case 'skip':
+				return 'var(--ctp-teal)';
 			default:
 				return 'var(--ctp-blue)';
 		}
@@ -93,6 +96,7 @@
 		if (edge.kind === 'backtrack') return '4 4';
 		if (edge.kind === 'replan') return '7 3';
 		if (edge.kind === 'recovery') return '3 3';
+		if (edge.kind === 'skip') return '6 3';
 		return undefined;
 	}
 
@@ -102,17 +106,21 @@
 	}
 
 	function markerForEdge(edge: WorkflowDagEdge): string {
-		const id = workflow.id.replace(/[^a-zA-Z0-9_-]/g, '_');
-		if (edge.kind === 'replan') return `url(#wf-arrow-replan-${id})`;
-		if (edge.kind === 'recovery') return `url(#wf-arrow-rec-${id})`;
-		if (edge.kind === 'backtrack') return `url(#wf-arrow-back-${id})`;
-		return `url(#wf-arrow-pri-${id})`;
+		if (edge.kind === 'replan') return `url(#wf-arrow-replan-${instanceUid})`;
+		if (edge.kind === 'recovery') return `url(#wf-arrow-rec-${instanceUid})`;
+		if (edge.kind === 'backtrack') return `url(#wf-arrow-back-${instanceUid})`;
+		if (edge.kind === 'skip') return `url(#wf-arrow-skip-${instanceUid})`;
+		return `url(#wf-arrow-pri-${instanceUid})`;
 	}
 
-	const markerSuffix = $derived(workflow.id.replace(/[^a-zA-Z0-9_-]/g, '_'));
+	function visibleEdgeLabels(edges: readonly WorkflowDagEdge[]): WorkflowDagEdge[] {
+		return edges.filter(
+			(e) => Boolean(e.label) && (showAllEdgeLabels || e.kind === 'replan' || e.kind === 'skip')
+		);
+	}
 </script>
 
-<div class="space-y-2.5">
+<div class="space-y-2.5 min-w-0">
 	<!-- Toolbar / Legend -->
 	<div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
 		<div class="flex flex-wrap items-center gap-2 text-ctp-subtext0">
@@ -144,6 +152,7 @@
 				</span>
 				<button
 					type="button"
+					aria-pressed={showAllEdgeLabels}
 					onclick={() => (showAllEdgeLabels = !showAllEdgeLabels)}
 					class="rounded border px-2 py-0.5 font-mono text-[10px] transition cursor-pointer {showAllEdgeLabels
 						? 'border-ctp-lavender/60 bg-ctp-lavender/15 text-ctp-lavender'
@@ -165,13 +174,13 @@
 			viewBox="0 0 {dag.width} {dag.height}"
 			width={compact ? Math.round(dag.width * 0.72) : dag.width}
 			height={compact ? Math.round(dag.height * 0.72) : dag.height}
-			role="img"
+			role={compact ? 'img' : 'group'}
 			aria-label="Workflow steps DAG for {workflow.id}"
 			class="block select-none"
 		>
 			<defs>
 				<marker
-					id="wf-arrow-pri-{markerSuffix}"
+					id="wf-arrow-pri-{instanceUid}"
 					viewBox="0 0 10 10"
 					refX="9"
 					refY="5"
@@ -182,7 +191,18 @@
 					<path d="M 0 1 L 10 5 L 0 9 z" fill="var(--ctp-blue)" />
 				</marker>
 				<marker
-					id="wf-arrow-back-{markerSuffix}"
+					id="wf-arrow-skip-{instanceUid}"
+					viewBox="0 0 10 10"
+					refX="9"
+					refY="5"
+					markerWidth="6"
+					markerHeight="6"
+					orient="auto-start-reverse"
+				>
+					<path d="M 0 1 L 10 5 L 0 9 z" fill="var(--ctp-teal)" />
+				</marker>
+				<marker
+					id="wf-arrow-back-{instanceUid}"
 					viewBox="0 0 10 10"
 					refX="9"
 					refY="5"
@@ -193,7 +213,7 @@
 					<path d="M 0 1 L 10 5 L 0 9 z" fill="var(--ctp-overlay1)" />
 				</marker>
 				<marker
-					id="wf-arrow-rec-{markerSuffix}"
+					id="wf-arrow-rec-{instanceUid}"
 					viewBox="0 0 10 10"
 					refX="9"
 					refY="5"
@@ -204,7 +224,7 @@
 					<path d="M 0 1 L 10 5 L 0 9 z" fill="var(--ctp-mauve)" />
 				</marker>
 				<marker
-					id="wf-arrow-replan-{markerSuffix}"
+					id="wf-arrow-replan-{instanceUid}"
 					viewBox="0 0 10 10"
 					refX="9"
 					refY="5"
@@ -216,11 +236,10 @@
 				</marker>
 			</defs>
 
-			<!-- Compound Fan-Out Containers (`change_loop`: layered multi-card visual!) -->
+			<!-- 1. Compound Fan-Out Containers (`change_loop`: layered multi-card visual!) -->
 			{#each dag.containers as c (c.loopStageId)}
 				{@const isSelected = selectedKey === `loop:${c.loopStageId}`}
 				<g>
-					<!-- Stacked card echoes behind the main box to visually communicate 1..N fan-out -->
 					<rect
 						x={c.x + 8}
 						y={c.y + 8}
@@ -243,7 +262,6 @@
 						stroke-opacity="0.38"
 						stroke-width="1.2"
 					/>
-					<!-- Main Fan-Out box -->
 					<rect
 						x={c.x}
 						y={c.y}
@@ -255,11 +273,12 @@
 						stroke-opacity={isSelected ? '0.95' : '0.75'}
 						stroke-width={isSelected ? '2.2' : '1.6'}
 					/>
-					<!-- Header banner -->
 					<g
 						role="button"
 						tabindex={compact ? -1 : 0}
 						aria-disabled={compact ? 'true' : undefined}
+						aria-pressed={!compact ? isSelected : undefined}
+						aria-label="Inspect Per-Change Fan-Out {c.label} ({c.loopStageId})"
 						class={compact ? '' : 'cursor-pointer'}
 						onclick={() => selectKey(`loop:${c.loopStageId}`)}
 						onkeydown={(e) => handleKeySelect(e, `loop:${c.loopStageId}`)}
@@ -297,7 +316,6 @@
 						</text>
 					</g>
 
-					<!-- Muted separator for Recovery & Conflict Sub-Lane -->
 					{#if c.hasRecoveryLane && c.recoveryLaneY !== null}
 						<line
 							x1={c.x + 16}
@@ -321,35 +339,20 @@
 				</g>
 			{/each}
 
-			<!-- Directed Edges -->
+			<!-- 2. Directed Edge Paths -->
 			{#each dag.edges as edge (edge.id)}
-				{@const showLabel =
-					showAllEdgeLabels || edge.kind === 'replan'}
-				<g opacity={edge.kind === 'backtrack' ? 0.65 : edge.kind === 'recovery' ? 0.78 : 0.95}>
-					<path
-						d={edge.path}
-						fill="none"
-						stroke={edgeStroke(edge)}
-						stroke-width={edge.kind === 'primary' ? '1.8' : '1.3'}
-						stroke-dasharray={edgeDash(edge)}
-						marker-end={markerForEdge(edge)}
-					/>
-					{#if showLabel && edge.label}
-						<text
-							x={edge.labelX}
-							y={edge.labelY}
-							text-anchor="middle"
-							fill={edge.kind === 'replan' ? 'var(--ctp-peach)' : 'var(--ctp-subtext0)'}
-							font-size="8.8"
-							font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
-						>
-							{truncateLabel(edge.label, 34)}
-						</text>
-					{/if}
-				</g>
+				<path
+					d={edge.path}
+					fill="none"
+					opacity={edge.kind === 'backtrack' ? 0.65 : edge.kind === 'recovery' ? 0.78 : 0.95}
+					stroke={edgeStroke(edge)}
+					stroke-width={edge.kind === 'primary' ? '1.8' : '1.3'}
+					stroke-dasharray={edgeDash(edge)}
+					marker-end={markerForEdge(edge)}
+				/>
 			{/each}
 
-			<!-- Stage & Terminal Nodes -->
+			<!-- 3. Stage & Terminal Nodes -->
 			{#each dag.nodes as node (node.key)}
 				{@const isSelected = selectedKey === node.key}
 				{@const isInteractive = !compact && node.kind !== 'terminal'}
@@ -357,6 +360,10 @@
 					role="button"
 					tabindex={isInteractive ? 0 : -1}
 					aria-disabled={isInteractive ? undefined : 'true'}
+					aria-pressed={isInteractive ? isSelected : undefined}
+					aria-label={isInteractive
+						? `Inspect stage ${node.label} (${node.kindLabel}, id ${node.stageId})`
+						: `${node.label}: ${node.costHint}`}
 					class={isInteractive ? 'cursor-pointer' : ''}
 					opacity={node.lane === 'recovery' && !isSelected ? 0.85 : 1}
 					onclick={() => {
@@ -385,7 +392,7 @@
 							x={node.x + node.width / 2}
 							y={node.y + 19}
 							text-anchor="middle"
-							fill="var(--ctp-green)"
+							fill="var(--ctp-status-green)"
 							font-size="11"
 							font-weight="700"
 						>
@@ -399,10 +406,9 @@
 							font-size="8.5"
 							font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
 						>
-							{truncateLabel(node.costHint, 15)}
+							{truncateLabel(node.costHint, 17)}
 						</text>
 					{:else}
-						<!-- Kind pill label -->
 						<text
 							x={node.x + 10}
 							y={node.y + 16}
@@ -413,7 +419,6 @@
 						>
 							{node.kindLabel.toUpperCase()}
 						</text>
-						<!-- Human-readable stage title -->
 						<text
 							x={node.x + 10}
 							y={node.y + 35}
@@ -423,7 +428,6 @@
 						>
 							{truncateLabel(node.label, 20)}
 						</text>
-						<!-- Cost / Persona / Sensor hint -->
 						<text
 							x={node.x + 10}
 							y={node.y + 52}
@@ -434,6 +438,39 @@
 							{truncateLabel(node.costHint, 22)}
 						</text>
 					{/if}
+				</g>
+			{/each}
+
+			<!-- 4. Pass 1 P2 #9: Top Transition-Label Layer rendered ABOVE nodes with clean pill backdrops -->
+			{#each visibleEdgeLabels(dag.edges) as edge (`lbl:${edge.id}`)}
+				{@const txt = truncateLabel(edge.label, 34)}
+				{@const pillW = Math.max(36, txt.length * 5.6 + 10)}
+				<g pointer-events="none">
+					<rect
+						x={edge.labelX - pillW / 2}
+						y={edge.labelY - 10}
+						width={pillW}
+						height="13"
+						rx="4"
+						fill="var(--ctp-mantle)"
+						fill-opacity="0.92"
+						stroke={edge.kind === 'replan' ? 'var(--ctp-peach)' : 'var(--ctp-surface1)'}
+						stroke-width="0.7"
+					/>
+					<text
+						x={edge.labelX}
+						y={edge.labelY - 0.5}
+						text-anchor="middle"
+						fill={edge.kind === 'replan'
+							? 'var(--ctp-peach)'
+							: edge.kind === 'skip'
+								? 'var(--ctp-teal)'
+								: 'var(--ctp-subtext0)'}
+						font-size="8.4"
+						font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+					>
+						{txt}
+					</text>
 				</g>
 			{/each}
 		</svg>
@@ -492,6 +529,30 @@
 					</p>
 				{/if}
 
+				<!-- Pass 1 P2 #12: Expose actual stage memory configuration inside Step Inspector -->
+				{#if st.memory && (st.memory.read.length > 0 || st.memory.write.length > 0 || st.memory.propose_promotions.length > 0)}
+					<div class="rounded border border-ctp-surface0 bg-ctp-mantle/70 p-2.5 space-y-1 text-[10px] font-mono text-ctp-subtext1">
+						<div class="font-semibold uppercase tracking-wider text-ctp-subtext0">Memory Slices</div>
+						{#if st.memory.read.length > 0}
+							<div>
+								read: {st.memory.read
+									.map((r) => `${r.scope}${r.max_bytes ? ` (${Math.round(r.max_bytes / 1024)} KiB)` : ''}`)
+									.join(', ')}
+							</div>
+						{/if}
+						{#if st.memory.write.length > 0}
+							<div>
+								write: {st.memory.write.join(', ')}
+							</div>
+						{/if}
+						{#if st.memory.propose_promotions.length > 0}
+							<div>
+								propose_promotions: {st.memory.propose_promotions.join(', ')}
+							</div>
+						{/if}
+					</div>
+				{/if}
+
 				{#if Object.keys(st.transitions ?? {}).length > 0}
 					<div class="flex flex-wrap gap-1.5 text-[10px] font-mono">
 						{#each Object.entries(st.transitions ?? {}) as [trig, tgt] (trig)}
@@ -538,7 +599,7 @@
 			</div>
 		{:else}
 			<p class="text-[11px] text-ctp-overlay1">
-				Click any step or the Per-Change Fan-Out header in the DAG above to inspect its Persona, YAML ID, memory, and transitions.
+				Click any step or the Per-Change Fan-Out header in the DAG above to inspect its Persona, YAML ID, memory slices, and transitions.
 			</p>
 		{/if}
 	{/if}

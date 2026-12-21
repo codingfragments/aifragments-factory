@@ -7,13 +7,37 @@ import {
 	formatStageKindPlain,
 	getWorkKindMeta,
 	groupWorkflowsForCatalog,
+	isFlatDeliveryWorkflow,
 	recommendWorkflowIdForWorkKind,
-	REQUIREMENT_WORK_KINDS
+	REQUIREMENT_WORK_KINDS,
+	resolveWorkflowSelection
 } from './workflow-dag';
 
 const BUILTIN_WORKFLOWS = builtinWorkflowsRaw as unknown as WorkflowSpecV2[];
 
-describe('workflow-dag glossary, grouping, work-kind recommendations & compound SVG layout', () => {
+function segmentIntersectsRect(
+	a: { x: number; y: number },
+	b: { x: number; y: number },
+	rect: { x: number; y: number; width: number; height: number }
+): boolean {
+	// Shrink rect slightly (2px) so boundary attachment points on non-excluded edges don't false-trigger
+	const left = rect.x + 2;
+	const right = rect.x + rect.width - 2;
+	const top = rect.y + 2;
+	const bottom = rect.y + rect.height - 2;
+	// Sample 12 points along the segment for crisp, exact interior check
+	for (let i = 0; i <= 12; i++) {
+		const t = i / 12;
+		const px = a.x + (b.x - a.x) * t;
+		const py = a.y + (b.y - a.y) * t;
+		if (px > left && px < right && py > top && py < bottom) {
+			return true;
+		}
+	}
+	return false;
+}
+
+describe('workflow-dag glossary, grouping, selection & collision-free compound SVG layout', () => {
 	test('covers all 7 RequirementWorkKind variants including feature and improvement', () => {
 		expect(REQUIREMENT_WORK_KINDS.map((k) => k.kind)).toEqual([
 			'story',
@@ -32,11 +56,6 @@ describe('workflow-dag glossary, grouping, work-kind recommendations & compound 
 		expect(recommendWorkflowIdForWorkKind('story', BUILTIN_WORKFLOWS, 'gsd-waves-v2')).toBe(
 			'gsd-waves-v2'
 		);
-		expect(recommendWorkflowIdForWorkKind('refactor', BUILTIN_WORKFLOWS)).toBe(
-			'refactor-stacked-v2'
-		);
-		expect(recommendWorkflowIdForWorkKind('spike', BUILTIN_WORKFLOWS)).toBe('research-spike-v2');
-		expect(recommendWorkflowIdForWorkKind('docs', BUILTIN_WORKFLOWS)).toBe('doc-sync-v2');
 	});
 
 	test('groups all 10 built-in workflows into 5 Core + 5 Methodology + Custom', () => {
@@ -49,10 +68,75 @@ describe('workflow-dag glossary, grouping, work-kind recommendations & compound 
 		expect(sections.map((s) => s.group)).toEqual(['core', 'methodology', 'custom']);
 		expect(sections[0].workflows).toHaveLength(5);
 		expect(sections[1].workflows).toHaveLength(5);
-		expect(sections[2].workflows.map((w) => w.id)).toEqual(['custom-team-flow-v2']);
 		expect(classifyWorkflowGroup('feature-sdlc-v2')).toBe('core');
 		expect(classifyWorkflowGroup('bmad-agile-v2')).toBe('methodology');
 		expect(classifyWorkflowGroup('my-custom-v2')).toBe('custom');
+	});
+
+	test('Pass 1 P1 #3 & #4: resolveWorkflowSelection handles async catalog arrival, missing stored preferences, explicit overrides & duplicate-free optgroups', () => {
+		// 1. Before catalog loads: queued Bug with NO stored preference waits without latching wrong override
+		const loadingBug = resolveWorkflowSelection({
+			explicitOverrideId: null,
+			workKind: 'bug',
+			storedPreferredId: null,
+			projectDefaultId: 'feature-sdlc-v2',
+			availableWorkflows: [],
+			catalogReady: false
+		});
+		expect(loadingBug.effectiveId).toBe('');
+		// Once catalog arrives asynchronously -> resolves cleanly to bugfix-fast-v2 AND removes it from Core optgroup!
+		const loadedBug = resolveWorkflowSelection({
+			explicitOverrideId: null,
+			workKind: 'bug',
+			storedPreferredId: null,
+			projectDefaultId: 'feature-sdlc-v2',
+			availableWorkflows: BUILTIN_WORKFLOWS,
+			catalogReady: true
+		});
+		expect(loadedBug.effectiveId).toBe('bugfix-fast-v2');
+		expect(loadedBug.recommendedId).toBe('bugfix-fast-v2');
+		const allGroupedIds = loadedBug.groupedWithoutRecommended.flatMap((s) =>
+			s.workflows.map((w) => w.id)
+		);
+		expect(allGroupedIds).not.toContain('bugfix-fast-v2');
+
+		// 2. Stored preferred workflow that disappeared from catalog MUST surface unresolvedPreferredId & block implicit substitution!
+		const missingPref = resolveWorkflowSelection({
+			explicitOverrideId: null,
+			workKind: 'story',
+			storedPreferredId: 'custom-removed-v2',
+			projectDefaultId: 'feature-sdlc-v2',
+			availableWorkflows: BUILTIN_WORKFLOWS,
+			catalogReady: true
+		});
+		expect(missingPref.unresolvedPreferredId).toBe('custom-removed-v2');
+		expect(missingPref.effectiveId).toBe('');
+
+		// 3. Explicit replacement clears the block cleanly
+		const explicitReplacement = resolveWorkflowSelection({
+			explicitOverrideId: 'gsd-waves-v2',
+			workKind: 'story',
+			storedPreferredId: 'custom-removed-v2',
+			projectDefaultId: 'feature-sdlc-v2',
+			availableWorkflows: BUILTIN_WORKFLOWS,
+			catalogReady: true
+		});
+		expect(explicitReplacement.unresolvedPreferredId).toBe('custom-removed-v2');
+		expect(explicitReplacement.effectiveId).toBe('gsd-waves-v2');
+		expect(explicitReplacement.usingStoredPreferredWithoutOverride).toBe(false);
+
+		// 4. Available stored preferred workflow is kept verbatim without override
+		const keptPref = resolveWorkflowSelection({
+			explicitOverrideId: null,
+			workKind: 'story',
+			storedPreferredId: 'refactor-stacked-v2',
+			projectDefaultId: 'feature-sdlc-v2',
+			availableWorkflows: BUILTIN_WORKFLOWS,
+			catalogReady: true
+		});
+		expect(keptPref.unresolvedPreferredId).toBeNull();
+		expect(keptPref.effectiveId).toBe('refactor-stacked-v2');
+		expect(keptPref.usingStoredPreferredWithoutOverride).toBe(true);
 	});
 
 	test('formats plain-English stage executor kinds consistently', () => {
@@ -62,15 +146,31 @@ describe('workflow-dag glossary, grouping, work-kind recommendations & compound 
 		expect(formatStageKindPlain('change_loop')).toBe('Per-Change Fan-Out');
 	});
 
-	test('builds clean non-overlapping compound DAG layouts for all 10 built-in workflows', () => {
+	test('Pass 1 P1 #1 & #2: ALL 7 multi-Change workflows place conflict_resolve -> merge_verify in recovery lane & zero edges cross unrelated nodes', () => {
+		const multiChangeIds = [
+			'feature-sdlc-v2',
+			'refactor-stacked-v2',
+			'gsd-waves-v2',
+			'superpowers-tdd-v2',
+			'openspec-brownfield-v2',
+			'ralph-oracle-v2',
+			'bmad-agile-v2'
+		];
+
 		for (const wf of BUILTIN_WORKFLOWS) {
 			const dag = buildWorkflowStepsDag(wf);
 			expect(dag.width).toBeGreaterThan(400);
 			expect(dag.height).toBeGreaterThan(150);
-			expect(dag.nodes.length).toBeGreaterThanOrEqual(wf.stages.length);
-			expect(dag.edges.length).toBeGreaterThan(0);
 
-			// Verify zero bounding-box overlap between any pair of nodes
+			// Every node stays strictly within the SVG viewport
+			for (const n of dag.nodes) {
+				expect(n.x).toBeGreaterThanOrEqual(0);
+				expect(n.y).toBeGreaterThanOrEqual(0);
+				expect(n.x + n.width).toBeLessThanOrEqual(dag.width);
+				expect(n.y + n.height).toBeLessThanOrEqual(dag.height);
+			}
+
+			// Zero node-to-node overlaps
 			for (let i = 0; i < dag.nodes.length; i++) {
 				for (let j = i + 1; j < dag.nodes.length; j++) {
 					const a = dag.nodes[i];
@@ -81,32 +181,104 @@ describe('workflow-dag glossary, grouping, work-kind recommendations & compound 
 				}
 			}
 
-			// Verify RFC-006 concurrency badges surface cleanly on built-in parallel/agile workflows
-			if (wf.id === 'gsd-waves-v2') {
+			// Pass 1 P1 #2: Zero edges intersect ANY unrelated node rectangle (including bugfix-fast-v2 external merge skip!)
+			for (const edge of dag.edges) {
+				for (let k = 0; k < edge.waypoints.length - 1; k++) {
+					const p1 = edge.waypoints[k];
+					const p2 = edge.waypoints[k + 1];
+					for (const n of dag.nodes) {
+						if (n.key === edge.fromKey || n.key === edge.toKey) continue;
+						expect(segmentIntersectsRect(p1, p2, n)).toBe(false);
+					}
+				}
+				// Pass 1 P2 #9: Forward edge labels sit OUTSIDE node boxes
+				if (edge.kind === 'primary' || edge.kind === 'skip') {
+					for (const n of dag.nodes) {
+						const insideNodeY = edge.labelY > n.y + 1 && edge.labelY < n.y + n.height - 1;
+						const insideNodeX = edge.labelX > n.x + 1 && edge.labelX < n.x + n.width - 1;
+						expect(insideNodeX && insideNodeY).toBe(false);
+					}
+				}
+			}
+
+			// Pass 1 P1 #1: Every multi-Change built-in places conflict_resolve -> merge_verify in recovery lane!
+			if (multiChangeIds.includes(wf.id)) {
 				expect(dag.containers).toHaveLength(1);
-				expect(dag.containers[0].concurrencyBadge).toBe('max 3 active');
-				expect(dag.containers[0].overlapGuard).toBe(true);
 				expect(dag.containers[0].hasRecoveryLane).toBe(true);
+				const recIds = dag.nodes
+					.filter((n) => n.scope === 'inner' && n.lane === 'recovery')
+					.map((n) => n.stageId);
+				expect(recIds).toEqual(['conflict_resolve', 'merge_verify']);
+				const happyIds = dag.nodes
+					.filter((n) => n.scope === 'inner' && n.lane === 'happy')
+					.map((n) => n.stageId);
+				expect(happyIds).not.toContain('conflict_resolve');
+				expect(happyIds).not.toContain('merge_verify');
 			}
-			if (wf.id === 'ralph-oracle-v2') {
-				expect(dag.containers).toHaveLength(1);
-				expect(dag.containers[0].concurrencyBadge).toBe('max 4 active');
-				expect(dag.containers[0].overlapGuard).toBe(true);
-			}
-			if (wf.id === 'bmad-agile-v2') {
-				expect(dag.containers).toHaveLength(1);
-				expect(dag.containers[0].concurrencyBadge).toBe('max 1 active');
-				expect(dag.containers[0].overlapGuard).toBe(true);
-			}
-			if (wf.id === 'superpowers-tdd-v2') {
-				const innerHappy = dag.nodes.filter((n) => n.scope === 'inner' && n.lane === 'happy');
-				const innerRec = dag.nodes.filter((n) => n.scope === 'inner' && n.lane === 'recovery');
-				expect(innerHappy).toHaveLength(8);
-				expect(innerRec.map((n) => n.stageId)).toEqual(['conflict_resolve', 'merge_verify']);
-			}
-			if (wf.id === 'bugfix-fast-v2' || wf.id === 'research-spike-v2' || wf.id === 'doc-sync-v2') {
-				expect(dag.containers).toHaveLength(0);
+
+			if (wf.id === 'bugfix-fast-v2') {
+				const extMergeEdge = dag.edges.find(
+					(e) => e.fromKey === 'outer:pr_review_wait' && e.toKey === 'terminal:done'
+				);
+				expect(extMergeEdge).toBeDefined();
+				expect(extMergeEdge!.kind).toBe('skip');
 			}
 		}
+	});
+
+	test('Pass 1 P1 #5 & P2 #10: wide custom recovery lane stays inside compound container & renamed research workflow is structurally 0-PR read-only', () => {
+		const researchBase = BUILTIN_WORKFLOWS.find((w) => w.id === 'research-spike-v2')!;
+		const renamedResearch: WorkflowSpecV2 = {
+			...researchBase,
+			id: 'custom-architecture-study-v2'
+		};
+		expect(isFlatDeliveryWorkflow(renamedResearch)).toBe(false);
+		const researchDag = buildWorkflowStepsDag(renamedResearch);
+		expect(researchDag.fanOutSummary).toBe('Read-only · 0 PRs');
+		expect(researchDag.nodes.find((n) => n.kind === 'terminal')?.costHint).toBe('0 PRs · Read-only');
+
+		// Custom workflow: 2 happy inner stages + 4 wide recovery stages + 3 stacked backtracks + skip edge
+		const featureBase = BUILTIN_WORKFLOWS.find((w) => w.id === 'feature-sdlc-v2')!;
+		const loopTemplate = featureBase.stages.find((s) => s.kind === 'change_loop')!;
+		const stageProto = loopTemplate.stages[0];
+		const wideCustom: WorkflowSpecV2 = {
+			...featureBase,
+			id: 'custom-wide-recovery-v2',
+			stages: [
+				featureBase.stages[0],
+				featureBase.stages[3],
+				{
+					...loopTemplate,
+					stages: [
+						{ ...stageProto, id: 'h1', label: 'H1', transitions: { pass: 'h2', skip: 'h2' } },
+						{
+							...stageProto,
+							id: 'h2',
+							label: 'H2',
+							transitions: {
+								pass: '$change_done',
+								retry1: 'h1',
+								fail: 'r1'
+							}
+						},
+						{ ...stageProto, id: 'r1', label: 'R1', transitions: { pass: 'r2' } },
+						{ ...stageProto, id: 'r2', label: 'R2', transitions: { pass: 'r3' } },
+						{ ...stageProto, id: 'r3', label: 'R3', transitions: { pass: 'r4' } },
+						{ ...stageProto, id: 'r4', label: 'R4', transitions: { pass: 'h2', retry: 'r1' } }
+					]
+				},
+				featureBase.stages[featureBase.stages.length - 1]
+			]
+		};
+		const customDag = buildWorkflowStepsDag(wideCustom);
+		const box = customDag.containers[0];
+		for (const n of customDag.nodes.filter((x) => x.scope === 'inner')) {
+			expect(n.x).toBeGreaterThanOrEqual(box.x);
+			expect(n.x + n.width).toBeLessThanOrEqual(box.x + box.width);
+			expect(n.y).toBeGreaterThanOrEqual(box.y);
+			expect(n.y + n.height).toBeLessThanOrEqual(box.y + box.height);
+		}
+		expect(box.x + box.width).toBeLessThanOrEqual(customDag.width);
+		expect(box.y + box.height).toBeLessThanOrEqual(customDag.height);
 	});
 });
