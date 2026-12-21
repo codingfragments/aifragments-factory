@@ -3,14 +3,17 @@ import builtinWorkflowsRaw from './generated/builtin-workflows.json';
 import type { WorkflowSpecV2 } from './generated';
 import {
 	buildWorkflowStepsDag,
+	clampZoom,
 	classifyWorkflowGroup,
+	computeFitScale,
 	formatStageKindPlain,
 	getWorkKindMeta,
 	groupWorkflowsForCatalog,
 	isFlatDeliveryWorkflow,
 	recommendWorkflowIdForWorkKind,
 	REQUIREMENT_WORK_KINDS,
-	resolveWorkflowSelection
+	resolveWorkflowSelection,
+	zoomAroundPoint
 } from './workflow-dag';
 
 const BUILTIN_WORKFLOWS = builtinWorkflowsRaw as unknown as WorkflowSpecV2[];
@@ -328,5 +331,54 @@ describe('workflow-dag glossary, grouping, selection & collision-free compound S
 		}
 		expect(box.x + box.width).toBeLessThanOrEqual(customDag.width);
 		expect(box.y + box.height).toBeLessThanOrEqual(customDag.height);
+	});
+
+	test('collapsing fan-out blocks and recovery sub-lanes compacts layout cleanly & zoom helpers keep cursor point stationary', () => {
+		const tdd = BUILTIN_WORKFLOWS.find((w) => w.id === 'superpowers-tdd-v2')!;
+		const expanded = buildWorkflowStepsDag(tdd);
+		const collapsedLoop = buildWorkflowStepsDag(tdd, {
+			collapsedLoops: new Set(['execute_tdd'])
+		});
+		const collapsedRec = buildWorkflowStepsDag(tdd, {
+			collapsedRecoveryLoops: new Set(['execute_tdd'])
+		});
+
+		// Collapsing the fan-out container removes inner nodes/edges and dramatically shrinks total width
+		expect(collapsedLoop.containers[0].collapsed).toBe(true);
+		expect(collapsedLoop.containers[0].innerStageCount).toBe(10);
+		expect(collapsedLoop.nodes.filter((n) => n.scope === 'inner')).toHaveLength(0);
+		expect(collapsedLoop.width).toBeLessThan(expanded.width * 0.65);
+		// Outer approve, all_merged, and replan edges remain intact & non-intersecting!
+		expect(collapsedLoop.edges.some((e) => e.kind === 'replan')).toBe(true);
+		expect(collapsedLoop.edges.some((e) => e.toKey === 'loop:execute_tdd')).toBe(true);
+		expect(collapsedLoop.edges.some((e) => e.fromKey === 'loop:execute_tdd' && e.kind === 'primary')).toBe(true);
+		for (const edge of collapsedLoop.edges) {
+			for (let k = 0; k < edge.waypoints.length - 1; k++) {
+				for (const n of collapsedLoop.nodes) {
+					if (n.key === edge.fromKey || n.key === edge.toKey) continue;
+					expect(segmentIntersectsRect(edge.waypoints[k], edge.waypoints[k + 1], n)).toBe(false);
+				}
+			}
+		}
+
+		// Collapsing just the recovery sub-lane hides recovery nodes/edges and shrinks height while keeping happy path!
+		expect(collapsedRec.containers[0].recoveryCollapsed).toBe(true);
+		expect(collapsedRec.nodes.filter((n) => n.lane === 'recovery')).toHaveLength(0);
+		expect(collapsedRec.nodes.filter((n) => n.scope === 'inner' && n.lane === 'happy')).toHaveLength(8);
+		expect(collapsedRec.height).toBeLessThan(expanded.height);
+
+		// Zoom helpers clamp bounds, fit wide DAGs cleanly, and preserve the exact world coordinate under the cursor
+		expect(clampZoom(0.05)).toBe(0.35);
+		expect(clampZoom(5.0)).toBe(2.2);
+		expect(computeFitScale(2000, 400, 1000)).toBeCloseTo(0.488, 2);
+		expect(computeFitScale(500, 200, 1200)).toBe(1);
+
+		const z = zoomAroundPoint(1, 1.5, 20, 10, 320, 160);
+		const worldBeforeX = (320 - 20) / 1;
+		const worldBeforeY = (160 - 10) / 1;
+		const worldAfterX = (320 - z.panX) / z.scale;
+		const worldAfterY = (160 - z.panY) / z.scale;
+		expect(worldAfterX).toBeCloseTo(worldBeforeX, 6);
+		expect(worldAfterY).toBeCloseTo(worldBeforeY, 6);
 	});
 });

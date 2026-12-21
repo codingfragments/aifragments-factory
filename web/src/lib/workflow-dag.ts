@@ -356,9 +356,66 @@ export interface WorkflowDagContainer {
 	y: number;
 	width: number;
 	height: number;
+	collapsed: boolean;
+	innerStageCount: number;
 	hasRecoveryLane: boolean;
+	recoveryStageCount: number;
+	recoveryCollapsed: boolean;
 	recoveryLaneY: number | null;
 	stage: WorkflowStageSpecV2;
+}
+
+export interface WorkflowDagLayoutOptions {
+	collapsedLoops?: ReadonlySet<string>;
+	collapsedRecoveryLoops?: ReadonlySet<string>;
+}
+
+export const MIN_DAG_ZOOM = 0.35;
+export const MAX_DAG_ZOOM = 2.2;
+
+export function clampZoom(scale: number): number {
+	if (!Number.isFinite(scale)) return 1;
+	return Math.min(MAX_DAG_ZOOM, Math.max(MIN_DAG_ZOOM, Math.round(scale * 1000) / 1000));
+}
+
+export function computeFitScale(
+	contentWidth: number,
+	contentHeight: number,
+	viewportWidth: number,
+	viewportHeight?: number,
+	maxAutoScale = 1
+): number {
+	if (contentWidth <= 0 || viewportWidth <= 0) return 1;
+	const padW = Math.max(16, viewportWidth - 24);
+	let scale = padW / contentWidth;
+	if (viewportHeight && viewportHeight > 0 && contentHeight > 0) {
+		const padH = Math.max(16, viewportHeight - 24);
+		scale = Math.min(scale, padH / contentHeight);
+	}
+	return clampZoom(Math.min(maxAutoScale, scale));
+}
+
+/**
+ * Compute new pan offset `(panX, panY)` so the SVG world coordinate directly under the cursor
+ * `(pointerX, pointerY)` remains stationary when zooming from `oldScale` to `newScale`.
+ */
+export function zoomAroundPoint(
+	oldScale: number,
+	newScale: number,
+	panX: number,
+	panY: number,
+	pointerX: number,
+	pointerY: number
+): { scale: number; panX: number; panY: number } {
+	const clamped = clampZoom(newScale);
+	const safeOld = oldScale > 0 ? oldScale : 1;
+	const worldX = (pointerX - panX) / safeOld;
+	const worldY = (pointerY - panY) / safeOld;
+	return {
+		scale: clamped,
+		panX: pointerX - worldX * clamped,
+		panY: pointerY - worldY * clamped
+	};
 }
 
 export interface WorkflowDagEdge {
@@ -524,7 +581,12 @@ export function isFlatDeliveryWorkflow(workflow: WorkflowSpecV2): boolean {
  * - Compound `change_loop` containers expand cleanly to fit the wider of happy/recovery rows and
  *   all stacked backtrack routing tiers.
  */
-export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayout {
+export function buildWorkflowStepsDag(
+	workflow: WorkflowSpecV2,
+	options: WorkflowDagLayoutOptions = {}
+): WorkflowDagLayout {
+	const collapsedLoops = options.collapsedLoops ?? new Set<string>();
+	const collapsedRecoveryLoops = options.collapsedRecoveryLoops ?? new Set<string>();
 	const nodes: WorkflowDagNode[] = [];
 	const containers: WorkflowDagContainer[] = [];
 	const edges: WorkflowDagEdge[] = [];
@@ -533,6 +595,9 @@ export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayo
 	const outerIdxMap = new Map(outerOrder.map((s, i) => [s.id, i]));
 	const doneOuterIdx = outerOrder.length;
 	const hasAnyLoop = outerOrder.some((s) => s.kind === 'change_loop');
+	const hasExpandedLoop = outerOrder.some(
+		(s) => s.kind === 'change_loop' && !collapsedLoops.has(s.id)
+	);
 
 	// Pre-count outer overhead edges (replan + non-adjacent skip edges) to guarantee clean top margin!
 	const preOuterReplanPairs = new Set<string>();
@@ -603,7 +668,7 @@ export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayo
 	const outerOverheadArcs = preOuterReplanPairs.size + preOuterSkipPairs.size;
 	const topMargin = 32 + outerOverheadArcs * 24;
 	const loopTopPad = 24 + maxInnerSkipCount * 22;
-	const happyRowY = hasAnyLoop ? topMargin + LOOP_HEADER_H + loopTopPad : topMargin + 16;
+	const happyRowY = hasExpandedLoop ? topMargin + LOOP_HEADER_H + loopTopPad : topMargin + 16;
 	const outerNodeY = happyRowY + Math.round((INNER_H - OUTER_H) / 2);
 
 	let cursorX = 24;
@@ -620,25 +685,9 @@ export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayo
 		if (stage.kind === 'change_loop') {
 			const metrics = loopPreMetrics.get(stage.id)!;
 			const { happy, recovery, innerBacktrackCount, recBacktrackCount } = metrics;
-			const happyCols = Math.max(happy.length, 1);
-			const happyRowWidth = happyCols * INNER_W + Math.max(0, happyCols - 1) * INNER_GAP;
-			const recRowWidth =
-				recovery.length > 0
-					? recovery.length * INNER_W + Math.max(0, recovery.length - 1) * INNER_GAP
-					: 0;
-			// Pass 1 P1 #5: Expand container to fit the WIDER of happy and recovery rows!
-			const containerW = Math.max(happyRowWidth, recRowWidth, 292) + LOOP_PAD_X * 2;
+			const isLoopCollapsed = collapsedLoops.has(stage.id);
+			const isRecCollapsed = collapsedRecoveryLoops.has(stage.id);
 			const hasRec = recovery.length > 0;
-			// Pre-allocate full vertical clearance for all inner backtrack tiers!
-			const backtrackBandH = innerBacktrackCount > 0 ? 22 + innerBacktrackCount * 18 : 22;
-			const recSeparatorY = happyRowY + INNER_H + backtrackBandH + 14;
-			const recY = recSeparatorY + 22;
-			const recBottomClearance = recBacktrackCount > 0 ? 24 + recBacktrackCount * 16 : 0;
-			const containerInnerBottom = hasRec
-				? recY + INNER_H + recBottomClearance + LOOP_PAD_BOTTOM
-				: happyRowY + INNER_H + backtrackBandH + LOOP_PAD_BOTTOM;
-			const containerY = topMargin;
-			const containerH = containerInnerBottom - containerY;
 
 			const execMode = stage.execution ?? 'sequential';
 			const executionLabel =
@@ -652,6 +701,65 @@ export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayo
 			const branchStrategyLabel =
 				workflow.delivery.branch_strategy === 'stacked' ? 'Stacked PRs' : 'Rebase on main';
 
+			if (isLoopCollapsed) {
+				const collapsedW = 248;
+				const collapsedH = 84;
+				const collapsedY = outerNodeY + Math.round((OUTER_H - collapsedH) / 2);
+				const container: WorkflowDagContainer = {
+					loopStageId: stage.id,
+					label: stage.label ?? stage.id,
+					executionLabel,
+					concurrencyBadge,
+					overlapGuard: stage.concurrency_policy === 'block_on_overlap',
+					branchStrategyLabel,
+					x: cursorX,
+					y: collapsedY,
+					width: collapsedW,
+					height: collapsedH,
+					collapsed: true,
+					innerStageCount: stage.stages.length,
+					hasRecoveryLane: hasRec,
+					recoveryStageCount: recovery.length,
+					recoveryCollapsed: isRecCollapsed,
+					recoveryLaneY: null,
+					stage
+				};
+				containers.push(container);
+				outerAnchorByStageId.set(stage.id, {
+					x: container.x,
+					y: container.y,
+					width: container.width,
+					height: container.height,
+					key: `loop:${stage.id}`,
+					idx
+				});
+				maxBottomY = Math.max(maxBottomY, collapsedY + collapsedH + 14);
+				cursorX += collapsedW + OUTER_GAP;
+				continue;
+			}
+
+			const happyCols = Math.max(happy.length, 1);
+			const happyRowWidth = happyCols * INNER_W + Math.max(0, happyCols - 1) * INNER_GAP;
+			const recRowWidth =
+				hasRec && !isRecCollapsed
+					? recovery.length * INNER_W + Math.max(0, recovery.length - 1) * INNER_GAP
+					: 0;
+			// Pass 1 P1 #5: Expand container to fit the WIDER of happy and recovery rows!
+			const containerW = Math.max(happyRowWidth, recRowWidth, 320) + LOOP_PAD_X * 2;
+			// Pre-allocate full vertical clearance for all inner backtrack tiers!
+			const backtrackBandH = innerBacktrackCount > 0 ? 22 + innerBacktrackCount * 18 : 22;
+			const recSeparatorY = happyRowY + INNER_H + backtrackBandH + 14;
+			const recY = recSeparatorY + 26;
+			const recBottomClearance =
+				hasRec && !isRecCollapsed && recBacktrackCount > 0 ? 24 + recBacktrackCount * 16 : 0;
+			const containerInnerBottom = hasRec
+				? isRecCollapsed
+					? recSeparatorY + 34
+					: recY + INNER_H + recBottomClearance + LOOP_PAD_BOTTOM
+				: happyRowY + INNER_H + backtrackBandH + LOOP_PAD_BOTTOM;
+			const containerY = topMargin;
+			const containerH = containerInnerBottom - containerY;
+
 			const container: WorkflowDagContainer = {
 				loopStageId: stage.id,
 				label: stage.label ?? stage.id,
@@ -663,7 +771,11 @@ export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayo
 				y: containerY,
 				width: containerW,
 				height: containerH,
+				collapsed: false,
+				innerStageCount: stage.stages.length,
 				hasRecoveryLane: hasRec,
+				recoveryStageCount: recovery.length,
+				recoveryCollapsed: isRecCollapsed,
 				recoveryLaneY: hasRec ? recSeparatorY : null,
 				stage
 			};
@@ -694,7 +806,7 @@ export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayo
 				nodeByKey.set(key, n);
 			});
 
-			if (hasRec) {
+			if (hasRec && !isRecCollapsed) {
 				const recStartX = Math.max(
 					cursorX + LOOP_PAD_X,
 					cursorX + containerW - LOOP_PAD_X - recRowWidth
@@ -862,9 +974,17 @@ export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayo
 		if (!fromBox || !toBox) continue;
 
 		const fromAnchorY =
-			'loopStageId' in fromBox ? happyRowY + INNER_H / 2 : fromBox.y + fromBox.height / 2;
+			'loopStageId' in fromBox
+				? fromBox.collapsed
+					? fromBox.y + fromBox.height / 2
+					: happyRowY + INNER_H / 2
+				: fromBox.y + fromBox.height / 2;
 		const toAnchorY =
-			'loopStageId' in toBox ? happyRowY + INNER_H / 2 : toBox.y + toBox.height / 2;
+			'loopStageId' in toBox
+				? toBox.collapsed
+					? toBox.y + toBox.height / 2
+					: happyRowY + INNER_H / 2
+				: toBox.y + toBox.height / 2;
 
 		if (edge.kind === 'replan' || edge.kind === 'skip') {
 			// Pass 1 P1 #2: Route non-adjacent forward skips & replan arcs cleanly ABOVE all intervening nodes!
@@ -943,8 +1063,9 @@ export function buildWorkflowStepsDag(workflow: WorkflowSpecV2): WorkflowDagLayo
 		}
 	}
 
-	// 3. Build inner edges for every `change_loop` container
+	// 3. Build inner edges for every expanded `change_loop` container
 	for (const container of containers) {
+		if (container.collapsed) continue;
 		const loopStage = container.stage;
 		const metrics = loopPreMetrics.get(loopStage.id)!;
 		const happyIdx = new Map(metrics.happy.map((s, i) => [s.id, i]));
