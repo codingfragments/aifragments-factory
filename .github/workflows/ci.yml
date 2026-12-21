@@ -56,8 +56,10 @@ jobs:
       - name: Rust workspace tests (incl. ts-rs & workflow parity)
         run: cargo test --workspace
 
-      - name: Pi factory-bridge tests (Bun)
-        run: bun test extensions/pi-factory-bridge/factory-bridge.test.ts
+      - name: Pi factory-bridge & external tracker plugin tests (Bun)
+        run: |
+          bun test extensions/pi-factory-bridge/factory-bridge.test.ts
+          bun test plugins/factory-plugin-github/factory-plugin-github.test.js plugins/factory-plugin-linear/factory-plugin-linear.test.js
 
       - name: Install web dependencies
         run: pnpm --dir web install --frozen-lockfile

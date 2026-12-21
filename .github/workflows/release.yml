@@ -144,6 +144,7 @@ jobs:
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo test --locked --workspace
           bun test extensions/pi-factory-bridge/factory-bridge.test.ts
+          bun test plugins/factory-plugin-github/factory-plugin-github.test.js plugins/factory-plugin-linear/factory-plugin-linear.test.js
           pnpm --dir web install --frozen-lockfile
           pnpm --dir web check
           pnpm --dir web test
@@ -220,6 +221,7 @@ jobs:
             "${STAGE_DIR}/bin" \
             "${STAGE_DIR}/share/aifragments-factory/extensions/pi-factory-bridge" \
             "${STAGE_DIR}/share/aifragments-factory/plugins/factory-plugin-github" \
+            "${STAGE_DIR}/share/aifragments-factory/plugins/factory-plugin-linear" \
             "${STAGE_DIR}/completions"
 
           cp "target/${TARGET}/release/factory" "${STAGE_DIR}/bin/factory"
@@ -229,6 +231,8 @@ jobs:
             "${STAGE_DIR}/share/aifragments-factory/extensions/pi-factory-bridge/factory-bridge.ts"
           cp plugins/factory-plugin-github/factory-plugin-github.mjs \
             "${STAGE_DIR}/share/aifragments-factory/plugins/factory-plugin-github/factory-plugin-github.mjs"
+          cp plugins/factory-plugin-linear/factory-plugin-linear.mjs \
+            "${STAGE_DIR}/share/aifragments-factory/plugins/factory-plugin-linear/factory-plugin-linear.mjs"
           cp readme.md "${STAGE_DIR}/readme.md"
           cp LICENSE "${STAGE_DIR}/LICENSE"
 
@@ -249,6 +253,7 @@ jobs:
           test -x "${ROOT}/bin/factory"
           test -f "${ROOT}/share/aifragments-factory/extensions/pi-factory-bridge/factory-bridge.ts"
           test -f "${ROOT}/share/aifragments-factory/plugins/factory-plugin-github/factory-plugin-github.mjs"
+          test -f "${ROOT}/share/aifragments-factory/plugins/factory-plugin-linear/factory-plugin-linear.mjs"
           test -s "${ROOT}/completions/factory.fish"
           test -s "${ROOT}/completions/_factory"
           test -s "${ROOT}/completions/factory.bash"
