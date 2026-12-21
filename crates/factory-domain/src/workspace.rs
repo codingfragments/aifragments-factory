@@ -307,6 +307,98 @@ pub struct ExternalRequirementRef {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
+pub enum RequirementWorkKind {
+    #[default]
+    Story,
+    Feature,
+    Improvement,
+    Bug,
+    Refactor,
+    Spike,
+    Docs,
+}
+
+impl RequirementWorkKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Story => "story",
+            Self::Feature => "feature",
+            Self::Improvement => "improvement",
+            Self::Bug => "bug",
+            Self::Refactor => "refactor",
+            Self::Spike => "spike",
+            Self::Docs => "docs",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "story" | "user-story" | "user_story" | "epic" => Some(Self::Story),
+            "feature" | "feat" => Some(Self::Feature),
+            "improvement" | "enhancement" | "polish" | "chore" => Some(Self::Improvement),
+            "bug" | "defect" | "fix" | "bugfix" | "regression" => Some(Self::Bug),
+            "refactor" | "refactoring" | "cleanup" | "tech-debt" | "tech_debt" => {
+                Some(Self::Refactor)
+            }
+            "spike" | "research" | "investigation" | "rfc" => Some(Self::Spike),
+            "docs" | "doc" | "documentation" => Some(Self::Docs),
+            _ => None,
+        }
+    }
+
+    /// Infer a work type from tracker/requirement labels using deterministic precedence.
+    pub fn infer_from_labels(labels: &[String]) -> Option<Self> {
+        let lower: Vec<String> = labels
+            .iter()
+            .map(|l| l.trim().to_ascii_lowercase())
+            .collect();
+        let has_any = |needles: &[&str]| {
+            lower.iter().any(|lbl| {
+                needles.iter().any(|n| {
+                    lbl == n
+                        || lbl.strip_prefix("type:").is_some_and(|s| s == *n)
+                        || lbl.strip_prefix("kind:").is_some_and(|s| s == *n)
+                })
+            })
+        };
+        if has_any(&["bug", "defect", "bugfix", "regression"]) {
+            return Some(Self::Bug);
+        }
+        if has_any(&["improvement", "enhancement", "polish"]) {
+            return Some(Self::Improvement);
+        }
+        if has_any(&["feature", "feat"]) {
+            return Some(Self::Feature);
+        }
+        if has_any(&["refactor", "refactoring", "tech-debt", "tech_debt"]) {
+            return Some(Self::Refactor);
+        }
+        if has_any(&["spike", "research", "investigation", "rfc"]) {
+            return Some(Self::Spike);
+        }
+        if has_any(&["docs", "doc", "documentation"]) {
+            return Some(Self::Docs);
+        }
+        if has_any(&["story", "user-story", "user_story", "epic"]) {
+            return Some(Self::Story);
+        }
+        None
+    }
+
+    pub fn recommended_workflow_id(&self) -> &'static str {
+        match self {
+            Self::Story | Self::Feature => "feature-sdlc-v2",
+            Self::Improvement | Self::Bug => "bugfix-fast-v2",
+            Self::Refactor => "refactor-stacked-v2",
+            Self::Spike => "research-spike-v2",
+            Self::Docs => "doc-sync-v2",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
 pub enum RequirementPriority {
     Urgent,
     High,
@@ -332,6 +424,8 @@ pub struct Requirement {
     pub status: RequirementStatus,
     #[serde(default)]
     pub external_ref: Option<ExternalRequirementRef>,
+    #[serde(default)]
+    pub work_kind: RequirementWorkKind,
     #[serde(default)]
     pub priority: RequirementPriority,
     #[serde(default)]
@@ -522,4 +616,102 @@ pub struct PrSetEntry {
     pub url: Option<String>,
     pub state: PrState,
     pub merge_order: u32,
+}
+
+#[cfg(test)]
+mod work_kind_tests {
+    use super::*;
+
+    #[test]
+    fn requirement_work_kind_parses_all_seven_variants_and_aliases() {
+        assert_eq!(
+            RequirementWorkKind::parse_str("story"),
+            Some(RequirementWorkKind::Story)
+        );
+        assert_eq!(
+            RequirementWorkKind::parse_str("feature"),
+            Some(RequirementWorkKind::Feature)
+        );
+        assert_eq!(
+            RequirementWorkKind::parse_str("improvement"),
+            Some(RequirementWorkKind::Improvement)
+        );
+        assert_eq!(
+            RequirementWorkKind::parse_str("enhancement"),
+            Some(RequirementWorkKind::Improvement)
+        );
+        assert_eq!(
+            RequirementWorkKind::parse_str("bug"),
+            Some(RequirementWorkKind::Bug)
+        );
+        assert_eq!(
+            RequirementWorkKind::parse_str("refactor"),
+            Some(RequirementWorkKind::Refactor)
+        );
+        assert_eq!(
+            RequirementWorkKind::parse_str("spike"),
+            Some(RequirementWorkKind::Spike)
+        );
+        assert_eq!(
+            RequirementWorkKind::parse_str("docs"),
+            Some(RequirementWorkKind::Docs)
+        );
+        assert_eq!(RequirementWorkKind::parse_str("unknown"), None);
+    }
+
+    #[test]
+    fn requirement_work_kind_infers_from_labels_with_deterministic_precedence() {
+        assert_eq!(
+            RequirementWorkKind::infer_from_labels(&["type:bug".into(), "feature".into()]),
+            Some(RequirementWorkKind::Bug)
+        );
+        assert_eq!(
+            RequirementWorkKind::infer_from_labels(&["enhancement".into()]),
+            Some(RequirementWorkKind::Improvement)
+        );
+        assert_eq!(
+            RequirementWorkKind::infer_from_labels(&["kind:feature".into()]),
+            Some(RequirementWorkKind::Feature)
+        );
+        assert_eq!(
+            RequirementWorkKind::infer_from_labels(&["documentation".into()]),
+            Some(RequirementWorkKind::Docs)
+        );
+        assert_eq!(
+            RequirementWorkKind::infer_from_labels(&["backend".into()]),
+            None
+        );
+    }
+
+    #[test]
+    fn requirement_work_kind_recommends_expected_default_workflows() {
+        assert_eq!(
+            RequirementWorkKind::Story.recommended_workflow_id(),
+            "feature-sdlc-v2"
+        );
+        assert_eq!(
+            RequirementWorkKind::Feature.recommended_workflow_id(),
+            "feature-sdlc-v2"
+        );
+        assert_eq!(
+            RequirementWorkKind::Improvement.recommended_workflow_id(),
+            "bugfix-fast-v2"
+        );
+        assert_eq!(
+            RequirementWorkKind::Bug.recommended_workflow_id(),
+            "bugfix-fast-v2"
+        );
+        assert_eq!(
+            RequirementWorkKind::Refactor.recommended_workflow_id(),
+            "refactor-stacked-v2"
+        );
+        assert_eq!(
+            RequirementWorkKind::Spike.recommended_workflow_id(),
+            "research-spike-v2"
+        );
+        assert_eq!(
+            RequirementWorkKind::Docs.recommended_workflow_id(),
+            "doc-sync-v2"
+        );
+    }
 }

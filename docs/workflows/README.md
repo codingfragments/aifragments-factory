@@ -24,11 +24,11 @@ All 10 workflows map every stage onto the same **7 global Semantic Board Columns
 
 | Workflow ID | Short Summary | Best Use | Strategy / Execution | Gates |
 |---|---|---|---|---|
-| **[`gsd-waves-v2`](gsd-waves-v2.md)** | GSD spec-driven parallel waves with discuss-phase, dependency DAG fan-out, and UAT sign-off. | Medium-to-large greenfield features or milestone phases with multiple independent workstreams that benefit from parallel wave execution. | `stacked` · **`dependency_dag`** | 2 |
+| **[`gsd-waves-v2`](gsd-waves-v2.md)** | GSD spec-driven parallel waves with discuss-phase, dependency DAG fan-out, and UAT sign-off. | Medium-to-large greenfield features or milestone phases with multiple independent workstreams that benefit from parallel wave execution. | `stacked` · **`dependency_dag`** (`max 3`, overlap-guard) | 2 |
 | **[`superpowers-tdd-v2`](superpowers-tdd-v2.md)** | Superpowers brainstorm, strict test-first writer/implementer isolation, and two-stage spec + quality review. | Security-sensitive code, core domain invariants, public APIs, and bug-prone modules where strict TDD and independent two-stage review matter most. | `rebase_on_main` · `sequential` | 2 |
 | **[`openspec-brownfield-v2`](openspec-brownfield-v2.md)** | OpenSpec brownfield delta-spec workflow that updates living specs inside PRs and archives truth on merge. | Day-to-day feature evolution in mature production or multi-repo codebases where existing behavior and living documentation must stay accurate. | `rebase_on_main` · `sequential` | 2 |
-| **[`ralph-oracle-v2`](ralph-oracle-v2.md)** | Bounded autonomous fresh-context loop iterating against a deterministic test/build oracle with zero inner human gates. | Mechanical migrations, SDK/dependency upgrades, lint or strict-typing sweeps, test backfills, and batch refactors with an unambiguous compiler/test oracle. | `rebase_on_main` · **`dependency_dag`** | 1 *(outer plan sign-off only)* |
-| **[`bmad-agile-v2`](bmad-agile-v2.md)** | BMAD multi-role agile handoffs (`Analyst -> PM PRD -> Architect -> SM Story Sharding -> Dev -> QA`). | Ambiguous, high-stakes product initiatives or cross-team epics where PRD, architecture, and story sharding each merit separate rigor and human sign-off. | `rebase_on_main` · `sequential` | 3 |
+| **[`ralph-oracle-v2`](ralph-oracle-v2.md)** | Bounded autonomous fresh-context loop iterating against a deterministic test/build oracle with zero inner human gates. | Mechanical migrations, SDK/dependency upgrades, lint or strict-typing sweeps, test backfills, and batch refactors with an unambiguous compiler/test oracle. | `rebase_on_main` · **`dependency_dag`** (`max 4`, overlap-guard) | 1 *(outer plan sign-off only)* |
+| **[`bmad-agile-v2`](bmad-agile-v2.md)** | BMAD multi-role agile handoffs (`Analyst -> PM PRD -> Architect -> SM Story Sharding -> Dev -> QA`). | Ambiguous, high-stakes product initiatives or cross-team epics where PRD, architecture, and story sharding each merit separate rigor and human sign-off. | `rebase_on_main` · `sequential` (`max 1`, overlap-guard) | 3 |
 
 > **Legacy Compatibility:** `default-sdlc-v1` remains available as an adapted versionless M1a single-PR 6-stage pipeline for backwards-compatible runs and legacy YAML validation.
 
@@ -71,8 +71,8 @@ factory workflow validate ./my-custom-workflow.yaml
 ```
 
 ### Web Mission Control
-- **Start New Requirement Modal (`/`):** The **Workflow Playbook** selector shows each playbook's short `summary` inline and displays a live preview card underneath with both the **Summary** and highlighted **Best use** guidance (plus branch strategy, execution mode, and gate counts).
-- **Factory Hub (`/hub?tab=workflows`):** Browse all 10 playbooks with `summary` and `best_use` on every catalog card, plus the full longer `description`, delivery policy grid, and stage-by-stage DAG inspector in the detail pane.
+- **New & Start Queued Requirement Modals (`/`):** Pick a **Work Type** (`Story`, `Feature`, `Improvement`, `Bug`, `Refactor`, `Spike`, `Docs`) to surface the **Recommended** workflow first (followed by **Core Workflows**, **Methodology Playbooks**, and **Custom Workflows**), complete with an embedded compact **Interactive Workflow Steps DAG** preview strip showing fan-out concurrency, gates, and PR strategy before launching.
+- **Factory Hub (`/hub?tab=workflows`):** Browse workflows grouped into **Core Workflows**, **Methodology Playbooks**, and **Custom Workflows**, inspect any playbook's full interactive compound **Workflow Steps DAG** (left-to-right happy spine, layered `Per-Change Fan-Out · Change (1 PR)` box, muted recovery/conflict sub-lane, `Show all transition labels` toggle, and click-to-inspect step panel).
 
 ---
 

@@ -9,12 +9,20 @@
 		stageKindBadgeClasses,
 		statusBadgeClasses
 	} from '$lib/board';
+	import WorkflowStepsDag from '$lib/components/WorkflowStepsDag.svelte';
+	import type { Requirement, RequirementWorkKind } from '$lib/generated';
 	import {
 		getWorkflowDisplayMeta,
 		LEGACY_V1_WORKFLOW_META,
 		summarizeWorkflowStages
 	} from '$lib/hub';
 	import { missionStore } from '$lib/store.svelte';
+	import {
+		getWorkKindMeta,
+		groupWorkflowsForCatalog,
+		recommendWorkflowIdForWorkKind,
+		REQUIREMENT_WORK_KINDS
+	} from '$lib/workflow-dag';
 
 	const swimlanes = $derived(buildProjectSwimlanes(missionStore.snapshot));
 
@@ -26,18 +34,129 @@
 	let prompt = $state('');
 	let launching = $state(false);
 
-	// M1a/v2: Full Requirement launcher with Workflow v2 playbook selector
+	// M1a/v2: Full Requirement launcher with Work Type + Recommended-first Workflow selector & compact DAG
 	let newReqOpen = $state(false);
 	let selectedProjectId = $state('');
 	let selectedRepoIds = $state<string[]>([]);
+	let selectedWorkKind = $state<RequirementWorkKind>('story');
 	let selectedWorkflowId = $state('feature-sdlc-v2');
+	let userOverrodeWorkflow = $state(false);
 	let newReqTitle = $state('');
 	let newReqDescription = $state('');
 	let newReqError = $state<string | null>(null);
 	let startingReq = $state(false);
 	let queueingReq = $state(false);
-	let startingBacklogId = $state<string | null>(null);
+
+	// Start Queued Requirement modal (with Recommended-first workflow + compact DAG preview)
+	let startQueuedReq = $state<Requirement | null>(null);
+	let queuedRepoIds = $state<string[]>([]);
+	let queuedWorkflowId = $state('feature-sdlc-v2');
+	let startingQueuedModal = $state(false);
+	let startQueuedError = $state<string | null>(null);
 	let backlogErrors = $state<Record<string, string>>({});
+
+	const workflowCatalogGroups = $derived(groupWorkflowsForCatalog(missionStore.workflows));
+	const selectedProject = $derived(
+		missionStore.snapshot.projects.find((p) => p.id === selectedProjectId) ?? null
+	);
+	const recommendedNewWorkflowId = $derived(
+		recommendWorkflowIdForWorkKind(
+			selectedWorkKind,
+			missionStore.workflows,
+			selectedProject?.workflow_id
+		)
+	);
+	const recommendedNewWorkflowSpec = $derived(
+		missionStore.workflows.find((w) => w.id === recommendedNewWorkflowId) ?? null
+	);
+	const queuedProject = $derived(
+		startQueuedReq
+			? (missionStore.snapshot.projects.find((p) => p.id === startQueuedReq!.project_id) ?? null)
+			: null
+	);
+	const queuedProjectRepos = $derived(
+		startQueuedReq
+			? missionStore.snapshot.repositories.filter((r) => r.project_id === startQueuedReq!.project_id)
+			: []
+	);
+	const recommendedQueuedWorkflowId = $derived(
+		startQueuedReq
+			? (startQueuedReq.preferred_workflow_id &&
+				missionStore.workflows.some((w) => w.id === startQueuedReq!.preferred_workflow_id)
+					? startQueuedReq.preferred_workflow_id
+					: recommendWorkflowIdForWorkKind(
+							startQueuedReq.work_kind,
+							missionStore.workflows,
+							queuedProject?.workflow_id
+						))
+			: 'feature-sdlc-v2'
+	);
+	const recommendedQueuedWorkflowSpec = $derived(
+		missionStore.workflows.find((w) => w.id === recommendedQueuedWorkflowId) ?? null
+	);
+	const queuedWorkflowSpec = $derived(
+		missionStore.workflows.find((w) => w.id === queuedWorkflowId) ?? null
+	);
+
+	function selectWorkKind(kind: RequirementWorkKind) {
+		selectedWorkKind = kind;
+		if (!userOverrodeWorkflow) {
+			selectedWorkflowId = recommendWorkflowIdForWorkKind(
+				kind,
+				missionStore.workflows,
+				selectedProject?.workflow_id
+			);
+		}
+	}
+
+	function openStartQueuedModal(req: Requirement) {
+		startQueuedReq = req;
+		const projRepos = missionStore.snapshot.repositories
+			.filter((r) => r.project_id === req.project_id)
+			.map((r) => r.id);
+		queuedRepoIds = req.target_repo_ids.length > 0 ? [...req.target_repo_ids] : projRepos;
+		const proj = missionStore.snapshot.projects.find((p) => p.id === req.project_id);
+		queuedWorkflowId =
+			req.preferred_workflow_id &&
+			missionStore.workflows.some((w) => w.id === req.preferred_workflow_id)
+				? req.preferred_workflow_id
+				: recommendWorkflowIdForWorkKind(req.work_kind, missionStore.workflows, proj?.workflow_id);
+		startQueuedError = null;
+	}
+
+	function toggleQueuedRepo(repoId: string) {
+		queuedRepoIds = queuedRepoIds.includes(repoId)
+			? queuedRepoIds.filter((id) => id !== repoId)
+			: [...queuedRepoIds, repoId];
+	}
+
+	async function handleConfirmStartQueued(e: SubmitEvent) {
+		e.preventDefault();
+		if (!startQueuedReq) return;
+		if (queuedRepoIds.length === 0) {
+			startQueuedError = 'Select at least one target repository before starting.';
+			return;
+		}
+		startingQueuedModal = true;
+		startQueuedError = null;
+		try {
+			const resp = await factoryApi.startQueuedRequirement(startQueuedReq.id, {
+				target_repo_ids: queuedRepoIds,
+				workflow_id: queuedWorkflowId,
+				workflow_yaml: queuedWorkflowSpec ? JSON.stringify(queuedWorkflowSpec) : null,
+				delivery_override: null,
+				skip_enqueue: false
+			});
+			startQueuedReq = null;
+			await missionStore.refreshState();
+			await goto(`/runs/${resp.run_id}`);
+		} catch (err) {
+			startQueuedError =
+				err instanceof Error ? err.message : 'Failed to start queued requirement.';
+		} finally {
+			startingQueuedModal = false;
+		}
+	}
 
 	function queuedBacklogForProject(projectId: string) {
 		const startedReqIds = new Set(missionStore.snapshot.runs.map((r) => r.requirement_id));
@@ -68,6 +187,7 @@
 				title: newReqTitle.trim(),
 				description: newReqDescription.trim(),
 				target_repo_ids: selectedRepoIds,
+				work_kind: selectedWorkKind,
 				priority: 'normal',
 				labels: [],
 				preferred_workflow_id: selectedWorkflowId,
@@ -82,26 +202,6 @@
 			newReqError = err instanceof Error ? err.message : 'Failed to queue requirement.';
 		} finally {
 			queueingReq = false;
-		}
-	}
-
-	async function handleStartQueuedRequirement(requirementId: string) {
-		startingBacklogId = requirementId;
-		const nextErrors = { ...backlogErrors };
-		delete nextErrors[requirementId];
-		backlogErrors = nextErrors;
-		try {
-			const resp = await factoryApi.startQueuedRequirement(requirementId);
-			await missionStore.refreshState();
-			await goto(`/runs/${resp.run_id}`);
-		} catch (err) {
-			backlogErrors = {
-				...backlogErrors,
-				[requirementId]:
-					err instanceof Error ? err.message : 'Failed to start queued requirement.'
-			};
-		} finally {
-			startingBacklogId = null;
 		}
 	}
 
@@ -121,8 +221,6 @@
 	const selectedWorkflowStages = $derived(
 		selectedWorkflowSpec ? summarizeWorkflowStages(selectedWorkflowSpec) : null
 	);
-	// P1 #1: Require connected live session + fresh, error-free catalog load before submitting
-	// any v2 playbook so disconnect/reconnect races can never send a stale specification!
 	const selectedWorkflowReady = $derived(
 		selectedWorkflowId === 'default-sdlc-v1' ||
 			missionStore.staticMode ||
@@ -138,6 +236,13 @@
 		selectedRepoIds = missionStore.snapshot.repositories
 			.filter((r) => r.project_id === selectedProjectId)
 			.map((r) => r.id);
+		selectedWorkKind = 'story';
+		userOverrodeWorkflow = false;
+		selectedWorkflowId = recommendWorkflowIdForWorkKind(
+			'story',
+			missionStore.workflows,
+			firstProj?.workflow_id
+		);
 		newReqError = null;
 		newReqOpen = true;
 	}
@@ -147,6 +252,14 @@
 		selectedRepoIds = missionStore.snapshot.repositories
 			.filter((r) => r.project_id === projectId)
 			.map((r) => r.id);
+		if (!userOverrodeWorkflow) {
+			const proj = missionStore.snapshot.projects.find((p) => p.id === projectId);
+			selectedWorkflowId = recommendWorkflowIdForWorkKind(
+				selectedWorkKind,
+				missionStore.workflows,
+				proj?.workflow_id
+			);
+		}
 	}
 
 	function toggleRepoSelection(repoId: string) {
@@ -179,6 +292,7 @@
 				title: newReqTitle,
 				description: newReqDescription,
 				target_repo_ids: selectedRepoIds,
+				work_kind: selectedWorkKind,
 				workflow_yaml: workflowYaml
 			});
 			if (runId) {
@@ -291,6 +405,7 @@
 						</div>
 
 						{#each backlogItems as queued (queued.id)}
+							{@const qKind = getWorkKindMeta(queued.work_kind)}
 							<div
 								class="rounded-lg border border-ctp-lavender/40 bg-ctp-base/80 p-2.5 space-y-2 transition"
 							>
@@ -298,6 +413,11 @@
 									{queued.title}
 								</div>
 								<div class="flex flex-wrap items-center gap-1 text-[10px]">
+									<span
+										class="rounded border px-1.5 py-0.5 font-mono text-[9px] uppercase {qKind.badgeClass}"
+									>
+										{qKind.label}
+									</span>
 									<span
 										class="rounded border border-ctp-lavender/40 bg-ctp-lavender/15 px-1.5 py-0.5 font-mono text-[9px] uppercase text-ctp-lavender"
 									>
@@ -330,17 +450,17 @@
 								{#if !missionStore.staticMode}
 									<button
 										type="button"
-										disabled={startingBacklogId === queued.id}
-										onclick={() => void handleStartQueuedRequirement(queued.id)}
-										class="w-full rounded bg-ctp-action-primary hover:bg-ctp-action-primary-hover disabled:opacity-40 px-2 py-1 text-[11px] font-semibold text-ctp-action-primary-text cursor-pointer"
+										onclick={() => openStartQueuedModal(queued)}
+										class="w-full rounded bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-2 py-1 text-[11px] font-semibold text-ctp-action-primary-text cursor-pointer"
 									>
-										{startingBacklogId === queued.id ? 'Starting…' : 'Start Run'}
+										Review &amp; Start…
 									</button>
 								{/if}
 							</div>
 						{/each}
 
 						{#each cards as card (card.run.id)}
+							{@const cKind = card.requirement ? getWorkKindMeta(card.requirement.work_kind) : null}
 							<div
 								class="rounded-lg border p-2.5 space-y-2 transition {card.needsAttention
 									? 'border-ctp-yellow/60 bg-ctp-base shadow-sm'
@@ -353,6 +473,13 @@
 									>
 										{card.requirement?.title ?? card.run.id}
 									</a>
+									{#if cKind}
+										<span
+											class="shrink-0 rounded border px-1.5 py-0.2 font-mono text-[9px] uppercase {cKind.badgeClass}"
+										>
+											{cKind.label}
+										</span>
+									{/if}
 								</div>
 
 								<!-- RFC-004 §3.2: Private per-card stage label + semantic column badge + semantic kind -->
@@ -446,7 +573,7 @@
 
 {#if newReqOpen}
 	<div class="fixed inset-0 z-50 flex items-center justify-center bg-ctp-crust/80 backdrop-blur-xs p-4">
-		<div class="w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-xl border border-ctp-surface1 bg-ctp-mantle shadow-2xl">
+		<div class="w-full max-w-2xl max-h-[92vh] overflow-y-auto rounded-xl border border-ctp-surface1 bg-ctp-mantle shadow-2xl">
 			<div class="px-5 py-4 border-b border-ctp-surface0 flex items-center justify-between">
 				<div>
 					<h2 class="text-sm font-semibold text-ctp-text">Start New Requirement</h2>
@@ -485,27 +612,64 @@
 					</select>
 				</label>
 
+				<div class="space-y-1.5">
+					<span class="text-ctp-subtext0 block">Work Type</span>
+					<div class="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+						{#each REQUIREMENT_WORK_KINDS as wk (wk.kind)}
+							{@const active = selectedWorkKind === wk.kind}
+							<button
+								type="button"
+								onclick={() => selectWorkKind(wk.kind)}
+								class="text-left rounded-md border px-2.5 py-1.5 transition cursor-pointer {active
+									? wk.badgeClass
+									: 'border-ctp-surface1 bg-ctp-base text-ctp-subtext0 hover:border-ctp-surface2'}"
+							>
+								<div class="font-semibold text-[11px]">{wk.label}</div>
+								<div class="text-[9.5px] opacity-85 truncate">{wk.shortHint}</div>
+							</button>
+						{/each}
+					</div>
+				</div>
+
 				<div class="space-y-2">
 					<label class="space-y-1 block">
-						<span class="text-ctp-subtext0">Workflow Playbook</span>
+						<span class="text-ctp-subtext0">Workflow</span>
 						<select
-							bind:value={selectedWorkflowId}
+							value={selectedWorkflowId}
+							onchange={(e) => {
+								selectedWorkflowId = (e.currentTarget as HTMLSelectElement).value;
+								userOverrodeWorkflow = true;
+							}}
 							class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-ctp-text"
 						>
-							{#each missionStore.workflows as wf (wf.id)}
-								{@const meta = getWorkflowDisplayMeta(wf)}
-								<option value={wf.id}>
-									{wf.id} ({wf.delivery.branch_strategy}) — {meta.summary}
-								</option>
+							{#if recommendedNewWorkflowSpec}
+								{@const recMeta = getWorkflowDisplayMeta(recommendedNewWorkflowSpec)}
+								<optgroup label="Recommended for {getWorkKindMeta(selectedWorkKind).label}">
+									<option value={recommendedNewWorkflowSpec.id}>
+										★ {recommendedNewWorkflowSpec.id} — {recMeta.summary}
+									</option>
+								</optgroup>
+							{/if}
+							{#each workflowCatalogGroups as sec (sec.group)}
+								<optgroup label={sec.title}>
+									{#each sec.workflows as wf (wf.id)}
+										{@const meta = getWorkflowDisplayMeta(wf)}
+										<option value={wf.id}>
+											{wf.id} ({wf.delivery.branch_strategy}) — {meta.summary}
+										</option>
+									{/each}
+								</optgroup>
 							{/each}
-							<option value="default-sdlc-v1">
-								default-sdlc-v1 — {LEGACY_V1_WORKFLOW_META.summary}
-							</option>
+							<optgroup label="Legacy">
+								<option value="default-sdlc-v1">
+									default-sdlc-v1 — {LEGACY_V1_WORKFLOW_META.summary}
+								</option>
+							</optgroup>
 						</select>
 					</label>
 
 					{#if selectedWorkflowMeta}
-						<div class="rounded-lg border border-ctp-surface1 bg-ctp-base/90 p-3 space-y-2">
+						<div class="rounded-lg border border-ctp-surface1 bg-ctp-base/90 p-3 space-y-2.5">
 							<div class="flex flex-wrap items-center justify-between gap-2">
 								<span class="font-mono text-[11px] font-semibold text-ctp-lavender">
 									{selectedWorkflowId}
@@ -513,11 +677,11 @@
 								{#if selectedWorkflowSpec && selectedWorkflowStages}
 									<div class="flex flex-wrap items-center gap-1.5 text-[10px] font-mono text-ctp-subtext0">
 										<span class="rounded border border-ctp-surface1 bg-ctp-mantle px-1.5 py-0.5">
-											{selectedWorkflowSpec.delivery.branch_strategy}
+											{selectedWorkflowSpec.delivery.branch_strategy === 'stacked' ? 'stacked PRs' : 'rebase on main'}
 										</span>
 										{#if selectedWorkflowStages.changeExecutionMode}
 											<span class="rounded border border-ctp-surface1 bg-ctp-mantle px-1.5 py-0.5">
-												{selectedWorkflowStages.changeExecutionMode}
+												{selectedWorkflowStages.changeExecutionMode === 'dependency_dag' ? 'parallel DAG' : 'sequential'}
 											</span>
 										{/if}
 										<span>
@@ -535,6 +699,9 @@
 									<span class="font-semibold text-ctp-teal">Best use:</span>
 									{selectedWorkflowMeta.bestUse}
 								</p>
+							{/if}
+							{#if selectedWorkflowSpec}
+								<WorkflowStepsDag workflow={selectedWorkflowSpec} compact={true} />
 							{/if}
 						</div>
 					{/if}
@@ -731,6 +898,117 @@
 						class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover disabled:opacity-50 px-4 py-1.5 font-semibold text-ctp-action-primary-text cursor-pointer"
 					>
 						{launching ? 'Launching...' : 'Launch in Rex'}
+					</button>
+				</div>
+			</form>
+		</div>
+	</div>
+{/if}
+
+{#if startQueuedReq}
+	{@const qKindMeta = getWorkKindMeta(startQueuedReq.work_kind)}
+	<div class="fixed inset-0 z-50 flex items-center justify-center bg-ctp-crust/80 backdrop-blur-xs p-4">
+		<div class="w-full max-w-2xl max-h-[92vh] overflow-y-auto rounded-xl border border-ctp-surface1 bg-ctp-mantle shadow-2xl">
+			<div class="px-5 py-4 border-b border-ctp-surface0 flex items-center justify-between">
+				<div class="space-y-1">
+					<div class="flex flex-wrap items-center gap-2">
+						<h2 class="text-sm font-semibold text-ctp-text">Start Queued Requirement</h2>
+						<span class="rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase {qKindMeta.badgeClass}">
+							{qKindMeta.label}
+						</span>
+					</div>
+					<p class="text-xs text-ctp-subtext0 line-clamp-1">{startQueuedReq.title}</p>
+				</div>
+				<button
+					type="button"
+					onclick={() => (startQueuedReq = null)}
+					class="text-ctp-subtext0 hover:text-ctp-text cursor-pointer"
+				>
+					✕
+				</button>
+			</div>
+
+			<form onsubmit={handleConfirmStartQueued} class="p-5 space-y-3 text-xs">
+				{#if startQueuedError}
+					<div class="rounded-md border border-ctp-red/50 bg-ctp-red/15 px-3 py-2 text-xs text-ctp-status-red">
+						{startQueuedError}
+					</div>
+				{/if}
+
+				{#if startQueuedReq.description}
+					<p class="rounded-md border border-ctp-surface0 bg-ctp-base/70 px-3 py-2 text-[11px] text-ctp-subtext1 whitespace-pre-wrap max-h-28 overflow-y-auto">
+						{startQueuedReq.description}
+					</p>
+				{/if}
+
+				<div class="space-y-2">
+					<label class="space-y-1 block">
+						<span class="text-ctp-subtext0">Workflow</span>
+						<select
+							bind:value={queuedWorkflowId}
+							class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-ctp-text"
+						>
+							{#if recommendedQueuedWorkflowSpec}
+								{@const recMeta = getWorkflowDisplayMeta(recommendedQueuedWorkflowSpec)}
+								<optgroup label="Recommended for this {qKindMeta.label}">
+									<option value={recommendedQueuedWorkflowSpec.id}>
+										★ {recommendedQueuedWorkflowSpec.id} — {recMeta.summary}
+									</option>
+								</optgroup>
+							{/if}
+							{#each workflowCatalogGroups as sec (sec.group)}
+								<optgroup label={sec.title}>
+									{#each sec.workflows as wf (wf.id)}
+										{@const meta = getWorkflowDisplayMeta(wf)}
+										<option value={wf.id}>
+											{wf.id} ({wf.delivery.branch_strategy}) — {meta.summary}
+										</option>
+									{/each}
+								</optgroup>
+							{/each}
+						</select>
+					</label>
+
+					{#if queuedWorkflowSpec}
+						<div class="rounded-lg border border-ctp-surface1 bg-ctp-base/90 p-3">
+							<WorkflowStepsDag workflow={queuedWorkflowSpec} compact={true} />
+						</div>
+					{/if}
+				</div>
+
+				<div class="space-y-1.5">
+					<span class="text-ctp-subtext0 block">Target Repositories (1..N isolated worktrees)</span>
+					<div class="grid sm:grid-cols-2 gap-1.5">
+						{#each queuedProjectRepos as repo (repo.id)}
+							{@const checked = queuedRepoIds.includes(repo.id)}
+							<button
+								type="button"
+								onclick={() => toggleQueuedRepo(repo.id)}
+								class="text-left rounded-md border px-2.5 py-2 transition cursor-pointer {checked
+									? 'border-ctp-lavender bg-ctp-lavender/18 text-ctp-text'
+									: 'border-ctp-surface1 bg-ctp-base text-ctp-subtext0'}"
+							>
+								<div class="font-mono font-medium">{checked ? '☑' : '☐'} {repo.slug}</div>
+								<div class="text-[10px] text-ctp-overlay1 truncate">{repo.local_path}</div>
+							</button>
+						{/each}
+					</div>
+				</div>
+
+				<div class="flex justify-end gap-2 pt-2">
+					<button
+						type="button"
+						onclick={() => (startQueuedReq = null)}
+						class="rounded-md border border-ctp-surface1 px-3 py-1.5 text-ctp-subtext1 hover:bg-ctp-surface0 cursor-pointer"
+					>
+						Cancel
+					</button>
+					<button
+						type="submit"
+						disabled={startingQueuedModal || queuedRepoIds.length === 0 || !queuedWorkflowSpec}
+						class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover disabled:opacity-40 px-4 py-1.5 font-semibold text-ctp-action-primary-text cursor-pointer"
+					>
+						{startingQueuedModal ? 'Starting Pipeline…' : 'Start Pipeline'}
 					</button>
 				</div>
 			</form>

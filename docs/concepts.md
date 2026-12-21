@@ -13,14 +13,24 @@
 
 ```text
 Project (1..N Repositories + policies + optional memory_root)
- └── Requirement (1..N running concurrently, tagged with `workflow_family`)
+ └── Requirement (1..N in Backlog or Active; typed by `work_kind`: Story | Feature | Improvement | Bug | Refactor | Spike | Docs)
       └── Run (immutable pinned instance of a Workflow playbook)
            ├── Outer Stages (`enqueue`, `discover`, `discuss`, `plan`, `plan_signoff`, `doc`)
            └── Plan v1..vN (first-class versioned entity declaring 1..N Changes; 1 active at a time)
                 └── Change (1 single-repo PR or 1 coordinated multi-repo PR set; isolated worktree)
                      ├── ChangeRepoPr (1..N per-repo PRs + stacked lineage + restack checkpoints)
-                     └── StageAttempt (one execution/retry of a `harness`, `human`, or `wait` stage)
+                     └── StageAttempt (one execution/retry of an AI Agent, Human Gate, or External Wait stage)
 ```
+
+### Requirement Work Types (`work_kind`)
+Every inbound `Requirement` carries a first-class **`work_kind`** classification (inferred automatically from GitHub/Linear/feedback labels when omitted, or chosen explicitly via CLI `--kind`, MCP, and Web UI):
+- **`story`** — Larger multi-step user capability decomposed via a `Plan` into `1..N` Changes (recommends the project default or `feature-sdlc-v2`).
+- **`feature`** — Smaller, focused new capability usually delivered in 1 Change / 1 PR (recommends `feature-sdlc-v2`).
+- **`improvement`** — *"Neutral bug"* changing or refining existing behavior without fixing a fault (recommends `bugfix-fast-v2`).
+- **`bug`** — Defect or regression fix (recommends `bugfix-fast-v2`, 1 Change / 1 PR without upfront Plan ceremony).
+- **`refactor`** — Structural cleanup, module extraction, or migration (recommends `refactor-stacked-v2`).
+- **`spike`** — Read-only exploration / ADR investigation with 0 PRs (recommends `research-spike-v2`).
+- **`docs`** — Documentation audit & sync (recommends `doc-sync-v2`).
 
 ### Why Separate `Plan` From `Change`?
 A real engineering requirement rarely maps 1:1 to a single giant PR. Separating a **versioned `Plan`** from **1..N `Change`s** enables:
@@ -34,11 +44,11 @@ A real engineering requirement rarely maps 1:1 to a single giant PR. Separating 
 
 Workflows are declarative YAML state-machine DAGs — you can compose custom stage sequences and transition graphs freely, while selected delivery, conflict-resolution, and merge hooks recognize conventional stage IDs (`push_pr`, `merge`, `merge_verify`, `test_review`). Every Run pins its full `workflow_yaml` at launch so editing a playbook later never corrupts in-flight work.
 
-### Four Stage Executor Kinds
-1. **`kind: harness`** — Spawns an always-interactive coding agent (`pi.dev` today; future Claude Code / Codex or PTY fallback in M3) bound to a **Persona** inside a Rex pane (`discover`, `discuss`, `plan`, `implement`, `test_review`, `push_pr`, `conflict_resolve`, `merge_verify`, `merge`, `doc`).
-2. **`kind: human`** — Pure human decision phase (**zero harness, zero tokens, zero Rex pane**). Opens a coordinator-only `HumanStageDecision` gate in the Web UI, `factory-tui`, and `factory gate` CLI waiting for an explicit named transition (`start`, `approve`, `revise`, `cancel`) — optionally accepting a validated `plan.yaml` override when `allow_plan_edit: true`.
-3. **`kind: wait`** — Asynchronous external sensor phase (**zero harness, zero tokens**). Parks a Change in `WaitingForExternal` (e.g., `pr_review_wait`) while a coordinator-polled external JSON-RPC plugin watches for PR review comments, failing CI checks, approvals, or external merges without keeping an LLM session open.
-4. **`kind: change_loop`** — Fans out the 1..N `Change`s declared in `plan.yaml#changes`, running them `sequential` by default or concurrently via opt-in `dependency_dag` scheduling.
+### Four Stage Executor Kinds (Plain-English UI Labels)
+1. **`kind: harness` (*AI Agent*)** — Spawns an always-interactive coding agent (`pi.dev` today; future Claude Code / Codex or PTY fallback in M3) bound to a **Persona** inside a Rex pane (`discover`, `discuss`, `plan`, `implement`, `test_review`, `push_pr`, `conflict_resolve`, `merge_verify`, `merge`, `doc`).
+2. **`kind: human` (*Human Gate · 0 tokens*)** — Pure human decision phase (**zero harness, zero tokens, zero Rex pane**). Opens a coordinator-only `HumanStageDecision` gate in the Web UI, `factory-tui`, and `factory gate` CLI waiting for an explicit named transition (`start`, `approve`, `revise`, `cancel`) — optionally accepting a validated `plan.yaml` override when `allow_plan_edit: true`.
+3. **`kind: wait` (*External Wait · 0 tokens*)** — Asynchronous external sensor phase (**zero harness, zero tokens**). Parks a Change in `WaitingForExternal` (e.g., `pr_review_wait`) while a coordinator-polled external JSON-RPC plugin watches for PR review comments, failing CI checks, approvals, or external merges without keeping an LLM session open.
+4. **`kind: change_loop` (*Per-Change Fan-Out · Change (1 PR)*)** — Fans out the 1..N `Change`s declared in `plan.yaml#changes`, running them `sequential` by default or concurrently via opt-in `dependency_dag` scheduling bounded by `max_concurrent_changes` and `concurrency_policy: block_on_overlap`.
 
 ```mermaid
 flowchart LR

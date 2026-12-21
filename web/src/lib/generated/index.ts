@@ -119,6 +119,7 @@ export type * from './Repository';
 export type * from './Requirement';
 export type * from './RequirementPriority';
 export type * from './RequirementStatus';
+export type * from './RequirementWorkKind';
 export type * from './RequirementWorkspace';
 export type * from './ResolveGateRequest';
 export type * from './ResolveGateResponse';

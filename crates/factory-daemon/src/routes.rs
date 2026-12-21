@@ -447,6 +447,7 @@ async fn post_launch_stage(
         workflow_family: "feature-sdlc".into(),
         status: RequirementStatus::Active,
         external_ref: None,
+        work_kind: RequirementWorkKind::default(),
         priority: RequirementPriority::Normal,
         labels: vec![],
         preferred_workflow_id: None,
@@ -1280,6 +1281,7 @@ async fn post_start_requirement(
                 title: req.title,
                 description: req.description,
                 target_repo_ids: req.target_repo_ids,
+                work_kind: req.work_kind,
                 workflow_yaml: req.workflow_yaml,
             },
         )
@@ -1491,6 +1493,11 @@ fn build_queued_requirement_from_request(
         .map(|s| s.workflow_family)
         .unwrap_or_else(|| "feature-sdlc".to_string());
 
+    let work_kind = req
+        .work_kind
+        .or_else(|| RequirementWorkKind::infer_from_labels(&labels))
+        .unwrap_or_default();
+
     Ok(Requirement {
         id: req_id,
         project_id: project.id,
@@ -1501,6 +1508,7 @@ fn build_queued_requirement_from_request(
         workflow_family,
         status: RequirementStatus::Queued,
         external_ref,
+        work_kind,
         priority: req.priority,
         labels,
         preferred_workflow_id,
@@ -1809,6 +1817,7 @@ async fn post_sync_tracker_requirements(
                 title: issue.title,
                 description: issue.description,
                 target_repo_ids,
+                work_kind: None,
                 priority: issue.priority.unwrap_or_default(),
                 labels: issue.labels,
                 preferred_workflow_id,
@@ -2287,6 +2296,7 @@ async fn post_promote_feedback(
         PromoteFeedbackRequest {
             project_id: None,
             target_repo_ids: vec![],
+            work_kind: None,
             priority: RequirementPriority::Normal,
             labels: vec![],
             preferred_workflow_id: None,
@@ -2314,6 +2324,11 @@ async fn post_promote_feedback(
         })?;
         let mut labels = req.labels;
         labels.push("feedback".into());
+        let inferred_kind = req.work_kind.or(match fb.kind {
+            FeedbackKind::Bug => Some(RequirementWorkKind::Bug),
+            FeedbackKind::Feature => Some(RequirementWorkKind::Feature),
+            FeedbackKind::Idea | FeedbackKind::Polish => Some(RequirementWorkKind::Improvement),
+        });
         let create_req = CreateRequirementRequest {
             project_id: project_sel,
             title: fb.title.clone(),
@@ -2323,6 +2338,7 @@ async fn post_promote_feedback(
                 fb.notes.clone()
             },
             target_repo_ids: req.target_repo_ids,
+            work_kind: inferred_kind,
             priority: req.priority,
             labels,
             preferred_workflow_id: req.preferred_workflow_id,

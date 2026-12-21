@@ -359,6 +359,7 @@ async fn superpowers_tdd_delivers_stage_prompt_outputs_and_task_memory_handoffs(
                 title: "RBAC verification".into(),
                 description: "Verify token signatures strictly.".into(),
                 target_repo_ids: vec!["repo-api".into()],
+                work_kind: None,
                 workflow_yaml: Some(SUPERPOWERS_TDD_V2_YAML.into()),
             },
         )
@@ -485,6 +486,7 @@ async fn gsd_waves_parallel_change_task_memory_isolation_and_budget_cap() {
                 description:
                     "Run two wave-1 Changes concurrently with strict task-memory isolation.".into(),
                 target_repo_ids: vec!["repo-api".into()],
+                work_kind: None,
                 workflow_yaml: Some(GSD_WAVES_V2_YAML.into()),
             },
         )
@@ -695,6 +697,7 @@ async fn ralph_oracle_delivers_prompt_and_auto_replans_without_replacement_draft
                 title: "Strict typing sweep".into(),
                 description: "Migrate packages until oracle passes.".into(),
                 target_repo_ids: vec!["repo-api".into()],
+                work_kind: None,
                 workflow_yaml: Some(RALPH_ORACLE_V2_YAML.into()),
             },
         )
@@ -907,6 +910,7 @@ changes:
                 title: "Custom replan target".into(),
                 description: "Verify dynamic plan_invalidated lookup.".into(),
                 target_repo_ids: vec!["repo-api".into()],
+                work_kind: None,
                 workflow_yaml: Some(custom_yaml),
             },
         )
@@ -976,6 +980,7 @@ async fn methodology_workflow_conflict_recovery_through_revision_reverify_and_pu
                 description: "Verify full conflict_resolve -> merge_verify -> test_review -> revision -> re-verify -> publish."
                     .into(),
                 target_repo_ids: vec!["repo-api".into()],
+                work_kind: None,
                 workflow_yaml: Some(GSD_WAVES_V2_YAML.into()),
             },
         )
@@ -1341,6 +1346,7 @@ async fn task_memory_validation_replay_idempotency_and_truncation_rejection() {
                 title: "Task memory guard".into(),
                 description: "Verify truncation failure and replay idempotency.".into(),
                 target_repo_ids: vec!["repo-api".into()],
+                work_kind: None,
                 workflow_yaml: Some(GSD_WAVES_V2_YAML.into()),
             },
         )
@@ -1515,6 +1521,7 @@ stages:
                 title: "Singleton task memory test".into(),
                 description: "Verify initiative write on flat singleton workflow.".into(),
                 target_repo_ids: vec!["repo-api".into()],
+                work_kind: None,
                 workflow_yaml: Some(flat_yaml.into()),
             },
         )
@@ -1641,6 +1648,7 @@ stages:
                 title: "Matching outer/inner stage IDs".into(),
                 description: "Outer `check` must not be misclassified as inner `check`.".into(),
                 target_repo_ids: vec!["repo-api".into()],
+                work_kind: None,
                 workflow_yaml: Some(same_id_yaml.into()),
             },
         )

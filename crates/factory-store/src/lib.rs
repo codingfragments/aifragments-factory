@@ -106,6 +106,11 @@ const MIGRATIONS: &[MigrationSpec] = &[
         sql: include_str!("../migrations/0008_tracker_sync_cursors.sql"),
         requires_fk_rebuild: false,
     },
+    MigrationSpec {
+        version: 9,
+        sql: include_str!("../migrations/0009_requirement_work_kind.sql"),
+        requires_fk_rebuild: false,
+    },
 ];
 
 /// RAII guard restoring `PRAGMA foreign_keys = ON` after an outside-transaction table-rebuild migration.
@@ -1634,6 +1639,7 @@ impl FactoryStore {
         let repos_json = serde_json::to_string(&req.target_repo_ids)?;
         let status = encode_enum(&req.status)?;
         let priority = encode_enum(&req.priority)?;
+        let work_kind = encode_enum(&req.work_kind)?;
         let labels_json = serde_json::to_string(&req.labels)?;
         let (source_plugin, external_id, external_key, external_url) = match &req.external_ref {
             Some(er) => (
@@ -1648,9 +1654,9 @@ impl FactoryStore {
             "INSERT INTO requirements (
                 id, project_id, slug, title, description, target_repos_json, workflow_family,
                 status, source_plugin, external_id, external_key, external_url,
-                priority, labels_json, preferred_workflow_id, external_metadata_json, created_at_ms
+                work_kind, priority, labels_json, preferred_workflow_id, external_metadata_json, created_at_ms
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
              ON CONFLICT(id) DO UPDATE SET
                project_id = excluded.project_id,
                slug = excluded.slug,
@@ -1663,6 +1669,7 @@ impl FactoryStore {
                external_id = excluded.external_id,
                external_key = excluded.external_key,
                external_url = excluded.external_url,
+               work_kind = excluded.work_kind,
                priority = excluded.priority,
                labels_json = excluded.labels_json,
                preferred_workflow_id = excluded.preferred_workflow_id,
@@ -1680,6 +1687,7 @@ impl FactoryStore {
                 external_id,
                 external_key,
                 external_url,
+                work_kind,
                 priority,
                 labels_json,
                 req.preferred_workflow_id,
@@ -1698,10 +1706,11 @@ impl FactoryStore {
         let external_id: Option<String> = row.get(9)?;
         let external_key: Option<String> = row.get(10)?;
         let external_url: Option<String> = row.get(11)?;
-        let priority_s: String = row.get(12)?;
-        let labels_s: String = row.get(13)?;
-        let preferred_workflow_id: Option<String> = row.get(14)?;
-        let external_metadata_json: Option<String> = row.get(15)?;
+        let work_kind_s: String = row.get(12)?;
+        let priority_s: String = row.get(13)?;
+        let labels_s: String = row.get(14)?;
+        let preferred_workflow_id: Option<String> = row.get(15)?;
+        let external_metadata_json: Option<String> = row.get(16)?;
         let external_ref = match (source_plugin, external_id) {
             (Some(sp), Some(eid)) => Some(ExternalRequirementRef {
                 source_plugin: sp,
@@ -1721,11 +1730,12 @@ impl FactoryStore {
             workflow_family,
             status: decode_enum("requirements.status", &status_s)?,
             external_ref,
+            work_kind: decode_enum("requirements.work_kind", &work_kind_s)?,
             priority: decode_enum("requirements.priority", &priority_s)?,
             labels: serde_json::from_str(&labels_s)?,
             preferred_workflow_id,
             external_metadata_json,
-            created_at_ms: row.get(16)?,
+            created_at_ms: row.get(17)?,
         })
     }
 
@@ -1733,7 +1743,7 @@ impl FactoryStore {
         let mut stmt = self.conn.prepare(
             "SELECT id, project_id, slug, title, description, target_repos_json, workflow_family,
                     status, source_plugin, external_id, external_key, external_url,
-                    priority, labels_json, preferred_workflow_id, external_metadata_json, created_at_ms
+                    work_kind, priority, labels_json, preferred_workflow_id, external_metadata_json, created_at_ms
              FROM requirements WHERE id = ?1",
         )?;
         let mut rows = stmt.query(params![id])?;
@@ -1748,7 +1758,7 @@ impl FactoryStore {
         let mut stmt = self.conn.prepare(
             "SELECT id, project_id, slug, title, description, target_repos_json, workflow_family,
                     status, source_plugin, external_id, external_key, external_url,
-                    priority, labels_json, preferred_workflow_id, external_metadata_json, created_at_ms
+                    work_kind, priority, labels_json, preferred_workflow_id, external_metadata_json, created_at_ms
              FROM requirements ORDER BY created_at_ms DESC, id ASC",
         )?;
         let mut rows = stmt.query([])?;
@@ -1830,6 +1840,9 @@ impl FactoryStore {
             }
             if let Some(ref repos) = patch.target_repo_ids {
                 req.target_repo_ids = repos.clone();
+            }
+            if let Some(work_kind) = patch.work_kind {
+                req.work_kind = work_kind;
             }
             if let Some(priority) = patch.priority {
                 req.priority = priority;
@@ -4680,6 +4693,10 @@ pub fn merge_requirement_for_upsert(
         merged.target_repo_ids = incoming.target_repo_ids.clone();
         changed = true;
     }
+    if merged.work_kind != incoming.work_kind {
+        merged.work_kind = incoming.work_kind;
+        changed = true;
+    }
     if merged.priority != incoming.priority {
         merged.priority = incoming.priority;
         changed = true;
@@ -5818,5 +5835,76 @@ mod tests {
             store.upsert_plan(&colliding_plan),
             Err(StoreError::TransitionConflict(_))
         ));
+    }
+
+    #[test]
+    fn requirement_work_kind_roundtrips_patches_and_merges_cleanly() {
+        let store = FactoryStore::open_in_memory().unwrap();
+        store
+            .upsert_project(&Project {
+                id: "proj-wk".into(),
+                slug: "wk".into(),
+                name: "WorkKind Test".into(),
+                workflow_id: "feature-sdlc-v2".into(),
+                memory_root: String::new(),
+                trust_project_pi: false,
+                trust_project_workflows: false,
+                strict_arch_blocking: false,
+                created_at_ms: 1,
+            })
+            .unwrap();
+        let req = Requirement {
+            id: "req-wk-1".into(),
+            project_id: "proj-wk".into(),
+            slug: "wk-1".into(),
+            title: "Refine search filter behavior".into(),
+            description: "Neutral behavior refinement".into(),
+            target_repo_ids: vec![],
+            workflow_family: "bugfix-fast".into(),
+            status: RequirementStatus::Queued,
+            external_ref: Some(ExternalRequirementRef {
+                source_plugin: "github".into(),
+                external_id: "acme/api#42".into(),
+                external_key: Some("acme/api#42".into()),
+                external_url: Some("https://github.com/acme/api/issues/42".into()),
+            }),
+            work_kind: RequirementWorkKind::Improvement,
+            priority: RequirementPriority::Normal,
+            labels: vec!["enhancement".into()],
+            preferred_workflow_id: Some("bugfix-fast-v2".into()),
+            external_metadata_json: None,
+            created_at_ms: 100,
+        };
+        let (created, deduped, updated) = store
+            .enqueue_or_upsert_requirement_atomic(&req, false)
+            .unwrap();
+        assert!(!deduped && !updated);
+        assert_eq!(created.work_kind, RequirementWorkKind::Improvement);
+
+        let loaded = store.get_requirement("req-wk-1").unwrap().unwrap();
+        assert_eq!(loaded.work_kind, RequirementWorkKind::Improvement);
+
+        // Patch work_kind to Feature while Queued
+        let patched = store
+            .patch_queued_requirement(
+                "req-wk-1",
+                &PatchRequirementRequest {
+                    work_kind: Some(RequirementWorkKind::Feature),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(patched.work_kind, RequirementWorkKind::Feature);
+
+        // External upsert with updated work_kind updates cleanly
+        let incoming = Requirement {
+            work_kind: RequirementWorkKind::Bug,
+            ..req
+        };
+        let (merged, deduped2, updated2) = store
+            .enqueue_or_upsert_requirement_atomic(&incoming, false)
+            .unwrap();
+        assert!(deduped2 && updated2);
+        assert_eq!(merged.work_kind, RequirementWorkKind::Bug);
     }
 }

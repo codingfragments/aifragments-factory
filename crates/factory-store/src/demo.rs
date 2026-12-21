@@ -452,6 +452,7 @@ fn seed_requirements_and_runs(store: &FactoryStore) -> StoreResult<()> {
         workflow_family: "feature-sdlc".into(),
         status: RequirementStatus::WaitingForHuman,
         external_ref: None,
+        work_kind: RequirementWorkKind::Story,
         priority: RequirementPriority::Normal,
         labels: vec![],
         preferred_workflow_id: None,
@@ -1065,6 +1066,7 @@ fn seed_atlas_stacked_v2_run(store: &FactoryStore) -> StoreResult<()> {
         workflow_family: "refactor-stacked".into(),
         status: RequirementStatus::WaitingForHuman,
         external_ref: None,
+        work_kind: RequirementWorkKind::Refactor,
         priority: RequirementPriority::High,
         labels: vec!["stacked-pr".into()],
         preferred_workflow_id: Some("refactor-stacked-v2".into()),
@@ -1746,6 +1748,15 @@ fn seed_simple_run(
         workflow_family: "feature-sdlc".into(),
         status: req_status,
         external_ref: None,
+        work_kind: if slug.contains("bug") || slug.contains("fix") {
+            RequirementWorkKind::Bug
+        } else if slug.contains("doc") {
+            RequirementWorkKind::Docs
+        } else if slug.contains("refactor") {
+            RequirementWorkKind::Refactor
+        } else {
+            RequirementWorkKind::Feature
+        },
         priority: RequirementPriority::Normal,
         labels: vec![],
         preferred_workflow_id: None,

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
+	import WorkflowStepsDag from '$lib/components/WorkflowStepsDag.svelte';
 	import type {
 		MemoryAwarenessEvent,
 		MemoryDoc,
@@ -9,6 +10,11 @@
 		ResolvedPersona,
 		WorkflowStageSpecV2
 	} from '$lib/generated';
+	import {
+		formatStageKindPlain,
+		formatTerminalTarget,
+		groupWorkflowsForCatalog
+	} from '$lib/workflow-dag';
 	import {
 		awarenessAttentionCount,
 		buildSkillsExtensionsCatalog,
@@ -559,45 +565,55 @@
 			{/if}
 
 			<div class="grid lg:grid-cols-[320px_1fr] gap-4 items-start">
-				<div class="space-y-2">
-					{#each effectiveWorkflows as wf (wf.id)}
-						{@const stageSummary = summarizeWorkflowStages(wf)}
-						{@const meta = getWorkflowDisplayMeta(wf)}
-						{@const isSelected = selectedWorkflow?.id === wf.id}
-						<button
-							type="button"
-							onclick={() => (selectedWorkflowId = wf.id)}
-							class="w-full text-left rounded-xl border p-3.5 transition cursor-pointer space-y-1.5 {isSelected
-								? 'border-ctp-lavender/60 bg-ctp-lavender/12'
-								: 'border-ctp-surface0 bg-ctp-mantle hover:border-ctp-surface1'}"
-						>
-							<div class="flex items-center justify-between gap-2">
-								<span class="font-mono text-xs font-semibold text-ctp-text">{wf.id}</span>
-								<span class="rounded border border-ctp-surface1 bg-ctp-base px-1.5 py-0.5 font-mono text-[10px] text-ctp-subtext0">
-									{wf.delivery.branch_strategy}
-								</span>
+				<div class="space-y-4">
+					{#each groupWorkflowsForCatalog(effectiveWorkflows) as section (section.group)}
+						<div class="space-y-2">
+							<div class="px-1">
+								<div class="text-[11px] font-semibold uppercase tracking-wider text-ctp-subtext0">
+									{section.title} ({section.workflows.length})
+								</div>
+								<div class="text-[10px] text-ctp-overlay1">{section.subtitle}</div>
 							</div>
-							<p class="text-[11px] text-ctp-text leading-snug">{meta.summary}</p>
-							{#if meta.bestUse}
-								<p class="text-[10px] text-ctp-subtext1 leading-snug">
-									<span class="font-semibold text-ctp-teal">Best use:</span>
-									{meta.bestUse}
-								</p>
-							{/if}
-							<div class="flex flex-wrap gap-1.5 pt-1 text-[10px] font-mono text-ctp-subtext0">
-								<span>{stageSummary.outerCount} outer</span>
-								{#if stageSummary.changeLoopCount > 0}
-									<span>· {stageSummary.changeLoopCount} change-loop</span>
-								{/if}
-								{#if stageSummary.changeExecutionMode}
-									<span>· {stageSummary.changeExecutionMode}</span>
-								{/if}
-								<span>· {stageSummary.humanGateCount} gate{stageSummary.humanGateCount === 1 ? '' : 's'}</span>
-								{#if stageSummary.waitSensorCount > 0}
-									<span>· {stageSummary.waitSensorCount} sensor</span>
-								{/if}
-							</div>
-						</button>
+							{#each section.workflows as wf (wf.id)}
+								{@const stageSummary = summarizeWorkflowStages(wf)}
+								{@const meta = getWorkflowDisplayMeta(wf)}
+								{@const isSelected = selectedWorkflow?.id === wf.id}
+								<button
+									type="button"
+									onclick={() => (selectedWorkflowId = wf.id)}
+									class="w-full text-left rounded-xl border p-3.5 transition cursor-pointer space-y-1.5 {isSelected
+										? 'border-ctp-lavender/60 bg-ctp-lavender/12'
+										: 'border-ctp-surface0 bg-ctp-mantle hover:border-ctp-surface1'}"
+								>
+									<div class="flex items-center justify-between gap-2">
+										<span class="font-mono text-xs font-semibold text-ctp-text">{wf.id}</span>
+										<span class="rounded border border-ctp-surface1 bg-ctp-base px-1.5 py-0.5 font-mono text-[10px] text-ctp-subtext0">
+											{wf.delivery.branch_strategy === 'stacked' ? 'stacked PRs' : 'rebase on main'}
+										</span>
+									</div>
+									<p class="text-[11px] text-ctp-text leading-snug">{meta.summary}</p>
+									{#if meta.bestUse}
+										<p class="text-[10px] text-ctp-subtext1 leading-snug">
+											<span class="font-semibold text-ctp-teal">Best use:</span>
+											{meta.bestUse}
+										</p>
+									{/if}
+									<div class="flex flex-wrap gap-1.5 pt-1 text-[10px] font-mono text-ctp-subtext0">
+										<span>{stageSummary.outerCount} outer</span>
+										{#if stageSummary.changeLoopCount > 0}
+											<span>· Change (1 PR) fan-out</span>
+										{/if}
+										{#if stageSummary.changeExecutionMode}
+											<span>· {stageSummary.changeExecutionMode === 'dependency_dag' ? 'parallel DAG' : 'sequential'}</span>
+										{/if}
+										<span>· {stageSummary.humanGateCount} gate{stageSummary.humanGateCount === 1 ? '' : 's'}</span>
+										{#if stageSummary.waitSensorCount > 0}
+											<span>· {stageSummary.waitSensorCount} sensor</span>
+										{/if}
+									</div>
+								</button>
+							{/each}
+						</div>
 					{/each}
 				</div>
 
@@ -668,11 +684,16 @@
 							</div>
 						</div>
 
-						<div class="space-y-2.5">
-							<h3 class="text-[11px] font-semibold uppercase tracking-wider text-ctp-subtext0">
-								Declarative Stage Pipeline ({selectedWorkflow.stages.length} outer stages)
-							</h3>
-							<div class="space-y-2">
+						<!-- Interactive Compound Workflow Steps DAG (#44) -->
+						<div class="rounded-xl border border-ctp-surface0 bg-ctp-base/70 p-3.5">
+							<WorkflowStepsDag workflow={selectedWorkflow} />
+						</div>
+
+						<details class="rounded-lg border border-ctp-surface0 bg-ctp-base/50 p-3">
+							<summary class="text-[11px] font-semibold uppercase tracking-wider text-ctp-subtext0 cursor-pointer select-none">
+								Raw Declarative Stage List ({selectedWorkflow.stages.length} outer stages)
+							</summary>
+							<div class="space-y-2 mt-3">
 								{#each selectedWorkflow.stages as stage, idx (stage.id)}
 									<div class="rounded-lg border border-ctp-surface0 bg-ctp-base p-3 space-y-2">
 										<div class="flex flex-wrap items-center justify-between gap-2">
@@ -682,8 +703,11 @@
 													{stage.label ?? stage.id}
 												</span>
 												<span class="font-mono text-[11px] text-ctp-overlay1">{stage.id}</span>
-												<span class="rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase {stageKindBadgeClass(stage.kind)}">
-													{stage.kind}
+												<span
+													title="YAML kind: {stage.kind}"
+													class="rounded border px-1.5 py-0.5 font-mono text-[10px] {stageKindBadgeClass(stage.kind)}"
+												>
+													{formatStageKindPlain(stage.kind)}
 												</span>
 												<span class="rounded border border-ctp-surface1 bg-ctp-mantle px-1.5 py-0.5 font-mono text-[10px] text-ctp-subtext0">
 													col:{stage.board_column}
@@ -696,6 +720,16 @@
 												{#if stage.sensor}
 													<span class="text-ctp-teal">
 														sensor:{stage.sensor.plugin} ({stage.sensor.poll_interval_secs}s)
+													</span>
+												{/if}
+												{#if stage.max_concurrent_changes != null}
+													<span class="rounded border border-ctp-teal/40 bg-ctp-teal/10 px-1.5 py-0.5 text-ctp-teal">
+														max {stage.max_concurrent_changes} Changes
+													</span>
+												{/if}
+												{#if stage.concurrency_policy === 'block_on_overlap'}
+													<span class="rounded border border-ctp-yellow/40 bg-ctp-yellow/10 px-1.5 py-0.5 text-ctp-status-yellow">
+														overlap-guard
 													</span>
 												{/if}
 												{#if stage.allow_plan_edit}
@@ -715,7 +749,7 @@
 											<div class="flex flex-wrap gap-1.5 text-[10px] font-mono">
 												{#each formatTransitions(stage.transitions) as [k, target]}
 													<span class="rounded bg-ctp-mantle border border-ctp-surface0 px-1.5 py-0.5 text-ctp-subtext1">
-														{k} → <span class="text-ctp-text">{target}</span>
+														{k} → <span class="text-ctp-text">{formatTerminalTarget(target)}</span>
 													</span>
 												{/each}
 											</div>
@@ -724,15 +758,18 @@
 										{#if stage.stages.length > 0}
 											<div class="mt-2 pt-2 border-t border-ctp-surface0 space-y-1.5">
 												<div class="text-[10px] font-semibold uppercase tracking-wider text-ctp-teal">
-													Per-Change Loop ({stage.execution ?? 'sequential'} · source: {stage.source ?? 'plan.yaml#changes'})
+													Per-Change Fan-Out · Change (1 PR) ({stage.execution ?? 'sequential'} · source: {stage.source ?? 'plan.yaml#changes'})
 												</div>
 												<div class="grid sm:grid-cols-2 gap-2">
 													{#each stage.stages as child (child.id)}
 														<div class="rounded border border-ctp-surface0 bg-ctp-mantle p-2 space-y-1">
 															<div class="flex items-center justify-between gap-1.5">
 																<span class="font-medium text-ctp-text">{child.label ?? child.id}</span>
-																<span class="rounded border px-1.5 py-0.2 font-mono text-[9px] uppercase {stageKindBadgeClass(child.kind)}">
-																	{child.kind}
+																<span
+																	title="YAML kind: {child.kind}"
+																	class="rounded border px-1.5 py-0.2 font-mono text-[9px] {stageKindBadgeClass(child.kind)}"
+																>
+																	{formatStageKindPlain(child.kind)}
 																</span>
 															</div>
 															<div class="flex items-center justify-between text-[10px] font-mono text-ctp-subtext0">
@@ -753,7 +790,7 @@
 									</div>
 								{/each}
 							</div>
-						</div>
+						</details>
 					</div>
 				{:else}
 					<div class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-6 text-xs text-ctp-subtext0">

@@ -2142,8 +2142,8 @@
         "sensor": null,
         "source": "plan.yaml#changes",
         "execution": "dependency_dag",
-        "max_concurrent_changes": null,
-        "concurrency_policy": "warn",
+        "max_concurrent_changes": 3,
+        "concurrency_policy": "block_on_overlap",
         "count_external_waits_toward_cap": false,
         "stages": [
           {
@@ -4189,8 +4189,8 @@
         "sensor": null,
         "source": "plan.yaml#changes",
         "execution": "dependency_dag",
-        "max_concurrent_changes": null,
-        "concurrency_policy": "warn",
+        "max_concurrent_changes": 4,
+        "concurrency_policy": "block_on_overlap",
         "count_external_waits_toward_cap": false,
         "stages": [
           {
@@ -4955,8 +4955,8 @@
         "sensor": null,
         "source": "plan.yaml#changes",
         "execution": "sequential",
-        "max_concurrent_changes": null,
-        "concurrency_policy": "warn",
+        "max_concurrent_changes": 1,
+        "concurrency_policy": "block_on_overlap",
         "count_external_waits_toward_cap": false,
         "stages": [
           {

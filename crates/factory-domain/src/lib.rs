@@ -571,6 +571,7 @@ mod tests {
         PromoteFeedbackRequest::export_all_to(&out_dir).expect("export PromoteFeedbackRequest");
         PromoteFeedbackResponse::export_all_to(&out_dir).expect("export PromoteFeedbackResponse");
         ExternalRequirementRef::export_all_to(&out_dir).expect("export ExternalRequirementRef");
+        RequirementWorkKind::export_all_to(&out_dir).expect("export RequirementWorkKind");
         RequirementPriority::export_all_to(&out_dir).expect("export RequirementPriority");
         NodeProjectRoot::export_all_to(&out_dir).expect("export NodeProjectRoot");
         NodeRepoOverride::export_all_to(&out_dir).expect("export NodeRepoOverride");
@@ -743,6 +744,7 @@ mod tests {
             "PromoteFeedbackRequest",
             "PromoteFeedbackResponse",
             "RequirementPriority",
+            "RequirementWorkKind",
             "StartQueuedRequirementRequest",
             "SyncTrackerRequest",
             "SyncTrackerResponse",

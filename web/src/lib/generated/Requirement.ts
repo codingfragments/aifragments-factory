@@ -2,10 +2,11 @@
 import type { ExternalRequirementRef } from "./ExternalRequirementRef";
 import type { RequirementPriority } from "./RequirementPriority";
 import type { RequirementStatus } from "./RequirementStatus";
+import type { RequirementWorkKind } from "./RequirementWorkKind";
 
 export type Requirement = { id: string, project_id: string, slug: string, title: string, description: string, target_repo_ids: Array<string>, 
 /**
  * Stable workflow playbook family (e.g. `feature-sdlc`, `bugfix-fast`, `refactor-stacked`,
  * `research-spike`, `doc-sync`) used for UI filtering and `WorkflowType` memory scoping (RFC-004 §2).
  */
-workflow_family: string, status: RequirementStatus, external_ref: ExternalRequirementRef | null, priority: RequirementPriority, labels: Array<string>, preferred_workflow_id: string | null, external_metadata_json: string | null, created_at_ms: number, };
+workflow_family: string, status: RequirementStatus, external_ref: ExternalRequirementRef | null, work_kind: RequirementWorkKind, priority: RequirementPriority, labels: Array<string>, preferred_workflow_id: string | null, external_metadata_json: string | null, created_at_ms: number, };

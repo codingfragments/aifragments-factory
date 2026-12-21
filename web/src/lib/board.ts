@@ -275,13 +275,13 @@ export function formatRunStatus(status: RunStatus): string {
 export function formatStageKind(kind: StageKind): string {
 	switch (kind) {
 		case 'harness':
-			return 'Harness';
+			return 'AI Agent';
 		case 'human':
 			return 'Human Gate';
 		case 'wait':
 			return 'External Wait';
 		case 'change_loop':
-			return 'Change Loop';
+			return 'Per-Change Fan-Out';
 	}
 }
 
