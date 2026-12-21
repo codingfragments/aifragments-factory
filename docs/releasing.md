@@ -80,6 +80,6 @@ git push origin v0.1.0
 
 GitHub Actions (`.github/workflows/release.yml`) automatically:
 1. Verifies the tag exists on `origin`, matches the checked-out commit and `Cargo.toml` `[workspace.package].version`, runs the full `--locked` verification gate (including `--features embed-web`), and builds `web/build` once.
-2. Compiles the 3-target matrix (`factory-cli --features embed-web`), bundles `LICENSE`, `readme.md`, `factory-bridge.ts`, `factory-plugin-github.mjs`, and shell completions, and extracts & smoke-tests each archive.
+2. Compiles the 3-target matrix (`factory-cli --features embed-web`), bundles `LICENSE`, `readme.md`, `factory-bridge.ts`, `factory-plugin-github.mjs`, `factory-plugin-linear.mjs`, and shell completions, and extracts & smoke-tests each archive.
 3. Publishes an immutable GitHub Release (`--verify-tag`, refusing to clobber existing tags) with `SHA256SUMS.txt` and SLSA build provenance attestations (`actions/attest-build-provenance`).
 4. For stable `vX.Y.Z` tags, renders `Formula/aifragments-factory.rb` (refusing downgrades), validates Ruby syntax (`ruby -c`), and commits directly to `main` of `HOMEBREW_TAP_REPO`.
