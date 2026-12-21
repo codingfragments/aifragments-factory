@@ -371,13 +371,20 @@ export interface WorkflowDagLayoutOptions {
 }
 
 export const MIN_DAG_ZOOM = 0.35;
+export const MIN_FIT_ZOOM = 0.15;
 export const MAX_DAG_ZOOM = 2.2;
 
-export function clampZoom(scale: number): number {
+export function clampZoom(scale: number, minZoom = MIN_DAG_ZOOM): number {
 	if (!Number.isFinite(scale)) return 1;
-	return Math.min(MAX_DAG_ZOOM, Math.max(MIN_DAG_ZOOM, Math.round(scale * 1000) / 1000));
+	const floor = Math.min(MIN_DAG_ZOOM, Math.max(MIN_FIT_ZOOM, minZoom));
+	return Math.min(MAX_DAG_ZOOM, Math.max(floor, Math.round(scale * 1000) / 1000));
 }
 
+/**
+ * Compute scale that fits `(contentWidth, contentHeight)` cleanly inside the viewport padding.
+ * Allows fitting down to `MIN_FIT_ZOOM` (0.15) so wide DAGs (e.g. `superpowers-tdd-v2`) fit
+ * completely inside compact modal viewports (Pass 4 P1 #2).
+ */
 export function computeFitScale(
 	contentWidth: number,
 	contentHeight: number,
@@ -392,7 +399,7 @@ export function computeFitScale(
 		const padH = Math.max(16, viewportHeight - 24);
 		scale = Math.min(scale, padH / contentHeight);
 	}
-	return clampZoom(Math.min(maxAutoScale, scale));
+	return clampZoom(Math.min(maxAutoScale, scale), MIN_FIT_ZOOM);
 }
 
 /**
@@ -405,9 +412,10 @@ export function zoomAroundPoint(
 	panX: number,
 	panY: number,
 	pointerX: number,
-	pointerY: number
+	pointerY: number,
+	minZoom = MIN_DAG_ZOOM
 ): { scale: number; panX: number; panY: number } {
-	const clamped = clampZoom(newScale);
+	const clamped = clampZoom(newScale, minZoom);
 	const safeOld = oldScale > 0 ? oldScale : 1;
 	const worldX = (pointerX - panX) / safeOld;
 	const worldY = (pointerY - panY) / safeOld;
@@ -416,6 +424,58 @@ export function zoomAroundPoint(
 		panX: pointerX - worldX * clamped,
 		panY: pointerY - worldY * clamped
 	};
+}
+
+/**
+ * Constrain pan offsets after layout dimension changes (e.g. collapsing a wide fan-out or
+ * recovery lane after manually panning right/down) so the DAG never disappears off-canvas (Pass 4 P1 #3).
+ */
+export function clampPanToViewport(
+	panX: number,
+	panY: number,
+	contentWidth: number,
+	contentHeight: number,
+	scale: number,
+	viewportWidth: number,
+	viewportHeight: number
+): { panX: number; panY: number } {
+	const scaledW = contentWidth * scale;
+	const scaledH = contentHeight * scale;
+	const pad = 16;
+	let nextX = panX;
+	let nextY = panY;
+
+	if (viewportWidth > 0) {
+		if (scaledW + pad * 2 <= viewportWidth) {
+			nextX = Math.round((viewportWidth - scaledW) / 2);
+		} else {
+			const minX = viewportWidth - scaledW - pad;
+			nextX = Math.min(pad, Math.max(minX, panX));
+		}
+	}
+	if (viewportHeight > 0) {
+		if (scaledH + pad * 2 <= viewportHeight) {
+			nextY = 8;
+		} else {
+			const minY = viewportHeight - scaledH - pad;
+			nextY = Math.min(pad, Math.max(minY, panY));
+		}
+	}
+	return { panX: nextX, panY: nextY };
+}
+
+/**
+ * Pure check evaluated BEFORE toggling recovery collapse so stale recovery selections are always
+ * cleared cleanly while happy-path selections stay intact (Pass 4 P1 #1).
+ */
+export function shouldClearSelectionOnRecoveryCollapse(
+	selectedKey: string | null,
+	loopId: string,
+	nodesBeforeCollapse: readonly WorkflowDagNode[]
+): boolean {
+	if (!selectedKey || !selectedKey.startsWith(`inner:${loopId}:`)) return false;
+	const node = nodesBeforeCollapse.find((n) => n.key === selectedKey);
+	return node?.lane === 'recovery';
 }
 
 export interface WorkflowDagEdge {

@@ -3,6 +3,7 @@ import builtinWorkflowsRaw from './generated/builtin-workflows.json';
 import type { WorkflowSpecV2 } from './generated';
 import {
 	buildWorkflowStepsDag,
+	clampPanToViewport,
 	clampZoom,
 	classifyWorkflowGroup,
 	computeFitScale,
@@ -13,6 +14,7 @@ import {
 	recommendWorkflowIdForWorkKind,
 	REQUIREMENT_WORK_KINDS,
 	resolveWorkflowSelection,
+	shouldClearSelectionOnRecoveryCollapse,
 	zoomAroundPoint
 } from './workflow-dag';
 
@@ -367,8 +369,46 @@ describe('workflow-dag glossary, grouping, selection & collision-free compound S
 		expect(collapsedRec.nodes.filter((n) => n.scope === 'inner' && n.lane === 'happy')).toHaveLength(8);
 		expect(collapsedRec.height).toBeLessThan(expanded.height);
 
+		// Pass 4 P1 #1: Recovery collapse clears a selected recovery stage while preserving happy-path selection!
+		expect(
+			shouldClearSelectionOnRecoveryCollapse(
+				'inner:execute_tdd:conflict_resolve',
+				'execute_tdd',
+				expanded.nodes
+			)
+		).toBe(true);
+		expect(
+			shouldClearSelectionOnRecoveryCollapse(
+				'inner:execute_tdd:implement',
+				'execute_tdd',
+				expanded.nodes
+			)
+		).toBe(false);
+
+		// Pass 4 P1 #2: Fit scale fits wide TDD DAG completely inside a compact 600px modal viewport!
+		const compactViewportW = 600;
+		const fitCompact = computeFitScale(expanded.width, expanded.height, compactViewportW);
+		expect(expanded.width * fitCompact).toBeLessThanOrEqual(compactViewportW - 24 + 2);
+
+		// Pass 4 P1 #3: After manually panning right to the end of expanded TDD at 1:1, collapsing
+		// clamps pan offsets back so the collapsed graph stays strictly visible (never a blank canvas)!
+		const pannedFarRightX = 1000 - expanded.width;
+		const clampedAfterCollapse = clampPanToViewport(
+			pannedFarRightX,
+			0,
+			collapsedLoop.width,
+			collapsedLoop.height,
+			1,
+			1000,
+			320
+		);
+		expect(clampedAfterCollapse.panX + collapsedLoop.width).toBeGreaterThan(200);
+		expect(clampedAfterCollapse.panX).toBeLessThanOrEqual(16);
+
 		// Zoom helpers clamp bounds, fit wide DAGs cleanly, and preserve the exact world coordinate under the cursor
 		expect(clampZoom(0.05)).toBe(0.35);
+		expect(clampZoom(fitCompact, fitCompact)).toBe(fitCompact);
+		expect(clampZoom(0.1, fitCompact)).toBe(fitCompact);
 		expect(clampZoom(5.0)).toBe(2.2);
 		expect(computeFitScale(2000, 400, 1000)).toBeCloseTo(0.488, 2);
 		expect(computeFitScale(500, 200, 1200)).toBe(1);

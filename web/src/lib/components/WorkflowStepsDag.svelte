@@ -3,11 +3,13 @@
 	import type { WorkflowSpecV2 } from '$lib/generated';
 	import {
 		buildWorkflowStepsDag,
+		clampPanToViewport,
 		clampZoom,
 		computeFitScale,
 		formatTerminalTarget,
 		MAX_DAG_ZOOM,
 		MIN_DAG_ZOOM,
+		shouldClearSelectionOnRecoveryCollapse,
 		zoomAroundPoint,
 		type WorkflowDagContainer,
 		type WorkflowDagEdge,
@@ -38,10 +40,13 @@
 	let panX = $state(0);
 	let panY = $state(0);
 	let isPanning = $state(false);
+	let panPointerId: number | null = null;
 	let panOriginX = 0;
 	let panOriginY = 0;
 	let panStartX = 0;
 	let panStartY = 0;
+	const activePointers = new Map<number, { x: number; y: number }>();
+	let lastPinchDist = 0;
 	let userAdjustedZoom = $state(false);
 
 	const collapsedLoopsSet = $derived(new Set(collapsedLoopIds));
@@ -61,6 +66,18 @@
 		allLoopIds.length > 0 && allLoopIds.every((id) => collapsedLoopsSet.has(id))
 	);
 	const zoomPct = $derived(Math.round(zoom * 100));
+	const currentFitScale = $derived(
+		viewportWidth > 0
+			? computeFitScale(
+					dag.width,
+					dag.height,
+					viewportWidth,
+					compact ? viewportHeight : undefined,
+					compact ? 0.92 : 1
+				)
+			: 1
+	);
+	const effectiveMinZoom = $derived(Math.min(MIN_DAG_ZOOM, currentFitScale));
 
 	function fitToViewport(width = viewportWidth, height = viewportHeight) {
 		if (width <= 0) return;
@@ -72,10 +89,9 @@
 			compact ? 0.92 : 1
 		);
 		zoom = nextScale;
-		// Center horizontally when smaller than viewport, align cleanly near top-left otherwise
-		const scaledW = dag.width * nextScale;
-		panX = scaledW < width ? Math.round((width - scaledW) / 2) : 12;
-		panY = 8;
+		const clamped = clampPanToViewport(12, 8, dag.width, dag.height, nextScale, width, height);
+		panX = clamped.panX;
+		panY = clamped.panY;
 	}
 
 	function resetZoom100() {
@@ -94,15 +110,21 @@
 		userAdjustedZoom = true;
 		const cx = viewportWidth > 0 ? viewportWidth / 2 : dag.width / 2;
 		const cy = viewportHeight > 0 ? viewportHeight / 2 : dag.height / 2;
-		const next = zoomAroundPoint(zoom, clampZoom(zoom + delta), panX, panY, cx, cy);
+		const next = zoomAroundPoint(
+			zoom,
+			clampZoom(zoom + delta, effectiveMinZoom),
+			panX,
+			panY,
+			cx,
+			cy,
+			effectiveMinZoom
+		);
 		zoom = next.scale;
 		panX = next.panX;
 		panY = next.panY;
 	}
 
 	function handleWheel(e: WheelEvent) {
-		// Modern pinch-to-zoom (trackpad sends ctrlKey=true) or Ctrl/Cmd + mouse wheel zooms around cursor;
-		// plain scroll leaves page scrolling completely natural!
 		if (!(e.ctrlKey || e.metaKey)) return;
 		e.preventDefault();
 		if (!viewportEl) return;
@@ -110,7 +132,7 @@
 		const px = e.clientX - rect.left;
 		const py = e.clientY - rect.top;
 		const factor = Math.exp(-e.deltaY * 0.0045);
-		const next = zoomAroundPoint(zoom, zoom * factor, panX, panY, px, py);
+		const next = zoomAroundPoint(zoom, zoom * factor, panX, panY, px, py, effectiveMinZoom);
 		userAdjustedZoom = true;
 		zoom = next.scale;
 		panX = next.panX;
@@ -118,30 +140,83 @@
 	}
 
 	function handlePointerDown(e: PointerEvent) {
-		if (e.button !== 0) return;
+		if (e.pointerType === 'mouse' && e.button !== 0) return;
 		const target = e.target as Element | null;
 		if (target?.closest('[data-dag-interactive]')) return;
-		isPanning = true;
-		panStartX = e.clientX;
-		panStartY = e.clientY;
-		panOriginX = panX;
-		panOriginY = panY;
 		(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+		activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+		if (activePointers.size === 1) {
+			isPanning = true;
+			panPointerId = e.pointerId;
+			panStartX = e.clientX;
+			panStartY = e.clientY;
+			panOriginX = panX;
+			panOriginY = panY;
+			lastPinchDist = 0;
+		} else if (activePointers.size === 2) {
+			isPanning = false;
+			panPointerId = null;
+			const pts = Array.from(activePointers.values());
+			lastPinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+		}
 	}
 
 	function handlePointerMove(e: PointerEvent) {
-		if (!isPanning) return;
-		userAdjustedZoom = true;
-		panX = panOriginX + (e.clientX - panStartX);
-		panY = panOriginY + (e.clientY - panStartY);
+		if (!activePointers.has(e.pointerId)) return;
+		activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+		if (activePointers.size === 2 && viewportEl) {
+			const pts = Array.from(activePointers.values());
+			const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+			if (lastPinchDist > 8 && dist > 8) {
+				const rect = viewportEl.getBoundingClientRect();
+				const midX = (pts[0].x + pts[1].x) / 2 - rect.left;
+				const midY = (pts[0].y + pts[1].y) / 2 - rect.top;
+				const next = zoomAroundPoint(
+					zoom,
+					zoom * (dist / lastPinchDist),
+					panX,
+					panY,
+					midX,
+					midY,
+					effectiveMinZoom
+				);
+				userAdjustedZoom = true;
+				zoom = next.scale;
+				panX = next.panX;
+				panY = next.panY;
+			}
+			lastPinchDist = dist;
+			return;
+		}
+
+		if (isPanning && e.pointerId === panPointerId) {
+			userAdjustedZoom = true;
+			panX = panOriginX + (e.clientX - panStartX);
+			panY = panOriginY + (e.clientY - panStartY);
+		}
 	}
 
 	function handlePointerUp(e: PointerEvent) {
-		if (!isPanning) return;
-		isPanning = false;
+		activePointers.delete(e.pointerId);
 		const el = e.currentTarget as HTMLElement;
 		if (el.hasPointerCapture(e.pointerId)) {
 			el.releasePointerCapture(e.pointerId);
+		}
+		if (activePointers.size === 1) {
+			const [remId, remPt] = Array.from(activePointers.entries())[0];
+			isPanning = true;
+			panPointerId = remId;
+			panStartX = remPt.x;
+			panStartY = remPt.y;
+			panOriginX = panX;
+			panOriginY = panY;
+			lastPinchDist = 0;
+		} else {
+			isPanning = false;
+			panPointerId = null;
+			lastPinchDist = 0;
 		}
 	}
 
@@ -157,14 +232,21 @@
 		});
 	});
 
-	// Re-fit smoothly on container resize or collapse/expand if the user hasn't manually zoomed
+	// Re-fit smoothly on resize/collapse when auto-fitted, OR clamp pan bounds when user manually panned (Pass 4 P1 #3)
 	$effect(() => {
-		const _w = dag.width;
-		const _h = dag.height;
+		const w = dag.width;
+		const h = dag.height;
 		const vw = viewportWidth;
 		const vh = viewportHeight;
-		if (vw > 0 && !userAdjustedZoom) {
+		if (vw <= 0) return;
+		if (!userAdjustedZoom) {
 			untrack(() => fitToViewport(vw, vh));
+		} else {
+			untrack(() => {
+				const clamped = clampPanToViewport(panX, panY, w, h, zoom, vw, vh);
+				panX = clamped.panX;
+				panY = clamped.panY;
+			});
 		}
 	});
 
@@ -208,11 +290,11 @@
 		if (collapsedRecoverySet.has(loopId)) {
 			collapsedRecoveryIds = collapsedRecoveryIds.filter((id) => id !== loopId);
 		} else {
+			// Pass 4 P1 #1: Inspect `dag.nodes` BEFORE mutating `collapsedRecoveryIds` so stale
+			// recovery selections are cleared cleanly instead of reading the post-collapse DAG!
+			const shouldClear = shouldClearSelectionOnRecoveryCollapse(selectedKey, loopId, dag.nodes);
 			collapsedRecoveryIds = [...collapsedRecoveryIds, loopId];
-			if (selectedKey?.startsWith(`inner:${loopId}:`)) {
-				const node = dag.nodes.find((n) => n.key === selectedKey);
-				if (node?.lane === 'recovery') selectedKey = null;
-			}
+			if (shouldClear) selectedKey = null;
 		}
 	}
 
@@ -378,7 +460,7 @@
 				<button
 					type="button"
 					aria-label="Zoom out"
-					disabled={zoom <= MIN_DAG_ZOOM}
+					disabled={zoom <= effectiveMinZoom}
 					onclick={() => stepZoom(-0.15)}
 					class="px-1.5 py-0.5 text-ctp-subtext1 hover:text-ctp-text hover:bg-ctp-surface0 disabled:opacity-35 cursor-pointer"
 				>
@@ -622,7 +704,12 @@
 								</text>
 							</g>
 						{:else}
-							<!-- Expanded Fan-Out Header Banner -->
+							<!-- Expanded Fan-Out Header Banner (Pass 4 P2 #4: budget text strictly left of 88px Collapse pill) -->
+							{@const headerAvailPx = Math.max(120, c.width - 108)}
+							{@const headerTitleChars = Math.max(14, Math.floor(headerAvailPx / 6.6))}
+							{@const headerSubChars = Math.max(18, Math.floor(headerAvailPx / 5.9))}
+							{@const fullHeaderTitle = `PER-CHANGE FAN-OUT · CHANGE (1 PR) · ${c.label}`}
+							{@const fullHeaderSub = `${c.executionLabel}${c.concurrencyBadge ? ` · ${c.concurrencyBadge}` : ''}${c.overlapGuard ? ' · overlap-guard' : ''} · ${c.branchStrategyLabel}`}
 							<g
 								data-dag-interactive
 								role="button"
@@ -654,7 +741,7 @@
 									font-weight="700"
 									font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
 								>
-									PER-CHANGE FAN-OUT · CHANGE (1 PR) · {truncateLabel(c.label, 30)}
+									{truncateLabel(fullHeaderTitle, headerTitleChars)}
 								</text>
 								<text
 									x={c.x + 14}
@@ -663,7 +750,7 @@
 									font-size="9.5"
 									font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
 								>
-									{c.executionLabel}{c.concurrencyBadge ? ` · ${c.concurrencyBadge}` : ''}{c.overlapGuard ? ' · overlap-guard' : ''} · {c.branchStrategyLabel}
+									{truncateLabel(fullHeaderSub, headerSubChars)}
 								</text>
 							</g>
 
