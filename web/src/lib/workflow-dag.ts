@@ -135,7 +135,7 @@ export function groupWorkflowsForCatalog(workflows: readonly WorkflowSpecV2[]): 
 		sections.push({
 			group: 'core',
 			title: 'Core Workflows',
-			subtitle: 'Shaped by work type (Story, Feature, Bug, Refactor, Spike, Docs)',
+			subtitle: `Shaped by work type (${REQUIREMENT_WORK_KINDS.map((k) => k.label).join(', ')})`,
 			workflows: core
 		});
 	}
@@ -239,7 +239,11 @@ export function resolveWorkflowSelection(input: WorkflowSelectionInput): Resolve
 	let effectiveId: string;
 	let usingStoredPreferredWithoutOverride = false;
 	if (input.explicitOverrideId) {
-		effectiveId = input.explicitOverrideId;
+		// Reserve legacy `default-sdlc-v1` strictly for explicit user overrides when allowed
+		effectiveId =
+			input.explicitOverrideId === 'default-sdlc-v1' && !input.allowLegacyV1
+				? ''
+				: input.explicitOverrideId;
 	} else if (unresolvedPreferredId) {
 		// Require explicit user replacement when stored preference vanished from catalog
 		effectiveId = '';
@@ -250,7 +254,8 @@ export function resolveWorkflowSelection(input: WorkflowSelectionInput): Resolve
 		effectiveId = storedPref;
 		usingStoredPreferredWithoutOverride = true;
 	} else {
-		effectiveId = recommendedId ?? (input.allowLegacyV1 ? 'default-sdlc-v1' : '');
+		// Pass 2 P1: Never silently fall back to legacy `default-sdlc-v1` while catalog is loading/unavailable!
+		effectiveId = input.catalogReady ? (recommendedId ?? '') : '';
 	}
 
 	const effectiveSpec = effectiveId ? (byId.get(effectiveId) ?? null) : null;

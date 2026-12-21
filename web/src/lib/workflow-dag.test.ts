@@ -67,6 +67,7 @@ describe('workflow-dag glossary, grouping, selection & collision-free compound S
 		const sections = groupWorkflowsForCatalog([...BUILTIN_WORKFLOWS, customWf]);
 		expect(sections.map((s) => s.group)).toEqual(['core', 'methodology', 'custom']);
 		expect(sections[0].workflows).toHaveLength(5);
+		expect(sections[0].subtitle).toContain('Improvement');
 		expect(sections[1].workflows).toHaveLength(5);
 		expect(classifyWorkflowGroup('feature-sdlc-v2')).toBe('core');
 		expect(classifyWorkflowGroup('bmad-agile-v2')).toBe('methodology');
@@ -99,6 +100,32 @@ describe('workflow-dag glossary, grouping, selection & collision-free compound S
 			s.workflows.map((w) => w.id)
 		);
 		expect(allGroupedIds).not.toContain('bugfix-fast-v2');
+
+		// 1b. Pass 2 P1: New Requirement (`allowLegacyV1: true`) with unavailable/loading catalog MUST
+		//     keep automatic selection empty (NEVER silently fall back to `default-sdlc-v1`!) while still
+		//     allowing an explicit user override to `default-sdlc-v1`!
+		const loadingNewReq = resolveWorkflowSelection({
+			explicitOverrideId: null,
+			workKind: 'bug',
+			storedPreferredId: null,
+			projectDefaultId: 'feature-sdlc-v2',
+			availableWorkflows: [],
+			catalogReady: false,
+			allowLegacyV1: true
+		});
+		expect(loadingNewReq.effectiveId).toBe('');
+		expect(loadingNewReq.effectiveSpec).toBeNull();
+
+		const explicitLegacyV1 = resolveWorkflowSelection({
+			explicitOverrideId: 'default-sdlc-v1',
+			workKind: 'story',
+			storedPreferredId: null,
+			projectDefaultId: 'feature-sdlc-v2',
+			availableWorkflows: [],
+			catalogReady: false,
+			allowLegacyV1: true
+		});
+		expect(explicitLegacyV1.effectiveId).toBe('default-sdlc-v1');
 
 		// 2. Stored preferred workflow that disappeared from catalog MUST surface unresolvedPreferredId & block implicit substitution!
 		const missingPref = resolveWorkflowSelection({
@@ -237,7 +264,8 @@ describe('workflow-dag glossary, grouping, selection & collision-free compound S
 		expect(researchDag.fanOutSummary).toBe('Read-only · 0 PRs');
 		expect(researchDag.nodes.find((n) => n.kind === 'terminal')?.costHint).toBe('0 PRs · Read-only');
 
-		// Custom workflow: 2 happy inner stages + 4 wide recovery stages + 3 stacked backtracks + skip edge
+		// Pass 2 P2: True custom geometry fixture with 4 happy stages, a genuine non-adjacent skip edge (`h1 -> h4`),
+		// 3 distinct stacked backtrack pairs in the happy lane (`h2 -> h1`, `h3 -> h1`, `h4 -> h2`), and 4 wide recovery stages!
 		const featureBase = BUILTIN_WORKFLOWS.find((w) => w.id === 'feature-sdlc-v2')!;
 		const loopTemplate = featureBase.stages.find((s) => s.kind === 'change_loop')!;
 		const stageProto = loopTemplate.stages[0];
@@ -250,21 +278,23 @@ describe('workflow-dag glossary, grouping, selection & collision-free compound S
 				{
 					...loopTemplate,
 					stages: [
-						{ ...stageProto, id: 'h1', label: 'H1', transitions: { pass: 'h2', skip: 'h2' } },
+						{ ...stageProto, id: 'h1', label: 'H1', transitions: { pass: 'h2', fast_skip: 'h4' } },
+						{ ...stageProto, id: 'h2', label: 'H2', transitions: { pass: 'h3', retry_h1: 'h1' } },
+						{ ...stageProto, id: 'h3', label: 'H3', transitions: { pass: 'h4', redo_h1: 'h1' } },
 						{
 							...stageProto,
-							id: 'h2',
-							label: 'H2',
+							id: 'h4',
+							label: 'H4',
 							transitions: {
 								pass: '$change_done',
-								retry1: 'h1',
-								fail: 'r1'
+								rework_h2: 'h2',
+								conflict: 'r1'
 							}
 						},
 						{ ...stageProto, id: 'r1', label: 'R1', transitions: { pass: 'r2' } },
 						{ ...stageProto, id: 'r2', label: 'R2', transitions: { pass: 'r3' } },
-						{ ...stageProto, id: 'r3', label: 'R3', transitions: { pass: 'r4' } },
-						{ ...stageProto, id: 'r4', label: 'R4', transitions: { pass: 'h2', retry: 'r1' } }
+						{ ...stageProto, id: 'r3', label: 'R3', transitions: { pass: 'r4', retry_r2: 'r2' } },
+						{ ...stageProto, id: 'r4', label: 'R4', transitions: { pass: 'h3', retry_r1: 'r1' } }
 					]
 				},
 				featureBase.stages[featureBase.stages.length - 1]
@@ -272,11 +302,29 @@ describe('workflow-dag glossary, grouping, selection & collision-free compound S
 		};
 		const customDag = buildWorkflowStepsDag(wideCustom);
 		const box = customDag.containers[0];
+		const customSkip = customDag.edges.find(
+			(e) => e.fromKey.endsWith(':h1') && e.toKey.endsWith(':h4')
+		);
+		expect(customSkip).toBeDefined();
+		expect(customSkip!.kind).toBe('skip');
+		const happyBacktracks = customDag.edges.filter(
+			(e) => e.kind === 'backtrack' && e.id.startsWith('inner:')
+		);
+		expect(happyBacktracks).toHaveLength(3);
 		for (const n of customDag.nodes.filter((x) => x.scope === 'inner')) {
 			expect(n.x).toBeGreaterThanOrEqual(box.x);
 			expect(n.x + n.width).toBeLessThanOrEqual(box.x + box.width);
 			expect(n.y).toBeGreaterThanOrEqual(box.y);
 			expect(n.y + n.height).toBeLessThanOrEqual(box.y + box.height);
+		}
+		// Verify zero edge intersections with unrelated nodes across the entire custom fixture!
+		for (const edge of customDag.edges) {
+			for (let k = 0; k < edge.waypoints.length - 1; k++) {
+				for (const n of customDag.nodes) {
+					if (n.key === edge.fromKey || n.key === edge.toKey) continue;
+					expect(segmentIntersectsRect(edge.waypoints[k], edge.waypoints[k + 1], n)).toBe(false);
+				}
+			}
 		}
 		expect(box.x + box.width).toBeLessThanOrEqual(customDag.width);
 		expect(box.y + box.height).toBeLessThanOrEqual(customDag.height);

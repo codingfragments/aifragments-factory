@@ -183,6 +183,12 @@
 				'Queue to Backlog requires a Workflow v2 playbook. Select a v2 workflow above, or use Start Pipeline for legacy v1.';
 			return;
 		}
+		if (!catalogReady || !selectedWorkflowSpec || selectedWorkflowSpec.stages.length === 0) {
+			newReqError =
+				missionStore.workflowsError ??
+				'Workflow v2 catalog is still loading; wait for it to finish before queueing.';
+			return;
+		}
 		queueingReq = true;
 		try {
 			await factoryApi.createRequirement({
@@ -223,8 +229,16 @@
 		selectedWorkflowSpec ? summarizeWorkflowStages(selectedWorkflowSpec) : null
 	);
 	const selectedWorkflowReady = $derived(
-		selectedWorkflowId === 'default-sdlc-v1' ||
+		newWorkflowOverrideId === 'default-sdlc-v1' ||
 			(catalogReady && Boolean(selectedWorkflowSpec && selectedWorkflowSpec.stages.length > 0))
+	);
+	const canQueueRequirement = $derived(
+		!queueingReq &&
+			!startingReq &&
+			Boolean(newReqTitle.trim()) &&
+			selectedWorkflowId !== 'default-sdlc-v1' &&
+			catalogReady &&
+			Boolean(selectedWorkflowSpec && selectedWorkflowSpec.stages.length > 0)
 	);
 
 	function openNewRequirementModal() {
@@ -622,10 +636,18 @@
 						<select
 							value={selectedWorkflowId}
 							onchange={(e) => {
-								newWorkflowOverrideId = (e.currentTarget as HTMLSelectElement).value;
+								const val = (e.currentTarget as HTMLSelectElement).value;
+								newWorkflowOverrideId = val || null;
 							}}
 							class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-ctp-text"
 						>
+							{#if !selectedWorkflowId}
+								<option value="">
+									{missionStore.workflowsError
+										? '— Workflow catalog unavailable (retry below) —'
+										: '— Loading workflows… —'}
+								</option>
+							{/if}
 							{#if newSelection.recommendedSpec}
 								{@const recMeta = getWorkflowDisplayMeta(newSelection.recommendedSpec)}
 								<optgroup label="Recommended for {getWorkKindMeta(selectedWorkKind).label}">
@@ -770,7 +792,7 @@
 					</button>
 					<button
 						type="button"
-						disabled={queueingReq || startingReq || !newReqTitle.trim() || selectedWorkflowId === 'default-sdlc-v1'}
+						disabled={!canQueueRequirement}
 						onclick={() => void handleQueueRequirement()}
 						class="rounded-md border border-ctp-lavender/50 bg-ctp-lavender/15 hover:bg-ctp-lavender/25 disabled:opacity-40 px-3 py-1.5 font-medium text-ctp-lavender cursor-pointer"
 					>
