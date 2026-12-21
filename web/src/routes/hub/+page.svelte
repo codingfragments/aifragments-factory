@@ -380,7 +380,7 @@
 	}
 </script>
 
-<div class="max-w-6xl mx-auto space-y-5">
+<div class="w-full space-y-5">
 	<div class="flex flex-wrap items-start justify-between gap-3">
 		<div>
 			<h1 class="text-lg font-semibold text-ctp-text">
