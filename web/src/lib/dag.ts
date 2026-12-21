@@ -92,6 +92,38 @@ export interface RunTaskDag {
 	};
 }
 
+/**
+ * Shared bulk collapse/expand transition for TaskHistoryDag toolbar button (Pass 5 P1 #1):
+ * guarantees button label and click handler always use the exact same predicate so collapsed Plans
+ * always expand cleanly even when 0 Change lanes are currently visible!
+ */
+export function nextBulkLaneCollapseState(
+	collapsibleChangeIds: readonly string[],
+	collapsedPlanIds: readonly string[],
+	collapsedChangeIds: readonly string[]
+): {
+	shouldExpandAll: boolean;
+	nextCollapsedPlanIds: string[];
+	nextCollapsedChangeIds: string[];
+} {
+	const changeSet = new Set(collapsedChangeIds);
+	const allVisibleChangesCollapsed =
+		collapsibleChangeIds.length > 0 && collapsibleChangeIds.every((id) => changeSet.has(id));
+	const shouldExpandAll = allVisibleChangesCollapsed || collapsedPlanIds.length > 0;
+	if (shouldExpandAll) {
+		return {
+			shouldExpandAll: true,
+			nextCollapsedPlanIds: [],
+			nextCollapsedChangeIds: []
+		};
+	}
+	return {
+		shouldExpandAll: false,
+		nextCollapsedPlanIds: [...collapsedPlanIds],
+		nextCollapsedChangeIds: [...collapsibleChangeIds]
+	};
+}
+
 export interface BuildDagOptions {
 	showSupersededPlans?: boolean;
 	collapsedPlanIds?: ReadonlySet<string>;

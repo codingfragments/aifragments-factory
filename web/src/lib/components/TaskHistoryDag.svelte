@@ -1,7 +1,13 @@
 <script lang="ts">
 	import { formatRunStatus, formatStageKind, stageKindBadgeClasses } from '$lib/board';
 	import DagViewport from '$lib/components/DagViewport.svelte';
-	import { buildRunTaskDag, type DagEdge, type DagLane, type DagNode } from '$lib/dag';
+	import {
+		buildRunTaskDag,
+		nextBulkLaneCollapseState,
+		type DagEdge,
+		type DagLane,
+		type DagNode
+	} from '$lib/dag';
 	import type { ArchCheckReport, FactorySnapshot, RunStatus } from '$lib/generated';
 	import { missionStore } from '$lib/store.svelte';
 
@@ -42,9 +48,8 @@
 			.filter((l) => l.entityKind === 'change' && l.collapsible && l.entityId)
 			.map((l) => l.entityId!)
 	);
-	const allVisibleChangesCollapsed = $derived(
-		collapsibleChangeIds.length > 0 &&
-			collapsibleChangeIds.every((id) => collapsedChangesSet.has(id))
+	const bulkLaneAction = $derived(
+		nextBulkLaneCollapseState(collapsibleChangeIds, collapsedPlanIds, collapsedChangeIds)
 	);
 
 	function toggleLaneCollapse(lane: DagLane) {
@@ -65,12 +70,13 @@
 	}
 
 	function toggleAllChangesCollapse() {
-		if (allVisibleChangesCollapsed) {
-			collapsedChangeIds = [];
-			collapsedPlanIds = [];
-		} else {
-			collapsedChangeIds = [...collapsibleChangeIds];
-		}
+		const next = nextBulkLaneCollapseState(
+			collapsibleChangeIds,
+			collapsedPlanIds,
+			collapsedChangeIds
+		);
+		collapsedPlanIds = next.nextCollapsedPlanIds;
+		collapsedChangeIds = next.nextCollapsedChangeIds;
 	}
 
 	function handleLaneToggleKeydown(e: KeyboardEvent, lane: DagLane) {
@@ -267,7 +273,7 @@
 						<span class="h-2 w-2 rounded-full bg-ctp-teal"></span> Stacked PR (Git)
 					</span>
 					<span class="inline-flex items-center gap-1">
-						<span class="h-2 w-2 rounded-full bg-ctp-sky"></span> Logical Depends On
+						<span class="h-2 w-2 rounded-full bg-ctp-status-blue"></span> Logical Depends On
 					</span>
 					<span class="inline-flex items-center gap-1">
 						<span class="h-2 w-2 rounded-full bg-ctp-yellow"></span> Human Gate
@@ -285,7 +291,7 @@
 						onclick={toggleAllChangesCollapse}
 						class="rounded border border-ctp-teal/45 bg-ctp-teal/10 hover:bg-ctp-teal/18 px-2 py-0.5 font-mono text-[10px] text-ctp-teal transition cursor-pointer"
 					>
-						{allVisibleChangesCollapsed || collapsedPlanIds.length > 0
+						{bulkLaneAction.shouldExpandAll
 							? '▸ Expand all lanes'
 							: '▾ Collapse change attempts'}
 					</button>

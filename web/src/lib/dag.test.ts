@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildRunTaskDag } from './dag';
+import { buildRunTaskDag, nextBulkLaneCollapseState } from './dag';
 import { createStaticDemoSnapshot } from './demo-snapshot';
 
 describe('Interactive Task-History DAG engine (M1b PR 1)', () => {
@@ -310,6 +310,22 @@ describe('Interactive Task-History DAG engine (M1b PR 1)', () => {
 				(n) => n.kind === 'attempt' && n.attempt?.change_id === changeWithAttempts.id
 			)
 		).toHaveLength(0);
+
+		// Pass 5 P1 #1: Bulk "Expand all lanes" MUST expand collapsed Plans even when 0 Change lanes are visible
+		// AND when mixed Plans (one collapsed, one expanded) exist!
+		const onlyCollapsedPlan = nextBulkLaneCollapseState([], ['plan-atlas-gw-v2'], []);
+		expect(onlyCollapsedPlan.shouldExpandAll).toBe(true);
+		expect(onlyCollapsedPlan.nextCollapsedPlanIds).toEqual([]);
+		expect(onlyCollapsedPlan.nextCollapsedChangeIds).toEqual([]);
+
+		const mixedCollapsedPlan = nextBulkLaneCollapseState(
+			['ch-visible-1'],
+			['plan-atlas-gw-v1'],
+			[]
+		);
+		expect(mixedCollapsedPlan.shouldExpandAll).toBe(true);
+		expect(mixedCollapsedPlan.nextCollapsedPlanIds).toEqual([]);
+		expect(mixedCollapsedPlan.nextCollapsedChangeIds).toEqual([]);
 	});
 
 	it('returns null for an unknown runId', () => {

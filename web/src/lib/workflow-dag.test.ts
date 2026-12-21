@@ -413,6 +413,11 @@ describe('workflow-dag glossary, grouping, selection & collision-free compound S
 		expect(computeFitScale(2000, 400, 1000)).toBeCloseTo(0.488, 2);
 		expect(computeFitScale(500, 200, 1200)).toBe(1);
 
+		// Pass 5 P1 #2: Tall narrow Run Details DAG (e.g. 600×816 inside 1000×580 canvas) scales to fit BOTH axes!
+		const tallFit = computeFitScale(600, 816, 1000, 580);
+		expect(600 * tallFit).toBeLessThanOrEqual(1000 - 24 + 1);
+		expect(816 * tallFit).toBeLessThanOrEqual(580 - 24 + 1);
+
 		const z = zoomAroundPoint(1, 1.5, 20, 10, 320, 160);
 		const worldBeforeX = (320 - 20) / 1;
 		const worldBeforeY = (160 - 10) / 1;

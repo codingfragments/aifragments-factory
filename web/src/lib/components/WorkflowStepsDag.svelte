@@ -179,7 +179,7 @@
 		contentWidth={dag.width}
 		contentHeight={dag.height}
 		{compact}
-		svgRole={compact ? 'img' : 'group'}
+		svgRole={compact && allLoopIds.length === 0 ? 'img' : 'group'}
 		ariaLabel="Workflow steps DAG for {workflow.id}"
 	>
 		{#snippet toolbarLeft()}

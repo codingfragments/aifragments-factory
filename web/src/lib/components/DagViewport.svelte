@@ -52,14 +52,19 @@
 	let lastPinchDist = 0;
 	let userAdjustedZoom = $state(false);
 
+	const MAX_FULL_CANVAS_HEIGHT = 580;
+
 	const zoomPct = $derived(Math.round(zoom * 100));
+	// Pass 5 P1 #2: Use the stable max canvas height budget in full mode so tall Run Details DAGs
+	// fit cleanly both horizontally and vertically without any feedback loop with zoom-derived height!
+	const fitHeightBudget = $derived(compact ? viewportHeight : MAX_FULL_CANVAS_HEIGHT);
 	const currentFitScale = $derived(
 		viewportWidth > 0
 			? computeFitScale(
 					contentWidth,
 					contentHeight,
 					viewportWidth,
-					compact ? viewportHeight : undefined,
+					fitHeightBudget,
 					compact ? 0.92 : 1
 				)
 			: 1
@@ -69,20 +74,24 @@
 	const canvasHeightPx = $derived(
 		compact
 			? Math.min(250, Math.max(165, Math.round(contentHeight * 0.72) + 20))
-			: Math.min(580, Math.max(260, Math.round(contentHeight * Math.min(zoom, 1.15)) + 28))
+			: Math.min(
+					MAX_FULL_CANVAS_HEIGHT,
+					Math.max(260, Math.round(contentHeight * Math.min(zoom, 1.15)) + 28)
+				)
 	);
 
 	function fitToViewport(width = viewportWidth, height = viewportHeight) {
 		if (width <= 0) return;
+		const hBudget = compact ? height : MAX_FULL_CANVAS_HEIGHT;
 		const nextScale = computeFitScale(
 			contentWidth,
 			contentHeight,
 			width,
-			compact ? height : undefined,
+			hBudget,
 			compact ? 0.92 : 1
 		);
 		zoom = nextScale;
-		const clamped = clampPanToViewport(12, 8, contentWidth, contentHeight, nextScale, width, height);
+		const clamped = clampPanToViewport(12, 8, contentWidth, contentHeight, nextScale, width, hBudget);
 		panX = clamped.panX;
 		panY = clamped.panY;
 	}
