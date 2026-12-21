@@ -279,6 +279,39 @@ describe('Interactive Task-History DAG engine (M1b PR 1)', () => {
 		expect(reviewNode?.hasPendingGate).toBe(true);
 	});
 
+	it('supports collapsing Plan swimlanes (hiding child Changes) and Change swimlanes (hiding StageAttempts)', () => {
+		const snapshot = createStaticDemoSnapshot();
+		const full = buildRunTaskDag(snapshot, 'run-atlas-stacked-v2')!;
+		const collapsedPlan = buildRunTaskDag(snapshot, 'run-atlas-stacked-v2', {
+			collapsedPlanIds: new Set(['plan-atlas-gw-v2'])
+		})!;
+		expect(collapsedPlan.lanes.length).toBeLessThan(full.lanes.length);
+		const planLane = collapsedPlan.lanes.find((l) => l.entityId === 'plan-atlas-gw-v2');
+		expect(planLane?.collapsible).toBe(true);
+		expect(planLane?.collapsed).toBe(true);
+		expect(
+			collapsedPlan.nodes.filter((n) => n.kind === 'change' && n.change?.plan_id === 'plan-atlas-gw-v2')
+		).toHaveLength(0);
+
+		const changeWithAttempts = snapshot.changes.find(
+			(c) =>
+				c.plan_id === 'plan-atlas-gw-v2' &&
+				snapshot.stage_attempts.some((a) => a.change_id === c.id)
+		)!;
+		const collapsedChange = buildRunTaskDag(snapshot, 'run-atlas-stacked-v2', {
+			collapsedChangeIds: new Set([changeWithAttempts.id])
+		})!;
+		const chLane = collapsedChange.lanes.find((l) => l.entityId === changeWithAttempts.id);
+		expect(chLane?.collapsible).toBe(true);
+		expect(chLane?.collapsed).toBe(true);
+		expect(collapsedChange.nodes.some((n) => n.id === `change:${changeWithAttempts.id}`)).toBe(true);
+		expect(
+			collapsedChange.nodes.filter(
+				(n) => n.kind === 'attempt' && n.attempt?.change_id === changeWithAttempts.id
+			)
+		).toHaveLength(0);
+	});
+
 	it('returns null for an unknown runId', () => {
 		const snapshot = createStaticDemoSnapshot();
 		expect(buildRunTaskDag(snapshot, 'nonexistent-run')).toBeNull();
