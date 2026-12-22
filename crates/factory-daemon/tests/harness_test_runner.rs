@@ -1,0 +1,652 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
+
+use async_trait::async_trait;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use factory_daemon::{AppState, build_app};
+use factory_domain::*;
+use factory_harness::PiHarnessAdapter;
+use factory_mux::{BlockStatus, MultiplexerAdapter, MuxHealth, MuxResult};
+use factory_store::FactoryStore;
+use factory_store::auth::{AuthStore, TokenScope};
+use factory_transport::LocalTransport;
+use tower::ServiceExt;
+
+#[derive(Default)]
+struct MockMuxState {
+    spawned: Vec<(String, SpawnSpec)>,
+    sent_inputs: Vec<(MuxHandle, String, bool)>,
+    focused: Vec<(Option<String>, MuxHandle)>,
+    killed_blocks: Vec<MuxHandle>,
+    killed_sessions: Vec<String>,
+    block_statuses: BTreeMap<String, BlockStatus>,
+    next_id: usize,
+}
+
+struct MockMux {
+    inner: StdMutex<MockMuxState>,
+}
+
+impl MockMux {
+    fn new() -> Self {
+        Self {
+            inner: StdMutex::new(MockMuxState::default()),
+        }
+    }
+
+    fn set_block_status(&self, block_id: &str, status: BlockStatus) {
+        self.inner
+            .lock()
+            .unwrap()
+            .block_statuses
+            .insert(block_id.to_string(), status);
+    }
+}
+
+#[async_trait]
+impl MultiplexerAdapter for MockMux {
+    fn kind(&self) -> MuxKind {
+        MuxKind::Rex
+    }
+
+    async fn check_available(&self) -> MuxResult<MuxHealth> {
+        Ok(MuxHealth {
+            kind: MuxKind::Rex,
+            available: true,
+            version: Some("mock-1.0".into()),
+            message: None,
+        })
+    }
+
+    async fn ensure_session(&self, label: &str, _cwd: &str) -> MuxResult<String> {
+        let mut guard = self.inner.lock().unwrap();
+        guard.next_id += 1;
+        Ok(format!("sess-{}-{}", label, guard.next_id))
+    }
+
+    async fn spawn_block(&self, session_id: &str, spec: SpawnSpec) -> MuxResult<MuxHandle> {
+        let mut guard = self.inner.lock().unwrap();
+        guard.next_id += 1;
+        let id = guard.next_id;
+        let block_id = format!("blk-{id}");
+        guard
+            .block_statuses
+            .insert(block_id.clone(), BlockStatus::Running);
+        guard.spawned.push((session_id.to_string(), spec.clone()));
+        Ok(MuxHandle {
+            node_id: NodeId::local(),
+            mux_kind: MuxKind::Rex,
+            session_id: session_id.to_string(),
+            session_label: spec.session_label,
+            window_id: format!("win-{id}"),
+            block_id,
+        })
+    }
+
+    async fn block_status(&self, handle: &MuxHandle) -> MuxResult<BlockStatus> {
+        let guard = self.inner.lock().unwrap();
+        Ok(guard
+            .block_statuses
+            .get(&handle.block_id)
+            .cloned()
+            .unwrap_or(BlockStatus::Missing))
+    }
+
+    async fn capture(
+        &self,
+        _handle: &MuxHandle,
+        _format: CaptureFormat,
+        _trim: bool,
+    ) -> MuxResult<String> {
+        Ok(String::new())
+    }
+
+    async fn send_input(&self, handle: &MuxHandle, text: &str, submit: bool) -> MuxResult<()> {
+        self.inner
+            .lock()
+            .unwrap()
+            .sent_inputs
+            .push((handle.clone(), text.to_string(), submit));
+        Ok(())
+    }
+
+    async fn send_key(&self, _handle: &MuxHandle, _key: &str) -> MuxResult<()> {
+        Ok(())
+    }
+
+    async fn kill_block(&self, handle: &MuxHandle) -> MuxResult<()> {
+        self.inner
+            .lock()
+            .unwrap()
+            .killed_blocks
+            .push(handle.clone());
+        Ok(())
+    }
+
+    async fn kill_session(&self, session_id: &str) -> MuxResult<()> {
+        self.inner
+            .lock()
+            .unwrap()
+            .killed_sessions
+            .push(session_id.to_string());
+        Ok(())
+    }
+
+    async fn focus_client(
+        &self,
+        client_id: Option<&str>,
+        handle: &MuxHandle,
+    ) -> MuxResult<FocusOutcome> {
+        self.inner
+            .lock()
+            .unwrap()
+            .focused
+            .push((client_id.map(ToOwned::to_owned), handle.clone()));
+        Ok(FocusOutcome::Focused {
+            client_id: client_id.unwrap_or("rex-client-1").to_string(),
+        })
+    }
+}
+
+fn setup_test_app(
+    name: &str,
+    demo_mode: bool,
+) -> (Arc<AppState>, Arc<MockMux>, std::path::PathBuf) {
+    let tmp = std::env::temp_dir().join(format!(
+        "factoryd-harness-test-{name}-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let db_path = tmp.join("state.db");
+    let work_root = tmp.join("work");
+    std::fs::create_dir_all(&work_root).unwrap();
+
+    let store = FactoryStore::open(&db_path).unwrap();
+    store
+        .upsert_node(&Node {
+            id: NodeId::local(),
+            label: "Local Machine".into(),
+            transport_kind: TransportKind::Local,
+            mux_kind: MuxKind::Rex,
+            ssh_host: None,
+            work_root: work_root.to_string_lossy().into_owned(),
+            projects_root: None,
+            max_concurrent_stages: None,
+            provided_harnesses: vec![],
+            health: NodeHealth {
+                status: NodeStatus::Online,
+                message: None,
+                git_available: true,
+                mux_available: true,
+                harness_available: true,
+                checked_at_ms: 0,
+            },
+        })
+        .unwrap();
+    store
+        .upsert_persona(&ResolvedPersona {
+            id: "staff-explorer".into(),
+            name: "Staff Explorer".into(),
+            role: "explorer".into(),
+            system_instructions: "Explore repositories carefully.".into(),
+            models: vec![ModelSpec {
+                provider: "anthropic".into(),
+                id: "claude-sonnet-4-6".into(),
+                thinking: ThinkingLevel::Medium,
+            }],
+            max_transient_errors_before_failover: 2,
+            stage_budget_cap_usd: None,
+            skills: vec![],
+            extensions: vec![],
+            mcp_allowlist: McpAllowlist::default(),
+            default_harness_id: DEFAULT_HARNESS_ID.into(),
+            harness_priority: vec![],
+        })
+        .unwrap();
+    let transport = Arc::new(LocalTransport::new(NodeId::local()));
+    let mux = Arc::new(MockMux::new());
+    let harness = Arc::new(PiHarnessAdapter::new());
+    let state = AppState::new_with_pr_plugin(
+        store,
+        transport,
+        mux.clone(),
+        harness,
+        work_root,
+        demo_mode,
+        None,
+    );
+    (state, mux, tmp)
+}
+
+async fn json_body<T: serde::de::DeserializeOwned>(resp: axum::response::Response) -> T {
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+        panic!(
+            "failed to decode JSON: {e}; body={}",
+            String::from_utf8_lossy(&bytes)
+        )
+    })
+}
+
+#[tokio::test]
+async fn pi_harness_test_full_lifecycle_and_board_isolation() {
+    let (state, mux, tmp) = setup_test_app("pi-lifecycle", false);
+    let app = build_app(state.clone());
+
+    let start_req = StartHarnessTestRequest {
+        harness_id: DEFAULT_HARNESS_ID.into(),
+        node_id: "local".into(),
+        persona_id: "staff-explorer".into(),
+        cwd: None,
+        prompt: None,
+        trust_project_pi: None,
+    };
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/harness-tests")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&start_req).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let started: StartHarnessTestResponse = json_body(resp).await;
+    assert!(started.ok);
+    assert_eq!(started.session.harness_id, DEFAULT_HARNESS_ID);
+    assert_eq!(started.session.harness_kind, HarnessKind::Pi);
+    assert_eq!(started.session.tier, HarnessTier::Structured);
+    assert_eq!(started.session.persona_id, "staff-explorer");
+    assert_eq!(started.session.status, HarnessTestStatus::Running);
+    assert!(started.session.scratch_workspace);
+    assert!(started.session.primary_model.is_some());
+    assert!(!started.session.model_chain.is_empty());
+
+    // Idle interactive mode: stage-prompt.md exists and is empty, and Rex pane uses keep_open=true.
+    let prompt_file = std::path::Path::new(&started.session.stage_dir).join("stage-prompt.md");
+    assert_eq!(std::fs::read_to_string(&prompt_file).unwrap(), "");
+    {
+        let guard = mux.inner.lock().unwrap();
+        assert_eq!(guard.spawned.len(), 1);
+        let (_, ref spec) = guard.spawned[0];
+        assert!(spec.keep_open);
+        assert!(spec.command.iter().any(|a| a == "--no-approve"));
+        assert!(spec.env.contains_key("FACTORY_STAGE_DIR"));
+        assert_eq!(spec.env.len(), 1);
+    }
+
+    // Zero Mission Board pollution (no Requirements or Runs created).
+    {
+        let store = state.store.lock().unwrap();
+        assert!(store.list_requirements().unwrap().is_empty());
+        assert!(store.list_runs().unwrap().is_empty());
+    }
+
+    // Flip block to Exited and verify GET /api/harness-tests refreshes status + exit_code.
+    mux.set_block_status(
+        &started.session.mux_handle.block_id,
+        BlockStatus::Exited { exit_code: Some(1) },
+    );
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/harness-tests")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let listed: ListHarnessTestsResponse = json_body(list_resp).await;
+    assert_eq!(listed.sessions.len(), 1);
+    assert_eq!(listed.sessions[0].status, HarnessTestStatus::Exited);
+    assert_eq!(listed.sessions[0].exit_code, Some(1));
+
+    // Focus in Rex still works on Exited (keep_open pane lets user inspect errors).
+    let focus_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/harness-tests/{}/focus-rex", started.session.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(focus_resp.status(), StatusCode::OK);
+    let focus_outcome: FocusOutcome = json_body(focus_resp).await;
+    assert!(matches!(focus_outcome, FocusOutcome::Focused { .. }));
+
+    // Stop kills block & session, cleans up scratch dir, and marks Stopped.
+    let test_root = state.harness_test_dir(&started.session.id).unwrap();
+    assert!(test_root.exists());
+    let stop_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/harness-tests/{}/stop", started.session.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stop_resp.status(), StatusCode::OK);
+    let stopped: StopHarnessTestResponse = json_body(stop_resp).await;
+    assert_eq!(stopped.session.status, HarnessTestStatus::Stopped);
+    assert!(!test_root.exists());
+    {
+        let guard = mux.inner.lock().unwrap();
+        assert_eq!(guard.killed_blocks.len(), 1);
+        assert_eq!(guard.killed_sessions.len(), 1);
+    }
+
+    // Focusing an already-stopped test returns 400.
+    let focus_after_stop = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/harness-tests/{}/focus-rex", started.session.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(focus_after_stop.status(), StatusCode::BAD_REQUEST);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn pty_fallback_harness_test_preserves_custom_cwd_and_sends_optional_prompt() {
+    let (state, mux, tmp) = setup_test_app("pty-fallback", false);
+    let custom_repo = tmp.join("my-repo");
+    std::fs::create_dir_all(&custom_repo).unwrap();
+    let sentinel_file = custom_repo.join("README.md");
+    std::fs::write(&sentinel_file, "keep me intact").unwrap();
+
+    // Register a non-Pi Codex harness profile.
+    {
+        let store = state.store.lock().unwrap();
+        let codex = HarnessProfile {
+            id: "codex-local".into(),
+            name: "Codex Local".into(),
+            description: "Test Codex profile".into(),
+            kind: HarnessKind::Codex,
+            binary: "codex".into(),
+            builtin: false,
+            agent_dir_mode: HarnessAgentDirMode::HostSymlink,
+            managed_agent_dir: None,
+            host_symlinks: vec![],
+            extra_extensions: vec![],
+            extra_skills: vec![],
+            declined_skills: vec![],
+            declined_extensions: vec![],
+            declined_mcp_servers: vec![],
+            stage_env: BTreeMap::new(),
+            env_passthrough: vec![],
+            mcp_allowlist: McpAllowlist::default(),
+            enabled_models: vec![],
+            default_models: vec![],
+            persona_models: BTreeMap::new(),
+            writable_dirs: vec![],
+            catalog_refresh: None,
+        };
+        store.upsert_harness_profile(&codex).unwrap();
+    }
+
+    let app = build_app(state.clone());
+    let start_req = StartHarnessTestRequest {
+        harness_id: "codex-local".into(),
+        node_id: "local".into(),
+        persona_id: "staff-explorer".into(),
+        cwd: Some(custom_repo.to_string_lossy().into_owned()),
+        prompt: Some("Say hello and print your model.".into()),
+        trust_project_pi: None,
+    };
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/harness-tests")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&start_req).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let started: StartHarnessTestResponse = json_body(resp).await;
+    assert_eq!(started.session.harness_kind, HarnessKind::Codex);
+    assert_eq!(started.session.tier, HarnessTier::PtyFallback);
+    assert!(!started.session.scratch_workspace);
+    assert_eq!(started.session.cwd, custom_repo.to_string_lossy());
+
+    {
+        let guard = mux.inner.lock().unwrap();
+        assert_eq!(guard.spawned.len(), 1);
+        assert_eq!(guard.spawned[0].1.command, vec!["codex".to_string()]);
+        assert_eq!(guard.sent_inputs.len(), 1);
+        assert!(guard.sent_inputs[0].1.contains("Say hello and print your model."));
+        assert!(guard.sent_inputs[0].2);
+    }
+
+    // Stop cleans up ephemeral test_root without touching custom_repo!
+    let stop_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/harness-tests/{}/stop", started.session.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stop_resp.status(), StatusCode::OK);
+    assert!(sentinel_file.exists());
+    assert_eq!(std::fs::read_to_string(&sentinel_file).unwrap(), "keep me intact");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn harness_test_validation_guards_and_token_auth() {
+    // 1. Demo mode rejects live harness test start.
+    let (demo_state, _, demo_tmp) = setup_test_app("demo-guard", true);
+    let demo_app = build_app(demo_state);
+    let req_body = serde_json::to_vec(&StartHarnessTestRequest {
+        harness_id: DEFAULT_HARNESS_ID.into(),
+        node_id: "local".into(),
+        persona_id: "staff-explorer".into(),
+        cwd: None,
+        prompt: None,
+        trust_project_pi: None,
+    })
+    .unwrap();
+    let resp = demo_app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/harness-tests")
+                .header("content-type", "application/json")
+                .body(Body::from(req_body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let _ = std::fs::remove_dir_all(&demo_tmp);
+
+    // 2. Node provided_harnesses check, cwd traversal check, remote node check, and bearer token 403.
+    let (state, _, tmp) = setup_test_app("guards", false);
+    {
+        let store = state.store.lock().unwrap();
+        let alt = HarnessProfile {
+            id: "pi-alt".into(),
+            name: "Pi Alt".into(),
+            description: String::new(),
+            kind: HarnessKind::Pi,
+            binary: "pi".into(),
+            builtin: false,
+            agent_dir_mode: HarnessAgentDirMode::HostSymlink,
+            managed_agent_dir: None,
+            host_symlinks: vec!["auth.json".into(), "models.json".into()],
+            extra_extensions: vec![],
+            extra_skills: vec![],
+            declined_skills: vec![],
+            declined_extensions: vec![],
+            declined_mcp_servers: vec![],
+            stage_env: BTreeMap::new(),
+            env_passthrough: vec![],
+            mcp_allowlist: McpAllowlist::default(),
+            enabled_models: vec![],
+            default_models: vec![],
+            persona_models: BTreeMap::new(),
+            writable_dirs: vec![],
+            catalog_refresh: None,
+        };
+        store.upsert_harness_profile(&alt).unwrap();
+        // Restrict local node to ONLY pi-plain so pi-alt is rejected.
+        store
+            .update_node_provided_harnesses("local", &[DEFAULT_HARNESS_ID.to_string()])
+            .unwrap();
+        // Insert a remote SSH node to verify non-local rejection.
+        store
+            .upsert_node(&Node {
+                id: NodeId("ssh-worker-1".into()),
+                label: "Remote Worker".into(),
+                transport_kind: TransportKind::Ssh,
+                mux_kind: MuxKind::Rex,
+                ssh_host: Some("worker-1.example.test".into()),
+                work_root: "/srv/factory".into(),
+                projects_root: None,
+                max_concurrent_stages: None,
+                provided_harnesses: vec![],
+                health: NodeHealth {
+                    status: NodeStatus::Online,
+                    message: None,
+                    git_available: true,
+                    mux_available: true,
+                    harness_available: true,
+                    checked_at_ms: 0,
+                },
+            })
+            .unwrap();
+    }
+
+    let auth_store = AuthStore::open(&tmp.join("auth.db")).unwrap();
+    let issued = auth_store
+        .create_token("ci", &[TokenScope::Read, TokenScope::IntakeWrite], 1)
+        .unwrap();
+    *state.auth_store.lock().unwrap() = Some(auth_store);
+
+    let app = build_app(state.clone());
+
+    // Node does not provide pi-alt -> 400
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/harness-tests")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&StartHarnessTestRequest {
+                        harness_id: "pi-alt".into(),
+                        node_id: "local".into(),
+                        persona_id: "staff-explorer".into(),
+                        cwd: None,
+                        prompt: None,
+                        trust_project_pi: None,
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::BAD_REQUEST);
+
+    // Remote SSH node -> 400
+    let r2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/harness-tests")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&StartHarnessTestRequest {
+                        harness_id: DEFAULT_HARNESS_ID.into(),
+                        node_id: "ssh-worker-1".into(),
+                        persona_id: "staff-explorer".into(),
+                        cwd: None,
+                        prompt: None,
+                        trust_project_pi: None,
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::BAD_REQUEST);
+
+    // Relative / traversal / non-existent cwd -> 400
+    for bad_cwd in ["relative/path", "/tmp/../etc", "/nonexistent/factory-xyz-dir"] {
+        let r_cwd = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/harness-tests")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&StartHarnessTestRequest {
+                            harness_id: DEFAULT_HARNESS_ID.into(),
+                            node_id: "local".into(),
+                            persona_id: "staff-explorer".into(),
+                            cwd: Some(bad_cwd.into()),
+                            prompt: None,
+                            trust_project_pi: None,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_cwd.status(), StatusCode::BAD_REQUEST, "cwd={bad_cwd}");
+    }
+
+    // Scoped bearer token cannot launch harness tests (403 Forbidden)
+    let r_auth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/harness-tests")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", issued.plaintext_token))
+                .body(Body::from(req_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_auth.status(), StatusCode::FORBIDDEN);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

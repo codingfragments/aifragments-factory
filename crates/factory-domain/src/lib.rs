@@ -602,6 +602,14 @@ mod tests {
             .expect("export CommentTrackerPrLinkRequest");
         CommentTrackerPrLinkResponse::export_all_to(&out_dir)
             .expect("export CommentTrackerPrLinkResponse");
+        HarnessTestStatus::export_all_to(&out_dir).expect("export HarnessTestStatus");
+        HarnessTestSession::export_all_to(&out_dir).expect("export HarnessTestSession");
+        StartHarnessTestRequest::export_all_to(&out_dir).expect("export StartHarnessTestRequest");
+        StartHarnessTestResponse::export_all_to(&out_dir)
+            .expect("export StartHarnessTestResponse");
+        ListHarnessTestsResponse::export_all_to(&out_dir)
+            .expect("export ListHarnessTestsResponse");
+        StopHarnessTestResponse::export_all_to(&out_dir).expect("export StopHarnessTestResponse");
 
         let mut stems = vec![
             "ArchCheckReport",
@@ -772,6 +780,12 @@ mod tests {
             "UpdateNodeHarnessesResponse",
             "UpdateProjectHarnessRequest",
             "UpdateProjectHarnessResponse",
+            "HarnessTestStatus",
+            "HarnessTestSession",
+            "StartHarnessTestRequest",
+            "StartHarnessTestResponse",
+            "ListHarnessTestsResponse",
+            "StopHarnessTestResponse",
             "WorkflowCatalogResponse",
             "PatchRequirementRequest",
             "PersonaActionResponse",

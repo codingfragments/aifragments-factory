@@ -153,6 +153,8 @@ pub struct AppState {
     tracker_comment_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     /// Per-`(scope, gate_id)` exponential backoff for failed background gate reconciliations.
     gate_reconcile_backoff: Mutex<BTreeMap<(&'static str, String), GateReconcileBackoff>>,
+    /// Ephemeral interactive harness test sessions launched from Web Hub (never creates Runs/Requirements).
+    harness_tests: Mutex<BTreeMap<String, HarnessTestSession>>,
     pub memory_sync_lock: Arc<AsyncRwLock<()>>,
 }
 
@@ -236,6 +238,7 @@ impl AppState {
             tracker_sync_locks: Mutex::new(BTreeMap::new()),
             tracker_comment_locks: Mutex::new(BTreeMap::new()),
             gate_reconcile_backoff: Mutex::new(BTreeMap::new()),
+            harness_tests: Mutex::new(BTreeMap::new()),
             memory_sync_lock: Arc::new(AsyncRwLock::new(())),
         })
     }
@@ -1051,6 +1054,84 @@ impl AppState {
     pub fn stage_dir(&self, attempt_id: &str) -> ApiResult<PathBuf> {
         validate_safe_id(attempt_id, "attempt_id")?;
         Ok(self.stages_root().join(attempt_id))
+    }
+
+    pub fn harness_tests_root(&self) -> PathBuf {
+        self.work_root.join("harness-tests")
+    }
+
+    pub fn harness_test_dir(&self, test_id: &str) -> ApiResult<PathBuf> {
+        validate_safe_id(test_id, "test_id")?;
+        Ok(self.harness_tests_root().join(test_id))
+    }
+
+    pub fn insert_harness_test(&self, session: HarnessTestSession) -> ApiResult<()> {
+        let mut guard = self
+            .harness_tests
+            .lock()
+            .map_err(|_| ApiError::Internal("harness_tests mutex poisoned".into()))?;
+        guard.insert(session.id.clone(), session);
+        // Keep bounded memory by pruning oldest Stopped sessions when exceeding 50 entries.
+        const MAX_TRACKED_HARNESS_TESTS: usize = 50;
+        if guard.len() > MAX_TRACKED_HARNESS_TESTS {
+            let mut stopped: Vec<(i64, String)> = guard
+                .values()
+                .filter(|s| s.status == HarnessTestStatus::Stopped)
+                .map(|s| (s.started_at_ms, s.id.clone()))
+                .collect();
+            stopped.sort_by_key(|(ts, _)| *ts);
+            let excess = guard.len().saturating_sub(MAX_TRACKED_HARNESS_TESTS);
+            for (_, id) in stopped.into_iter().take(excess) {
+                guard.remove(&id);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn get_harness_test(&self, id: &str) -> ApiResult<Option<HarnessTestSession>> {
+        let guard = self
+            .harness_tests
+            .lock()
+            .map_err(|_| ApiError::Internal("harness_tests mutex poisoned".into()))?;
+        Ok(guard.get(id).cloned())
+    }
+
+    pub fn list_harness_tests(&self) -> ApiResult<Vec<HarnessTestSession>> {
+        let guard = self
+            .harness_tests
+            .lock()
+            .map_err(|_| ApiError::Internal("harness_tests mutex poisoned".into()))?;
+        let mut sessions: Vec<HarnessTestSession> = guard.values().cloned().collect();
+        sessions.sort_by(|a, b| {
+            b.started_at_ms
+                .cmp(&a.started_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(sessions)
+    }
+
+    pub fn update_harness_test_status(
+        &self,
+        id: &str,
+        status: HarnessTestStatus,
+        exit_code: Option<i32>,
+        ended_at_ms: Option<i64>,
+    ) -> ApiResult<Option<HarnessTestSession>> {
+        let mut guard = self
+            .harness_tests
+            .lock()
+            .map_err(|_| ApiError::Internal("harness_tests mutex poisoned".into()))?;
+        let Some(entry) = guard.get_mut(id) else {
+            return Ok(None);
+        };
+        entry.status = status;
+        if exit_code.is_some() {
+            entry.exit_code = exit_code;
+        }
+        if ended_at_ms.is_some() && entry.ended_at_ms.is_none() {
+            entry.ended_at_ms = ended_at_ms;
+        }
+        Ok(Some(entry.clone()))
     }
 
     pub fn gate_response_path(&self, attempt_id: &str, gate_id: &str) -> ApiResult<PathBuf> {

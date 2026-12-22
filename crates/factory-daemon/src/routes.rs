@@ -10,9 +10,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use factory_domain::*;
-use factory_engine::{FactoryEngine, StartRequirementInput};
-use factory_harness::HarnessAdapter;
+use factory_engine::{BundleBuilder, FactoryEngine, StartRequirementInput};
+use factory_harness::{GenericPtyHarnessAdapter, HarnessAdapter};
 use factory_memory::{MemoryRepository, apply_memory_promotion};
+use factory_mux::BlockStatus;
 use factory_store::FactoryStore;
 use factory_store::auth::{TokenScope, VerifiedToken};
 use factory_store::{HarnessProfileDeleteOutcome, PersonaDeleteOutcome};
@@ -65,6 +66,18 @@ pub fn api_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/nodes/{id}/harnesses", put(put_node_harnesses))
         .route("/api/projects/{id}/harness", put(put_project_harness))
+        .route(
+            "/api/harness-tests",
+            get(get_harness_tests).post(post_start_harness_test),
+        )
+        .route(
+            "/api/harness-tests/{id}/focus-rex",
+            post(post_focus_harness_test_rex),
+        )
+        .route(
+            "/api/harness-tests/{id}/stop",
+            post(post_stop_harness_test),
+        )
         .route("/api/events", get(get_events_sse))
         .route("/api/runs/{run_id}/events", get(get_run_events))
         .route(
@@ -4867,5 +4880,452 @@ async fn put_project_harness(
     Ok(Json(UpdateProjectHarnessResponse {
         ok: true,
         project: updated,
+    }))
+}
+
+async fn get_harness_tests(
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<Json<ListHarnessTestsResponse>> {
+    let mut sessions = state.list_harness_tests()?;
+    if !state.demo_mode {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        for session in &mut sessions {
+            if session.status != HarnessTestStatus::Running {
+                continue;
+            }
+            match state.mux.block_status(&session.mux_handle).await {
+                Ok(BlockStatus::Running) => {}
+                Ok(BlockStatus::Exited { exit_code }) => {
+                    session.status = HarnessTestStatus::Exited;
+                    session.exit_code = exit_code;
+                    if session.ended_at_ms.is_none() {
+                        session.ended_at_ms = Some(now_ms);
+                    }
+                    let _ = state.update_harness_test_status(
+                        &session.id,
+                        HarnessTestStatus::Exited,
+                        exit_code,
+                        Some(now_ms),
+                    );
+                }
+                Ok(BlockStatus::Missing) => {
+                    session.status = HarnessTestStatus::Missing;
+                    if session.ended_at_ms.is_none() {
+                        session.ended_at_ms = Some(now_ms);
+                    }
+                    let _ = state.update_harness_test_status(
+                        &session.id,
+                        HarnessTestStatus::Missing,
+                        None,
+                        Some(now_ms),
+                    );
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        "harness test `{}` block_status probe failed: {err}",
+                        session.id
+                    );
+                }
+            }
+        }
+    }
+    Ok(Json(ListHarnessTestsResponse { sessions }))
+}
+
+async fn post_start_harness_test(
+    State(state): State<Arc<AppState>>,
+    payload: Result<Json<StartHarnessTestRequest>, JsonRejection>,
+) -> ApiResult<Json<StartHarnessTestResponse>> {
+    if state.demo_mode {
+        return Err(ApiError::BadRequest(
+            "Live harness tests are disabled in --demo mode. Restart factoryd without --demo to launch real Rex harness sessions."
+                .into(),
+        ));
+    }
+    let Json(req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+    let harness_id = req.harness_id.trim();
+    let node_id = req.node_id.trim();
+    let persona_id = req.persona_id.trim();
+    validate_safe_id(harness_id, "harness_id")?;
+    validate_safe_id(node_id, "node_id")?;
+    validate_safe_id(persona_id, "persona_id")?;
+
+    let (node, profile, type_cfg, persona, eff_persona) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let node = store
+            .list_nodes()?
+            .into_iter()
+            .find(|n| n.id.0 == node_id)
+            .ok_or_else(|| ApiError::NotFound(format!("node `{node_id}`")))?;
+        if node.id != *state.transport.node_id() {
+            return Err(ApiError::BadRequest(format!(
+                "node `{node_id}` is not the active local transport node (`{}`); remote SSH harness tests are not yet supported on this daemon",
+                state.transport.node_id().0
+            )));
+        }
+        let mut profile = match store.get_harness_profile(harness_id)? {
+            Some(p) => p,
+            None if harness_id == DEFAULT_HARNESS_ID => builtin_pi_plain_profile(),
+            None => {
+                return Err(ApiError::NotFound(format!(
+                    "harness profile `{harness_id}`"
+                )));
+            }
+        };
+        if !node.provided_harnesses.is_empty()
+            && !node.provided_harnesses.iter().any(|h| h == &profile.id)
+        {
+            return Err(ApiError::BadRequest(format!(
+                "node `{node_id}` does not provide harness `{harness_id}`"
+            )));
+        }
+        let persona = store
+            .list_personas()?
+            .into_iter()
+            .find(|p| p.id == persona_id)
+            .ok_or_else(|| ApiError::NotFound(format!("persona `{persona_id}`")))?;
+        if profile.agent_dir_mode == HarnessAgentDirMode::FactoryManaged {
+            let base_dir = harness_config_base_dir(&state);
+            let managed_dir = factory_harness::resolve_profile_agent_dir(&profile, &base_dir);
+            profile.managed_agent_dir = Some(managed_dir.to_string_lossy().into_owned());
+        }
+        let type_cfg = store.get_harness_type(profile.kind)?;
+        let mut eff = persona.clone();
+        eff.models = profile.effective_models_for_persona(&persona).to_vec();
+        if profile.kind == HarnessKind::Pi && eff.models.is_empty() {
+            return Err(ApiError::BadRequest(format!(
+                "persona `{}` has no models configured on harness `{}`",
+                persona.id, profile.id
+            )));
+        }
+        if profile.binary.trim().is_empty() {
+            return Err(ApiError::BadRequest(format!(
+                "harness profile `{}` has an empty binary path",
+                profile.id
+            )));
+        }
+        (node, profile, type_cfg, persona, eff)
+    };
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let short_id = Uuid::new_v4().simple().to_string()[..8].to_string();
+    let test_id = format!("htest-{short_id}");
+    let test_root = state.harness_test_dir(&test_id)?;
+    let stage_dir = test_root.join("stage");
+
+    let (cwd, scratch_workspace) = match req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        Some(raw_cwd) => {
+            if raw_cwd.chars().any(|c| c.is_control()) {
+                return Err(ApiError::BadRequest(
+                    "cwd must not contain control characters".into(),
+                ));
+            }
+            let p = StdPath::new(raw_cwd);
+            if !p.is_absolute() {
+                return Err(ApiError::BadRequest("cwd must be an absolute path".into()));
+            }
+            if p.components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(ApiError::BadRequest(
+                    "cwd must not contain `..` path traversal components".into(),
+                ));
+            }
+            if !p.is_dir() {
+                return Err(ApiError::BadRequest(format!(
+                    "cwd `{raw_cwd}` does not exist or is not a directory"
+                )));
+            }
+            (raw_cwd.to_string(), false)
+        }
+        None => {
+            let scratch_cwd = test_root.join("workspace");
+            state.transport.ensure_dir(&scratch_cwd).await?;
+            (scratch_cwd.to_string_lossy().into_owned(), true)
+        }
+    };
+
+    let workspace = RequirementWorkspace::new(
+        test_root.to_string_lossy(),
+        vec![RepoWorktree {
+            repo_id: format!("harness-test-{short_id}"),
+            slug: "workspace".into(),
+            path: cwd.clone(),
+            branch: "HEAD".into(),
+            base_ref: "main".into(),
+        }],
+    )
+    .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+
+    let initial_prompt = req
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let trust_project_pi = req.trust_project_pi.unwrap_or(false);
+    let session_label = format!("factory-test-{}-{short_id}", slugify(&profile.id));
+    let window_label = format!("test-{}", slugify(&persona.id));
+
+    let has_bundle_resources = !eff_persona.skills.is_empty()
+        || eff_persona
+            .extensions
+            .iter()
+            .any(|e| e != "factory-bridge.ts");
+    let bundle_dir = if profile.kind == HarnessKind::Pi && has_bundle_resources {
+        let builder = BundleBuilder::new(state.work_root.clone(), state.active_config_dir());
+        let published = builder
+            .build_and_publish(
+                state.transport.as_ref(),
+                &eff_persona,
+                "",
+                "harness-test",
+                &initial_prompt,
+            )
+            .await
+            .map_err(|e| ApiError::BadRequest(format!("failed to stage persona bundle: {e}")))?;
+        published.remote_dir
+    } else {
+        state.work_root.join("bundles").join("harness-test")
+    };
+
+    let launch_cfg = StageLaunchConfig {
+        stage_run_id: test_id.clone(),
+        workspace,
+        bundle_dir: bundle_dir.to_string_lossy().into_owned(),
+        stage_dir: stage_dir.to_string_lossy().into_owned(),
+        session_id: format!("htest-{short_id}"),
+        persona: eff_persona.clone(),
+        initial_prompt: initial_prompt.clone(),
+        budget_cap_usd: None,
+        trust_project_pi,
+        harness_profile: Some(profile.clone()),
+        harness_type_config: Some(type_cfg.clone()),
+    };
+
+    let effective_caps =
+        resolve_effective_harness_capabilities(Some(&type_cfg), &profile, &eff_persona);
+
+    // Prepare environment & build spawn spec for either Tier-1 Pi or Tier-2 PTY fallback.
+    let spawn_result: ApiResult<(
+        HarnessTier,
+        bool,
+        Vec<String>,
+        Vec<String>,
+        Vec<String>,
+        MuxHandle,
+    )> = async {
+        let (tier, prepared, spawn_spec, pty_adapter) = if profile.kind == HarnessKind::Pi {
+            let prepared = state
+                .harness
+                .prepare_env(state.transport.as_ref(), &launch_cfg, "")
+                .await?;
+            let spawn_spec = state.harness.build_spawn_spec(
+                &launch_cfg,
+                &prepared,
+                &session_label,
+                &window_label,
+            )?;
+            (HarnessTier::Structured, prepared, spawn_spec, None)
+        } else {
+            let pty = GenericPtyHarnessAdapter::new(profile.binary.clone(), Vec::new());
+            let prepared = pty
+                .prepare_env(state.transport.as_ref(), &launch_cfg, "")
+                .await?;
+            let spawn_spec =
+                pty.build_spawn_spec(&launch_cfg, &prepared, &session_label, &window_label)?;
+            (HarnessTier::PtyFallback, prepared, spawn_spec, Some(pty))
+        };
+
+        let rex_session_id = state.mux.ensure_session(&session_label, &cwd).await?;
+        let mux_handle = match state.mux.spawn_block(&rex_session_id, spawn_spec).await {
+            Ok(h) => h,
+            Err(err) => {
+                let _ = state.mux.kill_session(&rex_session_id).await;
+                return Err(err.into());
+            }
+        };
+
+        if let Some(pty) = pty_adapter
+            && !initial_prompt.is_empty()
+            && let Err(err) = pty
+                .dispatch_initial_prompt(state.mux.as_ref(), &mux_handle, &launch_cfg, "")
+                .await
+        {
+            tracing::debug!(
+                "harness test `{test_id}` failed to dispatch optional PTY prompt: {err}"
+            );
+        }
+
+        let (mcp_servers, extensions, skills) = if tier == HarnessTier::Structured {
+            let mut exts = effective_caps.extra_extensions.clone();
+            for ext in &eff_persona.extensions {
+                if ext != "factory-bridge.ts" && !exts.iter().any(|e| e == ext) {
+                    exts.push(ext.clone());
+                }
+            }
+            let mut sks = effective_caps.extra_skills.clone();
+            for skill in &eff_persona.skills {
+                if !sks.iter().any(|s| s == skill) {
+                    sks.push(skill.clone());
+                }
+            }
+            let mcps = effective_caps
+                .mcp_allowlist
+                .servers
+                .iter()
+                .map(|s| s.name.clone())
+                .collect();
+            (mcps, exts, sks)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+
+        Ok((
+            tier,
+            prepared.mcp_enabled,
+            mcp_servers,
+            extensions,
+            skills,
+            mux_handle,
+        ))
+    }
+    .await;
+
+    let (tier, mcp_enabled, mcp_servers, extensions, skills, mux_handle) = match spawn_result {
+        Ok(val) => val,
+        Err(err) => {
+            let _ = tokio::fs::remove_dir_all(&test_root).await;
+            return Err(err);
+        }
+    };
+
+    let manual_focus_command = format!(
+        "rex focus -s {} {}",
+        mux_handle.session_id, mux_handle.block_id
+    );
+    let session = HarnessTestSession {
+        id: test_id,
+        harness_id: profile.id.clone(),
+        harness_name: profile.name.clone(),
+        harness_kind: profile.kind,
+        tier,
+        node_id: node.id,
+        persona_id: persona.id.clone(),
+        persona_name: persona.name.clone(),
+        cwd,
+        stage_dir: stage_dir.to_string_lossy().into_owned(),
+        scratch_workspace,
+        mux_handle,
+        manual_focus_command,
+        primary_model: eff_persona.primary_model().map(|m| m.qualified_id()),
+        model_chain: eff_persona
+            .models
+            .iter()
+            .map(|m| m.qualified_id())
+            .collect(),
+        agent_dir_mode: profile.agent_dir_mode,
+        mcp_enabled,
+        mcp_servers,
+        extensions,
+        skills,
+        status: HarnessTestStatus::Running,
+        exit_code: None,
+        started_at_ms: now_ms,
+        ended_at_ms: None,
+    };
+
+    state.insert_harness_test(session.clone())?;
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "harness_test_started".into(),
+        ts_ms: now_ms,
+    });
+
+    Ok(Json(StartHarnessTestResponse { ok: true, session }))
+}
+
+async fn post_focus_harness_test_rex(
+    State(state): State<Arc<AppState>>,
+    Path(test_id): Path<String>,
+    body: Option<Json<FocusRexRequest>>,
+) -> ApiResult<Json<FocusOutcome>> {
+    validate_safe_id(&test_id, "test_id")?;
+    let session = state
+        .get_harness_test(&test_id)?
+        .ok_or_else(|| ApiError::NotFound(format!("harness test `{test_id}`")))?;
+
+    if state.demo_mode {
+        return Ok(Json(FocusOutcome::ManualHint {
+            reason: "Demo mode does not connect to a live Rex client.".into(),
+            cli_command: session.manual_focus_command,
+        }));
+    }
+    if session.status == HarnessTestStatus::Stopped {
+        return Err(ApiError::BadRequest(format!(
+            "harness test `{test_id}` has already been stopped"
+        )));
+    }
+
+    let client_id = body.and_then(|Json(r)| r.client_id);
+    let outcome = state
+        .mux
+        .focus_client(client_id.as_deref(), &session.mux_handle)
+        .await?;
+    Ok(Json(outcome))
+}
+
+async fn post_stop_harness_test(
+    State(state): State<Arc<AppState>>,
+    Path(test_id): Path<String>,
+) -> ApiResult<Json<StopHarnessTestResponse>> {
+    validate_safe_id(&test_id, "test_id")?;
+    let session = state
+        .get_harness_test(&test_id)?
+        .ok_or_else(|| ApiError::NotFound(format!("harness test `{test_id}`")))?;
+
+    if session.status == HarnessTestStatus::Stopped {
+        return Ok(Json(StopHarnessTestResponse { ok: true, session }));
+    }
+
+    if !state.demo_mode {
+        if let Err(err) = state.mux.kill_block(&session.mux_handle).await {
+            tracing::debug!("harness test `{test_id}` kill_block ignored error: {err}");
+        }
+        if let Err(err) = state
+            .mux
+            .kill_session(&session.mux_handle.session_id)
+            .await
+        {
+            tracing::debug!("harness test `{test_id}` kill_session ignored error: {err}");
+        }
+    }
+
+    let test_root = state.harness_test_dir(&test_id)?;
+    if test_root.starts_with(state.harness_tests_root()) && test_root.exists() {
+        let _ = tokio::fs::remove_dir_all(&test_root).await;
+    }
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let updated = state
+        .update_harness_test_status(
+            &test_id,
+            HarnessTestStatus::Stopped,
+            session.exit_code,
+            Some(now_ms),
+        )?
+        .unwrap_or(session);
+
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "harness_test_stopped".into(),
+        ts_ms: now_ms,
+    });
+
+    Ok(Json(StopHarnessTestResponse {
+        ok: true,
+        session: updated,
     }))
 }

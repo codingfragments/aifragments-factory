@@ -3,8 +3,10 @@ use ts_rs::TS;
 
 use crate::gates::GateType;
 use crate::harness::{
-    HarnessCatalogSnapshot, HarnessEvent, HarnessProfile, HarnessTypeConfig, MuxHandle,
+    HarnessAgentDirMode, HarnessCatalogSnapshot, HarnessEvent, HarnessKind, HarnessProfile,
+    HarnessTypeConfig, MuxHandle,
 };
+use crate::ids::{HarnessTier, NodeId};
 use crate::memory::{
     FeedbackItem, FeedbackKind, FeedbackStatus, MemoryAwarenessEvent, MemoryDoc,
     MemoryProposalStatus,
@@ -662,4 +664,86 @@ pub struct UpdateProjectHarnessRequest {
 pub struct UpdateProjectHarnessResponse {
     pub ok: bool,
     pub project: Project,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum HarnessTestStatus {
+    Running,
+    Exited,
+    Missing,
+    Stopped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HarnessTestSession {
+    pub id: String,
+    pub harness_id: String,
+    pub harness_name: String,
+    pub harness_kind: HarnessKind,
+    pub tier: HarnessTier,
+    pub node_id: NodeId,
+    pub persona_id: String,
+    pub persona_name: String,
+    pub cwd: String,
+    pub stage_dir: String,
+    pub scratch_workspace: bool,
+    pub mux_handle: MuxHandle,
+    pub manual_focus_command: String,
+    pub primary_model: Option<String>,
+    #[serde(default)]
+    pub model_chain: Vec<String>,
+    pub agent_dir_mode: HarnessAgentDirMode,
+    pub mcp_enabled: bool,
+    #[serde(default)]
+    pub mcp_servers: Vec<String>,
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    pub status: HarnessTestStatus,
+    pub exit_code: Option<i32>,
+    #[ts(type = "number")]
+    pub started_at_ms: i64,
+    #[ts(type = "number | null")]
+    pub ended_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct StartHarnessTestRequest {
+    pub harness_id: String,
+    pub node_id: String,
+    pub persona_id: String,
+    /// Optional absolute working directory override; defaults to an isolated scratch dir under work_root.
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// Optional initial prompt sent on startup; omitted/blank starts an idle interactive session.
+    #[serde(default)]
+    pub prompt: Option<String>,
+    /// Optional Pi project trust toggle (defaults to false / `--no-approve`).
+    #[serde(default)]
+    pub trust_project_pi: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct StartHarnessTestResponse {
+    pub ok: bool,
+    pub session: HarnessTestSession,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ListHarnessTestsResponse {
+    pub sessions: Vec<HarnessTestSession>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct StopHarnessTestResponse {
+    pub ok: bool,
+    pub session: HarnessTestSession,
 }
