@@ -1116,6 +1116,7 @@ pub fn build_project_add_request(args: &ProjectAddArgs) -> CliResult<CreateProje
                 ))
             })?
         };
+        let default_branch = verify_git_branch_has_commit(git_root, &repo_slug, &default_branch)?;
 
         let in_repo_memory_paths = if !args.in_repo_memory.is_empty() {
             args.in_repo_memory.clone()
@@ -1271,6 +1272,85 @@ fn detect_git_default_branch(repo_dir: &Path) -> Option<String> {
         None
     } else {
         Some(branch)
+    }
+}
+
+/// Normalize `default_branch` as a local branch name and verify that `refs/heads/<branch>`
+/// resolves to an existing local commit in `repo_dir` — rejecting qualified tag/remote refs,
+/// empty (`git init` with unborn HEAD) repos, missing local tracking branches for
+/// `origin/<branch>`, and mismatched `--default-branch` flags up front with an actionable hint.
+fn verify_git_branch_has_commit(
+    repo_dir: &Path,
+    repo_slug: &str,
+    default_branch: &str,
+) -> CliResult<String> {
+    let branch = factory_domain::normalize_default_branch_name(default_branch)
+        .map_err(|reason| CliError::Message(format!("repository `{repo_slug}` {reason}")))?;
+    let branch_commit_spec = format!("refs/heads/{branch}^{{commit}}");
+    if let Ok(out) = Command::new("git")
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &branch_commit_spec,
+        ])
+        .current_dir(repo_dir)
+        .output()
+        && out.status.success()
+    {
+        return Ok(branch);
+    }
+
+    let remote_spec = format!("refs/remotes/origin/{branch}^{{commit}}");
+    if let Ok(out) = Command::new("git")
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &remote_spec,
+        ])
+        .current_dir(repo_dir)
+        .output()
+        && out.status.success()
+    {
+        return Err(CliError::Message(format!(
+            "repository `{repo_slug}` at `{}` has remote default branch `origin/{branch}` but no local branch `{branch}`; create it first (e.g. git -C '{}' branch {branch} origin/{branch})",
+            repo_dir.display(),
+            repo_dir.display()
+        )));
+    }
+
+    let head_has_commit = Command::new("git")
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            "HEAD^{commit}",
+        ])
+        .current_dir(repo_dir)
+        .output()
+        .is_ok_and(|o| o.status.success());
+
+    if !head_has_commit {
+        return Err(CliError::Message(format!(
+            "repository `{repo_slug}` at `{}` has no commits yet (unborn branch `{branch}`); create an initial commit first (e.g. git -C '{}' commit --allow-empty -m \"chore: initial commit\")",
+            repo_dir.display(),
+            repo_dir.display()
+        )));
+    }
+
+    match detect_git_default_branch(repo_dir) {
+        Some(detected) if detected != branch => Err(CliError::Message(format!(
+            "repository `{repo_slug}` at `{}` does not have branch or commit `{branch}` (detected default branch: `{detected}`)",
+            repo_dir.display()
+        ))),
+        _ => Err(CliError::Message(format!(
+            "repository `{repo_slug}` at `{}` does not have branch or commit `{branch}`",
+            repo_dir.display()
+        ))),
     }
 }
 
@@ -4344,5 +4424,354 @@ mcp_allowlist:
         legacy_srv.abort();
         let _ = std::fs::remove_dir_all(&other_dir);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_add_rejects_unborn_repo_and_validates_master_branch() {
+        let tmp = std::env::temp_dir().join(format!(
+            "factory-cli-branch-val-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let unborn = tmp.join("unborn-todo");
+        let master_repo = tmp.join("dotfiles");
+        std::fs::create_dir_all(&unborn).unwrap();
+        std::fs::create_dir_all(&master_repo).unwrap();
+
+        // 1. Fresh `git init` with zero commits -> rejected up front with actionable hint.
+        assert!(
+            Command::new("git")
+                .args(["init", "-b", "main"])
+                .current_dir(&unborn)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let unborn_err = build_project_add_request(&ProjectAddArgs {
+            paths: vec![unborn.clone()],
+            name: None,
+            slug: None,
+            memory_root: None,
+            in_repo_memory: vec![],
+            arch_role: "service".into(),
+            default_branch: None,
+            trust_pi: false,
+            strict_arch: false,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            unborn_err.contains("has no commits yet"),
+            "expected unborn HEAD message, got: {unborn_err}"
+        );
+
+        // 2. Repo with only `master` -> auto-detects `master`, rejects explicit `--default-branch main`.
+        assert!(
+            Command::new("git")
+                .args(["init", "-b", "master"])
+                .current_dir(&master_repo)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        std::fs::write(master_repo.join("README.md"), "# dotfiles").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t", "add", "."])
+                .current_dir(&master_repo)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-m",
+                    "init",
+                ])
+                .current_dir(&master_repo)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        let ok_req = build_project_add_request(&ProjectAddArgs {
+            paths: vec![master_repo.clone()],
+            name: None,
+            slug: None,
+            memory_root: None,
+            in_repo_memory: vec![],
+            arch_role: "workspace".into(),
+            default_branch: None,
+            trust_pi: false,
+            strict_arch: false,
+        })
+        .unwrap();
+        assert_eq!(ok_req.repositories[0].default_branch, "master");
+
+        let mismatch_err = build_project_add_request(&ProjectAddArgs {
+            paths: vec![master_repo],
+            name: None,
+            slug: None,
+            memory_root: None,
+            in_repo_memory: vec![],
+            arch_role: "workspace".into(),
+            default_branch: Some("main".into()),
+            trust_pi: false,
+            strict_arch: false,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            mismatch_err.contains("does not have branch or commit `main`")
+                && mismatch_err.contains("master"),
+            "expected mismatch error mentioning master, got: {mismatch_err}"
+        );
+
+        // 3. P1 #2 regression: checkout with `origin/HEAD -> origin/main` and only local
+        //    `feature/example` MUST preserve authoritative `main` (never silently select `feature/example`)!
+        let bare_origin = tmp.join("origin.git");
+        let clone_dir = tmp.join("feature-only-clone");
+        assert!(
+            Command::new("git")
+                .args([
+                    "init",
+                    "--bare",
+                    "-b",
+                    "main",
+                    bare_origin.to_str().unwrap()
+                ])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let seed_dir = tmp.join("seed-origin");
+        std::fs::create_dir_all(&seed_dir).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-b", "main"])
+                .current_dir(&seed_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        std::fs::write(seed_dir.join("README.md"), "# origin").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t", "add", "."])
+                .current_dir(&seed_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-m",
+                    "init",
+                ])
+                .current_dir(&seed_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["remote", "add", "origin", bare_origin.to_str().unwrap()])
+                .current_dir(&seed_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["push", "-u", "origin", "main"])
+                .current_dir(&seed_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "clone",
+                    bare_origin.to_str().unwrap(),
+                    clone_dir.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["checkout", "-b", "feature/example"])
+                .current_dir(&clone_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["branch", "-D", "main"])
+                .current_dir(&clone_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert_eq!(
+            detect_git_default_branch(&clone_dir).as_deref(),
+            Some("main"),
+            "origin/HEAD MUST remain authoritative when local default branch is absent"
+        );
+        let remote_only_err = build_project_add_request(&ProjectAddArgs {
+            paths: vec![clone_dir.clone()],
+            name: None,
+            slug: None,
+            memory_root: None,
+            in_repo_memory: vec![],
+            arch_role: "service".into(),
+            default_branch: None,
+            trust_pi: false,
+            strict_arch: false,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            remote_only_err.contains("remote default branch `origin/main`")
+                && remote_only_err.contains("no local branch `main`"),
+            "expected remote-default hint, got: {remote_only_err}"
+        );
+
+        // P1 regression: a tag named `main` MUST NOT masquerade as the missing local branch `main`!
+        assert!(
+            Command::new("git")
+                .args(["-c", "tag.gpgsign=false", "tag", "main"])
+                .current_dir(&clone_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let tag_masquerade_err = build_project_add_request(&ProjectAddArgs {
+            paths: vec![clone_dir.clone()],
+            name: None,
+            slug: None,
+            memory_root: None,
+            in_repo_memory: vec![],
+            arch_role: "service".into(),
+            default_branch: None,
+            trust_pi: false,
+            strict_arch: false,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            tag_masquerade_err.contains("remote default branch `origin/main`")
+                && tag_masquerade_err.contains("no local branch `main`"),
+            "same-named tag `main` MUST NOT satisfy missing local branch `main`, got: {tag_masquerade_err}"
+        );
+
+        // P1 regression: qualified tag & remote refs MUST be rejected!
+        for qualified in ["refs/tags/main", "refs/remotes/origin/main"] {
+            let q_err = build_project_add_request(&ProjectAddArgs {
+                paths: vec![clone_dir.clone()],
+                name: None,
+                slug: None,
+                memory_root: None,
+                in_repo_memory: vec![],
+                arch_role: "service".into(),
+                default_branch: Some(qualified.into()),
+                trust_pi: false,
+                strict_arch: false,
+            })
+            .unwrap_err()
+            .to_string();
+            assert!(
+                q_err.contains("must be a local branch name"),
+                "expected qualified ref `{qualified}` rejection, got: {q_err}"
+            );
+        }
+
+        // 4. P1 #3 regression: valid Git branch outside engine ref grammar (`topic+experiment`) rejected!
+        let plus_repo = tmp.join("plus-branch");
+        std::fs::create_dir_all(&plus_repo).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-b", "topic+experiment"])
+                .current_dir(&plus_repo)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        std::fs::write(plus_repo.join("README.md"), "# plus").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t", "add", "."])
+                .current_dir(&plus_repo)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-m",
+                    "init",
+                ])
+                .current_dir(&plus_repo)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let plus_err = build_project_add_request(&ProjectAddArgs {
+            paths: vec![plus_repo],
+            name: None,
+            slug: None,
+            memory_root: None,
+            in_repo_memory: vec![],
+            arch_role: "service".into(),
+            default_branch: None,
+            trust_pi: false,
+            strict_arch: false,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            plus_err.contains("is not a valid git ref"),
+            "expected invalid git ref rejection for topic+experiment, got: {plus_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

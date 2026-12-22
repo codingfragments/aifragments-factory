@@ -11077,4 +11077,1377 @@ if (req.method === 'pr.poll') {{
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn project_branch_validation_gate_reopen_and_watcher_backoff() {
+        use std::process::Command;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "factory-branch-gate-fix-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let unborn_dir = tmp.join("unborn-app");
+        let master_dir = tmp.join("dotfiles");
+        let mem_root = tmp.join("memory");
+        let work_root = tmp.join("work");
+        std::fs::create_dir_all(&unborn_dir).unwrap();
+        std::fs::create_dir_all(&master_dir).unwrap();
+        std::fs::create_dir_all(&mem_root).unwrap();
+        std::fs::create_dir_all(&work_root).unwrap();
+
+        assert!(
+            Command::new("git")
+                .args(["init", "-b", "main"])
+                .current_dir(&unborn_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["init", "-b", "master"])
+                .current_dir(&master_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        std::fs::write(master_dir.join("README.md"), "# dotfiles").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t", "add", "."])
+                .current_dir(&master_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-m",
+                    "init",
+                ])
+                .current_dir(&master_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        let store = FactoryStore::open(tmp.join("state.db")).unwrap();
+        let state = AppState::new(
+            store,
+            Arc::new(LocalTransport::local()),
+            Arc::new(FakeMux::new()),
+            Arc::new(PiHarnessAdapter::new()),
+            work_root.clone(),
+            false,
+        );
+        state.ensure_live_defaults().unwrap();
+        let app = build_app(state.clone());
+
+        // 1. POST /api/projects rejects an unborn git repo with 400 Bad Request!
+        let r_unborn = app
+            .clone()
+            .oneshot(
+                Request::post("/api/projects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "slug": "unborn",
+                            "name": "Unborn",
+                            "memory_root": mem_root.to_string_lossy(),
+                            "trust_project_pi": false,
+                            "strict_arch_blocking": false,
+                            "repositories": [{
+                                "slug": "todoapp",
+                                "local_path": unborn_dir.to_string_lossy(),
+                                "default_branch": "main",
+                                "arch_role": "service"
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_unborn.status(), StatusCode::BAD_REQUEST);
+        let unborn_body = String::from_utf8(
+            axum::body::to_bytes(r_unborn.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            unborn_body.contains("has no commits yet (unborn HEAD)"),
+            "expected unborn HEAD message, got: {unborn_body}"
+        );
+
+        // 2. POST /api/projects rejects `default_branch: "main"` on a `master`-only repo!
+        let r_mismatch = app
+            .clone()
+            .oneshot(
+                Request::post("/api/projects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "slug": "dots",
+                            "name": "Dots",
+                            "memory_root": mem_root.to_string_lossy(),
+                            "trust_project_pi": false,
+                            "strict_arch_blocking": false,
+                            "repositories": [{
+                                "slug": "dotfiles",
+                                "local_path": master_dir.to_string_lossy(),
+                                "default_branch": "main",
+                                "arch_role": "workspace"
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_mismatch.status(), StatusCode::BAD_REQUEST);
+        let mismatch_body = String::from_utf8(
+            axum::body::to_bytes(r_mismatch.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            mismatch_body.contains("detected default branch: `master`"),
+            "expected master hint, got: {mismatch_body}"
+        );
+
+        // 3. POST /api/projects succeeds with `default_branch: "master"`.
+        let r_ok = app
+            .clone()
+            .oneshot(
+                Request::post("/api/projects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "slug": "dots",
+                            "name": "Dots",
+                            "memory_root": mem_root.to_string_lossy(),
+                            "trust_project_pi": false,
+                            "strict_arch_blocking": false,
+                            "repositories": [{
+                                "slug": "dotfiles",
+                                "local_path": master_dir.to_string_lossy(),
+                                "default_branch": "master",
+                                "arch_role": "workspace"
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status(), StatusCode::OK);
+        let created: CreateProjectResponse = serde_json::from_slice(
+            &axum::body::to_bytes(r_ok.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        // 4. Quick-launch (`POST /api/stages/launch`) auto-detects `master` (never hardcodes `main`)
+        //    and rejects an unborn git repo up front with 400 Bad Request!
+        let r_launch_unborn = app
+            .clone()
+            .oneshot(
+                Request::post("/api/stages/launch")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "project_name": "unborn-quick",
+                            "repo_path": unborn_dir.to_string_lossy(),
+                            "title": "Quick unborn",
+                            "prompt": "do something"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_launch_unborn.status(), StatusCode::BAD_REQUEST);
+
+        let r_launch_master = app
+            .clone()
+            .oneshot(
+                Request::post("/api/stages/launch")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "project_name": "quick-dots",
+                            "repo_path": master_dir.to_string_lossy(),
+                            "title": "Quick master",
+                            "prompt": "inspect dotfiles"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_launch_master.status(), StatusCode::OK);
+        {
+            let store = state.store.lock().unwrap();
+            let quick_repo = store
+                .list_repositories()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == "repo-quick-dots-dotfiles")
+                .expect("quick-launch repo created");
+            assert_eq!(
+                quick_repo.default_branch, "master",
+                "quick-launch MUST auto-detect `master` instead of hardcoding `main`"
+            );
+        }
+
+        // 5. Simulate a repo whose `default_branch` becomes invalid AFTER registration (e.g. legacy DB),
+        //    then enqueue a `feature-sdlc-v2` requirement and click `start` via `POST /api/gates/{id}/resolve`:
+        //    the failure MUST reopen the unconsumed gate back to `Pending` (zero stranding, zero tight loop)!
+        {
+            let mut bad_repo = created.repositories[0].clone();
+            bad_repo.default_branch = "nonexistent-branch".into();
+            state
+                .store
+                .lock()
+                .unwrap()
+                .upsert_repository(&bad_repo)
+                .unwrap();
+        }
+        let r_start_req = app
+            .clone()
+            .oneshot(
+                Request::post("/api/requirements/start")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_string(&StartRequirementRequest {
+                            project_id: created.project.id.clone(),
+                            title: "Test broken branch".into(),
+                            description: "Verify gate reopens on worktree error".into(),
+                            target_repo_ids: vec![created.repositories[0].id.clone()],
+                            work_kind: None,
+                            workflow_yaml: Some(factory_engine::FEATURE_SDLC_V2_YAML.into()),
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_start_req.status(), StatusCode::OK);
+        let started: StartRequirementResponse = serde_json::from_slice(
+            &axum::body::to_bytes(r_start_req.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        let enqueue_gate = state
+            .store
+            .lock()
+            .unwrap()
+            .list_gates(true)
+            .unwrap()
+            .into_iter()
+            .find(|g| g.run_id == started.run_id && g.gate_type == GateType::HumanStageDecision)
+            .expect("enqueue HumanStageDecision gate must exist");
+
+        let r_resolve_fail = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/gates/{}/resolve", enqueue_gate.id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"response":{"transition":"start"}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_resolve_fail.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let fail_body = String::from_utf8(
+            axum::body::to_bytes(r_resolve_fail.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            fail_body.contains("base ref `nonexistent-branch` does not exist in `dotfiles`")
+                && fail_body.contains("current HEAD branch is `master`"),
+            "expected actionable worktree error, got: {fail_body}"
+        );
+
+        // Gate MUST be reopened back to `Pending` and NOT stranded in unconsumed resolved list!
+        {
+            let store = state.store.lock().unwrap();
+            let g = store
+                .list_gates(false)
+                .unwrap()
+                .into_iter()
+                .find(|g| g.id == enqueue_gate.id)
+                .unwrap();
+            assert_eq!(g.status, GateStatus::Pending);
+            assert!(g.response.is_none());
+            assert!(
+                store
+                    .list_unconsumed_resolved_human_stage_decisions()
+                    .unwrap()
+                    .is_empty(),
+                "failed synchronous resolve MUST NOT leave an unconsumed resolved gate"
+            );
+        }
+
+        // 6. Simulate a crash-stranded unconsumed HumanStageDecision gate and verify watcher backoff!
+        state
+            .store
+            .lock()
+            .unwrap()
+            .resolve_gate(
+                &enqueue_gate.id,
+                &serde_json::json!({"transition": "start"}),
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .unwrap();
+        assert_eq!(
+            watcher::reconcile_unconsumed_human_stage_decisions(&state)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(
+            !state.gate_reconcile_due(
+                "human_stage_decision",
+                &enqueue_gate.id,
+                std::time::Instant::now()
+            ),
+            "watcher MUST apply exponential backoff after reconciliation failure"
+        );
+
+        // 7. P1 #3 regression: quick-launch rejects valid Git branch outside engine ref grammar (`topic+experiment`)!
+        let plus_dir = tmp.join("plus-branch-repo");
+        std::fs::create_dir_all(&plus_dir).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-b", "topic+experiment"])
+                .current_dir(&plus_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        std::fs::write(plus_dir.join("README.md"), "# plus").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t", "add", "."])
+                .current_dir(&plus_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-m",
+                    "init",
+                ])
+                .current_dir(&plus_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let r_launch_plus = app
+            .clone()
+            .oneshot(
+                Request::post("/api/stages/launch")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "project_name": "plus-quick",
+                            "repo_path": plus_dir.to_string_lossy(),
+                            "title": "Quick plus",
+                            "prompt": "inspect"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_launch_plus.status(), StatusCode::BAD_REQUEST);
+        let plus_body = String::from_utf8(
+            axum::body::to_bytes(r_launch_plus.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            plus_body.contains("is not a valid git ref"),
+            "quick-launch MUST enforce engine git ref grammar, got: {plus_body}"
+        );
+
+        // 8. P1 regression: malformed bare repo MUST fail validation (never silently bypassed)!
+        let bad_bare = tmp.join("broken-bare.git");
+        std::fs::create_dir_all(bad_bare.join("objects")).unwrap();
+        std::fs::write(bad_bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(bad_bare.join("config"), "[core\n\tbroken = true\n").unwrap();
+        let r_bad_bare = app
+            .clone()
+            .oneshot(
+                Request::post("/api/projects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "slug": "bad-bare",
+                            "name": "Bad Bare",
+                            "memory_root": mem_root.to_string_lossy(),
+                            "trust_project_pi": false,
+                            "strict_arch_blocking": false,
+                            "repositories": [{
+                                "slug": "bare",
+                                "local_path": bad_bare.to_string_lossy(),
+                                "default_branch": "main",
+                                "arch_role": "service"
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_bad_bare.status(), StatusCode::BAD_REQUEST);
+        let bad_bare_body = String::from_utf8(
+            axum::body::to_bytes(r_bad_bare.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            bad_bare_body.contains("bare git repository"),
+            "malformed bare repo MUST return bare-repo validation error, got: {bad_bare_body}"
+        );
+
+        // 8b. P1 regression: malformed bare repo nested INSIDE a valid Git checkout MUST NOT
+        //     silently discover the ancestor checkout and bypass validation!
+        let nested_bad_bare = master_dir.join("nested-broken-bare.git");
+        std::fs::create_dir_all(nested_bad_bare.join("objects")).unwrap();
+        std::fs::write(nested_bad_bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(nested_bad_bare.join("config"), "[core\n\tbroken = true\n").unwrap();
+        let r_nested_bad_bare = app
+            .clone()
+            .oneshot(
+                Request::post("/api/projects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "slug": "nested-bad-bare",
+                            "name": "Nested Bad Bare",
+                            "memory_root": mem_root.to_string_lossy(),
+                            "trust_project_pi": false,
+                            "strict_arch_blocking": false,
+                            "repositories": [{
+                                "slug": "nested-bare",
+                                "local_path": nested_bad_bare.to_string_lossy(),
+                                "default_branch": "main",
+                                "arch_role": "service"
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_nested_bad_bare.status(), StatusCode::BAD_REQUEST);
+        let nested_bad_bare_body = String::from_utf8(
+            axum::body::to_bytes(r_nested_bad_bare.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            nested_bad_bare_body.contains("bare git repository"),
+            "malformed bare repo nested inside a checkout MUST still fail validation, got: {nested_bad_bare_body}"
+        );
+
+        // 9. P1 regression: a tag named `main` on a feature-only repo with `origin/HEAD -> origin/main`
+        //    MUST NOT masquerade as local branch `main` on POST /api/projects!
+        let bare_origin = tmp.join("tag-origin.git");
+        let seed_dir = tmp.join("tag-seed");
+        let tag_clone = tmp.join("tag-clone");
+        std::fs::create_dir_all(&seed_dir).unwrap();
+        assert!(
+            Command::new("git")
+                .args([
+                    "init",
+                    "--bare",
+                    "-b",
+                    "main",
+                    bare_origin.to_str().unwrap()
+                ])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["init", "-b", "main"])
+                .current_dir(&seed_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        std::fs::write(seed_dir.join("README.md"), "# tag").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t", "add", "."])
+                .current_dir(&seed_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-m",
+                    "init",
+                ])
+                .current_dir(&seed_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["remote", "add", "origin", bare_origin.to_str().unwrap()])
+                .current_dir(&seed_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["push", "-u", "origin", "main"])
+                .current_dir(&seed_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "clone",
+                    bare_origin.to_str().unwrap(),
+                    tag_clone.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["checkout", "-b", "feature/example"])
+                .current_dir(&tag_clone)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["branch", "-D", "main"])
+                .current_dir(&tag_clone)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["-c", "tag.gpgsign=false", "tag", "main"])
+                .current_dir(&tag_clone)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let r_tag_masq = app
+            .clone()
+            .oneshot(
+                Request::post("/api/projects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "slug": "tag-masq",
+                            "name": "Tag Masq",
+                            "memory_root": mem_root.to_string_lossy(),
+                            "trust_project_pi": false,
+                            "strict_arch_blocking": false,
+                            "repositories": [{
+                                "slug": "svc",
+                                "local_path": tag_clone.to_string_lossy(),
+                                "default_branch": "main",
+                                "arch_role": "service"
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_tag_masq.status(), StatusCode::BAD_REQUEST);
+        let tag_masq_body = String::from_utf8(
+            axum::body::to_bytes(r_tag_masq.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            tag_masq_body.contains("remote default branch `origin/main`")
+                && tag_masq_body.contains("no local branch `main`"),
+            "same-named tag `main` MUST NOT bypass missing local branch validation, got: {tag_masq_body}"
+        );
+
+        // 9b. P1 regression: qualified tag & remote refs MUST be rejected on POST /api/projects!
+        for (idx, qualified) in ["refs/tags/main", "refs/remotes/origin/main"]
+            .into_iter()
+            .enumerate()
+        {
+            let r_qual = app
+                .clone()
+                .oneshot(
+                    Request::post("/api/projects")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "slug": format!("qual-ref-{idx}"),
+                                "name": "Qual Ref",
+                                "memory_root": mem_root.to_string_lossy(),
+                                "trust_project_pi": false,
+                                "strict_arch_blocking": false,
+                                "repositories": [{
+                                    "slug": "svc",
+                                    "local_path": tag_clone.to_string_lossy(),
+                                    "default_branch": qualified,
+                                    "arch_role": "service"
+                                }]
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_qual.status(), StatusCode::BAD_REQUEST);
+            let qual_body = String::from_utf8(
+                axum::body::to_bytes(r_qual.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(
+                qual_body.contains("must be a local branch name"),
+                "qualified ref `{qualified}` MUST be rejected, got: {qual_body}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn gate_not_reopened_after_partial_merge_or_post_workspace_commit_failure() {
+        use std::process::Command;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct PartialFailPrPlugin {
+            merge_101_calls: AtomicUsize,
+            merge_102_calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl factory_plugins::PrSensorPlugin for PartialFailPrPlugin {
+            fn plugin_id(&self) -> &str {
+                "partial-fail-pr"
+            }
+
+            async fn poll_pr(
+                &self,
+                req: &factory_plugins::PrPollRequest,
+            ) -> factory_plugins::PluginResult<factory_plugins::PrPollResponse> {
+                let head = if req.pr_number == 101 {
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                } else {
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                };
+                Ok(factory_plugins::PrPollResponse {
+                    events: vec![],
+                    next_cursor_json: "{}".into(),
+                    live_head_sha: Some(head.into()),
+                    live_base_branch: Some("main".into()),
+                    live_state: Some(ChangePrState::Approved),
+                    approved_and_green_for_head_and_base: true,
+                })
+            }
+
+            async fn retarget_base(
+                &self,
+                _req: &factory_plugins::PrRetargetBaseRequest,
+            ) -> factory_plugins::PluginResult<()> {
+                Ok(())
+            }
+
+            async fn merge_pr(
+                &self,
+                req: &factory_plugins::PrMergeRequest,
+            ) -> factory_plugins::PluginResult<factory_plugins::PrMergeResponse> {
+                if req.pr_number == 101 {
+                    self.merge_101_calls.fetch_add(1, Ordering::SeqCst);
+                    return Ok(factory_plugins::PrMergeResponse {
+                        merged: true,
+                        already_merged_externally: false,
+                        pending: false,
+                        merge_commit_sha: Some("1111111111111111111111111111111111111111".into()),
+                        merged_into_branch: Some("main".into()),
+                        head_sha: Some(req.expected_head_sha.clone()),
+                    });
+                }
+                let prev = self.merge_102_calls.fetch_add(1, Ordering::SeqCst);
+                if prev == 0 {
+                    return Err(factory_plugins::PluginError::RpcError {
+                        plugin_id: "partial-fail-pr".into(),
+                        code: -32000,
+                        message: "transient GitHub 502 on repo B".into(),
+                    });
+                }
+                Ok(factory_plugins::PrMergeResponse {
+                    merged: true,
+                    already_merged_externally: false,
+                    pending: false,
+                    merge_commit_sha: Some("2222222222222222222222222222222222222222".into()),
+                    merged_into_branch: Some("main".into()),
+                    head_sha: Some(req.expected_head_sha.clone()),
+                })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "factory-no-reopen-side-effect-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let repo_a = tmp.join("repo-a");
+        let repo_b = tmp.join("repo-b");
+        let mem_root = tmp.join("memory");
+        let work_root = tmp.join("work");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+        std::fs::create_dir_all(&mem_root).unwrap();
+        std::fs::create_dir_all(&work_root).unwrap();
+
+        for dir in [&repo_a, &repo_b] {
+            assert!(
+                Command::new("git")
+                    .args(["init", "-b", "main"])
+                    .current_dir(dir)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+            std::fs::write(dir.join("README.md"), "# repo").unwrap();
+            assert!(
+                Command::new("git")
+                    .args(["-c", "user.name=Test", "-c", "user.email=t@t", "add", "."])
+                    .current_dir(dir)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+            assert!(
+                Command::new("git")
+                    .args([
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=t@t",
+                        "commit",
+                        "-m",
+                        "init",
+                    ])
+                    .current_dir(dir)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+
+        let plugin = Arc::new(PartialFailPrPlugin {
+            merge_101_calls: AtomicUsize::new(0),
+            merge_102_calls: AtomicUsize::new(0),
+        });
+        let store = FactoryStore::open(tmp.join("state.db")).unwrap();
+        let state = AppState::new_with_pr_plugin(
+            store,
+            Arc::new(LocalTransport::local()),
+            Arc::new(FakeMux::new()),
+            Arc::new(PiHarnessAdapter::new()),
+            work_root.clone(),
+            false,
+            Some(plugin.clone()),
+        );
+        state.ensure_live_defaults().unwrap();
+        let app = build_app(state.clone());
+
+        let r_proj = app
+            .clone()
+            .oneshot(
+                Request::post("/api/projects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "slug": "two-repo",
+                            "name": "Two Repo",
+                            "memory_root": mem_root.to_string_lossy(),
+                            "trust_project_pi": false,
+                            "strict_arch_blocking": false,
+                            "repositories": [
+                                {
+                                    "slug": "svc-a",
+                                    "local_path": repo_a.to_string_lossy(),
+                                    "default_branch": "main",
+                                    "arch_role": "api"
+                                },
+                                {
+                                    "slug": "svc-b",
+                                    "local_path": repo_b.to_string_lossy(),
+                                    "default_branch": "main",
+                                    "arch_role": "web"
+                                }
+                            ]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_proj.status(), StatusCode::OK);
+        let created: CreateProjectResponse = serde_json::from_slice(
+            &axum::body::to_bytes(r_proj.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let id_a = created.repositories[0].id.clone();
+        let id_b = created.repositories[1].id.clone();
+
+        // --- Regression A (P1): Enqueue failure AFTER `apply_enqueue_workspace_transition_atomic`
+        //     commits MUST NOT reopen the gate so conflicting `target_repo_ids` cannot be submitted! ---
+        {
+            let store = state.store.lock().unwrap();
+            let mut ephemeral = store.list_personas().unwrap().into_iter().next().unwrap();
+            ephemeral.id = "ephemeral-discover-persona".into();
+            ephemeral.name = "Ephemeral Discover".into();
+            store.upsert_persona(&ephemeral).unwrap();
+        }
+        let missing_persona_wf = r#"id: missing-persona-v2
+version: 2
+workflow_family: test
+delivery:
+  branch_strategy: rebase_on_main
+  merge_mode: squash
+stages:
+  - id: enqueue
+    kind: human
+    board_column: intake
+    transitions:
+      start: discover
+      cancel: $cancelled
+  - id: discover
+    kind: harness
+    board_column: discover
+    persona: ephemeral-discover-persona
+    max_retries: 2
+    transitions:
+      pass: $completed
+"#;
+        let r_start_a = app
+            .clone()
+            .oneshot(
+                Request::post("/api/requirements/start")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_string(&StartRequirementRequest {
+                            project_id: created.project.id.clone(),
+                            title: "Post-workspace failure".into(),
+                            description: "Missing persona after workspace commit".into(),
+                            target_repo_ids: vec![id_a.clone(), id_b.clone()],
+                            work_kind: None,
+                            workflow_yaml: Some(missing_persona_wf.into()),
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_start_a.status(), StatusCode::OK);
+        let started_a: StartRequirementResponse = serde_json::from_slice(
+            &axum::body::to_bytes(r_start_a.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let enq_gate_a = state
+            .store
+            .lock()
+            .unwrap()
+            .list_gates(true)
+            .unwrap()
+            .into_iter()
+            .find(|g| g.run_id == started_a.run_id && g.gate_type == GateType::HumanStageDecision)
+            .unwrap();
+
+        // Remove the persona AFTER enqueueing so workspace commit succeeds and persona lookup fails!
+        let r_del = app
+            .clone()
+            .oneshot(
+                Request::delete("/api/personas/ephemeral-discover-persona")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_del.status(), StatusCode::OK);
+
+        let r_fail_persona = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/gates/{}/resolve", enq_gate_a.id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "response": {
+                                "transition": "start",
+                                "target_repo_ids": [id_a]
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_fail_persona.status(), StatusCode::NOT_FOUND);
+
+        // Workspace was persisted -> gate MUST remain `Resolved` (NOT reopened!) so a contradictory
+        // repo selection is rejected with 409 Conflict instead of silently ignored!
+        {
+            let store = state.store.lock().unwrap();
+            let run_a = store
+                .list_runs()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == started_a.run_id)
+                .unwrap();
+            assert!(run_a.workspace_materialized);
+            let gate_a = store
+                .list_gates(false)
+                .unwrap()
+                .into_iter()
+                .find(|g| g.id == enq_gate_a.id)
+                .unwrap();
+            assert_eq!(gate_a.status, GateStatus::Resolved);
+        }
+        let r_conflict_repos = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/gates/{}/resolve", enq_gate_a.id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "response": {
+                                "transition": "start",
+                                "target_repo_ids": [id_b]
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_conflict_repos.status(), StatusCode::CONFLICT);
+
+        // --- Regression B (P0): Two-repo merge where repo A merges and repo B returns a plugin
+        //     error MUST preserve the resolved gate, reject contradictory decisions with 409, and
+        //     let watcher reconciliation finish repo B WITHOUT repeating repo A's merge! ---
+        let merge_wf = r#"id: two-repo-merge-v2
+version: 2
+workflow_family: test
+delivery:
+  branch_strategy: rebase_on_main
+  merge_mode: squash
+stages:
+  - id: final_merge
+    kind: human
+    board_column: pr_and_merge
+    require_human_confirm: false
+    transitions:
+      merge: $completed
+      cancel: $cancelled
+"#;
+        let run_m_id = "run-partial-merge-p0";
+        let req_m_id = "req-partial-merge-p0";
+        let plan_m_id = "plan-partial-merge-p0";
+        let ch_m_id = "ch-partial-merge-p0";
+        let att_m_id = "att-partial-merge-p0";
+        let gate_m_id = "gate-partial-merge-p0";
+        let ws = RequirementWorkspace::new(
+            tmp.to_string_lossy(),
+            vec![
+                RepoWorktree {
+                    repo_id: id_a.clone(),
+                    slug: "svc-a".into(),
+                    path: repo_a.to_string_lossy().into_owned(),
+                    branch: "factory/partial-merge".into(),
+                    base_ref: "main".into(),
+                },
+                RepoWorktree {
+                    repo_id: id_b.clone(),
+                    slug: "svc-b".into(),
+                    path: repo_b.to_string_lossy().into_owned(),
+                    branch: "factory/partial-merge".into(),
+                    base_ref: "main".into(),
+                },
+            ],
+        )
+        .unwrap();
+
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .upsert_requirement(&Requirement {
+                    id: req_m_id.into(),
+                    project_id: created.project.id.clone(),
+                    slug: "partial-merge-p0".into(),
+                    title: "Partial merge P0".into(),
+                    description: "Verify partial multi-repo merge preserves gate".into(),
+                    target_repo_ids: vec![id_a.clone(), id_b.clone()],
+                    workflow_family: "feature-sdlc".into(),
+                    status: RequirementStatus::Active,
+                    external_ref: None,
+                    work_kind: Default::default(),
+                    priority: RequirementPriority::Normal,
+                    labels: vec![],
+                    preferred_workflow_id: None,
+                    external_metadata_json: None,
+                    created_at_ms: 100,
+                })
+                .unwrap();
+            store
+                .upsert_run(&Run {
+                    id: run_m_id.into(),
+                    requirement_id: req_m_id.into(),
+                    workflow_id: "two-repo-merge-v2".into(),
+                    workflow_yaml: merge_wf.into(),
+                    status: RunStatus::WaitingForHuman,
+                    current_stage: "final_merge".into(),
+                    workspace: ws.clone(),
+                    workspace_materialized: true,
+                    pr_set: vec![],
+                    created_at_ms: 100,
+                    updated_at_ms: 100,
+                })
+                .unwrap();
+            store
+                .upsert_plan(&Plan {
+                    id: plan_m_id.into(),
+                    run_id: run_m_id.into(),
+                    version: 1,
+                    implicit: true,
+                    status: PlanStatus::Active,
+                    summary: "implicit singleton".into(),
+                    plan_yaml: String::new(),
+                    delivery_override_json: None,
+                    created_at_ms: 100,
+                    approved_at_ms: Some(100),
+                })
+                .unwrap();
+            store
+                .upsert_change(&Change {
+                    id: ch_m_id.into(),
+                    run_id: run_m_id.into(),
+                    plan_id: plan_m_id.into(),
+                    slug: "partial-merge-p0".into(),
+                    title: "Partial merge P0".into(),
+                    target_repos: vec![id_a.clone(), id_b.clone()],
+                    depends_on: vec![],
+                    acceptance_criteria: vec![],
+                    workspace: ws,
+                    branch_strategy: BranchStrategy::RebaseOnMain,
+                    status: ChangeStatus::WaitingForHuman,
+                    current_stage: Some("final_merge".into()),
+                    review_cycle_count: 0,
+                    created_at_ms: 100,
+                    updated_at_ms: 100,
+                    merged_at_ms: None,
+                })
+                .unwrap();
+            for (pr_id, rid, rslug, num, sha, order) in [
+                (
+                    "cpr-101",
+                    id_a.clone(),
+                    "svc-a",
+                    101u32,
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    0u32,
+                ),
+                (
+                    "cpr-102",
+                    id_b.clone(),
+                    "svc-b",
+                    102u32,
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    1u32,
+                ),
+            ] {
+                store
+                    .upsert_change_repo_pr(&ChangeRepoPr {
+                        id: pr_id.into(),
+                        run_id: run_m_id.into(),
+                        plan_id: plan_m_id.into(),
+                        change_id: ch_m_id.into(),
+                        repo_id: rid,
+                        repo_slug: rslug.into(),
+                        branch: "factory/partial-merge".into(),
+                        base_branch: "main".into(),
+                        merge_order: order,
+                        pr_number: Some(num),
+                        pr_url: Some(format!("https://example.invalid/pr/{num}")),
+                        expected_head_sha: Some(sha.into()),
+                        remote_head_sha: Some(sha.into()),
+                        merge_commit_sha: None,
+                        state: ChangePrState::Approved,
+                        parent_change_id: None,
+                        restack_state: RestackState::Idle,
+                        pre_push_remote_sha: None,
+                        pending_push_head_sha: None,
+                        branch_point_sha: None,
+                        cursor_json: "{}".into(),
+                        updated_at_ms: 100,
+                    })
+                    .unwrap();
+            }
+            store
+                .upsert_stage_attempt(&StageAttempt {
+                    id: att_m_id.into(),
+                    run_id: run_m_id.into(),
+                    change_id: Some(ch_m_id.into()),
+                    stage_id: "final_merge".into(),
+                    stage_kind: StageKind::Human,
+                    board_column: SemanticBoardColumn::PrAndMerge,
+                    stage_label: Some("Final Merge".into()),
+                    attempt_no: 1,
+                    parent_attempt_id: None,
+                    transition_reason: None,
+                    node_id: Some(NodeId::local()),
+                    persona_id: None,
+                    mux_handle: None,
+                    last_event_offset: 0,
+                    status: StageAttemptStatus::WaitingForHuman,
+                    verdict: None,
+                    outcome_transition: None,
+                    started_at_ms: 100,
+                    ended_at_ms: None,
+                })
+                .unwrap();
+            store
+                .register_gate_request(&GateRecord {
+                    id: gate_m_id.into(),
+                    run_id: run_m_id.into(),
+                    attempt_id: att_m_id.into(),
+                    gate_type: GateType::HumanStageDecision,
+                    status: GateStatus::Pending,
+                    request: GatePayload::HumanStageDecision {
+                        stage_id: "final_merge".into(),
+                        stage_label: Some("Final Merge".into()),
+                        prompt: None,
+                        artifact_ids: vec![],
+                        transitions: vec!["merge".into(), "cancel".into()],
+                        allow_plan_edit: false,
+                        concurrency_review_required: false,
+                    },
+                    response: None,
+                    created_at_ms: 100,
+                    resolved_at_ms: None,
+                })
+                .unwrap();
+        }
+
+        // First call: repo A merges (101), repo B fails transiently (102) -> HTTP 500.
+        let r_partial = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/gates/{gate_m_id}/resolve"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"response":{"transition":"merge"}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_partial.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(plugin.merge_101_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(plugin.merge_102_calls.load(Ordering::SeqCst), 1);
+
+        // Gate MUST remain Resolved & unconsumed (NOT reopened to Pending!).
+        {
+            let store = state.store.lock().unwrap();
+            let g = store
+                .list_gates(false)
+                .unwrap()
+                .into_iter()
+                .find(|g| g.id == gate_m_id)
+                .unwrap();
+            assert_eq!(g.status, GateStatus::Resolved);
+            let prs = store.list_change_repo_prs(Some(ch_m_id)).unwrap();
+            let pr_a = prs.iter().find(|p| p.pr_number == Some(101)).unwrap();
+            let pr_b = prs.iter().find(|p| p.pr_number == Some(102)).unwrap();
+            assert_eq!(pr_a.state, ChangePrState::Merged);
+            assert_eq!(pr_b.state, ChangePrState::Approved);
+        }
+
+        // Contradictory decision MUST be rejected with 409 Conflict!
+        let r_contradict = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/gates/{gate_m_id}/resolve"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"response":{"transition":"cancel"}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_contradict.status(), StatusCode::CONFLICT);
+
+        // P0 regression: an identical idempotent retry that hits a Phase-A pre-mutation error
+        // (here: temporarily invalid workflow_yaml) MUST NOT reopen the already-resolved gate!
+        {
+            let store = state.store.lock().unwrap();
+            let mut corrupted = store
+                .list_runs()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == run_m_id)
+                .unwrap();
+            corrupted.workflow_yaml = "not: [valid: yaml".into();
+            store.upsert_run(&corrupted).unwrap();
+        }
+        let r_idem_phase_a_err = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/gates/{gate_m_id}/resolve"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"response":{"transition":"merge"}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_idem_phase_a_err.status(), StatusCode::BAD_REQUEST);
+        {
+            let store = state.store.lock().unwrap();
+            let g = store
+                .list_gates(false)
+                .unwrap()
+                .into_iter()
+                .find(|g| g.id == gate_m_id)
+                .unwrap();
+            assert_eq!(
+                g.status,
+                GateStatus::Resolved,
+                "idempotent retry hitting a Phase-A error MUST NOT reopen an already-resolved gate"
+            );
+            let mut restored = store
+                .list_runs()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == run_m_id)
+                .unwrap();
+            restored.workflow_yaml = merge_wf.into();
+            store.upsert_run(&restored).unwrap();
+        }
+
+        // Watcher reconciliation resumes durably: skips already-merged repo A (calls stay 1!)
+        // and completes repo B (calls become 2!), consuming the gate cleanly!
+        assert_eq!(
+            watcher::reconcile_unconsumed_human_stage_decisions(&state)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            plugin.merge_101_calls.load(Ordering::SeqCst),
+            1,
+            "reconciliation MUST NOT repeat already-merged repo A"
+        );
+        assert_eq!(plugin.merge_102_calls.load(Ordering::SeqCst), 2);
+        {
+            let store = state.store.lock().unwrap();
+            let run_m = store
+                .list_runs()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == run_m_id)
+                .unwrap();
+            assert_eq!(run_m.status, RunStatus::Completed);
+            let prs = store.list_change_repo_prs(Some(ch_m_id)).unwrap();
+            assert!(prs.iter().all(|p| p.state == ChangePrState::Merged));
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

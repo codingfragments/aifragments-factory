@@ -71,6 +71,18 @@ pub struct StageAdvanceOutcome {
     pub docs_summary: Option<DocsCheckSummary>,
 }
 
+/// Error returned by `FactoryEngine::advance_after_human_stage_decision_with_reopen_hint`.
+///
+/// `safe_to_reopen_gate` is fail-closed (`false` by default) and is `true` ONLY when the failure
+/// occurred strictly before any durable store mutation or external side effect (merge, restack,
+/// task-memory update, enqueue workspace commit, or gate consumption) — such as pure input
+/// validation or rolled-back initial worktree preparation.
+#[derive(Debug)]
+pub struct GateAdvanceFailure {
+    pub error: EngineError,
+    pub safe_to_reopen_gate: bool,
+}
+
 /// Trait-only Factory Orchestrator composing `NodeTransport`, `MultiplexerAdapter`,
 /// `HarnessAdapter`, `FactoryStore` (via short-lived `Mutex` guards — never held across `.await`),
 /// and `MemoryRepository` (RFC-003).
@@ -2626,6 +2638,40 @@ impl FactoryEngine {
         run_id: &str,
         gate_id: &str,
     ) -> EngineResult<StageAdvanceOutcome> {
+        self.advance_after_human_stage_decision_with_reopen_hint(store, run_id, gate_id)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    pub async fn advance_after_human_stage_decision_with_reopen_hint(
+        &self,
+        store: &Mutex<FactoryStore>,
+        run_id: &str,
+        gate_id: &str,
+    ) -> Result<StageAdvanceOutcome, GateAdvanceFailure> {
+        let mut safe_to_reopen_gate = false;
+        self.advance_after_human_stage_decision_inner(
+            store,
+            run_id,
+            gate_id,
+            &mut safe_to_reopen_gate,
+        )
+        .await
+        .map_err(|error| GateAdvanceFailure {
+            error,
+            safe_to_reopen_gate,
+        })
+    }
+
+    async fn advance_after_human_stage_decision_inner(
+        &self,
+        store: &Mutex<FactoryStore>,
+        run_id: &str,
+        gate_id: &str,
+        safe_to_reopen_gate: &mut bool,
+    ) -> EngineResult<StageAdvanceOutcome> {
+        // Phase A (read-only load & pure validation): zero mutations or external side effects.
+        *safe_to_reopen_gate = true;
         let now_ms = chrono::Utc::now().timestamp_millis();
         let (
             project,
@@ -2705,6 +2751,9 @@ impl FactoryEngine {
         }
 
         let mut workflow = parse_and_validate_workflow_v2(&run.workflow_yaml)?;
+        // Fail-closed: disable reopening before entering any side-effecting branch
+        // (conflict resolution, merge confirmation, PR merges, or transition commits).
+        *safe_to_reopen_gate = false;
 
         // P1 #2: Handle `conflict_human_gate` (`ConflictPolicyMode::HumanGate`) resolution!
         if gated_attempt.stage_id == "conflict_human_gate"
@@ -2740,105 +2789,106 @@ impl FactoryEngine {
                     docs_summary: None,
                 });
             }
-            // Human resolved the conflict in the worktree -> mark repo context verified & queue `push_pr`!
-            if let Some(ref cid) = gated_attempt.change_id
-                && let Some(repo_id) =
-                    conflict_repo_id_from_attempt_chain(&prior_attempts, &gated_attempt)
-            {
-                let ctx_key = format!("conflict/repo/{repo_id}");
-                with_store(store, |s| {
-                    if let Some(entry) = s
-                        .list_task_memory_entries(run_id, Some(cid))?
-                        .into_iter()
-                        .find(|e| e.mem_key == ctx_key)
-                        && let Ok(mut ctx) =
-                            serde_json::from_str::<ConflictRepoContext>(&entry.content)
-                    {
-                        ctx.human_resolved = true;
-                        ctx.merge_verified = true;
-                        ctx.verified = true;
-                        let json = serde_json::to_string(&ctx)?;
-                        s.upsert_task_memory_entry(&TaskMemoryEntry {
-                            id: format!("tm-{}", Uuid::new_v4().simple()),
-                            run_id: run_id.to_string(),
-                            change_id: Some(cid.clone()),
-                            scope_kind: TaskMemoryScopeKind::Change,
-                            mem_key: ctx_key,
-                            revision: entry.revision.saturating_add(1),
-                            content_sha256: factory_memory::sha256_hex(json.as_bytes()),
-                            content: json,
-                            updated_at_ms: now_ms,
-                        })?;
-                    }
-                    Ok(())
+            // Human resolved the conflict in the worktree -> validate `push_pr` stage exists
+            // BEFORE mutating task memory so we never fall through or reopen after a write!
+            let cid = gated_attempt.change_id.as_deref().ok_or_else(|| {
+                EngineError::InvalidState("conflict_human_gate missing change_id".into())
+            })?;
+            let repo_id = conflict_repo_id_from_attempt_chain(&prior_attempts, &gated_attempt)
+                .ok_or_else(|| {
+                    EngineError::InvalidState(
+                        "conflict_human_gate missing conflict repo context".into(),
+                    )
                 })?;
-                if let Ok(push_stage) = find_stage_v2(&workflow, "push_pr", true) {
-                    let next_no = prior_attempts
-                        .iter()
-                        .filter(|a| {
-                            a.stage_id == push_stage.id && a.change_id.as_deref() == Some(cid)
-                        })
-                        .map(|a| a.attempt_no)
-                        .max()
-                        .unwrap_or(0)
-                        .saturating_add(1);
-                    let push_att = StageAttempt {
-                        id: format!("att-{}", Uuid::new_v4().simple()),
+            let push_stage = find_stage_v2(&workflow, "push_pr", true)?;
+            let ctx_key = format!("conflict/repo/{repo_id}");
+            with_store(store, |s| {
+                if let Some(entry) = s
+                    .list_task_memory_entries(run_id, Some(cid))?
+                    .into_iter()
+                    .find(|e| e.mem_key == ctx_key)
+                    && let Ok(mut ctx) = serde_json::from_str::<ConflictRepoContext>(&entry.content)
+                {
+                    ctx.human_resolved = true;
+                    ctx.merge_verified = true;
+                    ctx.verified = true;
+                    let json = serde_json::to_string(&ctx)?;
+                    s.upsert_task_memory_entry(&TaskMemoryEntry {
+                        id: format!("tm-{}", Uuid::new_v4().simple()),
                         run_id: run_id.to_string(),
-                        change_id: Some(cid.clone()),
-                        stage_id: push_stage.id.clone(),
-                        stage_kind: StageKind::Harness,
-                        board_column: push_stage.board_column,
-                        stage_label: push_stage
-                            .label
-                            .clone()
-                            .or_else(|| Some(push_stage.id.clone())),
-                        attempt_no: next_no,
-                        parent_attempt_id: Some(gated_attempt.id.clone()),
-                        transition_reason: Some(format!("restack_conflict:{repo_id}")),
-                        node_id: Some(self.transport.node_id().clone()),
-                        persona_id: push_stage.persona.clone(),
-                        mux_handle: None,
-                        last_event_offset: 0,
-                        status: StageAttemptStatus::Queued,
-                        verdict: None,
-                        outcome_transition: None,
-                        started_at_ms: now_ms,
-                        ended_at_ms: None,
-                    };
-                    with_store(store, |s| {
-                        s.consume_human_stage_decision_and_transition_atomic(
-                            run_id,
-                            gate_id,
-                            Some(&push_att),
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                            &[],
-                            &[],
-                            now_ms,
-                        )?;
-                        Ok(())
+                        change_id: Some(cid.to_string()),
+                        scope_kind: TaskMemoryScopeKind::Change,
+                        mem_key: ctx_key,
+                        revision: entry.revision.saturating_add(1),
+                        content_sha256: factory_memory::sha256_hex(json.as_bytes()),
+                        content: json,
+                        updated_at_ms: now_ms,
                     })?;
-                    let _ = self
-                        .launch_queued_v2_attempt(store, run_id, &push_att.id)
-                        .await?;
-                    return Ok(StageAdvanceOutcome {
-                        decision: DagDecision::AdvanceStage {
-                            next_stage_id: push_stage.id.clone(),
-                            next_attempt_no: next_no,
-                            reason: "human:resolved_repush".into(),
-                        },
-                        launched_attempt: Some(push_att),
-                        opened_gate: None,
-                        arch_report: None,
-                        docs_summary: None,
-                    });
                 }
-            }
+                Ok(())
+            })?;
+            let next_no = prior_attempts
+                .iter()
+                .filter(|a| a.stage_id == push_stage.id && a.change_id.as_deref() == Some(cid))
+                .map(|a| a.attempt_no)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            let push_att = StageAttempt {
+                id: format!("att-{}", Uuid::new_v4().simple()),
+                run_id: run_id.to_string(),
+                change_id: Some(cid.to_string()),
+                stage_id: push_stage.id.clone(),
+                stage_kind: StageKind::Harness,
+                board_column: push_stage.board_column,
+                stage_label: push_stage
+                    .label
+                    .clone()
+                    .or_else(|| Some(push_stage.id.clone())),
+                attempt_no: next_no,
+                parent_attempt_id: Some(gated_attempt.id.clone()),
+                transition_reason: Some(format!("restack_conflict:{repo_id}")),
+                node_id: Some(self.transport.node_id().clone()),
+                persona_id: push_stage.persona.clone(),
+                mux_handle: None,
+                last_event_offset: 0,
+                status: StageAttemptStatus::Queued,
+                verdict: None,
+                outcome_transition: None,
+                started_at_ms: now_ms,
+                ended_at_ms: None,
+            };
+            with_store(store, |s| {
+                s.consume_human_stage_decision_and_transition_atomic(
+                    run_id,
+                    gate_id,
+                    Some(&push_att),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &[],
+                    &[],
+                    now_ms,
+                )?;
+                Ok(())
+            })?;
+            let _ = self
+                .launch_queued_v2_attempt(store, run_id, &push_att.id)
+                .await?;
+            return Ok(StageAdvanceOutcome {
+                decision: DagDecision::AdvanceStage {
+                    next_stage_id: push_stage.id.clone(),
+                    next_attempt_no: next_no,
+                    reason: "human:resolved_repush".into(),
+                },
+                launched_attempt: Some(push_att),
+                opened_gate: None,
+                arch_report: None,
+                docs_summary: None,
+            });
         }
 
         // P0 #5: Handle head-bound coordinator merge confirmation (`require_human_confirm: true`)!
@@ -2952,6 +3002,7 @@ impl FactoryEngine {
             }
         }
 
+        *safe_to_reopen_gate = true;
         let target = resolve_transition_target_from_key(
             &workflow,
             &prior_attempts,
@@ -2960,6 +3011,7 @@ impl FactoryEngine {
             Some(&chosen_transition),
             Some(StageVerdict::Pass),
         )?;
+        *safe_to_reopen_gate = false;
 
         let gated_stage_spec = find_stage_v2(
             &workflow,
@@ -3156,6 +3208,10 @@ impl FactoryEngine {
                 // apply any edited `target_repo_ids` / `delivery_override` and materialize outer
                 // git worktrees idempotently before launching a harness stage!
                 if !run.workspace_materialized {
+                    // Phase B (pre-commit workspace validation & rolled-back worktree preparation):
+                    // safe to reopen if validation or `prepare_workspace_on_node` fails; disabled
+                    // unconditionally BEFORE `apply_enqueue_workspace_transition_atomic` commits.
+                    *safe_to_reopen_gate = true;
                     let mut updated_wf_yaml: Option<String> = None;
                     if let Some(ref del_override) = edited_delivery_override {
                         workflow.delivery = del_override.clone();
@@ -3237,7 +3293,11 @@ impl FactoryEngine {
                         let topology = load_optional_topology(&project)?;
                         let (node_rec, proj_roots, repo_overrides) =
                             self.resolve_executing_node_and_mappings(store, now_ms)?;
-                        let (materialized, _) = wt_mgr
+                        // Fail-closed across `prepare_workspace_on_node`: only classify errors
+                        // with clean compensation (no rollback failures and no unknown-outcome
+                        // transport failures) as safe to reopen!
+                        *safe_to_reopen_gate = false;
+                        let (materialized, _) = match wt_mgr
                             .prepare_workspace_on_node(
                                 self.transport.as_ref(),
                                 &node_rec,
@@ -3250,9 +3310,29 @@ impl FactoryEngine {
                                 topology.as_ref(),
                                 &std::collections::BTreeMap::new(),
                             )
-                            .await?;
+                            .await
+                        {
+                            Ok(res) => res,
+                            Err(err) => {
+                                let clean_pre_commit_err =
+                                    matches!(
+                                        err,
+                                        EngineError::GitFailed { .. }
+                                            | EngineError::InvalidIdentifier { .. }
+                                            | EngineError::Workspace(_)
+                                            | EngineError::NotFound { .. }
+                                    ) && !err.to_string().contains("rollback failed");
+                                *safe_to_reopen_gate = clean_pre_commit_err;
+                                return Err(err);
+                            }
+                        };
                         (materialized, true)
                     };
+
+                    // Fail-closed: disable reopening BEFORE persisting the workspace transition
+                    // so subsequent failures (e.g. persona lookup) never reopen an already-applied
+                    // workspace/target_repo_ids/delivery_override decision.
+                    *safe_to_reopen_gate = false;
 
                     // P1 #3: Persist Requirement, Run, and implicit singleton Plan/Change updates
                     // inside ONE atomic SQLite `BEGIN IMMEDIATE` transaction!

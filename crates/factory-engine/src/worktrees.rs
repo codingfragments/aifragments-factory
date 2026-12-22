@@ -403,6 +403,8 @@ impl WorktreeManager {
 
         let branch = format!("factory/{req_slug}");
         let mut created_for_rollback: Vec<(String, PathBuf)> = Vec::new();
+        let mut created_branches_for_rollback: Vec<(String, String)> = Vec::new();
+        let mut rollback_probe_errors: Vec<String> = Vec::new();
 
         let build_result: EngineResult<RequirementWorkspace> = async {
             let mut worktrees = Vec::with_capacity(repos.len());
@@ -484,12 +486,78 @@ impl WorktreeManager {
 
                     let add_out = transport.exec(&add_cmd, None, GIT_TIMEOUT).await?;
                     if add_out.exit_code != 0 {
+                        // Git can exit non-zero AFTER already creating the worktree and/or branch
+                        // (e.g. a failing `post-checkout` hook). Record any resource newly created
+                        // by this attempt so rollback cleans it up completely (or flags rollback
+                        // failure so the caller never reopens the gate over surviving state).
+                        match transport.path_exists(&wt_path.join(".git")).await {
+                            Ok(true) => {
+                                created_for_rollback
+                                    .push((repo.local_path.clone(), wt_path.clone()));
+                            }
+                            Ok(false) => {}
+                            Err(e) => rollback_probe_errors.push(format!(
+                                "probe partial worktree `{}` after failed add: {e}",
+                                wt_path.display()
+                            )),
+                        }
+                        if branch_check.exit_code != 0 {
+                            match transport
+                                .exec(
+                                    &[
+                                        "git".into(),
+                                        "-C".into(),
+                                        repo.local_path.clone(),
+                                        "show-ref".into(),
+                                        "--verify".into(),
+                                        "--quiet".into(),
+                                        format!("refs/heads/{branch}"),
+                                    ],
+                                    None,
+                                    GIT_TIMEOUT,
+                                )
+                                .await
+                            {
+                                Ok(o) if o.exit_code == 0 => {
+                                    created_branches_for_rollback
+                                        .push((repo.local_path.clone(), branch.clone()));
+                                }
+                                Ok(o) if o.exit_code == 1 => {}
+                                Ok(o) => rollback_probe_errors.push(format!(
+                                    "probe partial branch `{branch}` in `{}` exited {}: {}",
+                                    repo.local_path,
+                                    o.exit_code,
+                                    o.stderr.trim()
+                                )),
+                                Err(e) => rollback_probe_errors.push(format!(
+                                    "probe partial branch `{branch}` in `{}` transport error: {e}",
+                                    repo.local_path
+                                )),
+                            }
+                        }
+                        let raw_err = add_out.stderr.trim().to_string();
+                        let message = if branch_check.exit_code != 0 {
+                            diagnose_worktree_base_ref_error(
+                                transport,
+                                &repo.local_path,
+                                &repo.slug,
+                                &eff_base,
+                                raw_err,
+                            )
+                            .await
+                        } else {
+                            raw_err
+                        };
                         return Err(EngineError::GitFailed {
                             repo: repo.slug.clone(),
-                            message: add_out.stderr.trim().to_string(),
+                            message,
                         });
                     }
                     created_for_rollback.push((repo.local_path.clone(), wt_path.clone()));
+                    if branch_check.exit_code != 0 {
+                        created_branches_for_rollback
+                            .push((repo.local_path.clone(), branch.clone()));
+                    }
                 }
 
                 let merge_order = topology
@@ -533,9 +601,36 @@ impl WorktreeManager {
         match build_result {
             Ok(ws) => Ok((ws, created_for_rollback)),
             Err(err) => {
-                let rollback_errs = self
+                let mut rollback_errs = self
                     .rollback_created(transport, &created_for_rollback)
                     .await;
+                rollback_errs.extend(rollback_probe_errors);
+                for (repo_path, br) in created_branches_for_rollback.iter().rev() {
+                    match transport
+                        .exec(
+                            &[
+                                "git".into(),
+                                "-C".into(),
+                                repo_path.clone(),
+                                "branch".into(),
+                                "-D".into(),
+                                br.clone(),
+                            ],
+                            None,
+                            GIT_TIMEOUT,
+                        )
+                        .await
+                    {
+                        Ok(out) if out.exit_code == 0 => {}
+                        Ok(out) => rollback_errs.push(format!(
+                            "delete branch `{br}` in `{repo_path}` failed: {}",
+                            out.stderr.trim()
+                        )),
+                        Err(e) => rollback_errs.push(format!(
+                            "delete branch `{br}` in `{repo_path}` transport error: {e}"
+                        )),
+                    }
+                }
                 if rollback_errs.is_empty() {
                     Err(err)
                 } else {
@@ -914,15 +1009,7 @@ pub(crate) fn validate_safe_slug(field: &'static str, value: &str) -> EngineResu
 }
 
 fn validate_git_ref(field: &'static str, value: &str) -> EngineResult<()> {
-    if value.is_empty()
-        || value.starts_with('-')
-        || value.contains("..")
-        || value.contains('\0')
-        || value != value.trim()
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/' | b'.'))
-    {
+    if !factory_domain::is_valid_git_ref_name(value) {
         return Err(EngineError::InvalidIdentifier {
             field,
             value: value.to_string(),
@@ -938,4 +1025,536 @@ fn is_safe_rel_path(rel: &str) -> bool {
         && rel
             .split(['/', '\\'])
             .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// Enrich a failed `git worktree add -b <branch> <wt> <base_ref>` error via `NodeTransport`
+/// so operators immediately see whether the repo has zero commits (unborn HEAD) or uses a
+/// different default branch (e.g. `master` instead of `main`).
+async fn diagnose_worktree_base_ref_error(
+    transport: &dyn NodeTransport,
+    repo_git_dir: &str,
+    repo_slug: &str,
+    base_ref: &str,
+    raw_err: String,
+) -> String {
+    let base_commit = format!("{base_ref}^{{commit}}");
+    let base_ok = transport
+        .exec(
+            &[
+                "git".into(),
+                "-C".into(),
+                repo_git_dir.to_string(),
+                "rev-parse".into(),
+                "--verify".into(),
+                "--quiet".into(),
+                "--end-of-options".into(),
+                base_commit,
+            ],
+            None,
+            GIT_TIMEOUT,
+        )
+        .await
+        .map(|o| o.exit_code == 0)
+        .unwrap_or(true);
+    if base_ok {
+        return raw_err;
+    }
+
+    let head_has_commit = transport
+        .exec(
+            &[
+                "git".into(),
+                "-C".into(),
+                repo_git_dir.to_string(),
+                "rev-parse".into(),
+                "--verify".into(),
+                "--quiet".into(),
+                "--end-of-options".into(),
+                "HEAD^{commit}".into(),
+            ],
+            None,
+            GIT_TIMEOUT,
+        )
+        .await
+        .map(|o| o.exit_code == 0)
+        .unwrap_or(false);
+
+    if !head_has_commit {
+        return format!(
+            "repository `{repo_slug}` has no commits yet (unborn HEAD); create an initial commit on `{base_ref}` before starting a run ({raw_err})"
+        );
+    }
+
+    let current_branch = transport
+        .exec(
+            &[
+                "git".into(),
+                "-C".into(),
+                repo_git_dir.to_string(),
+                "symbolic-ref".into(),
+                "--short".into(),
+                "HEAD".into(),
+            ],
+            None,
+            GIT_TIMEOUT,
+        )
+        .await
+        .ok()
+        .filter(|o| o.exit_code == 0)
+        .map(|o| o.stdout.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    match current_branch {
+        Some(cur) => format!(
+            "base ref `{base_ref}` does not exist in `{repo_slug}` (current HEAD branch is `{cur}`); update the repository's default_branch or create `{base_ref}` ({raw_err})"
+        ),
+        None => format!(
+            "base ref `{base_ref}` does not exist in `{repo_slug}`; update the repository's default_branch or create `{base_ref}` ({raw_err})"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use factory_transport::LocalTransport;
+    use std::process::Command;
+
+    #[tokio::test]
+    async fn worktree_error_diagnoses_unborn_repo_and_mismatched_default_branch() {
+        let tmp =
+            std::env::temp_dir().join(format!("factory-wt-diag-{}", uuid::Uuid::new_v4().simple()));
+        let unborn_dir = tmp.join("unborn");
+        let master_dir = tmp.join("master-only");
+        let work_root = tmp.join("work");
+        std::fs::create_dir_all(&unborn_dir).unwrap();
+        std::fs::create_dir_all(&master_dir).unwrap();
+
+        assert!(
+            Command::new("git")
+                .args(["init", "-b", "main"])
+                .current_dir(&unborn_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        assert!(
+            Command::new("git")
+                .args(["init", "-b", "master"])
+                .current_dir(&master_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        std::fs::write(master_dir.join("README.md"), "hi").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t", "add", "."])
+                .current_dir(&master_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-m",
+                    "init",
+                ])
+                .current_dir(&master_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        let transport = LocalTransport::local();
+        let mgr = WorktreeManager::new(work_root);
+
+        let unborn_repo = Repository {
+            id: "repo-unborn".into(),
+            project_id: "proj-1".into(),
+            slug: "todoapp".into(),
+            git_url: None,
+            rel_path: None,
+            local_path: unborn_dir.to_string_lossy().into_owned(),
+            default_branch: "main".into(),
+            arch_role: "service".into(),
+            in_repo_memory_paths: vec![],
+        };
+        let err_unborn = mgr
+            .prepare_workspace(
+                &transport,
+                "proj",
+                "req-1",
+                "first-req",
+                &[unborn_repo],
+                None,
+            )
+            .await
+            .unwrap_err();
+        let msg_unborn = err_unborn.to_string();
+        assert!(
+            msg_unborn.contains("has no commits yet (unborn HEAD)"),
+            "expected unborn HEAD diagnostic, got: {msg_unborn}"
+        );
+
+        let master_repo = Repository {
+            id: "repo-master".into(),
+            project_id: "proj-1".into(),
+            slug: "dotfiles".into(),
+            git_url: None,
+            rel_path: None,
+            local_path: master_dir.to_string_lossy().into_owned(),
+            default_branch: "main".into(),
+            arch_role: "workspace".into(),
+            in_repo_memory_paths: vec![],
+        };
+        let err_master = mgr
+            .prepare_workspace(
+                &transport,
+                "proj",
+                "req-2",
+                "second-req",
+                &[master_repo],
+                None,
+            )
+            .await
+            .unwrap_err();
+        let msg_master = err_master.to_string();
+        assert!(
+            msg_master.contains("base ref `main` does not exist in `dotfiles`")
+                && msg_master.contains("current HEAD branch is `master`"),
+            "expected branch mismatch diagnostic, got: {msg_master}"
+        );
+
+        // P1 regression: multi-repo preparation where repo A succeeds and repo B fails
+        // MUST roll back BOTH repo A's worktree AND its newly created `factory/...` branch!
+        let valid_a_dir = tmp.join("valid-a");
+        std::fs::create_dir_all(&valid_a_dir).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-b", "main"])
+                .current_dir(&valid_a_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        std::fs::write(valid_a_dir.join("README.md"), "a").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t", "add", "."])
+                .current_dir(&valid_a_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-m",
+                    "init",
+                ])
+                .current_dir(&valid_a_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let valid_a_repo = Repository {
+            id: "repo-valid-a".into(),
+            project_id: "proj-1".into(),
+            slug: "valid-a".into(),
+            git_url: None,
+            rel_path: None,
+            local_path: valid_a_dir.to_string_lossy().into_owned(),
+            default_branch: "main".into(),
+            arch_role: "service".into(),
+            in_repo_memory_paths: vec![],
+        };
+        let failing_b_repo = Repository {
+            id: "repo-fail-b".into(),
+            project_id: "proj-1".into(),
+            slug: "fail-b".into(),
+            git_url: None,
+            rel_path: None,
+            local_path: master_dir.to_string_lossy().into_owned(),
+            default_branch: "main".into(),
+            arch_role: "service".into(),
+            in_repo_memory_paths: vec![],
+        };
+        let multi_err = mgr
+            .prepare_workspace(
+                &transport,
+                "proj",
+                "req-rollback",
+                "rollback-branch-test",
+                &[valid_a_repo, failing_b_repo],
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            !multi_err.to_string().contains("rollback failed"),
+            "expected clean rollback, got: {multi_err}"
+        );
+        let branch_leftover = Command::new("git")
+            .args([
+                "show-ref",
+                "--verify",
+                "--quiet",
+                "refs/heads/factory/rollback-branch-test",
+            ])
+            .current_dir(&valid_a_dir)
+            .output()
+            .unwrap();
+        assert!(
+            !branch_leftover.status.success(),
+            "newly created branch in repo A MUST be deleted during worktree rollback"
+        );
+
+        // P1 regression: a failing `post-checkout` hook makes `git worktree add -b` exit non-zero
+        // AFTER creating the worktree and branch; rollback MUST clean up BOTH!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let hook_path = valid_a_dir.join(".git/hooks/post-checkout");
+            std::fs::write(&hook_path, "#!/bin/sh\necho 'hook boom' >&2\nexit 1\n").unwrap();
+            let mut perms = std::fs::metadata(&hook_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&hook_path, perms).unwrap();
+
+            let hook_repo = Repository {
+                id: "repo-hook".into(),
+                project_id: "proj-1".into(),
+                slug: "hooked".into(),
+                git_url: None,
+                rel_path: None,
+                local_path: valid_a_dir.to_string_lossy().into_owned(),
+                default_branch: "main".into(),
+                arch_role: "service".into(),
+                in_repo_memory_paths: vec![],
+            };
+            let hook_err = mgr
+                .prepare_workspace(
+                    &transport,
+                    "proj",
+                    "req-hook-fail",
+                    "hook-fail-test",
+                    &[hook_repo],
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                !hook_err.to_string().contains("rollback failed"),
+                "expected clean rollback after post-checkout failure, got: {hook_err}"
+            );
+            let wt_leftover = tmp.join("work/worktrees/proj/req-hook-fail/repos/hooked");
+            assert!(
+                !wt_leftover.exists(),
+                "worktree left behind by failed post-checkout hook MUST be removed"
+            );
+            let hook_branch_leftover = Command::new("git")
+                .args([
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    "refs/heads/factory/hook-fail-test",
+                ])
+                .current_dir(&valid_a_dir)
+                .output()
+                .unwrap();
+            assert!(
+                !hook_branch_leftover.status.success(),
+                "branch left behind by failed post-checkout hook MUST be removed"
+            );
+
+            // P1 regression: an indeterminate branch-existence probe after a failed `worktree add`
+            // MUST record a rollback failure (EngineError::InvalidState containing "rollback failed")
+            // so the orchestrator NEVER classifies the failure as safe to reopen!
+            struct FailSecondShowRefTransport {
+                inner: LocalTransport,
+                show_ref_calls: std::sync::atomic::AtomicUsize,
+            }
+
+            #[async_trait::async_trait]
+            impl NodeTransport for FailSecondShowRefTransport {
+                fn node_id(&self) -> &factory_domain::NodeId {
+                    self.inner.node_id()
+                }
+                fn kind(&self) -> factory_domain::TransportKind {
+                    self.inner.kind()
+                }
+                async fn health_check(
+                    &self,
+                ) -> factory_transport::TransportResult<factory_domain::NodeHealth>
+                {
+                    self.inner.health_check().await
+                }
+                async fn exec(
+                    &self,
+                    argv: &[String],
+                    cwd: Option<&Path>,
+                    timeout: Duration,
+                ) -> factory_transport::TransportResult<factory_transport::ExecOutput>
+                {
+                    if argv.iter().any(|a| a == "show-ref") {
+                        let n = self
+                            .show_ref_calls
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if n == 1 {
+                            return Err(factory_transport::TransportError::Timeout {
+                                command: "git show-ref".into(),
+                                timeout_ms: 5000,
+                            });
+                        }
+                    }
+                    self.inner.exec(argv, cwd, timeout).await
+                }
+                async fn exec_with_stdin(
+                    &self,
+                    cmd: &[String],
+                    cwd: Option<&Path>,
+                    stdin_bytes: &[u8],
+                    timeout: Duration,
+                ) -> factory_transport::TransportResult<factory_transport::ExecOutput>
+                {
+                    self.inner
+                        .exec_with_stdin(cmd, cwd, stdin_bytes, timeout)
+                        .await
+                }
+                async fn ensure_dir(&self, path: &Path) -> factory_transport::TransportResult<()> {
+                    self.inner.ensure_dir(path).await
+                }
+                async fn ensure_symlink(
+                    &self,
+                    target_path: &Path,
+                    link_path: &Path,
+                ) -> factory_transport::TransportResult<()> {
+                    self.inner.ensure_symlink(target_path, link_path).await
+                }
+                async fn path_exists(
+                    &self,
+                    path: &Path,
+                ) -> factory_transport::TransportResult<bool> {
+                    self.inner.path_exists(path).await
+                }
+                async fn push_path(
+                    &self,
+                    local: &Path,
+                    remote: &Path,
+                ) -> factory_transport::TransportResult<()> {
+                    self.inner.push_path(local, remote).await
+                }
+                async fn push_dir_create_only(
+                    &self,
+                    local: &Path,
+                    remote: &Path,
+                ) -> factory_transport::TransportResult<bool> {
+                    self.inner.push_dir_create_only(local, remote).await
+                }
+                async fn pull_path(
+                    &self,
+                    remote: &Path,
+                    local: &Path,
+                ) -> factory_transport::TransportResult<()> {
+                    self.inner.pull_path(remote, local).await
+                }
+                async fn write_file_atomic(
+                    &self,
+                    path: &Path,
+                    bytes: &[u8],
+                ) -> factory_transport::TransportResult<()> {
+                    self.inner.write_file_atomic(path, bytes).await
+                }
+                async fn append_line(
+                    &self,
+                    remote: &Path,
+                    line: &str,
+                ) -> factory_transport::TransportResult<()> {
+                    self.inner.append_line(remote, line).await
+                }
+                async fn read_from_offset(
+                    &self,
+                    remote: &Path,
+                    offset: u64,
+                ) -> factory_transport::TransportResult<(u64, Vec<u8>)> {
+                    self.inner.read_from_offset(remote, offset).await
+                }
+                async fn read_bounded_contained_file(
+                    &self,
+                    root: &Path,
+                    rel_path: &str,
+                    max_bytes: usize,
+                ) -> factory_transport::TransportResult<Option<(Vec<u8>, bool)>> {
+                    self.inner
+                        .read_bounded_contained_file(root, rel_path, max_bytes)
+                        .await
+                }
+                async fn list_dir(
+                    &self,
+                    path: &Path,
+                ) -> factory_transport::TransportResult<Vec<String>> {
+                    self.inner.list_dir(path).await
+                }
+                async fn watch_stages(
+                    &self,
+                    stages_root: &Path,
+                ) -> factory_transport::TransportResult<factory_transport::StageWatchHandle>
+                {
+                    self.inner.watch_stages(stages_root).await
+                }
+            }
+
+            let flaky_transport = FailSecondShowRefTransport {
+                inner: LocalTransport::local(),
+                show_ref_calls: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let flaky_repo = Repository {
+                id: "repo-flaky-probe".into(),
+                project_id: "proj-1".into(),
+                slug: "hooked-flaky".into(),
+                git_url: None,
+                rel_path: None,
+                local_path: valid_a_dir.to_string_lossy().into_owned(),
+                default_branch: "main".into(),
+                arch_role: "service".into(),
+                in_repo_memory_paths: vec![],
+            };
+            let flaky_err = mgr
+                .prepare_workspace(
+                    &flaky_transport,
+                    "proj",
+                    "req-hook-flaky",
+                    "hook-flaky-test",
+                    &[flaky_repo],
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(flaky_err, EngineError::InvalidState(ref m) if m.contains("rollback failed") && m.contains("probe partial branch")),
+                "indeterminate cleanup probe MUST surface rollback failure so gate never reopens, got: {flaky_err}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

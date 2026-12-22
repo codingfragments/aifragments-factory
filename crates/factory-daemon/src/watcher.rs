@@ -247,8 +247,15 @@ pub async fn reconcile_unconsumed_stage_approvals(state: &AppState) -> Result<us
             .map_err(|e| e.to_string())?
     };
 
+    let active_ids: BTreeSet<String> = pending.iter().map(|(_, gid)| gid.clone()).collect();
+    state.prune_gate_reconcile_backoff("stage_approval", &active_ids);
+
     let mut advanced = 0usize;
+    let now = std::time::Instant::now();
     for (run_id, gate_id) in pending {
+        if !state.gate_reconcile_due("stage_approval", &gate_id, now) {
+            continue;
+        }
         let Ok(run_lock) = state.run_lock(&run_id) else {
             continue;
         };
@@ -259,6 +266,7 @@ pub async fn reconcile_unconsumed_stage_approvals(state: &AppState) -> Result<us
             .await
         {
             Ok(_) => {
+                state.clear_gate_reconcile_backoff("stage_approval", &gate_id);
                 advanced += 1;
                 state.broadcast(DaemonSseEvent::StateUpdated {
                     reason: "stage_approval_reconciled".into(),
@@ -266,7 +274,15 @@ pub async fn reconcile_unconsumed_stage_approvals(state: &AppState) -> Result<us
                 });
             }
             Err(err) => {
-                warn!("stage approval reconciliation failed for {run_id}/{gate_id}: {err}");
+                let retry_in = state.record_gate_reconcile_failure(
+                    "stage_approval",
+                    &gate_id,
+                    std::time::Instant::now(),
+                );
+                warn!(
+                    "stage approval reconciliation failed for {run_id}/{gate_id} (retrying in {}s): {err}",
+                    retry_in.as_secs()
+                );
             }
         }
     }
@@ -289,9 +305,16 @@ pub async fn reconcile_unconsumed_human_stage_decisions(state: &AppState) -> Res
             .map_err(|e| e.to_string())?
     };
 
+    let active_ids: BTreeSet<String> = pending.iter().map(|(_, gid)| gid.clone()).collect();
+    state.prune_gate_reconcile_backoff("human_stage_decision", &active_ids);
+
     let mut consumed = 0usize;
     let now_ms = chrono::Utc::now().timestamp_millis();
+    let now = std::time::Instant::now();
     for (run_id, gate_id) in pending {
+        if !state.gate_reconcile_due("human_stage_decision", &gate_id, now) {
+            continue;
+        }
         let Ok(run_lock) = state.run_lock(&run_id) else {
             continue;
         };
@@ -302,6 +325,7 @@ pub async fn reconcile_unconsumed_human_stage_decisions(state: &AppState) -> Res
             .await
         {
             Ok(_) => {
+                state.clear_gate_reconcile_backoff("human_stage_decision", &gate_id);
                 consumed += 1;
                 state.broadcast(DaemonSseEvent::StateUpdated {
                     reason: "human_stage_decision_reconciled".into(),
@@ -309,7 +333,15 @@ pub async fn reconcile_unconsumed_human_stage_decisions(state: &AppState) -> Res
                 });
             }
             Err(err) => {
-                warn!("human stage decision reconciliation failed for {run_id}/{gate_id}: {err}");
+                let retry_in = state.record_gate_reconcile_failure(
+                    "human_stage_decision",
+                    &gate_id,
+                    std::time::Instant::now(),
+                );
+                warn!(
+                    "human stage decision reconciliation failed for {run_id}/{gate_id} (retrying in {}s): {err}",
+                    retry_in.as_secs()
+                );
             }
         }
     }

@@ -3924,6 +3924,19 @@ impl FactoryStore {
         response: &serde_json::Value,
         resolved_at_ms: i64,
     ) -> StoreResult<()> {
+        let _ = self.resolve_gate_returning_transitioned(gate_id, response, resolved_at_ms)?;
+        Ok(())
+    }
+
+    /// Resolve a pending gate atomically, returning `Ok(true)` ONLY when THIS call transitioned
+    /// the gate from `Pending -> Resolved`, or `Ok(false)` when it was already `Resolved` with
+    /// the identical `response` (idempotent retry).
+    pub fn resolve_gate_returning_transitioned(
+        &self,
+        gate_id: &str,
+        response: &serde_json::Value,
+        resolved_at_ms: i64,
+    ) -> StoreResult<bool> {
         self.with_write_tx(|tx| {
             let existing: Option<(String, Option<String>)> = tx
                 .query_row(
@@ -3956,14 +3969,14 @@ impl FactoryStore {
                             reason: "concurrent status transition".into(),
                         });
                     }
-                    Ok(())
+                    Ok(true)
                 }
                 GateStatus::Resolved => {
                     let existing_val: Option<serde_json::Value> = existing_res_s
                         .map(|s| serde_json::from_str(&s))
                         .transpose()?;
                     if existing_val.as_ref() == Some(response) {
-                        Ok(())
+                        Ok(false)
                     } else {
                         Err(StoreError::GateConflict {
                             gate_id: gate_id.to_string(),
@@ -3976,6 +3989,32 @@ impl FactoryStore {
                     status: GateStatus::Cancelled,
                 }),
             }
+        })
+    }
+
+    /// Reopen a coordinator-owned gate (`HumanStageDecision` or `StageApproval`) back to `Pending`
+    /// ONLY if it is currently `Resolved` and has NOT been consumed (`consumed_at_ms IS NULL`).
+    ///
+    /// Used when synchronous transition advancement fails before atomic consumption (e.g. git
+    /// worktree error on an invalid/unborn base branch) so the gate is never stranded in a
+    /// permanently unconsumed `Resolved` state. Never reopens worker-delivered gates (`Ask`,
+    /// `Brief`, `Grill`) or already-consumed gates.
+    pub fn reopen_unconsumed_gate(&self, gate_id: &str) -> StoreResult<bool> {
+        self.with_write_tx(|tx| {
+            let pending_s = encode_enum(&GateStatus::Pending)?;
+            let resolved_s = encode_enum(&GateStatus::Resolved)?;
+            let hsd_s = encode_enum(&GateType::HumanStageDecision)?;
+            let sa_s = encode_enum(&GateType::StageApproval)?;
+            let affected = tx.execute(
+                "UPDATE gates
+                 SET status = ?1, response_json = NULL, resolved_at_ms = NULL
+                 WHERE id = ?2
+                   AND status = ?3
+                   AND consumed_at_ms IS NULL
+                   AND gate_type IN (?4, ?5)",
+                params![pending_s, gate_id, resolved_s, hsd_s, sa_s],
+            )?;
+            Ok(affected == 1)
         })
     }
 
@@ -5950,5 +5989,126 @@ mod tests {
             .unwrap();
         assert!(deduped3 && updated3);
         assert_eq!(live_merged.work_kind, RequirementWorkKind::Bug);
+    }
+
+    #[test]
+    fn reopen_unconsumed_gate_only_reopens_unconsumed_coordinator_gates() {
+        let store = FactoryStore::open_in_memory().unwrap();
+        demo::seed_demo(&store).unwrap();
+        let seed_gate = |id: &str, gate_type: GateType, request: GatePayload| {
+            store
+                .register_gate_request(&GateRecord {
+                    id: id.into(),
+                    run_id: "run-atlas-checkout".into(),
+                    attempt_id: "att-atlas-rev-1".into(),
+                    gate_type,
+                    status: GateStatus::Pending,
+                    request,
+                    response: None,
+                    created_at_ms: 10,
+                    resolved_at_ms: None,
+                })
+                .unwrap();
+        };
+
+        // 1. Unconsumed HumanStageDecision -> reopens cleanly to Pending.
+        seed_gate(
+            "gate-hsd-1",
+            GateType::HumanStageDecision,
+            GatePayload::HumanStageDecision {
+                stage_id: "enqueue".into(),
+                stage_label: None,
+                prompt: None,
+                artifact_ids: vec![],
+                transitions: vec!["start".into(), "cancel".into()],
+                allow_plan_edit: false,
+                concurrency_review_required: false,
+            },
+        );
+        store
+            .resolve_gate(
+                "gate-hsd-1",
+                &serde_json::json!({"transition": "start"}),
+                20,
+            )
+            .unwrap();
+        assert!(store.reopen_unconsumed_gate("gate-hsd-1").unwrap());
+        let reopened = store
+            .list_gates(false)
+            .unwrap()
+            .into_iter()
+            .find(|g| g.id == "gate-hsd-1")
+            .unwrap();
+        assert_eq!(reopened.status, GateStatus::Pending);
+        assert!(reopened.response.is_none());
+        assert!(reopened.resolved_at_ms.is_none());
+
+        // 2. Consumed StageApproval -> MUST NOT reopen!
+        seed_gate(
+            "gate-sa-1",
+            GateType::StageApproval,
+            GatePayload::StageApproval {
+                stage_id: "plan".into(),
+                artifact_ids: vec![],
+                memory_proposal_ids: vec![],
+            },
+        );
+        store
+            .resolve_gate("gate-sa-1", &serde_json::json!({"approved": true}), 30)
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE gates SET consumed_at_ms = 35 WHERE id = 'gate-sa-1'",
+                [],
+            )
+            .unwrap();
+        assert!(!store.reopen_unconsumed_gate("gate-sa-1").unwrap());
+        let still_resolved = store
+            .list_gates(false)
+            .unwrap()
+            .into_iter()
+            .find(|g| g.id == "gate-sa-1")
+            .unwrap();
+        assert_eq!(still_resolved.status, GateStatus::Resolved);
+
+        // 3. Worker-delivered Ask gate -> MUST NOT reopen!
+        seed_gate(
+            "gate-ask-1",
+            GateType::Ask,
+            GatePayload::Ask {
+                questions: vec![AskQuestion {
+                    id: "q1".into(),
+                    question: "Proceed?".into(),
+                    context: None,
+                    multi_select: false,
+                    options: vec![
+                        AskOption {
+                            label: "Yes".into(),
+                            description: None,
+                            recommended: true,
+                            tradeoffs: vec![],
+                        },
+                        AskOption {
+                            label: "No".into(),
+                            description: None,
+                            recommended: false,
+                            tradeoffs: vec![],
+                        },
+                    ],
+                }],
+            },
+        );
+        store
+            .resolve_gate("gate-ask-1", &serde_json::json!({"answers": {}}), 40)
+            .unwrap();
+        assert!(!store.reopen_unconsumed_gate("gate-ask-1").unwrap());
+        let ask_resolved = store
+            .list_gates(false)
+            .unwrap()
+            .into_iter()
+            .find(|g| g.id == "gate-ask-1")
+            .unwrap();
+        assert_eq!(ask_resolved.status, GateStatus::Resolved);
     }
 }
