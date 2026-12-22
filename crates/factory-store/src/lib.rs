@@ -1266,11 +1266,15 @@ impl FactoryStore {
         let run_ni = encode_enum(&RunStatus::NeedsIntervention)?;
         let ch_ni = encode_enum(&ChangeStatus::NeedsIntervention)?;
         self.with_write_tx(|tx| {
+            // Durable closure guard: a Run closed while `spawn_block` was in flight keeps its
+            // aborted attempt truthfully instead of being overwritten with `NeedsIntervention`.
+            let run_closed = run_is_durably_closed(tx, run_id)?;
             tx.execute(
                 "UPDATE stage_attempts
                  SET status = ?1, ended_at_ms = COALESCE(ended_at_ms, ?2)
-                 WHERE id = ?3 AND run_id = ?4",
-                params![att_ni, now_ms, attempt_id, run_id],
+                 WHERE id = ?3 AND run_id = ?4
+                   AND NOT ?5",
+                params![att_ni, now_ms, attempt_id, run_id, run_closed],
             )?;
             // P1 #2: Preserve sibling `paused_for_takeover` and terminal Run states while marking
             // the owning Change `NeedsIntervention` so post-handback aggregation exposes it!
@@ -4548,11 +4552,15 @@ impl FactoryStore {
     /// therefore must be reported as uncontactable during an abort fan-out.
     pub fn list_started_spawn_attempt_ids(&self, run_id: &str) -> StoreResult<Vec<String>> {
         let mut stmt = self.conn.prepare(
+            // Ambiguous spawn = spawn evidence with NO mux handle and NO confirmed process exit.
+            // `aborted` is included so repeated closure retries keep reporting a potentially live,
+            // uncontactable process instead of silently claiming a clean stop.
             "SELECT id FROM stage_attempts
              WHERE run_id = ?1
                AND status IN ('queued', 'running', 'waiting_for_human',
-                 'waiting_for_external', 'paused_for_takeover', 'needs_intervention')
+                 'waiting_for_external', 'paused_for_takeover', 'needs_intervention', 'aborted')
                AND mux_handle_json IS NULL
+               AND process_exited_at_ms IS NULL
                AND (spawn_started_at_ms IS NOT NULL OR admitted_at_ms IS NOT NULL)
              ORDER BY started_at_ms ASC, id ASC",
         )?;
@@ -6779,6 +6787,122 @@ mod tests {
             .unwrap();
         assert!(deduped3 && updated3);
         assert_eq!(live_merged.work_kind, RequirementWorkKind::Bug);
+    }
+
+    #[test]
+    fn ambiguous_spawn_is_reported_until_a_process_exit_is_confirmed() {
+        let store = FactoryStore::open_in_memory().unwrap();
+        demo::seed_demo(&store).unwrap();
+        let project_id = store.list_projects().unwrap()[0].id.clone();
+        let requirement = Requirement {
+            id: "req-ambig-1".into(),
+            project_id,
+            slug: "ambig-1".into(),
+            title: "Ambiguous spawn".into(),
+            description: "desc".into(),
+            target_repo_ids: vec![],
+            workflow_family: "feature-sdlc".into(),
+            status: RequirementStatus::Active,
+            external_ref: None,
+            work_kind: Default::default(),
+            priority: RequirementPriority::Normal,
+            labels: vec![],
+            preferred_workflow_id: None,
+            external_metadata_json: None,
+            created_at_ms: 1,
+        };
+        store.upsert_requirement(&requirement).unwrap();
+        let run = Run {
+            id: "run-ambig-1".into(),
+            requirement_id: requirement.id.clone(),
+            workflow_id: "feature-sdlc-v2".into(),
+            workflow_yaml: "id: wf\nversion: 2\nworkflow_family: test\nstages: []\n".into(),
+            status: RunStatus::Running,
+            current_stage: "implement".into(),
+            workspace: RequirementWorkspace::new(
+                "/tmp/ws-ambig-1".to_string(),
+                vec![RepoWorktree {
+                    repo_id: "repo-x".into(),
+                    slug: "repo-x".into(),
+                    path: "/tmp/ws-ambig-1/repo-x".into(),
+                    branch: "factory/ambig-1".into(),
+                    base_ref: "main".into(),
+                }],
+            )
+            .unwrap(),
+            workspace_materialized: true,
+            pr_set: vec![],
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        store.upsert_run(&run).unwrap();
+        store
+            .upsert_stage_attempt(&StageAttempt {
+                id: "att-ambig-1".into(),
+                run_id: run.id.clone(),
+                change_id: None,
+                stage_id: "implement".into(),
+                stage_kind: StageKind::Harness,
+                board_column: SemanticBoardColumn::Implement,
+                stage_label: None,
+                attempt_no: 1,
+                parent_attempt_id: None,
+                transition_reason: None,
+                node_id: Some(NodeId::local()),
+                persona_id: Some(
+                    store
+                        .list_personas()
+                        .unwrap()
+                        .into_iter()
+                        .next()
+                        .unwrap()
+                        .id,
+                ),
+                mux_handle: None,
+                last_event_offset: 0,
+                status: StageAttemptStatus::Running,
+                verdict: None,
+                outcome_transition: None,
+                started_at_ms: 1,
+                ended_at_ms: None,
+            })
+            .unwrap();
+        // Simulate an in-flight spawn: reservation + spawn marker persisted, handle never written.
+        store
+            .conn
+            .execute(
+                "UPDATE stage_attempts SET admitted_at_ms = 10, spawn_started_at_ms = 11
+                 WHERE id = 'att-ambig-1'",
+                [],
+            )
+            .unwrap();
+
+        assert_eq!(
+            store.list_started_spawn_attempt_ids("run-ambig-1").unwrap(),
+            vec!["att-ambig-1".to_string()]
+        );
+        store
+            .close_run_and_archive_requirement_atomic(&requirement.id, Some(&run.id), 20)
+            .unwrap();
+        // Still reported on RETRY: closure alone does not prove the process stopped.
+        assert_eq!(
+            store.list_started_spawn_attempt_ids("run-ambig-1").unwrap(),
+            vec!["att-ambig-1".to_string()]
+        );
+        // Once a process exit is confirmed (or a handle exists) it is no longer ambiguous.
+        store
+            .conn
+            .execute(
+                "UPDATE stage_attempts SET process_exited_at_ms = 30 WHERE id = 'att-ambig-1'",
+                [],
+            )
+            .unwrap();
+        assert!(
+            store
+                .list_started_spawn_attempt_ids("run-ambig-1")
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

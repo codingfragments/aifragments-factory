@@ -2485,17 +2485,19 @@ async fn abort_live_harnesses(
     if state.demo_mode {
         return (0, Vec::new());
     }
-    let mut uncontactable: Vec<String> = Vec::new();
-    let live: Vec<(String, MuxHandle)> = match state.store.lock() {
+    let (live, uncontactable): (Vec<(String, MuxHandle)>, Vec<String>) = match state.store.lock() {
         Ok(store) => match store.list_stage_attempts(Some(run_id)) {
             Ok(attempts) => {
                 // A non-terminal attempt whose spawn was started (or admitted) but which never
                 // persisted a mux handle may still hold a live process — report it explicitly
                 // instead of silently dropping it from the abort fan-out.
-                if let Ok(spawned) = store.list_started_spawn_attempt_ids(run_id) {
-                    uncontactable = spawned;
-                }
-                attempts
+                let uncontactable = match store.list_started_spawn_attempt_ids(run_id) {
+                    Ok(spawned) => spawned,
+                    Err(e) => vec![format!(
+                        "cannot enumerate ambiguous spawns for `{run_id}`: {e}"
+                    )],
+                };
+                let live = attempts
                     .into_iter()
                     .filter(|a| {
                         // Post-commit sweeps must also re-reach attempts the closure just aborted
@@ -2507,7 +2509,8 @@ async fn abort_live_harnesses(
                         }
                     })
                     .filter_map(|a| a.mux_handle.map(|h| (a.id, h)))
-                    .collect()
+                    .collect();
+                (live, uncontactable)
             }
             Err(e) => {
                 let msg = format!("cannot enumerate live attempts for `{run_id}`: {e}");
