@@ -3,20 +3,26 @@ import type {
 	CloseRunRequest,
 	CloseRunResponse,
 	CommandAck,
-	CreateRunCommentRequest,
+	CopyHostCatalogResponse,
 	CreateFeedbackRequest,
 	CreateProjectRequest,
 	CreateProjectResponse,
 	CreateRequirementRequest,
 	CreateRequirementResponse,
+	CreateRunCommentRequest,
+	DeleteHarnessProfileResponse,
 	DeletePersonaResponse,
 	FactorySnapshot,
 	FeedbackItem,
 	FocusOutcome,
 	FocusRexRequest,
 	HandbackRequest,
+	HarnessCatalogSnapshot,
 	HarnessEvent,
+	HarnessProfile,
+	HarnessProfileActionResponse,
 	HealthResponse,
+	ImportHarnessProfileRequest,
 	ImportRequirementsRequest,
 	ImportRequirementsResponse,
 	JsonValue,
@@ -32,6 +38,8 @@ import type {
 	PlanConcurrencyReport,
 	PromoteFeedbackRequest,
 	PromoteFeedbackResponse,
+	RefreshHarnessCatalogRequest,
+	RefreshHarnessCatalogResponse,
 	Requirement,
 	ResolvedPersona,
 	ResolveGateRequest,
@@ -44,6 +52,8 @@ import type {
 	SteerStageRequest,
 	UpdateFeedbackStatusRequest,
 	UpdateFeedbackStatusResponse,
+	UpdateNodeHarnessesRequest,
+	UpdateNodeHarnessesResponse,
 	WorkflowCatalogResponse
 } from './generated';
 
@@ -547,6 +557,140 @@ export const factoryApi = {
 			`${base}/api/personas/${encodeURIComponent(personaId)}`,
 			{
 				method: 'DELETE',
+				signal
+			}
+		);
+	},
+
+	// ---- Multi-Harness Profiles, Model Catalog & Node Harness Bindings ----
+
+	async listHarnesses(base = DEFAULT_API_BASE, signal?: AbortSignal): Promise<HarnessProfile[]> {
+		return fetchJson<HarnessProfile[]>(`${base}/api/harnesses`, { signal });
+	},
+
+	async createHarness(
+		profile: HarnessProfile,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<HarnessProfileActionResponse> {
+		return fetchJson<HarnessProfileActionResponse>(`${base}/api/harnesses`, {
+			method: 'POST',
+			body: JSON.stringify(profile),
+			signal
+		});
+	},
+
+	async updateHarness(
+		harnessId: string,
+		profile: HarnessProfile,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<HarnessProfileActionResponse> {
+		return fetchJson<HarnessProfileActionResponse>(
+			`${base}/api/harnesses/${encodeURIComponent(harnessId)}`,
+			{
+				method: 'PUT',
+				body: JSON.stringify(profile),
+				signal
+			}
+		);
+	},
+
+	async deleteHarness(
+		harnessId: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<DeleteHarnessProfileResponse> {
+		return fetchJson<DeleteHarnessProfileResponse>(
+			`${base}/api/harnesses/${encodeURIComponent(harnessId)}`,
+			{
+				method: 'DELETE',
+				signal
+			}
+		);
+	},
+
+	async importHarness(
+		payload: ImportHarnessProfileRequest,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<HarnessProfileActionResponse> {
+		return fetchJson<HarnessProfileActionResponse>(`${base}/api/harnesses/import`, {
+			method: 'POST',
+			body: JSON.stringify(payload),
+			signal
+		});
+	},
+
+	async exportHarnessYaml(
+		harnessId: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<string> {
+		const res = await fetch(
+			`${base}/api/harnesses/${encodeURIComponent(harnessId)}/export.yaml`,
+			{ signal }
+		);
+		if (!res.ok) {
+			const text = await res.text();
+			throw new Error(`HTTP ${res.status}: ${text || res.statusText}`);
+		}
+		return res.text();
+	},
+
+	async getHarnessModels(
+		harnessId: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<HarnessCatalogSnapshot> {
+		return fetchJson<HarnessCatalogSnapshot>(
+			`${base}/api/harnesses/${encodeURIComponent(harnessId)}/models`,
+			{ signal }
+		);
+	},
+
+	async refreshHarnessCatalog(
+		harnessId: string,
+		payload: RefreshHarnessCatalogRequest,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<RefreshHarnessCatalogResponse> {
+		return fetchJson<RefreshHarnessCatalogResponse>(
+			`${base}/api/harnesses/${encodeURIComponent(harnessId)}/refresh-catalog`,
+			{
+				method: 'POST',
+				body: JSON.stringify(payload),
+				signal
+			}
+		);
+	},
+
+	async copyHostCatalog(
+		harnessId: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<CopyHostCatalogResponse> {
+		return fetchJson<CopyHostCatalogResponse>(
+			`${base}/api/harnesses/${encodeURIComponent(harnessId)}/copy-host-catalog`,
+			{
+				method: 'POST',
+				signal
+			}
+		);
+	},
+
+	async updateNodeHarnesses(
+		nodeId: string,
+		providedHarnesses: string[],
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<UpdateNodeHarnessesResponse> {
+		const body: UpdateNodeHarnessesRequest = { provided_harnesses: providedHarnesses };
+		return fetchJson<UpdateNodeHarnessesResponse>(
+			`${base}/api/nodes/${encodeURIComponent(nodeId)}/harnesses`,
+			{
+				method: 'PUT',
+				body: JSON.stringify(body),
 				signal
 			}
 		);

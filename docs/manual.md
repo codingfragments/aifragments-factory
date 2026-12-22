@@ -92,12 +92,17 @@ Available across every page (`/`, `/runs/[id]`, `/hub`):
   - **`Abort Run`** (`POST /api/runs/{run_id}/abort`) stops a Run from ANY step — including a human gate where no live Pi pane exists — cancelling pending gates, aborting non-terminal attempts and archiving the task. **`Archive Task`** (`POST /api/requirements/{id}/archive`) archives a task at any human step or once it reached a stable final state; archived tasks leave the board and stay reachable through the **Show archived** toggle.
 
 ### 1.4 The 6-Pillar Factory Hub (`/hub`)
-Deep-link directly to any pillar via `/hub?tab=personas|workflows|skills|memory|nodes|telemetry`:
+Deep-link directly to any pillar via `/hub?tab=personas|models|workflows|skills|memory|nodes|telemetry`:
 
 1. **Personas (`/hub?tab=personas`):**
-   - Cards for all 8 built-in personas + custom personas showing ordered model failover chain (`primary` + `fallback #N`), transient-error threshold, skills/extensions chips, Persona MCP badge, and USD budget cap.
-   - **`+ New Persona`** / **`Edit`** opens a native focus-trapped `<dialog>` with UTF-8 byte-length validation matching the daemon 1:1 and a **lossless structured MCP Server editor** (explicit `Command (stdio)` vs. `HTTP(S) URL` transport, individual exact argument rows preserving spaces/pipes/empty strings, and env-var-name-only `env_passthrough`).
+   - Cards for all 8 built-in personas + custom personas showing target harness badge, ordered model failover chain (`primary` + `fallback #N`), transient-error threshold, skills/extensions chips, Persona MCP badge, and USD budget cap.
+   - **`+ New Persona`** / **`Edit`** opens a native focus-trapped `<dialog>` with target harness selection, catalog quick-add model picker, UTF-8 byte-length validation matching the daemon 1:1 and a **lossless structured MCP Server editor** (explicit `Command (stdio)` vs. `HTTP(S) URL` transport, individual exact argument rows preserving spaces/pipes/empty strings, and env-var-name-only `env_passthrough`).
    - **`Delete`** is disabled for built-in personas and returns `409 Conflict` if any `stage_attempts` row references the persona.
+2. **Harnesses & Models (`/hub?tab=models`):**
+   - Manage target **Harness Profiles** (`pi-plain` built-in plus custom `factory_managed` gateway profiles or future `codex`/`claude_code` profiles) with full CRUD, **Import YAML…** / **Export YAML** (keep org-specific profiles in `~/.dotfiles` or private repos outside `aifragments-factory`), **Copy Host Catalog** (`models.json` only, never `auth.json`), and **Interactive Catalog Refresh** with dry-run preview (`added` / `removed` / `notices`).
+   - **Persona -> Target Harness & Model Assignment Matrix** showing live catalog alignment (`Aligned`, `Direct API Bypass`, `Missing in Catalog`), per-persona **Assign Models…** dialog with searchable catalog pickers and optional per-harness overrides, plus **Bulk Assign Harness & Models…**.
+   - **Model Catalog Explorer** filtering discovered models by provider, custom/gateway vs. builtin source, reasoning support, and curated allowlist.
+   - CLI parity via `factory harness list | show | models | refresh [--dry-run] | copy-host-catalog | import <file.yaml> | export <id> | delete <id>`.
 
    <picture>
      <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/web-hub-personas-dark.png">

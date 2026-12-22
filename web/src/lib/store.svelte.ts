@@ -5,20 +5,26 @@ import {
 	createStaticDemoSnapshot,
 	STATIC_DEMO_ARTIFACTS,
 	STATIC_DEMO_EVENTS,
+	STATIC_DEMO_HARNESS_CATALOGS,
 	STATIC_DEMO_WORKFLOWS
 } from './demo-snapshot';
 import type {
 	ArtifactContentResponse,
+	CopyHostCatalogResponse,
 	CreateFeedbackRequest,
 	DaemonSseEvent,
 	FactorySnapshot,
 	FeedbackItem,
 	FeedbackStatus,
 	FocusOutcome,
+	HarnessCatalogSnapshot,
 	HarnessEvent,
+	HarnessProfile,
 	JsonValue,
 	LaunchStageRequest,
 	MemoryDoc,
+	RefreshHarnessCatalogRequest,
+	RefreshHarnessCatalogResponse,
 	ResolvedPersona,
 	RunComment,
 	StartRequirementRequest,
@@ -107,6 +113,9 @@ export class FactoryMissionStore {
 	workflows = $state<WorkflowSpecV2[]>(STATIC_DEMO_WORKFLOWS);
 	workflowsLoaded = $state<boolean>(false);
 	workflowsError = $state<string | null>(null);
+	harnessCatalogs = $state<Record<string, HarnessCatalogSnapshot>>(
+		structuredClone(STATIC_DEMO_HARNESS_CATALOGS)
+	);
 	staticMode = $state<boolean>(false);
 	connected = $state<boolean>(false);
 	loading = $state<boolean>(false);
@@ -1052,6 +1061,323 @@ export class FactoryMissionStore {
 			if (gen !== this.modeGeneration) return { ok: false };
 			const error = err instanceof Error ? err.message : String(err);
 			this.showNotice('error', 'Failed to delete persona', error);
+			return { ok: false, error };
+		}
+	}
+
+	// ---- Multi-Harness Profiles, Model Catalog & Node Harness Bindings ----
+
+	async loadHarnessModels(harnessId: string): Promise<HarnessCatalogSnapshot | null> {
+		if (!harnessId) return null;
+		if (this.staticMode) {
+			const existing = this.harnessCatalogs[harnessId] ?? STATIC_DEMO_HARNESS_CATALOGS[harnessId];
+			if (existing) {
+				this.harnessCatalogs = { ...this.harnessCatalogs, [harnessId]: structuredClone(existing) };
+				return existing;
+			}
+			const empty: HarnessCatalogSnapshot = {
+				harness_id: harnessId,
+				agent_dir: `~/.aifragments-factory/harnesses/${harnessId}/agent`,
+				models_json_exists: false,
+				models_store_exists: false,
+				last_modified_ms: null,
+				models: [],
+				warnings: ['Demo mode: no models configured for this custom profile yet.']
+			};
+			this.harnessCatalogs = { ...this.harnessCatalogs, [harnessId]: empty };
+			return empty;
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			const cat = await factoryApi.getHarnessModels(harnessId, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return null;
+			this.harnessCatalogs = { ...this.harnessCatalogs, [harnessId]: cat };
+			return cat;
+		} catch (err) {
+			if (gen !== this.modeGeneration) return null;
+			this.showNotice('error', `Failed to load models for ${harnessId}`, String(err));
+			return null;
+		}
+	}
+
+	async loadAllHarnessCatalogs(): Promise<void> {
+		const profiles = this.snapshot.harness_profiles ?? [];
+		await Promise.all(profiles.map((p) => this.loadHarnessModels(p.id)));
+	}
+
+	async createHarness(profile: HarnessProfile): Promise<{ ok: boolean; error?: string }> {
+		if (!this.canMutate) {
+			return { ok: false, error: 'Wait for daemon connection before creating harness profiles.' };
+		}
+		if (this.staticMode) {
+			if ((this.snapshot.harness_profiles ?? []).some((h) => h.id === profile.id)) {
+				const error = `harness profile \`${profile.id}\` already exists`;
+				this.showNotice('error', 'Create harness failed', error);
+				return { ok: false, error };
+			}
+			this.snapshot.harness_profiles = [
+				...(this.snapshot.harness_profiles ?? []),
+				structuredClone(profile)
+			].sort((a, b) => a.id.localeCompare(b.id));
+			this.showNotice('success', `Created harness ${profile.name} (Demo)`);
+			return { ok: true };
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			await factoryApi.createHarness(profile, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return { ok: false };
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return { ok: false };
+			await this.loadHarnessModels(profile.id);
+			this.showNotice('success', `Created harness ${profile.name}`);
+			return { ok: true };
+		} catch (err) {
+			if (gen !== this.modeGeneration) return { ok: false };
+			const error = err instanceof Error ? err.message : String(err);
+			this.showNotice('error', 'Failed to create harness', error);
+			return { ok: false, error };
+		}
+	}
+
+	async updateHarness(
+		harnessId: string,
+		profile: HarnessProfile
+	): Promise<{ ok: boolean; error?: string }> {
+		if (!this.canMutate) {
+			return { ok: false, error: 'Wait for daemon connection before updating harness profiles.' };
+		}
+		if (this.staticMode) {
+			const list = [...(this.snapshot.harness_profiles ?? [])];
+			const idx = list.findIndex((h) => h.id === harnessId);
+			if (idx === -1) {
+				const error = `harness profile \`${harnessId}\` not found`;
+				this.showNotice('error', 'Update harness failed', error);
+				return { ok: false, error };
+			}
+			list[idx] = structuredClone(profile);
+			this.snapshot.harness_profiles = list;
+			this.showNotice('success', `Updated harness ${profile.name} (Demo)`);
+			return { ok: true };
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			await factoryApi.updateHarness(harnessId, profile, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return { ok: false };
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return { ok: false };
+			await this.loadHarnessModels(harnessId);
+			this.showNotice('success', `Updated harness ${profile.name}`);
+			return { ok: true };
+		} catch (err) {
+			if (gen !== this.modeGeneration) return { ok: false };
+			const error = err instanceof Error ? err.message : String(err);
+			this.showNotice('error', 'Failed to update harness', error);
+			return { ok: false, error };
+		}
+	}
+
+	async deleteHarness(harnessId: string): Promise<{ ok: boolean; error?: string }> {
+		if (!this.canMutate) {
+			return { ok: false, error: 'Wait for daemon connection before deleting harness profiles.' };
+		}
+		if (this.staticMode) {
+			if (harnessId === 'pi-plain') {
+				const error = 'built-in harness `pi-plain` cannot be deleted';
+				this.showNotice('warn', 'Cannot delete built-in harness', error);
+				return { ok: false, error };
+			}
+			const refs = this.snapshot.personas
+				.filter(
+					(p) =>
+						p.default_harness_id === harnessId ||
+						p.harness_priority.includes(harnessId) ||
+						Boolean(p.harness_model_overrides[harnessId])
+				)
+				.map((p) => p.id);
+			if (refs.length > 0) {
+				const error = `harness \`${harnessId}\` is still referenced by persona(s): ${refs.join(', ')}`;
+				this.showNotice('warn', 'Harness still in use', error);
+				return { ok: false, error };
+			}
+			this.snapshot.harness_profiles = (this.snapshot.harness_profiles ?? []).filter(
+				(h) => h.id !== harnessId
+			);
+			this.showNotice('info', `Deleted harness ${harnessId} (Demo)`);
+			return { ok: true };
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			await factoryApi.deleteHarness(harnessId, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return { ok: false };
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return { ok: false };
+			this.showNotice('info', `Deleted harness ${harnessId}`);
+			return { ok: true };
+		} catch (err) {
+			if (gen !== this.modeGeneration) return { ok: false };
+			const error = err instanceof Error ? err.message : String(err);
+			this.showNotice('error', 'Failed to delete harness', error);
+			return { ok: false, error };
+		}
+	}
+
+	async importHarnessYaml(
+		yaml: string,
+		overwrite: boolean
+	): Promise<{ ok: boolean; harness?: HarnessProfile; error?: string }> {
+		if (!this.canMutate) {
+			return { ok: false, error: 'Wait for daemon connection before importing harness profiles.' };
+		}
+		if (this.staticMode) {
+			const error = 'YAML import requires a live daemon connection.';
+			this.showNotice('warn', 'Demo Mode', error);
+			return { ok: false, error };
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			const res = await factoryApi.importHarness({ yaml, overwrite }, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return { ok: false };
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return { ok: false };
+			await this.loadHarnessModels(res.harness.id);
+			this.showNotice('success', `Imported harness ${res.harness.name}`);
+			return { ok: true, harness: res.harness };
+		} catch (err) {
+			if (gen !== this.modeGeneration) return { ok: false };
+			const error = err instanceof Error ? err.message : String(err);
+			this.showNotice('error', 'Failed to import harness', error);
+			return { ok: false, error };
+		}
+	}
+
+	async refreshHarnessCatalog(
+		harnessId: string,
+		payload: RefreshHarnessCatalogRequest
+	): Promise<RefreshHarnessCatalogResponse | null> {
+		if (this.staticMode) {
+			const cat =
+				this.harnessCatalogs[harnessId] ??
+				STATIC_DEMO_HARNESS_CATALOGS[harnessId] ?? {
+					harness_id: harnessId,
+					agent_dir: `~/.aifragments-factory/harnesses/${harnessId}/agent`,
+					models_json_exists: false,
+					models_store_exists: false,
+					last_modified_ms: Date.now(),
+					models: [],
+					warnings: []
+				};
+			this.showNotice('info', `Catalog refresh ${payload.dry_run ? '(dry-run) ' : ''}(Demo)`);
+			return {
+				ok: true,
+				harness_id: harnessId,
+				dry_run: payload.dry_run,
+				changed: false,
+				exit_code: 0,
+				added: [],
+				removed: [],
+				notices: ['Simulated catalog refresh in Static Demo Mode.'],
+				stdout: '',
+				stderr: '',
+				catalog: cat
+			};
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			const res = await factoryApi.refreshHarnessCatalog(
+				harnessId,
+				payload,
+				DEFAULT_API_BASE,
+				signal
+			);
+			if (gen !== this.modeGeneration) return null;
+			this.harnessCatalogs = { ...this.harnessCatalogs, [harnessId]: res.catalog };
+			if (res.ok) {
+				this.showNotice(
+					'success',
+					payload.dry_run
+						? `Catalog refresh preview for ${harnessId}`
+						: `Refreshed catalog for ${harnessId}`,
+					`${res.catalog.models.length} model(s) discovered`
+				);
+			} else {
+				this.showNotice('warn', `Catalog refresh exited with code ${res.exit_code}`, res.stderr);
+			}
+			return res;
+		} catch (err) {
+			if (gen !== this.modeGeneration) return null;
+			this.showNotice('error', `Failed to refresh catalog for ${harnessId}`, String(err));
+			return null;
+		}
+	}
+
+	async copyHostCatalog(harnessId: string): Promise<CopyHostCatalogResponse | null> {
+		if (this.staticMode) {
+			const cat =
+				this.harnessCatalogs['pi-plain'] ?? STATIC_DEMO_HARNESS_CATALOGS['pi-plain'];
+			const copy: HarnessCatalogSnapshot = { ...structuredClone(cat), harness_id: harnessId };
+			this.harnessCatalogs = { ...this.harnessCatalogs, [harnessId]: copy };
+			this.showNotice('success', `Copied host models.json into ${harnessId} (Demo)`);
+			return {
+				ok: true,
+				harness_id: harnessId,
+				copied_files: ['models.json'],
+				catalog: copy
+			};
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			const res = await factoryApi.copyHostCatalog(harnessId, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return null;
+			this.harnessCatalogs = { ...this.harnessCatalogs, [harnessId]: res.catalog };
+			this.showNotice(
+				'success',
+				`Copied host models.json into ${harnessId}`,
+				`${res.catalog.models.length} model(s) available`
+			);
+			return res;
+		} catch (err) {
+			if (gen !== this.modeGeneration) return null;
+			this.showNotice('error', `Failed to copy host catalog into ${harnessId}`, String(err));
+			return null;
+		}
+	}
+
+	async updateNodeHarnesses(
+		nodeId: string,
+		providedHarnesses: string[]
+	): Promise<{ ok: boolean; error?: string }> {
+		if (!this.canMutate) {
+			return { ok: false, error: 'Wait for daemon connection before updating nodes.' };
+		}
+		if (this.staticMode) {
+			const list = [...this.snapshot.nodes];
+			const idx = list.findIndex((n) => n.id === nodeId);
+			if (idx === -1) return { ok: false, error: `node \`${nodeId}\` not found` };
+			list[idx] = { ...list[idx], provided_harnesses: [...providedHarnesses] };
+			this.snapshot.nodes = list;
+			this.showNotice('success', `Updated harnesses on node ${nodeId} (Demo)`);
+			return { ok: true };
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			await factoryApi.updateNodeHarnesses(nodeId, providedHarnesses, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return { ok: false };
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return { ok: false };
+			this.showNotice('success', `Updated harnesses on node ${nodeId}`);
+			return { ok: true };
+		} catch (err) {
+			if (gen !== this.modeGeneration) return { ok: false };
+			const error = err instanceof Error ? err.message : String(err);
+			this.showNotice('error', 'Failed to update node harnesses', error);
 			return { ok: false, error };
 		}
 	}
