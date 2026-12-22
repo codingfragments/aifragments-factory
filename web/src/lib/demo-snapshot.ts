@@ -1822,6 +1822,17 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				status: 'new',
 				created_at_ms: BASE + 49_000
 			}
+		],
+		run_comments: [
+			{
+				id: 'rc-demo-1',
+				run_id: 'run-atlas-checkout',
+				requirement_id: 'req-atlas-checkout',
+				stage_id: 'plan_signoff',
+				attempt_id: null,
+				body: 'Keep the Idempotency-Key header backward compatible — the SDK v1 client must not break.',
+				created_at_ms: BASE + 51_000
+			}
 		]
 	};
 }

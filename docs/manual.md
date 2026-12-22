@@ -86,6 +86,10 @@ Available across every page (`/`, `/runs/[id]`, `/hub`):
 - **Live Steering, Takeover & Event Stream:**
   - Send **`Steer`** or **`Follow-up`** messages mid-turn (`POST /api/stages/{attempt_id}/steer`), stop an active turn with **`Abort Turn`**, jump into the terminal pane via **`Switch Rex to Agent ↗`**, and release a `PausedForTakeover` lease with **`Hand Back to Factory`**.
   - Live normalized `HarnessEvent` stream displays turns, tool calls, model failovers, token usage, cost, and takeover transitions.
+- **Requirement Details, Operator Comments & Task Lifecycle:**
+  - The Run header renders the full Requirement contract — description, Work Type, priority, labels, project, target repositories (with their default branches), workflow/family, creation time and external tracker reference.
+  - **Operator Comments** (`GET/POST /api/runs/{run_id}/comments`) can be added from any human step or from the Run view at any time. Every later harness stage of that Run receives them as an authoritative `## Operator Comments` section in its stage prompt, so mid-Run human guidance reaches the agents without editing the Requirement.
+  - **`Abort Run`** (`POST /api/runs/{run_id}/abort`) stops a Run from ANY step — including a human gate where no live Pi pane exists — cancelling pending gates, aborting non-terminal attempts and archiving the task. **`Archive Task`** (`POST /api/requirements/{id}/archive`) archives a task at any human step or once it reached a stable final state; archived tasks leave the board and stay reachable through the **Show archived** toggle.
 
 ### 1.4 The 6-Pillar Factory Hub (`/hub`)
 Deep-link directly to any pillar via `/hub?tab=personas|workflows|skills|memory|nodes|telemetry`:

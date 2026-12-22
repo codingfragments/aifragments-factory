@@ -20,6 +20,7 @@ import type {
 	LaunchStageRequest,
 	MemoryDoc,
 	ResolvedPersona,
+	RunComment,
 	StartRequirementRequest,
 	SteerMode,
 	WorkflowSpecV2
@@ -326,6 +327,121 @@ export class FactoryMissionStore {
 		} catch (err) {
 			if (gen !== this.modeGeneration) return;
 			this.showNotice('error', `Failed to send ${mode}`, String(err));
+		}
+	}
+
+	async addRunComment(
+		runId: string,
+		body: string,
+		options: { stageId?: string | null; attemptId?: string | null } = {}
+	): Promise<RunComment | null> {
+		const trimmed = body.trim();
+		if (!trimmed) return null;
+		if (this.staticMode) {
+			const comment: RunComment = {
+				id: `rc-demo-${Date.now().toString(36)}`,
+				run_id: runId,
+				requirement_id:
+					this.snapshot.runs.find((r) => r.id === runId)?.requirement_id ?? '',
+				stage_id: options.stageId ?? null,
+				attempt_id: options.attemptId ?? null,
+				body: trimmed,
+				created_at_ms: Date.now()
+			};
+			this.snapshot.run_comments = [...this.snapshot.run_comments, comment];
+			this.showNotice('success', 'Comment added (Demo)', trimmed);
+			return comment;
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			const comment = await factoryApi.addRunComment(
+				runId,
+				{
+					body: trimmed,
+					stage_id: options.stageId ?? undefined,
+					attempt_id: options.attemptId ?? undefined
+				},
+				DEFAULT_API_BASE,
+				signal
+			);
+			if (gen !== this.modeGeneration) return null;
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return null;
+			this.showNotice(
+				'success',
+				'Comment saved for the agents',
+				'Later stages of this Run will read it.'
+			);
+			return comment;
+		} catch (err) {
+			if (gen !== this.modeGeneration) return null;
+			this.showNotice('error', 'Failed to add comment', String(err));
+			return null;
+		}
+	}
+
+	/** Abort a Run from ANY step (including a human gate with no live Pi pane). */
+	async abortRun(runId: string, reason?: string): Promise<boolean> {
+		if (this.staticMode) {
+			const run = this.snapshot.runs.find((r) => r.id === runId);
+			if (run) run.status = 'cancelled';
+			for (const att of this.snapshot.stage_attempts.filter((a) => a.run_id === runId)) {
+				if (['queued', 'running', 'waiting_for_human', 'paused_for_takeover'].includes(att.status)) {
+					att.status = 'aborted';
+				}
+			}
+			for (const gate of this.snapshot.gates) {
+				if (gate.run_id === runId && gate.status === 'pending') gate.status = 'cancelled';
+			}
+			const requirement = this.snapshot.requirements.find(
+				(r) => r.id === run?.requirement_id
+			);
+			if (requirement) requirement.status = 'archived';
+			this.showNotice('success', 'Run aborted (Demo)', reason);
+			return true;
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			const res = await factoryApi.abortRun(runId, reason, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return false;
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return false;
+			this.showNotice(
+				'success',
+				'Run aborted and task archived',
+				`${res.cancelled_gates} gate(s) cancelled · ${res.aborted_attempts} attempt(s) aborted`
+			);
+			return true;
+		} catch (err) {
+			if (gen !== this.modeGeneration) return false;
+			this.showNotice('error', 'Failed to abort run', String(err));
+			return false;
+		}
+	}
+
+	/** Archive a task on any human step or once it reached a stable final state. */
+	async archiveRequirement(requirementId: string, reason?: string): Promise<boolean> {
+		if (this.staticMode) {
+			const requirement = this.snapshot.requirements.find((r) => r.id === requirementId);
+			if (requirement) requirement.status = 'archived';
+			this.showNotice('success', 'Task archived (Demo)', reason);
+			return true;
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			await factoryApi.archiveRequirement(requirementId, reason, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return false;
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return false;
+			this.showNotice('success', 'Task archived', reason);
+			return true;
+		} catch (err) {
+			if (gen !== this.modeGeneration) return false;
+			this.showNotice('error', 'Failed to archive task', String(err));
+			return false;
 		}
 	}
 

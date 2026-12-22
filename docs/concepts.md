@@ -172,11 +172,13 @@ Institutional knowledge is organized along **three orthogonal axes (six dimensio
 | **`merge-verifier`** | Built-in Persona that semantically audits rebase/restack conflict resolutions against SHA-256-pinned `conflict-report.md`, `original.diff`, `parent-merge.diff`, and `resolved.diff`. |
 | **MultiplexerAdapter** | Trait abstracting terminal session/pane management (`RexAdapter` primary with client focus switching; `HerderAdapter` planned for M2 fallback). |
 | **NodeTransport** | Coordinator-initiated transport trait (`LocalTransport` shipped in M1; one-way outbound `SshTransport` planned for M2). |
+| **Operator Comment** | Operator-authored note attached to a `Run` (optionally scoped to a stage/attempt). Every later harness stage of that Run receives all of its comments as an authoritative `## Operator Comments` prompt section. |
 | **Persona** | Centralized, harness-agnostic execution profile (instructions, ordered model failover chain, budget cap, skills/extensions, opt-in MCP allowlist). |
 | **Plan** | First-class, versioned (`v1..vN`) decomposition (`plan.yaml` + `plan.md`) owned by a `Run`, declaring 1..N `Change`s and optional delivery overrides. |
 | **Project** | Logical product spanning 1..N `Repository` entries, shared memory root, and trust/architecture policies. |
 | **Requirement** | Top-level unit of engineering work tagged with a `workflow_family` and target repositories. |
 | **Run** | Concrete execution of a `Requirement` pinned to an immutable `workflow_yaml` snapshot. |
+| **Archived Task** | Requirement archived on any human step or after a stable final. Its Run is cancelled (never resurrecting a terminal Run) and it leaves the Swimlane Board unless *Show archived* is enabled. |
 | **Semantic Board Column** | One of 7 canonical Kanban columns (`intake`, `discover`, `plan`, `implement`, `verify`, `pr_and_merge`, `done`) unifying mixed workflows on one Swimlane Board. |
 | **StageAttempt** | Single execution or retry of an outer or Change-scoped Stage — one node in the branching Task-History DAG. |
 | **Workflow** | Reusable, versioned YAML playbook (`WorkflowSpecV2`) defining `summary`, longer `description`, `best_use` guidance, stages, executor kinds, semantic columns, transitions, delivery strategy, conflict policy, and memory defaults. See [Workflow v2 Catalog](workflows/README.md). |

@@ -1,6 +1,9 @@
 import type {
 	ArtifactContentResponse,
+	CloseRunRequest,
+	CloseRunResponse,
 	CommandAck,
+	CreateRunCommentRequest,
 	CreateFeedbackRequest,
 	CreateProjectRequest,
 	CreateProjectResponse,
@@ -20,6 +23,7 @@ import type {
 	LaunchStageRequest,
 	LaunchStageResponse,
 	ListRequirementsResponse,
+	ListRunCommentsResponse,
 	MemoryAwarenessActionResponse,
 	MemoryProposalDecisionResponse,
 	MemorySearchResponse,
@@ -32,6 +36,7 @@ import type {
 	ResolvedPersona,
 	ResolveGateRequest,
 	ResolveGateResponse,
+	RunComment,
 	StartQueuedRequirementRequest,
 	StartRequirementRequest,
 	StartRequirementResponse,
@@ -180,6 +185,67 @@ export const factoryApi = {
 		const body: FocusRexRequest = { client_id: clientId ?? null };
 		return fetchJson<FocusOutcome>(
 			`${base}/api/stages/${encodeURIComponent(attemptId)}/focus-rex`,
+			{
+				method: 'POST',
+				body: JSON.stringify(body),
+				signal
+			}
+		);
+	},
+
+	async listRunComments(
+		runId: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<ListRunCommentsResponse> {
+		return fetchJson<ListRunCommentsResponse>(
+			`${base}/api/runs/${encodeURIComponent(runId)}/comments`,
+			{ signal }
+		);
+	},
+
+	async addRunComment(
+		runId: string,
+		payload: CreateRunCommentRequest,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<RunComment> {
+		return fetchJson<RunComment>(
+			`${base}/api/runs/${encodeURIComponent(runId)}/comments`,
+			{
+				method: 'POST',
+				body: JSON.stringify(payload),
+				signal
+			}
+		);
+	},
+
+	async abortRun(
+		runId: string,
+		reason?: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<CloseRunResponse> {
+		const body: CloseRunRequest = { reason: reason ?? null };
+		return fetchJson<CloseRunResponse>(
+			`${base}/api/runs/${encodeURIComponent(runId)}/abort`,
+			{
+				method: 'POST',
+				body: JSON.stringify(body),
+				signal
+			}
+		);
+	},
+
+	async archiveRequirement(
+		requirementId: string,
+		reason?: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<CloseRunResponse> {
+		const body: CloseRunRequest = { reason: reason ?? null };
+		return fetchJson<CloseRunResponse>(
+			`${base}/api/requirements/${encodeURIComponent(requirementId)}/archive`,
 			{
 				method: 'POST',
 				body: JSON.stringify(body),
