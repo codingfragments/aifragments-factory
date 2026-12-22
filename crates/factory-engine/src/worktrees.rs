@@ -404,6 +404,7 @@ impl WorktreeManager {
         let branch = format!("factory/{req_slug}");
         let mut created_for_rollback: Vec<(String, PathBuf)> = Vec::new();
         let mut created_branches_for_rollback: Vec<(String, String)> = Vec::new();
+        let mut rollback_probe_errors: Vec<String> = Vec::new();
 
         let build_result: EngineResult<RequirementWorkspace> = async {
             let mut worktrees = Vec::with_capacity(repos.len());
@@ -489,15 +490,19 @@ impl WorktreeManager {
                         // (e.g. a failing `post-checkout` hook). Record any resource newly created
                         // by this attempt so rollback cleans it up completely (or flags rollback
                         // failure so the caller never reopens the gate over surviving state).
-                        if transport
-                            .path_exists(&wt_path.join(".git"))
-                            .await
-                            .unwrap_or(false)
-                        {
-                            created_for_rollback.push((repo.local_path.clone(), wt_path.clone()));
+                        match transport.path_exists(&wt_path.join(".git")).await {
+                            Ok(true) => {
+                                created_for_rollback
+                                    .push((repo.local_path.clone(), wt_path.clone()));
+                            }
+                            Ok(false) => {}
+                            Err(e) => rollback_probe_errors.push(format!(
+                                "probe partial worktree `{}` after failed add: {e}",
+                                wt_path.display()
+                            )),
                         }
                         if branch_check.exit_code != 0 {
-                            let created_branch_exists = transport
+                            match transport
                                 .exec(
                                     &[
                                         "git".into(),
@@ -512,10 +517,22 @@ impl WorktreeManager {
                                     GIT_TIMEOUT,
                                 )
                                 .await
-                                .is_ok_and(|o| o.exit_code == 0);
-                            if created_branch_exists {
-                                created_branches_for_rollback
-                                    .push((repo.local_path.clone(), branch.clone()));
+                            {
+                                Ok(o) if o.exit_code == 0 => {
+                                    created_branches_for_rollback
+                                        .push((repo.local_path.clone(), branch.clone()));
+                                }
+                                Ok(o) if o.exit_code == 1 => {}
+                                Ok(o) => rollback_probe_errors.push(format!(
+                                    "probe partial branch `{branch}` in `{}` exited {}: {}",
+                                    repo.local_path,
+                                    o.exit_code,
+                                    o.stderr.trim()
+                                )),
+                                Err(e) => rollback_probe_errors.push(format!(
+                                    "probe partial branch `{branch}` in `{}` transport error: {e}",
+                                    repo.local_path
+                                )),
                             }
                         }
                         let raw_err = add_out.stderr.trim().to_string();
@@ -587,6 +604,7 @@ impl WorktreeManager {
                 let mut rollback_errs = self
                     .rollback_created(transport, &created_for_rollback)
                     .await;
+                rollback_errs.extend(rollback_probe_errors);
                 for (repo_path, br) in created_branches_for_rollback.iter().rev() {
                     match transport
                         .exec(
@@ -1366,6 +1384,174 @@ mod tests {
             assert!(
                 !hook_branch_leftover.status.success(),
                 "branch left behind by failed post-checkout hook MUST be removed"
+            );
+
+            // P1 regression: an indeterminate branch-existence probe after a failed `worktree add`
+            // MUST record a rollback failure (EngineError::InvalidState containing "rollback failed")
+            // so the orchestrator NEVER classifies the failure as safe to reopen!
+            struct FailSecondShowRefTransport {
+                inner: LocalTransport,
+                show_ref_calls: std::sync::atomic::AtomicUsize,
+            }
+
+            #[async_trait::async_trait]
+            impl NodeTransport for FailSecondShowRefTransport {
+                fn node_id(&self) -> &factory_domain::NodeId {
+                    self.inner.node_id()
+                }
+                fn kind(&self) -> factory_domain::TransportKind {
+                    self.inner.kind()
+                }
+                async fn health_check(
+                    &self,
+                ) -> factory_transport::TransportResult<factory_domain::NodeHealth>
+                {
+                    self.inner.health_check().await
+                }
+                async fn exec(
+                    &self,
+                    argv: &[String],
+                    cwd: Option<&Path>,
+                    timeout: Duration,
+                ) -> factory_transport::TransportResult<factory_transport::ExecOutput>
+                {
+                    if argv.iter().any(|a| a == "show-ref") {
+                        let n = self
+                            .show_ref_calls
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if n == 1 {
+                            return Err(factory_transport::TransportError::Timeout {
+                                command: "git show-ref".into(),
+                                timeout_ms: 5000,
+                            });
+                        }
+                    }
+                    self.inner.exec(argv, cwd, timeout).await
+                }
+                async fn exec_with_stdin(
+                    &self,
+                    cmd: &[String],
+                    cwd: Option<&Path>,
+                    stdin_bytes: &[u8],
+                    timeout: Duration,
+                ) -> factory_transport::TransportResult<factory_transport::ExecOutput>
+                {
+                    self.inner
+                        .exec_with_stdin(cmd, cwd, stdin_bytes, timeout)
+                        .await
+                }
+                async fn ensure_dir(&self, path: &Path) -> factory_transport::TransportResult<()> {
+                    self.inner.ensure_dir(path).await
+                }
+                async fn ensure_symlink(
+                    &self,
+                    target_path: &Path,
+                    link_path: &Path,
+                ) -> factory_transport::TransportResult<()> {
+                    self.inner.ensure_symlink(target_path, link_path).await
+                }
+                async fn path_exists(
+                    &self,
+                    path: &Path,
+                ) -> factory_transport::TransportResult<bool> {
+                    self.inner.path_exists(path).await
+                }
+                async fn push_path(
+                    &self,
+                    local: &Path,
+                    remote: &Path,
+                ) -> factory_transport::TransportResult<()> {
+                    self.inner.push_path(local, remote).await
+                }
+                async fn push_dir_create_only(
+                    &self,
+                    local: &Path,
+                    remote: &Path,
+                ) -> factory_transport::TransportResult<bool> {
+                    self.inner.push_dir_create_only(local, remote).await
+                }
+                async fn pull_path(
+                    &self,
+                    remote: &Path,
+                    local: &Path,
+                ) -> factory_transport::TransportResult<()> {
+                    self.inner.pull_path(remote, local).await
+                }
+                async fn write_file_atomic(
+                    &self,
+                    path: &Path,
+                    bytes: &[u8],
+                ) -> factory_transport::TransportResult<()> {
+                    self.inner.write_file_atomic(path, bytes).await
+                }
+                async fn append_line(
+                    &self,
+                    remote: &Path,
+                    line: &str,
+                ) -> factory_transport::TransportResult<()> {
+                    self.inner.append_line(remote, line).await
+                }
+                async fn read_from_offset(
+                    &self,
+                    remote: &Path,
+                    offset: u64,
+                ) -> factory_transport::TransportResult<(u64, Vec<u8>)> {
+                    self.inner.read_from_offset(remote, offset).await
+                }
+                async fn read_bounded_contained_file(
+                    &self,
+                    root: &Path,
+                    rel_path: &str,
+                    max_bytes: usize,
+                ) -> factory_transport::TransportResult<Option<(Vec<u8>, bool)>> {
+                    self.inner
+                        .read_bounded_contained_file(root, rel_path, max_bytes)
+                        .await
+                }
+                async fn list_dir(
+                    &self,
+                    path: &Path,
+                ) -> factory_transport::TransportResult<Vec<String>> {
+                    self.inner.list_dir(path).await
+                }
+                async fn watch_stages(
+                    &self,
+                    stages_root: &Path,
+                ) -> factory_transport::TransportResult<factory_transport::StageWatchHandle>
+                {
+                    self.inner.watch_stages(stages_root).await
+                }
+            }
+
+            let flaky_transport = FailSecondShowRefTransport {
+                inner: LocalTransport::local(),
+                show_ref_calls: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let flaky_repo = Repository {
+                id: "repo-flaky-probe".into(),
+                project_id: "proj-1".into(),
+                slug: "hooked-flaky".into(),
+                git_url: None,
+                rel_path: None,
+                local_path: valid_a_dir.to_string_lossy().into_owned(),
+                default_branch: "main".into(),
+                arch_role: "service".into(),
+                in_repo_memory_paths: vec![],
+            };
+            let flaky_err = mgr
+                .prepare_workspace(
+                    &flaky_transport,
+                    "proj",
+                    "req-hook-flaky",
+                    "hook-flaky-test",
+                    &[flaky_repo],
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(flaky_err, EngineError::InvalidState(ref m) if m.contains("rollback failed") && m.contains("probe partial branch")),
+                "indeterminate cleanup probe MUST surface rollback failure so gate never reopens, got: {flaky_err}"
             );
         }
 
