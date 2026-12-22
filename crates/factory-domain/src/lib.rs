@@ -52,6 +52,10 @@ pub struct FactorySnapshot {
     pub memory_awareness_events: Vec<MemoryAwarenessEvent>,
     pub plugins: Vec<PluginRecord>,
     pub feedback_items: Vec<FeedbackItem>,
+    /// Operator comments attached to Runs (rendered on the Run detail view and injected into
+    /// later stage prompts — feedback `fb-37dc8f1d`).
+    #[serde(default)]
+    pub run_comments: Vec<RunComment>,
 }
 
 #[cfg(test)]
@@ -607,6 +611,9 @@ mod tests {
             "BriefTray",
             "CaptureFormat",
             "CommandAck",
+            "CloseRunRequest",
+            "CloseRunResponse",
+            "CreateRunCommentRequest",
             "CreateFeedbackRequest",
             "CreateProjectRequest",
             "BranchStrategy",
@@ -664,6 +671,7 @@ mod tests {
             "LaunchStageRequest",
             "LaunchStageResponse",
             "ListRequirementsResponse",
+            "ListRunCommentsResponse",
             "McpAllowlist",
             "McpServerSpec",
             "MemoryAwarenessActionResponse",
@@ -713,6 +721,7 @@ mod tests {
             "RestackState",
             "RestackTiming",
             "Run",
+            "RunComment",
             "RunStatus",
             "RunTelemetrySummary",
             "SemanticBoardColumn",

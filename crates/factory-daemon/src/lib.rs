@@ -11798,6 +11798,335 @@ if (req.method === 'pr.poll') {{
     }
 
     #[tokio::test]
+    async fn run_comments_abort_on_human_step_and_archive_task() {
+        use std::process::Command;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "factory-comments-abort-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let repo_dir = tmp.join("todoapp");
+        let mem_root = tmp.join("memory");
+        let work_root = tmp.join("work");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::create_dir_all(&mem_root).unwrap();
+        std::fs::create_dir_all(&work_root).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-b", "main"])
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        std::fs::write(repo_dir.join("README.md"), "# todo").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t", "add", "."])
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-m",
+                    "init"
+                ])
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        let store = FactoryStore::open(tmp.join("state.db")).unwrap();
+        let state = AppState::new(
+            store,
+            Arc::new(LocalTransport::local()),
+            Arc::new(FakeMux::new()),
+            Arc::new(PiHarnessAdapter::new()),
+            work_root.clone(),
+            false,
+        );
+        state.ensure_live_defaults().unwrap();
+        let app = build_app(state.clone());
+
+        let r_proj = app
+            .clone()
+            .oneshot(
+                Request::post("/api/projects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "slug": "todo-app",
+                            "name": "Todo App",
+                            "memory_root": mem_root.to_string_lossy(),
+                            "trust_project_pi": false,
+                            "strict_arch_blocking": false,
+                            "repositories": [{
+                                "slug": "todoapp",
+                                "local_path": repo_dir.to_string_lossy(),
+                                "default_branch": "main",
+                                "arch_role": "service"
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_proj.status(), StatusCode::OK);
+        let created: CreateProjectResponse = serde_json::from_slice(
+            &axum::body::to_bytes(r_proj.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        let r_start = app
+            .clone()
+            .oneshot(
+                Request::post("/api/requirements/start")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_string(&StartRequirementRequest {
+                            project_id: created.project.id.clone(),
+                            title: "cratee a todo app".into(),
+                            description: "First requirement on a fresh repo".into(),
+                            target_repo_ids: vec![created.repositories[0].id.clone()],
+                            work_kind: None,
+                            workflow_yaml: Some(factory_engine::FEATURE_SDLC_V2_YAML.into()),
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_start.status(), StatusCode::OK);
+        let started: StartRequirementResponse = serde_json::from_slice(
+            &axum::body::to_bytes(r_start.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let enqueue_gate = state
+            .store
+            .lock()
+            .unwrap()
+            .list_gates(true)
+            .unwrap()
+            .into_iter()
+            .find(|g| g.run_id == started.run_id && g.gate_type == GateType::HumanStageDecision)
+            .expect("enqueue HumanStageDecision gate must exist");
+
+        // 1. Operator comment recorded at the human step, tagged with its stage.
+        let r_comment = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/runs/{}/comments", started.run_id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "body": "  Use Postgres, never SQLite  ",
+                            "attempt_id": enqueue_gate.attempt_id
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_comment.status(), StatusCode::OK);
+        let comment: RunComment = serde_json::from_slice(
+            &axum::body::to_bytes(r_comment.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(comment.body, "Use Postgres, never SQLite");
+        assert_eq!(comment.stage_id.as_deref(), Some("enqueue"));
+        assert_eq!(
+            comment.attempt_id.as_deref(),
+            Some(enqueue_gate.attempt_id.as_str())
+        );
+
+        let r_list = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/api/runs/{}/comments", started.run_id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_list.status(), StatusCode::OK);
+        let listed: ListRunCommentsResponse = serde_json::from_slice(
+            &axum::body::to_bytes(r_list.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(listed.comments.len(), 1);
+
+        // Empty comment bodies are rejected.
+        let r_empty = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/runs/{}/comments", started.run_id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::json!({ "body": "   " }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_empty.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Steering `abort` on a human attempt (NO mux handle) must close the Run, not 400.
+        let r_steer_abort = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/stages/{}/steer", enqueue_gate.attempt_id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "mode": "abort", "message": "stop it" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_steer_abort.status(), StatusCode::OK);
+        {
+            let store = state.store.lock().unwrap();
+            assert_eq!(
+                store
+                    .list_runs()
+                    .unwrap()
+                    .into_iter()
+                    .find(|r| r.id == started.run_id)
+                    .unwrap()
+                    .status,
+                RunStatus::Cancelled
+            );
+            let gate = store
+                .list_gates(false)
+                .unwrap()
+                .into_iter()
+                .find(|g| g.id == enqueue_gate.id)
+                .unwrap();
+            assert_eq!(gate.status, GateStatus::Cancelled);
+        }
+
+        // 3. Abort endpoint is idempotent and reports the archived requirement.
+        let r_abort = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/runs/{}/abort", started.run_id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "reason": "scratch that" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_abort.status(), StatusCode::OK);
+        let closed: CloseRunResponse = serde_json::from_slice(
+            &axum::body::to_bytes(r_abort.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(closed.requirement_status, RequirementStatus::Archived);
+        assert_eq!(closed.cancelled_gates, 0);
+
+        // 4. Archiving a completed Requirement keeps the completed Run terminal.
+        let completed_req = Requirement {
+            id: "req-completed-archive".into(),
+            project_id: created.project.id.clone(),
+            slug: "completed-archive".into(),
+            title: "Done already".into(),
+            description: "stable final".into(),
+            target_repo_ids: vec![created.repositories[0].id.clone()],
+            workflow_family: "feature-sdlc".into(),
+            status: RequirementStatus::Completed,
+            external_ref: None,
+            work_kind: Default::default(),
+            priority: RequirementPriority::Normal,
+            labels: vec![],
+            preferred_workflow_id: None,
+            external_metadata_json: None,
+            created_at_ms: 10,
+        };
+        {
+            let store = state.store.lock().unwrap();
+            store.upsert_requirement(&completed_req).unwrap();
+            let mut run = store
+                .list_runs()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == started.run_id)
+                .unwrap();
+            run.id = "run-completed-archive".into();
+            run.requirement_id = completed_req.id.clone();
+            run.status = RunStatus::Completed;
+            run.current_stage = "doc".into();
+            store.upsert_run(&run).unwrap();
+        }
+        let r_archive = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/requirements/{}/archive", completed_req.id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::json!({}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_archive.status(), StatusCode::OK);
+        let archived: CloseRunResponse = serde_json::from_slice(
+            &axum::body::to_bytes(r_archive.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!archived.run_cancelled);
+        {
+            let store = state.store.lock().unwrap();
+            assert_eq!(
+                store
+                    .list_runs()
+                    .unwrap()
+                    .into_iter()
+                    .find(|r| r.id == "run-completed-archive")
+                    .unwrap()
+                    .status,
+                RunStatus::Completed
+            );
+            assert_eq!(
+                store
+                    .get_requirement(&completed_req.id)
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                RequirementStatus::Archived
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
     async fn gate_not_reopened_after_partial_merge_or_post_workspace_commit_failure() {
         use std::process::Command;
         use std::sync::atomic::{AtomicUsize, Ordering};

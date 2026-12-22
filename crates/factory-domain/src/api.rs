@@ -11,7 +11,7 @@ use crate::persona::ResolvedPersona;
 use crate::workflow::{ArtifactRecord, DeliveryConfig, WorkflowSpecV2};
 use crate::workspace::{
     ExternalRequirementRef, NodeHealth, Project, Repository, Requirement, RequirementPriority,
-    RequirementWorkKind, RequirementWorkspace,
+    RequirementStatus, RequirementWorkKind, RequirementWorkspace, RunComment,
 };
 
 /// Normalized SSE event pushed over `GET /api/events`.
@@ -328,6 +328,52 @@ pub struct PatchRequirementRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub archive: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CreateRunCommentRequest {
+    /// Comment body (1..=8192 characters, trimmed).
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub stage_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub attempt_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ListRunCommentsResponse {
+    pub comments: Vec<RunComment>,
+}
+
+/// Body for `POST /api/runs/{run_id}/abort` and `POST /api/requirements/{id}/archive`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CloseRunRequest {
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Result of archiving a Requirement (and, when still live, cancelling its Run).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CloseRunResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    pub requirement_id: String,
+    pub requirement_status: RequirementStatus,
+    /// Pending gates cancelled by this call.
+    #[ts(type = "number")]
+    pub cancelled_gates: i64,
+    /// Non-terminal stage attempts aborted by this call.
+    #[ts(type = "number")]
+    pub aborted_attempts: i64,
+    /// True when the Run was transitioned to `cancelled` by this call.
+    pub run_cancelled: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]

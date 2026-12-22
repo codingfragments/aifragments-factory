@@ -16,10 +16,16 @@ import type { Repository } from "./Repository";
 import type { Requirement } from "./Requirement";
 import type { ResolvedPersona } from "./ResolvedPersona";
 import type { Run } from "./Run";
+import type { RunComment } from "./RunComment";
 import type { RunTelemetrySummary } from "./RunTelemetrySummary";
 import type { StageAttempt } from "./StageAttempt";
 
 /**
  * Complete read snapshot served by `GET /api/state` and Static Demo Mode.
  */
-export type FactorySnapshot = { demo_mode: boolean, projects: Array<Project>, repositories: Array<Repository>, nodes: Array<Node>, requirements: Array<Requirement>, runs: Array<Run>, plans: Array<Plan>, changes: Array<Change>, change_repo_prs: Array<ChangeRepoPr>, stage_attempts: Array<StageAttempt>, artifacts: Array<ArtifactRecord>, gates: Array<GateRecord>, external_waits: Array<ExternalWait>, telemetry_summaries: Array<RunTelemetrySummary>, personas: Array<ResolvedPersona>, memory_docs: Array<MemoryDoc>, memory_proposals: Array<MemoryProposal>, memory_awareness_events: Array<MemoryAwarenessEvent>, plugins: Array<PluginRecord>, feedback_items: Array<FeedbackItem>, };
+export type FactorySnapshot = { demo_mode: boolean, projects: Array<Project>, repositories: Array<Repository>, nodes: Array<Node>, requirements: Array<Requirement>, runs: Array<Run>, plans: Array<Plan>, changes: Array<Change>, change_repo_prs: Array<ChangeRepoPr>, stage_attempts: Array<StageAttempt>, artifacts: Array<ArtifactRecord>, gates: Array<GateRecord>, external_waits: Array<ExternalWait>, telemetry_summaries: Array<RunTelemetrySummary>, personas: Array<ResolvedPersona>, memory_docs: Array<MemoryDoc>, memory_proposals: Array<MemoryProposal>, memory_awareness_events: Array<MemoryAwarenessEvent>, plugins: Array<PluginRecord>, feedback_items: Array<FeedbackItem>, 
+/**
+ * Operator comments attached to Runs (rendered on the Run detail view and injected into
+ * later stage prompts — feedback `fb-37dc8f1d`).
+ */
+run_comments: Array<RunComment>, };

@@ -50,6 +50,20 @@ pub enum HarnessAdmissionOutcome {
     AlreadyNotQueued,
 }
 
+/// Result of atomically archiving a Requirement and (when still live) cancelling its Run
+/// (feedback `fb-6fa47fc4`: archive a task on any human step, including a stable final).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunClosureOutcome {
+    /// Run touched by this call (if the Requirement had one).
+    pub run_id: Option<String>,
+    /// Pending gates cancelled by this call.
+    pub cancelled_gates: i64,
+    /// Non-terminal stage attempts aborted by this call.
+    pub aborted_attempts: i64,
+    /// True when the Run was transitioned to `cancelled` by this call.
+    pub run_cancelled: bool,
+}
+
 /// Result of attempting to delete a persona atomically.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PersonaDeleteOutcome {
@@ -109,6 +123,11 @@ const MIGRATIONS: &[MigrationSpec] = &[
     MigrationSpec {
         version: 9,
         sql: include_str!("../migrations/0009_requirement_work_kind.sql"),
+        requires_fk_rebuild: false,
+    },
+    MigrationSpec {
+        version: 10,
+        sql: include_str!("../migrations/0010_run_comments.sql"),
         requires_fk_rebuild: false,
     },
 ];
@@ -4467,6 +4486,197 @@ impl FactoryStore {
         Ok(out)
     }
 
+    // ---- Run operator comments & Requirement closure (feedback fb-37dc8f1d / fb-6fa47fc4) ----
+
+    /// Maximum accepted operator-comment body length in characters.
+    pub const MAX_RUN_COMMENT_CHARS: usize = 8_192;
+
+    /// Persist one operator comment attached to a Run.
+    ///
+    /// The body is trimmed; empty bodies and bodies longer than
+    /// `MAX_RUN_COMMENT_CHARS` are rejected so a comment can never be silently truncated.
+    pub fn insert_run_comment(&self, comment: &RunComment) -> StoreResult<()> {
+        let body = comment.body.trim();
+        if body.is_empty() {
+            return Err(StoreError::CorruptRecord(
+                "run comment body must not be empty".into(),
+            ));
+        }
+        if body.chars().count() > Self::MAX_RUN_COMMENT_CHARS {
+            return Err(StoreError::CorruptRecord(format!(
+                "run comment body exceeds {} characters",
+                Self::MAX_RUN_COMMENT_CHARS
+            )));
+        }
+        self.conn.execute(
+            "INSERT INTO run_comments (id, run_id, requirement_id, stage_id, attempt_id, body, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               body = excluded.body,
+               stage_id = excluded.stage_id,
+               attempt_id = excluded.attempt_id",
+            params![
+                comment.id,
+                comment.run_id,
+                comment.requirement_id,
+                comment.stage_id,
+                comment.attempt_id,
+                body,
+                comment.created_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// List operator comments in chronological order, optionally scoped to one Run.
+    pub fn list_run_comments(&self, run_id: Option<&str>) -> StoreResult<Vec<RunComment>> {
+        let mut out = Vec::new();
+        match run_id {
+            Some(id) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, run_id, requirement_id, stage_id, attempt_id, body, created_at_ms
+                     FROM run_comments WHERE run_id = ?1 ORDER BY created_at_ms ASC, id ASC",
+                )?;
+                let mut rows = stmt.query(params![id])?;
+                while let Some(row) = rows.next()? {
+                    out.push(Self::decode_run_comment(row)?);
+                }
+            }
+            None => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, run_id, requirement_id, stage_id, attempt_id, body, created_at_ms
+                     FROM run_comments ORDER BY created_at_ms ASC, id ASC",
+                )?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    out.push(Self::decode_run_comment(row)?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn decode_run_comment(row: &rusqlite::Row<'_>) -> StoreResult<RunComment> {
+        Ok(RunComment {
+            id: row.get(0)?,
+            run_id: row.get(1)?,
+            requirement_id: row.get(2)?,
+            stage_id: row.get(3)?,
+            attempt_id: row.get(4)?,
+            body: row.get(5)?,
+            created_at_ms: row.get(6)?,
+        })
+    }
+
+    /// Archive a Requirement and, when it still has a live Run, cancel that Run inside ONE
+    /// `BEGIN IMMEDIATE` transaction (feedback `fb-6fa47fc4` & `fb-5d70e3ee`):
+    ///
+    /// - Every pending gate of the Run becomes `cancelled` (never resurrecting a human step).
+    /// - Every non-terminal stage attempt becomes `aborted` with `ended_at_ms` stamped.
+    /// - A non-terminal Run becomes `cancelled`; an already terminal Run (e.g. a stable final
+    ///   `completed` Run) keeps its terminal status so history stays truthful.
+    /// - The Requirement becomes `archived`.
+    ///
+    /// Idempotent: re-archiving an already archived Requirement reports zero mutations.
+    pub fn close_run_and_archive_requirement_atomic(
+        &self,
+        requirement_id: &str,
+        run_id: Option<&str>,
+        now_ms: i64,
+    ) -> StoreResult<RunClosureOutcome> {
+        let req_status_s = encode_enum(&RequirementStatus::Archived)?;
+        self.with_write_tx(|tx| {
+            let exists: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM requirements WHERE id = ?1",
+                    params![requirement_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                return Err(StoreError::NotFound {
+                    entity: "requirement",
+                    id: requirement_id.to_string(),
+                });
+            }
+
+            let target_run: Option<String> = match run_id {
+                Some(id) => {
+                    let owner: Option<String> = tx
+                        .query_row(
+                            "SELECT requirement_id FROM runs WHERE id = ?1",
+                            params![id],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    match owner {
+                        Some(req_of_run) if req_of_run == requirement_id => Some(id.to_string()),
+                        Some(_) => {
+                            return Err(StoreError::TransitionConflict(format!(
+                                "run `{id}` does not belong to requirement `{requirement_id}`"
+                            )));
+                        }
+                        None => {
+                            return Err(StoreError::NotFound {
+                                entity: "run",
+                                id: id.to_string(),
+                            });
+                        }
+                    }
+                }
+                None => tx
+                    .query_row(
+                        "SELECT id FROM runs WHERE requirement_id = ?1
+                         ORDER BY updated_at_ms DESC, created_at_ms DESC, id DESC LIMIT 1",
+                        params![requirement_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?,
+            };
+
+            let mut outcome = RunClosureOutcome {
+                run_id: target_run.clone(),
+                ..Default::default()
+            };
+            if let Some(ref run) = target_run {
+                let cancelled_gates = tx.execute(
+                    "UPDATE gates SET status = ?1, resolved_at_ms = ?2
+                     WHERE run_id = ?3 AND status = 'pending'",
+                    params![
+                        encode_enum(&GateStatus::Cancelled)?,
+                        now_ms,
+                        run
+                    ],
+                )?;
+                outcome.cancelled_gates = cancelled_gates as i64;
+
+                let aborted_attempts = tx.execute(
+                    "UPDATE stage_attempts SET status = ?1, ended_at_ms = COALESCE(ended_at_ms, ?2)
+                     WHERE run_id = ?3 AND status IN ('queued', 'running', 'waiting_for_human', 'paused_for_takeover')",
+                    params![
+                        encode_enum(&StageAttemptStatus::Aborted)?,
+                        now_ms,
+                        run
+                    ],
+                )?;
+                outcome.aborted_attempts = aborted_attempts as i64;
+
+                let cancelled_run = tx.execute(
+                    "UPDATE runs SET status = ?1, updated_at_ms = ?2
+                     WHERE id = ?3 AND status NOT IN ('completed', 'failed', 'cancelled')",
+                    params![encode_enum(&RunStatus::Cancelled)?, now_ms, run],
+                )?;
+                outcome.run_cancelled = cancelled_run == 1;
+            }
+
+            tx.execute(
+                "UPDATE requirements SET status = ?1 WHERE id = ?2",
+                params![req_status_s, requirement_id],
+            )?;
+            Ok(outcome)
+        })
+    }
+
     pub fn export_feedback_markdown(&self) -> StoreResult<String> {
         let items = self.list_feedback()?;
         let mut md = String::from("# Local Feedback Backlog\n\n");
@@ -4519,6 +4729,7 @@ impl FactoryStore {
             memory_awareness_events: self.list_memory_awareness_events()?,
             plugins: self.list_plugins()?,
             feedback_items: self.list_feedback()?,
+            run_comments: self.list_run_comments(None)?,
         };
         tx.commit()?;
         Ok(snapshot)
@@ -4808,6 +5019,218 @@ fn decode_enum<T: serde::de::DeserializeOwned>(field: &'static str, raw: &str) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_comments_roundtrip_validation_and_snapshot_publication() {
+        let store = FactoryStore::open_in_memory().unwrap();
+        demo::seed_demo(&store).unwrap();
+        let run_id = "run-atlas-checkout";
+        let requirement_id = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == run_id)
+            .unwrap()
+            .requirement_id;
+
+        let comment = RunComment {
+            id: "rc-1".into(),
+            run_id: run_id.into(),
+            requirement_id: requirement_id.clone(),
+            stage_id: Some("plan_signoff".into()),
+            attempt_id: None,
+            body: "  keep the public SDK backwards compatible  ".into(),
+            created_at_ms: 100,
+        };
+        store.insert_run_comment(&comment).unwrap();
+
+        let listed = store.list_run_comments(Some(run_id)).unwrap();
+        // One operator comment plus the seeded demo comment on the same Run.
+        assert_eq!(listed.len(), 2);
+        let mine = listed.iter().find(|c| c.id == "rc-1").unwrap();
+        assert_eq!(mine.body, "keep the public SDK backwards compatible");
+        assert_eq!(mine.stage_id.as_deref(), Some("plan_signoff"));
+
+        // Snapshot publishes comments so the Web Run view can render them.
+        let snapshot = store.load_snapshot(false).unwrap();
+        assert_eq!(snapshot.run_comments.len(), 2);
+        assert!(snapshot.run_comments.iter().any(|c| c.id == "rc-1"));
+
+        // Empty and oversized bodies are rejected instead of being silently truncated.
+        let mut empty = comment.clone();
+        empty.id = "rc-empty".into();
+        empty.body = "   ".into();
+        assert!(store.insert_run_comment(&empty).is_err());
+        let mut huge = comment.clone();
+        huge.id = "rc-huge".into();
+        huge.body = "x".repeat(FactoryStore::MAX_RUN_COMMENT_CHARS + 1);
+        assert!(store.insert_run_comment(&huge).is_err());
+        assert_eq!(store.list_run_comments(None).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn close_run_and_archive_requirement_is_atomic_and_idempotent() {
+        let store = FactoryStore::open_in_memory().unwrap();
+        demo::seed_demo(&store).unwrap();
+        let project_id = store.list_projects().unwrap()[0].id.clone();
+        let requirement = Requirement {
+            id: "req-close-1".into(),
+            project_id,
+            slug: "close-1".into(),
+            title: "Close me".into(),
+            description: "desc".into(),
+            target_repo_ids: vec![],
+            workflow_family: "feature-sdlc".into(),
+            status: RequirementStatus::Active,
+            external_ref: None,
+            work_kind: Default::default(),
+            priority: RequirementPriority::Normal,
+            labels: vec![],
+            preferred_workflow_id: None,
+            external_metadata_json: None,
+            created_at_ms: 1,
+        };
+        store.upsert_requirement(&requirement).unwrap();
+        let run = Run {
+            id: "run-close-1".into(),
+            requirement_id: requirement.id.clone(),
+            workflow_id: "feature-sdlc-v2".into(),
+            workflow_yaml: "id: wf\nversion: 2\nworkflow_family: test\nstages: []\n".into(),
+            status: RunStatus::WaitingForHuman,
+            current_stage: "plan_signoff".into(),
+            workspace: RequirementWorkspace::new(
+                "/tmp/ws-close-1".to_string(),
+                vec![RepoWorktree {
+                    repo_id: "repo-x".into(),
+                    slug: "repo-x".into(),
+                    path: "/tmp/ws-close-1/repo-x".into(),
+                    branch: "factory/close-1".into(),
+                    base_ref: "main".into(),
+                }],
+            )
+            .unwrap(),
+            workspace_materialized: true,
+            pr_set: vec![],
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        store.upsert_run(&run).unwrap();
+        let attempt = StageAttempt {
+            id: "att-close-1".into(),
+            run_id: run.id.clone(),
+            change_id: None,
+            stage_id: "plan_signoff".into(),
+            stage_kind: StageKind::Human,
+            board_column: SemanticBoardColumn::Plan,
+            stage_label: None,
+            attempt_no: 1,
+            parent_attempt_id: None,
+            transition_reason: None,
+            node_id: None,
+            persona_id: None,
+            mux_handle: None,
+            last_event_offset: 0,
+            status: StageAttemptStatus::WaitingForHuman,
+            verdict: None,
+            outcome_transition: None,
+            started_at_ms: 1,
+            ended_at_ms: None,
+        };
+        store.upsert_stage_attempt(&attempt).unwrap();
+        store
+            .register_gate_request(&GateRecord {
+                id: "gate-close-1".into(),
+                run_id: run.id.clone(),
+                attempt_id: attempt.id.clone(),
+                gate_type: GateType::HumanStageDecision,
+                status: GateStatus::Pending,
+                request: GatePayload::HumanStageDecision {
+                    stage_id: "plan_signoff".into(),
+                    stage_label: None,
+                    prompt: None,
+                    artifact_ids: vec![],
+                    transitions: vec!["approve".into()],
+                    allow_plan_edit: false,
+                    concurrency_review_required: false,
+                },
+                response: None,
+                created_at_ms: 1,
+                resolved_at_ms: None,
+            })
+            .unwrap();
+
+        let outcome = store
+            .close_run_and_archive_requirement_atomic(&requirement.id, Some(&run.id), 500)
+            .unwrap();
+        assert_eq!(outcome.run_id.as_deref(), Some("run-close-1"));
+        assert_eq!(outcome.cancelled_gates, 1);
+        assert_eq!(outcome.aborted_attempts, 1);
+        assert!(outcome.run_cancelled);
+
+        let run_after = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == "run-close-1")
+            .unwrap();
+        assert_eq!(run_after.status, RunStatus::Cancelled);
+        let attempt_after = store
+            .list_stage_attempts(Some("run-close-1"))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == "att-close-1")
+            .unwrap();
+        assert_eq!(attempt_after.status, StageAttemptStatus::Aborted);
+        assert_eq!(attempt_after.ended_at_ms, Some(500));
+        let gate_after = store
+            .list_gates(false)
+            .unwrap()
+            .into_iter()
+            .find(|g| g.id == "gate-close-1")
+            .unwrap();
+        assert_eq!(gate_after.status, GateStatus::Cancelled);
+        assert_eq!(
+            store
+                .get_requirement(&requirement.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            RequirementStatus::Archived
+        );
+
+        // Idempotent re-archive reports zero further mutations.
+        let again = store
+            .close_run_and_archive_requirement_atomic(&requirement.id, Some(&run.id), 600)
+            .unwrap();
+        assert_eq!(again.cancelled_gates, 0);
+        assert_eq!(again.aborted_attempts, 0);
+        assert!(!again.run_cancelled);
+
+        // Archiving a COMPLETED run keeps its terminal status (stable final archive).
+        store
+            .update_run_status("run-close-1", RunStatus::Completed, None, 700)
+            .unwrap();
+        let completed = store
+            .close_run_and_archive_requirement_atomic(&requirement.id, None, 800)
+            .unwrap();
+        assert!(!completed.run_cancelled);
+        assert_eq!(
+            store
+                .list_runs()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == "run-close-1")
+                .unwrap()
+                .status,
+            RunStatus::Completed
+        );
+
+        // Unknown requirement is a clean NotFound.
+        assert!(matches!(
+            store.close_run_and_archive_requirement_atomic("req-missing", None, 900),
+            Err(StoreError::NotFound { .. })
+        ));
+    }
 
     #[test]
     fn demo_seed_is_repeatable_and_populates_canonical_workflows_and_all_pending_gates() {

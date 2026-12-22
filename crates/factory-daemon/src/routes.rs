@@ -13,6 +13,7 @@ use factory_domain::*;
 use factory_engine::{FactoryEngine, StartRequirementInput};
 use factory_harness::HarnessAdapter;
 use factory_memory::{MemoryRepository, apply_memory_promotion};
+use factory_store::FactoryStore;
 use factory_store::PersonaDeleteOutcome;
 use factory_store::auth::{TokenScope, VerifiedToken};
 use serde::Deserialize;
@@ -68,6 +69,15 @@ pub fn api_router(state: Arc<AppState>) -> Router {
             "/api/requirements/{id}/comment-pr-link",
             post(post_comment_tracker_pr_link),
         )
+        .route(
+            "/api/requirements/{id}/archive",
+            post(post_archive_requirement),
+        )
+        .route(
+            "/api/runs/{run_id}/comments",
+            get(get_run_comments).post(post_run_comment),
+        )
+        .route("/api/runs/{run_id}/abort", post(post_abort_run))
         .route("/api/artifacts/{id}/content", get(get_artifact_content))
         .route("/api/memory/search", get(get_memory_search))
         .route(
@@ -736,7 +746,10 @@ async fn post_steer_stage(
             HarnessCommand::FollowUp { message: msg }
         }
         SteerMode::Abort => HarnessCommand::Abort {
-            reason: req.message.unwrap_or_else(|| "operator_abort".into()),
+            reason: req
+                .message
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or_else(|| "operator_abort".into()),
         },
     };
 
@@ -748,10 +761,48 @@ async fn post_steer_stage(
         return Ok(Json(CommandAck { ok: true, seq: 1 }));
     }
 
-    let handle = attempt
-        .mux_handle
-        .clone()
-        .ok_or_else(|| ApiError::BadRequest("stage attempt has no active mux handle".into()))?;
+    // Feedback fb-5d70e3ee: a human stage attempt NEVER has a live mux handle, so an `abort`
+    // here must close the Run instead of failing with "stage attempt has no active mux handle".
+    let Some(handle) = attempt.mux_handle.clone() else {
+        if matches!(command, HarnessCommand::Abort { .. }) {
+            let reason = match &command {
+                HarnessCommand::Abort { reason } => reason.clone(),
+                _ => "operator_abort".to_string(),
+            };
+            let run_lock = state.run_lock(&attempt.run_id)?;
+            let _run_guard = run_lock.lock().await;
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            {
+                let store = state
+                    .store
+                    .lock()
+                    .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+                let requirement_id = store
+                    .list_runs()?
+                    .into_iter()
+                    .find(|r| r.id == attempt.run_id)
+                    .map(|r| r.requirement_id)
+                    .ok_or_else(|| ApiError::NotFound(format!("run `{}`", attempt.run_id)))?;
+                store.close_run_and_archive_requirement_atomic(
+                    &requirement_id,
+                    Some(&attempt.run_id),
+                    now_ms,
+                )?;
+            }
+            state.broadcast(DaemonSseEvent::StateUpdated {
+                reason: "run_aborted".into(),
+                ts_ms: now_ms,
+            });
+            tracing::info!(
+                "aborted run `{}` from non-live attempt `{attempt_id}` ({reason})",
+                attempt.run_id
+            );
+            return Ok(Json(CommandAck { ok: true, seq: 1 }));
+        }
+        return Err(ApiError::BadRequest(
+            "stage attempt has no active mux handle".into(),
+        ));
+    };
 
     let seq = state
         .dispatch_inbox_command(&attempt_id, &handle, command)
@@ -2252,6 +2303,255 @@ async fn patch_requirement(
         ts_ms: chrono::Utc::now().timestamp_millis(),
     });
     Ok(Json(updated))
+}
+
+/// List the operator comments recorded for one Run (feedback `fb-37dc8f1d`).
+async fn get_run_comments(
+    State(state): State<Arc<AppState>>,
+    Path(run_id): Path<String>,
+) -> ApiResult<Json<ListRunCommentsResponse>> {
+    validate_safe_id(&run_id, "run_id")?;
+    let comments = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        if store.list_runs()?.iter().all(|r| r.id != run_id) {
+            return Err(ApiError::NotFound(format!("run `{run_id}`")));
+        }
+        store.list_run_comments(Some(&run_id))?
+    };
+    Ok(Json(ListRunCommentsResponse { comments }))
+}
+
+/// Add an operator comment to a Run; later harness stages receive every comment in their prompt.
+async fn post_run_comment(
+    State(state): State<Arc<AppState>>,
+    Path(run_id): Path<String>,
+    Json(req): Json<CreateRunCommentRequest>,
+) -> ApiResult<Json<RunComment>> {
+    validate_safe_id(&run_id, "run_id")?;
+    let body = req.body.trim();
+    if body.is_empty() {
+        return Err(ApiError::BadRequest(
+            "comment body must not be empty".into(),
+        ));
+    }
+    if body.chars().count() > FactoryStore::MAX_RUN_COMMENT_CHARS {
+        return Err(ApiError::BadRequest(format!(
+            "comment body exceeds {} characters",
+            FactoryStore::MAX_RUN_COMMENT_CHARS
+        )));
+    }
+    if let Some(ref attempt_id) = req.attempt_id
+        && !attempt_id.trim().is_empty()
+    {
+        validate_safe_id(attempt_id.trim(), "attempt_id")?;
+    }
+    if let Some(ref stage_id) = req.stage_id
+        && !stage_id.trim().is_empty()
+    {
+        validate_safe_id(stage_id.trim(), "stage_id")?;
+    }
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let (requirement_id, stage_id, attempt_id) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let run = store
+            .list_runs()?
+            .into_iter()
+            .find(|r| r.id == run_id)
+            .ok_or_else(|| ApiError::NotFound(format!("run `{run_id}`")))?;
+        let attempt: Option<StageAttempt> = match req.attempt_id.as_deref().map(str::trim) {
+            Some(attempt_id) if !attempt_id.is_empty() => Some(
+                store
+                    .list_stage_attempts(Some(&run_id))?
+                    .into_iter()
+                    .find(|a| a.id == attempt_id)
+                    .ok_or_else(|| {
+                        ApiError::NotFound(format!(
+                            "stage attempt `{attempt_id}` on run `{run_id}`"
+                        ))
+                    })?,
+            ),
+            _ => None,
+        };
+        let stage_id = req
+            .stage_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| attempt.as_ref().map(|a| a.stage_id.clone()))
+            .or_else(|| Some(run.current_stage.clone()));
+        let attempt_id = attempt.as_ref().map(|a| a.id.clone());
+        Ok::<_, ApiError>((run.requirement_id, stage_id, attempt_id))
+    }?;
+
+    let comment = RunComment {
+        id: format!("rc-{}", Uuid::new_v4().simple()),
+        run_id: run_id.clone(),
+        requirement_id,
+        stage_id,
+        attempt_id,
+        body: body.to_string(),
+        created_at_ms: now_ms,
+    };
+    {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store.insert_run_comment(&comment)?;
+    }
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "run_comment_created".into(),
+        ts_ms: now_ms,
+    });
+    Ok(Json(comment))
+}
+
+/// Archive a Requirement on ANY human step (including a stable final `completed` Run) and, when its
+/// Run is still live, cancel that Run (feedback `fb-6fa47fc4`).
+async fn post_archive_requirement(
+    State(state): State<Arc<AppState>>,
+    Path(requirement_id): Path<String>,
+    payload: Option<Json<CloseRunRequest>>,
+) -> ApiResult<Json<CloseRunResponse>> {
+    validate_safe_id(&requirement_id, "requirement_id")?;
+    let reason = payload
+        .and_then(|Json(p)| p.reason)
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty());
+    let req_lock = state.requirement_lock(&requirement_id)?;
+    let _req_guard = req_lock.lock().await;
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let outcome = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store.close_run_and_archive_requirement_atomic(&requirement_id, None, now_ms)?
+    };
+    if let (Some(run_id), Some(reason)) = (outcome.run_id.as_deref(), reason.as_deref())
+        && let Ok(store) = state.store.lock()
+    {
+        let _ = store.insert_run_comment(&RunComment {
+            id: format!("rc-{}", Uuid::new_v4().simple()),
+            run_id: run_id.to_string(),
+            requirement_id: requirement_id.clone(),
+            stage_id: None,
+            attempt_id: None,
+            body: format!("archived: {reason}"),
+            created_at_ms: now_ms,
+        });
+    }
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "requirement_archived".into(),
+        ts_ms: now_ms,
+    });
+    Ok(Json(CloseRunResponse {
+        ok: true,
+        run_id: outcome.run_id,
+        requirement_id,
+        requirement_status: RequirementStatus::Archived,
+        cancelled_gates: outcome.cancelled_gates,
+        aborted_attempts: outcome.aborted_attempts,
+        run_cancelled: outcome.run_cancelled,
+    }))
+}
+
+/// Abort a Run from ANY step — including a human gate where no live Pi/mux handle exists
+/// (feedback `fb-5d70e3ee`). Best-effort aborts a live harness pane, then atomically cancels the
+/// Run and archives its Requirement.
+async fn post_abort_run(
+    State(state): State<Arc<AppState>>,
+    Path(run_id): Path<String>,
+    payload: Option<Json<CloseRunRequest>>,
+) -> ApiResult<Json<CloseRunResponse>> {
+    validate_safe_id(&run_id, "run_id")?;
+    let reason = payload
+        .and_then(|Json(p)| p.reason)
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| "operator_abort".to_string());
+
+    let run_lock = state.run_lock(&run_id)?;
+    let _run_guard = run_lock.lock().await;
+
+    let (requirement_id, live_handle) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let run = store
+            .list_runs()?
+            .into_iter()
+            .find(|r| r.id == run_id)
+            .ok_or_else(|| ApiError::NotFound(format!("run `{run_id}`")))?;
+        let live = store
+            .list_stage_attempts(Some(&run_id))?
+            .into_iter()
+            .filter(|a| !is_attempt_completed_or_terminal(a))
+            .find_map(|a| a.mux_handle.map(|h| (a.id, h)));
+        (run.requirement_id, live)
+    };
+
+    // Best-effort: stop a live Pi pane so it never keeps spending tokens on an aborted Run.
+    if !state.demo_mode
+        && let Some((attempt_id, handle)) = live_handle
+    {
+        let _ = state
+            .dispatch_inbox_command(
+                &attempt_id,
+                &handle,
+                HarnessCommand::Abort {
+                    reason: reason.clone(),
+                },
+            )
+            .await;
+    }
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let outcome = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let outcome = store.close_run_and_archive_requirement_atomic(
+            &requirement_id,
+            Some(&run_id),
+            now_ms,
+        )?;
+        let _ = store.insert_run_comment(&RunComment {
+            id: format!("rc-{}", Uuid::new_v4().simple()),
+            run_id: run_id.clone(),
+            requirement_id: requirement_id.clone(),
+            stage_id: None,
+            attempt_id: None,
+            body: format!("aborted: {reason}"),
+            created_at_ms: now_ms,
+        });
+        outcome
+    };
+
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "run_aborted".into(),
+        ts_ms: now_ms,
+    });
+    Ok(Json(CloseRunResponse {
+        ok: true,
+        run_id: Some(run_id),
+        requirement_id,
+        requirement_status: RequirementStatus::Archived,
+        cancelled_gates: outcome.cancelled_gates,
+        aborted_attempts: outcome.aborted_attempts,
+        run_cancelled: outcome.run_cancelled,
+    }))
 }
 
 async fn post_start_queued_requirement(

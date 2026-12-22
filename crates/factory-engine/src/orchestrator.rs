@@ -1018,6 +1018,13 @@ impl FactoryEngine {
             stage_prompt.to_string()
         };
 
+        // Feedback fb-37dc8f1d: every operator comment written on ANY earlier human step of this
+        // Run is appended as `## Operator Comments` so later LLM stages pick up the human guidance.
+        let effective_stage_prompt = {
+            let comments = with_store(store, |s| Ok(s.list_run_comments(Some(&run.id))?))?;
+            append_operator_comments_to_prompt(effective_stage_prompt, &comments)
+        };
+
         let repo_scopes: Vec<ScopeRef> = active_workspace
             .repos
             .iter()
@@ -7662,6 +7669,24 @@ fn append_change_assignment_to_prompt(base_prompt: &str, change: &Change) -> Str
     out
 }
 
+fn append_operator_comments_to_prompt(base_prompt: String, comments: &[RunComment]) -> String {
+    if comments.is_empty() {
+        return base_prompt;
+    }
+    let mut out = base_prompt;
+    out.push_str(
+        "\n\n## Operator Comments\nHuman guidance recorded earlier in this Run (chronological). \
+         Treat it as authoritative context that overrides earlier assumptions:\n",
+    );
+    for comment in comments {
+        match comment.stage_id.as_deref() {
+            Some(stage) => out.push_str(&format!("\n- [stage `{stage}`] {}", comment.body)),
+            None => out.push_str(&format!("\n- {}", comment.body)),
+        }
+    }
+    out
+}
+
 fn resolve_replan_stage_v2(workflow: &WorkflowSpecV2) -> EngineResult<&WorkflowStageSpecV2> {
     let target_id = workflow
         .stages
@@ -7987,5 +8012,44 @@ fn slugify_short(input: &str) -> String {
         "req".to_string()
     } else {
         trimmed.chars().take(32).collect()
+    }
+}
+
+#[cfg(test)]
+mod operator_comment_prompt_tests {
+    use super::*;
+
+    fn comment(id: &str, stage_id: Option<&str>, body: &str, created_at_ms: i64) -> RunComment {
+        RunComment {
+            id: id.into(),
+            run_id: "run-1".into(),
+            requirement_id: "req-1".into(),
+            stage_id: stage_id.map(ToString::to_string),
+            attempt_id: None,
+            body: body.into(),
+            created_at_ms,
+        }
+    }
+
+    #[test]
+    fn operator_comments_are_appended_to_stage_prompts() {
+        // Zero comments: the prompt is untouched (no empty section noise).
+        let base = "Execute stage `implement`".to_string();
+        assert_eq!(append_operator_comments_to_prompt(base.clone(), &[]), base);
+
+        // Comments append one authoritative section, preserving chronology and stage context.
+        let appended = append_operator_comments_to_prompt(
+            base,
+            &[
+                comment("rc-1", Some("plan_signoff"), "Use Postgres", 10),
+                comment("rc-2", None, "Never touch vendored code", 20),
+            ],
+        );
+        assert!(appended.contains("## Operator Comments"));
+        assert!(appended.contains("- [stage `plan_signoff`] Use Postgres"));
+        assert!(appended.contains("- Never touch vendored code"));
+        let first = appended.find("Use Postgres").unwrap();
+        let second = appended.find("Never touch vendored code").unwrap();
+        assert!(first < second, "comments must stay in chronological order");
     }
 }

@@ -19,6 +19,7 @@ pub fn seed_demo(store: &FactoryStore) -> StoreResult<()> {
     seed_requirements_and_runs(store)?;
     seed_memory(store)?;
     seed_feedback(store)?;
+    seed_run_comments(store)?;
     tx.commit()?;
     Ok(())
 }
@@ -2030,4 +2031,17 @@ fn seed_feedback(store: &FactoryStore) -> StoreResult<()> {
         created_at_ms: BASE_TS + 49_000,
     })?;
     Ok(())
+}
+
+fn seed_run_comments(store: &FactoryStore) -> StoreResult<()> {
+    store.insert_run_comment(&RunComment {
+        id: "rc-demo-1".into(),
+        run_id: "run-atlas-checkout".into(),
+        requirement_id: "req-atlas-checkout".into(),
+        stage_id: Some("plan_signoff".into()),
+        attempt_id: None,
+        body: "Keep the Idempotency-Key header backward compatible — the SDK v1 client must not break."
+            .into(),
+        created_at_ms: BASE_TS + 51_000,
+    })
 }
