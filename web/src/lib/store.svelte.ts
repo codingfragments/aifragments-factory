@@ -278,7 +278,15 @@ export class FactoryMissionStore {
 			const validIds = new Set((snap.harness_profiles ?? []).map((h) => h.id));
 			const pruned: Record<string, HarnessCatalogSnapshot> = {};
 			for (const [k, v] of Object.entries(this.harnessCatalogs)) {
-				if (validIds.has(k)) pruned[k] = v;
+				if (validIds.has(k)) {
+					pruned[k] = v;
+				}
+			}
+			// Invalidate any in-flight catalog GET/refresh/copy for profiles that disappeared!
+			for (const [k, seq] of this.harnessCatalogSeq.entries()) {
+				if (!validIds.has(k)) {
+					this.harnessCatalogSeq.set(k, seq + 1);
+				}
 			}
 			this.harnessCatalogs = pruned;
 		} catch (err) {
@@ -1110,7 +1118,11 @@ export class FactoryMissionStore {
 		const signal = this.modeAbortController?.signal;
 		try {
 			const cat = await factoryApi.getHarnessModels(harnessId, DEFAULT_API_BASE, signal);
-			if (gen !== this.modeGeneration || this.harnessCatalogSeq.get(harnessId) !== reqSeq) {
+			if (
+				gen !== this.modeGeneration ||
+				this.harnessCatalogSeq.get(harnessId) !== reqSeq ||
+				!(this.snapshot.harness_profiles ?? []).some((h) => h.id === harnessId)
+			) {
 				return null;
 			}
 			this.harnessCatalogs = { ...this.harnessCatalogs, [harnessId]: cat };
@@ -1310,6 +1322,8 @@ export class FactoryMissionStore {
 			};
 		}
 		const gen = this.modeGeneration;
+		const reqSeq = (this.harnessCatalogSeq.get(harnessId) ?? 0) + 1;
+		this.harnessCatalogSeq.set(harnessId, reqSeq);
 		const signal = this.modeAbortController?.signal;
 		try {
 			const res = await factoryApi.refreshHarnessCatalog(
@@ -1318,7 +1332,13 @@ export class FactoryMissionStore {
 				DEFAULT_API_BASE,
 				signal
 			);
-			if (gen !== this.modeGeneration) return null;
+			if (
+				gen !== this.modeGeneration ||
+				this.harnessCatalogSeq.get(harnessId) !== reqSeq ||
+				!(this.snapshot.harness_profiles ?? []).some((h) => h.id === harnessId)
+			) {
+				return null;
+			}
 			this.harnessCatalogs = { ...this.harnessCatalogs, [harnessId]: res.catalog };
 			if (res.ok) {
 				this.showNotice(
@@ -1354,10 +1374,18 @@ export class FactoryMissionStore {
 			};
 		}
 		const gen = this.modeGeneration;
+		const reqSeq = (this.harnessCatalogSeq.get(harnessId) ?? 0) + 1;
+		this.harnessCatalogSeq.set(harnessId, reqSeq);
 		const signal = this.modeAbortController?.signal;
 		try {
 			const res = await factoryApi.copyHostCatalog(harnessId, DEFAULT_API_BASE, signal);
-			if (gen !== this.modeGeneration) return null;
+			if (
+				gen !== this.modeGeneration ||
+				this.harnessCatalogSeq.get(harnessId) !== reqSeq ||
+				!(this.snapshot.harness_profiles ?? []).some((h) => h.id === harnessId)
+			) {
+				return null;
+			}
 			this.harnessCatalogs = { ...this.harnessCatalogs, [harnessId]: res.catalog };
 			this.showNotice(
 				'success',

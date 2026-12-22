@@ -1278,6 +1278,11 @@ impl AppState {
             )
             .map_err(ApiError::Internal)?;
             for persona in disk_personas {
+                store
+                    .validate_persona_harness_references(&persona)
+                    .map_err(|e| {
+                        ApiError::Internal(format!("invalid persona `{}`: {e}", persona.id))
+                    })?;
                 store.upsert_persona(&persona)?;
             }
         } else {

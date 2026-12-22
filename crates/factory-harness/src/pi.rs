@@ -177,12 +177,30 @@ impl HarnessAdapter for PiHarnessAdapter {
         transport.ensure_dir(&gates_dir).await?;
         transport.ensure_dir(&artifacts_dir).await?;
 
-        // P0 #3: Reconcile stale generated files / symlinks from any prior preparation of this
-        // stage directory so a managed gateway-only profile can never inherit an old host `auth.json`!
-        for stale in ["auth.json", "models.json", "settings.json", "mcp.json"] {
-            let p = agent_dir.join(stale);
-            if std::fs::symlink_metadata(&p).is_ok() {
-                let _ = std::fs::remove_file(&p);
+        // P0 #3: Reconcile ALL previously prepared entries in `<stage>/pi-agent` through the
+        // worker transport (failing closed on error) so switching profiles never leaves behind
+        // stale host symlinks (`auth.json`, `plugin-oauth`, etc.) or generated settings/mcp files.
+        for existing_entry in transport.list_dir(&agent_dir).await? {
+            validate_safe_rel_path(&existing_entry)?;
+            let target = agent_dir.join(&existing_entry);
+            let rm_out = transport
+                .exec(
+                    &[
+                        "rm".into(),
+                        "-rf".into(),
+                        "--".into(),
+                        target.to_string_lossy().into_owned(),
+                    ],
+                    None,
+                    std::time::Duration::from_secs(10),
+                )
+                .await?;
+            if rm_out.exit_code != 0 {
+                return Err(HarnessError::InvalidResourcePath(format!(
+                    "failed to clean stale stage agent entry `{}`: {}",
+                    target.display(),
+                    rm_out.stderr.trim()
+                )));
             }
         }
 
@@ -830,8 +848,8 @@ mod tests {
         .unwrap();
         assert_eq!(stage_env_json["stage_env"]["FEATURE_FLAG"], "1");
 
-        // P0 #3 regression A: Re-preparing the same stage from `HostSymlink` -> `FactoryManaged`
-        // MUST clean up the stale `auth.json` symlink!
+        // P0 #3 regression A: Re-preparing the same stage across profiles MUST remove ALL stale
+        // entries — both host `auth.json` AND previously opted-in arbitrary symlinks (`plugin-oauth`)!
         let mut plain_cfg = cfg.clone();
         plain_cfg.harness_profile = None;
         let _ = adapter
@@ -839,10 +857,30 @@ mod tests {
             .await
             .unwrap();
         assert!(stage_agent.join("auth.json").exists());
+        assert!(
+            !stage_agent.join("plugin-oauth").exists(),
+            "stale opted-in plugin-oauth symlink MUST be removed when switching to a profile without it"
+        );
         let _ = adapter.prepare_env(&transport, &cfg, "").await.unwrap();
         assert!(
             !stage_agent.join("auth.json").exists(),
             "stale host auth.json MUST be removed when switching to FactoryManaged"
+        );
+        assert!(stage_agent.join("plugin-oauth/state.json").exists());
+        let mut no_links_cfg = cfg.clone();
+        no_links_cfg
+            .harness_profile
+            .as_mut()
+            .unwrap()
+            .host_symlinks
+            .clear();
+        let _ = adapter
+            .prepare_env(&transport, &no_links_cfg, "")
+            .await
+            .unwrap();
+        assert!(
+            !stage_agent.join("plugin-oauth").exists(),
+            "switching to a managed profile with no host_symlinks MUST remove prior plugin-oauth link"
         );
 
         // P0 #3 regression B: Managed dir aliasing host_agent_dir MUST be rejected!

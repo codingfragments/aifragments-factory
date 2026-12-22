@@ -3,6 +3,7 @@
 	import { page } from '$app/state';
 	import HarnessModelsPanel from '$lib/components/HarnessModelsPanel.svelte';
 	import WorkflowStepsDag from '$lib/components/WorkflowStepsDag.svelte';
+	import { effectivePersonaModels } from '$lib/harnesses';
 	import type {
 		MemoryAwarenessEvent,
 		MemoryDoc,
@@ -588,6 +589,9 @@
 			{#each missionStore.snapshot.personas as p (p.id)}
 				{@const builtin = isBuiltinPersonaId(p.id)}
 				{@const deleting = deletingPersonaIds.has(p.id)}
+				{@const targetHid = p.default_harness_id || 'pi-plain'}
+				{@const effModels = effectivePersonaModels(p, targetHid)}
+				{@const hasHarnessOverride = Boolean(p.harness_model_overrides?.[targetHid]?.length)}
 				<div class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-4 space-y-3 text-xs flex flex-col justify-between">
 					<div class="space-y-2.5">
 						<div class="flex items-start justify-between gap-2">
@@ -632,10 +636,14 @@
 
 						<div class="space-y-1">
 							<div class="text-[11px] text-ctp-subtext0">
-								Ordered Model Failover Chain (threshold: {p.max_transient_errors_before_failover} transient errors):
+								Effective Model Chain for <span class="font-mono text-ctp-lavender">{targetHid}</span>
+								{#if hasHarnessOverride}
+									<span class="ml-1 rounded bg-ctp-mauve/15 px-1 py-0.2 text-[9px] text-ctp-mauve">override</span>
+								{/if}
+								(threshold: {p.max_transient_errors_before_failover} transient errors):
 							</div>
 							<div class="flex flex-wrap gap-1.5">
-								{#each p.models as m, i}
+								{#each effModels as m, i}
 									<span
 										class="rounded border px-2 py-0.5 font-mono text-[11px] {i === 0
 											? 'border-ctp-lavender/50 bg-ctp-lavender/15 text-ctp-lavender'
@@ -1860,6 +1868,28 @@
 					</select>
 				</label>
 			</div>
+
+			{#if personaDraft.harness_model_overrides?.[personaDraft.default_harness_id || 'pi-plain']?.length}
+				{@const ovHid = personaDraft.default_harness_id || 'pi-plain'}
+				<div class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-ctp-yellow/50 bg-ctp-yellow/10 px-3 py-2 text-[11px] text-ctp-yellow">
+					<span>
+						Active per-harness model override for <code class="font-mono">{ovHid}</code> takes
+						precedence over the base chain below. Edit it in <strong>Harnesses &amp; Models</strong>
+						or clear it to use the base chain.
+					</span>
+					<button
+						type="button"
+						onclick={() => {
+							const copy = { ...(personaDraft.harness_model_overrides ?? {}) };
+							delete copy[ovHid];
+							personaDraft.harness_model_overrides = copy;
+						}}
+						class="shrink-0 rounded border border-ctp-yellow/50 bg-ctp-base px-2 py-0.5 text-[10px] text-ctp-text cursor-pointer"
+					>
+						Clear override
+					</button>
+				</div>
+			{/if}
 
 			<label class="space-y-1 block">
 				<span class="text-[11px] text-ctp-subtext0">

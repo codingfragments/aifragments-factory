@@ -13170,6 +13170,79 @@ process.stdout.write(JSON.stringify({ changed: true, added: ["gw-alpha/vendor/mo
         assert_eq!(manual_env["models"][0]["id"], "vendor/model-x");
         assert_eq!(manual_env["stage_env"]["GW_MODE"], "strict");
 
+        // P0 #1 regression B: manual launch rejected due to incompatible Node `provided_harnesses`
+        // MUST NOT leak an admission slot or orphan Requirement!
+        {
+            let store = state_manual.store.lock().unwrap();
+            let mut local_n = store
+                .list_nodes()
+                .unwrap()
+                .into_iter()
+                .find(|n| n.id.as_str() == "local")
+                .unwrap();
+            local_n.max_concurrent_stages = Some(1);
+            local_n.provided_harnesses = vec!["pi-plain".into()];
+            store.upsert_node(&local_n).unwrap();
+            // Clear prior attempt so active count baseline is 0
+            let _ = store.cleanup_manual_launch_atomic(
+                &store
+                    .list_runs()
+                    .unwrap()
+                    .into_iter()
+                    .find(|r| r.id == launched_manual.run_id)
+                    .unwrap()
+                    .requirement_id,
+                &launched_manual.run_id,
+                &launched_manual.attempt_id,
+                StageAttemptStatus::Aborted,
+                RunStatus::Cancelled,
+                RequirementStatus::Archived,
+                chrono::Utc::now().timestamp_millis(),
+            );
+        }
+        let reqs_before_reject = state_manual
+            .store
+            .lock()
+            .unwrap()
+            .list_requirements()
+            .unwrap()
+            .len();
+        let r_manual_reject = app_manual
+            .clone()
+            .oneshot(
+                Request::post("/api/stages/launch")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "project_name": "manual-gw-reject",
+                            "repo_path": repo_manual.to_string_lossy(),
+                            "title": "Incompatible harness",
+                            "prompt": "should fail before admission",
+                            "persona_id": "staff-explorer"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_manual_reject.status(), StatusCode::BAD_REQUEST);
+        {
+            let store = state_manual.store.lock().unwrap();
+            assert_eq!(
+                store
+                    .count_active_harness_attempts_on_node("local", None)
+                    .unwrap(),
+                0,
+                "rejected manual launch MUST NOT leak an admission slot"
+            );
+            assert_eq!(
+                store.list_requirements().unwrap().len(),
+                reqs_before_reject,
+                "rejected manual launch MUST NOT persist an orphan Requirement"
+            );
+        }
+
         // P1 #12 regression: deleting the SOLE advertised harness on a restricted Node MUST be
         // rejected with 409 Conflict instead of silently broadening the Node to unrestricted `[]`!
         let r_node_sole = app

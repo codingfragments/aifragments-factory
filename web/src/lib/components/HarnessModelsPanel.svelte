@@ -98,7 +98,7 @@
 	let hEnvPassthroughText = $state('');
 	let hEnabledModelsText = $state('');
 	let hRefreshCmdText = $state('');
-	let hRefreshArgsText = $state('');
+	let hRefreshDefaultArgs = $state<string[]>([]);
 	let hRefreshPresetsText = $state('');
 	let hRefreshTimeout = $state(45);
 	let harnessSaveError = $state<string | null>(null);
@@ -136,7 +136,7 @@
 		hEnvPassthroughText = p.env_passthrough.join('\n');
 		hEnabledModelsText = p.enabled_models.join('\n');
 		hRefreshCmdText = p.catalog_refresh ? p.catalog_refresh.command.join('\n') : '';
-		hRefreshArgsText = p.catalog_refresh ? p.catalog_refresh.default_args.join('\n') : '';
+		hRefreshDefaultArgs = p.catalog_refresh ? [...p.catalog_refresh.default_args] : [];
 		hRefreshPresetsText = p.catalog_refresh ? p.catalog_refresh.presets.join(', ') : '';
 		hRefreshTimeout = p.catalog_refresh?.timeout_secs ?? 45;
 	}
@@ -164,7 +164,7 @@
 			refreshCmd.length > 0
 				? {
 						command: refreshCmd,
-						default_args: splitLines(hRefreshArgsText),
+						default_args: [...hRefreshDefaultArgs],
 						presets: hRefreshPresetsText
 							.split(',')
 							.map((s) => s.trim())
@@ -210,14 +210,14 @@
 	let refreshDialogEl: HTMLDialogElement | undefined = $state();
 	let refreshTarget = $state<HarnessProfile | null>(null);
 	let refreshPreset = $state('');
-	let refreshCustomArgs = $state('');
+	let refreshExtraArgs = $state<string[]>([]);
 	let refreshRunning = $state(false);
 	let refreshResult = $state<RefreshHarnessCatalogResponse | null>(null);
 
 	function openRefreshModal(profile: HarnessProfile) {
 		refreshTarget = profile;
 		refreshPreset = '';
-		refreshCustomArgs = '';
+		refreshExtraArgs = [];
 		refreshResult = null;
 		refreshDialogEl?.showModal();
 	}
@@ -228,11 +228,9 @@
 		try {
 			const extra: string[] = [];
 			if (refreshPreset.trim()) extra.push(refreshPreset.trim());
-			for (const tok of refreshCustomArgs.split(/\s+/).filter(Boolean)) {
-				extra.push(tok);
-			}
+			extra.push(...refreshExtraArgs);
 			// Backend treats non-empty `args` as an exact override of `default_args`, so include
-			// `default_args` (e.g. `--json`) when adding an interactive preset/extra arg.
+			// `default_args` (preserving exact whitespace/empty tokens) when adding interactive args.
 			const args =
 				extra.length > 0
 					? [...(refreshTarget.catalog_refresh?.default_args ?? []), ...extra]
@@ -1109,15 +1107,42 @@
 					class="w-full rounded border border-ctp-surface1 bg-ctp-base p-2 font-mono text-[11px]"
 				></textarea>
 			</label>
-			<label class="space-y-1 text-xs">
-				<span class="text-ctp-subtext1">Refresh Default Args (one exact token/line)</span>
-				<textarea
-					rows="2"
-					bind:value={hRefreshArgsText}
-					placeholder="--json"
-					class="w-full rounded border border-ctp-surface1 bg-ctp-base p-2 font-mono text-[11px]"
-				></textarea>
-			</label>
+			<div class="space-y-1 text-xs">
+				<div class="flex items-center justify-between">
+					<span class="text-ctp-subtext1">Refresh Default Args (exact tokens)</span>
+					<button
+						type="button"
+						onclick={() => (hRefreshDefaultArgs = [...hRefreshDefaultArgs, ''])}
+						class="rounded border border-ctp-surface1 bg-ctp-base px-1.5 py-0.5 text-[10px] text-ctp-lavender cursor-pointer"
+					>
+						+ Add Arg
+					</button>
+				</div>
+				{#if hRefreshDefaultArgs.length === 0}
+					<div class="text-[11px] text-ctp-overlay1 italic">No default args</div>
+				{:else}
+					<div class="space-y-1">
+						{#each hRefreshDefaultArgs as _, i (i)}
+							<div class="flex items-center gap-1">
+								<input
+									type="text"
+									bind:value={hRefreshDefaultArgs[i]}
+									placeholder="--json"
+									class="flex-1 rounded border border-ctp-surface1 bg-ctp-base px-2 py-1 font-mono text-[11px]"
+								/>
+								<button
+									type="button"
+									onclick={() =>
+										(hRefreshDefaultArgs = hRefreshDefaultArgs.filter((_, idx) => idx !== i))}
+									class="rounded border border-ctp-surface1 px-1.5 py-1 text-[10px] text-ctp-overlay1 hover:text-ctp-red cursor-pointer"
+								>
+									✕
+								</button>
+							</div>
+						{/each}
+					</div>
+				{/if}
+			</div>
 			<label class="space-y-1 text-xs">
 				<span class="text-ctp-subtext1">Refresh Presets (comma-separated)</span>
 				<input
@@ -1196,15 +1221,36 @@
 				</div>
 			{/if}
 
-			<label class="block space-y-1 text-xs">
-				<span class="text-ctp-subtext1">Extra Args (optional)</span>
-				<input
-					type="text"
-					bind:value={refreshCustomArgs}
-					placeholder="e.g. all"
-					class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-xs"
-				/>
-			</label>
+			<div class="space-y-1.5 text-xs">
+				<div class="flex items-center justify-between">
+					<span class="text-ctp-subtext1">Extra Exact Args (optional)</span>
+					<button
+						type="button"
+						onclick={() => (refreshExtraArgs = [...refreshExtraArgs, ''])}
+						class="rounded border border-ctp-surface1 bg-ctp-base px-2 py-0.5 text-[10px] text-ctp-lavender cursor-pointer"
+					>
+						+ Add Arg
+					</button>
+				</div>
+				{#each refreshExtraArgs as _, i (i)}
+					<div class="flex items-center gap-1.5">
+						<input
+							type="text"
+							bind:value={refreshExtraArgs[i]}
+							placeholder="e.g. all"
+							class="flex-1 rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1 font-mono text-xs"
+						/>
+						<button
+							type="button"
+							onclick={() =>
+								(refreshExtraArgs = refreshExtraArgs.filter((_, idx) => idx !== i))}
+							class="rounded border border-ctp-surface1 px-2 py-1 text-[11px] text-ctp-overlay1 hover:text-ctp-red cursor-pointer"
+						>
+							✕
+						</button>
+					</div>
+				{/each}
+			</div>
 
 			<div class="flex flex-wrap items-center gap-2">
 				<button

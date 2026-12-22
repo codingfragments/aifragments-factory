@@ -427,13 +427,13 @@ async fn post_launch_stage(
     )
     .map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
-    let persona = {
+    let (persona, effective_persona, resolved_harness_profile) = {
         let store = state
             .store
             .lock()
             .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
         let personas = store.list_personas()?;
-        if let Some(pid) = &req.persona_id {
+        let persona = if let Some(pid) = &req.persona_id {
             personas
                 .into_iter()
                 .find(|p| p.id == *pid)
@@ -448,7 +448,27 @@ async fn post_launch_stage(
                 .cloned()
                 .or_else(|| personas.into_iter().next())
                 .ok_or_else(|| ApiError::Internal("no default persona configured".into()))?
+        };
+        // P0 #1: Resolve target HarnessProfile BEFORE persisting launch intent or admitting a
+        // capacity slot so incompatible Node/Harness rejections never leak reservations or orphans!
+        let profiles = store.list_harness_profiles()?;
+        let local_node = store
+            .list_nodes()?
+            .into_iter()
+            .find(|n| n.id == *state.transport.node_id());
+        let mut resolved = factory_engine::orchestrator::resolve_target_harness_profile(
+            &persona,
+            local_node.as_ref(),
+            &profiles,
+        )?;
+        if resolved.agent_dir_mode == HarnessAgentDirMode::FactoryManaged {
+            let base_dir = harness_config_base_dir(&state);
+            let managed_dir = factory_harness::resolve_profile_agent_dir(&resolved, &base_dir);
+            resolved.managed_agent_dir = Some(managed_dir.to_string_lossy().into_owned());
         }
+        let mut eff = persona.clone();
+        eff.models = persona.effective_models_for_harness(&resolved.id).to_vec();
+        (persona, eff, resolved)
     };
 
     // P1-6 & P1-8: Persist durable launch intent BEFORE spawning Rex/Pi, preserving
@@ -584,33 +604,6 @@ async fn post_launch_stage(
             )));
         }
     }
-
-    // P0 #1: Resolve target HarnessProfile & effective per-harness model chain identically to
-    // the engine so manual launches never bypass managed-gateway isolation or Node constraints!
-    let (effective_persona, resolved_harness_profile) = {
-        let store = state
-            .store
-            .lock()
-            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-        let profiles = store.list_harness_profiles()?;
-        let local_node = store
-            .list_nodes()?
-            .into_iter()
-            .find(|n| n.id == *state.transport.node_id());
-        let mut resolved = factory_engine::orchestrator::resolve_target_harness_profile(
-            &persona,
-            local_node.as_ref(),
-            &profiles,
-        )?;
-        if resolved.agent_dir_mode == HarnessAgentDirMode::FactoryManaged {
-            let base_dir = harness_config_base_dir(&state);
-            let managed_dir = factory_harness::resolve_profile_agent_dir(&resolved, &base_dir);
-            resolved.managed_agent_dir = Some(managed_dir.to_string_lossy().into_owned());
-        }
-        let mut eff = persona.clone();
-        eff.models = persona.effective_models_for_harness(&resolved.id).to_vec();
-        (eff, resolved)
-    };
 
     // Resolve Pi trust from persisted project policy unless explicitly requested for a new project.
     let effective_trust = resolved_project.trust_project_pi;
@@ -4283,6 +4276,11 @@ async fn delete_harness(
             .lock()
             .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
         let previous = store.get_harness_profile(&harness_id)?;
+        let previous_nodes: Vec<Node> = store
+            .list_nodes()?
+            .into_iter()
+            .filter(|n| n.provided_harnesses.iter().any(|h| h == &harness_id))
+            .collect();
         match store.delete_harness_profile_if_unreferenced(&harness_id)? {
             HarnessProfileDeleteOutcome::Deleted => {}
             HarnessProfileDeleteOutcome::NotFound => {
@@ -4311,9 +4309,12 @@ async fn delete_harness(
         if let Some(dir) = cfg_dir
             && let Err(err) = crate::config_dir::remove_harness_profile_yaml(&dir, &harness_id)
         {
-            // Restore DB record so SQLite and disk never diverge or resurrect silently on restart!
+            // Restore BOTH the profile AND all affected multi-harness node bindings!
             if let Some(prev) = previous {
                 let _ = store.upsert_harness_profile(&prev);
+            }
+            for node in previous_nodes {
+                let _ = store.upsert_node(&node);
             }
             return Err(ApiError::Internal(format!(
                 "failed to remove harness YAML for `{harness_id}`: {err}"

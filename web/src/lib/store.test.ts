@@ -822,4 +822,154 @@ describe('Harness profiles & model catalog mode isolation (P0 #4 / P0 #5)', () =
 		expect((await store.deleteHarness('pi-gw-demo')).ok).toBe(true);
 		expect(store.snapshot.harness_profiles.some((h) => h.id === 'pi-gw-demo')).toBe(false);
 	});
+
+	it('P1 #5: stale in-flight catalog GET cannot overwrite a newer refresh or resurrect a deleted profile', async () => {
+		const liveSnap = createStaticDemoSnapshot();
+		liveSnap.demo_mode = false;
+		let currentSnap = JSON.parse(JSON.stringify(liveSnap));
+
+		let resolveSlowGet!: (resp: Response) => void;
+		let getCalls = 0;
+		const staleCat = {
+			harness_id: 'codex-cli',
+			agent_dir: '/old',
+			models_json_exists: true,
+			models_store_exists: false,
+			last_modified_ms: 1,
+			models: [
+				{
+					provider: 'old',
+					id: 'stale-model',
+					qualified_id: 'old/stale-model',
+					name: 'Stale',
+					source: 'custom',
+					reasoning: false,
+					context_window: 1000,
+					max_tokens: 1000,
+					cost_input_per_m: null,
+					cost_output_per_m: null,
+					base_url_host: null,
+					curated: true
+				}
+			],
+			warnings: []
+		};
+		const freshCat = {
+			...staleCat,
+			agent_dir: '/fresh',
+			models: [
+				{
+					...staleCat.models[0],
+					provider: 'fresh',
+					id: 'new-model',
+					qualified_id: 'fresh/new-model',
+					name: 'Fresh'
+				}
+			]
+		};
+
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((input: string) => {
+				if (input.endsWith('/api/state')) {
+					return Promise.resolve(
+						new Response(JSON.stringify(currentSnap), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				if (input.endsWith('/api/workflows')) {
+					return Promise.resolve(
+						new Response(JSON.stringify({ workflows: [] }), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				if (input.includes('/api/harnesses/codex-cli/models')) {
+					getCalls += 1;
+					if (getCalls >= 2) {
+						return new Promise<Response>((resolve) => {
+							resolveSlowGet = resolve;
+						});
+					}
+					return Promise.resolve(
+						new Response(JSON.stringify(staleCat), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				if (input.includes('/api/harnesses/codex-cli/refresh-catalog')) {
+					return Promise.resolve(
+						new Response(
+							JSON.stringify({
+								ok: true,
+								harness_id: 'codex-cli',
+								dry_run: false,
+								changed: true,
+								exit_code: 0,
+								added: ['fresh/new-model'],
+								removed: [],
+								notices: [],
+								stdout: '',
+								stderr: '',
+								catalog: freshCat
+							}),
+							{ status: 200, headers: { 'content-type': 'application/json' } }
+						)
+					);
+				}
+				if (input.includes('/api/harnesses/pi-plain/models')) {
+					return Promise.resolve(
+						new Response(JSON.stringify({ ...freshCat, harness_id: 'pi-plain', models: [] }), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				return Promise.resolve(new Response('not found', { status: 404 }));
+			})
+		);
+		vi.stubGlobal('EventSource', FakeEventSource);
+
+		const store = new FactoryMissionStore();
+		await store.connectLive();
+		await new Promise((r) => setTimeout(r, 15));
+
+		// Start a slow GET for codex-cli, then complete a newer refresh BEFORE the slow GET resolves!
+		const slowGetPromise = store.loadHarnessModels('codex-cli');
+		await store.refreshHarnessCatalog('codex-cli', { dry_run: false, args: [] });
+		expect(store.harnessCatalogs['codex-cli']?.models[0].qualified_id).toBe('fresh/new-model');
+
+		// Now the stale GET finishes — MUST NOT overwrite the newer refresh!
+		resolveSlowGet(
+			new Response(JSON.stringify(staleCat), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			})
+		);
+		await slowGetPromise;
+		expect(store.harnessCatalogs['codex-cli']?.models[0].qualified_id).toBe('fresh/new-model');
+
+		// Start another slow GET for codex-cli, then delete codex-cli in state & refreshState()!
+		const deletedGetPromise = store.loadHarnessModels('codex-cli');
+		currentSnap = {
+			...currentSnap,
+			harness_profiles: currentSnap.harness_profiles.filter(
+				(h: { id: string }) => h.id !== 'codex-cli'
+			)
+		};
+		await store.refreshState();
+		expect(store.harnessCatalogs['codex-cli']).toBeUndefined();
+		resolveSlowGet(
+			new Response(JSON.stringify(staleCat), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			})
+		);
+		await deletedGetPromise;
+		expect(store.harnessCatalogs['codex-cli']).toBeUndefined();
+	});
 });
