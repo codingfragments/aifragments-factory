@@ -916,6 +916,27 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
             format!("{bad_err:?}").contains("does-not-exist"),
             "expected loud startup error on missing default_harness_id, got: {bad_err:?}"
         );
+        // Restore valid manifest default, then test that editing `pi-future.yaml` on disk to
+        // non-Pi (`codex`) is rejected at startup and leaves the SQLite profile untouched!
+        config_dir::write_manifest_default_harness(&cfg_dir, "pi-gw").unwrap();
+        let mut disk_downgraded = sample_profile("pi-future", "Pi Future Disk Downgrade");
+        disk_downgraded.kind = HarnessKind::Codex;
+        disk_downgraded.binary = "codex".into();
+        config_dir::write_harness_profile_yaml(&cfg_dir, &disk_downgraded).unwrap();
+
+        let disk_err = state_reloaded.ensure_live_defaults().unwrap_err();
+        assert!(
+            format!("{disk_err:?}").contains("pi-future"),
+            "expected startup to reject non-Pi disk downgrade of active-run harness, got: {disk_err:?}"
+        );
+        let kept = state_reloaded
+            .store
+            .lock()
+            .unwrap()
+            .get_harness_profile("pi-future")
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.kind, HarnessKind::Pi);
     }
 
     let _ = std::fs::remove_dir_all(&tmp);

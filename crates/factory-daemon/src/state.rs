@@ -1569,6 +1569,14 @@ impl AppState {
             let profiles =
                 crate::config_dir::load_config_harnesses(&cfg_dir).map_err(ApiError::Internal)?;
             for profile in profiles {
+                store
+                    .check_harness_kind_change_allowed(&profile)
+                    .map_err(|e| {
+                        ApiError::Internal(format!(
+                            "cannot sync harness `{}` from disk into SQLite: {e}",
+                            profile.id
+                        ))
+                    })?;
                 store.upsert_harness_profile(&profile)?;
             }
             if let Ok(manifest) = crate::config_dir::load_manifest(&cfg_dir)
@@ -1653,6 +1661,14 @@ impl AppState {
                 .insert_harness_profile_if_absent(&builtin_pi_plain_profile())
                 .map_err(|e| format!("failed to seed built-in harness profile: {e}"))?;
             for profile in harnesses {
+                store
+                    .check_harness_kind_change_allowed(&profile)
+                    .map_err(|e| {
+                        format!(
+                            "cannot sync harness `{}` from disk into SQLite: {e}",
+                            profile.id
+                        )
+                    })?;
                 store.upsert_harness_profile(&profile).map_err(|e| {
                     format!("failed to sync harness `{}` into SQLite: {e}", profile.id)
                 })?;
