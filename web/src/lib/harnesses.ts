@@ -107,6 +107,15 @@ export function auditPersonaOnHarness(
 		profile,
 		persona
 	);
+	if (effectiveModels.length === 0) {
+		return {
+			harnessId: profile.id,
+			effectiveModels,
+			modelSource,
+			status: 'missing_model',
+			messages: [`No models configured for \`${persona.id}\` on \`${profile.id}\`.`]
+		};
+	}
 	if (!catalog) {
 		return {
 			harnessId: profile.id,

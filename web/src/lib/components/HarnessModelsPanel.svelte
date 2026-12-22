@@ -166,15 +166,21 @@
 	}
 
 	// ---- Toggle Inherited Capability Decline directly on selected Harness Profile ----
+	let updatingCapability = $state(false);
 	async function toggleDeclinedCapability(
 		field: 'declined_skills' | 'declined_extensions' | 'declined_mcp_servers',
 		value: string
 	) {
-		if (!selectedProfile) return;
-		const updated = deepClonePlain(selectedProfile);
-		const list = updated[field] ?? [];
-		updated[field] = list.includes(value) ? list.filter((x) => x !== value) : [...list, value];
-		await missionStore.updateHarness(updated.id, updated);
+		if (!selectedProfile || updatingCapability) return;
+		updatingCapability = true;
+		try {
+			const updated = deepClonePlain(selectedProfile);
+			const list = updated[field] ?? [];
+			updated[field] = list.includes(value) ? list.filter((x) => x !== value) : [...list, value];
+			await missionStore.updateHarness(updated.id, updated);
+		} finally {
+			updatingCapability = false;
+		}
 	}
 
 	// ---- Dialog B: Edit Model Chain on THIS Harness (for one Persona OR Default Fallback) ----
@@ -959,8 +965,9 @@
 												</span>
 												<button
 													type="button"
+													disabled={updatingCapability}
 													onclick={() => void toggleDeclinedCapability('declined_extensions', ext)}
-													class="shrink-0 rounded border px-2 py-0.5 text-[10px] cursor-pointer {declined
+													class="shrink-0 rounded border px-2 py-0.5 text-[10px] cursor-pointer disabled:opacity-50 {declined
 														? 'border-ctp-red/40 bg-ctp-red/10 text-ctp-red'
 														: 'border-ctp-green/40 bg-ctp-green/12 text-ctp-status-green'}"
 												>
@@ -981,8 +988,9 @@
 												</span>
 												<button
 													type="button"
+													disabled={updatingCapability}
 													onclick={() => void toggleDeclinedCapability('declined_skills', sk)}
-													class="shrink-0 rounded border px-2 py-0.5 text-[10px] cursor-pointer {declined
+													class="shrink-0 rounded border px-2 py-0.5 text-[10px] cursor-pointer disabled:opacity-50 {declined
 														? 'border-ctp-red/40 bg-ctp-red/10 text-ctp-red'
 														: 'border-ctp-green/40 bg-ctp-green/12 text-ctp-status-green'}"
 												>
@@ -1003,8 +1011,9 @@
 												</span>
 												<button
 													type="button"
+													disabled={updatingCapability}
 													onclick={() => void toggleDeclinedCapability('declined_mcp_servers', srv.name)}
-													class="shrink-0 rounded border px-2 py-0.5 text-[10px] cursor-pointer {declined
+													class="shrink-0 rounded border px-2 py-0.5 text-[10px] cursor-pointer disabled:opacity-50 {declined
 														? 'border-ctp-red/40 bg-ctp-red/10 text-ctp-red'
 														: 'border-ctp-green/40 bg-ctp-green/12 text-ctp-status-green'}"
 												>

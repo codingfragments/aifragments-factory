@@ -104,7 +104,9 @@ pub struct ResolvedPersona {
     pub name: String,
     pub role: String,
     pub system_instructions: String,
-    /// Ordered model chain: index 0 is the primary model; subsequent entries are failovers.
+    /// Ordered model chain (legacy fallback when a Harness Profile defines neither
+    /// `persona_models[id]` nor `default_models`). Optional in harness-centric Persona configs.
+    #[serde(default)]
     pub models: Vec<ModelSpec>,
     pub max_transient_errors_before_failover: u32,
     pub stage_budget_cap_usd: Option<f64>,

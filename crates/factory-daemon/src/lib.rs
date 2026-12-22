@@ -13157,6 +13157,67 @@ process.stdout.write(JSON.stringify({ changed: true, added: ["gw-alpha/vendor/mo
             .unwrap();
         assert_eq!(r_ht.status(), StatusCode::OK);
         assert!(tmp.join("harness-types/pi.yaml").is_file());
+
+        // P1 regression: harness-type `.yml` file update preserves `.yml` (no duplicate `.yaml`)!
+        let ht_yml = tmp.join("harness-types/pi.yml");
+        std::fs::rename(tmp.join("harness-types/pi.yaml"), &ht_yml).unwrap();
+        let r_ht_yml = app_manual
+            .clone()
+            .oneshot(
+                Request::put("/api/harness-types/pi")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "kind": "pi",
+                            "skills": ["/opt/shared-skills/search"],
+                            "extensions": ["/opt/shared-ext/baseline.ts"],
+                            "mcp_allowlist": { "servers": [] }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ht_yml.status(), StatusCode::OK);
+        assert!(ht_yml.is_file());
+        assert!(!tmp.join("harness-types/pi.yaml").exists());
+
+        // P1 regression: harness-centric Persona payload omitting `models` deserializes cleanly!
+        let r_omitted_models = app_manual
+            .clone()
+            .oneshot(
+                Request::post("/api/personas")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "id": "harness-owned-persona",
+                            "name": "Harness Owned Persona",
+                            "role": "Uses harness-owned model mappings only",
+                            "system_instructions": "Be concise.",
+                            "max_transient_errors_before_failover": 2,
+                            "stage_budget_cap_usd": null,
+                            "skills": [],
+                            "extensions": [],
+                            "mcp_allowlist": { "servers": [] },
+                            "default_harness_id": "pi-gw"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_omitted_models.status(), StatusCode::OK);
+        let _ = app_manual
+            .clone()
+            .oneshot(
+                Request::delete("/api/personas/harness-owned-persona")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         let repo_manual = tmp.join("manual-repo");
         std::fs::create_dir_all(&repo_manual).unwrap();
         let r_manual_launch = app_manual

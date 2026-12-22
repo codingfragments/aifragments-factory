@@ -479,6 +479,18 @@ async fn post_launch_stage(
         let type_cfg = store.get_harness_type(resolved.kind)?;
         let mut eff = persona.clone();
         eff.models = resolved.effective_models_for_persona(&persona).to_vec();
+        if resolved.kind != HarnessKind::Pi {
+            return Err(ApiError::BadRequest(format!(
+                "harness profile `{}` uses kind `{:?}` which is not yet executable by PiHarnessAdapter",
+                resolved.id, resolved.kind
+            )));
+        }
+        if eff.models.is_empty() {
+            return Err(ApiError::BadRequest(format!(
+                "persona `{}` has no models configured on harness `{}`",
+                persona.id, resolved.id
+            )));
+        }
         (persona, eff, resolved, type_cfg)
     };
 

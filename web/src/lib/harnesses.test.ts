@@ -85,6 +85,16 @@ describe('harnesses helpers & harness-owned persona model alignment', () => {
 			STATIC_DEMO_HARNESS_CATALOGS['pi-plain']
 		);
 		expect(missing.status).toBe('missing_model');
+
+		// P2 regression: empty effective model chain MUST be `missing_model`, never `aligned`!
+		const emptyHarness = { ...plain, default_models: [], persona_models: {} };
+		const emptyPersona = { ...explorer, models: [] };
+		const emptyAudit = auditPersonaOnHarness(
+			emptyHarness,
+			emptyPersona,
+			STATIC_DEMO_HARNESS_CATALOGS['pi-plain']
+		);
+		expect(emptyAudit.status).toBe('missing_model');
 	});
 
 	it('filters catalog models by search query, source, reasoning, and curated flag', () => {

@@ -1312,16 +1312,32 @@ impl FactoryEngine {
         };
 
         let (resolved_harness_profile, resolved_harness_type_cfg) = with_store(store, |s| {
+            // Run-to-Node Pinning Invariant: verify an explicitly pinned attempt matches the
+            // executing transport and that its pinned Node record exists before any worker work!
+            if let Some(ref pinned) = attempt.node_id
+                && pinned != self.transport.node_id()
+            {
+                return Err(EngineError::InvalidState(format!(
+                    "attempt `{}` is pinned to node `{}` but executing transport is `{}` (all stages in one Run stay on the same Node)",
+                    attempt.id,
+                    pinned.as_str(),
+                    self.transport.node_id().as_str()
+                )));
+            }
             let profiles = s.list_harness_profiles()?;
+            let all_nodes = s.list_nodes()?;
             let exec_node_id = attempt
                 .node_id
                 .as_ref()
                 .map(|n| n.as_str())
                 .unwrap_or(self.transport.node_id().as_str());
-            let node = s
-                .list_nodes()?
-                .into_iter()
-                .find(|n| n.id.as_str() == exec_node_id);
+            let node = all_nodes.into_iter().find(|n| n.id.as_str() == exec_node_id);
+            if attempt.node_id.is_some() && node.is_none() && !s.list_nodes()?.is_empty() {
+                return Err(EngineError::NotFound {
+                    entity: "node",
+                    id: exec_node_id.to_string(),
+                });
+            }
             let mut resolved = resolve_target_harness_for_stage(
                 stage_harness_override.as_deref(),
                 project.default_harness_id.as_deref(),

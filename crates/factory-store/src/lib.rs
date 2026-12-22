@@ -3122,6 +3122,25 @@ impl FactoryStore {
                     project.slug
                 )));
             }
+            // P1: Revalidate `project.default_harness_id` atomically inside the write transaction
+            // so concurrent harness deletion cannot leave a dangling reference!
+            if let Some(ref hid) = project.default_harness_id
+                && hid != DEFAULT_HARNESS_ID
+            {
+                let h_exists: Option<String> = tx
+                    .query_row(
+                        "SELECT id FROM harness_profiles WHERE id = ?1",
+                        params![hid],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if h_exists.is_none() {
+                    return Err(StoreError::NotFound {
+                        entity: "harness_profile",
+                        id: hid.clone(),
+                    });
+                }
+            }
             tx.execute(
                 "INSERT INTO projects (id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, default_harness_id, created_at_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",

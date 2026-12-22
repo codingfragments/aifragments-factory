@@ -345,14 +345,82 @@ pub fn load_config_harness_types(config_dir: &Path) -> Result<Vec<HarnessTypeCon
     Ok(out)
 }
 
-/// Atomically write `<config_dir>/harness-types/<kind>.yaml`.
+/// Locate the existing YAML file owning `kind` inside `<config_dir>/harness-types/` (preserving
+/// `.yml` or custom filenames), or return canonical `<config_dir>/harness-types/<kind>.yaml` ONLY
+/// if unoccupied. Rejects collisions when `<kind>.yaml` is already owned by a different kind.
+pub fn resolve_harness_type_file_path(
+    config_dir: &Path,
+    kind: factory_domain::HarnessKind,
+) -> Result<(PathBuf, bool), String> {
+    let dir = harness_types_dir(config_dir);
+    let canonical = dir.join(format!("{}.yaml", kind.slug()));
+    if !dir.exists() {
+        return Ok((canonical, false));
+    }
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let entries =
+        fs::read_dir(&dir).map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("failed to read entry in {}: {e}", dir.display()))?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_yaml = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"));
+        if is_yaml {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+
+    let mut matched: Option<PathBuf> = None;
+    let mut canonical_owner: Option<factory_domain::HarnessKind> = None;
+    for path in paths {
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let parsed: HarnessTypeConfig = serde_yaml::from_str(&raw)
+            .map_err(|e| format!("invalid harness-type YAML {}: {e}", path.display()))?;
+        if path == canonical {
+            canonical_owner = Some(parsed.kind);
+        }
+        if parsed.kind == kind {
+            if let Some(prev) = &matched {
+                return Err(format!(
+                    "duplicate harness-type `{}` found in both `{}` and `{}`",
+                    kind.slug(),
+                    prev.display(),
+                    path.display()
+                ));
+            }
+            matched = Some(path);
+        }
+    }
+    if let Some(existing) = matched {
+        return Ok((existing, true));
+    }
+    if let Some(other) = canonical_owner {
+        return Err(format!(
+            "cannot write `{}` for harness-type `{}`: file is already owned by `{}`",
+            canonical.display(),
+            kind.slug(),
+            other.slug()
+        ));
+    }
+    Ok((canonical, false))
+}
+
+/// Atomically write `<config_dir>/harness-types/<resolved_filename>` (preserving `.yml`/custom
+/// filenames and rejecting collisions with unrelated kinds).
 pub fn write_harness_type_yaml(
     config_dir: &Path,
     cfg: &HarnessTypeConfig,
 ) -> Result<PathBuf, String> {
     let dir = harness_types_dir(config_dir);
     fs::create_dir_all(&dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
-    let target = dir.join(format!("{}.yaml", cfg.kind.slug()));
+    let (target, _) = resolve_harness_type_file_path(config_dir, cfg.kind)?;
     let yaml = serde_yaml::to_string(cfg).map_err(|e| {
         format!(
             "failed to serialize harness-type `{}`: {e}",

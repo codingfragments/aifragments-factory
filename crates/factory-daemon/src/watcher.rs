@@ -508,6 +508,10 @@ pub async fn reconcile_queued_v2_harness_attempts(state: &AppState) -> Result<us
                         | factory_engine::EngineError::InvalidWorkflow { .. }
                         | factory_engine::EngineError::NotFound { .. }
                         | factory_engine::EngineError::BundleIntegrityConflict { .. }
+                        | factory_engine::EngineError::Harness(
+                            factory_harness::HarnessError::NoModelsConfigured(_)
+                                | factory_harness::HarnessError::UnsupportedHarnessKind { .. }
+                        )
                 ) {
                     let now_ms = chrono::Utc::now().timestamp_millis();
                     if let Ok(store) = state.store.lock() {
