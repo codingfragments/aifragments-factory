@@ -902,26 +902,7 @@ impl FactoryStore {
             });
         }
 
-        let active_runs: Vec<String> = {
-            let mut stmt = tx.prepare(
-                "SELECT DISTINCT r.id FROM runs r
-                 WHERE r.status NOT IN ('completed', 'failed', 'cancelled')
-                   AND (
-                     r.harness_id = ?1
-                     OR EXISTS (
-                       SELECT 1 FROM stage_attempts a
-                       WHERE a.run_id = r.id AND a.harness_id = ?1
-                     )
-                   )
-                 ORDER BY r.id ASC",
-            )?;
-            let mut rows = stmt.query(params![id])?;
-            let mut out = Vec::new();
-            while let Some(row) = rows.next()? {
-                out.push(row.get(0)?);
-            }
-            out
-        };
+        let active_runs = Self::active_run_ids_referencing_harness_on(&tx, id)?;
         if !active_runs.is_empty() {
             tx.commit()?;
             return Ok(HarnessProfileDeleteOutcome::ReferencedByActiveRuns {
@@ -1056,26 +1037,7 @@ impl FactoryStore {
                 ref_projects.join(", ")
             )));
         }
-        let active_runs: Vec<String> = {
-            let mut stmt = self.conn.prepare(
-                "SELECT DISTINCT r.id FROM runs r
-                 WHERE r.status NOT IN ('completed', 'failed', 'cancelled')
-                   AND (
-                     r.harness_id = ?1
-                     OR EXISTS (
-                       SELECT 1 FROM stage_attempts a
-                       WHERE a.run_id = r.id AND a.harness_id = ?1
-                     )
-                   )
-                 ORDER BY r.id ASC",
-            )?;
-            let mut rows = stmt.query(params![profile.id])?;
-            let mut out = Vec::new();
-            while let Some(row) = rows.next()? {
-                out.push(row.get(0)?);
-            }
-            out
-        };
+        let active_runs = Self::active_run_ids_referencing_harness_on(&self.conn, &profile.id)?;
         if !active_runs.is_empty() {
             return Err(StoreError::TransitionConflict(format!(
                 "cannot change harness `{}` to non-Pi kind `{:?}`: actively used by run(s): {}",
@@ -1085,6 +1047,54 @@ impl FactoryStore {
             )));
         }
         Ok(())
+    }
+
+    /// Return all non-terminal Run IDs referencing `harness_id` via:
+    /// 1. `runs.harness_id` (Run-level binding),
+    /// 2. any `stage_attempts.harness_id` belonging to the Run, OR
+    /// 3. any explicit outer or nested `stage.harness` override in the Run's pinned `workflow_yaml`
+    ///    (protecting future stages on runs currently parked at an earlier stage such as `enqueue`).
+    fn active_run_ids_referencing_harness_on(
+        conn: &Connection,
+        harness_id: &str,
+    ) -> StoreResult<Vec<String>> {
+        let mut stmt = conn.prepare(
+            "SELECT r.id, r.harness_id, r.workflow_yaml,
+                    EXISTS (
+                      SELECT 1 FROM stage_attempts a
+                      WHERE a.run_id = r.id AND a.harness_id = ?1
+                    ) AS has_attempt_ref
+             FROM runs r
+             WHERE r.status NOT IN ('completed', 'failed', 'cancelled')
+             ORDER BY r.id ASC",
+        )?;
+        let mut rows = stmt.query(params![harness_id])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let run_id: String = row.get(0)?;
+            let run_harness: String = row.get(1)?;
+            let wf_yaml: String = row.get(2)?;
+            let has_attempt_ref: i64 = row.get(3)?;
+            let mut referenced = run_harness == harness_id || has_attempt_ref != 0;
+            if !referenced && let Ok(spec) = serde_yaml::from_str::<WorkflowSpecV2>(&wf_yaml) {
+                'stages: for st in &spec.stages {
+                    if st.harness.as_deref().map(str::trim) == Some(harness_id) {
+                        referenced = true;
+                        break;
+                    }
+                    for inner in &st.stages {
+                        if inner.harness.as_deref().map(str::trim) == Some(harness_id) {
+                            referenced = true;
+                            break 'stages;
+                        }
+                    }
+                }
+            }
+            if referenced {
+                out.push(run_id);
+            }
+        }
+        Ok(out)
     }
 
     /// Revalidate inside an active write transaction that `harness_id` still exists and is

@@ -441,6 +441,71 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
         .unwrap();
     assert_eq!(r_del_stage_override.status(), StatusCode::CONFLICT);
 
+    // 8b. A Run parked at `enqueue` (bound to `pi-plain`, zero harness attempts yet) whose future
+    //     stage `fix` explicitly declares `harness: pi-future` MUST protect `pi-future` from BOTH
+    //     deletion (409) AND non-Pi kind downgrade (409)!
+    {
+        let store = state.store.lock().unwrap();
+        let future_prof = sample_profile("pi-future", "Pi Future Stage");
+        store.upsert_harness_profile(&future_prof).unwrap();
+        config_dir::write_harness_profile_yaml(&cfg_dir, &future_prof).unwrap();
+    }
+    let mut future_spec =
+        factory_engine::parse_and_validate_workflow_v2(factory_engine::FEATURE_SDLC_V2_YAML)
+            .unwrap();
+    assert_eq!(future_spec.stages[0].id, "enqueue");
+    assert_eq!(future_spec.stages[1].kind, StageKind::Harness);
+    future_spec.stages[1].harness = Some("pi-future".into());
+    let wf_future_stage = serde_yaml::to_string(&future_spec).unwrap();
+    let r_future_run = app
+        .clone()
+        .oneshot(
+            Request::post("/api/requirements/start")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&StartRequirementRequest {
+                        project_id: project_id.clone(),
+                        title: "Parked Enqueue Future Harness".into(),
+                        description: "Protects future stage harness before first attempt".into(),
+                        target_repo_ids: vec![repo_id.clone()],
+                        work_kind: Some(RequirementWorkKind::Bug),
+                        workflow_yaml: Some(wf_future_stage),
+                        harness_id: Some("pi-plain".into()),
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_future_run.status(), StatusCode::OK);
+
+    let r_del_future = app
+        .clone()
+        .oneshot(
+            Request::delete("/api/harnesses/pi-future")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_del_future.status(), StatusCode::CONFLICT);
+
+    let mut downgraded_future = sample_profile("pi-future", "Pi Future Downgraded");
+    downgraded_future.kind = HarnessKind::Codex;
+    downgraded_future.binary = "codex".into();
+    let r_downgrade_future = app
+        .clone()
+        .oneshot(
+            Request::put("/api/harnesses/pi-future")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&downgraded_future).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_downgrade_future.status(), StatusCode::CONFLICT);
+
     // 9. Non-Pi profile (Codex) is rejected for Global Default AND workflow start (zero leaked runs!).
     {
         let store = state.store.lock().unwrap();
@@ -490,10 +555,13 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
         "rejected non-Pi workflow start must persist zero runs"
     );
 
-    // 9b. Later-stage non-Pi override (e.g. enqueue -> fix with harness: codex-pty) is ALSO rejected
+    // 9b. Later-stage non-Pi override (e.g. enqueue -> discover with harness: codex-pty) is ALSO rejected
     //     at preflight BEFORE persisting any Run or creating worktrees!
-    let wf_late_codex = "id: late-codex-v2\nversion: 2\nworkflow_family: bugfix-fast\ndelivery:\n  branch_strategy: rebase_on_main\n  merge_mode: human_pr\n  on_plan_invalidated: escalate_human\n  max_plan_revisions: 1\n  conflict_policy:\n    mode: human_gate\n    max_attempts: 1\nstages:\n  - id: enqueue\n    kind: human\n    board_column: backlog\n    transitions:\n      start: fix\n  - id: fix\n    kind: harness\n    board_column: implement\n    persona: careful-implementer\n    harness: codex-pty\n    transitions:\n      pass: done\n  - id: done\n    kind: human\n    board_column: done\n    transitions: {}\n"
-        .to_string();
+    let mut late_codex_spec =
+        factory_engine::parse_and_validate_workflow_v2(factory_engine::FEATURE_SDLC_V2_YAML)
+            .unwrap();
+    late_codex_spec.stages[1].harness = Some("codex-pty".into());
+    let wf_late_codex = serde_yaml::to_string(&late_codex_spec).unwrap();
     let r_late_codex = app
         .clone()
         .oneshot(
@@ -742,7 +810,24 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
             err.contains("pinned to node"),
             "expected run-level node pinning error, got: {err}"
         );
-        // Recovery paths on mismatched `node-b` also skip `local`-pinned runs with 0 operations!
+        // Seed an actionable pending control intent on `started1.run_id` (`local`-pinned):
+        // mismatched `node-b` MUST return 0 and leave the pending intent completely untouched!
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .upsert_task_memory_entry(&TaskMemoryEntry {
+                    id: "tm-pending-pin-test".into(),
+                    run_id: started1.run_id.clone(),
+                    change_id: None,
+                    scope_kind: TaskMemoryScopeKind::Initiative,
+                    mem_key: "control/pending_action/abort".into(),
+                    content: r#"{"action":"abort"}"#.into(),
+                    content_sha256: "0".repeat(64),
+                    revision: 1,
+                    updated_at_ms: 1500,
+                })
+                .unwrap();
+        }
         assert_eq!(
             engine_b
                 .reconcile_pending_v2_control_actions_for_run(&state.store, &started1.run_id, 2000)
@@ -750,13 +835,25 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
                 .unwrap(),
             0
         );
-        assert_eq!(
-            engine_b
-                .reconcile_pending_restacks_for_run(&state.store, &started1.run_id, 2000)
-                .await
-                .unwrap(),
-            0
-        );
+        {
+            let store = state.store.lock().unwrap();
+            let remaining = store
+                .list_task_memory_entries(&started1.run_id, None)
+                .unwrap();
+            assert!(
+                remaining
+                    .iter()
+                    .any(|e| e.mem_key == "control/pending_action/abort"),
+                "mismatched node-b must NOT consume or mutate local-pinned run's pending action"
+            );
+            let run_still_active = store
+                .list_runs()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == started1.run_id)
+                .unwrap();
+            assert_ne!(run_still_active.status, RunStatus::Cancelled);
+        }
     }
 
     // 12. Restart reload: valid `config.yaml#default_harness_id` loads cleanly; missing profile fails loudly!
