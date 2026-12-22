@@ -2853,6 +2853,9 @@ impl FactoryStore {
              WHERE gate_type = 'human_stage_decision'
                AND status = 'resolved'
                AND consumed_at_ms IS NULL
+               AND EXISTS (SELECT 1 FROM runs r
+                           WHERE r.id = gates.run_id
+                             AND r.status NOT IN ('cancelled', 'failed'))
              ORDER BY resolved_at_ms ASC, id ASC",
         )?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;

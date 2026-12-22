@@ -138,7 +138,9 @@ Both the embedded Web UI and `factory` CLI talk strictly to the loopback HTTP + 
 | `POST /api/projects`, `POST /api/requirements/start` | Project/repo onboarding & Requirement pipeline launch |
 | `GET /api/runs/{run_id}/events`, `GET /api/artifacts/{id}/content` | Persisted `HarnessEvent[]` history & bounded artifact viewer |
 | `POST /api/stages/launch` | Quick single-stage interactive `pi` launch inside Rex |
-| `POST /api/stages/{attempt_id}/steer`, `/handback`, `/focus-rex` | Stage steering/abort, takeover handback & Rex client focus |
+| `POST /api/stages/{attempt_id}/steer`, `/handback`, `/focus-rex` | Stage steering/abort, takeover handback & Rex client focus (`abort` on a human step closes the Run) |
+| `GET/POST /api/runs/{run_id}/comments` | Operator comments, injected into every later stage prompt |
+| `POST /api/runs/{run_id}/abort`, `POST /api/requirements/{id}/archive` | Abort a Run from any step (incl. human gates) & archive a task on any human step or final |
 | `POST /api/gates/{gate_id}/resolve` | Replay-safe gate resolution for all 5 gate types |
 | `GET /api/memory/search?q=...` | Durable 5-dimension + in-repo FTS5 search |
 | `POST /api/memory/proposals/{id}/accept\|reject`, `POST /api/memory/awareness/{id}/acknowledge\|revert` | Tier-2 promotion decisions & Tier-3 Awareness Feed actions |

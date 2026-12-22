@@ -20,6 +20,7 @@ import type {
 	LaunchStageRequest,
 	MemoryDoc,
 	ResolvedPersona,
+	RunComment,
 	StartRequirementRequest,
 	SteerMode,
 	WorkflowSpecV2
@@ -31,6 +32,74 @@ export interface ToastNotice {
 	title: string;
 	detail?: string;
 	copyText?: string;
+}
+
+
+const LIVE_ATTEMPT_STATUSES = [
+	'queued',
+	'running',
+	'waiting_for_human',
+	'waiting_for_external',
+	'paused_for_takeover',
+	'needs_intervention'
+];
+
+/**
+ * Static Demo Mode mirror of `FactoryStore::close_run_and_archive_requirement_atomic`:
+ * cancels pending gates, aborts every non-terminal attempt, neutralizes pending external waits,
+ * cancels only non-terminal Runs and archives the Requirement.
+ */
+function closeRunInSnapshot(
+	snapshot: FactorySnapshot,
+	runId: string,
+	cancelRun: boolean,
+	closureReason?: { label: string; reason?: string }
+): void {
+	const run = snapshot.runs.find((r) => r.id === runId);
+	if (!run) return;
+	const wasArchived = snapshot.requirements.find((r) => r.id === run.requirement_id)?.status === 'archived';
+	for (const gate of snapshot.gates) {
+		if (gate.run_id === runId && gate.status === 'pending') gate.status = 'cancelled';
+	}
+	for (const att of snapshot.stage_attempts) {
+		if (att.run_id === runId && LIVE_ATTEMPT_STATUSES.includes(att.status)) {
+			att.status = 'aborted';
+			att.ended_at_ms = att.ended_at_ms ?? Date.now();
+		}
+	}
+	for (const wait of snapshot.external_waits) {
+		if (wait.run_id === runId && wait.status === 'pending') wait.status = 'cancelled';
+	}
+	for (const change of snapshot.changes) {
+		if (
+			change.run_id === runId &&
+			['queued', 'running', 'waiting_for_human', 'waiting_for_external', 'paused_for_takeover', 'needs_intervention'].includes(
+				change.status
+			)
+		) {
+			change.status = 'cancelled';
+		}
+	}
+	if (cancelRun && !['completed', 'failed', 'cancelled'].includes(run.status)) {
+		run.status = 'cancelled';
+	}
+	const requirement = snapshot.requirements.find((r) => r.id === run.requirement_id);
+	if (requirement) requirement.status = 'archived';
+	// Mirrors the live store: the operator's closure reason is persisted once (first closure).
+	if (!wasArchived && closureReason?.reason?.trim()) {
+		snapshot.run_comments = [
+			...snapshot.run_comments,
+			{
+				id: `rc-demo-close-${snapshot.run_comments.length + 1}`,
+				run_id: runId,
+				requirement_id: run.requirement_id,
+				stage_id: null,
+				attempt_id: null,
+				body: `${closureReason.label}: ${closureReason.reason.trim()}`,
+				created_at_ms: Date.now()
+			}
+		];
+	}
 }
 
 export class FactoryMissionStore {
@@ -322,10 +391,140 @@ export class FactoryMissionStore {
 		try {
 			const res = await factoryApi.steerStage(attemptId, mode, message, DEFAULT_API_BASE, signal);
 			if (gen !== this.modeGeneration) return;
-			this.showNotice('success', `Sent ${mode} (seq ${res.seq})`, message);
+			if (res.dispatch_failures.length > 0) {
+				this.showNotice('warn', `Sent ${mode} with unreachable panes`, res.dispatch_failures.join('; '));
+			} else {
+				this.showNotice('success', `Sent ${mode} (seq ${res.seq})`, message);
+			}
 		} catch (err) {
 			if (gen !== this.modeGeneration) return;
 			this.showNotice('error', `Failed to send ${mode}`, String(err));
+		}
+	}
+
+	async addRunComment(
+		runId: string,
+		body: string,
+		options: { stageId?: string | null; attemptId?: string | null } = {}
+	): Promise<RunComment | null> {
+		const trimmed = body.trim();
+		if (!trimmed) return null;
+		if (this.staticMode) {
+			const comment: RunComment = {
+				id: `rc-demo-${Date.now().toString(36)}`,
+				run_id: runId,
+				requirement_id:
+					this.snapshot.runs.find((r) => r.id === runId)?.requirement_id ?? '',
+				stage_id:
+					options.stageId ??
+					this.snapshot.stage_attempts.find((a) => a.id === options.attemptId)?.stage_id ??
+					null,
+				attempt_id: options.attemptId ?? null,
+				body: trimmed,
+				created_at_ms: Date.now()
+			};
+			this.snapshot.run_comments = [...this.snapshot.run_comments, comment];
+			this.showNotice('success', 'Comment added (Demo)', trimmed);
+			return comment;
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			const comment = await factoryApi.addRunComment(
+				runId,
+				{
+					body: trimmed,
+					stage_id: options.stageId ?? undefined,
+					attempt_id: options.attemptId ?? undefined
+				},
+				DEFAULT_API_BASE,
+				signal
+			);
+			if (gen !== this.modeGeneration) return null;
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return null;
+			this.showNotice(
+				'success',
+				'Comment saved for the agents',
+				'Later stages of this Run will read it.'
+			);
+			return comment;
+		} catch (err) {
+			if (gen !== this.modeGeneration) return null;
+			this.showNotice('error', 'Failed to add comment', String(err));
+			return null;
+		}
+	}
+
+	/** Abort a Run from ANY step (including a human gate with no live Pi pane). */
+	async abortRun(runId: string, reason?: string): Promise<boolean> {
+		if (this.staticMode) {
+			closeRunInSnapshot(this.snapshot, runId, true, { label: 'aborted', reason });
+			this.showNotice('success', 'Run aborted and task archived (Demo)', reason);
+			return true;
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			const res = await factoryApi.abortRun(runId, reason, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return false;
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return false;
+			const summary = `${res.cancelled_gates} gate(s) cancelled · ${res.aborted_attempts} attempt(s) aborted`;
+			if (res.dispatch_failures.length > 0) {
+				// The Run is closed durably, but at least one live agent could not be told to stop.
+				this.showNotice(
+					'warn',
+					'Run aborted, but some agents could not be stopped',
+					`${res.dispatch_failures.join('; ')} — ${summary}`
+				);
+			} else {
+				this.showNotice('success', 'Run aborted and task archived', summary);
+			}
+			return true;
+		} catch (err) {
+			if (gen !== this.modeGeneration) return false;
+			this.showNotice('error', 'Failed to abort run', String(err));
+			return false;
+		}
+	}
+
+	/** Archive a task on any human step or once it reached a stable final state. */
+	async archiveRequirement(requirementId: string, reason?: string): Promise<boolean> {
+		if (this.staticMode) {
+			const run = this.snapshot.runs.find((r) => r.requirement_id === requirementId);
+			if (run) closeRunInSnapshot(this.snapshot, run.id, true, { label: 'archived', reason });
+			const requirement = this.snapshot.requirements.find((r) => r.id === requirementId);
+			if (requirement) requirement.status = 'archived';
+			this.showNotice('success', 'Task archived (Demo)', reason);
+			return true;
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			const res = await factoryApi.archiveRequirement(
+				requirementId,
+				reason,
+				DEFAULT_API_BASE,
+				signal
+			);
+			if (gen !== this.modeGeneration) return false;
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return false;
+			if (res.dispatch_failures.length > 0) {
+				this.showNotice(
+					'warn',
+					'Task archived, but some agents could not be stopped',
+					res.dispatch_failures.join('; ')
+				);
+			} else {
+				this.showNotice('success', 'Task archived', reason);
+			}
+			return true;
+		} catch (err) {
+			if (gen !== this.modeGeneration) return false;
+			this.showNotice('error', 'Failed to archive task', String(err));
+			return false;
 		}
 	}
 

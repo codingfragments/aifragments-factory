@@ -23,7 +23,29 @@
 		resolveWorkflowSelection
 	} from '$lib/workflow-dag';
 
-	const swimlanes = $derived(buildProjectSwimlanes(missionStore.snapshot));
+	const swimlanes = $derived(buildProjectSwimlanes(boardSnapshot()));
+
+	// Feedback fb-6fa47fc4: archived tasks leave the board by default (and can be shown on demand).
+	let showArchived = $state(false);
+	const archivedRequirementIds = $derived(
+		new Set(
+			missionStore.snapshot.requirements
+				.filter((r) => r.status === 'archived')
+				.map((r) => r.id)
+		)
+	);
+	const archivedRunCount = $derived(
+		missionStore.snapshot.runs.filter((r) => archivedRequirementIds.has(r.requirement_id)).length
+	);
+
+	function boardSnapshot() {
+		const snapshot = missionStore.snapshot;
+		if (showArchived || archivedRequirementIds.size === 0) return snapshot;
+		return {
+			...snapshot,
+			runs: snapshot.runs.filter((r) => !archivedRequirementIds.has(r.requirement_id))
+		};
+	}
 
 	let launchOpen = $state(false);
 	let projectName = $state('aifragments-factory');
@@ -346,6 +368,14 @@
 		</div>
 
 		<div class="flex items-center gap-2">
+			{#if archivedRunCount > 0 || showArchived}
+				<label
+					class="flex items-center gap-1.5 rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-2 text-[11px] text-ctp-subtext1 cursor-pointer"
+				>
+					<input type="checkbox" bind:checked={showArchived} class="accent-ctp-lavender" />
+					Show archived ({archivedRunCount})
+				</label>
+			{/if}
 			<button
 				type="button"
 				onclick={() => (launchOpen = true)}

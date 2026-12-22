@@ -394,6 +394,28 @@ pub async fn reconcile_external_waits_and_restacks(state: &AppState) -> Result<u
             continue;
         };
         let _guard = run_lock.lock().await;
+        // Feedback fb-6fa47fc4 / fb-5d70e3ee: a closed Run must never resume automated work —
+        // re-check under the Run lock so a concurrent abort/archive always wins over recovery.
+        let run_is_closed = {
+            let store = state
+                .store
+                .lock()
+                .map_err(|_| "store mutex poisoned".to_string())?;
+            store
+                .list_runs()
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .find(|r| r.id == run_id)
+                .is_none_or(|r| {
+                    matches!(
+                        r.status,
+                        RunStatus::Cancelled | RunStatus::Failed | RunStatus::Completed
+                    )
+                })
+        };
+        if run_is_closed {
+            continue;
+        }
         let now_ms = chrono::Utc::now().timestamp_millis();
         if let Ok(n) = state
             .engine

@@ -604,3 +604,81 @@ describe('FactoryMissionStore mode isolation, SSE reconnect resync & static gate
 		expect(resolveDefaultApiBase(undefined, false, undefined)).toBe('http://127.0.0.1:4170');
 	});
 });
+
+describe('Operator comments, run abort & task archiving (fb-37dc8f1d / fb-6fa47fc4 / fb-5d70e3ee)', () => {
+	it('static demo: comments append to the snapshot and are scoped to their run', async () => {
+		const store = new FactoryMissionStore();
+		store.enableStaticDemoMode();
+		const before = store.snapshot.run_comments.length;
+
+		const saved = await store.addRunComment('run-atlas-checkout', '  use Postgres  ', {
+			stageId: 'plan_signoff'
+		});
+		expect(saved?.body).toBe('use Postgres');
+		expect(saved?.stage_id).toBe('plan_signoff');
+		expect(store.snapshot.run_comments.length).toBe(before + 1);
+		expect(store.snapshot.run_comments.filter((c) => c.run_id === 'run-atlas-checkout')).toHaveLength(
+			2
+		);
+
+		// Blank comments are ignored (never persisted).
+		expect(await store.addRunComment('run-atlas-checkout', '   ')).toBeNull();
+		expect(store.snapshot.run_comments.length).toBe(before + 1);
+	});
+
+	it('static demo: abortRun cancels the run, its gates and archives the task', async () => {
+		const store = new FactoryMissionStore();
+		store.enableStaticDemoMode();
+
+		expect(await store.abortRun('run-m2-herder', 'operator_abort')).toBe(true);
+
+		const run = store.snapshot.runs.find((r) => r.id === 'run-m2-herder')!;
+		expect(run.status).toBe('cancelled');
+		const requirement = store.snapshot.requirements.find((r) => r.id === run.requirement_id)!;
+		expect(requirement.status).toBe('archived');
+		expect(
+			store.snapshot.gates.filter((g) => g.run_id === 'run-m2-herder' && g.status === 'pending')
+		).toHaveLength(0);
+		expect(
+			store.snapshot.stage_attempts
+				.filter((a) => a.run_id === 'run-m2-herder')
+				.every(
+					(a) =>
+						![
+							'queued',
+							'running',
+							'waiting_for_human',
+							'waiting_for_external',
+							'paused_for_takeover',
+							'needs_intervention'
+						].includes(a.status)
+				)
+		).toBe(true);
+		// Mirrors the live store: the closure reason is recorded once (idempotent retries).
+		const reasonComments = () =>
+			store.snapshot.run_comments.filter(
+				(c) => c.run_id === 'run-m2-herder' && c.body === 'aborted: operator_abort'
+			).length;
+		expect(reasonComments()).toBe(1);
+		await store.abortRun('run-m2-herder', 'operator_abort');
+		expect(reasonComments()).toBe(1);
+	});
+
+	it('static demo: archiveRequirement archives the task and closes a non-terminal run', async () => {
+		const store = new FactoryMissionStore();
+		store.enableStaticDemoMode();
+
+		const runBefore = store.snapshot.runs.find((r) => r.requirement_id === 'req-atlas-checkout')!;
+		expect(['completed', 'failed', 'cancelled']).not.toContain(runBefore.status);
+
+		expect(await store.archiveRequirement('req-atlas-checkout', 'operator_archive')).toBe(true);
+		expect(
+			store.snapshot.requirements.find((r) => r.id === 'req-atlas-checkout')!.status
+		).toBe('archived');
+		// Live semantics: a non-terminal Run is cancelled, its gates and waits neutralized.
+		expect(store.snapshot.runs.find((r) => r.id === runBefore.id)!.status).toBe('cancelled');
+		expect(
+			store.snapshot.gates.filter((g) => g.run_id === runBefore.id && g.status === 'pending')
+		).toHaveLength(0);
+	});
+});

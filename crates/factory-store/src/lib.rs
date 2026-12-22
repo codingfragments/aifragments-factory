@@ -50,6 +50,22 @@ pub enum HarnessAdmissionOutcome {
     AlreadyNotQueued,
 }
 
+/// Result of atomically archiving a Requirement and (when still live) cancelling its Run
+/// (feedback `fb-6fa47fc4`: archive a task on any human step, including a stable final).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunClosureOutcome {
+    /// Run touched by this call (if the Requirement had one).
+    pub run_id: Option<String>,
+    /// Pending gates cancelled (plus resolved-but-unconsumed coordinator gates retired) by this call.
+    pub cancelled_gates: i64,
+    /// Non-terminal stage attempts aborted by this call.
+    pub aborted_attempts: i64,
+    /// True when the Run was transitioned to `cancelled` by this call.
+    pub run_cancelled: bool,
+    /// True when this call archived a not-yet-archived Requirement (idempotent retries are `false`).
+    pub first_closure: bool,
+}
+
 /// Result of attempting to delete a persona atomically.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PersonaDeleteOutcome {
@@ -109,6 +125,11 @@ const MIGRATIONS: &[MigrationSpec] = &[
     MigrationSpec {
         version: 9,
         sql: include_str!("../migrations/0009_requirement_work_kind.sql"),
+        requires_fk_rebuild: false,
+    },
+    MigrationSpec {
+        version: 10,
+        sql: include_str!("../migrations/0010_run_comments.sql"),
         requires_fk_rebuild: false,
     },
 ];
@@ -1245,11 +1266,15 @@ impl FactoryStore {
         let run_ni = encode_enum(&RunStatus::NeedsIntervention)?;
         let ch_ni = encode_enum(&ChangeStatus::NeedsIntervention)?;
         self.with_write_tx(|tx| {
+            // Durable closure guard: a Run closed while `spawn_block` was in flight keeps its
+            // aborted attempt truthfully instead of being overwritten with `NeedsIntervention`.
+            let run_closed = run_is_durably_closed(tx, run_id)?;
             tx.execute(
                 "UPDATE stage_attempts
                  SET status = ?1, ended_at_ms = COALESCE(ended_at_ms, ?2)
-                 WHERE id = ?3 AND run_id = ?4",
-                params![att_ni, now_ms, attempt_id, run_id],
+                 WHERE id = ?3 AND run_id = ?4
+                   AND NOT ?5",
+                params![att_ni, now_ms, attempt_id, run_id, run_closed],
             )?;
             // P1 #2: Preserve sibling `paused_for_takeover` and terminal Run states while marking
             // the owning Change `NeedsIntervention` so post-handback aggregation exposes it!
@@ -1295,6 +1320,16 @@ impl FactoryStore {
         let run_ni = encode_enum(&RunStatus::NeedsIntervention)?;
         let ch_ni = encode_enum(&ChangeStatus::NeedsIntervention)?;
         self.with_write_tx(|tx| {
+            // Durable closure guard: a closed (aborted/archived) Run records the process-exit
+            // evidence only — the lifecycle projection (attempt/Change/Run status) is preserved.
+            if run_is_durably_closed(tx, run_id)? {
+                tx.execute(
+                    "UPDATE stage_attempts SET process_exited_at_ms = ?1
+                     WHERE id = ?2 AND run_id = ?3",
+                    params![exited_at_ms, attempt_id, run_id],
+                )?;
+                return Ok(());
+            }
             let change_id: Option<String> = tx
                 .query_row(
                     "SELECT change_id FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
@@ -2259,7 +2294,12 @@ impl FactoryStore {
                 )?;
             }
 
-            if let Some(tr) = transition {
+            // Durable closure guard: once a Run is closed NO late/stale worker projection may
+            // mutate attempt/run/change lifecycle. Telemetry & artifact rows above are still
+            // persisted for the audit trail.
+            let run_closed = run_is_durably_closed(tx, run_id)?;
+
+            if let Some(tr) = transition.filter(|_| !run_closed) {
                 // P0 #2 & P1 #13: Scope current-attempt eligibility to `(run_id, change_id)` so
                 // concurrent Changes NEVER drop each other's completion outcomes while late events
                 // on stale/consumed attempts still cannot overwrite an already-advanced lifecycle!
@@ -2411,6 +2451,12 @@ impl FactoryStore {
         now_ms: i64,
     ) -> StoreResult<(GateRecord, bool)> {
         self.with_write_tx(|tx| {
+            // Durable closure guard: a closed Run never accepts a NEW gate request, so a late
+            // worker gate can not resurrect a human step after abort/archive.
+            if run_is_durably_closed(tx, &gate.run_id)? {
+                return Ok((gate.clone(), false));
+            }
+
             let existed: Option<String> = tx
                 .query_row(
                     "SELECT id FROM gates WHERE id = ?1",
@@ -2585,6 +2631,9 @@ impl FactoryStore {
         let mut stmt = self.conn.prepare(
             "SELECT run_id, id FROM gates
              WHERE gate_type = 'stage_approval' AND status = 'resolved' AND consumed_at_ms IS NULL
+               AND EXISTS (SELECT 1 FROM runs r
+                           WHERE r.id = gates.run_id
+                             AND r.status NOT IN ('cancelled', 'failed'))
              ORDER BY resolved_at_ms ASC, id ASC",
         )?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -4467,6 +4516,286 @@ impl FactoryStore {
         Ok(out)
     }
 
+    // ---- Run operator comments & Requirement closure (feedback fb-37dc8f1d / fb-6fa47fc4) ----
+
+    /// Maximum accepted operator-comment body length in characters.
+    pub const MAX_RUN_COMMENT_CHARS: usize = 8_192;
+
+    /// Persist one operator comment attached to a Run.
+    ///
+    /// The body is trimmed; empty bodies and bodies longer than
+    /// `MAX_RUN_COMMENT_CHARS` are rejected so a comment can never be silently truncated.
+    pub fn insert_run_comment(&self, comment: &RunComment) -> StoreResult<()> {
+        let body = validate_run_comment_body(&comment.body)?;
+        self.conn.execute(
+            "INSERT INTO run_comments (id, run_id, requirement_id, stage_id, attempt_id, body, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               body = excluded.body,
+               stage_id = excluded.stage_id,
+               attempt_id = excluded.attempt_id",
+            params![
+                comment.id,
+                comment.run_id,
+                comment.requirement_id,
+                comment.stage_id,
+                comment.attempt_id,
+                body,
+                comment.created_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Non-terminal attempts of a Run whose harness spawn was STARTED (or whose admission slot was
+    /// reserved) but which never persisted a mux handle. These may still hold a live process and
+    /// therefore must be reported as uncontactable during an abort fan-out.
+    pub fn list_started_spawn_attempt_ids(&self, run_id: &str) -> StoreResult<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            // Ambiguous spawn = spawn evidence with NO mux handle and NO confirmed process exit.
+            // `aborted` is included so repeated closure retries keep reporting a potentially live,
+            // uncontactable process instead of silently claiming a clean stop.
+            "SELECT id FROM stage_attempts
+             WHERE run_id = ?1
+               AND status IN ('queued', 'running', 'waiting_for_human',
+                 'waiting_for_external', 'paused_for_takeover', 'needs_intervention', 'aborted')
+               AND mux_handle_json IS NULL
+               AND process_exited_at_ms IS NULL
+               AND (spawn_started_at_ms IS NOT NULL OR admitted_at_ms IS NOT NULL)
+             ORDER BY started_at_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![run_id], |r| r.get::<_, String>(0))?;
+        collect_rows(rows)
+    }
+
+    /// True when the Run exists and is still allowed to advance automated work
+    /// (i.e. not `cancelled`, `failed`, `completed` or missing).
+    ///
+    /// Used by sensor polling, restack recovery and control-action reconciliation as a single
+    /// fail-closed gate so a closed (aborted/archived) Run never resumes automated work.
+    pub fn is_run_advanceable(&self, run_id: &str) -> StoreResult<bool> {
+        Ok(!run_is_durably_closed(&self.conn, run_id)?)
+    }
+
+    /// List operator comments in chronological order, optionally scoped to one Run.
+    pub fn list_run_comments(&self, run_id: Option<&str>) -> StoreResult<Vec<RunComment>> {
+        let mut out = Vec::new();
+        match run_id {
+            Some(id) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, run_id, requirement_id, stage_id, attempt_id, body, created_at_ms
+                     FROM run_comments WHERE run_id = ?1 ORDER BY created_at_ms ASC, id ASC",
+                )?;
+                let mut rows = stmt.query(params![id])?;
+                while let Some(row) = rows.next()? {
+                    out.push(Self::decode_run_comment(row)?);
+                }
+            }
+            None => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, run_id, requirement_id, stage_id, attempt_id, body, created_at_ms
+                     FROM run_comments ORDER BY created_at_ms ASC, id ASC",
+                )?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    out.push(Self::decode_run_comment(row)?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn decode_run_comment(row: &rusqlite::Row<'_>) -> StoreResult<RunComment> {
+        Ok(RunComment {
+            id: row.get(0)?,
+            run_id: row.get(1)?,
+            requirement_id: row.get(2)?,
+            stage_id: row.get(3)?,
+            attempt_id: row.get(4)?,
+            body: row.get(5)?,
+            created_at_ms: row.get(6)?,
+        })
+    }
+
+    /// Archive a Requirement and, when it still has a live Run, cancel that Run inside ONE
+    /// `BEGIN IMMEDIATE` transaction (feedback `fb-6fa47fc4` & `fb-5d70e3ee`):
+    ///
+    /// - Every pending gate of the Run becomes `cancelled` (never resurrecting a human step).
+    /// - Every resolved-but-unconsumed coordinator gate is retired (`consumed_at_ms`) so post-restart
+    ///   reconciliation can never resume an archived Run.
+    /// - EVERY non-terminal stage attempt becomes `aborted` (including `waiting_for_external` and
+    ///   `needs_intervention`) with `ended_at_ms` stamped.
+    /// - Pending `external_waits` and non-terminal `changes` are cancelled so no external sensor
+    ///   event or restack recovery can spawn a successor attempt.
+    /// - A non-terminal Run becomes `cancelled`; an already terminal Run (e.g. a stable final
+    ///   `completed` Run) keeps its terminal status so history stays truthful.
+    /// - The Requirement becomes `archived`.
+    ///
+    /// Idempotent: re-archiving an already archived Requirement reports zero mutations.
+    pub fn close_run_and_archive_requirement_atomic(
+        &self,
+        requirement_id: &str,
+        run_id: Option<&str>,
+        now_ms: i64,
+    ) -> StoreResult<RunClosureOutcome> {
+        self.close_run_and_archive_requirement_with_reason(requirement_id, run_id, None, now_ms)
+    }
+
+    /// Like `close_run_and_archive_requirement_atomic`, additionally persisting the operator's
+    /// closure `reason` (as a `RunComment`) INSIDE the same transaction — but only on the FIRST
+    /// closure so idempotent retries never duplicate it and a crash cannot lose it.
+    pub fn close_run_and_archive_requirement_with_reason(
+        &self,
+        requirement_id: &str,
+        run_id: Option<&str>,
+        reason: Option<(&str, &str)>,
+        now_ms: i64,
+    ) -> StoreResult<RunClosureOutcome> {
+        let req_status_s = encode_enum(&RequirementStatus::Archived)?;
+        self.with_write_tx(|tx| {
+            let previous_req_status_s: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM requirements WHERE id = ?1",
+                    params![requirement_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(previous_req_status_s) = previous_req_status_s else {
+                return Err(StoreError::NotFound {
+                    entity: "requirement",
+                    id: requirement_id.to_string(),
+                });
+            };
+            let previous_req_status: RequirementStatus =
+                decode_enum("requirements.status", &previous_req_status_s)?;
+
+            let target_run: Option<String> = match run_id {
+                Some(id) => {
+                    let owner: Option<String> = tx
+                        .query_row(
+                            "SELECT requirement_id FROM runs WHERE id = ?1",
+                            params![id],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    match owner {
+                        Some(req_of_run) if req_of_run == requirement_id => Some(id.to_string()),
+                        Some(_) => {
+                            return Err(StoreError::TransitionConflict(format!(
+                                "run `{id}` does not belong to requirement `{requirement_id}`"
+                            )));
+                        }
+                        None => {
+                            return Err(StoreError::NotFound {
+                                entity: "run",
+                                id: id.to_string(),
+                            });
+                        }
+                    }
+                }
+                None => tx
+                    .query_row(
+                        "SELECT id FROM runs WHERE requirement_id = ?1
+                         ORDER BY updated_at_ms DESC, created_at_ms DESC, id DESC LIMIT 1",
+                        params![requirement_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?,
+            };
+
+            let mut outcome = RunClosureOutcome {
+                run_id: target_run.clone(),
+                ..Default::default()
+            };
+            if let Some(ref run) = target_run {
+                let cancelled_gates = tx.execute(
+                    "UPDATE gates SET status = ?1, resolved_at_ms = ?2
+                     WHERE run_id = ?3 AND status = 'pending'",
+                    params![encode_enum(&GateStatus::Cancelled)?, now_ms, run],
+                )?;
+                outcome.cancelled_gates = cancelled_gates as i64;
+
+                // Retire durably-resolved coordinator gates that were never consumed (crash window)
+                // so `reconcile_unconsumed_*` can never resume an archived Run after a restart.
+                let retired_gates = tx.execute(
+                    "UPDATE gates SET consumed_at_ms = ?1
+                     WHERE run_id = ?2 AND status = 'resolved' AND consumed_at_ms IS NULL
+                       AND gate_type IN (?3, ?4)",
+                    params![
+                        now_ms,
+                        run,
+                        encode_enum(&GateType::StageApproval)?,
+                        encode_enum(&GateType::HumanStageDecision)?
+                    ],
+                )?;
+                outcome.cancelled_gates += retired_gates as i64;
+
+                // Abort EVERY non-terminal attempt (external waits & intervention included).
+                let aborted_attempts = tx.execute(
+                    "UPDATE stage_attempts SET status = ?1, ended_at_ms = COALESCE(ended_at_ms, ?2)
+                     WHERE run_id = ?3 AND status IN ('queued', 'running', 'waiting_for_human',
+                       'waiting_for_external', 'paused_for_takeover', 'needs_intervention')",
+                    params![encode_enum(&StageAttemptStatus::Aborted)?, now_ms, run],
+                )?;
+                outcome.aborted_attempts = aborted_attempts as i64;
+
+                // Neutralize asynchronous work: no pending sensor wait and no non-terminal Change
+                // may survive closure (otherwise a later PR event could spawn a successor).
+                tx.execute(
+                    "UPDATE external_waits SET status = ?1, resolved_at_ms = COALESCE(resolved_at_ms, ?2)
+                     WHERE run_id = ?3 AND status = ?4",
+                    params![
+                        encode_enum(&ExternalWaitStatus::Cancelled)?,
+                        now_ms,
+                        run,
+                        encode_enum(&ExternalWaitStatus::Pending)?
+                    ],
+                )?;
+                tx.execute(
+                    "UPDATE changes SET status = ?1, updated_at_ms = ?2
+                     WHERE run_id = ?3 AND status IN ('queued', 'running', 'waiting_for_human',
+                       'waiting_for_external', 'paused_for_takeover', 'needs_intervention')",
+                    params![encode_enum(&ChangeStatus::Cancelled)?, now_ms, run],
+                )?;
+
+                let cancelled_run = tx.execute(
+                    "UPDATE runs SET status = ?1, updated_at_ms = ?2
+                     WHERE id = ?3 AND status NOT IN ('completed', 'failed', 'cancelled')",
+                    params![encode_enum(&RunStatus::Cancelled)?, now_ms, run],
+                )?;
+                outcome.run_cancelled = cancelled_run == 1;
+            }
+
+            tx.execute(
+                "UPDATE requirements SET status = ?1 WHERE id = ?2",
+                params![req_status_s, requirement_id],
+            )?;
+            // True only for the first closure: the operator reason comment is persisted once,
+            // transactionally, so retries never duplicate it and a crash cannot lose it.
+            outcome.first_closure = previous_req_status != RequirementStatus::Archived;
+            if outcome.first_closure
+                && let Some((label, reason)) = reason
+                && let Some(ref run) = outcome.run_id
+            {
+                let body = format!("{label}: {}", reason.trim());
+                let body = validate_run_comment_body(&body)?;
+                tx.execute(
+                    "INSERT INTO run_comments (id, run_id, requirement_id, stage_id, attempt_id, body, created_at_ms)
+                     VALUES (?1, ?2, ?3, NULL, NULL, ?4, ?5)
+                     ON CONFLICT(id) DO NOTHING",
+                    params![
+                        format!("rc-{}", uuid::Uuid::new_v4().simple()),
+                        run,
+                        requirement_id,
+                        body,
+                        now_ms
+                    ],
+                )?;
+            }
+            Ok(outcome)
+        })
+    }
+
     pub fn export_feedback_markdown(&self) -> StoreResult<String> {
         let items = self.list_feedback()?;
         let mut md = String::from("# Local Feedback Backlog\n\n");
@@ -4519,9 +4848,62 @@ impl FactoryStore {
             memory_awareness_events: self.list_memory_awareness_events()?,
             plugins: self.list_plugins()?,
             feedback_items: self.list_feedback()?,
+            run_comments: self.list_run_comments(None)?,
         };
         tx.commit()?;
         Ok(snapshot)
+    }
+}
+
+/// Validate (and trim) an operator-comment body, rejecting empty/oversized input so a comment is
+/// never silently truncated or dropped.
+pub(crate) fn validate_run_comment_body(raw: &str) -> StoreResult<&str> {
+    let body = raw.trim();
+    if body.is_empty() {
+        return Err(StoreError::CorruptRecord(
+            "run comment body must not be empty".into(),
+        ));
+    }
+    if body.chars().count() > FactoryStore::MAX_RUN_COMMENT_CHARS {
+        return Err(StoreError::CorruptRecord(format!(
+            "run comment body exceeds {} characters",
+            FactoryStore::MAX_RUN_COMMENT_CHARS
+        )));
+    }
+    Ok(body)
+}
+
+/// Single durable-closure predicate shared by every lifecycle-mutating store path.
+///
+/// A Run is considered CLOSED (and therefore must never receive another lifecycle mutation —
+/// only telemetry, artifacts and process-exit evidence) when:
+/// - its status is `cancelled`, `failed` or `completed`, OR
+/// - its owning Requirement is `archived` (covers archiving a stable final Run), OR
+/// - the Run row is missing entirely (fail closed).
+pub(crate) fn run_is_durably_closed(conn: &Connection, run_id: &str) -> StoreResult<bool> {
+    let row: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT r.status, req.status FROM runs r
+             LEFT JOIN requirements req ON req.id = r.requirement_id
+             WHERE r.id = ?1",
+            params![run_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((run_status_s, req_status_s)) = row else {
+        return Ok(true);
+    };
+    let run_status: RunStatus = decode_enum("runs.status", &run_status_s)?;
+    if matches!(
+        run_status,
+        RunStatus::Cancelled | RunStatus::Failed | RunStatus::Completed
+    ) {
+        return Ok(true);
+    }
+    match req_status_s {
+        Some(s) => Ok(decode_enum::<RequirementStatus>("requirements.status", &s)?
+            == RequirementStatus::Archived),
+        None => Ok(false),
     }
 }
 
@@ -4808,6 +5190,422 @@ fn decode_enum<T: serde::de::DeserializeOwned>(field: &'static str, raw: &str) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_comments_roundtrip_validation_and_snapshot_publication() {
+        let store = FactoryStore::open_in_memory().unwrap();
+        demo::seed_demo(&store).unwrap();
+        let run_id = "run-atlas-checkout";
+        let requirement_id = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == run_id)
+            .unwrap()
+            .requirement_id;
+
+        let comment = RunComment {
+            id: "rc-1".into(),
+            run_id: run_id.into(),
+            requirement_id: requirement_id.clone(),
+            stage_id: Some("plan_signoff".into()),
+            attempt_id: None,
+            body: "  keep the public SDK backwards compatible  ".into(),
+            created_at_ms: 100,
+        };
+        store.insert_run_comment(&comment).unwrap();
+
+        let listed = store.list_run_comments(Some(run_id)).unwrap();
+        // One operator comment plus the seeded demo comment on the same Run.
+        assert_eq!(listed.len(), 2);
+        let mine = listed.iter().find(|c| c.id == "rc-1").unwrap();
+        assert_eq!(mine.body, "keep the public SDK backwards compatible");
+        assert_eq!(mine.stage_id.as_deref(), Some("plan_signoff"));
+
+        // Snapshot publishes comments so the Web Run view can render them.
+        let snapshot = store.load_snapshot(false).unwrap();
+        assert_eq!(snapshot.run_comments.len(), 2);
+        assert!(snapshot.run_comments.iter().any(|c| c.id == "rc-1"));
+
+        // Empty and oversized bodies are rejected instead of being silently truncated.
+        let mut empty = comment.clone();
+        empty.id = "rc-empty".into();
+        empty.body = "   ".into();
+        assert!(store.insert_run_comment(&empty).is_err());
+        let mut huge = comment.clone();
+        huge.id = "rc-huge".into();
+        huge.body = "x".repeat(FactoryStore::MAX_RUN_COMMENT_CHARS + 1);
+        assert!(store.insert_run_comment(&huge).is_err());
+        assert_eq!(store.list_run_comments(None).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn close_run_and_archive_requirement_is_atomic_and_idempotent() {
+        let store = FactoryStore::open_in_memory().unwrap();
+        demo::seed_demo(&store).unwrap();
+        let project_id = store.list_projects().unwrap()[0].id.clone();
+        let requirement = Requirement {
+            id: "req-close-1".into(),
+            project_id,
+            slug: "close-1".into(),
+            title: "Close me".into(),
+            description: "desc".into(),
+            target_repo_ids: vec![],
+            workflow_family: "feature-sdlc".into(),
+            status: RequirementStatus::Active,
+            external_ref: None,
+            work_kind: Default::default(),
+            priority: RequirementPriority::Normal,
+            labels: vec![],
+            preferred_workflow_id: None,
+            external_metadata_json: None,
+            created_at_ms: 1,
+        };
+        store.upsert_requirement(&requirement).unwrap();
+        let run = Run {
+            id: "run-close-1".into(),
+            requirement_id: requirement.id.clone(),
+            workflow_id: "feature-sdlc-v2".into(),
+            workflow_yaml: "id: wf\nversion: 2\nworkflow_family: test\nstages: []\n".into(),
+            status: RunStatus::WaitingForHuman,
+            current_stage: "plan_signoff".into(),
+            workspace: RequirementWorkspace::new(
+                "/tmp/ws-close-1".to_string(),
+                vec![RepoWorktree {
+                    repo_id: "repo-x".into(),
+                    slug: "repo-x".into(),
+                    path: "/tmp/ws-close-1/repo-x".into(),
+                    branch: "factory/close-1".into(),
+                    base_ref: "main".into(),
+                }],
+            )
+            .unwrap(),
+            workspace_materialized: true,
+            pr_set: vec![],
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        store.upsert_run(&run).unwrap();
+        let attempt = StageAttempt {
+            id: "att-close-1".into(),
+            run_id: run.id.clone(),
+            change_id: None,
+            stage_id: "plan_signoff".into(),
+            stage_kind: StageKind::Human,
+            board_column: SemanticBoardColumn::Plan,
+            stage_label: None,
+            attempt_no: 1,
+            parent_attempt_id: None,
+            transition_reason: None,
+            node_id: None,
+            persona_id: None,
+            mux_handle: None,
+            last_event_offset: 0,
+            status: StageAttemptStatus::WaitingForHuman,
+            verdict: None,
+            outcome_transition: None,
+            started_at_ms: 1,
+            ended_at_ms: None,
+        };
+        store.upsert_stage_attempt(&attempt).unwrap();
+        store
+            .register_gate_request(&GateRecord {
+                id: "gate-close-1".into(),
+                run_id: run.id.clone(),
+                attempt_id: attempt.id.clone(),
+                gate_type: GateType::HumanStageDecision,
+                status: GateStatus::Pending,
+                request: GatePayload::HumanStageDecision {
+                    stage_id: "plan_signoff".into(),
+                    stage_label: None,
+                    prompt: None,
+                    artifact_ids: vec![],
+                    transitions: vec!["approve".into()],
+                    allow_plan_edit: false,
+                    concurrency_review_required: false,
+                },
+                response: None,
+                created_at_ms: 1,
+                resolved_at_ms: None,
+            })
+            .unwrap();
+
+        // Additional non-terminal asynchronous work that closure must neutralize:
+        // a pending external wait, an active Change, and a durably-resolved-but-unconsumed gate.
+        let plan = Plan {
+            id: "plan-close-1".into(),
+            run_id: run.id.clone(),
+            version: 1,
+            implicit: true,
+            status: PlanStatus::Active,
+            summary: "close".into(),
+            plan_yaml: String::new(),
+            delivery_override_json: None,
+            created_at_ms: 1,
+            approved_at_ms: Some(1),
+        };
+        store.upsert_plan(&plan).unwrap();
+        store
+            .upsert_change(&Change {
+                id: "ch-close-1".into(),
+                run_id: run.id.clone(),
+                plan_id: plan.id.clone(),
+                slug: "close-change".into(),
+                title: "Close change".into(),
+                target_repos: vec!["repo-x".into()],
+                depends_on: vec![],
+                acceptance_criteria: vec![],
+                workspace: run.workspace.clone(),
+                branch_strategy: BranchStrategy::RebaseOnMain,
+                status: ChangeStatus::Running,
+                current_stage: Some("push_pr".into()),
+                review_cycle_count: 0,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                merged_at_ms: None,
+            })
+            .unwrap();
+        store
+            .upsert_external_wait(&ExternalWait {
+                id: "wait-close-1".into(),
+                run_id: run.id.clone(),
+                attempt_id: attempt.id.clone(),
+                plugin_id: "stub-pr".into(),
+                status: ExternalWaitStatus::Pending,
+                sensor_config_json: "{}".into(),
+                created_at_ms: 1,
+                resolved_at_ms: None,
+                consumed_at_ms: None,
+            })
+            .unwrap();
+        store
+            .resolve_gate("gate-close-1", &serde_json::json!({"approved": true}), 50)
+            .unwrap();
+        store
+            .register_gate_request(&GateRecord {
+                id: "gate-pending-1".into(),
+                run_id: run.id.clone(),
+                attempt_id: attempt.id.clone(),
+                gate_type: GateType::Ask,
+                status: GateStatus::Pending,
+                request: GatePayload::Ask {
+                    questions: vec![AskQuestion {
+                        id: "q1".into(),
+                        question: "Proceed?".into(),
+                        context: None,
+                        multi_select: false,
+                        options: vec![
+                            AskOption {
+                                label: "Yes".into(),
+                                description: None,
+                                recommended: true,
+                                tradeoffs: vec![],
+                            },
+                            AskOption {
+                                label: "No".into(),
+                                description: None,
+                                recommended: false,
+                                tradeoffs: vec![],
+                            },
+                        ],
+                    }],
+                },
+                response: None,
+                created_at_ms: 60,
+                resolved_at_ms: None,
+            })
+            .unwrap();
+
+        assert!(store.is_run_advanceable(&run.id).unwrap());
+        let outcome = store
+            .close_run_and_archive_requirement_atomic(&requirement.id, Some(&run.id), 500)
+            .unwrap();
+        assert_eq!(outcome.run_id.as_deref(), Some("run-close-1"));
+        assert_eq!(outcome.cancelled_gates, 2);
+        assert_eq!(outcome.aborted_attempts, 1);
+        assert!(outcome.run_cancelled);
+        assert!(outcome.first_closure);
+
+        let run_after = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == "run-close-1")
+            .unwrap();
+        assert_eq!(run_after.status, RunStatus::Cancelled);
+        let attempt_after = store
+            .list_stage_attempts(Some("run-close-1"))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == "att-close-1")
+            .unwrap();
+        assert_eq!(attempt_after.status, StageAttemptStatus::Aborted);
+        assert_eq!(attempt_after.ended_at_ms, Some(500));
+        let gates_after = store.list_gates(false).unwrap();
+        let retired = gates_after.iter().find(|g| g.id == "gate-close-1").unwrap();
+        assert_eq!(retired.status, GateStatus::Resolved);
+        assert!(
+            store
+                .is_human_stage_decision_consumed_with_response(
+                    "gate-close-1",
+                    &serde_json::json!({"approved": true})
+                )
+                .unwrap(),
+            "resolved-but-unconsumed coordinator gate must be retired on closure"
+        );
+        let cancelled = gates_after
+            .iter()
+            .find(|g| g.id == "gate-pending-1")
+            .unwrap();
+        assert_eq!(cancelled.status, GateStatus::Cancelled);
+        assert_eq!(
+            store
+                .get_requirement(&requirement.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            RequirementStatus::Archived
+        );
+
+        // Pending external wait / active Change neutralized; resolved-unconsumed gate retired.
+        assert_eq!(
+            store
+                .list_external_waits(Some("run-close-1"), false)
+                .unwrap()[0]
+                .status,
+            ExternalWaitStatus::Cancelled
+        );
+        assert_eq!(
+            store
+                .list_changes(Some("run-close-1"), None)
+                .unwrap()
+                .into_iter()
+                .find(|c| c.id == "ch-close-1")
+                .unwrap()
+                .status,
+            ChangeStatus::Cancelled
+        );
+        assert!(
+            store
+                .list_unconsumed_resolved_stage_approvals()
+                .unwrap()
+                .is_empty(),
+            "closure must retire durably-resolved-but-unconsumed coordinator gates"
+        );
+        assert!(!store.is_run_advanceable("run-close-1").unwrap());
+
+        // A late worker gate request and a stale lifecycle projection can no longer resurrect it.
+        let (late_gate, newly_inserted) = store
+            .register_gate_and_transition(
+                &GateRecord {
+                    id: "gate-late-worker".into(),
+                    run_id: run.id.clone(),
+                    attempt_id: attempt.id.clone(),
+                    gate_type: GateType::Ask,
+                    status: GateStatus::Pending,
+                    request: GatePayload::Ask { questions: vec![] },
+                    response: None,
+                    created_at_ms: 900,
+                    resolved_at_ms: None,
+                },
+                900,
+            )
+            .unwrap();
+        assert!(!newly_inserted);
+        assert_eq!(late_gate.status, GateStatus::Pending);
+        assert!(
+            store
+                .list_gates(false)
+                .unwrap()
+                .iter()
+                .all(|g| g.id != "gate-late-worker"),
+            "cancelled Run must reject late gate registration"
+        );
+
+        // A stale in-flight worker projection (computed BEFORE closure) must not rewrite lifecycle.
+        let stale_events = vec![HarnessEvent::TurnEnded {
+            turn_index: 1,
+            model: "anthropic/claude-sonnet-4-6".into(),
+            input_tokens: 1,
+            output_tokens: 1,
+            cache_read_tokens: 0,
+            cost_usd: Some(0.0),
+            ts_ms: 950,
+        }];
+        store
+            .ingest_stage_events_with_transition_and_artifacts(
+                "run-close-1",
+                "att-close-1",
+                0,
+                u64::try_from(serde_json::to_string(&stale_events).unwrap().len() + 1).unwrap(),
+                &stale_events,
+                Some(EventLifecycleTransition {
+                    attempt_status: StageAttemptStatus::Running,
+                    verdict: None,
+                    outcome_transition: None,
+                    ended_at_ms: None,
+                    run_status: RunStatus::Running,
+                    updated_at_ms: 950,
+                }),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .list_stage_attempts(Some("run-close-1"))
+                .unwrap()
+                .into_iter()
+                .find(|a| a.id == "att-close-1")
+                .unwrap()
+                .status,
+            StageAttemptStatus::Aborted,
+            "late worker lifecycle projection must never resurrect a closed Run"
+        );
+        assert_eq!(
+            store
+                .list_runs()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == "run-close-1")
+                .unwrap()
+                .status,
+            RunStatus::Cancelled
+        );
+
+        // Idempotent re-archive reports zero further mutations.
+        let again = store
+            .close_run_and_archive_requirement_atomic(&requirement.id, Some(&run.id), 600)
+            .unwrap();
+        assert_eq!(again.cancelled_gates, 0);
+        assert_eq!(again.aborted_attempts, 0);
+        assert!(!again.run_cancelled);
+        assert!(!again.first_closure);
+
+        // Archiving a COMPLETED run keeps its terminal status (stable final archive).
+        store
+            .update_run_status("run-close-1", RunStatus::Completed, None, 700)
+            .unwrap();
+        let completed = store
+            .close_run_and_archive_requirement_atomic(&requirement.id, None, 800)
+            .unwrap();
+        assert!(!completed.run_cancelled);
+        assert_eq!(
+            store
+                .list_runs()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == "run-close-1")
+                .unwrap()
+                .status,
+            RunStatus::Completed
+        );
+
+        // Unknown requirement is a clean NotFound.
+        assert!(matches!(
+            store.close_run_and_archive_requirement_atomic("req-missing", None, 900),
+            Err(StoreError::NotFound { .. })
+        ));
+    }
 
     #[test]
     fn demo_seed_is_repeatable_and_populates_canonical_workflows_and_all_pending_gates() {
@@ -5989,6 +6787,122 @@ mod tests {
             .unwrap();
         assert!(deduped3 && updated3);
         assert_eq!(live_merged.work_kind, RequirementWorkKind::Bug);
+    }
+
+    #[test]
+    fn ambiguous_spawn_is_reported_until_a_process_exit_is_confirmed() {
+        let store = FactoryStore::open_in_memory().unwrap();
+        demo::seed_demo(&store).unwrap();
+        let project_id = store.list_projects().unwrap()[0].id.clone();
+        let requirement = Requirement {
+            id: "req-ambig-1".into(),
+            project_id,
+            slug: "ambig-1".into(),
+            title: "Ambiguous spawn".into(),
+            description: "desc".into(),
+            target_repo_ids: vec![],
+            workflow_family: "feature-sdlc".into(),
+            status: RequirementStatus::Active,
+            external_ref: None,
+            work_kind: Default::default(),
+            priority: RequirementPriority::Normal,
+            labels: vec![],
+            preferred_workflow_id: None,
+            external_metadata_json: None,
+            created_at_ms: 1,
+        };
+        store.upsert_requirement(&requirement).unwrap();
+        let run = Run {
+            id: "run-ambig-1".into(),
+            requirement_id: requirement.id.clone(),
+            workflow_id: "feature-sdlc-v2".into(),
+            workflow_yaml: "id: wf\nversion: 2\nworkflow_family: test\nstages: []\n".into(),
+            status: RunStatus::Running,
+            current_stage: "implement".into(),
+            workspace: RequirementWorkspace::new(
+                "/tmp/ws-ambig-1".to_string(),
+                vec![RepoWorktree {
+                    repo_id: "repo-x".into(),
+                    slug: "repo-x".into(),
+                    path: "/tmp/ws-ambig-1/repo-x".into(),
+                    branch: "factory/ambig-1".into(),
+                    base_ref: "main".into(),
+                }],
+            )
+            .unwrap(),
+            workspace_materialized: true,
+            pr_set: vec![],
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        store.upsert_run(&run).unwrap();
+        store
+            .upsert_stage_attempt(&StageAttempt {
+                id: "att-ambig-1".into(),
+                run_id: run.id.clone(),
+                change_id: None,
+                stage_id: "implement".into(),
+                stage_kind: StageKind::Harness,
+                board_column: SemanticBoardColumn::Implement,
+                stage_label: None,
+                attempt_no: 1,
+                parent_attempt_id: None,
+                transition_reason: None,
+                node_id: Some(NodeId::local()),
+                persona_id: Some(
+                    store
+                        .list_personas()
+                        .unwrap()
+                        .into_iter()
+                        .next()
+                        .unwrap()
+                        .id,
+                ),
+                mux_handle: None,
+                last_event_offset: 0,
+                status: StageAttemptStatus::Running,
+                verdict: None,
+                outcome_transition: None,
+                started_at_ms: 1,
+                ended_at_ms: None,
+            })
+            .unwrap();
+        // Simulate an in-flight spawn: reservation + spawn marker persisted, handle never written.
+        store
+            .conn
+            .execute(
+                "UPDATE stage_attempts SET admitted_at_ms = 10, spawn_started_at_ms = 11
+                 WHERE id = 'att-ambig-1'",
+                [],
+            )
+            .unwrap();
+
+        assert_eq!(
+            store.list_started_spawn_attempt_ids("run-ambig-1").unwrap(),
+            vec!["att-ambig-1".to_string()]
+        );
+        store
+            .close_run_and_archive_requirement_atomic(&requirement.id, Some(&run.id), 20)
+            .unwrap();
+        // Still reported on RETRY: closure alone does not prove the process stopped.
+        assert_eq!(
+            store.list_started_spawn_attempt_ids("run-ambig-1").unwrap(),
+            vec!["att-ambig-1".to_string()]
+        );
+        // Once a process exit is confirmed (or a handle exists) it is no longer ambiguous.
+        store
+            .conn
+            .execute(
+                "UPDATE stage_attempts SET process_exited_at_ms = 30 WHERE id = 'att-ambig-1'",
+                [],
+            )
+            .unwrap();
+        assert!(
+            store
+                .list_started_spawn_attempt_ids("run-ambig-1")
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

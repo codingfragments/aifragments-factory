@@ -473,6 +473,29 @@ pub struct Requirement {
     pub created_at_ms: i64,
 }
 
+/// Operator-authored note attached to a Run (feedback `fb-37dc8f1d`).
+///
+/// Operators can add comments from any human gate (and from the Run detail view at any time).
+/// Every later harness stage for that Run receives all of its comments appended to the stage
+/// prompt as an `## Operator Comments` section, so human guidance written mid-Run is carried into
+/// subsequent LLM stages without editing the Requirement itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RunComment {
+    pub id: String,
+    pub run_id: String,
+    pub requirement_id: String,
+    /// Stage the operator was looking at when writing the comment (if any).
+    #[serde(default)]
+    pub stage_id: Option<String>,
+    /// Stage attempt the operator was looking at when writing the comment (if any).
+    #[serde(default)]
+    pub attempt_id: Option<String>,
+    pub body: String,
+    #[ts(type = "number")]
+    pub created_at_ms: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct RepoWorktree {
