@@ -209,21 +209,26 @@
 	// ---- Modal 2: Interactive Catalog Refresh ----
 	let refreshDialogEl: HTMLDialogElement | undefined = $state();
 	let refreshTarget = $state<HarnessProfile | null>(null);
+	let refreshDialogGen = $state(0);
 	let refreshPreset = $state('');
 	let refreshExtraArgs = $state<string[]>([]);
 	let refreshRunning = $state(false);
 	let refreshResult = $state<RefreshHarnessCatalogResponse | null>(null);
 
 	function openRefreshModal(profile: HarnessProfile) {
+		refreshDialogGen += 1;
 		refreshTarget = profile;
 		refreshPreset = '';
 		refreshExtraArgs = [];
+		refreshRunning = false;
 		refreshResult = null;
 		refreshDialogEl?.showModal();
 	}
 
 	async function runCatalogRefresh(dryRun: boolean) {
 		if (!refreshTarget) return;
+		const targetId = refreshTarget.id;
+		const myGen = refreshDialogGen;
 		refreshRunning = true;
 		try {
 			const extra: string[] = [];
@@ -235,22 +240,31 @@
 				extra.length > 0
 					? [...(refreshTarget.catalog_refresh?.default_args ?? []), ...extra]
 					: [];
-			refreshResult = await missionStore.refreshHarnessCatalog(refreshTarget.id, {
+			const res = await missionStore.refreshHarnessCatalog(targetId, {
 				dry_run: dryRun,
 				args
 			});
+			if (myGen === refreshDialogGen && refreshTarget?.id === targetId) {
+				refreshResult = res;
+			}
 		} finally {
-			refreshRunning = false;
+			if (myGen === refreshDialogGen && refreshTarget?.id === targetId) {
+				refreshRunning = false;
+			}
 		}
 	}
 
 	async function runCopyHostInRefreshModal() {
 		if (!refreshTarget) return;
+		const targetId = refreshTarget.id;
+		const myGen = refreshDialogGen;
 		refreshRunning = true;
 		try {
-			await missionStore.copyHostCatalog(refreshTarget.id);
+			await missionStore.copyHostCatalog(targetId);
 		} finally {
-			refreshRunning = false;
+			if (myGen === refreshDialogGen && refreshTarget?.id === targetId) {
+				refreshRunning = false;
+			}
 		}
 	}
 

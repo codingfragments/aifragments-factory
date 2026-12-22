@@ -172,6 +172,27 @@ impl HarnessAdapter for PiHarnessAdapter {
         let gates_dir = stage_dir.join("gates");
         let artifacts_dir = stage_dir.join("artifacts");
 
+        // P0: Verify `<stage>/pi-agent` is NOT a pre-existing symlink before creating/enumerating
+        // or deleting children — using the worker transport seam so symlinked targets are never touched!
+        let symlink_check = transport
+            .exec(
+                &[
+                    "test".into(),
+                    "!".into(),
+                    "-L".into(),
+                    agent_dir.to_string_lossy().into_owned(),
+                ],
+                None,
+                std::time::Duration::from_secs(5),
+            )
+            .await?;
+        if symlink_check.exit_code != 0 {
+            return Err(HarnessError::InvalidResourcePath(format!(
+                "refusing to prepare symlinked stage agent directory `{}`",
+                agent_dir.display()
+            )));
+        }
+
         transport.ensure_dir(&agent_dir).await?;
         transport.ensure_dir(&session_dir).await?;
         transport.ensure_dir(&gates_dir).await?;
@@ -897,6 +918,32 @@ mod tests {
                 .is_err(),
             "managed_agent_dir aliasing host agent dir MUST be rejected"
         );
+
+        // P0 regression C: A pre-existing symlinked `pi-agent` directory MUST be rejected
+        // BEFORE enumerating/deleting children so the symlink target's files stay untouched!
+        #[cfg(unix)]
+        {
+            let outside_dir = tmp.join("outside-target");
+            std::fs::create_dir_all(&outside_dir).unwrap();
+            let sentinel = outside_dir.join("sentinel.txt");
+            std::fs::write(&sentinel, "do-not-delete").unwrap();
+
+            let mut sym_cfg = cfg.clone();
+            let sym_stage = tmp.join("stage-symlinked");
+            std::fs::create_dir_all(&sym_stage).unwrap();
+            std::os::unix::fs::symlink(&outside_dir, sym_stage.join("pi-agent")).unwrap();
+            sym_cfg.stage_dir = sym_stage.to_string_lossy().into_owned();
+
+            assert!(
+                adapter.prepare_env(&transport, &sym_cfg, "").await.is_err(),
+                "pre-existing symlinked pi-agent dir MUST be rejected"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&sentinel).unwrap(),
+                "do-not-delete",
+                "sentinel file inside symlink target MUST remain untouched"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

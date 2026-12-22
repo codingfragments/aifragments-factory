@@ -4387,7 +4387,7 @@ async fn post_refresh_harness_catalog(
     let req = payload.map(|Json(p)| p).unwrap_or_default();
     for arg in &req.args {
         let lower = arg.trim().to_ascii_lowercase();
-        if arg.len() > 240
+        if arg.len() > 400
             || arg.chars().any(|c| c.is_control())
             || factory_domain::looks_like_secret_value(arg)
             || lower.starts_with("--api-key")

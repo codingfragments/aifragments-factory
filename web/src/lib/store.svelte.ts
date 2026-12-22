@@ -117,7 +117,8 @@ export class FactoryMissionStore {
 	harnessCatalogs = $state<Record<string, HarnessCatalogSnapshot>>(
 		deepClonePlain(STATIC_DEMO_HARNESS_CATALOGS)
 	);
-	private harnessCatalogSeq = new Map<string, number>();
+	private harnessCatalogReadSeq = new Map<string, number>();
+	private harnessCatalogMutationSeq = new Map<string, number>();
 	staticMode = $state<boolean>(false);
 	connected = $state<boolean>(false);
 	loading = $state<boolean>(false);
@@ -196,7 +197,8 @@ export class FactoryMissionStore {
 		this.workflowsError = null;
 		this.runEvents = deepClonePlain(STATIC_DEMO_EVENTS);
 		this.harnessCatalogs = deepClonePlain(STATIC_DEMO_HARNESS_CATALOGS);
-		this.harnessCatalogSeq.clear();
+		this.harnessCatalogReadSeq.clear();
+		this.harnessCatalogMutationSeq.clear();
 		this.artifactContents = {};
 		this.snapshotGeneration += 1;
 		this.showNotice(
@@ -216,7 +218,8 @@ export class FactoryMissionStore {
 		// never contaminate live backend state or mask the operator's real model catalog!
 		this.runEvents = {};
 		this.harnessCatalogs = {};
-		this.harnessCatalogSeq.clear();
+		this.harnessCatalogReadSeq.clear();
+		this.harnessCatalogMutationSeq.clear();
 		this.artifactContents = {};
 		this.workflows = [];
 		this.workflowsLoaded = false;
@@ -248,7 +251,8 @@ export class FactoryMissionStore {
 			this.workflowsError = null;
 			this.runEvents = deepClonePlain(STATIC_DEMO_EVENTS);
 			this.harnessCatalogs = deepClonePlain(STATIC_DEMO_HARNESS_CATALOGS);
-			this.harnessCatalogSeq.clear();
+			this.harnessCatalogReadSeq.clear();
+			this.harnessCatalogMutationSeq.clear();
 			this.lastError = String(err);
 			this.snapshotGeneration += 1;
 			this.showNotice(
@@ -283,9 +287,14 @@ export class FactoryMissionStore {
 				}
 			}
 			// Invalidate any in-flight catalog GET/refresh/copy for profiles that disappeared!
-			for (const [k, seq] of this.harnessCatalogSeq.entries()) {
+			for (const [k, seq] of this.harnessCatalogReadSeq.entries()) {
 				if (!validIds.has(k)) {
-					this.harnessCatalogSeq.set(k, seq + 1);
+					this.harnessCatalogReadSeq.set(k, seq + 1);
+				}
+			}
+			for (const [k, seq] of this.harnessCatalogMutationSeq.entries()) {
+				if (!validIds.has(k)) {
+					this.harnessCatalogMutationSeq.set(k, seq + 1);
 				}
 			}
 			this.harnessCatalogs = pruned;
@@ -1113,14 +1122,16 @@ export class FactoryMissionStore {
 			return empty;
 		}
 		const gen = this.modeGeneration;
-		const reqSeq = (this.harnessCatalogSeq.get(harnessId) ?? 0) + 1;
-		this.harnessCatalogSeq.set(harnessId, reqSeq);
+		const reqSeq = (this.harnessCatalogReadSeq.get(harnessId) ?? 0) + 1;
+		this.harnessCatalogReadSeq.set(harnessId, reqSeq);
+		const startMutSeq = this.harnessCatalogMutationSeq.get(harnessId) ?? 0;
 		const signal = this.modeAbortController?.signal;
 		try {
 			const cat = await factoryApi.getHarnessModels(harnessId, DEFAULT_API_BASE, signal);
 			if (
 				gen !== this.modeGeneration ||
-				this.harnessCatalogSeq.get(harnessId) !== reqSeq ||
+				this.harnessCatalogReadSeq.get(harnessId) !== reqSeq ||
+				(this.harnessCatalogMutationSeq.get(harnessId) ?? 0) !== startMutSeq ||
 				!(this.snapshot.harness_profiles ?? []).some((h) => h.id === harnessId)
 			) {
 				return null;
@@ -1128,7 +1139,11 @@ export class FactoryMissionStore {
 			this.harnessCatalogs = { ...this.harnessCatalogs, [harnessId]: cat };
 			return cat;
 		} catch (err) {
-			if (gen !== this.modeGeneration || this.harnessCatalogSeq.get(harnessId) !== reqSeq) {
+			if (
+				gen !== this.modeGeneration ||
+				this.harnessCatalogReadSeq.get(harnessId) !== reqSeq ||
+				(this.harnessCatalogMutationSeq.get(harnessId) ?? 0) !== startMutSeq
+			) {
 				return null;
 			}
 			this.showNotice('error', `Failed to load models for ${harnessId}`, String(err));
@@ -1322,8 +1337,8 @@ export class FactoryMissionStore {
 			};
 		}
 		const gen = this.modeGeneration;
-		const reqSeq = (this.harnessCatalogSeq.get(harnessId) ?? 0) + 1;
-		this.harnessCatalogSeq.set(harnessId, reqSeq);
+		const mutSeq = (this.harnessCatalogMutationSeq.get(harnessId) ?? 0) + 1;
+		this.harnessCatalogMutationSeq.set(harnessId, mutSeq);
 		const signal = this.modeAbortController?.signal;
 		try {
 			const res = await factoryApi.refreshHarnessCatalog(
@@ -1334,11 +1349,16 @@ export class FactoryMissionStore {
 			);
 			if (
 				gen !== this.modeGeneration ||
-				this.harnessCatalogSeq.get(harnessId) !== reqSeq ||
+				this.harnessCatalogMutationSeq.get(harnessId) !== mutSeq ||
 				!(this.snapshot.harness_profiles ?? []).some((h) => h.id === harnessId)
 			) {
 				return null;
 			}
+			// Supersede any concurrent GET that started while this refresh was in flight!
+			this.harnessCatalogReadSeq.set(
+				harnessId,
+				(this.harnessCatalogReadSeq.get(harnessId) ?? 0) + 1
+			);
 			this.harnessCatalogs = { ...this.harnessCatalogs, [harnessId]: res.catalog };
 			if (res.ok) {
 				this.showNotice(
@@ -1374,18 +1394,22 @@ export class FactoryMissionStore {
 			};
 		}
 		const gen = this.modeGeneration;
-		const reqSeq = (this.harnessCatalogSeq.get(harnessId) ?? 0) + 1;
-		this.harnessCatalogSeq.set(harnessId, reqSeq);
+		const mutSeq = (this.harnessCatalogMutationSeq.get(harnessId) ?? 0) + 1;
+		this.harnessCatalogMutationSeq.set(harnessId, mutSeq);
 		const signal = this.modeAbortController?.signal;
 		try {
 			const res = await factoryApi.copyHostCatalog(harnessId, DEFAULT_API_BASE, signal);
 			if (
 				gen !== this.modeGeneration ||
-				this.harnessCatalogSeq.get(harnessId) !== reqSeq ||
+				this.harnessCatalogMutationSeq.get(harnessId) !== mutSeq ||
 				!(this.snapshot.harness_profiles ?? []).some((h) => h.id === harnessId)
 			) {
 				return null;
 			}
+			this.harnessCatalogReadSeq.set(
+				harnessId,
+				(this.harnessCatalogReadSeq.get(harnessId) ?? 0) + 1
+			);
 			this.harnessCatalogs = { ...this.harnessCatalogs, [harnessId]: res.catalog };
 			this.showNotice(
 				'success',
