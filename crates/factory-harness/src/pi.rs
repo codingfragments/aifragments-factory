@@ -79,6 +79,8 @@ struct StageEnvJson<'a> {
     stage_budget_cap_usd: Option<f64>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     fallback_rates: &'a BTreeMap<String, FallbackRateSpec>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    stage_env: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -175,6 +177,15 @@ impl HarnessAdapter for PiHarnessAdapter {
         transport.ensure_dir(&gates_dir).await?;
         transport.ensure_dir(&artifacts_dir).await?;
 
+        // P0 #3: Reconcile stale generated files / symlinks from any prior preparation of this
+        // stage directory so a managed gateway-only profile can never inherit an old host `auth.json`!
+        for stale in ["auth.json", "models.json", "settings.json", "mcp.json"] {
+            let p = agent_dir.join(stale);
+            if std::fs::symlink_metadata(&p).is_ok() {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+
         match profile.agent_dir_mode {
             HarnessAgentDirMode::HostSymlink => {
                 // Symlink configured host files (default: auth.json & models.json; never copy OAuth tokens!).
@@ -200,12 +211,45 @@ impl HarnessAdapter for PiHarnessAdapter {
                 }
             }
             HarnessAgentDirMode::FactoryManaged => {
-                // Symlink managed models.json (and optional managed auth.json if operator placed one there).
+                // Symlink managed models.json (and optional managed auth.json ONLY if not aliasing host auth.json).
                 if let Some(ref managed_raw) = profile.managed_agent_dir {
                     let managed_dir = expand_tilde_path(managed_raw);
+                    if !managed_dir.is_absolute() {
+                        return Err(HarnessError::InvalidResourcePath(managed_raw.clone()));
+                    }
+                    let explicit_auth_opt_in =
+                        profile.host_symlinks.iter().any(|s| s == "auth.json");
+                    if let Some(host_dir) = &self.host_agent_dir
+                        && !explicit_auth_opt_in
+                        && let (Ok(c_managed), Ok(c_host)) = (
+                            std::fs::canonicalize(&managed_dir),
+                            std::fs::canonicalize(host_dir),
+                        )
+                        && c_managed == c_host
+                    {
+                        return Err(HarnessError::InvalidResourcePath(format!(
+                            "managed_agent_dir `{}` must not alias host agent dir `{}`",
+                            managed_dir.display(),
+                            host_dir.display()
+                        )));
+                    }
                     for file in ["models.json", "auth.json"] {
                         let managed_file = managed_dir.join(file);
                         if transport.path_exists(&managed_file).await? {
+                            if file == "auth.json"
+                                && !explicit_auth_opt_in
+                                && let Some(host_dir) = &self.host_agent_dir
+                                && let (Ok(c_file), Ok(c_host_auth)) = (
+                                    std::fs::canonicalize(&managed_file),
+                                    std::fs::canonicalize(host_dir.join("auth.json")),
+                                )
+                                && c_file == c_host_auth
+                            {
+                                return Err(HarnessError::InvalidResourcePath(format!(
+                                    "managed `{}` aliases host auth.json without explicit opt-in",
+                                    managed_file.display()
+                                )));
+                            }
                             transport
                                 .ensure_symlink(&managed_file, &agent_dir.join(file))
                                 .await?;
@@ -282,14 +326,28 @@ impl HarnessAdapter for PiHarnessAdapter {
             staged
         };
 
-        // Write non-secret stage.env.json for factory-bridge.ts (including fallback_rates).
+        // Write non-secret stage.env.json for factory-bridge.ts (including fallback_rates &
+        // non-secret profile stage_env applied inside the worker process without relaxing Rex --env).
         let effective_budget = cfg.budget_cap_usd.or(cfg.persona.stage_budget_cap_usd);
+        let mut expanded_stage_env = BTreeMap::new();
+        for (k, v) in &profile.stage_env {
+            if k.eq_ignore_ascii_case("FACTORY_STAGE_DIR") {
+                continue;
+            }
+            let expanded_val = if v.starts_with("~/") {
+                expand_tilde_path(v).to_string_lossy().into_owned()
+            } else {
+                v.clone()
+            };
+            expanded_stage_env.insert(k.clone(), expanded_val);
+        }
         let stage_env = StageEnvJson {
             stage_run_id: &cfg.stage_run_id,
             models: &cfg.persona.models,
             max_transient_errors_before_failover: cfg.persona.max_transient_errors_before_failover,
             stage_budget_cap_usd: effective_budget,
             fallback_rates: &self.fallback_rates,
+            stage_env: expanded_stage_env,
         };
         transport
             .write_file_atomic(
@@ -429,16 +487,10 @@ impl HarnessAdapter for PiHarnessAdapter {
             command.push("--no-approve".into());
         }
 
+        // Keep Rex `--env` strictly locked to `FACTORY_STAGE_DIR` only (AGENTS.md §1 + Rex allowlist);
+        // non-secret profile `stage_env` is delivered via `stage.env.json` and applied by factory-bridge.ts.
         let mut env = BTreeMap::new();
         env.insert("FACTORY_STAGE_DIR".into(), cfg.stage_dir.clone());
-        for (k, v) in &profile.stage_env {
-            let expanded_val = if v.starts_with("~/") {
-                expand_tilde_path(v).to_string_lossy().into_owned()
-            } else {
-                v.clone()
-            };
-            env.insert(k.clone(), expanded_val);
-        }
 
         Ok(SpawnSpec {
             session_label: session_label.to_string(),
@@ -768,7 +820,45 @@ mod tests {
             spec.command
                 .contains(&"/opt/ext/web-search/index.ts".to_string())
         );
-        assert_eq!(spec.env.get("FEATURE_FLAG").map(String::as_str), Some("1"));
+        // P0 #2 regression: Rex `--env` MUST remain strictly `FACTORY_STAGE_DIR` only, while
+        // `stage.env.json` delivers non-secret `stage_env` to `factory-bridge.ts`!
+        assert!(factory_mux::rex::validate_non_secret_env(&spec.env).is_ok());
+        assert_eq!(spec.env.len(), 1);
+        let stage_env_json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(Path::new(&cfg.stage_dir).join("stage.env.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stage_env_json["stage_env"]["FEATURE_FLAG"], "1");
+
+        // P0 #3 regression A: Re-preparing the same stage from `HostSymlink` -> `FactoryManaged`
+        // MUST clean up the stale `auth.json` symlink!
+        let mut plain_cfg = cfg.clone();
+        plain_cfg.harness_profile = None;
+        let _ = adapter
+            .prepare_env(&transport, &plain_cfg, "")
+            .await
+            .unwrap();
+        assert!(stage_agent.join("auth.json").exists());
+        let _ = adapter.prepare_env(&transport, &cfg, "").await.unwrap();
+        assert!(
+            !stage_agent.join("auth.json").exists(),
+            "stale host auth.json MUST be removed when switching to FactoryManaged"
+        );
+
+        // P0 #3 regression B: Managed dir aliasing host_agent_dir MUST be rejected!
+        let mut alias_cfg = cfg.clone();
+        alias_cfg
+            .harness_profile
+            .as_mut()
+            .unwrap()
+            .managed_agent_dir = Some(tmp.join("host-agent").to_string_lossy().into_owned());
+        assert!(
+            adapter
+                .prepare_env(&transport, &alias_cfg, "")
+                .await
+                .is_err(),
+            "managed_agent_dir aliasing host agent dir MUST be rejected"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

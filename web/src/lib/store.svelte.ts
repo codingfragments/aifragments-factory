@@ -1,5 +1,6 @@
 import { DEFAULT_API_BASE, factoryApi } from './api';
 import { formatFeedbackMarkdown } from './board';
+import { deepClonePlain } from './harnesses';
 import { isBuiltinPersonaId } from './hub';
 import {
 	createStaticDemoSnapshot,
@@ -114,8 +115,9 @@ export class FactoryMissionStore {
 	workflowsLoaded = $state<boolean>(false);
 	workflowsError = $state<string | null>(null);
 	harnessCatalogs = $state<Record<string, HarnessCatalogSnapshot>>(
-		structuredClone(STATIC_DEMO_HARNESS_CATALOGS)
+		deepClonePlain(STATIC_DEMO_HARNESS_CATALOGS)
 	);
+	private harnessCatalogSeq = new Map<string, number>();
 	staticMode = $state<boolean>(false);
 	connected = $state<boolean>(false);
 	loading = $state<boolean>(false);
@@ -192,7 +194,9 @@ export class FactoryMissionStore {
 		this.workflows = STATIC_DEMO_WORKFLOWS;
 		this.workflowsLoaded = true;
 		this.workflowsError = null;
-		this.runEvents = structuredClone(STATIC_DEMO_EVENTS);
+		this.runEvents = deepClonePlain(STATIC_DEMO_EVENTS);
+		this.harnessCatalogs = deepClonePlain(STATIC_DEMO_HARNESS_CATALOGS);
+		this.harnessCatalogSeq.clear();
 		this.artifactContents = {};
 		this.snapshotGeneration += 1;
 		this.showNotice(
@@ -208,8 +212,11 @@ export class FactoryMissionStore {
 		this.connected = false;
 		this.loading = true;
 		this.lastError = null;
-		// P1-7: Clear static fixture telemetry immediately so demo events never contaminate live backend history.
+		// P1-7 & P0 #5: Clear static fixture telemetry AND catalogs immediately so demo fixtures
+		// never contaminate live backend state or mask the operator's real model catalog!
 		this.runEvents = {};
+		this.harnessCatalogs = {};
+		this.harnessCatalogSeq.clear();
 		this.artifactContents = {};
 		this.workflows = [];
 		this.workflowsLoaded = false;
@@ -224,6 +231,7 @@ export class FactoryMissionStore {
 			this.connected = true;
 			this.snapshotGeneration += 1;
 			void this.loadWorkflowCatalog();
+			void this.loadAllHarnessCatalogs();
 			this.subscribeSse(gen);
 			if (this.activeRunId) {
 				void this.loadRunEvents(this.activeRunId);
@@ -238,7 +246,9 @@ export class FactoryMissionStore {
 			this.workflows = STATIC_DEMO_WORKFLOWS;
 			this.workflowsLoaded = true;
 			this.workflowsError = null;
-			this.runEvents = structuredClone(STATIC_DEMO_EVENTS);
+			this.runEvents = deepClonePlain(STATIC_DEMO_EVENTS);
+			this.harnessCatalogs = deepClonePlain(STATIC_DEMO_HARNESS_CATALOGS);
+			this.harnessCatalogSeq.clear();
 			this.lastError = String(err);
 			this.snapshotGeneration += 1;
 			this.showNotice(
@@ -265,6 +275,12 @@ export class FactoryMissionStore {
 			}
 			this.snapshot = snap;
 			this.connected = true;
+			const validIds = new Set((snap.harness_profiles ?? []).map((h) => h.id));
+			const pruned: Record<string, HarnessCatalogSnapshot> = {};
+			for (const [k, v] of Object.entries(this.harnessCatalogs)) {
+				if (validIds.has(k)) pruned[k] = v;
+			}
+			this.harnessCatalogs = pruned;
 		} catch (err) {
 			if (gen !== this.modeGeneration) return;
 			this.lastError = String(err);
@@ -962,7 +978,7 @@ export class FactoryMissionStore {
 				this.showNotice('error', 'Create persona failed', error);
 				return { ok: false, error };
 			}
-			this.snapshot.personas = [...this.snapshot.personas, structuredClone(persona)].sort((a, b) =>
+			this.snapshot.personas = [...this.snapshot.personas, deepClonePlain(persona)].sort((a, b) =>
 				a.id.localeCompare(b.id)
 			);
 			this.showNotice('success', `Created persona ${persona.name} (Demo)`);
@@ -1000,7 +1016,7 @@ export class FactoryMissionStore {
 				return { ok: false, error };
 			}
 			const next = [...this.snapshot.personas];
-			next[idx] = structuredClone(persona);
+			next[idx] = deepClonePlain(persona);
 			this.snapshot.personas = next;
 			this.showNotice('success', `Updated persona ${persona.name} (Demo)`);
 			return { ok: true };
@@ -1072,8 +1088,9 @@ export class FactoryMissionStore {
 		if (this.staticMode) {
 			const existing = this.harnessCatalogs[harnessId] ?? STATIC_DEMO_HARNESS_CATALOGS[harnessId];
 			if (existing) {
-				this.harnessCatalogs = { ...this.harnessCatalogs, [harnessId]: structuredClone(existing) };
-				return existing;
+				const cloned = deepClonePlain(existing);
+				this.harnessCatalogs = { ...this.harnessCatalogs, [harnessId]: cloned };
+				return cloned;
 			}
 			const empty: HarnessCatalogSnapshot = {
 				harness_id: harnessId,
@@ -1088,14 +1105,20 @@ export class FactoryMissionStore {
 			return empty;
 		}
 		const gen = this.modeGeneration;
+		const reqSeq = (this.harnessCatalogSeq.get(harnessId) ?? 0) + 1;
+		this.harnessCatalogSeq.set(harnessId, reqSeq);
 		const signal = this.modeAbortController?.signal;
 		try {
 			const cat = await factoryApi.getHarnessModels(harnessId, DEFAULT_API_BASE, signal);
-			if (gen !== this.modeGeneration) return null;
+			if (gen !== this.modeGeneration || this.harnessCatalogSeq.get(harnessId) !== reqSeq) {
+				return null;
+			}
 			this.harnessCatalogs = { ...this.harnessCatalogs, [harnessId]: cat };
 			return cat;
 		} catch (err) {
-			if (gen !== this.modeGeneration) return null;
+			if (gen !== this.modeGeneration || this.harnessCatalogSeq.get(harnessId) !== reqSeq) {
+				return null;
+			}
 			this.showNotice('error', `Failed to load models for ${harnessId}`, String(err));
 			return null;
 		}
@@ -1118,7 +1141,7 @@ export class FactoryMissionStore {
 			}
 			this.snapshot.harness_profiles = [
 				...(this.snapshot.harness_profiles ?? []),
-				structuredClone(profile)
+				deepClonePlain(profile)
 			].sort((a, b) => a.id.localeCompare(b.id));
 			this.showNotice('success', `Created harness ${profile.name} (Demo)`);
 			return { ok: true };
@@ -1156,7 +1179,7 @@ export class FactoryMissionStore {
 				this.showNotice('error', 'Update harness failed', error);
 				return { ok: false, error };
 			}
-			list[idx] = structuredClone(profile);
+			list[idx] = deepClonePlain(profile);
 			this.snapshot.harness_profiles = list;
 			this.showNotice('success', `Updated harness ${profile.name} (Demo)`);
 			return { ok: true };
@@ -1320,7 +1343,7 @@ export class FactoryMissionStore {
 		if (this.staticMode) {
 			const cat =
 				this.harnessCatalogs['pi-plain'] ?? STATIC_DEMO_HARNESS_CATALOGS['pi-plain'];
-			const copy: HarnessCatalogSnapshot = { ...structuredClone(cat), harness_id: harnessId };
+			const copy: HarnessCatalogSnapshot = { ...deepClonePlain(cat), harness_id: harnessId };
 			this.harnessCatalogs = { ...this.harnessCatalogs, [harnessId]: copy };
 			this.showNotice('success', `Copied host models.json into ${harnessId} (Demo)`);
 			return {

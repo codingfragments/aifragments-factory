@@ -340,29 +340,91 @@ pub fn load_config_harnesses(config_dir: &Path) -> Result<Vec<HarnessProfile>, S
     Ok(out)
 }
 
-/// Atomically write `<config_dir>/harnesses/<id>.yaml`.
+/// Locate the existing YAML file owning `id` inside `<config_dir>/harnesses/` (preserving `.yml`
+/// or custom filenames), or return canonical `<config_dir>/harnesses/<id>.yaml` ONLY if unoccupied.
+/// Rejects collisions when `<id>.yaml` is already owned by a different embedded harness ID.
+pub fn resolve_harness_file_path(config_dir: &Path, id: &str) -> Result<(PathBuf, bool), String> {
+    let dir = harnesses_dir(config_dir);
+    let canonical = dir.join(format!("{id}.yaml"));
+    if !dir.exists() {
+        return Ok((canonical, false));
+    }
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let entries =
+        fs::read_dir(&dir).map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("failed to read entry in {}: {e}", dir.display()))?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_yaml = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"));
+        if is_yaml {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+
+    let mut matched: Option<PathBuf> = None;
+    let mut canonical_owner: Option<String> = None;
+    for path in paths {
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let parsed: HarnessProfile = serde_yaml::from_str(&raw)
+            .map_err(|e| format!("invalid harness YAML {}: {e}", path.display()))?;
+        let embedded_id = parsed.id.trim().to_string();
+        if path == canonical {
+            canonical_owner = Some(embedded_id.clone());
+        }
+        if embedded_id == id {
+            if let Some(prev) = &matched {
+                return Err(format!(
+                    "duplicate harness id `{id}` found in both `{}` and `{}`",
+                    prev.display(),
+                    path.display()
+                ));
+            }
+            matched = Some(path);
+        }
+    }
+
+    if let Some(existing) = matched {
+        return Ok((existing, true));
+    }
+    if let Some(other_id) = canonical_owner {
+        return Err(format!(
+            "cannot write `{}` for harness `{id}`: file is already owned by harness `{other_id}`",
+            canonical.display()
+        ));
+    }
+    Ok((canonical, false))
+}
+
+/// Atomically write `<config_dir>/harnesses/<resolved_filename>` (preserving existing `.yml` or
+/// custom filenames and rejecting collisions with unrelated IDs).
 pub fn write_harness_profile_yaml(
     config_dir: &Path,
     profile: &HarnessProfile,
 ) -> Result<PathBuf, String> {
     let dir = harnesses_dir(config_dir);
     fs::create_dir_all(&dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
-    let target = dir.join(format!("{}.yaml", profile.id));
+    let (target, _) = resolve_harness_file_path(config_dir, &profile.id)?;
     let yaml = serde_yaml::to_string(profile)
         .map_err(|e| format!("failed to serialize harness `{}`: {e}", profile.id))?;
     write_file_atomic(&target, yaml.as_bytes())?;
     Ok(target)
 }
 
-/// Remove `<config_dir>/harnesses/<id>.yaml` (or `.yml`) if present.
+/// Remove the YAML file owning `id` inside `<config_dir>/harnesses/` (whether `.yaml`, `.yml`, or
+/// custom-named) and propagate any filesystem failure.
 pub fn remove_harness_profile_yaml(config_dir: &Path, id: &str) -> Result<(), String> {
-    let dir = harnesses_dir(config_dir);
-    for ext in ["yaml", "yml"] {
-        let candidate = dir.join(format!("{id}.{ext}"));
-        if candidate.is_file() {
-            fs::remove_file(&candidate)
-                .map_err(|e| format!("failed to remove {}: {e}", candidate.display()))?;
-        }
+    let (target, existed) = resolve_harness_file_path(config_dir, id)?;
+    if existed && target.is_file() {
+        fs::remove_file(&target)
+            .map_err(|e| format!("failed to remove {}: {e}", target.display()))?;
     }
     Ok(())
 }

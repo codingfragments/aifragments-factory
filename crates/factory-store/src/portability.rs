@@ -677,6 +677,7 @@ impl FactoryStore {
             let valid = validate_and_normalize_persona_domain(p.clone(), true).map_err(|e| {
                 StoreError::CorruptRecord(format!("invalid persona `{}`: {e}", p.id))
             })?;
+            self.validate_persona_harness_references(&valid)?;
             validated_personas.push(valid);
         }
 

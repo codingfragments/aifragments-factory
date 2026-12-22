@@ -12,6 +12,7 @@ import type {
 	WorkflowSpecV2,
 	WorkflowStageSpecV2
 } from './generated';
+import { deepClonePlain } from './harnesses';
 
 export type GovernanceTier = 'strict_pr' | 'approval_gate' | 'auto_with_awareness';
 
@@ -467,7 +468,7 @@ export function personaToFormDraft(persona: ResolvedPersona): PersonaFormDraft {
 		})),
 		default_harness_id: persona.default_harness_id || 'pi-plain',
 		harness_priority: [...(persona.harness_priority ?? [])],
-		harness_model_overrides: structuredClone(persona.harness_model_overrides ?? {})
+		harness_model_overrides: deepClonePlain(persona.harness_model_overrides ?? {})
 	};
 }
 
@@ -736,7 +737,7 @@ export function parsePersonaFormDraft(
 			mcp_allowlist: { servers },
 			default_harness_id: defaultHarnessId,
 			harness_priority: harnessPriority,
-			harness_model_overrides: structuredClone(draft.harness_model_overrides ?? {})
+			harness_model_overrides: deepClonePlain(draft.harness_model_overrides ?? {})
 		}
 	};
 }

@@ -177,6 +177,14 @@ export function filterHarnessModels(
 	});
 }
 
+/**
+ * Proxy-safe deep clone for JSON-serializable DTOs (avoids browser `DataCloneError`
+ * when cloning Svelte 5 `$state` reactive proxies via `structuredClone`).
+ */
+export function deepClonePlain<T>(value: T): T {
+	return JSON.parse(JSON.stringify(value)) as T;
+}
+
 export function emptyHarnessProfileDraft(): HarnessProfile {
 	return {
 		id: '',

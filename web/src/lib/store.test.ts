@@ -691,3 +691,135 @@ describe('Operator comments, run abort & task archiving (fb-37dc8f1d / fb-6fa47f
 		).toHaveLength(0);
 	});
 });
+
+describe('Harness profiles & model catalog mode isolation (P0 #4 / P0 #5)', () => {
+	it('connectLive clears static-demo catalogs, loads live catalog, and Static Demo restores fixtures', async () => {
+		const liveSnap = createStaticDemoSnapshot();
+		liveSnap.demo_mode = false;
+		const liveCatalog = {
+			harness_id: 'pi-plain',
+			agent_dir: '/live/agent',
+			models_json_exists: true,
+			models_store_exists: false,
+			last_modified_ms: 999,
+			models: [
+				{
+					provider: 'live-gw',
+					id: 'vendor/live-model',
+					qualified_id: 'live-gw/vendor/live-model',
+					name: 'Live Only Model',
+					source: 'custom',
+					reasoning: true,
+					context_window: 500_000,
+					max_tokens: 64_000,
+					cost_input_per_m: 1,
+					cost_output_per_m: 2,
+					base_url_host: 'live.example.invalid',
+					curated: true
+				}
+			],
+			warnings: []
+		};
+
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((input: string) => {
+				if (input.endsWith('/api/state')) {
+					return Promise.resolve(
+						new Response(JSON.stringify(liveSnap), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				if (input.endsWith('/api/workflows')) {
+					return Promise.resolve(
+						new Response(JSON.stringify({ workflows: [] }), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				if (input.includes('/api/harnesses/pi-plain/models')) {
+					return Promise.resolve(
+						new Response(JSON.stringify(liveCatalog), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				if (input.includes('/api/harnesses/codex-cli/models')) {
+					return Promise.resolve(
+						new Response(JSON.stringify({ ...liveCatalog, harness_id: 'codex-cli', models: [] }), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				return Promise.resolve(new Response('not found', { status: 404 }));
+			})
+		);
+		vi.stubGlobal('EventSource', FakeEventSource);
+
+		const store = new FactoryMissionStore();
+		// Initially in demo mode: fixture catalog has 3 builtin models
+		expect(store.harnessCatalogs['pi-plain']?.models).toHaveLength(3);
+
+		await store.connectLive();
+		await new Promise((r) => setTimeout(r, 20));
+		expect(store.staticMode).toBe(false);
+		expect(store.harnessCatalogs['pi-plain']?.models).toHaveLength(1);
+		expect(store.harnessCatalogs['pi-plain']?.models[0].qualified_id).toBe(
+			'live-gw/vendor/live-model'
+		);
+
+		// Switching back to Static Demo restores deterministic fixtures (never retains live catalog!)
+		store.enableStaticDemoMode();
+		expect(store.harnessCatalogs['pi-plain']?.models).toHaveLength(3);
+		expect(store.harnessCatalogs['pi-plain']?.models[0].qualified_id).toBe(
+			'anthropic/claude-sonnet-4-6'
+		);
+	});
+
+	it('static demo: harness CRUD, built-in protection, and node provided_harnesses work cleanly', async () => {
+		const store = new FactoryMissionStore();
+		store.enableStaticDemoMode();
+
+		const created = await store.createHarness({
+			id: 'pi-gw-demo',
+			name: 'Pi Gateway Demo',
+			description: 'Managed gateway',
+			kind: 'pi',
+			binary: 'pi',
+			builtin: false,
+			agent_dir_mode: 'factory_managed',
+			managed_agent_dir: null,
+			host_symlinks: [],
+			extra_extensions: [],
+			extra_skills: [],
+			stage_env: { FLAG: '1' },
+			env_passthrough: [],
+			mcp_allowlist: { servers: [] },
+			enabled_models: [],
+			writable_dirs: [],
+			catalog_refresh: null
+		});
+		expect(created.ok).toBe(true);
+		expect(store.snapshot.harness_profiles.some((h) => h.id === 'pi-gw-demo')).toBe(true);
+
+		// Built-in `pi-plain` cannot be deleted
+		expect((await store.deleteHarness('pi-plain')).ok).toBe(false);
+
+		// Update node provided harnesses
+		const nodeUpd = await store.updateNodeHarnesses('local', ['pi-plain', 'pi-gw-demo']);
+		expect(nodeUpd.ok).toBe(true);
+		expect(store.snapshot.nodes.find((n) => n.id === 'local')?.provided_harnesses).toEqual([
+			'pi-plain',
+			'pi-gw-demo'
+		]);
+
+		// Delete unreferenced custom harness succeeds
+		expect((await store.deleteHarness('pi-gw-demo')).ok).toBe(true);
+		expect(store.snapshot.harness_profiles.some((h) => h.id === 'pi-gw-demo')).toBe(false);
+	});
+});

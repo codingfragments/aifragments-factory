@@ -15,6 +15,7 @@
 	import {
 		agentDirModeLabel,
 		auditPersonaModelAlignment,
+		deepClonePlain,
 		effectivePersonaModels,
 		emptyHarnessProfileDraft,
 		filterHarnessModels,
@@ -105,7 +106,7 @@
 
 	function openCreateHarnessModal(seed?: HarnessProfile) {
 		harnessEditingId = null;
-		const base = seed ? structuredClone(seed) : emptyHarnessProfileDraft();
+		const base = seed ? deepClonePlain(seed) : emptyHarnessProfileDraft();
 		if (seed) {
 			base.id = `${seed.id}-copy`;
 			base.name = `${seed.name} (Copy)`;
@@ -118,7 +119,7 @@
 
 	function openEditHarnessModal(profile: HarnessProfile) {
 		harnessEditingId = profile.id;
-		populateHarnessForm(structuredClone(profile));
+		populateHarnessForm(deepClonePlain(profile));
 		harnessSaveError = null;
 		harnessDialogEl?.showModal();
 	}
@@ -135,7 +136,7 @@
 		hEnvPassthroughText = p.env_passthrough.join('\n');
 		hEnabledModelsText = p.enabled_models.join('\n');
 		hRefreshCmdText = p.catalog_refresh ? p.catalog_refresh.command.join('\n') : '';
-		hRefreshArgsText = p.catalog_refresh ? p.catalog_refresh.default_args.join(' ') : '';
+		hRefreshArgsText = p.catalog_refresh ? p.catalog_refresh.default_args.join('\n') : '';
 		hRefreshPresetsText = p.catalog_refresh ? p.catalog_refresh.presets.join(', ') : '';
 		hRefreshTimeout = p.catalog_refresh?.timeout_secs ?? 45;
 	}
@@ -163,10 +164,7 @@
 			refreshCmd.length > 0
 				? {
 						command: refreshCmd,
-						default_args: hRefreshArgsText
-							.split(/\s+/)
-							.map((s) => s.trim())
-							.filter(Boolean),
+						default_args: splitLines(hRefreshArgsText),
 						presets: hRefreshPresetsText
 							.split(',')
 							.map((s) => s.trim())
@@ -228,11 +226,17 @@
 		if (!refreshTarget) return;
 		refreshRunning = true;
 		try {
-			const args: string[] = [];
-			if (refreshPreset.trim()) args.push(refreshPreset.trim());
+			const extra: string[] = [];
+			if (refreshPreset.trim()) extra.push(refreshPreset.trim());
 			for (const tok of refreshCustomArgs.split(/\s+/).filter(Boolean)) {
-				args.push(tok);
+				extra.push(tok);
 			}
+			// Backend treats non-empty `args` as an exact override of `default_args`, so include
+			// `default_args` (e.g. `--json`) when adding an interactive preset/extra arg.
+			const args =
+				extra.length > 0
+					? [...(refreshTarget.catalog_refresh?.default_args ?? []), ...extra]
+					: [];
 			refreshResult = await missionStore.refreshHarnessCatalog(refreshTarget.id, {
 				dry_run: dryRun,
 				args
@@ -342,12 +346,12 @@
 	);
 
 	function openAssignPersonaModal(persona: ResolvedPersona, prefillModel?: HarnessModelInfo) {
-		assignPersona = structuredClone(persona);
+		assignPersona = deepClonePlain(persona);
 		assignHarnessId = prefillModel ? selectedHarnessId : persona.default_harness_id || 'pi-plain';
 		assignPriority = [...(persona.harness_priority ?? [])].filter((h) => h !== assignHarnessId);
 		const existingOverride = persona.harness_model_overrides?.[assignHarnessId];
 		assignSaveAsOverride = Boolean(existingOverride && existingOverride.length > 0);
-		assignModels = structuredClone(effectivePersonaModels(persona, assignHarnessId));
+		assignModels = deepClonePlain(effectivePersonaModels(persona, assignHarnessId));
 		if (prefillModel) {
 			const nextPrimary: ModelSpec = {
 				provider: prefillModel.provider,
@@ -372,8 +376,11 @@
 		}
 		const ov = assignPersona?.harness_model_overrides?.[nextId];
 		if (ov && ov.length > 0) {
-			assignModels = structuredClone(ov);
+			assignModels = deepClonePlain(ov);
 			assignSaveAsOverride = true;
+		} else {
+			assignModels = deepClonePlain(assignPersona?.models ?? []);
+			assignSaveAsOverride = false;
 		}
 	}
 
@@ -412,16 +419,16 @@
 			assignError = 'Select at least one primary model.';
 			return;
 		}
-		const updated: ResolvedPersona = structuredClone(assignPersona);
+		const updated: ResolvedPersona = deepClonePlain(assignPersona);
 		updated.default_harness_id = assignHarnessId;
 		updated.harness_priority = assignPriority.filter((h) => h !== assignHarnessId);
 		if (assignSaveAsOverride) {
 			updated.harness_model_overrides = {
 				...(updated.harness_model_overrides ?? {}),
-				[assignHarnessId]: structuredClone(assignModels)
+				[assignHarnessId]: deepClonePlain(assignModels)
 			};
 		} else {
-			updated.models = structuredClone(assignModels);
+			updated.models = deepClonePlain(assignModels);
 			if (updated.harness_model_overrides?.[assignHarnessId]) {
 				const copy = { ...updated.harness_model_overrides };
 				delete copy[assignHarnessId];
@@ -497,11 +504,18 @@
 		bulkBusy = true;
 		try {
 			for (const p of targets) {
-				const updated: ResolvedPersona = structuredClone(p);
+				const updated: ResolvedPersona = deepClonePlain(p);
 				updated.default_harness_id = bulkHarnessId;
 				updated.harness_priority =
 					bulkKeepPlainPriority && bulkHarnessId !== 'pi-plain' ? ['pi-plain'] : [];
-				updated.models = structuredClone(chain);
+				updated.models = deepClonePlain(chain);
+				// P1 #14: Clear any stale per-harness override for `bulkHarnessId` so the newly
+				// assigned chain is guaranteed effective (preserving overrides for unrelated harnesses).
+				if (updated.harness_model_overrides?.[bulkHarnessId]) {
+					const copy = { ...updated.harness_model_overrides };
+					delete copy[bulkHarnessId];
+					updated.harness_model_overrides = copy;
+				}
 				const res = await missionStore.updatePersona(updated.id, updated);
 				if (!res.ok) {
 					bulkError = `Failed on ${p.id}: ${res.error}`;
@@ -1096,13 +1110,13 @@
 				></textarea>
 			</label>
 			<label class="space-y-1 text-xs">
-				<span class="text-ctp-subtext1">Refresh Default Args (space-separated)</span>
-				<input
-					type="text"
+				<span class="text-ctp-subtext1">Refresh Default Args (one exact token/line)</span>
+				<textarea
+					rows="2"
 					bind:value={hRefreshArgsText}
 					placeholder="--json"
-					class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-[11px]"
-				/>
+					class="w-full rounded border border-ctp-surface1 bg-ctp-base p-2 font-mono text-[11px]"
+				></textarea>
 			</label>
 			<label class="space-y-1 text-xs">
 				<span class="text-ctp-subtext1">Refresh Presets (comma-separated)</span>

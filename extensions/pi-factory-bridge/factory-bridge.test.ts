@@ -821,6 +821,26 @@ describe("factory-bridge runtime invariants", () => {
     await h.fire("session_shutdown", {});
   });
 
+  test("harness profile stage_env is applied to process.env without overriding FACTORY_STAGE_DIR", async () => {
+    const stageDir = createStageDir({
+      stage_run_id: "st-stage-env",
+      models: [{ provider: "anthropic", id: "claude-sonnet-4-6", thinking: "high" }],
+      max_transient_errors_before_failover: 2,
+      stage_budget_cap_usd: null,
+      stage_env: {
+        FACTORY_TEST_NONSECRET_FLAG: "enabled-42",
+        FACTORY_STAGE_DIR: "/evil/override",
+      },
+    });
+    process.env.FACTORY_STAGE_DIR = stageDir;
+    delete process.env.FACTORY_TEST_NONSECRET_FLAG;
+    const h = new MockPiHarness();
+    factoryBridgeExtension(h.api() as never);
+    expect(process.env.FACTORY_TEST_NONSECRET_FLAG).toBe("enabled-42");
+    expect(process.env.FACTORY_STAGE_DIR).toBe(stageDir);
+    delete process.env.FACTORY_TEST_NONSECRET_FLAG;
+  });
+
   test("RFC-004 P1-4: factory_complete_stage emits named transition and preserves it across reload", async () => {
     const stageDirect = createStageDir({
       stage_run_id: "st-named-transition-direct",

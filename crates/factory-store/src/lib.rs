@@ -73,6 +73,7 @@ pub enum HarnessProfileDeleteOutcome {
     NotFound,
     BuiltInProtected,
     ReferencedByPersonas { persona_ids: Vec<String> },
+    SoleHarnessOnNodes { node_ids: Vec<String> },
 }
 
 /// Result of attempting to delete a persona atomically.
@@ -809,9 +810,23 @@ impl FactoryStore {
             });
         }
 
-        tx.execute("DELETE FROM harness_profiles WHERE id = ?1", params![id])?;
-        // Clean deleted harness ID out of any Node's `provided_harnesses_json` list.
+        // P1 #12: Never silently turn a restricted Node (`provided_harnesses == [id]`) into an
+        // unrestricted Node (`provided_harnesses == []`) on deletion!
         let nodes = self.list_nodes()?;
+        let sole_nodes: Vec<String> = nodes
+            .iter()
+            .filter(|n| n.provided_harnesses.len() == 1 && n.provided_harnesses[0] == id)
+            .map(|n| n.id.as_str().to_string())
+            .collect();
+        if !sole_nodes.is_empty() {
+            tx.commit()?;
+            return Ok(HarnessProfileDeleteOutcome::SoleHarnessOnNodes {
+                node_ids: sole_nodes,
+            });
+        }
+
+        tx.execute("DELETE FROM harness_profiles WHERE id = ?1", params![id])?;
+        // Clean deleted harness ID out of multi-harness Nodes' `provided_harnesses_json`.
         for node in nodes {
             if node.provided_harnesses.iter().any(|h| h == id) {
                 let filtered: Vec<String> = node
@@ -828,6 +843,37 @@ impl FactoryStore {
         }
         tx.commit()?;
         Ok(HarnessProfileDeleteOutcome::Deleted)
+    }
+
+    /// Shared referential-integrity check verifying every harness profile referenced by `persona`
+    /// either equals `pi-plain` or exists in `harness_profiles`.
+    pub fn validate_persona_harness_references(
+        &self,
+        persona: &ResolvedPersona,
+    ) -> StoreResult<()> {
+        let profiles = self.list_harness_profiles()?;
+        let exists = |id: &str| id == DEFAULT_HARNESS_ID || profiles.iter().any(|p| p.id == id);
+        if !exists(&persona.default_harness_id) {
+            return Err(StoreError::CorruptRecord(format!(
+                "unknown persona.default_harness_id `{}`",
+                persona.default_harness_id
+            )));
+        }
+        for hid in &persona.harness_priority {
+            if !exists(hid) {
+                return Err(StoreError::CorruptRecord(format!(
+                    "unknown harness `{hid}` in persona.harness_priority"
+                )));
+            }
+        }
+        for hid in persona.harness_model_overrides.keys() {
+            if !exists(hid) {
+                return Err(StoreError::CorruptRecord(format!(
+                    "unknown harness `{hid}` in persona.harness_model_overrides"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Count active or admitted `kind: harness` stage attempts currently occupying execution slots

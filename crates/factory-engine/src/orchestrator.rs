@@ -91,6 +91,9 @@ pub struct FactoryEngine {
     mux: Arc<dyn MultiplexerAdapter>,
     harness: Arc<dyn HarnessAdapter>,
     work_root: PathBuf,
+    /// Active coordinator config directory (e.g. `~/.aifragments-factory`) so managed harness
+    /// paths resolve identically across daemon catalog endpoints and engine stage launches.
+    config_dir: Mutex<Option<PathBuf>>,
     local_registry_root: Option<PathBuf>,
     pr_plugin: Option<Arc<dyn PrSensorPlugin>>,
     /// Per-`ExternalWait` last poll timestamp (ms) enforcing configured `poll_interval_secs` (P1 #1).
@@ -120,10 +123,30 @@ impl FactoryEngine {
             mux,
             harness,
             work_root,
+            config_dir: Mutex::new(None),
             local_registry_root,
             pr_plugin: None,
             wait_last_polled_ms: Mutex::new(std::collections::BTreeMap::new()),
         }
+    }
+
+    pub fn set_config_dir(&self, dir: PathBuf) {
+        if let Ok(mut g) = self.config_dir.lock() {
+            *g = Some(dir);
+        }
+    }
+
+    fn effective_config_dir(&self) -> PathBuf {
+        self.config_dir
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| {
+                self.work_root
+                    .parent()
+                    .unwrap_or(self.work_root.as_path())
+                    .to_path_buf()
+            })
     }
 
     pub fn with_pr_plugin(mut self, plugin: Arc<dyn PrSensorPlugin>) -> Self {
@@ -1289,23 +1312,12 @@ impl FactoryEngine {
                 .find(|n| n.id.as_str() == exec_node_id);
             let mut resolved =
                 resolve_target_harness_profile(persona, node.as_ref(), &profiles)?;
-            // If a FactoryManaged profile leaves `managed_agent_dir` unset, derive it relative to
-            // the coordinator's config dir (parent of `work_root`, e.g. `~/.aifragments-factory`).
-            if resolved.agent_dir_mode == HarnessAgentDirMode::FactoryManaged
-                && resolved.managed_agent_dir.is_none()
-            {
-                let base_dir = self
-                    .work_root
-                    .parent()
-                    .unwrap_or(self.work_root.as_path());
-                resolved.managed_agent_dir = Some(
-                    base_dir
-                        .join("harnesses")
-                        .join(&resolved.id)
-                        .join("agent")
-                        .to_string_lossy()
-                        .into_owned(),
-                );
+            // Resolve managed agent dir using the shared canonical policy (same config_dir as daemon).
+            if resolved.agent_dir_mode == HarnessAgentDirMode::FactoryManaged {
+                let config_root = self.effective_config_dir();
+                let resolved_dir =
+                    factory_harness::resolve_profile_agent_dir(&resolved, &config_root);
+                resolved.managed_agent_dir = Some(resolved_dir.to_string_lossy().into_owned());
             }
             Ok(resolved)
         })?;

@@ -13080,6 +13080,149 @@ process.stdout.write(JSON.stringify({ changed: true, added: ["gw-alpha/vendor/mo
             "gw-alpha/vendor/model-x"
         );
 
+        // P1 #9 regression: secret-bearing interactive refresh arg MUST be rejected with 400!
+        let r_bad_refresh_arg = app
+            .clone()
+            .oneshot(
+                Request::post("/api/harnesses/pi-gw/refresh-catalog")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"dry_run":true,"args":["--token=sk-leak123"]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_bad_refresh_arg.status(), StatusCode::BAD_REQUEST);
+
+        // 5b. P0 #1 regression: manual launch (`POST /api/stages/launch`) MUST respect a managed
+        //     persona's `default_harness_id` & `harness_model_overrides` (never symlinking host auth.json)!
+        let host_fake_agent = tmp.join("fake-host-agent");
+        std::fs::create_dir_all(&host_fake_agent).unwrap();
+        std::fs::write(
+            host_fake_agent.join("auth.json"),
+            r#"{"openai":{"key":"sk-host"}}"#,
+        )
+        .unwrap();
+        let state_manual = AppState::new(
+            FactoryStore::open(tmp.join("state.db")).unwrap(),
+            Arc::new(LocalTransport::local()),
+            Arc::new(FakeMux::new()),
+            Arc::new(PiHarnessAdapter::new().with_host_agent_dir(Some(host_fake_agent))),
+            work_root.clone(),
+            false,
+        );
+        state_manual.set_live_data_root(tmp.clone());
+        {
+            let store = state_manual.store.lock().unwrap();
+            let mut p = store.get_persona("staff-explorer").unwrap().unwrap();
+            p.default_harness_id = "pi-gw".into();
+            p.harness_model_overrides.insert(
+                "pi-gw".into(),
+                vec![ModelSpec {
+                    provider: "gw-alpha".into(),
+                    id: "vendor/model-x".into(),
+                    thinking: ThinkingLevel::High,
+                }],
+            );
+            store.upsert_persona(&p).unwrap();
+        }
+        let app_manual = build_app(state_manual.clone());
+        let repo_manual = tmp.join("manual-repo");
+        std::fs::create_dir_all(&repo_manual).unwrap();
+        let r_manual_launch = app_manual
+            .clone()
+            .oneshot(
+                Request::post("/api/stages/launch")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "project_name": "manual-gw-proj",
+                            "repo_path": repo_manual.to_string_lossy(),
+                            "title": "Manual gateway check",
+                            "prompt": "inspect",
+                            "persona_id": "staff-explorer"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_manual_launch.status(), StatusCode::OK);
+        let launched_manual: LaunchStageResponse = serde_json::from_slice(
+            &axum::body::to_bytes(r_manual_launch.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let manual_stage_dir = work_root.join("stages").join(&launched_manual.attempt_id);
+        assert!(
+            !manual_stage_dir.join("pi-agent/auth.json").exists(),
+            "manual launch on gateway-only FactoryManaged profile MUST NOT symlink host auth.json"
+        );
+        assert!(manual_stage_dir.join("pi-agent/models.json").exists());
+        let manual_env: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(manual_stage_dir.join("stage.env.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manual_env["models"][0]["provider"], "gw-alpha");
+        assert_eq!(manual_env["models"][0]["id"], "vendor/model-x");
+        assert_eq!(manual_env["stage_env"]["GW_MODE"], "strict");
+
+        // P1 #12 regression: deleting the SOLE advertised harness on a restricted Node MUST be
+        // rejected with 409 Conflict instead of silently broadening the Node to unrestricted `[]`!
+        let r_node_sole = app
+            .clone()
+            .oneshot(
+                Request::put("/api/nodes/local/harnesses")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"provided_harnesses":["pi-gw"]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_node_sole.status(), StatusCode::OK);
+        {
+            let store = state.store.lock().unwrap();
+            let mut p = store.get_persona("staff-explorer").unwrap().unwrap();
+            p.default_harness_id = "pi-plain".into();
+            p.harness_model_overrides.clear();
+            store.upsert_persona(&p).unwrap();
+        }
+        let r_del_sole = app
+            .clone()
+            .oneshot(
+                Request::delete("/api/harnesses/pi-gw")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_del_sole.status(), StatusCode::CONFLICT);
+
+        // P1 #6 regression: editing a `.yml` harness file preserves its `.yml` filename (no duplicate `.yaml`)!
+        let yml_path = tmp.join("harnesses/pi-gw.yml");
+        std::fs::rename(tmp.join("harnesses/pi-gw.yaml"), &yml_path).unwrap();
+        let mut renamed_gw = gw_profile.clone();
+        renamed_gw.name = "Pi Gateway Updated".into();
+        let r_upd_yml = app
+            .clone()
+            .oneshot(
+                Request::put("/api/harnesses/pi-gw")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_string(&renamed_gw).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_upd_yml.status(), StatusCode::OK);
+        assert!(yml_path.is_file());
+        assert!(
+            !tmp.join("harnesses/pi-gw.yaml").exists(),
+            "updating a .yml harness file MUST preserve its filename instead of creating a duplicate .yaml"
+        );
+
         // 6. Bind `local` node to provide `pi-plain` + `pi-gw`, and bind a persona to `pi-gw`.
         let r_node = app
             .clone()
@@ -13157,6 +13300,7 @@ process.stdout.write(JSON.stringify({ changed: true, added: ["gw-alpha/vendor/mo
             .unwrap();
         assert_eq!(r_del_ok.status(), StatusCode::OK);
         assert!(!tmp.join("harnesses/pi-gw.yaml").exists());
+        assert!(!yml_path.exists());
         let local_node = state
             .store
             .lock()

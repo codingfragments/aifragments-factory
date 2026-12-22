@@ -585,6 +585,33 @@ async fn post_launch_stage(
         }
     }
 
+    // P0 #1: Resolve target HarnessProfile & effective per-harness model chain identically to
+    // the engine so manual launches never bypass managed-gateway isolation or Node constraints!
+    let (effective_persona, resolved_harness_profile) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let profiles = store.list_harness_profiles()?;
+        let local_node = store
+            .list_nodes()?
+            .into_iter()
+            .find(|n| n.id == *state.transport.node_id());
+        let mut resolved = factory_engine::orchestrator::resolve_target_harness_profile(
+            &persona,
+            local_node.as_ref(),
+            &profiles,
+        )?;
+        if resolved.agent_dir_mode == HarnessAgentDirMode::FactoryManaged {
+            let base_dir = harness_config_base_dir(&state);
+            let managed_dir = factory_harness::resolve_profile_agent_dir(&resolved, &base_dir);
+            resolved.managed_agent_dir = Some(managed_dir.to_string_lossy().into_owned());
+        }
+        let mut eff = persona.clone();
+        eff.models = persona.effective_models_for_harness(&resolved.id).to_vec();
+        (eff, resolved)
+    };
+
     // Resolve Pi trust from persisted project policy unless explicitly requested for a new project.
     let effective_trust = resolved_project.trust_project_pi;
     let stage_dir = state.stage_dir(&attempt_id)?;
@@ -596,11 +623,11 @@ async fn post_launch_stage(
         bundle_dir: bundle_dir.to_string_lossy().into_owned(),
         stage_dir: stage_dir.to_string_lossy().into_owned(),
         session_id,
-        persona,
+        persona: effective_persona,
         initial_prompt: req.prompt,
         budget_cap_usd: None,
         trust_project_pi: effective_trust,
-        harness_profile: None,
+        harness_profile: Some(resolved_harness_profile),
     };
 
     let prep_result: ApiResult<(String, SpawnSpec)> = async {
@@ -3962,29 +3989,9 @@ fn validate_persona_harness_references(
     store: &FactoryStore,
     persona: &ResolvedPersona,
 ) -> ApiResult<()> {
-    let profiles = store.list_harness_profiles()?;
-    let exists = |id: &str| id == DEFAULT_HARNESS_ID || profiles.iter().any(|p| p.id == id);
-    if !exists(&persona.default_harness_id) {
-        return Err(ApiError::BadRequest(format!(
-            "unknown persona.default_harness_id `{}`",
-            persona.default_harness_id
-        )));
-    }
-    for hid in &persona.harness_priority {
-        if !exists(hid) {
-            return Err(ApiError::BadRequest(format!(
-                "unknown harness `{hid}` in persona.harness_priority"
-            )));
-        }
-    }
-    for hid in persona.harness_model_overrides.keys() {
-        if !exists(hid) {
-            return Err(ApiError::BadRequest(format!(
-                "unknown harness `{hid}` in persona.harness_model_overrides"
-            )));
-        }
-    }
-    Ok(())
+    store
+        .validate_persona_harness_references(persona)
+        .map_err(|e| ApiError::BadRequest(e.to_string()))
 }
 
 fn harness_config_base_dir(state: &AppState) -> std::path::PathBuf {
@@ -4086,6 +4093,17 @@ async fn post_create_harness(
             .store
             .lock()
             .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        if let Some(ref dir) = cfg_dir {
+            let (target, existed) = crate::config_dir::resolve_harness_file_path(dir, &profile.id)
+                .map_err(ApiError::Conflict)?;
+            if existed {
+                return Err(ApiError::Conflict(format!(
+                    "harness profile `{}` already exists on disk at `{}`",
+                    profile.id,
+                    target.display()
+                )));
+            }
+        }
         let inserted = store.insert_harness_profile_if_absent(&profile)?;
         if !inserted {
             return Err(ApiError::Conflict(format!(
@@ -4264,6 +4282,7 @@ async fn delete_harness(
             .store
             .lock()
             .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let previous = store.get_harness_profile(&harness_id)?;
         match store.delete_harness_profile_if_unreferenced(&harness_id)? {
             HarnessProfileDeleteOutcome::Deleted => {}
             HarnessProfileDeleteOutcome::NotFound => {
@@ -4282,9 +4301,23 @@ async fn delete_harness(
                     persona_ids.join(", ")
                 )));
             }
+            HarnessProfileDeleteOutcome::SoleHarnessOnNodes { node_ids } => {
+                return Err(ApiError::Conflict(format!(
+                    "cannot delete harness profile `{harness_id}`: it is the sole advertised harness on node(s): {} (reconfigure those nodes first)",
+                    node_ids.join(", ")
+                )));
+            }
         }
-        if let Some(dir) = cfg_dir {
-            let _ = crate::config_dir::remove_harness_profile_yaml(&dir, &harness_id);
+        if let Some(dir) = cfg_dir
+            && let Err(err) = crate::config_dir::remove_harness_profile_yaml(&dir, &harness_id)
+        {
+            // Restore DB record so SQLite and disk never diverge or resurrect silently on restart!
+            if let Some(prev) = previous {
+                let _ = store.upsert_harness_profile(&prev);
+            }
+            return Err(ApiError::Internal(format!(
+                "failed to remove harness YAML for `{harness_id}`: {err}"
+            )));
         }
     }
 
@@ -4352,9 +4385,17 @@ async fn post_refresh_harness_catalog(
     validate_safe_id(&harness_id, "harness_id")?;
     let req = payload.map(|Json(p)| p).unwrap_or_default();
     for arg in &req.args {
-        if arg.len() > 240 || arg.chars().any(|c| c.is_control()) {
+        let lower = arg.trim().to_ascii_lowercase();
+        if arg.len() > 240
+            || arg.chars().any(|c| c.is_control())
+            || factory_domain::looks_like_secret_value(arg)
+            || lower.starts_with("--api-key")
+            || lower.starts_with("--token")
+            || lower.starts_with("--secret")
+            || lower.starts_with("--password")
+        {
             return Err(ApiError::BadRequest(
-                "invalid argument in refresh request".into(),
+                "invalid or secret-bearing argument in refresh request".into(),
             ));
         }
     }
@@ -4412,16 +4453,12 @@ async fn post_refresh_harness_catalog(
         };
         cmd.arg(expanded);
     }
+    // P1 #13: Follow the documented API contract strictly — non-empty `req.args` overrides
+    // `refresh.default_args` preserving exact caller order & repeated tokens!
     let trailing: Vec<String> = if req.args.is_empty() {
         refresh.default_args.clone()
     } else {
-        let mut combined = refresh.default_args.clone();
-        for a in &req.args {
-            if !combined.iter().any(|existing| existing == a) {
-                combined.push(a.clone());
-            }
-        }
-        combined
+        req.args.clone()
     };
     for a in &trailing {
         cmd.arg(a);
@@ -4543,12 +4580,34 @@ async fn post_copy_host_catalog(
         ApiError::BadRequest("could not locate host Pi agent directory (~/.pi/agent)".into())
     })?;
     let src_models = host_dir.join("models.json");
-    if !src_models.is_file() {
-        return Err(ApiError::NotFound(format!(
+    // P1 #8: Refuse symlinks on host `models.json` (prevents aliasing `auth.json`!) and verify
+    // the file is a valid regular JSON model catalog before copying with private 0600 permissions.
+    let src_meta = std::fs::symlink_metadata(&src_models).map_err(|_| {
+        ApiError::NotFound(format!(
             "host catalog `{}` does not exist",
+            src_models.display()
+        ))
+    })?;
+    if src_meta.file_type().is_symlink() || !src_meta.is_file() {
+        return Err(ApiError::BadRequest(format!(
+            "host catalog `{}` must be a regular non-symlink file",
             src_models.display()
         )));
     }
+    let bytes = std::fs::read(&src_models)
+        .map_err(|e| ApiError::Internal(format!("failed to read host models.json: {e}")))?;
+    let parsed_cat: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError::BadRequest(format!("host models.json is not valid JSON: {e}")))?;
+    if parsed_cat
+        .get("providers")
+        .and_then(|v| v.as_object())
+        .is_none()
+    {
+        return Err(ApiError::BadRequest(
+            "host models.json must contain a top-level `providers` object".into(),
+        ));
+    }
+
     let base_dir = harness_config_base_dir(&state);
     let managed_dir = factory_harness::resolve_profile_agent_dir(&profile, &base_dir);
     std::fs::create_dir_all(&managed_dir).map_err(|e| {
@@ -4558,15 +4617,35 @@ async fn post_copy_host_catalog(
         ))
     })?;
 
-    // Strictly copy ONLY `models.json` (never `auth.json`!) so gateway-only isolation is preserved.
-    let bytes = std::fs::read(&src_models)
-        .map_err(|e| ApiError::Internal(format!("failed to read host models.json: {e}")))?;
+    // Write exclusively with restrictive 0600 permissions and clean up temp on failure.
     let dst = managed_dir.join("models.json");
     let tmp = managed_dir.join(format!(".models.json.tmp-{}", Uuid::new_v4().simple()));
-    std::fs::write(&tmp, &bytes)
-        .map_err(|e| ApiError::Internal(format!("failed to write temp models.json: {e}")))?;
-    std::fs::rename(&tmp, &dst)
-        .map_err(|e| ApiError::Internal(format!("failed to commit managed models.json: {e}")))?;
+    let write_res: std::io::Result<()> = (|| {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(ApiError::Internal(format!(
+            "failed to write temp models.json: {err}"
+        )));
+    }
+    if let Err(err) = std::fs::rename(&tmp, &dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(ApiError::Internal(format!(
+            "failed to commit managed models.json: {err}"
+        )));
+    }
 
     let profile_for_read = profile.clone();
     let catalog = tokio::task::spawn_blocking(move || {

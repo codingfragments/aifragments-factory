@@ -1260,6 +1260,18 @@ impl AppState {
         // sync personas strictly from `<config_dir>/personas/*.yaml` without silently auto-seeding
         // built-in defaults (so `--empty` stays genuinely empty!). Legacy uninitialized dirs retain
         // the backwards-compatible built-in seeding behavior.
+        // Sync built-in & disk harness profiles FIRST so persona harness-reference checks succeed.
+        if store.get_harness_profile(DEFAULT_HARNESS_ID)?.is_none() {
+            store.upsert_harness_profile(&builtin_pi_plain_profile())?;
+        }
+        if let Some(cfg_dir) = self.live_data_root() {
+            let profiles =
+                crate::config_dir::load_config_harnesses(&cfg_dir).map_err(ApiError::Internal)?;
+            for profile in profiles {
+                store.upsert_harness_profile(&profile)?;
+            }
+        }
+
         if let Some(cfg_dir) = self.active_config_dir() {
             let disk_personas = crate::config_dir::load_personas_from_dir(
                 &crate::config_dir::personas_dir(&cfg_dir),
@@ -1278,19 +1290,6 @@ impl AppState {
             }
         }
 
-        // Always ensure built-in default `pi-plain` harness profile exists and sync any
-        // `<config_dir>/harnesses/*.yaml` files on disk into SQLite.
-        if store.get_harness_profile(DEFAULT_HARNESS_ID)?.is_none() {
-            store.upsert_harness_profile(&builtin_pi_plain_profile())?;
-        }
-        if let Some(cfg_dir) = self.live_data_root()
-            && let Ok(profiles) = crate::config_dir::load_config_harnesses(&cfg_dir)
-        {
-            for profile in profiles {
-                let _ = store.upsert_harness_profile(&profile);
-            }
-        }
-
         drop(store);
         let _ = self.sync_all_memory_roots();
 
@@ -1300,6 +1299,7 @@ impl AppState {
     /// Record the resolved live data root served by this daemon (independent of whether
     /// `config.yaml` is initialized) so `/api/health` always reports config-dir identity accurately.
     pub fn set_live_data_root(&self, dir: PathBuf) {
+        self.engine.set_config_dir(dir.clone());
         if let Ok(mut guard) = self.live_data_root.lock() {
             *guard = Some(dir);
         }
@@ -1327,10 +1327,18 @@ impl AppState {
             .loaded_workflows
             .lock()
             .map_err(|_| "loaded_workflows mutex poisoned".to_string())? = Some(workflows);
-        if let Ok(store) = self.store.lock() {
-            let _ = store.insert_harness_profile_if_absent(&builtin_pi_plain_profile());
+        {
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| "store mutex poisoned".to_string())?;
+            store
+                .insert_harness_profile_if_absent(&builtin_pi_plain_profile())
+                .map_err(|e| format!("failed to seed built-in harness profile: {e}"))?;
             for profile in harnesses {
-                let _ = store.upsert_harness_profile(&profile);
+                store.upsert_harness_profile(&profile).map_err(|e| {
+                    format!("failed to sync harness `{}` into SQLite: {e}", profile.id)
+                })?;
             }
         }
         // P1 #7: Rebuild discovered tracker plugins WITH the active `config_dir` so

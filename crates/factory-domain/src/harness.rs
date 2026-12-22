@@ -229,16 +229,31 @@ fn looks_like_secret_env_key(key: &str) -> bool {
     .any(|needle| upper.contains(needle))
 }
 
-fn looks_like_secret_env_value(val: &str) -> bool {
+/// Pure heuristic rejecting obvious secret/token literals in non-secret config fields & CLI args.
+pub fn looks_like_secret_value(val: &str) -> bool {
     let trimmed = val.trim();
     let lower = trimmed.to_ascii_lowercase();
     lower.starts_with("bearer ")
+        || lower.starts_with("-----begin ")
         || trimmed.starts_with("sk-")
         || trimmed.starts_with("ghp_")
         || trimmed.starts_with("github_pat_")
         || trimmed.starts_with("xoxb-")
         || trimmed.starts_with("xoxp-")
-        || trimmed.starts_with("-----begin ")
+        || lower.contains("api_key=")
+        || lower.contains("apikey=")
+        || lower.contains("token=")
+        || lower.contains("password=")
+        || lower.contains("secret=")
+}
+
+fn looks_like_secret_arg(token: &str) -> bool {
+    let lower = token.trim().to_ascii_lowercase();
+    looks_like_secret_value(token)
+        || lower.starts_with("--api-key")
+        || lower.starts_with("--token")
+        || lower.starts_with("--secret")
+        || lower.starts_with("--password")
 }
 
 /// Pure validator & normalizer for `HarnessProfile` shared across HTTP CRUD, YAML loaders, and CLI.
@@ -275,12 +290,18 @@ pub fn validate_and_normalize_harness_profile(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
-    if let Some(ref dir) = profile.managed_agent_dir
-        && (dir.len() > 400
+    if let Some(ref dir) = profile.managed_agent_dir {
+        if dir.len() > 400
             || dir.chars().any(|c| c.is_control())
-            || dir.split(['/', '\\']).any(|seg| seg == ".."))
-    {
-        return Err("harness.managed_agent_dir contains invalid or traversal segments".into());
+            || dir.split(['/', '\\']).any(|seg| seg == "..")
+        {
+            return Err("harness.managed_agent_dir contains invalid or traversal segments".into());
+        }
+        if !dir.starts_with('/') && !dir.starts_with("~/") {
+            return Err(
+                "harness.managed_agent_dir must be an absolute path (or start with `~/`)".into(),
+            );
+        }
     }
 
     let mut norm_symlinks = Vec::with_capacity(profile.host_symlinks.len());
@@ -346,9 +367,12 @@ pub fn validate_and_normalize_harness_profile(
                 "harness.stage_env key `{k}` must be an ASCII alphanumeric/_ identifier"
             ));
         }
-        if looks_like_secret_env_key(&k) || looks_like_secret_env_value(&v) {
+        if k.eq_ignore_ascii_case("FACTORY_STAGE_DIR") {
+            return Err("harness.stage_env cannot override reserved `FACTORY_STAGE_DIR`".into());
+        }
+        if looks_like_secret_env_key(&k) || looks_like_secret_value(&v) {
             return Err(format!(
-                "harness.stage_env `{k}` appears to contain a secret; use `env_passthrough` instead of storing secrets"
+                "harness.stage_env `{k}` appears to contain a secret; secrets must never be stored in harness profiles"
             ));
         }
         if v.len() > 512 || v.chars().any(|c| c.is_control()) {
@@ -360,22 +384,12 @@ pub fn validate_and_normalize_harness_profile(
     }
     profile.stage_env = norm_env;
 
-    let mut norm_passthrough = Vec::with_capacity(profile.env_passthrough.len());
-    for raw in &profile.env_passthrough {
-        let k = raw.trim();
-        if k.is_empty()
-            || k.len() > 120
-            || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        {
-            return Err(format!(
-                "harness.env_passthrough `{k}` must be an ASCII alphanumeric/_ env var name"
-            ));
-        }
-        if !norm_passthrough.iter().any(|e| e == k) {
-            norm_passthrough.push(k.to_string());
-        }
+    if !profile.env_passthrough.is_empty() {
+        return Err(
+            "harness.env_passthrough is not yet supported (local nodes already inherit host environment; leave empty)"
+                .into(),
+        );
     }
-    profile.env_passthrough = norm_passthrough;
 
     validate_and_normalize_mcp_allowlist(&mut profile.mcp_allowlist, "harness.mcp_allowlist")?;
 
@@ -413,6 +427,12 @@ pub fn validate_and_normalize_harness_profile(
         {
             if token.len() > 400 || token.chars().any(|c| c.is_control()) {
                 return Err("harness.catalog_refresh contains an invalid argument".into());
+            }
+            if looks_like_secret_arg(token) {
+                return Err(
+                    "harness.catalog_refresh must not contain secret or credential arguments"
+                        .into(),
+                );
             }
         }
         if refresh.timeout_secs < 5 || refresh.timeout_secs > 300 {

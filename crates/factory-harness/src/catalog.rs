@@ -57,7 +57,8 @@ fn extract_url_host(url: &str) -> Option<String> {
     let rest = trimmed
         .strip_prefix("https://")
         .or_else(|| trimmed.strip_prefix("http://"))?;
-    let authority = rest.split('/').next()?;
+    // Stop authority strictly at first `/`, `?`, or `#` so query/fragment credentials never leak.
+    let authority = rest.split(['/', '?', '#']).next()?;
     let host_port = authority.rsplit('@').next()?;
     if host_port.is_empty() {
         None
@@ -363,6 +364,17 @@ mod tests {
         assert_eq!(snap_managed.models.len(), 1);
         assert_eq!(snap_managed.models[0].source, HarnessModelSource::Custom);
         assert!(snap_managed.models[0].curated);
+
+        // P1 #10 regression: extract_url_host strips userinfo, query strings, fragments, and preserves IPv6.
+        assert_eq!(
+            extract_url_host("https://user:secret@gw.example.invalid:8443?api_key=leak#frag")
+                .as_deref(),
+            Some("gw.example.invalid:8443")
+        );
+        assert_eq!(
+            extract_url_host("http://[::1]:11434/v1?token=abc").as_deref(),
+            Some("[::1]:11434")
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
