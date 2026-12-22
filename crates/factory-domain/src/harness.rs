@@ -5,9 +5,427 @@ use ts_rs::TS;
 
 use crate::gates::GateType;
 use crate::ids::{MAX_SAFE_JS_INT, MuxKind, NodeId};
-use crate::persona::ResolvedPersona;
+use crate::persona::{
+    McpAllowlist, ResolvedPersona, validate_and_normalize_mcp_allowlist, validate_safe_domain_id,
+};
 use crate::workflow::StageVerdict;
 use crate::workspace::RequirementWorkspace;
+
+/// Canonical built-in default harness profile ID.
+pub const DEFAULT_HARNESS_ID: &str = "pi-plain";
+
+/// Supported coding-agent harness adapter families.
+/// `Pi` is live Tier-1 today; `Codex`, `ClaudeCode`, and `CustomPty` model multi-harness M3 slots.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum HarnessKind {
+    #[default]
+    Pi,
+    Codex,
+    ClaudeCode,
+    CustomPty,
+}
+
+/// How a `Pi` harness profile constructs its isolated stage `pi-agent/` directory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum HarnessAgentDirMode {
+    /// Symlink `auth.json` and `models.json` from the host agent dir (`$PI_CODING_AGENT_DIR` or `~/.pi/agent`).
+    #[default]
+    HostSymlink,
+    /// Use a Factory-managed agent directory (`<config_dir>/harnesses/<id>/agent/`) with its own
+    /// `models.json`, optional curated `enabled_models`, and only explicit opt-in `host_symlinks`.
+    FactoryManaged,
+}
+
+/// Generic command specification for refreshing a harness profile's managed model catalog.
+/// Executed with `PI_CODING_AGENT_DIR` pointed at the profile's managed agent directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HarnessCatalogRefreshSpec {
+    /// Executable and fixed leading arguments (e.g. `["node", "/path/to/refresh-models.mjs"]`).
+    pub command: Vec<String>,
+    /// Default trailing arguments appended when none are supplied interactively (e.g. `["--json"]`).
+    #[serde(default)]
+    pub default_args: Vec<String>,
+    /// Optional named presets offered in the interactive refresh dialog (purely user-defined strings).
+    #[serde(default)]
+    pub presets: Vec<String>,
+    /// Bounded execution timeout in seconds (5..=300; defaults to 45).
+    #[serde(default = "default_refresh_timeout_secs")]
+    pub timeout_secs: u32,
+}
+
+fn default_refresh_timeout_secs() -> u32 {
+    45
+}
+
+/// Vendor-neutral declarative Harness Profile managed in Factory config (`<config_dir>/harnesses/<id>.yaml`)
+/// and SQLite. Lets operators define multiple target harnesses (e.g. `pi-plain`, `pi-dd`, `codex`)
+/// and advertise which ones each Node provides.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HarnessProfile {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub kind: HarnessKind,
+    /// Executable name or absolute path (e.g. `pi`, `codex`, `claude`).
+    pub binary: String,
+    /// True for the built-in `pi-plain` profile (cannot be deleted).
+    #[serde(default)]
+    pub builtin: bool,
+    #[serde(default)]
+    pub agent_dir_mode: HarnessAgentDirMode,
+    /// Optional explicit path for a `FactoryManaged` agent directory; defaults to
+    /// `<config_dir>/harnesses/<id>/agent` when `None`.
+    #[serde(default)]
+    pub managed_agent_dir: Option<String>,
+    /// Relative filenames/subdirectories under host `~/.pi/agent` to symlink into each stage
+    /// `pi-agent/` (e.g. `["auth.json", "models.json"]` for `HostSymlink`, or `["datadog"]` for
+    /// gateway-only plugin OAuth state without copying secrets).
+    #[serde(default)]
+    pub host_symlinks: Vec<String>,
+    /// Extra extension entrypoints (`-e <path>`) loaded alongside `factory-bridge.ts`.
+    #[serde(default)]
+    pub extra_extensions: Vec<String>,
+    /// Extra skill directories/files (`--skill <path>`) loaded in addition to persona skills.
+    #[serde(default)]
+    pub extra_skills: Vec<String>,
+    /// Strictly non-secret environment variables injected into launched stage processes
+    /// (e.g. non-secret feature/endpoint tuning). Secret-looking keys/values are rejected.
+    #[serde(default)]
+    pub stage_env: BTreeMap<String, String>,
+    /// Names of host environment variables forwarded to the worker (never raw secret values).
+    #[serde(default)]
+    pub env_passthrough: Vec<String>,
+    /// Profile-level opt-in MCP servers merged ahead of Project and Persona layers.
+    #[serde(default)]
+    pub mcp_allowlist: McpAllowlist,
+    /// Optional curated model allowlist (`provider/id`) written into stage `settings.json#enabledModels`.
+    #[serde(default)]
+    pub enabled_models: Vec<String>,
+    /// Relative subdirectories created under `<config_dir>/harnesses/<id>/` before launch
+    /// (e.g. `["research-web/web-usage"]` for writable extension ledgers).
+    #[serde(default)]
+    pub writable_dirs: Vec<String>,
+    /// Optional generic command for interactive model-catalog refresh.
+    #[serde(default)]
+    pub catalog_refresh: Option<HarnessCatalogRefreshSpec>,
+}
+
+/// Built-in `pi-plain` profile matching Factory's default isolated Pi setup 1:1.
+pub fn builtin_pi_plain_profile() -> HarnessProfile {
+    HarnessProfile {
+        id: DEFAULT_HARNESS_ID.to_string(),
+        name: "Pi (Plain Isolated)".to_string(),
+        description: "Default isolated Pi harness symlinking host auth.json & models.json with only factory-bridge.ts and no inherited personal extensions, skills, or MCP.".to_string(),
+        kind: HarnessKind::Pi,
+        binary: "pi".to_string(),
+        builtin: true,
+        agent_dir_mode: HarnessAgentDirMode::HostSymlink,
+        managed_agent_dir: None,
+        host_symlinks: vec!["auth.json".to_string(), "models.json".to_string()],
+        extra_extensions: Vec::new(),
+        extra_skills: Vec::new(),
+        stage_env: BTreeMap::new(),
+        env_passthrough: Vec::new(),
+        mcp_allowlist: McpAllowlist::default(),
+        enabled_models: Vec::new(),
+        writable_dirs: Vec::new(),
+        catalog_refresh: None,
+    }
+}
+
+/// Origin of a discovered model entry in a harness profile's catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum HarnessModelSource {
+    /// Defined explicitly in `models.json` (custom provider / API gateway / Ollama).
+    Custom,
+    /// Built-in provider catalog cached in `models-store.json` (direct vendor API).
+    Builtin,
+}
+
+/// Normalized model metadata discovered from a harness profile's local catalog.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HarnessModelInfo {
+    pub provider: String,
+    pub id: String,
+    pub qualified_id: String,
+    pub name: String,
+    pub source: HarnessModelSource,
+    #[serde(default)]
+    pub reasoning: bool,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub context_window: Option<u64>,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub max_tokens: Option<u64>,
+    #[serde(default)]
+    pub cost_input_per_m: Option<f64>,
+    #[serde(default)]
+    pub cost_output_per_m: Option<f64>,
+    #[serde(default)]
+    pub base_url_host: Option<String>,
+    /// True when listed in `profile.enabled_models` (or when no curated filter is set).
+    #[serde(default)]
+    pub curated: bool,
+}
+
+/// Live discovered model catalog for one `HarnessProfile`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HarnessCatalogSnapshot {
+    pub harness_id: String,
+    pub agent_dir: String,
+    pub models_json_exists: bool,
+    pub models_store_exists: bool,
+    #[ts(type = "number | null")]
+    pub last_modified_ms: Option<i64>,
+    pub models: Vec<HarnessModelInfo>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+fn is_safe_relative_subpath(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 240
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.chars().any(|c| c.is_control() || c == '\0')
+    {
+        return false;
+    }
+    trimmed
+        .split(['/', '\\'])
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+fn looks_like_secret_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    [
+        "TOKEN",
+        "SECRET",
+        "API_KEY",
+        "APIKEY",
+        "PASSWORD",
+        "PASSWD",
+        "COOKIE",
+        "PRIVATE_KEY",
+        "CREDENTIAL",
+        "BEARER",
+        "AUTHORIZATION",
+    ]
+    .iter()
+    .any(|needle| upper.contains(needle))
+}
+
+fn looks_like_secret_env_value(val: &str) -> bool {
+    let trimmed = val.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("bearer ")
+        || trimmed.starts_with("sk-")
+        || trimmed.starts_with("ghp_")
+        || trimmed.starts_with("github_pat_")
+        || trimmed.starts_with("xoxb-")
+        || trimmed.starts_with("xoxp-")
+        || trimmed.starts_with("-----begin ")
+}
+
+/// Pure validator & normalizer for `HarnessProfile` shared across HTTP CRUD, YAML loaders, and CLI.
+pub fn validate_and_normalize_harness_profile(
+    mut profile: HarnessProfile,
+) -> Result<HarnessProfile, String> {
+    profile.id = profile.id.trim().to_string();
+    validate_safe_domain_id(&profile.id, "harness.id")?;
+
+    profile.name = profile.name.trim().to_string();
+    if profile.name.is_empty() || profile.name.len() > 120 {
+        return Err("harness.name must be 1..=120 non-empty characters".into());
+    }
+
+    profile.description = profile.description.trim().to_string();
+    if profile.description.len() > 1_000 {
+        return Err("harness.description exceeds 1000 characters".into());
+    }
+
+    profile.binary = profile.binary.trim().to_string();
+    if profile.binary.is_empty()
+        || profile.binary.len() > 240
+        || profile
+            .binary
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("harness.binary must be a non-empty command or path without whitespace".into());
+    }
+
+    profile.managed_agent_dir = profile
+        .managed_agent_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(ref dir) = profile.managed_agent_dir
+        && (dir.len() > 400
+            || dir.chars().any(|c| c.is_control())
+            || dir.split(['/', '\\']).any(|seg| seg == ".."))
+    {
+        return Err("harness.managed_agent_dir contains invalid or traversal segments".into());
+    }
+
+    let mut norm_symlinks = Vec::with_capacity(profile.host_symlinks.len());
+    for raw in &profile.host_symlinks {
+        let s = raw.trim();
+        if !is_safe_relative_subpath(s) {
+            return Err(format!(
+                "harness.host_symlinks entry `{s}` must be a safe relative subpath without `..`"
+            ));
+        }
+        if !norm_symlinks.iter().any(|e| e == s) {
+            norm_symlinks.push(s.to_string());
+        }
+    }
+    profile.host_symlinks = norm_symlinks;
+
+    let mut norm_writable = Vec::with_capacity(profile.writable_dirs.len());
+    for raw in &profile.writable_dirs {
+        let s = raw.trim();
+        if !is_safe_relative_subpath(s) {
+            return Err(format!(
+                "harness.writable_dirs entry `{s}` must be a safe relative subpath without `..`"
+            ));
+        }
+        if !norm_writable.iter().any(|e| e == s) {
+            norm_writable.push(s.to_string());
+        }
+    }
+    profile.writable_dirs = norm_writable;
+
+    for (field, list) in [
+        ("harness.extra_extensions", &mut profile.extra_extensions),
+        ("harness.extra_skills", &mut profile.extra_skills),
+    ] {
+        let mut deduped = Vec::with_capacity(list.len());
+        for raw in list.iter() {
+            let s = raw.trim();
+            if s.is_empty()
+                || s.len() > 400
+                || s.chars().any(|c| c.is_control())
+                || s.split(['/', '\\']).any(|seg| seg == "..")
+            {
+                return Err(format!(
+                    "{field} entry `{s}` must be a valid non-empty path without `..`"
+                ));
+            }
+            if !deduped.iter().any(|e| e == s) {
+                deduped.push(s.to_string());
+            }
+        }
+        *list = deduped;
+    }
+
+    let mut norm_env = BTreeMap::new();
+    for (raw_k, raw_v) in profile.stage_env {
+        let k = raw_k.trim().to_string();
+        let v = raw_v.trim().to_string();
+        if k.is_empty()
+            || k.len() > 120
+            || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Err(format!(
+                "harness.stage_env key `{k}` must be an ASCII alphanumeric/_ identifier"
+            ));
+        }
+        if looks_like_secret_env_key(&k) || looks_like_secret_env_value(&v) {
+            return Err(format!(
+                "harness.stage_env `{k}` appears to contain a secret; use `env_passthrough` instead of storing secrets"
+            ));
+        }
+        if v.len() > 512 || v.chars().any(|c| c.is_control()) {
+            return Err(format!(
+                "harness.stage_env `{k}` value is too long or contains control characters"
+            ));
+        }
+        norm_env.insert(k, v);
+    }
+    profile.stage_env = norm_env;
+
+    let mut norm_passthrough = Vec::with_capacity(profile.env_passthrough.len());
+    for raw in &profile.env_passthrough {
+        let k = raw.trim();
+        if k.is_empty()
+            || k.len() > 120
+            || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Err(format!(
+                "harness.env_passthrough `{k}` must be an ASCII alphanumeric/_ env var name"
+            ));
+        }
+        if !norm_passthrough.iter().any(|e| e == k) {
+            norm_passthrough.push(k.to_string());
+        }
+    }
+    profile.env_passthrough = norm_passthrough;
+
+    validate_and_normalize_mcp_allowlist(&mut profile.mcp_allowlist, "harness.mcp_allowlist")?;
+
+    let mut norm_enabled = Vec::with_capacity(profile.enabled_models.len());
+    for raw in &profile.enabled_models {
+        let m = raw.trim();
+        if m.is_empty() || m.len() > 200 || m.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(format!(
+                "harness.enabled_models entry `{m}` must be a non-empty model id without whitespace"
+            ));
+        }
+        if !norm_enabled.iter().any(|e| e == m) {
+            norm_enabled.push(m.to_string());
+        }
+    }
+    profile.enabled_models = norm_enabled;
+
+    if let Some(ref mut refresh) = profile.catalog_refresh {
+        refresh.command = refresh
+            .command
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if refresh.command.is_empty() {
+            return Err(
+                "harness.catalog_refresh.command must contain at least an executable".into(),
+            );
+        }
+        for token in refresh
+            .command
+            .iter()
+            .chain(refresh.default_args.iter())
+            .chain(refresh.presets.iter())
+        {
+            if token.len() > 400 || token.chars().any(|c| c.is_control()) {
+                return Err("harness.catalog_refresh contains an invalid argument".into());
+            }
+        }
+        if refresh.timeout_secs < 5 || refresh.timeout_secs > 300 {
+            return Err("harness.catalog_refresh.timeout_secs must be between 5 and 300".into());
+        }
+    }
+
+    if profile.id == DEFAULT_HARNESS_ID {
+        profile.builtin = true;
+    }
+
+    Ok(profile)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -72,6 +490,9 @@ pub struct StageLaunchConfig {
     /// Defaults to `false` (`--no-approve`) for repo trust safety.
     #[serde(default)]
     pub trust_project_pi: bool,
+    /// Optional resolved target `HarnessProfile` (defaults to `pi-plain` when `None`).
+    #[serde(default)]
+    pub harness_profile: Option<HarnessProfile>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

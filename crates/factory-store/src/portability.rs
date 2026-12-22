@@ -1240,6 +1240,7 @@ impl FactoryStore {
                         work_root: REDACTED_LOCAL_PATH_PLACEHOLDER.to_string(),
                         projects_root: None,
                         max_concurrent_stages: None,
+                        provided_harnesses: vec![],
                         health: NodeHealth {
                             status: NodeStatus::Offline,
                             message: Some("Historical stub node created on bundle import".into()),

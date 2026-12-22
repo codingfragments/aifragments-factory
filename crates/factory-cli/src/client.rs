@@ -499,4 +499,83 @@ impl FactoryClient {
             .await?;
         Self::decode_json(resp).await
     }
+
+    // ---- Multi-Harness Profiles & Model Catalog ----
+
+    pub async fn list_harnesses(&self) -> CliResult<Vec<HarnessProfile>> {
+        let resp = self
+            .http
+            .get(self.endpoint(&["api", "harnesses"])?)
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
+    pub async fn import_harness(
+        &self,
+        req: &ImportHarnessProfileRequest,
+    ) -> CliResult<HarnessProfileActionResponse> {
+        let resp = self
+            .http
+            .post(self.endpoint(&["api", "harnesses", "import"])?)
+            .json(req)
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
+    pub async fn export_harness_yaml(&self, id: &str) -> CliResult<String> {
+        Self::check_id(id)?;
+        let resp = self
+            .http
+            .get(self.endpoint(&["api", "harnesses", id, "export.yaml"])?)
+            .send()
+            .await?;
+        Self::decode_text(resp).await
+    }
+
+    pub async fn delete_harness(&self, id: &str) -> CliResult<DeleteHarnessProfileResponse> {
+        Self::check_id(id)?;
+        let resp = self
+            .http
+            .delete(self.endpoint(&["api", "harnesses", id])?)
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
+    pub async fn get_harness_models(&self, id: &str) -> CliResult<HarnessCatalogSnapshot> {
+        Self::check_id(id)?;
+        let resp = self
+            .http
+            .get(self.endpoint(&["api", "harnesses", id, "models"])?)
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
+    pub async fn refresh_harness_catalog(
+        &self,
+        id: &str,
+        req: &RefreshHarnessCatalogRequest,
+    ) -> CliResult<RefreshHarnessCatalogResponse> {
+        Self::check_id(id)?;
+        let resp = self
+            .http
+            .post(self.endpoint(&["api", "harnesses", id, "refresh-catalog"])?)
+            .json(req)
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
+    pub async fn copy_host_catalog(&self, id: &str) -> CliResult<CopyHostCatalogResponse> {
+        Self::check_id(id)?;
+        let resp = self
+            .http
+            .post(self.endpoint(&["api", "harnesses", id, "copy-host-catalog"])?)
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
 }

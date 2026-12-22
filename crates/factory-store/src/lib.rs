@@ -66,6 +66,15 @@ pub struct RunClosureOutcome {
     pub first_closure: bool,
 }
 
+/// Result of attempting to delete a harness profile atomically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HarnessProfileDeleteOutcome {
+    Deleted,
+    NotFound,
+    BuiltInProtected,
+    ReferencedByPersonas { persona_ids: Vec<String> },
+}
+
 /// Result of attempting to delete a persona atomically.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PersonaDeleteOutcome {
@@ -130,6 +139,11 @@ const MIGRATIONS: &[MigrationSpec] = &[
     MigrationSpec {
         version: 10,
         sql: include_str!("../migrations/0010_run_comments.sql"),
+        requires_fk_rebuild: false,
+    },
+    MigrationSpec {
+        version: 11,
+        sql: include_str!("../migrations/0011_harness_profiles.sql"),
         requires_fk_rebuild: false,
     },
 ];
@@ -593,9 +607,10 @@ impl FactoryStore {
         let mux_kind = encode_enum(&node.mux_kind)?;
         let health_json = serde_json::to_string(&node.health)?;
         let cap_i64 = node.max_concurrent_stages.map(i64::from);
+        let harnesses_json = serde_json::to_string(&node.provided_harnesses)?;
         self.conn.execute(
-            "INSERT INTO nodes (id, label, transport_kind, mux_kind, ssh_host, work_root, projects_root, max_concurrent_stages, health_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO nodes (id, label, transport_kind, mux_kind, ssh_host, work_root, projects_root, max_concurrent_stages, provided_harnesses_json, health_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(id) DO UPDATE SET
                label = excluded.label,
                transport_kind = excluded.transport_kind,
@@ -604,6 +619,7 @@ impl FactoryStore {
                work_root = excluded.work_root,
                projects_root = excluded.projects_root,
                max_concurrent_stages = excluded.max_concurrent_stages,
+               provided_harnesses_json = excluded.provided_harnesses_json,
                health_json = excluded.health_json",
             params![
                 node.id.as_str(),
@@ -614,6 +630,7 @@ impl FactoryStore {
                 node.work_root,
                 node.projects_root,
                 cap_i64,
+                harnesses_json,
                 health_json,
             ],
         )?;
@@ -622,7 +639,7 @@ impl FactoryStore {
 
     pub fn list_nodes(&self) -> StoreResult<Vec<Node>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, label, transport_kind, mux_kind, ssh_host, work_root, projects_root, max_concurrent_stages, health_json
+            "SELECT id, label, transport_kind, mux_kind, ssh_host, work_root, projects_root, max_concurrent_stages, provided_harnesses_json, health_json
              FROM nodes ORDER BY id ASC",
         )?;
         let mut rows = stmt.query([])?;
@@ -631,7 +648,8 @@ impl FactoryStore {
             let transport_s: String = row.get(2)?;
             let mux_s: String = row.get(3)?;
             let cap_i64: Option<i64> = row.get(7)?;
-            let health_s: String = row.get(8)?;
+            let harnesses_s: String = row.get(8)?;
+            let health_s: String = row.get(9)?;
             out.push(Node {
                 id: NodeId(row.get(0)?),
                 label: row.get(1)?,
@@ -641,10 +659,175 @@ impl FactoryStore {
                 work_root: row.get(5)?,
                 projects_root: row.get(6)?,
                 max_concurrent_stages: cap_i64.and_then(|v| u32::try_from(v).ok()),
+                provided_harnesses: serde_json::from_str(&harnesses_s)?,
                 health: serde_json::from_str(&health_s)?,
             });
         }
         Ok(out)
+    }
+
+    /// Update the advertised `provided_harnesses` list on an existing Node atomically.
+    pub fn update_node_provided_harnesses(
+        &self,
+        node_id: &str,
+        provided_harnesses: &[String],
+    ) -> StoreResult<Node> {
+        let harnesses_json = serde_json::to_string(provided_harnesses)?;
+        self.with_write_tx(|tx| {
+            let affected = tx.execute(
+                "UPDATE nodes SET provided_harnesses_json = ?2 WHERE id = ?1",
+                params![node_id, harnesses_json],
+            )?;
+            if affected == 0 {
+                return Err(StoreError::NotFound {
+                    entity: "node",
+                    id: node_id.to_string(),
+                });
+            }
+            self.list_nodes()?
+                .into_iter()
+                .find(|n| n.id.as_str() == node_id)
+                .ok_or_else(|| StoreError::NotFound {
+                    entity: "node",
+                    id: node_id.to_string(),
+                })
+        })
+    }
+
+    // ---- Harness Profiles ----
+
+    pub fn upsert_harness_profile(&self, profile: &HarnessProfile) -> StoreResult<()> {
+        let kind_s = encode_enum(&profile.kind)?;
+        let profile_json = serde_json::to_string(profile)?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.conn.execute(
+            "INSERT INTO harness_profiles (id, name, kind, profile_json, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               kind = excluded.kind,
+               profile_json = excluded.profile_json,
+               updated_at_ms = excluded.updated_at_ms",
+            params![profile.id, profile.name, kind_s, profile_json, now_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_harness_profile_if_absent(&self, profile: &HarnessProfile) -> StoreResult<bool> {
+        let kind_s = encode_enum(&profile.kind)?;
+        let profile_json = serde_json::to_string(profile)?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let rows = self.conn.execute(
+            "INSERT OR IGNORE INTO harness_profiles (id, name, kind, profile_json, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![profile.id, profile.name, kind_s, profile_json, now_ms],
+        )?;
+        Ok(rows > 0)
+    }
+
+    pub fn update_harness_profile_if_exists(&self, profile: &HarnessProfile) -> StoreResult<bool> {
+        let kind_s = encode_enum(&profile.kind)?;
+        let profile_json = serde_json::to_string(profile)?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let rows = self.conn.execute(
+            "UPDATE harness_profiles
+             SET name = ?2, kind = ?3, profile_json = ?4, updated_at_ms = ?5
+             WHERE id = ?1",
+            params![profile.id, profile.name, kind_s, profile_json, now_ms],
+        )?;
+        Ok(rows > 0)
+    }
+
+    pub fn get_harness_profile(&self, id: &str) -> StoreResult<Option<HarnessProfile>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT profile_json FROM harness_profiles WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.map(|r| serde_json::from_str(&r).map_err(StoreError::from))
+            .transpose()
+    }
+
+    pub fn list_harness_profiles(&self) -> StoreResult<Vec<HarnessProfile>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT profile_json FROM harness_profiles ORDER BY id ASC")?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let raw: String = row.get(0)?;
+            out.push(serde_json::from_str(&raw)?);
+        }
+        Ok(out)
+    }
+
+    /// Atomically delete a harness profile only if it exists, is not the built-in default,
+    /// and is not referenced by any Persona (`default_harness_id`, `harness_priority`, or
+    /// `harness_model_overrides`). Also removes stale references from `nodes.provided_harnesses_json`.
+    pub fn delete_harness_profile_if_unreferenced(
+        &self,
+        id: &str,
+    ) -> StoreResult<HarnessProfileDeleteOutcome> {
+        if id == DEFAULT_HARNESS_ID {
+            return Ok(HarnessProfileDeleteOutcome::BuiltInProtected);
+        }
+        let tx = self.begin_tx(TransactionBehavior::Immediate)?;
+        let existing_raw: Option<String> = tx
+            .query_row(
+                "SELECT profile_json FROM harness_profiles WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(existing_raw) = existing_raw else {
+            tx.commit()?;
+            return Ok(HarnessProfileDeleteOutcome::NotFound);
+        };
+        let existing: HarnessProfile = serde_json::from_str(&existing_raw)?;
+        if existing.builtin {
+            tx.commit()?;
+            return Ok(HarnessProfileDeleteOutcome::BuiltInProtected);
+        }
+
+        let personas = self.list_personas()?;
+        let referencing: Vec<String> = personas
+            .into_iter()
+            .filter(|p| {
+                p.default_harness_id == id
+                    || p.harness_priority.iter().any(|h| h == id)
+                    || p.harness_model_overrides.contains_key(id)
+            })
+            .map(|p| p.id)
+            .collect();
+        if !referencing.is_empty() {
+            tx.commit()?;
+            return Ok(HarnessProfileDeleteOutcome::ReferencedByPersonas {
+                persona_ids: referencing,
+            });
+        }
+
+        tx.execute("DELETE FROM harness_profiles WHERE id = ?1", params![id])?;
+        // Clean deleted harness ID out of any Node's `provided_harnesses_json` list.
+        let nodes = self.list_nodes()?;
+        for node in nodes {
+            if node.provided_harnesses.iter().any(|h| h == id) {
+                let filtered: Vec<String> = node
+                    .provided_harnesses
+                    .into_iter()
+                    .filter(|h| h != id)
+                    .collect();
+                let json = serde_json::to_string(&filtered)?;
+                tx.execute(
+                    "UPDATE nodes SET provided_harnesses_json = ?2 WHERE id = ?1",
+                    params![node.id.as_str(), json],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(HarnessProfileDeleteOutcome::Deleted)
     }
 
     /// Count active or admitted `kind: harness` stage attempts currently occupying execution slots
@@ -4843,6 +5026,7 @@ impl FactoryStore {
             external_waits: self.list_external_waits(None, false)?,
             telemetry_summaries,
             personas: self.list_personas()?,
+            harness_profiles: self.list_harness_profiles()?,
             memory_docs: self.list_memory_docs()?,
             memory_proposals: self.list_memory_proposals()?,
             memory_awareness_events: self.list_memory_awareness_events()?,
@@ -6297,6 +6481,9 @@ mod tests {
                 skills: vec![],
                 extensions: vec![],
                 mcp_allowlist: McpAllowlist::default(),
+                default_harness_id: DEFAULT_HARNESS_ID.into(),
+                harness_priority: vec![],
+                harness_model_overrides: Default::default(),
             })
             .unwrap();
         reopened

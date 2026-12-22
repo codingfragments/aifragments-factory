@@ -28,6 +28,11 @@ pub enum HarnessError {
 
     #[error("command `{0}` is not supported by PTY fallback harness")]
     UnsupportedInPtyMode(&'static str),
+
+    #[error(
+        "harness profile `{profile_id}` uses kind `{kind}` which is not yet executable by PiHarnessAdapter"
+    )]
+    UnsupportedHarnessKind { profile_id: String, kind: String },
 }
 
 pub type HarnessResult<T> = Result<T, HarnessError>;

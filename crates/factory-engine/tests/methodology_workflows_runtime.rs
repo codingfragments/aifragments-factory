@@ -202,6 +202,9 @@ fn seed_builtin_personas(store: &FactoryStore) {
                 skills: vec![],
                 extensions: vec![],
                 mcp_allowlist: McpAllowlist::default(),
+                default_harness_id: DEFAULT_HARNESS_ID.into(),
+                harness_priority: vec![],
+                harness_model_overrides: Default::default(),
             })
             .unwrap();
     }
@@ -249,6 +252,7 @@ fn setup_env(tag: &str) -> TestEnv {
             work_root: work_root.to_string_lossy().into_owned(),
             projects_root: None,
             max_concurrent_stages: None,
+            provided_harnesses: vec![],
             health: NodeHealth {
                 status: NodeStatus::Online,
                 git_available: true,

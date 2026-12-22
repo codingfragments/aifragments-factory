@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::gates::GateType;
-use crate::harness::{HarnessEvent, MuxHandle};
+use crate::harness::{HarnessCatalogSnapshot, HarnessEvent, HarnessProfile, MuxHandle};
 use crate::memory::{
     FeedbackItem, FeedbackKind, FeedbackStatus, MemoryAwarenessEvent, MemoryDoc,
     MemoryProposalStatus,
@@ -10,8 +10,8 @@ use crate::memory::{
 use crate::persona::ResolvedPersona;
 use crate::workflow::{ArtifactRecord, DeliveryConfig, WorkflowSpecV2};
 use crate::workspace::{
-    ExternalRequirementRef, NodeHealth, Project, Repository, Requirement, RequirementPriority,
-    RequirementStatus, RequirementWorkKind, RequirementWorkspace, RunComment,
+    ExternalRequirementRef, Node, NodeHealth, Project, Repository, Requirement,
+    RequirementPriority, RequirementStatus, RequirementWorkKind, RequirementWorkspace, RunComment,
 };
 
 /// Normalized SSE event pushed over `GET /api/events`.
@@ -558,4 +558,84 @@ pub struct CommentTrackerPrLinkResponse {
     pub already_linked: bool,
     #[serde(default)]
     pub comment_url: Option<String>,
+}
+
+// ---- Multi-Harness Profile & Model Catalog Contracts ----
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HarnessProfileActionResponse {
+    pub ok: bool,
+    pub harness: HarnessProfile,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct DeleteHarnessProfileResponse {
+    pub ok: bool,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ImportHarnessProfileRequest {
+    /// Complete HarnessProfile YAML (or JSON) document.
+    pub yaml: String,
+    /// When true, replaces an existing non-builtin profile with the same ID.
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RefreshHarnessCatalogRequest {
+    /// When true, passes `--dry-run` (or previews without mutating `models.json`).
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Optional trailing arguments overriding `catalog_refresh.default_args` (e.g. a preset name).
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RefreshHarnessCatalogResponse {
+    pub ok: bool,
+    pub harness_id: String,
+    pub dry_run: bool,
+    pub changed: bool,
+    pub exit_code: i32,
+    #[serde(default)]
+    pub added: Vec<String>,
+    #[serde(default)]
+    pub removed: Vec<String>,
+    #[serde(default)]
+    pub notices: Vec<String>,
+    #[serde(default)]
+    pub stdout: String,
+    #[serde(default)]
+    pub stderr: String,
+    pub catalog: HarnessCatalogSnapshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CopyHostCatalogResponse {
+    pub ok: bool,
+    pub harness_id: String,
+    pub copied_files: Vec<String>,
+    pub catalog: HarnessCatalogSnapshot,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UpdateNodeHarnessesRequest {
+    pub provided_harnesses: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UpdateNodeHarnessesResponse {
+    pub ok: bool,
+    pub node: Node,
 }

@@ -133,6 +133,8 @@ pub struct AppState {
     pub require_peer_connect_info: AtomicBool,
     /// Serializes Persona CRUD mutations across SQLite and `<config_dir>/personas/*.yaml` write-through.
     pub persona_crud_lock: Mutex<()>,
+    /// Serializes Harness Profile CRUD mutations across SQLite and `<config_dir>/harnesses/*.yaml`.
+    pub harness_crud_lock: Mutex<()>,
     inbox_seqs: Mutex<BTreeMap<String, u64>>,
     attempt_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     run_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
@@ -222,6 +224,7 @@ impl AppState {
             auth_store: Mutex::new(None),
             require_peer_connect_info: AtomicBool::new(false),
             persona_crud_lock: Mutex::new(()),
+            harness_crud_lock: Mutex::new(()),
             inbox_seqs: Mutex::new(BTreeMap::new()),
             attempt_locks: Mutex::new(BTreeMap::new()),
             run_locks: Mutex::new(BTreeMap::new()),
@@ -1207,6 +1210,7 @@ impl AppState {
             work_root: self.work_root.to_string_lossy().into_owned(),
             projects_root: None,
             max_concurrent_stages: None,
+            provided_harnesses: vec![],
             health: health.clone(),
         });
         node.health = health;
@@ -1234,6 +1238,7 @@ impl AppState {
                 work_root: self.work_root.to_string_lossy().into_owned(),
                 projects_root: None,
                 max_concurrent_stages: None,
+                provided_harnesses: vec![],
                 health: NodeHealth {
                     status: NodeStatus::Offline,
                     message: Some("Unmeasured — awaiting initial health probe".into()),
@@ -1273,6 +1278,19 @@ impl AppState {
             }
         }
 
+        // Always ensure built-in default `pi-plain` harness profile exists and sync any
+        // `<config_dir>/harnesses/*.yaml` files on disk into SQLite.
+        if store.get_harness_profile(DEFAULT_HARNESS_ID)?.is_none() {
+            store.upsert_harness_profile(&builtin_pi_plain_profile())?;
+        }
+        if let Some(cfg_dir) = self.live_data_root()
+            && let Ok(profiles) = crate::config_dir::load_config_harnesses(&cfg_dir)
+        {
+            for profile in profiles {
+                let _ = store.upsert_harness_profile(&profile);
+            }
+        }
+
         drop(store);
         let _ = self.sync_all_memory_roots();
 
@@ -1299,6 +1317,7 @@ impl AppState {
     /// catalog into memory. Fails loudly if any workflow file in the directory is invalid.
     pub fn configure_local_config_dir(&self, dir: PathBuf) -> Result<(), String> {
         let workflows = crate::config_dir::load_config_workflows(&dir)?;
+        let harnesses = crate::config_dir::load_config_harnesses(&dir)?;
         self.set_live_data_root(dir.clone());
         *self
             .config_dir
@@ -1308,6 +1327,12 @@ impl AppState {
             .loaded_workflows
             .lock()
             .map_err(|_| "loaded_workflows mutex poisoned".to_string())? = Some(workflows);
+        if let Ok(store) = self.store.lock() {
+            let _ = store.insert_harness_profile_if_absent(&builtin_pi_plain_profile());
+            for profile in harnesses {
+                let _ = store.upsert_harness_profile(&profile);
+            }
+        }
         // P1 #7: Rebuild discovered tracker plugins WITH the active `config_dir` so
         // `<config_dir>/plugins/` strictly takes documented precedence over `./plugins/`!
         if !self.demo_mode {
@@ -1543,6 +1568,9 @@ pub(crate) fn default_live_personas() -> Vec<ResolvedPersona> {
             skills: vec![],
             extensions: vec!["factory-bridge.ts".into()],
             mcp_allowlist: McpAllowlist::default(),
+            default_harness_id: DEFAULT_HARNESS_ID.into(),
+            harness_priority: vec![],
+            harness_model_overrides: Default::default(),
         }
     };
     vec![

@@ -1,3 +1,4 @@
+pub mod catalog;
 pub mod error;
 pub mod pi;
 pub mod pty;
@@ -12,6 +13,10 @@ use factory_domain::{
 use factory_mux::MultiplexerAdapter;
 use factory_transport::NodeTransport;
 
+pub use catalog::{
+    expand_tilde_path, read_pi_model_catalog, resolve_host_pi_agent_dir, resolve_profile_agent_dir,
+    resolve_profile_root_dir,
+};
 pub use error::{HarnessError, HarnessResult};
 pub use pi::{FallbackRateSpec, PI_BRIDGE_SOURCE, PiHarnessAdapter};
 pub use pty::GenericPtyHarnessAdapter;

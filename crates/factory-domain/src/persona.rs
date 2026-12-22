@@ -3,6 +3,12 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::harness::DEFAULT_HARNESS_ID;
+
+fn default_persona_harness_id() -> String {
+    DEFAULT_HARNESS_ID.to_string()
+}
+
 /// Canonical built-in personas required by built-in workflows and recreated by live defaults.
 /// These cannot be deleted via the Persona CRUD API.
 pub const BUILTIN_PERSONA_IDS: &[&str] = &[
@@ -105,6 +111,15 @@ pub struct ResolvedPersona {
     pub skills: Vec<String>,
     pub extensions: Vec<String>,
     pub mcp_allowlist: McpAllowlist,
+    /// Preferred target harness profile ID (e.g. `pi-plain`, `pi-dd`, `codex`).
+    #[serde(default = "default_persona_harness_id")]
+    pub default_harness_id: String,
+    /// Ordered fallback harness profile IDs used when a Node does not provide `default_harness_id`.
+    #[serde(default)]
+    pub harness_priority: Vec<String>,
+    /// Optional per-harness model chains overriding `models` when running on a specific harness profile.
+    #[serde(default)]
+    pub harness_model_overrides: BTreeMap<String, Vec<ModelSpec>>,
 }
 
 /// Pure safe identifier validator (`[A-Za-z0-9_-]{1,128}`) shared across domain, store, daemon, and CLI.
@@ -217,32 +232,43 @@ pub fn validate_and_normalize_persona_domain(
     if persona.models.is_empty() {
         return Err("persona.models must include at least one primary model".into());
     }
-    for (idx, model) in persona.models.iter_mut().enumerate() {
-        model.provider = model.provider.trim().to_string();
-        model.id = model.id.trim().to_string();
-        if model.provider.is_empty()
-            || model.provider.len() > 80
-            || model
-                .provider
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control() || c == '/')
-        {
-            return Err(format!(
-                "persona.models[{idx}].provider must be a non-empty identifier without whitespace or `/`"
-            ));
+    validate_and_normalize_model_chain(&mut persona.models, "persona.models")?;
+
+    persona.default_harness_id = persona.default_harness_id.trim().to_string();
+    if persona.default_harness_id.is_empty() {
+        persona.default_harness_id = DEFAULT_HARNESS_ID.to_string();
+    }
+    validate_safe_domain_id(&persona.default_harness_id, "persona.default_harness_id")?;
+
+    let mut normalized_priority = Vec::with_capacity(persona.harness_priority.len());
+    for raw in &persona.harness_priority {
+        let h = raw.trim();
+        if h.is_empty() || h == persona.default_harness_id {
+            continue;
         }
-        if model.id.is_empty()
-            || model.id.len() > 120
-            || model
-                .id
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control())
-        {
-            return Err(format!(
-                "persona.models[{idx}].id must be a non-empty identifier without whitespace"
-            ));
+        validate_safe_domain_id(h, "persona.harness_priority")?;
+        if !normalized_priority.iter().any(|existing| existing == h) {
+            normalized_priority.push(h.to_string());
         }
     }
+    persona.harness_priority = normalized_priority;
+
+    let mut normalized_overrides = BTreeMap::new();
+    for (raw_hid, mut chain) in persona.harness_model_overrides {
+        let hid = raw_hid.trim().to_string();
+        validate_safe_domain_id(&hid, "persona.harness_model_overrides key")?;
+        if chain.is_empty() {
+            return Err(format!(
+                "persona.harness_model_overrides[{hid}] must include at least one model"
+            ));
+        }
+        validate_and_normalize_model_chain(
+            &mut chain,
+            &format!("persona.harness_model_overrides[{hid}]"),
+        )?;
+        normalized_overrides.insert(hid, chain);
+    }
+    persona.harness_model_overrides = normalized_overrides;
 
     if persona.max_transient_errors_before_failover == 0
         || persona.max_transient_errors_before_failover > 20
@@ -297,8 +323,52 @@ pub fn validate_and_normalize_persona_domain(
 
     validate_token_list(&mut persona.skills, "persona.skills", true)?;
     validate_token_list(&mut persona.extensions, "persona.extensions", true)?;
+    validate_and_normalize_mcp_allowlist(&mut persona.mcp_allowlist, "persona.mcp_allowlist")?;
+
+    Ok(persona)
+}
+
+/// Pure validator for an ordered model fallback chain.
+pub fn validate_and_normalize_model_chain(
+    models: &mut [ModelSpec],
+    field: &str,
+) -> Result<(), String> {
+    for (idx, model) in models.iter_mut().enumerate() {
+        model.provider = model.provider.trim().to_string();
+        model.id = model.id.trim().to_string();
+        if model.provider.is_empty()
+            || model.provider.len() > 80
+            || model
+                .provider
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || c == '/')
+        {
+            return Err(format!(
+                "{field}[{idx}].provider must be a non-empty identifier without whitespace or `/`"
+            ));
+        }
+        if model.id.is_empty()
+            || model.id.len() > 120
+            || model
+                .id
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(format!(
+                "{field}[{idx}].id must be a non-empty identifier without whitespace"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Pure validator & normalizer for an opt-in `McpAllowlist` shared across Personas and Harness Profiles.
+pub fn validate_and_normalize_mcp_allowlist(
+    allowlist: &mut McpAllowlist,
+    owner_label: &str,
+) -> Result<(), String> {
     let mut seen_servers = std::collections::BTreeSet::new();
-    for (idx, srv) in persona.mcp_allowlist.servers.iter_mut().enumerate() {
+    for (idx, srv) in allowlist.servers.iter_mut().enumerate() {
         srv.name = srv.name.trim().to_string();
         if srv.name.is_empty()
             || srv.name.len() > 80
@@ -308,12 +378,12 @@ pub fn validate_and_normalize_persona_domain(
                 .any(|c| c.is_whitespace() || c.is_control())
         {
             return Err(format!(
-                "persona.mcp_allowlist.servers[{idx}].name must be a non-empty identifier without whitespace"
+                "{owner_label}.servers[{idx}].name must be a non-empty identifier without whitespace"
             ));
         }
         if !seen_servers.insert(srv.name.clone()) {
             return Err(format!(
-                "duplicate MCP server name `{}` in persona.mcp_allowlist.servers",
+                "duplicate MCP server name `{}` in {owner_label}.servers",
                 srv.name
             ));
         }
@@ -367,29 +437,59 @@ pub fn validate_and_normalize_persona_domain(
                 return Err(format!("MCP server `{}` contains an invalid arg", srv.name));
             }
         }
-        validate_token_list(
-            &mut srv.env_passthrough,
-            &format!("persona.mcp_allowlist.servers[{idx}].env_passthrough"),
-            false,
-        )?;
-        for env_name in &srv.env_passthrough {
-            if !env_name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        let mut normalized_env = Vec::with_capacity(srv.env_passthrough.len());
+        for raw in &srv.env_passthrough {
+            let env_name = raw.trim();
+            if env_name.is_empty()
+                || env_name.len() > 120
+                || !env_name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
             {
                 return Err(format!(
                     "MCP server `{}` env_passthrough `{env_name}` must be an env var name (ASCII alphanumeric/_)",
                     srv.name
                 ));
             }
+            if !normalized_env.iter().any(|e| e == env_name) {
+                normalized_env.push(env_name.to_string());
+            }
         }
+        srv.env_passthrough = normalized_env;
     }
-
-    Ok(persona)
+    Ok(())
 }
 
 impl ResolvedPersona {
     pub fn primary_model(&self) -> Option<&ModelSpec> {
         self.models.first()
+    }
+
+    /// Return the ordered list of preferred harness profile IDs for this Persona
+    /// (`default_harness_id` first, followed by `harness_priority` without duplicates).
+    pub fn ordered_harness_preferences(&self) -> Vec<&str> {
+        let mut out = Vec::with_capacity(1 + self.harness_priority.len());
+        let def = self.default_harness_id.trim();
+        if !def.is_empty() {
+            out.push(def);
+        } else {
+            out.push(DEFAULT_HARNESS_ID);
+        }
+        for h in &self.harness_priority {
+            let trimmed = h.trim();
+            if !trimmed.is_empty() && !out.contains(&trimmed) {
+                out.push(trimmed);
+            }
+        }
+        out
+    }
+
+    /// Resolve the effective model chain for `harness_id`, falling back to `self.models`.
+    pub fn effective_models_for_harness(&self, harness_id: &str) -> &[ModelSpec] {
+        self.harness_model_overrides
+            .get(harness_id)
+            .filter(|v| !v.is_empty())
+            .map(Vec::as_slice)
+            .unwrap_or(&self.models)
     }
 }

@@ -793,6 +793,7 @@ mod tests {
                 work_root: "/tmp".into(),
                 projects_root: None,
                 max_concurrent_stages: None,
+                provided_harnesses: vec![],
                 health: NodeHealth {
                     status: NodeStatus::Online,
                     message: None,
@@ -913,6 +914,9 @@ mod tests {
                 skills: vec![],
                 extensions: vec![],
                 mcp_allowlist: McpAllowlist::default(),
+                default_harness_id: DEFAULT_HARNESS_ID.into(),
+                harness_priority: vec![],
+                harness_model_overrides: Default::default(),
             })
             .unwrap();
         let resolved = store
@@ -1636,6 +1640,9 @@ mod tests {
                 skills: vec![],
                 extensions: vec![],
                 mcp_allowlist: McpAllowlist::default(),
+                default_harness_id: DEFAULT_HARNESS_ID.into(),
+                harness_priority: vec![],
+                harness_model_overrides: Default::default(),
             })
             .unwrap();
 
@@ -9440,6 +9447,7 @@ if (req.method === 'pr.poll') {{
                 work_root: work_root.to_string_lossy().into_owned(),
                 projects_root: None,
                 max_concurrent_stages: None,
+                provided_harnesses: vec![],
                 health: NodeHealth {
                     status: NodeStatus::Online,
                     message: None,
@@ -10071,6 +10079,9 @@ if (req.method === 'pr.poll') {{
                     env_passthrough: vec!["SEC_AUDIT_TOKEN".into()],
                 }],
             },
+            default_harness_id: DEFAULT_HARNESS_ID.into(),
+            harness_priority: vec![],
+            harness_model_overrides: Default::default(),
         };
         let create_resp = app
             .clone()
@@ -12857,6 +12868,305 @@ stages:
             let prs = store.list_change_repo_prs(Some(ch_m_id)).unwrap();
             assert!(prs.iter().all(|p| p.state == ChangePrState::Merged));
         }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn harness_profiles_crud_import_export_catalog_refresh_and_node_bindings() {
+        let tmp = std::env::temp_dir().join(format!(
+            "factory-harness-api-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let work_root = tmp.join("work");
+        let managed_agent = tmp.join("harnesses/pi-gw/agent");
+        std::fs::create_dir_all(&work_root).unwrap();
+        std::fs::create_dir_all(&managed_agent).unwrap();
+
+        let store = FactoryStore::open(tmp.join("state.db")).unwrap();
+        let state = AppState::new(
+            store,
+            Arc::new(LocalTransport::local()),
+            Arc::new(FakeMux::new()),
+            Arc::new(PiHarnessAdapter::new()),
+            work_root.clone(),
+            false,
+        );
+        state.set_live_data_root(tmp.clone());
+        state.ensure_live_defaults().unwrap();
+        let app = build_app(state.clone());
+
+        // 1. Built-in `pi-plain` exists and cannot be deleted.
+        let r_list = app
+            .clone()
+            .oneshot(Request::get("/api/harnesses").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r_list.status(), StatusCode::OK);
+        let list: Vec<HarnessProfile> = serde_json::from_slice(
+            &axum::body::to_bytes(r_list.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(list.iter().any(|h| h.id == DEFAULT_HARNESS_ID && h.builtin));
+
+        let r_del_builtin = app
+            .clone()
+            .oneshot(
+                Request::delete("/api/harnesses/pi-plain")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_del_builtin.status(), StatusCode::CONFLICT);
+
+        // 2. Reject secret-looking `stage_env` on POST /api/harnesses.
+        let mut bad_secret = builtin_pi_plain_profile();
+        bad_secret.id = "pi-bad".into();
+        bad_secret.builtin = false;
+        bad_secret
+            .stage_env
+            .insert("MY_API_KEY".into(), "sk-secret123".into());
+        let r_secret = app
+            .clone()
+            .oneshot(
+                Request::post("/api/harnesses")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_string(&bad_secret).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_secret.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Create a tiny executable refresh script that writes models.json into PI_CODING_AGENT_DIR
+        //    and prints structured JSON (`changed`, `added`, `removed`, `notices`).
+        let refresh_script = tmp.join("refresh.mjs");
+        std::fs::write(
+            &refresh_script,
+            r#"import fs from "node:fs";
+import path from "node:path";
+const dryRun = process.argv.includes("--dry-run");
+const dir = process.env.PI_CODING_AGENT_DIR;
+const target = path.join(dir, "models.json");
+const doc = {
+  providers: {
+    "gw-alpha": {
+      baseUrl: "https://gateway.example.invalid/v1",
+      models: [
+        { id: "vendor/model-x", name: "Model X", reasoning: true, contextWindow: 200000, maxTokens: 64000, cost: { input: 3, output: 15 } }
+      ]
+    }
+  }
+};
+if (!dryRun) {
+  fs.writeFileSync(target, JSON.stringify(doc, null, 2));
+}
+process.stdout.write(JSON.stringify({ changed: true, added: ["gw-alpha/vendor/model-x"], removed: [], notices: [dryRun ? "preview" : "written"] }));
+"#,
+        )
+        .unwrap();
+
+        // 4. Import a managed harness profile via YAML (`POST /api/harnesses/import`).
+        let gw_profile = HarnessProfile {
+            id: "pi-gw".into(),
+            name: "Pi Gateway".into(),
+            description: "Managed gateway profile".into(),
+            kind: HarnessKind::Pi,
+            binary: "pi".into(),
+            builtin: false,
+            agent_dir_mode: HarnessAgentDirMode::FactoryManaged,
+            managed_agent_dir: Some(managed_agent.to_string_lossy().into_owned()),
+            host_symlinks: vec![],
+            extra_extensions: vec![],
+            extra_skills: vec![],
+            stage_env: std::collections::BTreeMap::from([("GW_MODE".into(), "strict".into())]),
+            env_passthrough: vec![],
+            mcp_allowlist: McpAllowlist::default(),
+            enabled_models: vec!["gw-alpha/vendor/model-x".into()],
+            writable_dirs: vec![],
+            catalog_refresh: Some(HarnessCatalogRefreshSpec {
+                command: vec!["node".into(), refresh_script.to_string_lossy().into_owned()],
+                default_args: vec!["--json".into()],
+                presets: vec!["default".into()],
+                timeout_secs: 20,
+            }),
+        };
+        let yaml_in = serde_yaml::to_string(&gw_profile).unwrap();
+        let r_import = app
+            .clone()
+            .oneshot(
+                Request::post("/api/harnesses/import")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_string(&ImportHarnessProfileRequest {
+                            yaml: yaml_in,
+                            overwrite: false,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_import.status(), StatusCode::OK);
+        assert!(tmp.join("harnesses/pi-gw.yaml").is_file());
+
+        // Export returns valid YAML for `pi-gw`.
+        let r_export = app
+            .clone()
+            .oneshot(
+                Request::get("/api/harnesses/pi-gw/export.yaml")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_export.status(), StatusCode::OK);
+        let exported_yaml = String::from_utf8(
+            axum::body::to_bytes(r_export.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(exported_yaml.contains("id: pi-gw"));
+
+        // 5. Dry-run catalog refresh previews `added` without writing models.json; live refresh writes & discovers model!
+        let r_dry = app
+            .clone()
+            .oneshot(
+                Request::post("/api/harnesses/pi-gw/refresh-catalog")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"dry_run":true,"args":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_dry.status(), StatusCode::OK);
+        let dry_resp: RefreshHarnessCatalogResponse = serde_json::from_slice(
+            &axum::body::to_bytes(r_dry.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(dry_resp.ok && dry_resp.dry_run && dry_resp.changed);
+        assert_eq!(dry_resp.added, vec!["gw-alpha/vendor/model-x"]);
+        assert!(!managed_agent.join("models.json").exists());
+
+        let r_live = app
+            .clone()
+            .oneshot(
+                Request::post("/api/harnesses/pi-gw/refresh-catalog")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"dry_run":false,"args":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_live.status(), StatusCode::OK);
+        let live_resp: RefreshHarnessCatalogResponse = serde_json::from_slice(
+            &axum::body::to_bytes(r_live.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(live_resp.ok && !live_resp.dry_run);
+        assert_eq!(live_resp.catalog.models.len(), 1);
+        assert_eq!(
+            live_resp.catalog.models[0].qualified_id,
+            "gw-alpha/vendor/model-x"
+        );
+
+        // 6. Bind `local` node to provide `pi-plain` + `pi-gw`, and bind a persona to `pi-gw`.
+        let r_node = app
+            .clone()
+            .oneshot(
+                Request::put("/api/nodes/local/harnesses")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"provided_harnesses":["pi-plain","pi-gw"]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_node.status(), StatusCode::OK);
+
+        let mut explorer = state
+            .store
+            .lock()
+            .unwrap()
+            .get_persona("staff-explorer")
+            .unwrap()
+            .unwrap();
+        explorer.default_harness_id = "pi-gw".into();
+        explorer.harness_priority = vec!["pi-plain".into()];
+        explorer.models = vec![ModelSpec {
+            provider: "gw-alpha".into(),
+            id: "vendor/model-x".into(),
+            thinking: ThinkingLevel::Medium,
+        }];
+        let r_upd_p = app
+            .clone()
+            .oneshot(
+                Request::put("/api/personas/staff-explorer")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_string(&explorer).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_upd_p.status(), StatusCode::OK);
+
+        // Referenced harness cannot be deleted (409 Conflict).
+        let r_del_ref = app
+            .clone()
+            .oneshot(
+                Request::delete("/api/harnesses/pi-gw")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_del_ref.status(), StatusCode::CONFLICT);
+
+        // Reassign persona back to `pi-plain`, then delete `pi-gw` cleanly (also prunes Node binding).
+        explorer.default_harness_id = "pi-plain".into();
+        explorer.harness_priority.clear();
+        let r_upd_p2 = app
+            .clone()
+            .oneshot(
+                Request::put("/api/personas/staff-explorer")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_string(&explorer).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_upd_p2.status(), StatusCode::OK);
+
+        let r_del_ok = app
+            .clone()
+            .oneshot(
+                Request::delete("/api/harnesses/pi-gw")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_del_ok.status(), StatusCode::OK);
+        assert!(!tmp.join("harnesses/pi-gw.yaml").exists());
+        let local_node = state
+            .store
+            .lock()
+            .unwrap()
+            .list_nodes()
+            .unwrap()
+            .into_iter()
+            .find(|n| n.id.as_str() == "local")
+            .unwrap();
+        assert_eq!(local_node.provided_harnesses, vec!["pi-plain".to_string()]);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

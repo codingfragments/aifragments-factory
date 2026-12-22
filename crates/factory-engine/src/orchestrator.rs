@@ -152,6 +152,7 @@ impl FactoryEngine {
                     work_root: self.work_root.to_string_lossy().into_owned(),
                     projects_root: None,
                     max_concurrent_stages: None,
+                    provided_harnesses: vec![],
                     health: NodeHealth {
                         status: NodeStatus::Online,
                         message: None,
@@ -1275,16 +1276,56 @@ impl FactoryEngine {
                     .await?;
         }
 
+        let resolved_harness_profile = with_store(store, |s| {
+            let profiles = s.list_harness_profiles()?;
+            let exec_node_id = attempt
+                .node_id
+                .as_ref()
+                .map(|n| n.as_str())
+                .unwrap_or(self.transport.node_id().as_str());
+            let node = s
+                .list_nodes()?
+                .into_iter()
+                .find(|n| n.id.as_str() == exec_node_id);
+            let mut resolved =
+                resolve_target_harness_profile(persona, node.as_ref(), &profiles)?;
+            // If a FactoryManaged profile leaves `managed_agent_dir` unset, derive it relative to
+            // the coordinator's config dir (parent of `work_root`, e.g. `~/.aifragments-factory`).
+            if resolved.agent_dir_mode == HarnessAgentDirMode::FactoryManaged
+                && resolved.managed_agent_dir.is_none()
+            {
+                let base_dir = self
+                    .work_root
+                    .parent()
+                    .unwrap_or(self.work_root.as_path());
+                resolved.managed_agent_dir = Some(
+                    base_dir
+                        .join("harnesses")
+                        .join(&resolved.id)
+                        .join("agent")
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+            Ok(resolved)
+        })?;
+
+        let mut effective_persona = persona.clone();
+        effective_persona.models = persona
+            .effective_models_for_harness(&resolved_harness_profile.id)
+            .to_vec();
+
         let launch_cfg = StageLaunchConfig {
             stage_run_id: attempt.id.clone(),
             workspace: active_workspace.clone(),
             bundle_dir: published.remote_dir.to_string_lossy().into_owned(),
             stage_dir: stage_dir.to_string_lossy().into_owned(),
             session_id: format!("pi-{}", attempt.id),
-            persona: persona.clone(),
+            persona: effective_persona,
             initial_prompt: effective_stage_prompt,
             budget_cap_usd: persona.stage_budget_cap_usd,
             trust_project_pi: project.trust_project_pi,
+            harness_profile: Some(resolved_harness_profile),
         };
 
         let session_label = format!("{}-{}", project.slug, requirement.slug);
@@ -7690,6 +7731,57 @@ fn append_change_assignment_to_prompt(base_prompt: &str, change: &Change) -> Str
     out
 }
 
+/// Resolve the target `HarnessProfile` for a Persona executing on an optional `Node`.
+///
+/// Precedence:
+/// 1. Walk `persona.ordered_harness_preferences()` (`default_harness_id`, then `harness_priority`).
+/// 2. Skip any harness not advertised by `node.provided_harnesses` (when non-empty).
+/// 3. Return the first registered profile (with implicit built-in `pi-plain` fallback when
+///    `pi-plain` was requested and not yet seeded in SQLite).
+pub fn resolve_target_harness_profile(
+    persona: &ResolvedPersona,
+    node: Option<&Node>,
+    profiles: &[HarnessProfile],
+) -> EngineResult<HarnessProfile> {
+    let prefs = persona.ordered_harness_preferences();
+    let node_allows = |hid: &str| match node {
+        Some(n) if !n.provided_harnesses.is_empty() => {
+            n.provided_harnesses.iter().any(|p| p == hid)
+        }
+        _ => true,
+    };
+
+    let mut rejected_by_node = false;
+    for hid in &prefs {
+        if !node_allows(hid) {
+            rejected_by_node = true;
+            continue;
+        }
+        if let Some(found) = profiles.iter().find(|p| p.id == *hid) {
+            return Ok(found.clone());
+        }
+        if *hid == DEFAULT_HARNESS_ID {
+            return Ok(builtin_pi_plain_profile());
+        }
+    }
+
+    if rejected_by_node {
+        let node_label = node.map(|n| n.id.as_str()).unwrap_or("unknown");
+        let provided = node
+            .map(|n| n.provided_harnesses.clone())
+            .unwrap_or_default();
+        return Err(EngineError::InvalidState(format!(
+            "node `{node_label}` does not provide any harness requested by persona `{}` (requested: {prefs:?}; node provides: {provided:?})",
+            persona.id
+        )));
+    }
+
+    Err(EngineError::NotFound {
+        entity: "harness_profile",
+        id: persona.default_harness_id.clone(),
+    })
+}
+
 fn append_operator_comments_to_prompt(base_prompt: String, comments: &[RunComment]) -> String {
     if comments.is_empty() {
         return base_prompt;
@@ -8119,5 +8211,91 @@ mod operator_comment_prompt_tests {
         let first = appended.find("Use Postgres").unwrap();
         let second = appended.find("Never touch vendored code").unwrap();
         assert!(first < second, "comments must stay in chronological order");
+    }
+
+    #[test]
+    fn target_harness_resolution_respects_priority_node_filter_and_model_overrides() {
+        let plain = builtin_pi_plain_profile();
+        let mut gw = builtin_pi_plain_profile();
+        gw.id = "pi-gw".into();
+        gw.name = "Pi Gateway".into();
+        gw.builtin = false;
+        gw.agent_dir_mode = HarnessAgentDirMode::FactoryManaged;
+
+        let mut persona = ResolvedPersona {
+            id: "staff-architect".into(),
+            name: "Staff Architect".into(),
+            role: "Plan".into(),
+            system_instructions: "Plan".into(),
+            models: vec![ModelSpec {
+                provider: "openai".into(),
+                id: "gpt-6.3-astra".into(),
+                thinking: ThinkingLevel::High,
+            }],
+            max_transient_errors_before_failover: 2,
+            stage_budget_cap_usd: None,
+            skills: vec![],
+            extensions: vec![],
+            mcp_allowlist: McpAllowlist::default(),
+            default_harness_id: "pi-gw".into(),
+            harness_priority: vec!["pi-plain".into()],
+            harness_model_overrides: std::collections::BTreeMap::from([(
+                "pi-gw".into(),
+                vec![ModelSpec {
+                    provider: "gw-anthropic".into(),
+                    id: "anthropic/claude-opus-4-8".into(),
+                    thinking: ThinkingLevel::High,
+                }],
+            )]),
+        };
+
+        let profiles = vec![plain.clone(), gw.clone()];
+
+        // 1. Node advertising both picks default `pi-gw` and uses its model override.
+        let node_both = Node {
+            id: NodeId::local(),
+            label: "local".into(),
+            transport_kind: TransportKind::Local,
+            mux_kind: MuxKind::Rex,
+            ssh_host: None,
+            work_root: "/tmp/work".into(),
+            projects_root: None,
+            max_concurrent_stages: None,
+            provided_harnesses: vec!["pi-plain".into(), "pi-gw".into()],
+            health: NodeHealth {
+                status: NodeStatus::Online,
+                message: None,
+                git_available: true,
+                mux_available: true,
+                harness_available: true,
+                checked_at_ms: 1,
+            },
+        };
+        let picked = resolve_target_harness_profile(&persona, Some(&node_both), &profiles).unwrap();
+        assert_eq!(picked.id, "pi-gw");
+        assert_eq!(
+            persona.effective_models_for_harness(&picked.id)[0].qualified_id(),
+            "gw-anthropic/anthropic/claude-opus-4-8"
+        );
+
+        // 2. Node advertising ONLY `pi-plain` falls back to `harness_priority` -> `pi-plain`.
+        let mut node_plain_only = node_both.clone();
+        node_plain_only.provided_harnesses = vec!["pi-plain".into()];
+        let fallback =
+            resolve_target_harness_profile(&persona, Some(&node_plain_only), &profiles).unwrap();
+        assert_eq!(fallback.id, "pi-plain");
+        assert_eq!(
+            persona.effective_models_for_harness(&fallback.id)[0].qualified_id(),
+            "openai/gpt-6.3-astra"
+        );
+
+        // 3. Node advertising only `codex-cli` rejects cleanly with InvalidState.
+        let mut node_codex = node_both;
+        node_codex.provided_harnesses = vec!["codex-cli".into()];
+        persona.harness_priority.clear();
+        let err = resolve_target_harness_profile(&persona, Some(&node_codex), &profiles)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not provide any harness"));
     }
 }

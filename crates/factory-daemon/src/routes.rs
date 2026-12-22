@@ -14,8 +14,8 @@ use factory_engine::{FactoryEngine, StartRequirementInput};
 use factory_harness::HarnessAdapter;
 use factory_memory::{MemoryRepository, apply_memory_promotion};
 use factory_store::FactoryStore;
-use factory_store::PersonaDeleteOutcome;
 use factory_store::auth::{TokenScope, VerifiedToken};
+use factory_store::{HarnessProfileDeleteOutcome, PersonaDeleteOutcome};
 use serde::Deserialize;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
@@ -39,6 +39,29 @@ pub fn api_router(state: Arc<AppState>) -> Router {
             "/api/personas/{id}",
             put(put_update_persona).delete(delete_persona),
         )
+        .route(
+            "/api/harnesses",
+            get(get_harnesses).post(post_create_harness),
+        )
+        .route("/api/harnesses/import", post(post_import_harness))
+        .route(
+            "/api/harnesses/{id}",
+            put(put_update_harness).delete(delete_harness),
+        )
+        .route(
+            "/api/harnesses/{id}/export.yaml",
+            get(get_export_harness_yaml),
+        )
+        .route("/api/harnesses/{id}/models", get(get_harness_models))
+        .route(
+            "/api/harnesses/{id}/refresh-catalog",
+            post(post_refresh_harness_catalog),
+        )
+        .route(
+            "/api/harnesses/{id}/copy-host-catalog",
+            post(post_copy_host_catalog),
+        )
+        .route("/api/nodes/{id}/harnesses", put(put_node_harnesses))
         .route("/api/events", get(get_events_sse))
         .route("/api/runs/{run_id}/events", get(get_run_events))
         .route(
@@ -577,6 +600,7 @@ async fn post_launch_stage(
         initial_prompt: req.prompt,
         budget_cap_usd: None,
         trust_project_pi: effective_trust,
+        harness_profile: None,
     };
 
     let prep_result: ApiResult<(String, SpawnSpec)> = async {
@@ -3310,6 +3334,7 @@ async fn post_create_persona(
         .store
         .lock()
         .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+    validate_persona_harness_references(&store, &persona)?;
 
     // Check target path collision AND reject same-ID files added on disk after startup BEFORE mutating SQLite!
     if let Some(ref dir) = cfg_dir {
@@ -3402,6 +3427,7 @@ async fn put_update_persona(
         .store
         .lock()
         .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+    validate_persona_harness_references(&store, &persona)?;
 
     if let Some(ref dir) = cfg_dir {
         crate::config_dir::resolve_persona_file_path(dir, &persona.id)
@@ -3928,4 +3954,681 @@ async fn validate_local_git_default_branch(
             repo_dir.display()
         ))),
     }
+}
+
+// ---- Multi-Harness Profiles, Model Catalog & Node Harness Bindings ----
+
+fn validate_persona_harness_references(
+    store: &FactoryStore,
+    persona: &ResolvedPersona,
+) -> ApiResult<()> {
+    let profiles = store.list_harness_profiles()?;
+    let exists = |id: &str| id == DEFAULT_HARNESS_ID || profiles.iter().any(|p| p.id == id);
+    if !exists(&persona.default_harness_id) {
+        return Err(ApiError::BadRequest(format!(
+            "unknown persona.default_harness_id `{}`",
+            persona.default_harness_id
+        )));
+    }
+    for hid in &persona.harness_priority {
+        if !exists(hid) {
+            return Err(ApiError::BadRequest(format!(
+                "unknown harness `{hid}` in persona.harness_priority"
+            )));
+        }
+    }
+    for hid in persona.harness_model_overrides.keys() {
+        if !exists(hid) {
+            return Err(ApiError::BadRequest(format!(
+                "unknown harness `{hid}` in persona.harness_model_overrides"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn harness_config_base_dir(state: &AppState) -> std::path::PathBuf {
+    state
+        .live_data_root()
+        .or_else(|| state.work_root.parent().map(StdPath::to_path_buf))
+        .unwrap_or_else(|| state.work_root.clone())
+}
+
+fn demo_catalog_for_profile(profile: &HarnessProfile) -> HarnessCatalogSnapshot {
+    let models = match profile.kind {
+        HarnessKind::Pi => vec![
+            HarnessModelInfo {
+                provider: "anthropic".into(),
+                id: "claude-sonnet-4-6".into(),
+                qualified_id: "anthropic/claude-sonnet-4-6".into(),
+                name: "Claude Sonnet 4.6".into(),
+                source: HarnessModelSource::Builtin,
+                reasoning: true,
+                context_window: Some(200_000),
+                max_tokens: Some(64_000),
+                cost_input_per_m: Some(3.0),
+                cost_output_per_m: Some(15.0),
+                base_url_host: Some("api.anthropic.com".into()),
+                curated: true,
+            },
+            HarnessModelInfo {
+                provider: "openai".into(),
+                id: "gpt-6.3-astra".into(),
+                qualified_id: "openai/gpt-6.3-astra".into(),
+                name: "GPT-6.3 Astra".into(),
+                source: HarnessModelSource::Builtin,
+                reasoning: true,
+                context_window: Some(272_000),
+                max_tokens: Some(128_000),
+                cost_input_per_m: Some(8.0),
+                cost_output_per_m: Some(40.0),
+                base_url_host: Some("api.openai.com".into()),
+                curated: true,
+            },
+        ],
+        _ => vec![HarnessModelInfo {
+            provider: "openai".into(),
+            id: "gpt-6.3-astra".into(),
+            qualified_id: "openai/gpt-6.3-astra".into(),
+            name: "GPT-6.3 Astra".into(),
+            source: HarnessModelSource::Custom,
+            reasoning: true,
+            context_window: Some(272_000),
+            max_tokens: Some(128_000),
+            cost_input_per_m: Some(8.0),
+            cost_output_per_m: Some(40.0),
+            base_url_host: None,
+            curated: true,
+        }],
+    };
+    HarnessCatalogSnapshot {
+        harness_id: profile.id.clone(),
+        agent_dir: "~/.aifragments-factory/demo".into(),
+        models_json_exists: true,
+        models_store_exists: true,
+        last_modified_ms: Some(chrono::Utc::now().timestamp_millis()),
+        models,
+        warnings: vec![],
+    }
+}
+
+async fn get_harnesses(State(state): State<Arc<AppState>>) -> ApiResult<Json<Vec<HarnessProfile>>> {
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+    Ok(Json(store.list_harness_profiles()?))
+}
+
+async fn post_create_harness(
+    State(state): State<Arc<AppState>>,
+    payload: Result<Json<HarnessProfile>, JsonRejection>,
+) -> ApiResult<Json<HarnessProfileActionResponse>> {
+    let Json(payload) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+    let mut profile =
+        validate_and_normalize_harness_profile(payload).map_err(ApiError::BadRequest)?;
+    if profile.id != DEFAULT_HARNESS_ID {
+        profile.builtin = false;
+    }
+
+    let _crud_guard = state
+        .harness_crud_lock
+        .lock()
+        .map_err(|_| ApiError::Internal("harness_crud_lock poisoned".into()))?;
+    let cfg_dir = if state.demo_mode {
+        None
+    } else {
+        state.live_data_root()
+    };
+
+    {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let inserted = store.insert_harness_profile_if_absent(&profile)?;
+        if !inserted {
+            return Err(ApiError::Conflict(format!(
+                "harness profile `{}` already exists",
+                profile.id
+            )));
+        }
+        if let Some(dir) = cfg_dir
+            && let Err(err) = crate::config_dir::write_harness_profile_yaml(&dir, &profile)
+        {
+            let _ = store.delete_harness_profile_if_unreferenced(&profile.id);
+            return Err(ApiError::Internal(format!(
+                "failed to write harness YAML for `{}`: {err}",
+                profile.id
+            )));
+        }
+    }
+
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "harness_created".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    Ok(Json(HarnessProfileActionResponse {
+        ok: true,
+        harness: profile,
+    }))
+}
+
+async fn post_import_harness(
+    State(state): State<Arc<AppState>>,
+    payload: Result<Json<ImportHarnessProfileRequest>, JsonRejection>,
+) -> ApiResult<Json<HarnessProfileActionResponse>> {
+    let Json(req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+    if req.yaml.trim().is_empty() || req.yaml.len() > 128 * 1024 {
+        return Err(ApiError::BadRequest(
+            "harness YAML must be 1..=131072 bytes".into(),
+        ));
+    }
+    let parsed: HarnessProfile = serde_yaml::from_str(&req.yaml)
+        .map_err(|e| ApiError::BadRequest(format!("invalid harness YAML/JSON: {e}")))?;
+    let mut profile =
+        validate_and_normalize_harness_profile(parsed).map_err(ApiError::BadRequest)?;
+    if profile.id != DEFAULT_HARNESS_ID {
+        profile.builtin = false;
+    }
+
+    let _crud_guard = state
+        .harness_crud_lock
+        .lock()
+        .map_err(|_| ApiError::Internal("harness_crud_lock poisoned".into()))?;
+    let cfg_dir = if state.demo_mode {
+        None
+    } else {
+        state.live_data_root()
+    };
+
+    {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let existing = store.get_harness_profile(&profile.id)?;
+        if existing.is_some() && !req.overwrite {
+            return Err(ApiError::Conflict(format!(
+                "harness profile `{}` already exists (pass overwrite=true to replace)",
+                profile.id
+            )));
+        }
+        store.upsert_harness_profile(&profile)?;
+        if let Some(dir) = cfg_dir
+            && let Err(err) = crate::config_dir::write_harness_profile_yaml(&dir, &profile)
+        {
+            if let Some(prev) = existing {
+                let _ = store.upsert_harness_profile(&prev);
+            } else {
+                let _ = store.delete_harness_profile_if_unreferenced(&profile.id);
+            }
+            return Err(ApiError::Internal(format!(
+                "failed to persist imported harness `{}` YAML: {err}",
+                profile.id
+            )));
+        }
+    }
+
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "harness_imported".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    Ok(Json(HarnessProfileActionResponse {
+        ok: true,
+        harness: profile,
+    }))
+}
+
+async fn put_update_harness(
+    State(state): State<Arc<AppState>>,
+    Path(harness_id): Path<String>,
+    payload: Result<Json<HarnessProfile>, JsonRejection>,
+) -> ApiResult<Json<HarnessProfileActionResponse>> {
+    validate_safe_id(&harness_id, "harness_id")?;
+    let Json(payload) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+    let mut profile =
+        validate_and_normalize_harness_profile(payload).map_err(ApiError::BadRequest)?;
+    if profile.id != harness_id {
+        return Err(ApiError::BadRequest(format!(
+            "harness id in path (`{harness_id}`) must match body (`{}`)",
+            profile.id
+        )));
+    }
+    if profile.id != DEFAULT_HARNESS_ID {
+        profile.builtin = false;
+    }
+
+    let _crud_guard = state
+        .harness_crud_lock
+        .lock()
+        .map_err(|_| ApiError::Internal("harness_crud_lock poisoned".into()))?;
+    let cfg_dir = if state.demo_mode {
+        None
+    } else {
+        state.live_data_root()
+    };
+
+    {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let previous = store.get_harness_profile(&harness_id)?;
+        let updated = store.update_harness_profile_if_exists(&profile)?;
+        if !updated {
+            return Err(ApiError::NotFound(format!(
+                "harness profile `{harness_id}`"
+            )));
+        }
+        if let Some(dir) = cfg_dir
+            && let Err(err) = crate::config_dir::write_harness_profile_yaml(&dir, &profile)
+        {
+            if let Some(prev) = previous {
+                let _ = store.upsert_harness_profile(&prev);
+            }
+            return Err(ApiError::Internal(format!(
+                "failed to sync updated harness `{}` YAML: {err}",
+                profile.id
+            )));
+        }
+    }
+
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "harness_updated".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    Ok(Json(HarnessProfileActionResponse {
+        ok: true,
+        harness: profile,
+    }))
+}
+
+async fn delete_harness(
+    State(state): State<Arc<AppState>>,
+    Path(harness_id): Path<String>,
+) -> ApiResult<Json<DeleteHarnessProfileResponse>> {
+    validate_safe_id(&harness_id, "harness_id")?;
+    let _crud_guard = state
+        .harness_crud_lock
+        .lock()
+        .map_err(|_| ApiError::Internal("harness_crud_lock poisoned".into()))?;
+    let cfg_dir = if state.demo_mode {
+        None
+    } else {
+        state.live_data_root()
+    };
+
+    {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        match store.delete_harness_profile_if_unreferenced(&harness_id)? {
+            HarnessProfileDeleteOutcome::Deleted => {}
+            HarnessProfileDeleteOutcome::NotFound => {
+                return Err(ApiError::NotFound(format!(
+                    "harness profile `{harness_id}`"
+                )));
+            }
+            HarnessProfileDeleteOutcome::BuiltInProtected => {
+                return Err(ApiError::Conflict(format!(
+                    "built-in harness profile `{harness_id}` cannot be deleted"
+                )));
+            }
+            HarnessProfileDeleteOutcome::ReferencedByPersonas { persona_ids } => {
+                return Err(ApiError::Conflict(format!(
+                    "cannot delete harness profile `{harness_id}`: still referenced by persona(s): {}",
+                    persona_ids.join(", ")
+                )));
+            }
+        }
+        if let Some(dir) = cfg_dir {
+            let _ = crate::config_dir::remove_harness_profile_yaml(&dir, &harness_id);
+        }
+    }
+
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "harness_deleted".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    Ok(Json(DeleteHarnessProfileResponse {
+        ok: true,
+        id: harness_id,
+    }))
+}
+
+async fn get_export_harness_yaml(
+    State(state): State<Arc<AppState>>,
+    Path(harness_id): Path<String>,
+) -> ApiResult<Response> {
+    validate_safe_id(&harness_id, "harness_id")?;
+    let profile = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store
+            .get_harness_profile(&harness_id)?
+            .ok_or_else(|| ApiError::NotFound(format!("harness profile `{harness_id}`")))?
+    };
+    let yaml = serde_yaml::to_string(&profile)
+        .map_err(|e| ApiError::Internal(format!("failed to serialize harness YAML: {e}")))?;
+    Ok(([(header::CONTENT_TYPE, "text/yaml; charset=utf-8")], yaml).into_response())
+}
+
+async fn get_harness_models(
+    State(state): State<Arc<AppState>>,
+    Path(harness_id): Path<String>,
+) -> ApiResult<Json<HarnessCatalogSnapshot>> {
+    validate_safe_id(&harness_id, "harness_id")?;
+    let profile = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store
+            .get_harness_profile(&harness_id)?
+            .ok_or_else(|| ApiError::NotFound(format!("harness profile `{harness_id}`")))?
+    };
+    if state.demo_mode {
+        return Ok(Json(demo_catalog_for_profile(&profile)));
+    }
+    let base_dir = harness_config_base_dir(&state);
+    let agent_dir = factory_harness::resolve_profile_agent_dir(&profile, &base_dir);
+    let catalog = tokio::task::spawn_blocking(move || {
+        factory_harness::read_pi_model_catalog(&profile, &agent_dir)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("catalog read task failed: {e}")))?;
+    Ok(Json(catalog))
+}
+
+async fn post_refresh_harness_catalog(
+    State(state): State<Arc<AppState>>,
+    Path(harness_id): Path<String>,
+    payload: Option<Json<RefreshHarnessCatalogRequest>>,
+) -> ApiResult<Json<RefreshHarnessCatalogResponse>> {
+    validate_safe_id(&harness_id, "harness_id")?;
+    let req = payload.map(|Json(p)| p).unwrap_or_default();
+    for arg in &req.args {
+        if arg.len() > 240 || arg.chars().any(|c| c.is_control()) {
+            return Err(ApiError::BadRequest(
+                "invalid argument in refresh request".into(),
+            ));
+        }
+    }
+
+    let profile = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store
+            .get_harness_profile(&harness_id)?
+            .ok_or_else(|| ApiError::NotFound(format!("harness profile `{harness_id}`")))?
+    };
+    if state.demo_mode {
+        let catalog = demo_catalog_for_profile(&profile);
+        return Ok(Json(RefreshHarnessCatalogResponse {
+            ok: true,
+            harness_id,
+            dry_run: req.dry_run,
+            changed: false,
+            exit_code: 0,
+            added: vec![],
+            removed: vec![],
+            notices: vec!["Simulated catalog refresh in --demo mode.".into()],
+            stdout: String::new(),
+            stderr: String::new(),
+            catalog,
+        }));
+    }
+
+    let refresh = profile.catalog_refresh.as_ref().ok_or_else(|| {
+        ApiError::BadRequest(format!(
+            "harness profile `{harness_id}` has no `catalog_refresh` command configured"
+        ))
+    })?;
+
+    let base_dir = harness_config_base_dir(&state);
+    let agent_dir = factory_harness::resolve_profile_agent_dir(&profile, &base_dir);
+    std::fs::create_dir_all(&agent_dir).map_err(|e| {
+        ApiError::Internal(format!(
+            "failed to create managed agent dir `{}`: {e}",
+            agent_dir.display()
+        ))
+    })?;
+
+    let program = factory_harness::expand_tilde_path(&refresh.command[0]);
+    let mut cmd = tokio::process::Command::new(&program);
+    for arg in &refresh.command[1..] {
+        let expanded = if arg.starts_with("~/") {
+            factory_harness::expand_tilde_path(arg)
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            arg.clone()
+        };
+        cmd.arg(expanded);
+    }
+    let trailing: Vec<String> = if req.args.is_empty() {
+        refresh.default_args.clone()
+    } else {
+        let mut combined = refresh.default_args.clone();
+        for a in &req.args {
+            if !combined.iter().any(|existing| existing == a) {
+                combined.push(a.clone());
+            }
+        }
+        combined
+    };
+    for a in &trailing {
+        cmd.arg(a);
+    }
+    if req.dry_run && !trailing.iter().any(|a| a == "--dry-run") {
+        cmd.arg("--dry-run");
+    }
+    cmd.env("PI_CODING_AGENT_DIR", &agent_dir)
+        .kill_on_drop(true);
+
+    let timeout = std::time::Duration::from_secs(u64::from(refresh.timeout_secs));
+    let out = match tokio::time::timeout(timeout, cmd.output()).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(err)) => {
+            return Err(ApiError::Internal(format!(
+                "failed to spawn catalog refresh `{}`: {err}",
+                program.display()
+            )));
+        }
+        Err(_) => {
+            return Err(ApiError::Internal(format!(
+                "catalog refresh for `{harness_id}` timed out after {}s",
+                refresh.timeout_secs
+            )));
+        }
+    };
+
+    let exit_code = out.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+
+    let mut changed = false;
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let mut notices = Vec::new();
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
+        changed = parsed
+            .get("changed")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if let Some(arr) = parsed.get("added").and_then(|v| v.as_array()) {
+            added = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                .collect();
+        }
+        if let Some(arr) = parsed.get("removed").and_then(|v| v.as_array()) {
+            removed = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                .collect();
+        }
+        if let Some(arr) = parsed.get("notices").and_then(|v| v.as_array()) {
+            notices = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                .collect();
+        }
+    }
+
+    let profile_for_read = profile.clone();
+    let agent_for_read = agent_dir.clone();
+    let catalog = tokio::task::spawn_blocking(move || {
+        factory_harness::read_pi_model_catalog(&profile_for_read, &agent_for_read)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("catalog read task failed: {e}")))?;
+
+    if !req.dry_run && out.status.success() {
+        state.broadcast(DaemonSseEvent::StateUpdated {
+            reason: "harness_catalog_refreshed".into(),
+            ts_ms: chrono::Utc::now().timestamp_millis(),
+        });
+    }
+
+    Ok(Json(RefreshHarnessCatalogResponse {
+        ok: out.status.success(),
+        harness_id,
+        dry_run: req.dry_run,
+        changed,
+        exit_code,
+        added,
+        removed,
+        notices,
+        stdout,
+        stderr,
+        catalog,
+    }))
+}
+
+async fn post_copy_host_catalog(
+    State(state): State<Arc<AppState>>,
+    Path(harness_id): Path<String>,
+) -> ApiResult<Json<CopyHostCatalogResponse>> {
+    validate_safe_id(&harness_id, "harness_id")?;
+    let profile = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store
+            .get_harness_profile(&harness_id)?
+            .ok_or_else(|| ApiError::NotFound(format!("harness profile `{harness_id}`")))?
+    };
+    if state.demo_mode {
+        return Ok(Json(CopyHostCatalogResponse {
+            ok: true,
+            harness_id,
+            copied_files: vec!["models.json".into()],
+            catalog: demo_catalog_for_profile(&profile),
+        }));
+    }
+    if profile.agent_dir_mode != HarnessAgentDirMode::FactoryManaged {
+        return Err(ApiError::BadRequest(format!(
+            "harness profile `{harness_id}` uses host_symlink mode and already reads host models.json directly"
+        )));
+    }
+    let host_dir = factory_harness::resolve_host_pi_agent_dir().ok_or_else(|| {
+        ApiError::BadRequest("could not locate host Pi agent directory (~/.pi/agent)".into())
+    })?;
+    let src_models = host_dir.join("models.json");
+    if !src_models.is_file() {
+        return Err(ApiError::NotFound(format!(
+            "host catalog `{}` does not exist",
+            src_models.display()
+        )));
+    }
+    let base_dir = harness_config_base_dir(&state);
+    let managed_dir = factory_harness::resolve_profile_agent_dir(&profile, &base_dir);
+    std::fs::create_dir_all(&managed_dir).map_err(|e| {
+        ApiError::Internal(format!(
+            "failed to create managed agent dir `{}`: {e}",
+            managed_dir.display()
+        ))
+    })?;
+
+    // Strictly copy ONLY `models.json` (never `auth.json`!) so gateway-only isolation is preserved.
+    let bytes = std::fs::read(&src_models)
+        .map_err(|e| ApiError::Internal(format!("failed to read host models.json: {e}")))?;
+    let dst = managed_dir.join("models.json");
+    let tmp = managed_dir.join(format!(".models.json.tmp-{}", Uuid::new_v4().simple()));
+    std::fs::write(&tmp, &bytes)
+        .map_err(|e| ApiError::Internal(format!("failed to write temp models.json: {e}")))?;
+    std::fs::rename(&tmp, &dst)
+        .map_err(|e| ApiError::Internal(format!("failed to commit managed models.json: {e}")))?;
+
+    let profile_for_read = profile.clone();
+    let catalog = tokio::task::spawn_blocking(move || {
+        factory_harness::read_pi_model_catalog(&profile_for_read, &managed_dir)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("catalog read task failed: {e}")))?;
+
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "harness_catalog_copied".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    Ok(Json(CopyHostCatalogResponse {
+        ok: true,
+        harness_id,
+        copied_files: vec!["models.json".into()],
+        catalog,
+    }))
+}
+
+async fn put_node_harnesses(
+    State(state): State<Arc<AppState>>,
+    Path(node_id): Path<String>,
+    payload: Result<Json<UpdateNodeHarnessesRequest>, JsonRejection>,
+) -> ApiResult<Json<UpdateNodeHarnessesResponse>> {
+    validate_safe_id(&node_id, "node_id")?;
+    let Json(req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+
+    let mut normalized = Vec::with_capacity(req.provided_harnesses.len());
+    for raw in &req.provided_harnesses {
+        let hid = raw.trim();
+        if hid.is_empty() {
+            continue;
+        }
+        validate_safe_id(hid, "provided_harnesses[]")?;
+        if !normalized.iter().any(|e| e == hid) {
+            normalized.push(hid.to_string());
+        }
+    }
+
+    let updated = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let known = store.list_harness_profiles()?;
+        for hid in &normalized {
+            if hid != DEFAULT_HARNESS_ID && !known.iter().any(|p| p.id == *hid) {
+                return Err(ApiError::BadRequest(format!(
+                    "unknown harness profile `{hid}`"
+                )));
+            }
+        }
+        store.update_node_provided_harnesses(&node_id, &normalized)?
+    };
+
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "node_harnesses_updated".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    Ok(Json(UpdateNodeHarnessesResponse {
+        ok: true,
+        node: updated,
+    }))
 }

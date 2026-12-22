@@ -3,13 +3,15 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use factory_domain::{
-    HarnessCommandEnvelope, HarnessTier, McpAllowlist, ModelSpec, MuxHandle, SpawnSpec,
-    StageLaunchConfig, ThinkingLevel,
+    HarnessAgentDirMode, HarnessCommandEnvelope, HarnessKind, HarnessTier, McpAllowlist, ModelSpec,
+    MuxHandle, SpawnSpec, StageLaunchConfig, ThinkingLevel, builtin_pi_plain_profile,
+    resolve_mcp_allowlist,
 };
 use factory_mux::MultiplexerAdapter;
 use factory_transport::NodeTransport;
 use serde::Serialize;
 
+use crate::catalog::expand_tilde_path;
 use crate::{HarnessAdapter, HarnessError, HarnessResult, PreparedLaunch, validate_safe_rel_path};
 
 /// Embedded canonical source of the bundled Pi Factory Bridge extension (`factory-bridge.ts`).
@@ -151,6 +153,17 @@ impl HarnessAdapter for PiHarnessAdapter {
             return Err(HarnessError::NoModelsConfigured(cfg.persona.id.clone()));
         }
 
+        let profile = cfg
+            .harness_profile
+            .clone()
+            .unwrap_or_else(builtin_pi_plain_profile);
+        if profile.kind != HarnessKind::Pi {
+            return Err(HarnessError::UnsupportedHarnessKind {
+                profile_id: profile.id.clone(),
+                kind: format!("{:?}", profile.kind),
+            });
+        }
+
         let stage_dir = Path::new(&cfg.stage_dir);
         let agent_dir = stage_dir.join("pi-agent");
         let session_dir = stage_dir.join("session");
@@ -162,23 +175,93 @@ impl HarnessAdapter for PiHarnessAdapter {
         transport.ensure_dir(&gates_dir).await?;
         transport.ensure_dir(&artifacts_dir).await?;
 
-        // Symlink host auth.json & models.json (never copy OAuth tokens!).
-        if let Some(host_dir) = &self.host_agent_dir {
-            for file in ["auth.json", "models.json"] {
-                let host_file = host_dir.join(file);
-                if transport.path_exists(&host_file).await? {
-                    transport
-                        .ensure_symlink(&host_file, &agent_dir.join(file))
-                        .await?;
+        match profile.agent_dir_mode {
+            HarnessAgentDirMode::HostSymlink => {
+                // Symlink configured host files (default: auth.json & models.json; never copy OAuth tokens!).
+                if let Some(host_dir) = &self.host_agent_dir {
+                    let links: Vec<&str> = if profile.host_symlinks.is_empty() {
+                        vec!["auth.json", "models.json"]
+                    } else {
+                        profile.host_symlinks.iter().map(String::as_str).collect()
+                    };
+                    for rel in links {
+                        validate_safe_rel_path(rel)?;
+                        let host_file = host_dir.join(rel);
+                        if transport.path_exists(&host_file).await? {
+                            let target = agent_dir.join(rel);
+                            if let Some(parent) = target.parent()
+                                && parent != agent_dir
+                            {
+                                transport.ensure_dir(parent).await?;
+                            }
+                            transport.ensure_symlink(&host_file, &target).await?;
+                        }
+                    }
+                }
+            }
+            HarnessAgentDirMode::FactoryManaged => {
+                // Symlink managed models.json (and optional managed auth.json if operator placed one there).
+                if let Some(ref managed_raw) = profile.managed_agent_dir {
+                    let managed_dir = expand_tilde_path(managed_raw);
+                    for file in ["models.json", "auth.json"] {
+                        let managed_file = managed_dir.join(file);
+                        if transport.path_exists(&managed_file).await? {
+                            transport
+                                .ensure_symlink(&managed_file, &agent_dir.join(file))
+                                .await?;
+                        }
+                    }
+                    // Create any declared writable subdirectories under the harness root (`<managed_dir>/..`).
+                    let harness_root = managed_dir
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or(managed_dir);
+                    for rel in &profile.writable_dirs {
+                        validate_safe_rel_path(rel)?;
+                        transport.ensure_dir(&harness_root.join(rel)).await?;
+                    }
+                }
+                // Symlink ONLY explicit opt-in host subpaths (never silently inheriting host `auth.json`!).
+                if let Some(host_dir) = &self.host_agent_dir {
+                    for rel in &profile.host_symlinks {
+                        validate_safe_rel_path(rel)?;
+                        let host_entry = host_dir.join(rel);
+                        if transport.path_exists(&host_entry).await? {
+                            let target = agent_dir.join(rel);
+                            if let Some(parent) = target.parent()
+                                && parent != agent_dir
+                            {
+                                transport.ensure_dir(parent).await?;
+                            }
+                            transport.ensure_symlink(&host_entry, &target).await?;
+                        }
+                    }
                 }
             }
         }
 
-        // Write isolated opt-in mcp.json strictly from the 3-layer resolved allowlist.
-        let mcp_enabled = !cfg.persona.mcp_allowlist.is_empty();
+        // Optional sanitized stage settings.json (curated enabledModels allowlist only).
+        if !profile.enabled_models.is_empty() {
+            let settings = serde_json::json!({
+                "enabledModels": profile.enabled_models,
+            });
+            transport
+                .write_file_atomic(
+                    &agent_dir.join("settings.json"),
+                    &serde_json::to_vec_pretty(&settings)?,
+                )
+                .await?;
+        }
+
+        // Write isolated opt-in mcp.json strictly from the merged Harness Profile + Persona allowlist.
+        let effective_mcp = resolve_mcp_allowlist(
+            &McpAllowlist::default(),
+            &profile.mcp_allowlist,
+            &cfg.persona.mcp_allowlist,
+        );
+        let mcp_enabled = !effective_mcp.is_empty();
         if mcp_enabled {
-            let mcp_json =
-                serde_json::to_vec_pretty(&build_pi_mcp_json(&cfg.persona.mcp_allowlist))?;
+            let mcp_json = serde_json::to_vec_pretty(&build_pi_mcp_json(&effective_mcp))?;
             transport
                 .write_file_atomic(&agent_dir.join("mcp.json"), &mcp_json)
                 .await?;
@@ -259,8 +342,24 @@ impl HarnessAdapter for PiHarnessAdapter {
             .primary_model()
             .ok_or_else(|| HarnessError::NoModelsConfigured(cfg.persona.id.clone()))?;
 
+        let profile = cfg
+            .harness_profile
+            .clone()
+            .unwrap_or_else(builtin_pi_plain_profile);
+        if profile.kind != HarnessKind::Pi {
+            return Err(HarnessError::UnsupportedHarnessKind {
+                profile_id: profile.id.clone(),
+                kind: format!("{:?}", profile.kind),
+            });
+        }
+        let binary = if profile.binary == "pi" {
+            self.binary.clone()
+        } else {
+            profile.binary.clone()
+        };
+
         let mut command = vec![
-            self.binary.clone(),
+            binary,
             "--agent-dir".into(),
             prepared.agent_dir.clone(),
             "--session-dir".into(),
@@ -278,6 +377,12 @@ impl HarnessAdapter for PiHarnessAdapter {
             prepared.bridge_extension_path.clone(),
         ];
 
+        for ext in &profile.extra_extensions {
+            let expanded = expand_tilde_path(ext);
+            command.push("-e".into());
+            command.push(expanded.to_string_lossy().into_owned());
+        }
+
         for ext in &cfg.persona.extensions {
             if ext == "factory-bridge.ts" {
                 continue;
@@ -294,6 +399,11 @@ impl HarnessAdapter for PiHarnessAdapter {
         }
 
         command.push("--no-skills".into());
+        for skill in &profile.extra_skills {
+            let expanded = expand_tilde_path(skill);
+            command.push("--skill".into());
+            command.push(expanded.to_string_lossy().into_owned());
+        }
         for skill in &cfg.persona.skills {
             validate_safe_rel_path(skill)?;
             command.push("--skill".into());
@@ -321,6 +431,14 @@ impl HarnessAdapter for PiHarnessAdapter {
 
         let mut env = BTreeMap::new();
         env.insert("FACTORY_STAGE_DIR".into(), cfg.stage_dir.clone());
+        for (k, v) in &profile.stage_env {
+            let expanded_val = if v.starts_with("~/") {
+                expand_tilde_path(v).to_string_lossy().into_owned()
+            } else {
+                v.clone()
+            };
+            env.insert(k.clone(), expanded_val);
+        }
 
         Ok(SpawnSpec {
             session_label: session_label.to_string(),
@@ -402,10 +520,14 @@ mod tests {
                 skills: vec!["grill-me".into()],
                 extensions: vec!["factory-bridge.ts".into(), "extra-check.ts".into()],
                 mcp_allowlist,
+                default_harness_id: factory_domain::DEFAULT_HARNESS_ID.into(),
+                harness_priority: vec![],
+                harness_model_overrides: Default::default(),
             },
             initial_prompt: "Draft the plan.".into(),
             budget_cap_usd: None,
             trust_project_pi: trust,
+            harness_profile: None,
         }
     }
 
@@ -574,5 +696,80 @@ mod tests {
         assert_eq!(batch.events.len(), 1);
         assert_eq!(batch.malformed_lines, vec!["not-json"]);
         assert_eq!(batch.consumed_bytes, good.len() + 1 + "not-json".len() + 1);
+    }
+
+    #[tokio::test]
+    async fn pi_adapter_factory_managed_gateway_profile_excludes_host_auth_and_wires_extensions_env()
+     {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp =
+            std::env::temp_dir().join(format!("factory-pi-managed-{}-{nanos}", std::process::id()));
+        let host_agent = tmp.join("host-agent");
+        let managed_root = tmp.join("harnesses/pi-managed");
+        let managed_agent = managed_root.join("agent");
+        std::fs::create_dir_all(host_agent.join("plugin-oauth")).unwrap();
+        std::fs::create_dir_all(&managed_agent).unwrap();
+        std::fs::write(
+            host_agent.join("auth.json"),
+            r#"{"openai":{"key":"sk-host"}}"#,
+        )
+        .unwrap();
+        std::fs::write(host_agent.join("plugin-oauth/state.json"), "{}").unwrap();
+        std::fs::write(managed_agent.join("models.json"), r#"{"providers":{}}"#).unwrap();
+
+        let transport = factory_transport::LocalTransport::local();
+        let adapter = PiHarnessAdapter::new().with_host_agent_dir(Some(host_agent));
+        let mut cfg = sample_config(&tmp, McpAllowlist::default(), false);
+        cfg.harness_profile = Some(factory_domain::HarnessProfile {
+            id: "pi-managed".into(),
+            name: "Managed Gateway".into(),
+            description: "Gateway only".into(),
+            kind: HarnessKind::Pi,
+            binary: "pi".into(),
+            builtin: false,
+            agent_dir_mode: HarnessAgentDirMode::FactoryManaged,
+            managed_agent_dir: Some(managed_agent.to_string_lossy().into_owned()),
+            host_symlinks: vec!["plugin-oauth".into()],
+            extra_extensions: vec!["/opt/ext/web-search/index.ts".into()],
+            extra_skills: vec![],
+            stage_env: BTreeMap::from([
+                ("FEATURE_FLAG".into(), "1".into()),
+                (
+                    "LEDGER_DIR".into(),
+                    managed_root.join("ledger").to_string_lossy().into_owned(),
+                ),
+            ]),
+            env_passthrough: vec![],
+            mcp_allowlist: McpAllowlist::default(),
+            enabled_models: vec!["gw-a/model-1".into()],
+            writable_dirs: vec!["ledger".into()],
+            catalog_refresh: None,
+        });
+
+        let prepared = adapter.prepare_env(&transport, &cfg, "").await.unwrap();
+        let stage_agent = Path::new(&prepared.agent_dir);
+        // Gateway-only isolation: host auth.json MUST NOT be symlinked!
+        assert!(!stage_agent.join("auth.json").exists());
+        // Managed models.json & opt-in host_symlinks MUST be linked!
+        assert!(stage_agent.join("models.json").exists());
+        assert!(stage_agent.join("plugin-oauth/state.json").exists());
+        // Writable dir created and sanitized settings.json written!
+        assert!(managed_root.join("ledger").is_dir());
+        let settings = std::fs::read_to_string(stage_agent.join("settings.json")).unwrap();
+        assert!(settings.contains("gw-a/model-1"));
+
+        let spec = adapter
+            .build_spawn_spec(&cfg, &prepared, "sess", "win")
+            .unwrap();
+        assert!(
+            spec.command
+                .contains(&"/opt/ext/web-search/index.ts".to_string())
+        );
+        assert_eq!(spec.env.get("FEATURE_FLAG").map(String::as_str), Some("1"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -5,6 +5,7 @@ import type { ChangeRepoPr } from "./ChangeRepoPr";
 import type { ExternalWait } from "./ExternalWait";
 import type { FeedbackItem } from "./FeedbackItem";
 import type { GateRecord } from "./GateRecord";
+import type { HarnessProfile } from "./HarnessProfile";
 import type { MemoryAwarenessEvent } from "./MemoryAwarenessEvent";
 import type { MemoryDoc } from "./MemoryDoc";
 import type { MemoryProposal } from "./MemoryProposal";
@@ -23,7 +24,11 @@ import type { StageAttempt } from "./StageAttempt";
 /**
  * Complete read snapshot served by `GET /api/state` and Static Demo Mode.
  */
-export type FactorySnapshot = { demo_mode: boolean, projects: Array<Project>, repositories: Array<Repository>, nodes: Array<Node>, requirements: Array<Requirement>, runs: Array<Run>, plans: Array<Plan>, changes: Array<Change>, change_repo_prs: Array<ChangeRepoPr>, stage_attempts: Array<StageAttempt>, artifacts: Array<ArtifactRecord>, gates: Array<GateRecord>, external_waits: Array<ExternalWait>, telemetry_summaries: Array<RunTelemetrySummary>, personas: Array<ResolvedPersona>, memory_docs: Array<MemoryDoc>, memory_proposals: Array<MemoryProposal>, memory_awareness_events: Array<MemoryAwarenessEvent>, plugins: Array<PluginRecord>, feedback_items: Array<FeedbackItem>, 
+export type FactorySnapshot = { demo_mode: boolean, projects: Array<Project>, repositories: Array<Repository>, nodes: Array<Node>, requirements: Array<Requirement>, runs: Array<Run>, plans: Array<Plan>, changes: Array<Change>, change_repo_prs: Array<ChangeRepoPr>, stage_attempts: Array<StageAttempt>, artifacts: Array<ArtifactRecord>, gates: Array<GateRecord>, external_waits: Array<ExternalWait>, telemetry_summaries: Array<RunTelemetrySummary>, personas: Array<ResolvedPersona>, 
+/**
+ * Configured target Harness Profiles (`pi-plain` built-in plus any user-managed profiles).
+ */
+harness_profiles: Array<HarnessProfile>, memory_docs: Array<MemoryDoc>, memory_proposals: Array<MemoryProposal>, memory_awareness_events: Array<MemoryAwarenessEvent>, plugins: Array<PluginRecord>, feedback_items: Array<FeedbackItem>, 
 /**
  * Operator comments attached to Runs (rendered on the Run detail view and injected into
  * later stage prompts — feedback `fb-37dc8f1d`).

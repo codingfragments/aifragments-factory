@@ -287,6 +287,9 @@ pub struct Node {
     /// Optional per-Node concurrent `kind: harness` stage ceiling summed across all Runs (RFC-006 §5.1).
     #[serde(default)]
     pub max_concurrent_stages: Option<u32>,
+    /// Harness profile IDs advertised by this Node (empty means all locally ready profiles).
+    #[serde(default)]
+    pub provided_harnesses: Vec<String>,
     pub health: NodeHealth,
 }
 

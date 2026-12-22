@@ -6,4 +6,16 @@ export type ResolvedPersona = { id: string, name: string, role: string, system_i
 /**
  * Ordered model chain: index 0 is the primary model; subsequent entries are failovers.
  */
-models: Array<ModelSpec>, max_transient_errors_before_failover: number, stage_budget_cap_usd: number | null, skills: Array<string>, extensions: Array<string>, mcp_allowlist: McpAllowlist, };
+models: Array<ModelSpec>, max_transient_errors_before_failover: number, stage_budget_cap_usd: number | null, skills: Array<string>, extensions: Array<string>, mcp_allowlist: McpAllowlist, 
+/**
+ * Preferred target harness profile ID (e.g. `pi-plain`, `pi-dd`, `codex`).
+ */
+default_harness_id: string, 
+/**
+ * Ordered fallback harness profile IDs used when a Node does not provide `default_harness_id`.
+ */
+harness_priority: Array<string>, 
+/**
+ * Optional per-harness model chains overriding `models` when running on a specific harness profile.
+ */
+harness_model_overrides: { [key in string]?: Array<ModelSpec> }, };

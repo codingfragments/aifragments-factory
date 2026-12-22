@@ -4,7 +4,11 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use factory_domain::{ResolvedPersona, WorkflowSpecV2};
+#[cfg(test)]
+use factory_domain::DEFAULT_HARNESS_ID;
+use factory_domain::{
+    HarnessProfile, ResolvedPersona, WorkflowSpecV2, validate_and_normalize_harness_profile,
+};
 use factory_engine::{BUILTIN_WORKFLOW_YAMLS, load_workflows_from_dir, load_workflows_with_paths};
 use factory_store::FactoryStore;
 use serde::{Deserialize, Serialize};
@@ -18,6 +22,7 @@ pub const CONFIG_MANIFEST_FILE: &str = "config.yaml";
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 pub const WORKFLOWS_SUBDIR: &str = "workflows";
 pub const PERSONAS_SUBDIR: &str = "personas";
+pub const HARNESSES_SUBDIR: &str = "harnesses";
 pub const DEFAULT_DB_FILENAME: &str = "state.db";
 pub const DEFAULT_WORK_SUBDIR: &str = "work";
 
@@ -282,6 +287,84 @@ pub fn workflows_dir(config_dir: &Path) -> PathBuf {
 
 pub fn personas_dir(config_dir: &Path) -> PathBuf {
     config_dir.join(PERSONAS_SUBDIR)
+}
+
+pub fn harnesses_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join(HARNESSES_SUBDIR)
+}
+
+/// Load and validate all `*.yaml`/`*.yml` Harness Profile files directly inside `<config_dir>/harnesses/`.
+/// Returns `Ok(vec![])` if the directory does not exist yet.
+pub fn load_config_harnesses(config_dir: &Path) -> Result<Vec<HarnessProfile>, String> {
+    let dir = harnesses_dir(config_dir);
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let entries =
+        fs::read_dir(&dir).map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("failed to read entry in {}: {e}", dir.display()))?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_yaml = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"));
+        if is_yaml {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+
+    let mut out = Vec::with_capacity(paths.len());
+    let mut seen = BTreeSet::new();
+    for path in paths {
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let parsed: HarnessProfile = serde_yaml::from_str(&raw)
+            .map_err(|e| format!("invalid harness YAML {}: {e}", path.display()))?;
+        let normalized = validate_and_normalize_harness_profile(parsed)
+            .map_err(|e| format!("invalid harness profile in {}: {e}", path.display()))?;
+        if !seen.insert(normalized.id.clone()) {
+            return Err(format!(
+                "duplicate harness profile id `{}` in {}",
+                normalized.id,
+                path.display()
+            ));
+        }
+        out.push(normalized);
+    }
+    Ok(out)
+}
+
+/// Atomically write `<config_dir>/harnesses/<id>.yaml`.
+pub fn write_harness_profile_yaml(
+    config_dir: &Path,
+    profile: &HarnessProfile,
+) -> Result<PathBuf, String> {
+    let dir = harnesses_dir(config_dir);
+    fs::create_dir_all(&dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+    let target = dir.join(format!("{}.yaml", profile.id));
+    let yaml = serde_yaml::to_string(profile)
+        .map_err(|e| format!("failed to serialize harness `{}`: {e}", profile.id))?;
+    write_file_atomic(&target, yaml.as_bytes())?;
+    Ok(target)
+}
+
+/// Remove `<config_dir>/harnesses/<id>.yaml` (or `.yml`) if present.
+pub fn remove_harness_profile_yaml(config_dir: &Path, id: &str) -> Result<(), String> {
+    let dir = harnesses_dir(config_dir);
+    for ext in ["yaml", "yml"] {
+        let candidate = dir.join(format!("{id}.{ext}"));
+        if candidate.is_file() {
+            fs::remove_file(&candidate)
+                .map_err(|e| format!("failed to remove {}: {e}", candidate.display()))?;
+        }
+    }
+    Ok(())
 }
 
 pub fn is_initialized_config_dir(config_dir: &Path) -> bool {
@@ -1612,6 +1695,9 @@ mod tests {
             skills: vec![],
             extensions: vec!["factory-bridge.ts".into()],
             mcp_allowlist: McpAllowlist::default(),
+            default_harness_id: DEFAULT_HARNESS_ID.into(),
+            harness_priority: vec![],
+            harness_model_overrides: Default::default(),
         };
         store.upsert_persona(&custom_ops).unwrap();
         drop(store);
@@ -1736,6 +1822,9 @@ mod tests {
             skills: vec!["sec-review".into()],
             extensions: vec!["factory-bridge.ts".into()],
             mcp_allowlist: McpAllowlist::default(),
+            default_harness_id: DEFAULT_HARNESS_ID.into(),
+            harness_priority: vec![],
+            harness_model_overrides: Default::default(),
         };
 
         // Invalid model provider containing `/`
@@ -1827,6 +1916,9 @@ mod tests {
             skills: vec![],
             extensions: vec!["factory-bridge.ts".into()],
             mcp_allowlist: McpAllowlist::default(),
+            default_harness_id: DEFAULT_HARNESS_ID.into(),
+            harness_priority: vec![],
+            harness_model_overrides: Default::default(),
         };
         let custom_yml_path = personas_dir(&dir).join("custom-release-op.yml");
         fs::write(&custom_yml_path, serialize_persona_yaml(&p).unwrap()).unwrap();
@@ -2026,6 +2118,9 @@ mod tests {
             skills: vec![],
             extensions: vec!["factory-bridge.ts".into()],
             mcp_allowlist: McpAllowlist::default(),
+            default_harness_id: DEFAULT_HARNESS_ID.into(),
+            harness_priority: vec![],
+            harness_model_overrides: Default::default(),
         };
         let alice_file = personas_dir(&unicode_dir).join("alice.yaml");
         fs::write(&alice_file, serialize_persona_yaml(&bob).unwrap()).unwrap();

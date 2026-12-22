@@ -12,6 +12,7 @@ const BASE_TS: i64 = 1_760_000_000_000;
 /// snapshots and telemetry summaries identical.
 pub fn seed_demo(store: &FactoryStore) -> StoreResult<()> {
     let tx = store.begin_tx(TransactionBehavior::Immediate)?;
+    seed_harness_profiles(store)?;
     seed_nodes(store)?;
     seed_personas(store)?;
     seed_plugins(store)?;
@@ -21,6 +22,31 @@ pub fn seed_demo(store: &FactoryStore) -> StoreResult<()> {
     seed_feedback(store)?;
     seed_run_comments(store)?;
     tx.commit()?;
+    Ok(())
+}
+
+fn seed_harness_profiles(store: &FactoryStore) -> StoreResult<()> {
+    store.upsert_harness_profile(&builtin_pi_plain_profile())?;
+    store.upsert_harness_profile(&HarnessProfile {
+        id: "codex-cli".into(),
+        name: "Codex CLI (M3 Planned)".into(),
+        description: "Multi-harness placeholder profile for Nodes advertising OpenAI Codex CLI."
+            .into(),
+        kind: HarnessKind::Codex,
+        binary: "codex".into(),
+        builtin: false,
+        agent_dir_mode: HarnessAgentDirMode::FactoryManaged,
+        managed_agent_dir: None,
+        host_symlinks: vec![],
+        extra_extensions: vec![],
+        extra_skills: vec![],
+        stage_env: Default::default(),
+        env_passthrough: vec![],
+        mcp_allowlist: McpAllowlist::default(),
+        enabled_models: vec!["openai/gpt-6.3-astra".into()],
+        writable_dirs: vec![],
+        catalog_refresh: None,
+    })?;
     Ok(())
 }
 
@@ -34,6 +60,7 @@ fn seed_nodes(store: &FactoryStore) -> StoreResult<()> {
         work_root: "~/.aifragments-factory/work".into(),
         projects_root: None,
         max_concurrent_stages: None,
+        provided_harnesses: vec![DEFAULT_HARNESS_ID.into()],
         health: NodeHealth {
             status: NodeStatus::Online,
             message: Some("Rex server connected; pi 1.8.0 ready".into()),
@@ -53,6 +80,7 @@ fn seed_nodes(store: &FactoryStore) -> StoreResult<()> {
         work_root: "/home/dev/.aifragments-factory/work".into(),
         projects_root: Some("/home/dev/projects".into()),
         max_concurrent_stages: None,
+        provided_harnesses: vec![],
         health: NodeHealth {
             status: NodeStatus::Offline,
             message: Some("Configured for M2 outbound SSH fleet".into()),
@@ -91,6 +119,9 @@ fn seed_personas(store: &FactoryStore) -> StoreResult<()> {
             skills: vec!["repo-discovery".into(), "adr-reader".into()],
             extensions: vec!["factory-bridge.ts".into()],
             mcp_allowlist: McpAllowlist::default(),
+            default_harness_id: DEFAULT_HARNESS_ID.into(),
+            harness_priority: vec![],
+            harness_model_overrides: Default::default(),
         },
         ResolvedPersona {
             id: "staff-architect".into(),
@@ -116,6 +147,9 @@ fn seed_personas(store: &FactoryStore) -> StoreResult<()> {
             skills: vec!["grill-me".into(), "architecture-check".into()],
             extensions: vec!["factory-bridge.ts".into()],
             mcp_allowlist: McpAllowlist::default(),
+            default_harness_id: DEFAULT_HARNESS_ID.into(),
+            harness_priority: vec![],
+            harness_model_overrides: Default::default(),
         },
         ResolvedPersona {
             id: "careful-implementer".into(),
@@ -145,6 +179,9 @@ fn seed_personas(store: &FactoryStore) -> StoreResult<()> {
             skills: vec!["rust-workspace".into(), "sveltekit-tailwind".into()],
             extensions: vec!["factory-bridge.ts".into()],
             mcp_allowlist: McpAllowlist::default(),
+            default_harness_id: DEFAULT_HARNESS_ID.into(),
+            harness_priority: vec![],
+            harness_model_overrides: Default::default(),
         },
         ResolvedPersona {
             id: "adversarial-reviewer".into(),
@@ -170,6 +207,9 @@ fn seed_personas(store: &FactoryStore) -> StoreResult<()> {
             skills: vec!["cross-arch-check".into(), "living-docs".into()],
             extensions: vec!["factory-bridge.ts".into()],
             mcp_allowlist: McpAllowlist::default(),
+            default_harness_id: DEFAULT_HARNESS_ID.into(),
+            harness_priority: vec![],
+            harness_model_overrides: Default::default(),
         },
         ResolvedPersona {
             id: "test-verifier".into(),
@@ -194,6 +234,9 @@ fn seed_personas(store: &FactoryStore) -> StoreResult<()> {
             skills: vec![],
             extensions: vec!["factory-bridge.ts".into()],
             mcp_allowlist: McpAllowlist::default(),
+            default_harness_id: DEFAULT_HARNESS_ID.into(),
+            harness_priority: vec![],
+            harness_model_overrides: Default::default(),
         },
         ResolvedPersona {
             id: "release-operator".into(),
@@ -226,6 +269,9 @@ fn seed_personas(store: &FactoryStore) -> StoreResult<()> {
                     env_passthrough: vec!["GITHUB_READONLY_TOKEN".into()],
                 }],
             },
+            default_harness_id: DEFAULT_HARNESS_ID.into(),
+            harness_priority: vec![],
+            harness_model_overrides: Default::default(),
         },
         ResolvedPersona {
             id: "merge-verifier".into(),
@@ -251,6 +297,9 @@ fn seed_personas(store: &FactoryStore) -> StoreResult<()> {
             skills: vec!["conflict-audit".into(), "cross-arch-check".into()],
             extensions: vec!["factory-bridge.ts".into()],
             mcp_allowlist: McpAllowlist::default(),
+            default_harness_id: DEFAULT_HARNESS_ID.into(),
+            harness_priority: vec![],
+            harness_model_overrides: Default::default(),
         },
         ResolvedPersona {
             id: "docs-curator".into(),
@@ -276,6 +325,9 @@ fn seed_personas(store: &FactoryStore) -> StoreResult<()> {
             skills: vec!["living-docs".into(), "architecture-check".into()],
             extensions: vec!["factory-bridge.ts".into()],
             mcp_allowlist: McpAllowlist::default(),
+            default_harness_id: DEFAULT_HARNESS_ID.into(),
+            harness_priority: vec![],
+            harness_model_overrides: Default::default(),
         },
     ];
 

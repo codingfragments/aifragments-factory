@@ -1502,6 +1502,7 @@ mod tests {
                 work_root: "/work".into(),
                 projects_root: None,
                 max_concurrent_stages: Some(2),
+                provided_harnesses: vec![],
                 health: NodeHealth {
                     status: NodeStatus::Online,
                     message: None,
@@ -1528,6 +1529,9 @@ mod tests {
                 skills: vec![],
                 extensions: vec!["factory-bridge.ts".into()],
                 mcp_allowlist: McpAllowlist::default(),
+                default_harness_id: DEFAULT_HARNESS_ID.into(),
+                harness_priority: vec![],
+                harness_model_overrides: Default::default(),
             })
             .unwrap();
         store
