@@ -25,7 +25,7 @@ builtin: boolean, agent_dir_mode: HarnessAgentDirMode,
 managed_agent_dir: string | null, 
 /**
  * Relative filenames/subdirectories under host `~/.pi/agent` to symlink into each stage
- * `pi-agent/` (e.g. `["auth.json", "models.json"]` for `HostSymlink`, or `["datadog"]` for
+ * `pi-agent/` (e.g. `["auth.json", "models.json"]` for `HostSymlink`, or `["plugin-oauth"]` for
  * gateway-only plugin OAuth state without copying secrets).
  */
 host_symlinks: Array<string>, 

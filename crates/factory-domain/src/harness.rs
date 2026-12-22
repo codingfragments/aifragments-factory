@@ -86,7 +86,7 @@ pub struct HarnessProfile {
     #[serde(default)]
     pub managed_agent_dir: Option<String>,
     /// Relative filenames/subdirectories under host `~/.pi/agent` to symlink into each stage
-    /// `pi-agent/` (e.g. `["auth.json", "models.json"]` for `HostSymlink`, or `["datadog"]` for
+    /// `pi-agent/` (e.g. `["auth.json", "models.json"]` for `HostSymlink`, or `["plugin-oauth"]` for
     /// gateway-only plugin OAuth state without copying secrets).
     #[serde(default)]
     pub host_symlinks: Vec<String>,
