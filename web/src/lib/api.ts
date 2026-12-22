@@ -22,6 +22,7 @@ import type {
 	HarnessKind,
 	HarnessProfile,
 	HarnessProfileActionResponse,
+	HarnessTestSession,
 	HarnessTypeActionResponse,
 	HarnessTypeConfig,
 	HealthResponse,
@@ -31,6 +32,7 @@ import type {
 	JsonValue,
 	LaunchStageRequest,
 	LaunchStageResponse,
+	ListHarnessTestsResponse,
 	ListRequirementsResponse,
 	ListRunCommentsResponse,
 	MemoryAwarenessActionResponse,
@@ -48,11 +50,14 @@ import type {
 	ResolveGateRequest,
 	ResolveGateResponse,
 	RunComment,
+	StartHarnessTestRequest,
+	StartHarnessTestResponse,
 	StartQueuedRequirementRequest,
 	StartRequirementRequest,
 	StartRequirementResponse,
 	SteerMode,
 	SteerStageRequest,
+	StopHarnessTestResponse,
 	UpdateFeedbackStatusRequest,
 	UpdateFeedbackStatusResponse,
 	UpdateNodeHarnessesRequest,
@@ -736,6 +741,74 @@ export const factoryApi = {
 			{
 				method: 'PUT',
 				body: JSON.stringify(body),
+				signal
+			}
+		);
+	},
+
+	async listHarnessTests(
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<HarnessTestSession[]> {
+		const res = await fetchJson<ListHarnessTestsResponse>(`${base}/api/harness-tests`, { signal });
+		return res.sessions;
+	},
+
+	async startHarnessTest(
+		payload: StartHarnessTestRequest,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<StartHarnessTestResponse> {
+		return fetchJson<StartHarnessTestResponse>(`${base}/api/harness-tests`, {
+			method: 'POST',
+			body: JSON.stringify(payload),
+			signal
+		});
+	},
+
+	async focusHarnessTestRex(
+		testId: string,
+		clientId?: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<FocusOutcome> {
+		const body: FocusRexRequest = { client_id: clientId ?? null };
+		return fetchJson<FocusOutcome>(
+			`${base}/api/harness-tests/${encodeURIComponent(testId)}/focus-rex`,
+			{
+				method: 'POST',
+				body: JSON.stringify(body),
+				signal
+			}
+		);
+	},
+
+	async handbackHarnessTest(
+		testId: string,
+		note?: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<CommandAck> {
+		const body: HandbackRequest = { note: note ?? null };
+		return fetchJson<CommandAck>(
+			`${base}/api/harness-tests/${encodeURIComponent(testId)}/handback`,
+			{
+				method: 'POST',
+				body: JSON.stringify(body),
+				signal
+			}
+		);
+	},
+
+	async stopHarnessTest(
+		testId: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<StopHarnessTestResponse> {
+		return fetchJson<StopHarnessTestResponse>(
+			`${base}/api/harness-tests/${encodeURIComponent(testId)}/stop`,
+			{
+				method: 'POST',
 				signal
 			}
 		);

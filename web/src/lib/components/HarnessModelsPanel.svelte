@@ -1,5 +1,7 @@
 <script lang="ts">
 	import { factoryApi } from '$lib/api';
+	import ActiveHarnessTestsStrip from '$lib/components/ActiveHarnessTestsStrip.svelte';
+	import HarnessTestModal from '$lib/components/HarnessTestModal.svelte';
 	import ModelCatalogPickerDialog from '$lib/components/ModelCatalogPickerDialog.svelte';
 	import type {
 		HarnessCatalogRefreshSpec,
@@ -78,6 +80,17 @@
 	// ---- Shared Model Catalog Picker Popup ----
 	let pickerOpen = $state(false);
 	let pickerHarnessId = $state('pi-plain');
+
+	// ---- Interactive Harness Test Modal ----
+	let testModalOpen = $state(false);
+	let testModalHarnessId = $state<string | null>(null);
+	let testModalPersonaId = $state<string | null>(null);
+
+	function openHarnessTestModal(harnessId: string, personaId?: string) {
+		testModalHarnessId = harnessId;
+		testModalPersonaId = personaId ?? null;
+		testModalOpen = true;
+	}
 	let pickerTitle = $state('Pick Model from Harness Catalog');
 	let pickerSelectedQid = $state<string | null>(null);
 	let pickerReadOnly = $state(false);
@@ -600,6 +613,8 @@
 </script>
 
 <div class="space-y-5">
+	<ActiveHarnessTestsStrip />
+
 	<!-- 1. Compact Harness Type Defaults Strip (inherited by all profiles of that kind) -->
 	<section class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-3.5 space-y-2.5">
 		<div class="flex flex-wrap items-center justify-between gap-2">
@@ -727,6 +742,13 @@
 					</div>
 
 					<div class="flex flex-wrap items-center gap-1.5">
+						<button
+							type="button"
+							onclick={() => openHarnessTestModal(selectedProfile.id)}
+							class="rounded bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-2.5 py-1 text-[11px] font-semibold text-ctp-action-primary-text cursor-pointer"
+						>
+							Test in Rex…
+						</button>
 						<button
 							type="button"
 							onclick={() =>
@@ -929,14 +951,23 @@
 												{/if}
 											</td>
 											<td class="py-2.5 text-right">
-												<button
-													type="button"
-													disabled={profileMutationBusy}
-													onclick={() => openEditPersonaMappingModal(persona)}
-													class="rounded border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2.5 py-1 text-[11px] font-medium text-ctp-text cursor-pointer disabled:opacity-50"
-												>
-													Pick Models…
-												</button>
+												<div class="inline-flex items-center gap-1.5">
+													<button
+														type="button"
+														onclick={() => openHarnessTestModal(selectedProfile.id, persona.id)}
+														class="rounded border border-ctp-lavender/45 bg-ctp-lavender/12 hover:bg-ctp-lavender/22 px-2 py-1 text-[11px] font-medium text-ctp-lavender cursor-pointer"
+													>
+														Test
+													</button>
+													<button
+														type="button"
+														disabled={profileMutationBusy}
+														onclick={() => openEditPersonaMappingModal(persona)}
+														class="rounded border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2.5 py-1 text-[11px] font-medium text-ctp-text cursor-pointer disabled:opacity-50"
+													>
+														Pick Models…
+													</button>
+												</div>
 											</td>
 										</tr>
 									{/each}
@@ -1548,16 +1579,16 @@
 <!-- Dialog D: Create / Edit Harness Profile Settings -->
 <dialog
 	bind:this={harnessDialogEl}
-	class="m-auto w-full max-w-2xl rounded-xl border border-ctp-surface1 bg-ctp-mantle p-5 text-ctp-text backdrop:bg-black/60"
+	class="m-auto w-[92vw] md:w-[60vw] max-w-[60vw] max-h-[70vh] rounded-xl border border-ctp-surface1 bg-ctp-mantle p-0 text-ctp-text backdrop:bg-black/60 overflow-hidden"
 >
 	<form
 		onsubmit={(ev) => {
 			ev.preventDefault();
 			void submitHarnessModal();
 		}}
-		class="space-y-4"
+		class="flex flex-col max-h-[70vh]"
 	>
-		<div class="flex items-center justify-between">
+		<div class="flex items-center justify-between px-5 py-4 border-b border-ctp-surface0 shrink-0">
 			<h3 class="text-sm font-semibold">
 				{harnessEditingId ? `Edit Harness Profile — ${harnessEditingId}` : 'New Harness Profile'}
 			</h3>
@@ -1570,178 +1601,184 @@
 			</button>
 		</div>
 
-		{#if harnessSaveError}
-			<div class="rounded-lg border border-ctp-red/50 bg-ctp-red/15 p-2.5 text-xs text-ctp-red">
-				{harnessSaveError}
-			</div>
-		{/if}
-
-		<div class="grid gap-3 sm:grid-cols-2">
-			<label class="space-y-1 text-xs">
-				<span class="text-ctp-subtext1">Profile ID</span>
-				<input
-					type="text"
-					required
-					disabled={Boolean(harnessEditingId)}
-					bind:value={hDraft.id}
-					placeholder="e.g. pi-custom"
-					class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-xs disabled:opacity-60"
-				/>
-			</label>
-			<label class="space-y-1 text-xs">
-				<span class="text-ctp-subtext1">Display Name</span>
-				<input
-					type="text"
-					required
-					bind:value={hDraft.name}
-					placeholder="e.g. Pi (Managed Gateway)"
-					class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 text-xs"
-				/>
-			</label>
-			<label class="space-y-1 text-xs">
-				<span class="text-ctp-subtext1">Adapter Kind</span>
-				<select
-					bind:value={hDraft.kind}
-					class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 text-xs"
-				>
-					{#each HARNESS_KINDS as k (k)}
-						<option value={k}>{harnessKindLabel(k)}</option>
-					{/each}
-				</select>
-			</label>
-			<label class="space-y-1 text-xs">
-				<span class="text-ctp-subtext1">Binary</span>
-				<input
-					type="text"
-					required
-					bind:value={hDraft.binary}
-					placeholder="pi"
-					class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-xs"
-				/>
-			</label>
-			<label class="space-y-1 text-xs">
-				<span class="text-ctp-subtext1">Agent Directory Mode</span>
-				<select
-					bind:value={hDraft.agent_dir_mode}
-					class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 text-xs"
-				>
-					<option value="factory_managed">Factory Managed (isolated catalog)</option>
-					<option value="host_symlink">Host Symlink (~/.pi/agent)</option>
-				</select>
-			</label>
-			<label class="space-y-1 text-xs">
-				<span class="text-ctp-subtext1">Managed Agent Dir (optional)</span>
-				<input
-					type="text"
-					value={hDraft.managed_agent_dir ?? ''}
-					oninput={(ev) => (hDraft.managed_agent_dir = (ev.currentTarget as HTMLInputElement).value || null)}
-					placeholder="default: ~/.aifragments-factory/harnesses/<id>/agent"
-					class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-xs"
-				/>
-			</label>
-		</div>
-
-		<label class="block space-y-1 text-xs">
-			<span class="text-ctp-subtext1">Description</span>
-			<input
-				type="text"
-				bind:value={hDraft.description}
-				class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 text-xs"
-			/>
-		</label>
-
-		<div class="grid gap-3 sm:grid-cols-2">
-			<label class="space-y-1 text-xs">
-				<span class="text-ctp-subtext1">Host Symlinks (one relative path/line)</span>
-				<textarea
-					rows="2"
-					bind:value={hHostSymlinksText}
-					class="w-full rounded border border-ctp-surface1 bg-ctp-base p-2 font-mono text-[11px]"
-				></textarea>
-			</label>
-			<label class="space-y-1 text-xs">
-				<span class="text-ctp-subtext1">Writable Dirs (relative under harness root)</span>
-				<textarea
-					rows="2"
-					bind:value={hWritableDirsText}
-					class="w-full rounded border border-ctp-surface1 bg-ctp-base p-2 font-mono text-[11px]"
-				></textarea>
-			</label>
-			<label class="space-y-1 text-xs">
-				<span class="text-ctp-subtext1">Extra Extensions (one entrypoint path/line)</span>
-				<textarea
-					rows="3"
-					bind:value={hExtraExtText}
-					class="w-full rounded border border-ctp-surface1 bg-ctp-base p-2 font-mono text-[11px]"
-				></textarea>
-			</label>
-			<label class="space-y-1 text-xs">
-				<span class="text-ctp-subtext1">Non-Secret Stage Env (KEY=VALUE per line)</span>
-				<textarea
-					rows="3"
-					bind:value={hStageEnvText}
-					class="w-full rounded border border-ctp-surface1 bg-ctp-base p-2 font-mono text-[11px]"
-				></textarea>
-			</label>
-			<label class="space-y-1 text-xs">
-				<span class="text-ctp-subtext1">Extra Skills (one path/line)</span>
-				<textarea
-					rows="2"
-					bind:value={hExtraSkillsText}
-					class="w-full rounded border border-ctp-surface1 bg-ctp-base p-2 font-mono text-[11px]"
-				></textarea>
-			</label>
-			<label class="space-y-1 text-xs">
-				<span class="text-ctp-subtext1">Catalog Refresh Command (one argv token/line)</span>
-				<textarea
-					rows="2"
-					bind:value={hRefreshCmdText}
-					placeholder={"node\n/path/to/refresh-models.mjs"}
-					class="w-full rounded border border-ctp-surface1 bg-ctp-base p-2 font-mono text-[11px]"
-				></textarea>
-			</label>
-			<div class="space-y-1 text-xs">
-				<div class="flex items-center justify-between">
-					<span class="text-ctp-subtext1">Refresh Default Args (exact tokens)</span>
-					<button
-						type="button"
-						onclick={() => (hRefreshDefaultArgs = [...hRefreshDefaultArgs, ''])}
-						class="rounded border border-ctp-surface1 bg-ctp-base px-1.5 py-0.5 text-[10px] text-ctp-lavender cursor-pointer"
-					>
-						+ Add Arg
-					</button>
+		<div class="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+			{#if harnessSaveError}
+				<div class="rounded-lg border border-ctp-red/50 bg-ctp-red/15 p-2.5 text-xs text-ctp-red">
+					{harnessSaveError}
 				</div>
-				{#each hRefreshDefaultArgs as _, i (i)}
-					<div class="flex items-center gap-1">
-						<input
-							type="text"
-							bind:value={hRefreshDefaultArgs[i]}
-							placeholder="--json"
-							class="flex-1 rounded border border-ctp-surface1 bg-ctp-base px-2 py-1 font-mono text-[11px]"
-						/>
+			{/if}
+
+			<div class="grid gap-3 sm:grid-cols-2">
+				<label class="space-y-1 text-xs">
+					<span class="text-ctp-subtext1">Profile ID</span>
+					<input
+						type="text"
+						required
+						disabled={Boolean(harnessEditingId)}
+						bind:value={hDraft.id}
+						placeholder="e.g. pi-custom"
+						class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-xs disabled:opacity-60"
+					/>
+				</label>
+				<label class="space-y-1 text-xs">
+					<span class="text-ctp-subtext1">Display Name</span>
+					<input
+						type="text"
+						required
+						bind:value={hDraft.name}
+						placeholder="e.g. Pi (Managed Gateway)"
+						class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 text-xs"
+					/>
+				</label>
+				<label class="space-y-1 text-xs">
+					<span class="text-ctp-subtext1">Adapter Kind</span>
+					<select
+						bind:value={hDraft.kind}
+						class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 text-xs"
+					>
+						{#each HARNESS_KINDS as k (k)}
+							<option value={k}>{harnessKindLabel(k)}</option>
+						{/each}
+					</select>
+				</label>
+				<label class="space-y-1 text-xs">
+					<span class="text-ctp-subtext1">Binary</span>
+					<input
+						type="text"
+						required
+						bind:value={hDraft.binary}
+						placeholder="pi"
+						class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-xs"
+					/>
+				</label>
+				<label class="space-y-1 text-xs">
+					<span class="text-ctp-subtext1">Agent Directory Mode</span>
+					<select
+						bind:value={hDraft.agent_dir_mode}
+						class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 text-xs"
+					>
+						<option value="factory_managed">Factory Managed (isolated catalog)</option>
+						<option value="host_symlink">Host Symlink (~/.pi/agent)</option>
+					</select>
+				</label>
+				<label class="space-y-1 text-xs">
+					<span class="text-ctp-subtext1">Managed Agent Dir (optional)</span>
+					<input
+						type="text"
+						value={hDraft.managed_agent_dir ?? ''}
+						oninput={(ev) => (hDraft.managed_agent_dir = (ev.currentTarget as HTMLInputElement).value || null)}
+						placeholder="default: ~/.aifragments-factory/harnesses/<id>/agent"
+						class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-xs"
+					/>
+				</label>
+			</div>
+
+			<label class="block space-y-1 text-xs">
+				<span class="text-ctp-subtext1">Description</span>
+				<input
+					type="text"
+					bind:value={hDraft.description}
+					class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 text-xs"
+				/>
+			</label>
+
+			<!-- Full-width vertically stacked path/env/list fields -->
+			<div class="space-y-3">
+				<label class="block space-y-1 text-xs">
+					<span class="text-ctp-subtext1">Extra Extensions (one entrypoint path/line)</span>
+					<textarea
+						rows="4"
+						bind:value={hExtraExtText}
+						class="w-full rounded border border-ctp-surface1 bg-ctp-base p-2 font-mono text-[11px] resize-y"
+					></textarea>
+				</label>
+				<label class="block space-y-1 text-xs">
+					<span class="text-ctp-subtext1">Non-Secret Stage Env (KEY=VALUE per line)</span>
+					<textarea
+						rows="4"
+						bind:value={hStageEnvText}
+						class="w-full rounded border border-ctp-surface1 bg-ctp-base p-2 font-mono text-[11px] resize-y"
+					></textarea>
+				</label>
+				<label class="block space-y-1 text-xs">
+					<span class="text-ctp-subtext1">Extra Skills (one path/line)</span>
+					<textarea
+						rows="3"
+						bind:value={hExtraSkillsText}
+						class="w-full rounded border border-ctp-surface1 bg-ctp-base p-2 font-mono text-[11px] resize-y"
+					></textarea>
+				</label>
+				<label class="block space-y-1 text-xs">
+					<span class="text-ctp-subtext1">Host Symlinks (one relative path/line)</span>
+					<textarea
+						rows="2"
+						bind:value={hHostSymlinksText}
+						class="w-full rounded border border-ctp-surface1 bg-ctp-base p-2 font-mono text-[11px] resize-y"
+					></textarea>
+				</label>
+				<label class="block space-y-1 text-xs">
+					<span class="text-ctp-subtext1">Writable Dirs (relative under harness root)</span>
+					<textarea
+						rows="2"
+						bind:value={hWritableDirsText}
+						class="w-full rounded border border-ctp-surface1 bg-ctp-base p-2 font-mono text-[11px] resize-y"
+					></textarea>
+				</label>
+				<label class="block space-y-1 text-xs">
+					<span class="text-ctp-subtext1">Catalog Refresh Command (one argv token/line)</span>
+					<textarea
+						rows="3"
+						bind:value={hRefreshCmdText}
+						placeholder={"node\n/path/to/refresh-models.mjs"}
+						class="w-full rounded border border-ctp-surface1 bg-ctp-base p-2 font-mono text-[11px] resize-y"
+					></textarea>
+				</label>
+			</div>
+
+			<div class="grid gap-3 sm:grid-cols-2">
+				<div class="space-y-1 text-xs">
+					<div class="flex items-center justify-between">
+						<span class="text-ctp-subtext1">Refresh Default Args (exact tokens)</span>
 						<button
 							type="button"
-							onclick={() =>
-								(hRefreshDefaultArgs = hRefreshDefaultArgs.filter((_, idx) => idx !== i))}
-							class="rounded border border-ctp-surface1 px-1.5 py-1 text-[10px] text-ctp-overlay1 hover:text-ctp-red cursor-pointer"
+							onclick={() => (hRefreshDefaultArgs = [...hRefreshDefaultArgs, ''])}
+							class="rounded border border-ctp-surface1 bg-ctp-base px-1.5 py-0.5 text-[10px] text-ctp-lavender cursor-pointer"
 						>
-							✕
+							+ Add Arg
 						</button>
 					</div>
-				{/each}
+					{#each hRefreshDefaultArgs as _, i (i)}
+						<div class="flex items-center gap-1">
+							<input
+								type="text"
+								bind:value={hRefreshDefaultArgs[i]}
+								placeholder="--json"
+								class="flex-1 rounded border border-ctp-surface1 bg-ctp-base px-2 py-1 font-mono text-[11px]"
+							/>
+							<button
+								type="button"
+								onclick={() =>
+									(hRefreshDefaultArgs = hRefreshDefaultArgs.filter((_, idx) => idx !== i))}
+								class="rounded border border-ctp-surface1 px-1.5 py-1 text-[10px] text-ctp-overlay1 hover:text-ctp-red cursor-pointer"
+							>
+								✕
+							</button>
+						</div>
+					{/each}
+				</div>
+				<label class="space-y-1 text-xs">
+					<span class="text-ctp-subtext1">Refresh Presets (comma-separated)</span>
+					<input
+						type="text"
+						bind:value={hRefreshPresetsText}
+						placeholder="pareto, all"
+						class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-[11px]"
+					/>
+				</label>
 			</div>
-			<label class="space-y-1 text-xs">
-				<span class="text-ctp-subtext1">Refresh Presets (comma-separated)</span>
-				<input
-					type="text"
-					bind:value={hRefreshPresetsText}
-					placeholder="pareto, all"
-					class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-[11px]"
-				/>
-			</label>
 		</div>
 
-		<div class="flex justify-end gap-2 pt-2 border-t border-ctp-surface0">
+		<div class="flex justify-end gap-2 px-5 py-3.5 border-t border-ctp-surface0 shrink-0">
 			<button
 				type="button"
 				onclick={() => harnessDialogEl?.close()}
@@ -1978,3 +2015,10 @@
 		</div>
 	</div>
 </dialog>
+
+<HarnessTestModal
+	open={testModalOpen}
+	initialHarnessId={testModalHarnessId}
+	initialPersonaId={testModalPersonaId}
+	onClose={() => (testModalOpen = false)}
+/>

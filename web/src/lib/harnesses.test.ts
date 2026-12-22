@@ -3,8 +3,14 @@ import { createStaticDemoSnapshot, STATIC_DEMO_HARNESS_CATALOGS } from './demo-s
 import {
 	auditPersonaModelAlignment,
 	auditPersonaOnHarness,
+	collectProjectRepoCwdOptions,
+	cwdAllowsProjectTrust,
 	filterHarnessModels,
 	formatContextWindow,
+	harnessesForNode,
+	harnessTestStatusBadge,
+	nodeProvidesHarness,
+	nodesForHarness,
 	resolveModelsForPersonaOnHarness,
 	splitQualifiedModelId
 } from './harnesses';
@@ -104,5 +110,48 @@ describe('harnesses helpers & harness-owned persona model alignment', () => {
 		expect(filterHarnessModels(models, { source: 'builtin', reasoningOnly: true })).toHaveLength(3);
 		expect(formatContextWindow(1_000_000)).toBe('1M');
 		expect(formatContextWindow(272_000)).toBe('272k');
+	});
+
+	it('resolves node harness compatibility, repo cwd choices, and harness test badges', () => {
+		const snap = createStaticDemoSnapshot();
+		const local = snap.nodes[0]!;
+		const unrestricted = { ...local, provided_harnesses: [] };
+		const restricted = { ...local, provided_harnesses: ['pi-plain'] };
+
+		expect(nodeProvidesHarness(unrestricted, 'pi-plain')).toBe(true);
+		expect(nodeProvidesHarness(unrestricted, 'codex-local')).toBe(true);
+		expect(nodeProvidesHarness(restricted, 'pi-plain')).toBe(true);
+		expect(nodeProvidesHarness(restricted, 'codex-local')).toBe(false);
+		expect(harnessesForNode(restricted, snap.harness_profiles).map((h) => h.id)).toEqual([
+			'pi-plain'
+		]);
+		expect(nodesForHarness('pi-plain', [unrestricted, restricted])).toHaveLength(2);
+		expect(nodesForHarness('codex-local', [unrestricted, restricted])).toHaveLength(1);
+
+		const cwdOpts = collectProjectRepoCwdOptions(snap.projects, snap.repositories);
+		expect(cwdOpts.length).toBeGreaterThan(0);
+		expect(new Set(cwdOpts.map((o) => o.path)).size).toBe(cwdOpts.length);
+
+		expect(harnessTestStatusBadge('running', null)).toEqual({ label: 'running', tone: 'green' });
+		expect(harnessTestStatusBadge('exited', 0)).toEqual({ label: 'exited (0)', tone: 'muted' });
+		expect(harnessTestStatusBadge('exited', 1)).toEqual({ label: 'exited (1)', tone: 'red' });
+		expect(harnessTestStatusBadge('missing', null)).toEqual({ label: 'missing', tone: 'amber' });
+		expect(harnessTestStatusBadge('stopped', null)).toEqual({ label: 'stopped', tone: 'muted' });
+
+		// Project trust policy helper matches daemon rules
+		const projects = [
+			{ ...snap.projects[0]!, id: 'p-untrusted', trust_project_pi: false },
+			{ ...snap.projects[0]!, id: 'p-trusted', trust_project_pi: true }
+		];
+		const repos = [
+			{ ...snap.repositories[0]!, id: 'r-1', project_id: 'p-untrusted', local_path: '/ws/untrusted' },
+			{ ...snap.repositories[0]!, id: 'r-2', project_id: 'p-trusted', local_path: '/ws/trusted' }
+		];
+		expect(cwdAllowsProjectTrust(null, projects, repos)).toBe(false);
+		expect(cwdAllowsProjectTrust('/tmp/scratch', projects, repos)).toBe(false);
+		expect(cwdAllowsProjectTrust('/ws/untrusted', projects, repos)).toBe(false);
+		expect(cwdAllowsProjectTrust('/ws/trusted', projects, repos)).toBe(true);
+		expect(cwdAllowsProjectTrust('/ws/trusted/subdir', projects, repos)).toBe(true);
+		expect(cwdAllowsProjectTrust('/ws/trusted-other', projects, repos)).toBe(false);
 	});
 });

@@ -22,6 +22,7 @@ import type {
 	HarnessEvent,
 	HarnessKind,
 	HarnessProfile,
+	HarnessTestSession,
 	HarnessTypeConfig,
 	JsonValue,
 	LaunchStageRequest,
@@ -30,6 +31,7 @@ import type {
 	RefreshHarnessCatalogResponse,
 	ResolvedPersona,
 	RunComment,
+	StartHarnessTestRequest,
 	StartRequirementRequest,
 	SteerMode,
 	WorkflowSpecV2
@@ -119,9 +121,13 @@ export class FactoryMissionStore {
 	harnessCatalogs = $state<Record<string, HarnessCatalogSnapshot>>(
 		deepClonePlain(STATIC_DEMO_HARNESS_CATALOGS)
 	);
+	harnessTests = $state<HarnessTestSession[]>([]);
+	harnessTestsLoading = $state<boolean>(false);
 	mutatingHarnessIds = $state<Record<string, boolean>>({});
 	private harnessCatalogReadSeq = new Map<string, number>();
 	private harnessCatalogMutationSeq = new Map<string, number>();
+	private harnessTestReadSeq = 0;
+	private harnessTestMutationSeq = 0;
 
 	isHarnessMutating(harnessId: string | undefined | null): boolean {
 		return Boolean(harnessId && this.mutatingHarnessIds[harnessId] === true);
@@ -204,6 +210,10 @@ export class FactoryMissionStore {
 		this.workflowsError = null;
 		this.runEvents = deepClonePlain(STATIC_DEMO_EVENTS);
 		this.harnessCatalogs = deepClonePlain(STATIC_DEMO_HARNESS_CATALOGS);
+		this.harnessTests = [];
+		this.harnessTestsLoading = false;
+		this.harnessTestReadSeq += 1;
+		this.harnessTestMutationSeq += 1;
 		this.harnessCatalogReadSeq.clear();
 		this.harnessCatalogMutationSeq.clear();
 		this.mutatingHarnessIds = {};
@@ -226,6 +236,10 @@ export class FactoryMissionStore {
 		// never contaminate live backend state or mask the operator's real model catalog!
 		this.runEvents = {};
 		this.harnessCatalogs = {};
+		this.harnessTests = [];
+		this.harnessTestsLoading = false;
+		this.harnessTestReadSeq += 1;
+		this.harnessTestMutationSeq += 1;
 		this.harnessCatalogReadSeq.clear();
 		this.harnessCatalogMutationSeq.clear();
 		this.mutatingHarnessIds = {};
@@ -244,6 +258,7 @@ export class FactoryMissionStore {
 			this.snapshotGeneration += 1;
 			void this.loadWorkflowCatalog();
 			void this.loadAllHarnessCatalogs();
+			void this.loadHarnessTests();
 			this.subscribeSse(gen);
 			if (this.activeRunId) {
 				void this.loadRunEvents(this.activeRunId);
@@ -260,6 +275,10 @@ export class FactoryMissionStore {
 			this.workflowsError = null;
 			this.runEvents = deepClonePlain(STATIC_DEMO_EVENTS);
 			this.harnessCatalogs = deepClonePlain(STATIC_DEMO_HARNESS_CATALOGS);
+			this.harnessTests = [];
+			this.harnessTestsLoading = false;
+			this.harnessTestReadSeq += 1;
+			this.harnessTestMutationSeq += 1;
 			this.harnessCatalogReadSeq.clear();
 			this.harnessCatalogMutationSeq.clear();
 			this.mutatingHarnessIds = {};
@@ -355,6 +374,7 @@ export class FactoryMissionStore {
 			this.connected = true;
 			void this.refreshState();
 			void this.loadWorkflowCatalog();
+			void this.loadHarnessTests();
 			if (this.activeRunId) {
 				void this.loadRunEvents(this.activeRunId);
 			}
@@ -377,6 +397,15 @@ export class FactoryMissionStore {
 					}
 				} else {
 					void this.refreshState();
+					if (
+						parsed.event_type === 'state_updated' &&
+						(parsed.reason === 'harness_test_started' ||
+							parsed.reason === 'harness_test_stopped' ||
+							parsed.reason === 'harness_test_handback' ||
+							parsed.reason === 'stream_lag_resync')
+					) {
+						void this.loadHarnessTests();
+					}
 					if (parsed.event_type === 'state_updated' && parsed.reason === 'stream_lag_resync' && this.activeRunId) {
 						void this.loadRunEvents(this.activeRunId);
 					}
@@ -1542,6 +1571,188 @@ export class FactoryMissionStore {
 			if (gen !== this.modeGeneration) return { ok: false };
 			const error = err instanceof Error ? err.message : String(err);
 			this.showNotice('error', 'Failed to update project harness', error);
+			return { ok: false, error };
+		}
+	}
+
+	async loadHarnessTests(): Promise<HarnessTestSession[]> {
+		if (this.staticMode) {
+			return this.harnessTests;
+		}
+		const gen = this.modeGeneration;
+		const readSeq = ++this.harnessTestReadSeq;
+		const mutSeq = this.harnessTestMutationSeq;
+		const signal = this.modeAbortController?.signal;
+		this.harnessTestsLoading = true;
+		try {
+			const sessions = await factoryApi.listHarnessTests(DEFAULT_API_BASE, signal);
+			if (
+				gen !== this.modeGeneration ||
+				readSeq !== this.harnessTestReadSeq ||
+				mutSeq !== this.harnessTestMutationSeq
+			) {
+				return this.harnessTests;
+			}
+			this.harnessTests = sessions;
+			return sessions;
+		} catch {
+			return this.harnessTests;
+		} finally {
+			if (gen === this.modeGeneration && readSeq === this.harnessTestReadSeq) {
+				this.harnessTestsLoading = false;
+			}
+		}
+	}
+
+	async startHarnessTest(
+		payload: StartHarnessTestRequest
+	): Promise<{ ok: boolean; session?: HarnessTestSession; warning?: string | null; error?: string }> {
+		if (this.staticMode || this.snapshot.demo_mode) {
+			const error =
+				'Live harness tests require a live factoryd instance (restart without --demo).';
+			this.showNotice('warn', 'Live harness test unavailable in demo mode', error);
+			return { ok: false, error };
+		}
+		if (!this.canMutate) {
+			return { ok: false, error: 'Wait for daemon connection before starting a harness test.' };
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			const res = await factoryApi.startHarnessTest(payload, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return { ok: false };
+			this.harnessTestMutationSeq += 1;
+			this.harnessTestReadSeq += 1;
+			this.harnessTestsLoading = false;
+			// Never let a delayed Start response resurrect a session already known to be Stopped!
+			const existing = this.harnessTests.find((s) => s.id === res.session.id);
+			if (!existing || existing.status !== 'stopped') {
+				this.harnessTests = [
+					res.session,
+					...this.harnessTests.filter((s) => s.id !== res.session.id)
+				];
+			}
+			if (res.warning) {
+				this.showNotice(
+					'warn',
+					`Started harness test (${res.session.harness_id}) with warning`,
+					res.warning,
+					res.session.manual_focus_command
+				);
+			} else {
+				this.showNotice(
+					'success',
+					`Started harness test (${res.session.harness_id})`,
+					`Persona ${res.session.persona_name} on ${res.session.node_id}.`,
+					res.session.manual_focus_command
+				);
+			}
+			return { ok: true, session: res.session, warning: res.warning ?? null };
+		} catch (err) {
+			if (gen !== this.modeGeneration) return { ok: false };
+			const error = err instanceof Error ? err.message : String(err);
+			this.showNotice('error', 'Failed to start harness test', error);
+			return { ok: false, error };
+		}
+	}
+
+	async handbackHarnessTest(
+		testId: string,
+		note?: string
+	): Promise<{ ok: boolean; error?: string }> {
+		if (!this.canMutate || this.staticMode) {
+			return { ok: false, error: 'Daemon not connected.' };
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			await factoryApi.handbackHarnessTest(testId, note, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return { ok: false };
+			this.showNotice(
+				'info',
+				'Sent handback to Pi bridge',
+				'Takeover lease release queued; you can now Stop & Clean Up once cleared.'
+			);
+			void this.loadHarnessTests();
+			return { ok: true };
+		} catch (err) {
+			if (gen !== this.modeGeneration) return { ok: false };
+			const error = err instanceof Error ? err.message : String(err);
+			this.showNotice('error', 'Failed to hand back harness test', error);
+			return { ok: false, error };
+		}
+	}
+
+	async focusHarnessTestRex(
+		testId: string,
+		opts?: { suppressSuccessNotice?: boolean }
+	): Promise<FocusOutcome | null> {
+		const session = this.harnessTests.find((s) => s.id === testId);
+		if (this.staticMode || this.snapshot.demo_mode) {
+			const cmd = session?.manual_focus_command ?? 'rex ls';
+			this.showNotice(
+				'info',
+				'Demo mode: Rex focus hint',
+				'In live mode this switches your connected Rex.app client straight to the harness test pane.',
+				cmd
+			);
+			return { outcome: 'manual_hint', reason: 'Demo mode', cli_command: cmd };
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			const outcome = await factoryApi.focusHarnessTestRex(
+				testId,
+				undefined,
+				DEFAULT_API_BASE,
+				signal
+			);
+			if (gen !== this.modeGeneration) return null;
+			if (outcome.outcome === 'focused') {
+				if (!opts?.suppressSuccessNotice) {
+					this.showNotice(
+						'success',
+						'Switched Rex to harness test pane',
+						`Client: ${outcome.client_id}`
+					);
+				}
+			} else if (outcome.outcome === 'manual_hint') {
+				this.showNotice('warn', 'Rex focus manual hint', outcome.reason, outcome.cli_command);
+			} else {
+				this.showNotice('info', 'Attach command', undefined, outcome.cli_command);
+			}
+			return outcome;
+		} catch (err) {
+			if (gen !== this.modeGeneration) return null;
+			this.showNotice('error', 'Failed to switch Rex pane', String(err));
+			return null;
+		}
+	}
+
+	async stopHarnessTest(
+		testId: string
+	): Promise<{ ok: boolean; session?: HarnessTestSession; error?: string }> {
+		if (!this.canMutate || this.staticMode) {
+			return { ok: false, error: 'Daemon not connected.' };
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			const res = await factoryApi.stopHarnessTest(testId, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return { ok: false };
+			this.harnessTestMutationSeq += 1;
+			this.harnessTestReadSeq += 1;
+			this.harnessTestsLoading = false;
+			const exists = this.harnessTests.some((s) => s.id === testId);
+			this.harnessTests = exists
+				? this.harnessTests.map((s) => (s.id === testId ? res.session : s))
+				: [res.session, ...this.harnessTests];
+			this.showNotice('info', `Stopped harness test (${res.session.harness_id})`, 'Rex pane killed and scratch files cleaned up.');
+			return { ok: true, session: res.session };
+		} catch (err) {
+			if (gen !== this.modeGeneration) return { ok: false };
+			const error = err instanceof Error ? err.message : String(err);
+			this.showNotice('error', 'Failed to stop harness test', error);
 			return { ok: false, error };
 		}
 	}

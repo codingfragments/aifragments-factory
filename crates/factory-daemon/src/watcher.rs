@@ -55,6 +55,9 @@ pub async fn run_startup_reconciliation(state: &AppState) {
     if let Err(err) = state.reconcile_pending_awareness_events().await {
         warn!("startup awareness journal reconciliation failed: {err}");
     }
+    if let Err(err) = state.reconcile_harness_tests().await {
+        warn!("startup harness test reconciliation failed: {err}");
+    }
 }
 
 /// On startup, immediately reconciles active attempts, undelivered resolved gates,

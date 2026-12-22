@@ -153,6 +153,10 @@ pub struct AppState {
     tracker_comment_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     /// Per-`(scope, gate_id)` exponential backoff for failed background gate reconciliations.
     gate_reconcile_backoff: Mutex<BTreeMap<(&'static str, String), GateReconcileBackoff>>,
+    /// Ephemeral interactive harness test sessions launched from Web Hub (never creates Runs/Requirements).
+    harness_tests: Mutex<BTreeMap<String, HarnessTestSession>>,
+    /// Per-`test_id` async locks serializing stop/cleanup mutations.
+    harness_test_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     pub memory_sync_lock: Arc<AsyncRwLock<()>>,
 }
 
@@ -208,6 +212,11 @@ impl AppState {
         } else {
             discover_configured_tracker_plugins(None)
         };
+        let recovered_harness_tests = if demo_mode {
+            BTreeMap::new()
+        } else {
+            load_harness_tests_registry(&work_root)
+        };
         Arc::new(Self {
             store: Arc::new(Mutex::new(store)),
             transport,
@@ -236,6 +245,8 @@ impl AppState {
             tracker_sync_locks: Mutex::new(BTreeMap::new()),
             tracker_comment_locks: Mutex::new(BTreeMap::new()),
             gate_reconcile_backoff: Mutex::new(BTreeMap::new()),
+            harness_tests: Mutex::new(recovered_harness_tests),
+            harness_test_locks: Mutex::new(BTreeMap::new()),
             memory_sync_lock: Arc::new(AsyncRwLock::new(())),
         })
     }
@@ -1053,6 +1064,268 @@ impl AppState {
         Ok(self.stages_root().join(attempt_id))
     }
 
+    pub fn harness_tests_root(&self) -> PathBuf {
+        self.work_root.join("harness-tests")
+    }
+
+    pub fn harness_tests_registry_path(&self) -> PathBuf {
+        self.harness_tests_root().join("registry.json")
+    }
+
+    pub fn harness_test_dir(&self, test_id: &str) -> ApiResult<PathBuf> {
+        validate_safe_id(test_id, "test_id")?;
+        Ok(self.harness_tests_root().join(test_id))
+    }
+
+    pub fn harness_test_lock(&self, test_id: &str) -> ApiResult<Arc<AsyncMutex<()>>> {
+        let mut locks = self
+            .harness_test_locks
+            .lock()
+            .map_err(|_| ApiError::Internal("harness_test_locks mutex poisoned".into()))?;
+        Ok(locks
+            .entry(test_id.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone())
+    }
+
+    fn persist_harness_tests_locked(
+        &self,
+        map: &BTreeMap<String, HarnessTestSession>,
+    ) -> ApiResult<()> {
+        if self.demo_mode {
+            return Ok(());
+        }
+        save_harness_tests_registry(&self.work_root, map).map_err(|err| {
+            ApiError::Internal(format!("failed to persist harness tests registry: {err}"))
+        })
+    }
+
+    pub fn insert_harness_test(&self, session: HarnessTestSession) -> ApiResult<()> {
+        let mut guard = self
+            .harness_tests
+            .lock()
+            .map_err(|_| ApiError::Internal("harness_tests mutex poisoned".into()))?;
+        let mut candidate = guard.clone();
+        candidate.insert(session.id.clone(), session);
+        // Keep bounded memory by pruning oldest Stopped sessions when exceeding 50 entries.
+        const MAX_TRACKED_HARNESS_TESTS: usize = 50;
+        if candidate.len() > MAX_TRACKED_HARNESS_TESTS {
+            let mut stopped: Vec<(i64, String)> = candidate
+                .values()
+                .filter(|s| s.status == HarnessTestStatus::Stopped)
+                .map(|s| (s.started_at_ms, s.id.clone()))
+                .collect();
+            stopped.sort_by_key(|(ts, _)| *ts);
+            let excess = candidate.len().saturating_sub(MAX_TRACKED_HARNESS_TESTS);
+            for (_, id) in stopped.into_iter().take(excess) {
+                candidate.remove(&id);
+            }
+        }
+        self.persist_harness_tests_locked(&candidate)?;
+        *guard = candidate;
+        Ok(())
+    }
+
+    pub fn get_harness_test(&self, id: &str) -> ApiResult<Option<HarnessTestSession>> {
+        let guard = self
+            .harness_tests
+            .lock()
+            .map_err(|_| ApiError::Internal("harness_tests mutex poisoned".into()))?;
+        Ok(guard.get(id).cloned())
+    }
+
+    pub fn list_harness_tests(&self) -> ApiResult<Vec<HarnessTestSession>> {
+        let guard = self
+            .harness_tests
+            .lock()
+            .map_err(|_| ApiError::Internal("harness_tests mutex poisoned".into()))?;
+        let mut sessions: Vec<HarnessTestSession> = guard.values().cloned().collect();
+        sessions.sort_by(|a, b| {
+            b.started_at_ms
+                .cmp(&a.started_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(sessions)
+    }
+
+    pub fn update_harness_test_status(
+        &self,
+        id: &str,
+        status: HarnessTestStatus,
+        exit_code: Option<i32>,
+        ended_at_ms: Option<i64>,
+    ) -> ApiResult<Option<HarnessTestSession>> {
+        let mut guard = self
+            .harness_tests
+            .lock()
+            .map_err(|_| ApiError::Internal("harness_tests mutex poisoned".into()))?;
+        if !guard.contains_key(id) {
+            return Ok(None);
+        }
+        let mut candidate = guard.clone();
+        let entry = candidate.get_mut(id).expect("checked contains_key");
+        entry.status = status;
+        if status == HarnessTestStatus::Stopped {
+            entry.takeover_active = false;
+        }
+        if exit_code.is_some() {
+            entry.exit_code = exit_code;
+        }
+        if ended_at_ms.is_some() && entry.ended_at_ms.is_none() {
+            entry.ended_at_ms = ended_at_ms;
+        }
+        let cloned = entry.clone();
+        self.persist_harness_tests_locked(&candidate)?;
+        *guard = candidate;
+        Ok(Some(cloned))
+    }
+
+    /// Conditionally apply a live `mux.block_status` / takeover probe ONLY when the authoritative
+    /// registry entry is still `Running`, preventing a concurrent `STOP` from ever being overwritten.
+    /// Always returns the authoritative post-check entry from the registry.
+    pub fn update_harness_test_status_if_running(
+        &self,
+        id: &str,
+        status: HarnessTestStatus,
+        exit_code: Option<i32>,
+        ended_at_ms: Option<i64>,
+        takeover_active: Option<bool>,
+    ) -> ApiResult<Option<HarnessTestSession>> {
+        let mut guard = self
+            .harness_tests
+            .lock()
+            .map_err(|_| ApiError::Internal("harness_tests mutex poisoned".into()))?;
+        let Some(existing) = guard.get(id) else {
+            return Ok(None);
+        };
+        if existing.status != HarnessTestStatus::Running {
+            return Ok(Some(existing.clone()));
+        }
+        let mut candidate = guard.clone();
+        let entry = candidate.get_mut(id).expect("checked existing");
+        let mut changed = false;
+        if status != HarnessTestStatus::Running {
+            entry.status = status;
+            if exit_code.is_some() {
+                entry.exit_code = exit_code;
+            }
+            if ended_at_ms.is_some() && entry.ended_at_ms.is_none() {
+                entry.ended_at_ms = ended_at_ms;
+            }
+            changed = true;
+        }
+        if let Some(tk) = takeover_active
+            && entry.takeover_active != tk
+        {
+            entry.takeover_active = tk;
+            changed = true;
+        }
+        let cloned = entry.clone();
+        if changed {
+            self.persist_harness_tests_locked(&candidate)?;
+            *guard = candidate;
+        }
+        Ok(Some(cloned))
+    }
+
+    /// Reconcile live Rex liveness and Pi bridge takeover state for all tracked non-stopped harness
+    /// test sessions without ever terminating human-controlled sessions or resurrecting `Stopped`
+    /// sessions. Propagates registry persistence errors so callers never observe silent stale state.
+    pub async fn reconcile_harness_tests(&self) -> ApiResult<Vec<HarnessTestSession>> {
+        let snapshot = self.list_harness_tests()?;
+        if self.demo_mode {
+            return Ok(snapshot);
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        for session in snapshot {
+            if session.status == HarnessTestStatus::Stopped {
+                continue;
+            }
+            let takeover = if session.tier == HarnessTier::Structured {
+                match read_pi_bridge_takeover_state(Path::new(&session.stage_dir)) {
+                    Ok(active) => Some(active),
+                    Err(_) => Some(true), // Fail closed on corrupt/unreadable bridge cursor
+                }
+            } else {
+                None
+            };
+            if session.mux_handle.block_id.is_empty() {
+                if let Some(tk) = takeover {
+                    self.update_harness_test_takeover_if_not_stopped(&session.id, tk)?;
+                }
+                continue;
+            }
+            if session.status != HarnessTestStatus::Running {
+                continue;
+            }
+            match self.mux.block_status(&session.mux_handle).await {
+                Ok(factory_mux::BlockStatus::Running) => {
+                    if takeover.is_some() {
+                        self.update_harness_test_status_if_running(
+                            &session.id,
+                            HarnessTestStatus::Running,
+                            None,
+                            None,
+                            takeover,
+                        )?;
+                    }
+                }
+                Ok(factory_mux::BlockStatus::Exited { exit_code }) => {
+                    self.update_harness_test_status_if_running(
+                        &session.id,
+                        HarnessTestStatus::Exited,
+                        exit_code,
+                        Some(now_ms),
+                        Some(false),
+                    )?;
+                }
+                Ok(factory_mux::BlockStatus::Missing) => {
+                    self.update_harness_test_status_if_running(
+                        &session.id,
+                        HarnessTestStatus::Missing,
+                        None,
+                        Some(now_ms),
+                        Some(false),
+                    )?;
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        "harness test `{}` block_status probe failed: {err}",
+                        session.id
+                    );
+                }
+            }
+        }
+        // Return the authoritative post-reconciliation snapshot from the registry!
+        self.list_harness_tests()
+    }
+
+    pub fn update_harness_test_takeover_if_not_stopped(
+        &self,
+        id: &str,
+        takeover_active: bool,
+    ) -> ApiResult<Option<HarnessTestSession>> {
+        let mut guard = self
+            .harness_tests
+            .lock()
+            .map_err(|_| ApiError::Internal("harness_tests mutex poisoned".into()))?;
+        let Some(existing) = guard.get(id) else {
+            return Ok(None);
+        };
+        if existing.status == HarnessTestStatus::Stopped
+            || existing.takeover_active == takeover_active
+        {
+            return Ok(Some(existing.clone()));
+        }
+        let mut candidate = guard.clone();
+        let entry = candidate.get_mut(id).expect("checked existing");
+        entry.takeover_active = takeover_active;
+        let cloned = entry.clone();
+        self.persist_harness_tests_locked(&candidate)?;
+        *guard = candidate;
+        Ok(Some(cloned))
+    }
+
     pub fn gate_response_path(&self, attempt_id: &str, gate_id: &str) -> ApiResult<PathBuf> {
         validate_safe_id(attempt_id, "attempt_id")?;
         validate_safe_id(gate_id, "gate_id")?;
@@ -1093,7 +1366,30 @@ impl AppState {
     ) -> ApiResult<u64> {
         validate_safe_id(attempt_id, "attempt_id")?;
         let stage_dir = self.stage_dir(attempt_id)?;
-        let lock = self.attempt_lock(attempt_id)?;
+        self.dispatch_inbox_command_to_dir(attempt_id, &stage_dir, handle, command)
+            .await
+    }
+
+    pub async fn dispatch_harness_test_inbox_command(
+        &self,
+        test_id: &str,
+        stage_dir: &Path,
+        handle: &MuxHandle,
+        command: HarnessCommand,
+    ) -> ApiResult<u64> {
+        validate_safe_id(test_id, "test_id")?;
+        self.dispatch_inbox_command_to_dir(test_id, stage_dir, handle, command)
+            .await
+    }
+
+    async fn dispatch_inbox_command_to_dir(
+        &self,
+        mailbox_key: &str,
+        stage_dir: &Path,
+        handle: &MuxHandle,
+        command: HarnessCommand,
+    ) -> ApiResult<u64> {
+        let lock = self.attempt_lock(mailbox_key)?;
         let _guard = lock.lock().await;
 
         let current_seq = {
@@ -1102,11 +1398,11 @@ impl AppState {
                     .inbox_seqs
                     .lock()
                     .map_err(|_| ApiError::Internal("inbox_seqs mutex poisoned".into()))?;
-                map.get(attempt_id).copied()
+                map.get(mailbox_key).copied()
             };
             match cached {
                 Some(seq) => seq,
-                None => self.recover_inbox_seq_fail_closed(&stage_dir).await?,
+                None => self.recover_inbox_seq_fail_closed(stage_dir).await?,
             }
         };
 
@@ -1128,7 +1424,7 @@ impl AppState {
                 .inbox_seqs
                 .lock()
                 .map_err(|_| ApiError::Internal("inbox_seqs mutex poisoned".into()))?;
-            map.remove(attempt_id);
+            map.remove(mailbox_key);
         }
 
         self.harness
@@ -1136,7 +1432,7 @@ impl AppState {
                 self.transport.as_ref(),
                 self.mux.as_ref(),
                 handle,
-                &stage_dir,
+                stage_dir,
                 &envelope,
             )
             .await?;
@@ -1146,7 +1442,7 @@ impl AppState {
                 .inbox_seqs
                 .lock()
                 .map_err(|_| ApiError::Internal("inbox_seqs mutex poisoned".into()))?;
-            map.insert(attempt_id.to_string(), next_seq);
+            map.insert(mailbox_key.to_string(), next_seq);
         }
 
         Ok(next_seq)
@@ -1856,4 +2152,139 @@ fn discover_configured_tracker_plugins(
     config_dir: Option<&Path>,
 ) -> BTreeMap<String, Arc<dyn TrackerPlugin>> {
     discover_tracker_plugins_with_roots(config_dir, None)
+}
+
+/// Read authoritative Pi bridge takeover state from `<stage_dir>/bridge-cursor.json`,
+/// matching the strict schema validation performed by `factory-bridge.ts::loadCursorFile`.
+///
+/// - Missing cursor file (`NotFound`) means the bridge has not recorded human takeover (`Ok(false)`).
+/// - Any unreadable, malformed, or schema-incomplete cursor file fails closed (`Err`), matching
+///   the bridge's own fail-closed takeover behavior.
+pub fn read_pi_bridge_takeover_state(stage_dir: &Path) -> Result<bool, String> {
+    let cursor_path = stage_dir.join("bridge-cursor.json");
+    let raw = match std::fs::read(&cursor_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(format!("failed to read `{}`: {err}", cursor_path.display()));
+        }
+    };
+    let val: serde_json::Value = serde_json::from_slice(&raw)
+        .map_err(|err| format!("corrupt JSON in `{}`: {err}", cursor_path.display()))?;
+    let Some(obj) = val.as_object() else {
+        return Err(format!(
+            "cursor JSON root in `{}` is not an object",
+            cursor_path.display()
+        ));
+    };
+
+    let is_non_neg_int = |key: &str| -> bool {
+        let Some(v) = obj.get(key) else {
+            return false;
+        };
+        if let Some(u) = v.as_u64() {
+            return u <= MAX_SAFE_JS_INT;
+        }
+        if let Some(f) = v.as_f64() {
+            return f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= MAX_SAFE_JS_INT as f64;
+        }
+        false
+    };
+    let is_non_neg_num = |key: &str| -> bool {
+        obj.get(key)
+            .and_then(|v| v.as_f64())
+            .is_some_and(|f| f.is_finite() && f >= 0.0)
+    };
+    let is_bool = |key: &str| -> bool { obj.get(key).is_some_and(|v| v.is_boolean()) };
+
+    let completed_verdict_ok = obj
+        .get("completedVerdict")
+        .is_some_and(|v| v.is_null() || v.is_string());
+
+    let pending_completion_ok = match obj.get("pendingCompletion") {
+        Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Object(p)) => {
+            let transition_ok = match p.get("transition") {
+                None => true,
+                Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+                Some(_) => false,
+            };
+            p.get("verdict").is_some_and(|v| v.is_string())
+                && transition_ok
+                && p.get("summary").is_some_and(|v| v.is_string())
+                && p.get("ts_ms")
+                    .and_then(|v| v.as_f64())
+                    .is_some_and(f64::is_finite)
+        }
+        _ => false,
+    };
+
+    let aborted_ok = match obj.get("aborted") {
+        None => true,
+        Some(v) => v.is_boolean(),
+    };
+
+    if !is_non_neg_int("inboxOffset")
+        || !is_non_neg_int("lastProcessedSeq")
+        || !is_bool("initialPromptSent")
+        || !is_bool("takeoverActive")
+        || !is_bool("stageCompleted")
+        || !completed_verdict_ok
+        || !pending_completion_ok
+        || !is_non_neg_num("cumulativeCostUsd")
+        || !is_bool("budgetExhausted")
+        || !aborted_ok
+        || !is_non_neg_int("modelIndex")
+        || !is_bool("failoverExhausted")
+    {
+        return Err(format!(
+            "cursor `{}` failed strict Pi bridge schema validation (missing or invalid fields)",
+            cursor_path.display()
+        ));
+    }
+
+    Ok(obj["takeoverActive"]
+        .as_bool()
+        .expect("validated takeoverActive bool"))
+}
+
+fn load_harness_tests_registry(work_root: &Path) -> BTreeMap<String, HarnessTestSession> {
+    let path = work_root.join("harness-tests").join("registry.json");
+    let raw = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return BTreeMap::new(),
+        Err(err) => {
+            tracing::warn!(
+                "failed to read harness tests registry `{}`: {err}",
+                path.display()
+            );
+            return BTreeMap::new();
+        }
+    };
+    match serde_json::from_slice::<Vec<HarnessTestSession>>(&raw) {
+        Ok(list) => list.into_iter().map(|s| (s.id.clone(), s)).collect(),
+        Err(err) => {
+            tracing::warn!(
+                "corrupt harness tests registry `{}` ignored: {err}",
+                path.display()
+            );
+            BTreeMap::new()
+        }
+    }
+}
+
+fn save_harness_tests_registry(
+    work_root: &Path,
+    map: &BTreeMap<String, HarnessTestSession>,
+) -> std::io::Result<()> {
+    let dir = work_root.join("harness-tests");
+    std::fs::create_dir_all(&dir)?;
+    let dest = dir.join("registry.json");
+    let tmp = dir.join(format!(".registry.{}.tmp", Uuid::new_v4().simple()));
+    let sessions: Vec<&HarnessTestSession> = map.values().collect();
+    let payload = serde_json::to_vec_pretty(&sessions)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    std::fs::write(&tmp, payload)?;
+    std::fs::rename(&tmp, &dest)?;
+    Ok(())
 }

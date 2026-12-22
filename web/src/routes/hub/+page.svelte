@@ -1,7 +1,9 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
+	import ActiveHarnessTestsStrip from '$lib/components/ActiveHarnessTestsStrip.svelte';
 	import HarnessModelsPanel from '$lib/components/HarnessModelsPanel.svelte';
+	import HarnessTestModal from '$lib/components/HarnessTestModal.svelte';
 	import WorkflowStepsDag from '$lib/components/WorkflowStepsDag.svelte';
 	import { resolveModelsForPersonaOnHarness } from '$lib/harnesses';
 	import type {
@@ -43,6 +45,14 @@
 	import { missionStore } from '$lib/store.svelte';
 
 	type HubTab = 'personas' | 'harnesses' | 'workflows' | 'skills' | 'memory' | 'nodes' | 'telemetry';
+
+	let nodeTestModalOpen = $state(false);
+	let nodeTestModalNodeId = $state<string | null>(null);
+
+	function openNodeHarnessTestModal(node: Node) {
+		nodeTestModalNodeId = node.id;
+		nodeTestModalOpen = true;
+	}
 	const VALID_TABS: readonly HubTab[] = [
 		'personas',
 		'harnesses',
@@ -1560,6 +1570,8 @@
 	<!-- PILLAR 5: WORKER NODES & VENDOR-NEUTRAL PLUGINS -->
 	{:else if activeTab === 'nodes'}
 		<div class="space-y-5">
+			<ActiveHarnessTestsStrip />
+
 			<div class="space-y-2.5">
 				<h2 class="text-xs font-semibold uppercase tracking-wider text-ctp-text">
 					Compute Worker Nodes ({missionStore.snapshot.nodes.length})
@@ -1617,13 +1629,22 @@
 										{/each}
 									{/if}
 								</div>
-								<button
-									type="button"
-									onclick={() => openEditNodeHarnesses(node)}
-									class="rounded border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2 py-0.5 text-[10px] text-ctp-text cursor-pointer"
-								>
-									Configure Harnesses…
-								</button>
+								<div class="flex items-center gap-1.5">
+									<button
+										type="button"
+										onclick={() => openNodeHarnessTestModal(node)}
+										class="rounded bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-2 py-0.5 text-[10px] font-semibold text-ctp-action-primary-text cursor-pointer"
+									>
+										Test Harness…
+									</button>
+									<button
+										type="button"
+										onclick={() => openEditNodeHarnesses(node)}
+										class="rounded border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2 py-0.5 text-[10px] text-ctp-text cursor-pointer"
+									>
+										Configure Harnesses…
+									</button>
+								</div>
 							</div>
 						</div>
 					{/each}
@@ -2167,3 +2188,9 @@
 		</form>
 	{/if}
 </dialog>
+
+<HarnessTestModal
+	open={nodeTestModalOpen}
+	initialNodeId={nodeTestModalNodeId}
+	onClose={() => (nodeTestModalOpen = false)}
+/>

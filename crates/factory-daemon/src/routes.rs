@@ -10,9 +10,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use factory_domain::*;
-use factory_engine::{FactoryEngine, StartRequirementInput};
-use factory_harness::HarnessAdapter;
+use factory_engine::{BundleBuilder, FactoryEngine, StartRequirementInput};
+use factory_harness::{GenericPtyHarnessAdapter, HarnessAdapter};
 use factory_memory::{MemoryRepository, apply_memory_promotion};
+use factory_mux::BlockStatus;
 use factory_store::FactoryStore;
 use factory_store::auth::{TokenScope, VerifiedToken};
 use factory_store::{HarnessProfileDeleteOutcome, PersonaDeleteOutcome};
@@ -24,7 +25,7 @@ use uuid::Uuid;
 use crate::error::{ApiError, ApiResult};
 use crate::state::{
     AppState, VerifiedArtifactError, canonical_memory_doc_id, canonical_memory_target_key,
-    is_attempt_completed_or_terminal, validate_safe_id,
+    is_attempt_completed_or_terminal, read_pi_bridge_takeover_state, validate_safe_id,
 };
 
 const MAX_ARTIFACT_READ_BYTES: usize = 256 * 1024;
@@ -65,6 +66,19 @@ pub fn api_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/nodes/{id}/harnesses", put(put_node_harnesses))
         .route("/api/projects/{id}/harness", put(put_project_harness))
+        .route(
+            "/api/harness-tests",
+            get(get_harness_tests).post(post_start_harness_test),
+        )
+        .route(
+            "/api/harness-tests/{id}/focus-rex",
+            post(post_focus_harness_test_rex),
+        )
+        .route(
+            "/api/harness-tests/{id}/handback",
+            post(post_handback_harness_test),
+        )
+        .route("/api/harness-tests/{id}/stop", post(post_stop_harness_test))
         .route("/api/events", get(get_events_sse))
         .route("/api/runs/{run_id}/events", get(get_run_events))
         .route(
@@ -4867,5 +4881,739 @@ async fn put_project_harness(
     Ok(Json(UpdateProjectHarnessResponse {
         ok: true,
         project: updated,
+    }))
+}
+
+async fn get_harness_tests(
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<Json<ListHarnessTestsResponse>> {
+    let sessions = state.reconcile_harness_tests().await?;
+    Ok(Json(ListHarnessTestsResponse { sessions }))
+}
+
+/// Resolve whether persisted Project policy permits `--approve` (`trust_project_pi`) for `cwd`.
+///
+/// Scratch workspaces and directories outside registered repositories ALWAYS return `false`.
+/// When `cwd` equals or is nested inside one or more registered repositories, EVERY matching
+/// owning project must explicitly enable `trust_project_pi`.
+fn resolve_project_trust_policy_for_cwd(store: &FactoryStore, cwd: &StdPath) -> ApiResult<bool> {
+    let Ok(canonical_cwd) = std::fs::canonicalize(cwd) else {
+        return Ok(false);
+    };
+    let projects: std::collections::BTreeMap<String, Project> = store
+        .list_projects()?
+        .into_iter()
+        .map(|p| (p.id.clone(), p))
+        .collect();
+    let repos = store.list_repositories()?;
+    let mut matched_project_ids = std::collections::BTreeSet::new();
+    for repo in repos {
+        if let Ok(canonical_repo) = std::fs::canonicalize(&repo.local_path)
+            && canonical_cwd.starts_with(&canonical_repo)
+        {
+            matched_project_ids.insert(repo.project_id);
+        }
+    }
+    if matched_project_ids.is_empty() {
+        return Ok(false);
+    }
+    Ok(matched_project_ids
+        .iter()
+        .all(|pid| projects.get(pid).is_some_and(|p| p.trust_project_pi)))
+}
+
+fn structured_takeover_blocks_teardown(tier: HarnessTier, stage_dir: &StdPath) -> Option<String> {
+    if tier != HarnessTier::Structured {
+        return None;
+    }
+    match read_pi_bridge_takeover_state(stage_dir) {
+        Ok(false) => None,
+        Ok(true) => Some("human takeover is active in Rex".into()),
+        Err(err) => Some(format!("bridge takeover cursor unreadable/corrupt: {err}")),
+    }
+}
+
+async fn post_start_harness_test(
+    State(state): State<Arc<AppState>>,
+    payload: Result<Json<StartHarnessTestRequest>, JsonRejection>,
+) -> ApiResult<Json<StartHarnessTestResponse>> {
+    if state.demo_mode {
+        return Err(ApiError::BadRequest(
+            "Live harness tests are disabled in --demo mode. Restart factoryd without --demo to launch real Rex harness sessions."
+                .into(),
+        ));
+    }
+    let Json(req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+    let harness_id = req.harness_id.trim();
+    let node_id = req.node_id.trim();
+    let persona_id = req.persona_id.trim();
+    validate_safe_id(harness_id, "harness_id")?;
+    validate_safe_id(node_id, "node_id")?;
+    validate_safe_id(persona_id, "persona_id")?;
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let short_id = Uuid::new_v4().simple().to_string()[..8].to_string();
+    let test_id = format!("htest-{short_id}");
+    let test_root = state.harness_test_dir(&test_id)?;
+    let stage_dir = test_root.join("stage");
+
+    // Validate optional `cwd` BEFORE touching the filesystem so rejected requests create zero directories.
+    let (cwd, scratch_workspace) = match req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        Some(raw_cwd) => {
+            if raw_cwd.chars().any(|c| c.is_control()) {
+                return Err(ApiError::BadRequest(
+                    "cwd must not contain control characters".into(),
+                ));
+            }
+            let p = StdPath::new(raw_cwd);
+            if !p.is_absolute() {
+                return Err(ApiError::BadRequest("cwd must be an absolute path".into()));
+            }
+            if p.components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(ApiError::BadRequest(
+                    "cwd must not contain `..` path traversal components".into(),
+                ));
+            }
+            if !p.is_dir() {
+                return Err(ApiError::BadRequest(format!(
+                    "cwd `{raw_cwd}` does not exist or is not a directory"
+                )));
+            }
+            (raw_cwd.to_string(), false)
+        }
+        None => {
+            let scratch_cwd = test_root.join("workspace");
+            (scratch_cwd.to_string_lossy().into_owned(), true)
+        }
+    };
+
+    let (node, profile, type_cfg, persona, eff_persona, project_allows_trust) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let node = store
+            .list_nodes()?
+            .into_iter()
+            .find(|n| n.id.0 == node_id)
+            .ok_or_else(|| ApiError::NotFound(format!("node `{node_id}`")))?;
+        if node.id != *state.transport.node_id() {
+            return Err(ApiError::BadRequest(format!(
+                "node `{node_id}` is not the active local transport node (`{}`); remote SSH harness tests are not yet supported on this daemon",
+                state.transport.node_id().0
+            )));
+        }
+        let mut profile = match store.get_harness_profile(harness_id)? {
+            Some(p) => p,
+            None if harness_id == DEFAULT_HARNESS_ID => builtin_pi_plain_profile(),
+            None => {
+                return Err(ApiError::NotFound(format!(
+                    "harness profile `{harness_id}`"
+                )));
+            }
+        };
+        if !node.provided_harnesses.is_empty()
+            && !node.provided_harnesses.iter().any(|h| h == &profile.id)
+        {
+            return Err(ApiError::BadRequest(format!(
+                "node `{node_id}` does not provide harness `{harness_id}`"
+            )));
+        }
+        let persona = store
+            .list_personas()?
+            .into_iter()
+            .find(|p| p.id == persona_id)
+            .ok_or_else(|| ApiError::NotFound(format!("persona `{persona_id}`")))?;
+        if profile.agent_dir_mode == HarnessAgentDirMode::FactoryManaged {
+            let base_dir = harness_config_base_dir(&state);
+            let managed_dir = factory_harness::resolve_profile_agent_dir(&profile, &base_dir);
+            profile.managed_agent_dir = Some(managed_dir.to_string_lossy().into_owned());
+        }
+        let type_cfg = store.get_harness_type(profile.kind)?;
+        let mut eff = persona.clone();
+        eff.models = profile.effective_models_for_persona(&persona).to_vec();
+        if profile.kind == HarnessKind::Pi && eff.models.is_empty() {
+            return Err(ApiError::BadRequest(format!(
+                "persona `{}` has no models configured on harness `{}`",
+                persona.id, profile.id
+            )));
+        }
+        if profile.binary.trim().is_empty() {
+            return Err(ApiError::BadRequest(format!(
+                "harness profile `{}` has an empty binary path",
+                profile.id
+            )));
+        }
+        let allows_trust = if scratch_workspace {
+            false
+        } else {
+            resolve_project_trust_policy_for_cwd(&store, StdPath::new(&cwd))?
+        };
+        (node, profile, type_cfg, persona, eff, allows_trust)
+    };
+
+    // Enforce persisted Project policy: never allow `--approve` unless the owning registered
+    // Project explicitly opted into `trust_project_pi: true`.
+    if req.trust_project_pi == Some(true) && !project_allows_trust {
+        return Err(ApiError::BadRequest(
+            "trust_project_pi (--approve) is only permitted for repositories belonging to a registered Project with trust_project_pi enabled"
+                .into(),
+        ));
+    }
+    let trust_project_pi = project_allows_trust && req.trust_project_pi.unwrap_or(false);
+
+    let workspace = RequirementWorkspace::new(
+        test_root.to_string_lossy(),
+        vec![RepoWorktree {
+            repo_id: format!("harness-test-{short_id}"),
+            slug: "workspace".into(),
+            path: cwd.clone(),
+            branch: "HEAD".into(),
+            base_ref: "main".into(),
+        }],
+    )
+    .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+
+    let initial_prompt = req
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let session_label = format!("factory-test-{}-{short_id}", slugify(&profile.id));
+    let window_label = format!("test-{}", slugify(&persona.id));
+
+    // Stage immutable persona resources BEFORE creating per-test directories, and NEVER write
+    // the interactive operator prompt into shared content-addressed Execution Bundles (it lives
+    // strictly inside per-test `stage/stage-prompt.md` which is deleted on Stop).
+    let has_bundle_resources = !eff_persona.skills.is_empty()
+        || eff_persona
+            .extensions
+            .iter()
+            .any(|e| e != "factory-bridge.ts");
+    let bundle_dir = if profile.kind == HarnessKind::Pi && has_bundle_resources {
+        let builder = BundleBuilder::new(state.work_root.clone(), state.active_config_dir());
+        let published = builder
+            .build_and_publish(
+                state.transport.as_ref(),
+                &eff_persona,
+                "",
+                "harness-test",
+                "",
+            )
+            .await
+            .map_err(|e| ApiError::BadRequest(format!("failed to stage persona bundle: {e}")))?;
+        published.remote_dir
+    } else {
+        state.work_root.join("bundles").join("harness-test")
+    };
+
+    let launch_cfg = StageLaunchConfig {
+        stage_run_id: test_id.clone(),
+        workspace,
+        bundle_dir: bundle_dir.to_string_lossy().into_owned(),
+        stage_dir: stage_dir.to_string_lossy().into_owned(),
+        session_id: format!("htest-{short_id}"),
+        persona: eff_persona.clone(),
+        initial_prompt: initial_prompt.clone(),
+        budget_cap_usd: None,
+        trust_project_pi,
+        harness_profile: Some(profile.clone()),
+        harness_type_config: Some(type_cfg.clone()),
+    };
+
+    let effective_caps =
+        resolve_effective_harness_capabilities(Some(&type_cfg), &profile, &eff_persona);
+
+    struct SpawnedHarnessTest {
+        tier: HarnessTier,
+        mcp_enabled: bool,
+        mcp_servers: Vec<String>,
+        extensions: Vec<String>,
+        skills: Vec<String>,
+        mux_handle: MuxHandle,
+        pty_adapter: Option<GenericPtyHarnessAdapter>,
+    }
+
+    enum SpawnFailure {
+        /// Clean failure (no surviving Rex session; safe to delete `test_root`).
+        Clean(ApiError),
+        /// `ensure_session` succeeded, `spawn_block` failed, AND `kill_session` ALSO failed —
+        /// we must preserve `test_root` and persist a recoverable ownership entry so the operator
+        /// can retry Stop instead of abandoning an untracked Rex session!
+        OrphanedSession {
+            rex_session_id: String,
+            tier: HarnessTier,
+            takeover_active: bool,
+            err: ApiError,
+        },
+    }
+
+    // Every fallible step starting from per-test directory creation is inside the cleanup guard
+    // so failed launches never leak untracked `harness-tests/htest-*` directories or Rex sessions.
+    let spawn_result: Result<SpawnedHarnessTest, SpawnFailure> = async {
+        if scratch_workspace {
+            state
+                .transport
+                .ensure_dir(StdPath::new(&cwd))
+                .await
+                .map_err(|e| SpawnFailure::Clean(e.into()))?;
+        }
+
+        let (tier, prepared, spawn_spec, pty_adapter) = if profile.kind == HarnessKind::Pi {
+            let prepared = state
+                .harness
+                .prepare_env(state.transport.as_ref(), &launch_cfg, "")
+                .await
+                .map_err(|e| SpawnFailure::Clean(e.into()))?;
+            let spawn_spec = state
+                .harness
+                .build_spawn_spec(&launch_cfg, &prepared, &session_label, &window_label)
+                .map_err(|e| SpawnFailure::Clean(e.into()))?;
+            (HarnessTier::Structured, prepared, spawn_spec, None)
+        } else {
+            let pty = GenericPtyHarnessAdapter::new(profile.binary.clone(), Vec::new());
+            let prepared = pty
+                .prepare_env(state.transport.as_ref(), &launch_cfg, "")
+                .await
+                .map_err(|e| SpawnFailure::Clean(e.into()))?;
+            let spawn_spec = pty
+                .build_spawn_spec(&launch_cfg, &prepared, &session_label, &window_label)
+                .map_err(|e| SpawnFailure::Clean(e.into()))?;
+            (HarnessTier::PtyFallback, prepared, spawn_spec, Some(pty))
+        };
+
+        let rex_session_id = state
+            .mux
+            .ensure_session(&session_label, &cwd)
+            .await
+            .map_err(|e| SpawnFailure::Clean(e.into()))?;
+        let mux_handle = match state.mux.spawn_block(&rex_session_id, spawn_spec).await {
+            Ok(h) => h,
+            Err(spawn_err) => {
+                // Human Agency Always Wins: before rolling back a Rex session after a post-launch
+                // spawn error (e.g. response decode failure), verify takeover is NOT active/unverifiable.
+                if let Some(reason) = structured_takeover_blocks_teardown(tier, &stage_dir) {
+                    return Err(SpawnFailure::OrphanedSession {
+                        rex_session_id,
+                        tier,
+                        takeover_active: true,
+                        err: ApiError::Conflict(format!(
+                            "spawn returned an error ({spawn_err}), but rollback was halted because {reason}; preserved recoverable session and stage files"
+                        )),
+                    });
+                }
+                if let Err(kill_err) = state.mux.kill_session(&rex_session_id).await {
+                    return Err(SpawnFailure::OrphanedSession {
+                        rex_session_id,
+                        tier,
+                        takeover_active: false,
+                        err: ApiError::Internal(format!(
+                            "failed to spawn Rex block ({spawn_err}) and failed to roll back Rex session ({kill_err}); preserved recoverable test record for Stop retry"
+                        )),
+                    });
+                }
+                return Err(SpawnFailure::Clean(spawn_err.into()));
+            }
+        };
+
+        let (mcp_servers, extensions, skills) = if tier == HarnessTier::Structured {
+            let mut exts = effective_caps.extra_extensions.clone();
+            for ext in &eff_persona.extensions {
+                if ext != "factory-bridge.ts" && !exts.iter().any(|e| e == ext) {
+                    exts.push(ext.clone());
+                }
+            }
+            let mut sks = effective_caps.extra_skills.clone();
+            for skill in &eff_persona.skills {
+                if !sks.iter().any(|s| s == skill) {
+                    sks.push(skill.clone());
+                }
+            }
+            let mcps = effective_caps
+                .mcp_allowlist
+                .servers
+                .iter()
+                .map(|s| s.name.clone())
+                .collect();
+            (mcps, exts, sks)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+
+        Ok(SpawnedHarnessTest {
+            tier,
+            mcp_enabled: prepared.mcp_enabled,
+            mcp_servers,
+            extensions,
+            skills,
+            mux_handle,
+            pty_adapter,
+        })
+    }
+    .await;
+
+    let SpawnedHarnessTest {
+        tier,
+        mcp_enabled,
+        mcp_servers,
+        extensions,
+        skills,
+        mux_handle,
+        pty_adapter,
+    } = match spawn_result {
+        Ok(val) => val,
+        Err(SpawnFailure::Clean(err)) => {
+            if test_root.starts_with(state.harness_tests_root()) && test_root.exists() {
+                let _ = tokio::fs::remove_dir_all(&test_root).await;
+            }
+            return Err(err);
+        }
+        Err(SpawnFailure::OrphanedSession {
+            rex_session_id,
+            tier,
+            takeover_active,
+            err,
+        }) => {
+            let orphan_handle = MuxHandle {
+                node_id: node.id.clone(),
+                mux_kind: state.mux.kind(),
+                session_id: rex_session_id.clone(),
+                session_label: session_label.clone(),
+                window_id: String::new(),
+                block_id: String::new(),
+            };
+            let orphan_record = HarnessTestSession {
+                id: test_id.clone(),
+                harness_id: profile.id.clone(),
+                harness_name: profile.name.clone(),
+                harness_kind: profile.kind,
+                tier,
+                node_id: node.id,
+                persona_id: persona.id.clone(),
+                persona_name: persona.name.clone(),
+                cwd,
+                stage_dir: stage_dir.to_string_lossy().into_owned(),
+                scratch_workspace,
+                mux_handle: orphan_handle,
+                manual_focus_command: "rex ls".into(),
+                primary_model: None,
+                model_chain: Vec::new(),
+                agent_dir_mode: profile.agent_dir_mode,
+                mcp_enabled: false,
+                mcp_servers: Vec::new(),
+                extensions: Vec::new(),
+                skills: Vec::new(),
+                status: HarnessTestStatus::Missing,
+                exit_code: None,
+                takeover_active,
+                started_at_ms: now_ms,
+                ended_at_ms: Some(now_ms),
+            };
+            if let Err(reg_err) = state.insert_harness_test(orphan_record) {
+                tracing::warn!(
+                    "failed to persist orphaned harness test `{test_id}` (rex session `{rex_session_id}`): {reg_err}"
+                );
+            } else {
+                state.broadcast(DaemonSseEvent::StateUpdated {
+                    reason: "harness_test_started".into(),
+                    ts_ms: now_ms,
+                });
+            }
+            return Err(err);
+        }
+    };
+
+    // Report model metadata honestly: only Tier-1 Pi injects `--model` / fallback chains;
+    // Tier-2 GenericPtyHarnessAdapter spawns the configured binary directly without model flags.
+    let (primary_model, model_chain) = if tier == HarnessTier::Structured {
+        (
+            eff_persona.primary_model().map(|m| m.qualified_id()),
+            eff_persona
+                .models
+                .iter()
+                .map(|m| m.qualified_id())
+                .collect(),
+        )
+    } else {
+        (None, Vec::new())
+    };
+
+    let manual_focus_command = format!(
+        "rex focus -s {} {}",
+        mux_handle.session_id, mux_handle.block_id
+    );
+    let session = HarnessTestSession {
+        id: test_id.clone(),
+        harness_id: profile.id.clone(),
+        harness_name: profile.name.clone(),
+        harness_kind: profile.kind,
+        tier,
+        node_id: node.id,
+        persona_id: persona.id.clone(),
+        persona_name: persona.name.clone(),
+        cwd,
+        stage_dir: stage_dir.to_string_lossy().into_owned(),
+        scratch_workspace,
+        mux_handle: mux_handle.clone(),
+        manual_focus_command,
+        primary_model,
+        model_chain,
+        agent_dir_mode: profile.agent_dir_mode,
+        mcp_enabled,
+        mcp_servers,
+        extensions,
+        skills,
+        status: HarnessTestStatus::Running,
+        exit_code: None,
+        takeover_active: false,
+        started_at_ms: now_ms,
+        ended_at_ms: None,
+    };
+
+    // Durably register & persist ownership IMMEDIATELY after spawn_block succeeds.
+    // If persistence fails, roll back the spawned Rex session ONLY when human takeover is not active!
+    if let Err(reg_err) = state.insert_harness_test(session.clone()) {
+        if let Some(reason) = structured_takeover_blocks_teardown(tier, &stage_dir) {
+            return Err(ApiError::Conflict(format!(
+                "failed to durably persist harness test `{test_id}` ({reg_err}), and rollback was halted because {reason} (rex session `{}` preserved)",
+                mux_handle.session_id
+            )));
+        }
+        let block_killed = state.mux.kill_block(&mux_handle).await.is_ok();
+        let session_killed = state.mux.kill_session(&mux_handle.session_id).await.is_ok();
+        if session_killed && test_root.starts_with(state.harness_tests_root()) && test_root.exists()
+        {
+            let _ = tokio::fs::remove_dir_all(&test_root).await;
+        }
+        return Err(ApiError::Internal(format!(
+            "failed to durably persist harness test `{test_id}` ({reg_err}); rollback kill_block={block_killed}, kill_session={session_killed} (rex session `{}`)",
+            mux_handle.session_id
+        )));
+    }
+
+    let mut warning = None;
+    if let Some(pty) = pty_adapter
+        && !initial_prompt.is_empty()
+        && let Err(err) = pty
+            .dispatch_initial_prompt(state.mux.as_ref(), &mux_handle, &launch_cfg, "")
+            .await
+    {
+        tracing::warn!("harness test `{test_id}` failed to dispatch optional PTY prompt: {err}");
+        warning = Some(format!(
+            "Session started in Rex, but the optional initial prompt could not be delivered: {err}"
+        ));
+    }
+
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "harness_test_started".into(),
+        ts_ms: now_ms,
+    });
+
+    Ok(Json(StartHarnessTestResponse {
+        ok: true,
+        session,
+        warning,
+    }))
+}
+
+async fn post_focus_harness_test_rex(
+    State(state): State<Arc<AppState>>,
+    Path(test_id): Path<String>,
+    body: Option<Json<FocusRexRequest>>,
+) -> ApiResult<Json<FocusOutcome>> {
+    validate_safe_id(&test_id, "test_id")?;
+    let session = state
+        .get_harness_test(&test_id)?
+        .ok_or_else(|| ApiError::NotFound(format!("harness test `{test_id}`")))?;
+
+    if state.demo_mode {
+        return Ok(Json(FocusOutcome::ManualHint {
+            reason: "Demo mode does not connect to a live Rex client.".into(),
+            cli_command: session.manual_focus_command,
+        }));
+    }
+    if session.status == HarnessTestStatus::Stopped {
+        return Err(ApiError::BadRequest(format!(
+            "harness test `{test_id}` has already been stopped"
+        )));
+    }
+    if session.mux_handle.block_id.is_empty() {
+        return Err(ApiError::BadRequest(format!(
+            "harness test `{test_id}` has no active Rex block to focus (use Stop & Clean Up)"
+        )));
+    }
+
+    let client_id = body.and_then(|Json(r)| r.client_id);
+    let outcome = state
+        .mux
+        .focus_client(client_id.as_deref(), &session.mux_handle)
+        .await?;
+    Ok(Json(outcome))
+}
+
+async fn post_handback_harness_test(
+    State(state): State<Arc<AppState>>,
+    Path(test_id): Path<String>,
+    body: Option<Json<HandbackRequest>>,
+) -> ApiResult<Json<CommandAck>> {
+    validate_safe_id(&test_id, "test_id")?;
+    // Serialize Handback with Stop so Handback can NEVER recreate `stage/inbox.jsonl` after Stop cleans up!
+    let lock = state.harness_test_lock(&test_id)?;
+    let _guard = lock.lock().await;
+
+    let session = state
+        .get_harness_test(&test_id)?
+        .ok_or_else(|| ApiError::NotFound(format!("harness test `{test_id}`")))?;
+
+    if session.status == HarnessTestStatus::Stopped {
+        return Err(ApiError::BadRequest(format!(
+            "harness test `{test_id}` has already been stopped"
+        )));
+    }
+    if session.tier != HarnessTier::Structured {
+        return Err(ApiError::BadRequest(format!(
+            "harness test `{test_id}` uses PTY fallback without a structured Pi bridge takeover lease"
+        )));
+    }
+    let stage_dir_path = StdPath::new(&session.stage_dir);
+    if !stage_dir_path.is_dir() {
+        return Err(ApiError::Conflict(format!(
+            "stage directory for harness test `{test_id}` no longer exists; refusing to recreate cleaned-up mailbox"
+        )));
+    }
+
+    let note = body.and_then(|Json(r)| r.note);
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let seq = state
+        .dispatch_harness_test_inbox_command(
+            &test_id,
+            stage_dir_path,
+            &session.mux_handle,
+            HarnessCommand::ResumeTakeover { note },
+        )
+        .await?;
+
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "harness_test_handback".into(),
+        ts_ms: now_ms,
+    });
+
+    Ok(Json(CommandAck {
+        ok: true,
+        seq,
+        dispatch_failures: Vec::new(),
+    }))
+}
+
+async fn post_stop_harness_test(
+    State(state): State<Arc<AppState>>,
+    Path(test_id): Path<String>,
+) -> ApiResult<Json<StopHarnessTestResponse>> {
+    validate_safe_id(&test_id, "test_id")?;
+    let lock = state.harness_test_lock(&test_id)?;
+    let _stop_guard = lock.lock().await;
+
+    let session = state
+        .get_harness_test(&test_id)?
+        .ok_or_else(|| ApiError::NotFound(format!("harness test `{test_id}`")))?;
+
+    if session.status == HarnessTestStatus::Stopped {
+        return Ok(Json(StopHarnessTestResponse { ok: true, session }));
+    }
+
+    if !state.demo_mode {
+        // Human Agency Always Wins (AGENTS.md §1 & RFC-002): for Tier-1 Pi sessions (including
+        // recoverable orphans whose `block_id` is empty/unknown!), verify strict bridge takeover
+        // state (fail closed if cursor is unreadable/incomplete/corrupt) BEFORE terminating Rex
+        // or deleting stage files!
+        if session.tier == HarnessTier::Structured {
+            let block_alive = if session.mux_handle.block_id.is_empty() {
+                // Unknown block ID does not prove no Pi process started; fail closed.
+                true
+            } else {
+                match state.mux.block_status(&session.mux_handle).await {
+                    Ok(BlockStatus::Exited { .. } | BlockStatus::Missing) => false,
+                    Ok(BlockStatus::Running) | Err(_) => true,
+                }
+            };
+            if block_alive {
+                match read_pi_bridge_takeover_state(StdPath::new(&session.stage_dir)) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        let _ = state.update_harness_test_takeover_if_not_stopped(&test_id, true);
+                        return Err(ApiError::Conflict(format!(
+                            "human takeover is active in Rex on harness test `{test_id}`; hand back explicitly before stopping"
+                        )));
+                    }
+                    Err(cursor_err) => {
+                        let _ = state.update_harness_test_takeover_if_not_stopped(&test_id, true);
+                        return Err(ApiError::Conflict(format!(
+                            "cannot verify Pi bridge takeover state for harness test `{test_id}` (failing closed): {cursor_err}"
+                        )));
+                    }
+                }
+            }
+        }
+
+        if !session.mux_handle.block_id.is_empty()
+            && let Err(kill_err) = state.mux.kill_block(&session.mux_handle).await
+        {
+            match state.mux.block_status(&session.mux_handle).await {
+                Ok(BlockStatus::Missing | BlockStatus::Exited { .. }) => {
+                    tracing::debug!(
+                        "harness test `{test_id}` kill_block returned error but block already absent/exited: {kill_err}"
+                    );
+                }
+                Ok(BlockStatus::Running) | Err(_) => {
+                    return Err(ApiError::Internal(format!(
+                        "failed to terminate Rex block for harness test `{test_id}` (retry stop; scratch directory preserved): {kill_err}"
+                    )));
+                }
+            }
+        }
+
+        // Session-level confirmation: NEVER treat `BlockStatus::Missing` as proof that the Rex
+        // session itself is gone (`RexAdapter::kill_session` returns Ok on explicit session-not-found).
+        if let Err(kill_err) = state.mux.kill_session(&session.mux_handle.session_id).await {
+            return Err(ApiError::Internal(format!(
+                "failed to terminate Rex session for harness test `{test_id}` (retry stop; scratch directory preserved): {kill_err}"
+            )));
+        }
+    }
+
+    let test_root = state.harness_test_dir(&test_id)?;
+    if test_root.starts_with(state.harness_tests_root())
+        && test_root.exists()
+        && let Err(err) = tokio::fs::remove_dir_all(&test_root).await
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(ApiError::Internal(format!(
+            "failed to remove harness test directory `{}` (retry stop): {err}",
+            test_root.display()
+        )));
+    }
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let updated = state
+        .update_harness_test_status(
+            &test_id,
+            HarnessTestStatus::Stopped,
+            session.exit_code,
+            Some(now_ms),
+        )?
+        .unwrap_or(session);
+
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "harness_test_stopped".into(),
+        ts_ms: now_ms,
+    });
+
+    Ok(Json(StopHarnessTestResponse {
+        ok: true,
+        session: updated,
     }))
 }

@@ -1173,4 +1173,293 @@ describe('Harness profiles & model catalog mode isolation (P0 #4 / P0 #5)', () =
 		expect(firstRes.ok).toBe(true);
 		expect(store.isHarnessMutating('pi-plain')).toBe(false);
 	});
+
+	it('harness test store ignores stale GETs resolved out-of-order or across start/stop mutations', async () => {
+		const liveSnap = createStaticDemoSnapshot();
+		liveSnap.demo_mode = false;
+
+		const makeSession = (
+			id: string,
+			status: 'running' | 'exited' | 'missing' | 'stopped'
+		) => ({
+			id,
+			harness_id: 'pi-plain',
+			harness_name: 'Pi Plain',
+			harness_kind: 'pi' as const,
+			tier: 'structured' as const,
+			node_id: 'local',
+			persona_id: 'staff-explorer',
+			persona_name: 'Staff Explorer',
+			cwd: `/tmp/${id}/workspace`,
+			stage_dir: `/tmp/${id}/stage`,
+			scratch_workspace: true,
+			mux_handle: {
+				node_id: 'local',
+				mux_kind: 'rex' as const,
+				session_id: `sess-${id}`,
+				session_label: `factory-test-${id}`,
+				window_id: 'win-1',
+				block_id: `blk-${id}`
+			},
+			manual_focus_command: `rex focus -s sess-${id} blk-${id}`,
+			primary_model: 'anthropic/claude-sonnet-4-6',
+			model_chain: ['anthropic/claude-sonnet-4-6'],
+			agent_dir_mode: 'host_symlink' as const,
+			mcp_enabled: false,
+			mcp_servers: [],
+			extensions: [],
+			skills: [],
+			status,
+			exit_code: null,
+			takeover_active: false,
+			started_at_ms: 1000,
+			ended_at_ms: status === 'stopped' ? 2000 : null
+		});
+
+		const pendingGets: Array<(resp: Response) => void> = [];
+		let deferStart = false;
+		let resolveDeferredStart!: (resp: Response) => void;
+		const s1 = makeSession('htest-1', 'running');
+		const s2 = makeSession('htest-2', 'running');
+		const s2Stopped = makeSession('htest-2', 'stopped');
+		const s3 = makeSession('htest-3', 'running');
+		const s3Stopped = makeSession('htest-3', 'stopped');
+
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((input: string, init?: RequestInit) => {
+				if (input.endsWith('/api/state')) {
+					return Promise.resolve(
+						new Response(JSON.stringify(liveSnap), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				if (input.endsWith('/api/workflows')) {
+					return Promise.resolve(
+						new Response(JSON.stringify({ workflows: [] }), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				if (input.includes('/models')) {
+					return Promise.resolve(
+						new Response(
+							JSON.stringify({
+								harness_id: 'pi-plain',
+								agent_dir: '/live',
+								models_json_exists: true,
+								models_store_exists: false,
+								last_modified_ms: 1,
+								models: [],
+								warnings: []
+							}),
+							{ status: 200, headers: { 'content-type': 'application/json' } }
+						)
+					);
+				}
+				if (input.endsWith('/api/harness-tests') && (!init?.method || init.method === 'GET')) {
+					return new Promise<Response>((resolve) => {
+						pendingGets.push(resolve);
+					});
+				}
+				if (input.endsWith('/api/harness-tests') && init?.method === 'POST') {
+					if (deferStart) {
+						return new Promise<Response>((resolve) => {
+							resolveDeferredStart = resolve;
+						});
+					}
+					return Promise.resolve(
+						new Response(JSON.stringify({ ok: true, session: s2, warning: null }), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				if (input.endsWith('/api/harness-tests/htest-2/focus-rex') && init?.method === 'POST') {
+					return Promise.resolve(
+						new Response(JSON.stringify({ outcome: 'focused', client_id: 'rex-main' }), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				if (input.endsWith('/api/harness-tests/htest-3/focus-rex') && init?.method === 'POST') {
+					return Promise.resolve(
+						new Response(JSON.stringify({ outcome: 'focused', client_id: 'rex-main' }), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				if (input.endsWith('/api/harness-tests/htest-2/handback') && init?.method === 'POST') {
+					return Promise.resolve(
+						new Response(JSON.stringify({ ok: true, seq: 1, cmd_id: 'cmd-1' }), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				if (input.endsWith('/api/harness-tests/htest-2/stop') && init?.method === 'POST') {
+					return Promise.resolve(
+						new Response(JSON.stringify({ ok: true, session: s2Stopped }), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				if (input.endsWith('/api/harness-tests/htest-3/stop') && init?.method === 'POST') {
+					return Promise.resolve(
+						new Response(JSON.stringify({ ok: true, session: s3Stopped }), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				return Promise.resolve(new Response('not found', { status: 404 }));
+			})
+		);
+		vi.stubGlobal('EventSource', FakeEventSource);
+
+		const store = new FactoryMissionStore();
+		await store.connectLive();
+		// Flush connectLive's initial GET
+		while (pendingGets.length > 0) {
+			pendingGets.shift()!(
+				new Response(JSON.stringify({ sessions: [] }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				})
+			);
+		}
+		await Promise.resolve();
+
+		// 1. Overlapping GET #1 (older) and GET #2 (newer), resolved in reverse order!
+		const get1 = store.loadHarnessTests();
+		const get2 = store.loadHarnessTests();
+		expect(store.harnessTestsLoading).toBe(true);
+		const resolveGet1 = pendingGets.shift()!;
+		const resolveGet2 = pendingGets.shift()!;
+
+		resolveGet2(
+			new Response(JSON.stringify({ sessions: [s1] }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			})
+		);
+		await get2;
+		expect(store.harnessTests.map((s) => s.id)).toEqual(['htest-1']);
+		expect(store.harnessTestsLoading).toBe(false);
+
+		// Older GET #1 arrives late with empty list -> MUST be ignored!
+		resolveGet1(
+			new Response(JSON.stringify({ sessions: [] }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			})
+		);
+		await get1;
+		expect(store.harnessTests.map((s) => s.id)).toEqual(['htest-1']);
+
+		// 2. Stale GET racing with startHarnessTest -> must NOT drop newly started htest-2!
+		const getDuringStart = store.loadHarnessTests();
+		const resolveDuringStart = pendingGets.shift()!;
+		const started = await store.startHarnessTest({
+			harness_id: 'pi-plain',
+			node_id: 'local',
+			persona_id: 'staff-explorer',
+			cwd: null,
+			prompt: null,
+			trust_project_pi: false
+		});
+		expect(started.ok).toBe(true);
+		expect(store.harnessTests.map((s) => s.id)).toEqual(['htest-2', 'htest-1']);
+
+		resolveDuringStart(
+			new Response(JSON.stringify({ sessions: [s1] }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			})
+		);
+		await getDuringStart;
+		expect(store.harnessTests.map((s) => s.id)).toEqual(['htest-2', 'htest-1']);
+
+		// 3. Focus + Stop racing with stale GET -> must NOT revert htest-2 back to running!
+		const focusOutcome = await store.focusHarnessTestRex('htest-2');
+		expect(focusOutcome).toEqual({ outcome: 'focused', client_id: 'rex-main' });
+
+		const getDuringStop = store.loadHarnessTests();
+		const resolveDuringStop = pendingGets.shift()!;
+		const stopped = await store.stopHarnessTest('htest-2');
+		expect(stopped.ok).toBe(true);
+		expect(store.harnessTests.find((s) => s.id === 'htest-2')?.status).toBe('stopped');
+
+		resolveDuringStop(
+			new Response(JSON.stringify({ sessions: [s2, s1] }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			})
+		);
+		await getDuringStop;
+		expect(store.harnessTests.find((s) => s.id === 'htest-2')?.status).toBe('stopped');
+
+		// 4. Handback posts cleanly
+		const hb = await store.handbackHarnessTest('htest-2');
+		expect(hb.ok).toBe(true);
+		// Flush handback's triggered GET
+		while (pendingGets.length > 0) {
+			pendingGets.shift()!(
+				new Response(JSON.stringify({ sessions: [s2Stopped, s1] }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				})
+			);
+		}
+		await Promise.resolve();
+
+		// 5. Delayed Start POST resolving AFTER Stop must NEVER resurrect htest-3 back to running,
+		//    and must still surface nonfatal delivery warnings!
+		deferStart = true;
+		const slowStart = store.startHarnessTest({
+			harness_id: 'pi-plain',
+			node_id: 'local',
+			persona_id: 'staff-explorer',
+			cwd: null,
+			prompt: 'hello',
+			trust_project_pi: false
+		});
+		// Simulate another client/SSE discovering htest-3 and stopping it before POST returns.
+		store.harnessTests = [s3, ...store.harnessTests];
+		const stoppedS3 = await store.stopHarnessTest('htest-3');
+		expect(stoppedS3.ok).toBe(true);
+		expect(store.harnessTests.find((s) => s.id === 'htest-3')?.status).toBe('stopped');
+
+		resolveDeferredStart(
+			new Response(
+				JSON.stringify({
+					ok: true,
+					session: s3,
+					warning: 'optional initial prompt could not be delivered'
+				}),
+				{
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				}
+			)
+		);
+		const slowRes = await slowStart;
+		expect(slowRes.ok).toBe(true);
+		expect(slowRes.warning).toContain('optional initial prompt');
+		expect(store.harnessTests.find((s) => s.id === 'htest-3')?.status).toBe('stopped');
+		expect(store.notice?.tone).toBe('warn');
+
+		// Autofocus immediately after a Start-with-warning must preserve the warning notice!
+		await store.focusHarnessTestRex('htest-3', {
+			suppressSuccessNotice: Boolean(slowRes.warning)
+		});
+		expect(store.notice?.tone).toBe('warn');
+		expect(store.notice?.detail).toContain('optional initial prompt');
+	});
 });
