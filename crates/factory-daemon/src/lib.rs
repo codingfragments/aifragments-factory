@@ -11511,6 +11511,201 @@ if (req.method === 'pr.poll') {{
             "quick-launch MUST enforce engine git ref grammar, got: {plus_body}"
         );
 
+        // 8. P1 regression: malformed bare repo MUST fail validation (never silently bypassed)!
+        let bad_bare = tmp.join("broken-bare.git");
+        std::fs::create_dir_all(bad_bare.join("objects")).unwrap();
+        std::fs::write(bad_bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(bad_bare.join("config"), "[core\n\tbroken = true\n").unwrap();
+        let r_bad_bare = app
+            .clone()
+            .oneshot(
+                Request::post("/api/projects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "slug": "bad-bare",
+                            "name": "Bad Bare",
+                            "memory_root": mem_root.to_string_lossy(),
+                            "trust_project_pi": false,
+                            "strict_arch_blocking": false,
+                            "repositories": [{
+                                "slug": "bare",
+                                "local_path": bad_bare.to_string_lossy(),
+                                "default_branch": "main",
+                                "arch_role": "service"
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_bad_bare.status(), StatusCode::BAD_REQUEST);
+        let bad_bare_body = String::from_utf8(
+            axum::body::to_bytes(r_bad_bare.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            bad_bare_body.contains("bare git repository"),
+            "malformed bare repo MUST return bare-repo validation error, got: {bad_bare_body}"
+        );
+
+        // 9. P1 regression: a tag named `main` on a feature-only repo with `origin/HEAD -> origin/main`
+        //    MUST NOT masquerade as local branch `main` on POST /api/projects!
+        let bare_origin = tmp.join("tag-origin.git");
+        let seed_dir = tmp.join("tag-seed");
+        let tag_clone = tmp.join("tag-clone");
+        std::fs::create_dir_all(&seed_dir).unwrap();
+        assert!(
+            Command::new("git")
+                .args([
+                    "init",
+                    "--bare",
+                    "-b",
+                    "main",
+                    bare_origin.to_str().unwrap()
+                ])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["init", "-b", "main"])
+                .current_dir(&seed_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        std::fs::write(seed_dir.join("README.md"), "# tag").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t", "add", "."])
+                .current_dir(&seed_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-m",
+                    "init",
+                ])
+                .current_dir(&seed_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["remote", "add", "origin", bare_origin.to_str().unwrap()])
+                .current_dir(&seed_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["push", "-u", "origin", "main"])
+                .current_dir(&seed_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "clone",
+                    bare_origin.to_str().unwrap(),
+                    tag_clone.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["checkout", "-b", "feature/example"])
+                .current_dir(&tag_clone)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["branch", "-D", "main"])
+                .current_dir(&tag_clone)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["-c", "tag.gpgsign=false", "tag", "main"])
+                .current_dir(&tag_clone)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let r_tag_masq = app
+            .clone()
+            .oneshot(
+                Request::post("/api/projects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "slug": "tag-masq",
+                            "name": "Tag Masq",
+                            "memory_root": mem_root.to_string_lossy(),
+                            "trust_project_pi": false,
+                            "strict_arch_blocking": false,
+                            "repositories": [{
+                                "slug": "svc",
+                                "local_path": tag_clone.to_string_lossy(),
+                                "default_branch": "main",
+                                "arch_role": "service"
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_tag_masq.status(), StatusCode::BAD_REQUEST);
+        let tag_masq_body = String::from_utf8(
+            axum::body::to_bytes(r_tag_masq.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            tag_masq_body.contains("remote default branch `origin/main`")
+                && tag_masq_body.contains("no local branch `main`"),
+            "same-named tag `main` MUST NOT bypass missing local branch validation, got: {tag_masq_body}"
+        );
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -12090,6 +12285,53 @@ stages:
             .await
             .unwrap();
         assert_eq!(r_contradict.status(), StatusCode::CONFLICT);
+
+        // P0 regression: an identical idempotent retry that hits a Phase-A pre-mutation error
+        // (here: temporarily invalid workflow_yaml) MUST NOT reopen the already-resolved gate!
+        {
+            let store = state.store.lock().unwrap();
+            let mut corrupted = store
+                .list_runs()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == run_m_id)
+                .unwrap();
+            corrupted.workflow_yaml = "not: [valid: yaml".into();
+            store.upsert_run(&corrupted).unwrap();
+        }
+        let r_idem_phase_a_err = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/gates/{gate_m_id}/resolve"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"response":{"transition":"merge"}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_idem_phase_a_err.status(), StatusCode::BAD_REQUEST);
+        {
+            let store = state.store.lock().unwrap();
+            let g = store
+                .list_gates(false)
+                .unwrap()
+                .into_iter()
+                .find(|g| g.id == gate_m_id)
+                .unwrap();
+            assert_eq!(
+                g.status,
+                GateStatus::Resolved,
+                "idempotent retry hitting a Phase-A error MUST NOT reopen an already-resolved gate"
+            );
+            let mut restored = store
+                .list_runs()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == run_m_id)
+                .unwrap();
+            restored.workflow_yaml = merge_wf.into();
+            store.upsert_run(&restored).unwrap();
+        }
 
         // Watcher reconciliation resumes durably: skips already-merged repo A (calls stay 1!)
         // and completes repo B (calls become 2!), consuming the gate cleanly!

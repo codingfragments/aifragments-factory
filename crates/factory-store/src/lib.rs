@@ -3924,6 +3924,19 @@ impl FactoryStore {
         response: &serde_json::Value,
         resolved_at_ms: i64,
     ) -> StoreResult<()> {
+        let _ = self.resolve_gate_returning_transitioned(gate_id, response, resolved_at_ms)?;
+        Ok(())
+    }
+
+    /// Resolve a pending gate atomically, returning `Ok(true)` ONLY when THIS call transitioned
+    /// the gate from `Pending -> Resolved`, or `Ok(false)` when it was already `Resolved` with
+    /// the identical `response` (idempotent retry).
+    pub fn resolve_gate_returning_transitioned(
+        &self,
+        gate_id: &str,
+        response: &serde_json::Value,
+        resolved_at_ms: i64,
+    ) -> StoreResult<bool> {
         self.with_write_tx(|tx| {
             let existing: Option<(String, Option<String>)> = tx
                 .query_row(
@@ -3956,14 +3969,14 @@ impl FactoryStore {
                             reason: "concurrent status transition".into(),
                         });
                     }
-                    Ok(())
+                    Ok(true)
                 }
                 GateStatus::Resolved => {
                     let existing_val: Option<serde_json::Value> = existing_res_s
                         .map(|s| serde_json::from_str(&s))
                         .transpose()?;
                     if existing_val.as_ref() == Some(response) {
-                        Ok(())
+                        Ok(false)
                     } else {
                         Err(StoreError::GateConflict {
                             gate_id: gate_id.to_string(),

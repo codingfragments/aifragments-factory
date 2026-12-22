@@ -1289,14 +1289,18 @@ fn verify_git_branch_has_commit(
             "repository `{repo_slug}` default branch `{default_branch}` is not a valid git ref"
         )));
     }
-    let commit_spec = format!("{default_branch}^{{commit}}");
+    let branch_commit_spec = if default_branch.starts_with("refs/") {
+        format!("{default_branch}^{{commit}}")
+    } else {
+        format!("refs/heads/{default_branch}^{{commit}}")
+    };
     if let Ok(out) = Command::new("git")
         .args([
             "rev-parse",
             "--verify",
             "--quiet",
             "--end-of-options",
-            &commit_spec,
+            &branch_commit_spec,
         ])
         .current_dir(repo_dir)
         .output()
@@ -4650,7 +4654,7 @@ mcp_allowlist:
             "origin/HEAD MUST remain authoritative when local default branch is absent"
         );
         let remote_only_err = build_project_add_request(&ProjectAddArgs {
-            paths: vec![clone_dir],
+            paths: vec![clone_dir.clone()],
             name: None,
             slug: None,
             memory_root: None,
@@ -4666,6 +4670,35 @@ mcp_allowlist:
             remote_only_err.contains("remote default branch `origin/main`")
                 && remote_only_err.contains("no local branch `main`"),
             "expected remote-default hint, got: {remote_only_err}"
+        );
+
+        // P1 regression: a tag named `main` MUST NOT masquerade as the missing local branch `main`!
+        assert!(
+            Command::new("git")
+                .args(["-c", "tag.gpgsign=false", "tag", "main"])
+                .current_dir(&clone_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let tag_masquerade_err = build_project_add_request(&ProjectAddArgs {
+            paths: vec![clone_dir],
+            name: None,
+            slug: None,
+            memory_root: None,
+            in_repo_memory: vec![],
+            arch_role: "service".into(),
+            default_branch: None,
+            trust_pi: false,
+            strict_arch: false,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            tag_masquerade_err.contains("remote default branch `origin/main`")
+                && tag_masquerade_err.contains("no local branch `main`"),
+            "same-named tag `main` MUST NOT satisfy missing local branch `main`, got: {tag_masquerade_err}"
         );
 
         // 4. P1 #3 regression: valid Git branch outside engine ref grammar (`topic+experiment`) rejected!

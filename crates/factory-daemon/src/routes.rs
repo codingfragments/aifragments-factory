@@ -976,13 +976,13 @@ async fn post_resolve_gate(
                     delivered: true,
                 }));
             }
-            {
+            let transitioned_from_pending = {
                 let store = state
                     .store
                     .lock()
                     .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-                store.resolve_gate(&gate_id, &req.response, now_ms)?;
-            }
+                store.resolve_gate_returning_transitioned(&gate_id, &req.response, now_ms)?
+            };
             if !state.demo_mode {
                 if let Err(failure) = state
                     .engine
@@ -993,7 +993,7 @@ async fn post_resolve_gate(
                     )
                     .await
                 {
-                    if failure.safe_to_reopen_gate {
+                    if transitioned_from_pending && failure.safe_to_reopen_gate {
                         let reopened = state
                             .store
                             .lock()
@@ -3251,9 +3251,17 @@ async fn is_local_git_repo_root(repo_dir: &StdPath) -> ApiResult<bool> {
     }
     let looks_like_bare = repo_dir.join("HEAD").is_file() && repo_dir.join("objects").is_dir();
     match run_local_git(repo_dir, &["rev-parse", "--is-bare-repository"]).await {
-        Ok(out) => {
-            Ok(out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true")
+        Ok(out) if out.status.success() => {
+            Ok(String::from_utf8_lossy(&out.stdout).trim() == "true")
         }
+        Ok(out) if looks_like_bare => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            Err(ApiError::BadRequest(format!(
+                "repository path `{}` appears to be a bare git repository that failed validation: {stderr}",
+                repo_dir.display()
+            )))
+        }
+        Ok(_) => Ok(false),
         Err(err) if looks_like_bare => Err(ApiError::Internal(err)),
         Err(_) => Ok(false),
     }
@@ -3318,7 +3326,11 @@ async fn validate_local_git_default_branch(
     if !is_local_git_repo_root(repo_dir).await? {
         return Ok(());
     }
-    let commit_spec = format!("{default_branch}^{{commit}}");
+    let branch_commit_spec = if default_branch.starts_with("refs/") {
+        format!("{default_branch}^{{commit}}")
+    } else {
+        format!("refs/heads/{default_branch}^{{commit}}")
+    };
     let base_out = run_local_git(
         repo_dir,
         &[
@@ -3326,7 +3338,7 @@ async fn validate_local_git_default_branch(
             "--verify",
             "--quiet",
             "--end-of-options",
-            &commit_spec,
+            &branch_commit_spec,
         ],
     )
     .await

@@ -403,6 +403,7 @@ impl WorktreeManager {
 
         let branch = format!("factory/{req_slug}");
         let mut created_for_rollback: Vec<(String, PathBuf)> = Vec::new();
+        let mut created_branches_for_rollback: Vec<(String, String)> = Vec::new();
 
         let build_result: EngineResult<RequirementWorkspace> = async {
             let mut worktrees = Vec::with_capacity(repos.len());
@@ -503,6 +504,10 @@ impl WorktreeManager {
                         });
                     }
                     created_for_rollback.push((repo.local_path.clone(), wt_path.clone()));
+                    if branch_check.exit_code != 0 {
+                        created_branches_for_rollback
+                            .push((repo.local_path.clone(), branch.clone()));
+                    }
                 }
 
                 let merge_order = topology
@@ -546,9 +551,35 @@ impl WorktreeManager {
         match build_result {
             Ok(ws) => Ok((ws, created_for_rollback)),
             Err(err) => {
-                let rollback_errs = self
+                let mut rollback_errs = self
                     .rollback_created(transport, &created_for_rollback)
                     .await;
+                for (repo_path, br) in created_branches_for_rollback.iter().rev() {
+                    match transport
+                        .exec(
+                            &[
+                                "git".into(),
+                                "-C".into(),
+                                repo_path.clone(),
+                                "branch".into(),
+                                "-D".into(),
+                                br.clone(),
+                            ],
+                            None,
+                            GIT_TIMEOUT,
+                        )
+                        .await
+                    {
+                        Ok(out) if out.exit_code == 0 => {}
+                        Ok(out) => rollback_errs.push(format!(
+                            "delete branch `{br}` in `{repo_path}` failed: {}",
+                            out.stderr.trim()
+                        )),
+                        Err(e) => rollback_errs.push(format!(
+                            "delete branch `{br}` in `{repo_path}` transport error: {e}"
+                        )),
+                    }
+                }
                 if rollback_errs.is_empty() {
                     Err(err)
                 } else {
@@ -1153,6 +1184,98 @@ mod tests {
             msg_master.contains("base ref `main` does not exist in `dotfiles`")
                 && msg_master.contains("current HEAD branch is `master`"),
             "expected branch mismatch diagnostic, got: {msg_master}"
+        );
+
+        // P1 regression: multi-repo preparation where repo A succeeds and repo B fails
+        // MUST roll back BOTH repo A's worktree AND its newly created `factory/...` branch!
+        let valid_a_dir = tmp.join("valid-a");
+        std::fs::create_dir_all(&valid_a_dir).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-b", "main"])
+                .current_dir(&valid_a_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        std::fs::write(valid_a_dir.join("README.md"), "a").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t", "add", "."])
+                .current_dir(&valid_a_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-m",
+                    "init",
+                ])
+                .current_dir(&valid_a_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let valid_a_repo = Repository {
+            id: "repo-valid-a".into(),
+            project_id: "proj-1".into(),
+            slug: "valid-a".into(),
+            git_url: None,
+            rel_path: None,
+            local_path: valid_a_dir.to_string_lossy().into_owned(),
+            default_branch: "main".into(),
+            arch_role: "service".into(),
+            in_repo_memory_paths: vec![],
+        };
+        let failing_b_repo = Repository {
+            id: "repo-fail-b".into(),
+            project_id: "proj-1".into(),
+            slug: "fail-b".into(),
+            git_url: None,
+            rel_path: None,
+            local_path: master_dir.to_string_lossy().into_owned(),
+            default_branch: "main".into(),
+            arch_role: "service".into(),
+            in_repo_memory_paths: vec![],
+        };
+        let multi_err = mgr
+            .prepare_workspace(
+                &transport,
+                "proj",
+                "req-rollback",
+                "rollback-branch-test",
+                &[valid_a_repo, failing_b_repo],
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            !multi_err.to_string().contains("rollback failed"),
+            "expected clean rollback, got: {multi_err}"
+        );
+        let branch_leftover = Command::new("git")
+            .args([
+                "show-ref",
+                "--verify",
+                "--quiet",
+                "refs/heads/factory/rollback-branch-test",
+            ])
+            .current_dir(&valid_a_dir)
+            .output()
+            .unwrap();
+        assert!(
+            !branch_leftover.status.success(),
+            "newly created branch in repo A MUST be deleted during worktree rollback"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
