@@ -79,7 +79,8 @@ erDiagram
 - **Next implementation slice:** **Phase A + Phase B together after merging `feat/harness-test-runner`:**
   - **Phase A:** Global Factory Default harness (`factory_settings` + `config.yaml`), `Run.harness_id` + `Run.node_id` + `StageAttempt.harness_id` + `Requirement.preferred_harness_id`, clean removal of Persona harness ownership (no deprecation shim), Web UI Global Default selector in Hub -> Harnesses + Project default harness selector + **Target Harness** override in the **New Requirement** modal + Run/Stage harness badges.
   - **Phase B:** `HarnessProfile.declined_personas` + UI toggles, coordinator-only `GateType::HarnessSelection` / `GatePayload::HarnessSelection` (firing on declined persona OR missing Pi model mapping), with operator choice of **This stage only** (default) vs. **Rest of Run** (`apply_to_run`).
-  - **Phase C (M2+):** `NodeGroup` entity, outbound SSH multi-node `(Node/NodeGroup, Harness)` selection, automated Persona->Harness fallback rules ahead of the gate, and Memory-injected skills.
+  - **Phase C (M2+):** `NodeGroup` entity + `(Node/NodeGroup, Harness)` Run admission & pinning, automated Persona->Harness fallback rules ahead of the `HarnessSelection` human gate, and Memory-injected skills compiled from `factory-memory` into stage launches.
+  - **Phase D (Project Settings):** Dedicated Project Settings API (`PUT /api/projects/{id}`) and Web UI management screen (Projects pillar / settings editor) for configuring per-project **Default Harness** (optional override vs. *Inherit Factory Default*), **Default Workflow**, `trust_project_pi`, `trust_project_workflows`, `strict_arch_blocking`, memory root, and repository settings in one place.
 
 ---
 
