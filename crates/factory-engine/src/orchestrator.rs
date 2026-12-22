@@ -71,6 +71,18 @@ pub struct StageAdvanceOutcome {
     pub docs_summary: Option<DocsCheckSummary>,
 }
 
+/// Error returned by `FactoryEngine::advance_after_human_stage_decision_with_reopen_hint`.
+///
+/// `safe_to_reopen_gate` is fail-closed (`false` by default) and is `true` ONLY when the failure
+/// occurred strictly before any durable store mutation or external side effect (merge, restack,
+/// task-memory update, enqueue workspace commit, or gate consumption) — such as pure input
+/// validation or rolled-back initial worktree preparation.
+#[derive(Debug)]
+pub struct GateAdvanceFailure {
+    pub error: EngineError,
+    pub safe_to_reopen_gate: bool,
+}
+
 /// Trait-only Factory Orchestrator composing `NodeTransport`, `MultiplexerAdapter`,
 /// `HarnessAdapter`, `FactoryStore` (via short-lived `Mutex` guards — never held across `.await`),
 /// and `MemoryRepository` (RFC-003).
@@ -2626,6 +2638,40 @@ impl FactoryEngine {
         run_id: &str,
         gate_id: &str,
     ) -> EngineResult<StageAdvanceOutcome> {
+        self.advance_after_human_stage_decision_with_reopen_hint(store, run_id, gate_id)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    pub async fn advance_after_human_stage_decision_with_reopen_hint(
+        &self,
+        store: &Mutex<FactoryStore>,
+        run_id: &str,
+        gate_id: &str,
+    ) -> Result<StageAdvanceOutcome, GateAdvanceFailure> {
+        let mut safe_to_reopen_gate = false;
+        self.advance_after_human_stage_decision_inner(
+            store,
+            run_id,
+            gate_id,
+            &mut safe_to_reopen_gate,
+        )
+        .await
+        .map_err(|error| GateAdvanceFailure {
+            error,
+            safe_to_reopen_gate,
+        })
+    }
+
+    async fn advance_after_human_stage_decision_inner(
+        &self,
+        store: &Mutex<FactoryStore>,
+        run_id: &str,
+        gate_id: &str,
+        safe_to_reopen_gate: &mut bool,
+    ) -> EngineResult<StageAdvanceOutcome> {
+        // Phase A (read-only load & pure validation): zero mutations or external side effects.
+        *safe_to_reopen_gate = true;
         let now_ms = chrono::Utc::now().timestamp_millis();
         let (
             project,
@@ -2705,6 +2751,9 @@ impl FactoryEngine {
         }
 
         let mut workflow = parse_and_validate_workflow_v2(&run.workflow_yaml)?;
+        // Fail-closed: disable reopening before entering any side-effecting branch
+        // (conflict resolution, merge confirmation, PR merges, or transition commits).
+        *safe_to_reopen_gate = false;
 
         // P1 #2: Handle `conflict_human_gate` (`ConflictPolicyMode::HumanGate`) resolution!
         if gated_attempt.stage_id == "conflict_human_gate"
@@ -2952,6 +3001,7 @@ impl FactoryEngine {
             }
         }
 
+        *safe_to_reopen_gate = true;
         let target = resolve_transition_target_from_key(
             &workflow,
             &prior_attempts,
@@ -2960,6 +3010,7 @@ impl FactoryEngine {
             Some(&chosen_transition),
             Some(StageVerdict::Pass),
         )?;
+        *safe_to_reopen_gate = false;
 
         let gated_stage_spec = find_stage_v2(
             &workflow,
@@ -3156,6 +3207,10 @@ impl FactoryEngine {
                 // apply any edited `target_repo_ids` / `delivery_override` and materialize outer
                 // git worktrees idempotently before launching a harness stage!
                 if !run.workspace_materialized {
+                    // Phase B (pre-commit workspace validation & rolled-back worktree preparation):
+                    // safe to reopen if validation or `prepare_workspace_on_node` fails; disabled
+                    // unconditionally BEFORE `apply_enqueue_workspace_transition_atomic` commits.
+                    *safe_to_reopen_gate = true;
                     let mut updated_wf_yaml: Option<String> = None;
                     if let Some(ref del_override) = edited_delivery_override {
                         workflow.delivery = del_override.clone();
@@ -3253,6 +3308,11 @@ impl FactoryEngine {
                             .await?;
                         (materialized, true)
                     };
+
+                    // Fail-closed: disable reopening BEFORE persisting the workspace transition
+                    // so subsequent failures (e.g. persona lookup) never reopen an already-applied
+                    // workspace/target_repo_ids/delivery_override decision.
+                    *safe_to_reopen_gate = false;
 
                     // P1 #3: Persist Requirement, Run, and implicit singleton Plan/Change updates
                     // inside ONE atomic SQLite `BEGIN IMMEDIATE` transaction!

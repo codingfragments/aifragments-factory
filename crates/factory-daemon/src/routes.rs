@@ -363,7 +363,7 @@ async fn post_launch_stage(
         .unwrap_or_else(|| "repo".into());
     let repo_id = format!("repo-{project_slug}-{repo_slug}");
     let detected_default_branch = detect_local_git_default_branch(StdPath::new(&req.repo_path))
-        .await
+        .await?
         .unwrap_or_else(|| "main".into());
     validate_local_git_default_branch(
         &repo_slug,
@@ -984,25 +984,31 @@ async fn post_resolve_gate(
                 store.resolve_gate(&gate_id, &req.response, now_ms)?;
             }
             if !state.demo_mode {
-                if let Err(err) = state
+                if let Err(failure) = state
                     .engine
-                    .advance_after_human_stage_decision(&state.store, &run_id, &gate_id)
+                    .advance_after_human_stage_decision_with_reopen_hint(
+                        &state.store,
+                        &run_id,
+                        &gate_id,
+                    )
                     .await
                 {
-                    let reopened = state
-                        .store
-                        .lock()
-                        .ok()
-                        .and_then(|store| store.reopen_unconsumed_gate(&gate_id).ok())
-                        .unwrap_or(false);
-                    if reopened {
-                        state.clear_gate_reconcile_backoff("human_stage_decision", &gate_id);
-                        state.broadcast(DaemonSseEvent::StateUpdated {
-                            reason: "gate_reopened_after_error".into(),
-                            ts_ms: chrono::Utc::now().timestamp_millis(),
-                        });
+                    if failure.safe_to_reopen_gate {
+                        let reopened = state
+                            .store
+                            .lock()
+                            .ok()
+                            .and_then(|store| store.reopen_unconsumed_gate(&gate_id).ok())
+                            .unwrap_or(false);
+                        if reopened {
+                            state.clear_gate_reconcile_backoff("human_stage_decision", &gate_id);
+                            state.broadcast(DaemonSseEvent::StateUpdated {
+                                reason: "gate_reopened_after_error".into(),
+                                ts_ms: chrono::Utc::now().timestamp_millis(),
+                            });
+                        }
                     }
-                    return Err(err.into());
+                    return Err(failure.error.into());
                 }
                 state.clear_gate_reconcile_backoff("human_stage_decision", &gate_id);
             }
@@ -1044,26 +1050,10 @@ async fn post_resolve_gate(
                 store.resolve_gate(&gate_id, &req.response, now_ms)?;
             }
 
-            if let Err(err) = state
+            let _ = state
                 .engine
                 .advance_after_stage_gate(&state.store, &run_id, &gate_id)
-                .await
-            {
-                let reopened = state
-                    .store
-                    .lock()
-                    .ok()
-                    .and_then(|store| store.reopen_unconsumed_gate(&gate_id).ok())
-                    .unwrap_or(false);
-                if reopened {
-                    state.clear_gate_reconcile_backoff("stage_approval", &gate_id);
-                    state.broadcast(DaemonSseEvent::StateUpdated {
-                        reason: "gate_reopened_after_error".into(),
-                        ts_ms: chrono::Utc::now().timestamp_millis(),
-                    });
-                }
-                return Err(err.into());
-            }
+                .await?;
             state.clear_gate_reconcile_backoff("stage_approval", &gate_id);
         } else {
             let store = state
@@ -3209,15 +3199,7 @@ fn slugify(input: &str) -> String {
 const LOCAL_GIT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn validate_git_branch_name(repo_slug: &str, branch: &str) -> ApiResult<()> {
-    if branch.is_empty()
-        || branch.starts_with('-')
-        || branch.contains("..")
-        || branch.contains('\0')
-        || branch != branch.trim()
-        || !branch
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/' | b'.'))
-    {
+    if !factory_domain::is_valid_git_ref_name(branch) {
         return Err(ApiError::BadRequest(format!(
             "repository `{repo_slug}` default_branch `{branch}` is not a valid git ref"
         )));
@@ -3225,119 +3207,175 @@ fn validate_git_branch_name(repo_slug: &str, branch: &str) -> ApiResult<()> {
     Ok(())
 }
 
-async fn run_local_git(repo_dir: &StdPath, args: &[&str]) -> Option<std::process::Output> {
-    let fut = tokio::process::Command::new("git")
-        .arg("-C")
+async fn run_local_git(repo_dir: &StdPath, args: &[&str]) -> Result<std::process::Output, String> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("-C")
         .arg(repo_dir)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .output();
-    tokio::time::timeout(LOCAL_GIT_PROBE_TIMEOUT, fut)
-        .await
-        .ok()?
-        .ok()
+        .kill_on_drop(true);
+    match tokio::time::timeout(LOCAL_GIT_PROBE_TIMEOUT, cmd.output()).await {
+        Ok(Ok(out)) => Ok(out),
+        Ok(Err(err)) => Err(format!(
+            "failed to run git probe in `{}`: {err}",
+            repo_dir.display()
+        )),
+        Err(_) => Err(format!(
+            "git probe timed out after {}s in `{}`",
+            LOCAL_GIT_PROBE_TIMEOUT.as_secs(),
+            repo_dir.display()
+        )),
+    }
 }
 
-/// Returns true only when `repo_dir` itself is a Git repository root (normal checkout, worktree,
-/// or bare repo) — avoiding accidentally walking up into an unrelated ancestor `.git` directory.
-async fn is_local_git_repo_root(repo_dir: &StdPath) -> bool {
+/// Returns `Ok(true)` only when `repo_dir` itself is a Git repository root (normal checkout,
+/// worktree, or bare repo) — avoiding accidentally walking up into an unrelated ancestor `.git`
+/// directory, while propagating probe failures on existing checkouts instead of silently bypassing
+/// validation.
+async fn is_local_git_repo_root(repo_dir: &StdPath) -> ApiResult<bool> {
     if !repo_dir.is_dir() {
-        return false;
+        return Ok(false);
     }
     if repo_dir.join(".git").exists() {
-        return run_local_git(repo_dir, &["rev-parse", "--git-dir"])
+        let out = run_local_git(repo_dir, &["rev-parse", "--git-dir"])
             .await
-            .is_some_and(|o| o.status.success());
+            .map_err(ApiError::Internal)?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(ApiError::BadRequest(format!(
+                "repository path `{}` has a `.git` entry that is not a valid git repository: {stderr}",
+                repo_dir.display()
+            )));
+        }
+        return Ok(true);
     }
-    run_local_git(repo_dir, &["rev-parse", "--is-bare-repository"])
-        .await
-        .is_some_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
+    let looks_like_bare = repo_dir.join("HEAD").is_file() && repo_dir.join("objects").is_dir();
+    match run_local_git(repo_dir, &["rev-parse", "--is-bare-repository"]).await {
+        Ok(out) => {
+            Ok(out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true")
+        }
+        Err(err) if looks_like_bare => Err(ApiError::Internal(err)),
+        Err(_) => Ok(false),
+    }
 }
 
 /// Detect the default branch of a local Git repository without misidentifying a feature branch:
-/// 1. `refs/remotes/origin/HEAD` (strip `origin/`)
+/// 1. `refs/remotes/origin/HEAD` (strip `origin/`) — always authoritative when present
 /// 2. Existing local `refs/heads/main` or `refs/heads/master`
 /// 3. Fallback to `git symbolic-ref --short HEAD`
-async fn detect_local_git_default_branch(repo_dir: &StdPath) -> Option<String> {
-    if !is_local_git_repo_root(repo_dir).await {
-        return None;
+async fn detect_local_git_default_branch(repo_dir: &StdPath) -> ApiResult<Option<String>> {
+    if !is_local_git_repo_root(repo_dir).await? {
+        return Ok(None);
     }
-    if let Some(out) = run_local_git(
+    let origin_head = run_local_git(
         repo_dir,
         &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
     )
     .await
-        && out.status.success()
-    {
-        let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    .map_err(ApiError::Internal)?;
+    if origin_head.status.success() {
+        let raw = String::from_utf8_lossy(&origin_head.stdout)
+            .trim()
+            .to_string();
         let stripped = raw.strip_prefix("origin/").unwrap_or(&raw).trim();
         if !stripped.is_empty() {
-            let local_ref = format!("refs/heads/{stripped}");
-            if run_local_git(repo_dir, &["show-ref", "--verify", "--quiet", &local_ref])
-                .await
-                .is_some_and(|o| o.status.success())
-            {
-                return Some(stripped.to_string());
-            }
+            return Ok(Some(stripped.to_string()));
         }
     }
     for candidate in ["main", "master"] {
         let ref_name = format!("refs/heads/{candidate}");
-        if let Some(out) =
-            run_local_git(repo_dir, &["show-ref", "--verify", "--quiet", &ref_name]).await
-            && out.status.success()
-        {
-            return Some(candidate.to_string());
+        let out = run_local_git(repo_dir, &["show-ref", "--verify", "--quiet", &ref_name])
+            .await
+            .map_err(ApiError::Internal)?;
+        if out.status.success() {
+            return Ok(Some(candidate.to_string()));
         }
     }
-    let out = run_local_git(repo_dir, &["symbolic-ref", "--short", "HEAD"]).await?;
+    let out = run_local_git(repo_dir, &["symbolic-ref", "--short", "HEAD"])
+        .await
+        .map_err(ApiError::Internal)?;
     if !out.status.success() {
-        return None;
+        return Ok(None);
     }
     let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if branch.is_empty() {
-        None
+        Ok(None)
     } else {
-        Some(branch)
+        Ok(Some(branch))
     }
 }
 
 /// When `repo_dir` is an existing local Git repository root, verify that `default_branch`
-/// resolves to a real commit — rejecting unborn (zero-commit) repos and branch mismatches
-/// (e.g. `main` vs `master`) up front with an actionable 400 Bad Request.
+/// satisfies the engine's Git-ref grammar AND resolves to a real local commit — rejecting unborn
+/// (zero-commit) repos, missing local tracking branches for `origin/<default_branch>`, and branch
+/// mismatches (e.g. `main` vs `master`) up front with an actionable 400 Bad Request.
 async fn validate_local_git_default_branch(
     repo_slug: &str,
     repo_dir: &StdPath,
     default_branch: &str,
 ) -> ApiResult<()> {
-    if !is_local_git_repo_root(repo_dir).await {
+    validate_git_branch_name(repo_slug, default_branch)?;
+    if !is_local_git_repo_root(repo_dir).await? {
         return Ok(());
     }
     let commit_spec = format!("{default_branch}^{{commit}}");
-    let base_ok = run_local_git(
+    let base_out = run_local_git(
         repo_dir,
-        &["rev-parse", "--verify", "--quiet", &commit_spec],
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &commit_spec,
+        ],
     )
     .await
-    .is_some_and(|o| o.status.success());
-    if base_ok {
+    .map_err(ApiError::Internal)?;
+    if base_out.status.success() {
         return Ok(());
     }
 
-    let head_has_commit = run_local_git(
+    let remote_spec = format!("refs/remotes/origin/{default_branch}^{{commit}}");
+    let remote_out = run_local_git(
         repo_dir,
-        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &remote_spec,
+        ],
     )
     .await
-    .is_some_and(|o| o.status.success());
-    if !head_has_commit {
+    .map_err(ApiError::Internal)?;
+    if remote_out.status.success() {
+        return Err(ApiError::BadRequest(format!(
+            "repository `{repo_slug}` at `{}` has remote default branch `origin/{default_branch}` but no local branch `{default_branch}`; create it first (e.g. git -C '{}' branch {default_branch} origin/{default_branch})",
+            repo_dir.display(),
+            repo_dir.display()
+        )));
+    }
+
+    let head_out = run_local_git(
+        repo_dir,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            "HEAD^{commit}",
+        ],
+    )
+    .await
+    .map_err(ApiError::Internal)?;
+    if !head_out.status.success() {
         return Err(ApiError::BadRequest(format!(
             "repository `{repo_slug}` at `{}` has no commits yet (unborn HEAD); create an initial commit on `{default_branch}` before registering it",
             repo_dir.display()
         )));
     }
 
-    match detect_local_git_default_branch(repo_dir).await {
+    match detect_local_git_default_branch(repo_dir).await? {
         Some(detected) if detected != default_branch => Err(ApiError::BadRequest(format!(
             "repository `{repo_slug}` at `{}` does not have branch or commit `{default_branch}` (detected default branch: `{detected}`)",
             repo_dir.display()

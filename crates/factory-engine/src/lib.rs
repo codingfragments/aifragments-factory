@@ -23,7 +23,9 @@ pub use dag::{
     parse_and_validate_workflow, validate_workflow,
 };
 pub use error::{EngineError, EngineResult};
-pub use orchestrator::{FactoryEngine, StageAdvanceOutcome, StartRequirementInput, StartedRun};
+pub use orchestrator::{
+    FactoryEngine, GateAdvanceFailure, StageAdvanceOutcome, StartRequirementInput, StartedRun,
+};
 pub use plan_v2::{
     PlanChangeSpecYaml, PlanDeliveryOverrideYaml, PlanSpecYaml, ReplanOutcome,
     analyze_plan_concurrency, apply_plan_delivery_override, build_change_workspace,

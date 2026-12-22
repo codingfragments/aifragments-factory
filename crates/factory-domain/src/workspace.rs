@@ -36,6 +36,21 @@ pub enum WorkspaceError {
     InvalidGitUrl(String),
 }
 
+/// Pure lexical validator for Git branch/ref names accepted by the engine (`WorktreeManager`),
+/// daemon registration (`POST /api/projects`, `POST /api/stages/launch`), and CLI (`factory project add`).
+/// Keeps one canonical allowlist across all layers so a registered repository can never be
+/// rejected later by workspace preparation.
+pub fn is_valid_git_ref_name(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && !value.contains("..")
+        && !value.contains('\0')
+        && value == value.trim()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/' | b'.'))
+}
+
 /// Pure validator for `Repository.rel_path` (RFC-006 §3.4):
 /// must be non-empty, relative (no leading `/` or `\`, no Windows drive prefix like `C:`),
 /// no `..` traversal components, no NUL/control bytes.

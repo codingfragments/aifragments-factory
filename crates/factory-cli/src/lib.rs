@@ -1240,18 +1240,7 @@ fn detect_git_default_branch(repo_dir: &Path) -> Option<String> {
     {
         let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
         let stripped = raw.strip_prefix("origin/").unwrap_or(&raw).trim();
-        if !stripped.is_empty()
-            && let Ok(local_ok) = Command::new("git")
-                .args([
-                    "show-ref",
-                    "--verify",
-                    "--quiet",
-                    &format!("refs/heads/{stripped}"),
-                ])
-                .current_dir(repo_dir)
-                .output()
-            && local_ok.status.success()
-        {
+        if !stripped.is_empty() {
             return Some(stripped.to_string());
         }
     }
@@ -1286,30 +1275,29 @@ fn detect_git_default_branch(repo_dir: &Path) -> Option<String> {
     }
 }
 
-/// Verify that `default_branch` resolves to an existing commit in `repo_dir` so empty
-/// (`git init` with unborn HEAD) repos and mismatched `--default-branch` flags fail up front
+/// Verify that `default_branch` satisfies the engine's Git-ref grammar and resolves to an existing
+/// local commit in `repo_dir` so empty (`git init` with unborn HEAD) repos, missing local tracking
+/// branches for `origin/<default_branch>`, and mismatched `--default-branch` flags fail up front
 /// with an actionable hint instead of breaking later during `git worktree add`.
 fn verify_git_branch_has_commit(
     repo_dir: &Path,
     repo_slug: &str,
     default_branch: &str,
 ) -> CliResult<()> {
-    if default_branch.is_empty()
-        || default_branch.starts_with('-')
-        || default_branch.contains("..")
-        || default_branch.contains('\0')
-        || default_branch != default_branch.trim()
-        || !default_branch
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/' | b'.'))
-    {
+    if !factory_domain::is_valid_git_ref_name(default_branch) {
         return Err(CliError::Message(format!(
             "repository `{repo_slug}` default branch `{default_branch}` is not a valid git ref"
         )));
     }
     let commit_spec = format!("{default_branch}^{{commit}}");
     if let Ok(out) = Command::new("git")
-        .args(["rev-parse", "--verify", "--quiet", &commit_spec])
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &commit_spec,
+        ])
         .current_dir(repo_dir)
         .output()
         && out.status.success()
@@ -1317,8 +1305,34 @@ fn verify_git_branch_has_commit(
         return Ok(());
     }
 
+    let remote_spec = format!("refs/remotes/origin/{default_branch}^{{commit}}");
+    if let Ok(out) = Command::new("git")
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &remote_spec,
+        ])
+        .current_dir(repo_dir)
+        .output()
+        && out.status.success()
+    {
+        return Err(CliError::Message(format!(
+            "repository `{repo_slug}` at `{}` has remote default branch `origin/{default_branch}` but no local branch `{default_branch}`; create it first (e.g. git -C '{}' branch {default_branch} origin/{default_branch})",
+            repo_dir.display(),
+            repo_dir.display()
+        )));
+    }
+
     let head_has_commit = Command::new("git")
-        .args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            "HEAD^{commit}",
+        ])
         .current_dir(repo_dir)
         .output()
         .is_ok_and(|o| o.status.success());
@@ -4524,6 +4538,191 @@ mcp_allowlist:
             mismatch_err.contains("does not have branch or commit `main`")
                 && mismatch_err.contains("master"),
             "expected mismatch error mentioning master, got: {mismatch_err}"
+        );
+
+        // 3. P1 #2 regression: checkout with `origin/HEAD -> origin/main` and only local
+        //    `feature/example` MUST preserve authoritative `main` (never silently select `feature/example`)!
+        let bare_origin = tmp.join("origin.git");
+        let clone_dir = tmp.join("feature-only-clone");
+        assert!(
+            Command::new("git")
+                .args([
+                    "init",
+                    "--bare",
+                    "-b",
+                    "main",
+                    bare_origin.to_str().unwrap()
+                ])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let seed_dir = tmp.join("seed-origin");
+        std::fs::create_dir_all(&seed_dir).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-b", "main"])
+                .current_dir(&seed_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        std::fs::write(seed_dir.join("README.md"), "# origin").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t", "add", "."])
+                .current_dir(&seed_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-m",
+                    "init",
+                ])
+                .current_dir(&seed_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["remote", "add", "origin", bare_origin.to_str().unwrap()])
+                .current_dir(&seed_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["push", "-u", "origin", "main"])
+                .current_dir(&seed_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "clone",
+                    bare_origin.to_str().unwrap(),
+                    clone_dir.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["checkout", "-b", "feature/example"])
+                .current_dir(&clone_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["branch", "-D", "main"])
+                .current_dir(&clone_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert_eq!(
+            detect_git_default_branch(&clone_dir).as_deref(),
+            Some("main"),
+            "origin/HEAD MUST remain authoritative when local default branch is absent"
+        );
+        let remote_only_err = build_project_add_request(&ProjectAddArgs {
+            paths: vec![clone_dir],
+            name: None,
+            slug: None,
+            memory_root: None,
+            in_repo_memory: vec![],
+            arch_role: "service".into(),
+            default_branch: None,
+            trust_pi: false,
+            strict_arch: false,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            remote_only_err.contains("remote default branch `origin/main`")
+                && remote_only_err.contains("no local branch `main`"),
+            "expected remote-default hint, got: {remote_only_err}"
+        );
+
+        // 4. P1 #3 regression: valid Git branch outside engine ref grammar (`topic+experiment`) rejected!
+        let plus_repo = tmp.join("plus-branch");
+        std::fs::create_dir_all(&plus_repo).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-b", "topic+experiment"])
+                .current_dir(&plus_repo)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        std::fs::write(plus_repo.join("README.md"), "# plus").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t", "add", "."])
+                .current_dir(&plus_repo)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-m",
+                    "init",
+                ])
+                .current_dir(&plus_repo)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let plus_err = build_project_add_request(&ProjectAddArgs {
+            paths: vec![plus_repo],
+            name: None,
+            slug: None,
+            memory_root: None,
+            in_repo_memory: vec![],
+            arch_role: "service".into(),
+            default_branch: None,
+            trust_pi: false,
+            strict_arch: false,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            plus_err.contains("is not a valid git ref"),
+            "expected invalid git ref rejection for topic+experiment, got: {plus_err}"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

@@ -927,15 +927,7 @@ pub(crate) fn validate_safe_slug(field: &'static str, value: &str) -> EngineResu
 }
 
 fn validate_git_ref(field: &'static str, value: &str) -> EngineResult<()> {
-    if value.is_empty()
-        || value.starts_with('-')
-        || value.contains("..")
-        || value.contains('\0')
-        || value != value.trim()
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/' | b'.'))
-    {
+    if !factory_domain::is_valid_git_ref_name(value) {
         return Err(EngineError::InvalidIdentifier {
             field,
             value: value.to_string(),
@@ -973,6 +965,7 @@ async fn diagnose_worktree_base_ref_error(
                 "rev-parse".into(),
                 "--verify".into(),
                 "--quiet".into(),
+                "--end-of-options".into(),
                 base_commit,
             ],
             None,
@@ -994,6 +987,7 @@ async fn diagnose_worktree_base_ref_error(
                 "rev-parse".into(),
                 "--verify".into(),
                 "--quiet".into(),
+                "--end-of-options".into(),
                 "HEAD^{commit}".into(),
             ],
             None,
