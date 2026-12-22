@@ -12,6 +12,7 @@ const BASE = 1_760_000_000_000;
 export function createStaticDemoSnapshot(): FactorySnapshot {
 	return {
 		demo_mode: true,
+		default_harness_id: 'pi-plain',
 		projects: [
 			{
 				id: 'proj-factory',
@@ -140,6 +141,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				priority: 'normal',
 				labels: [],
 				preferred_workflow_id: null,
+				preferred_harness_id: null,
 				external_metadata_json: null,
 				created_at_ms: BASE + 2_000
 			},
@@ -157,6 +159,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				priority: 'normal',
 				labels: [],
 				preferred_workflow_id: null,
+				preferred_harness_id: null,
 				external_metadata_json: null,
 				created_at_ms: BASE + 12_000
 			},
@@ -174,6 +177,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				priority: 'normal',
 				labels: [],
 				preferred_workflow_id: null,
+				preferred_harness_id: null,
 				external_metadata_json: null,
 				created_at_ms: BASE + 20_000
 			},
@@ -191,6 +195,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				priority: 'normal',
 				labels: [],
 				preferred_workflow_id: null,
+				preferred_harness_id: null,
 				external_metadata_json: null,
 				created_at_ms: BASE + 22_000
 			},
@@ -208,6 +213,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				priority: 'normal',
 				labels: [],
 				preferred_workflow_id: null,
+				preferred_harness_id: null,
 				external_metadata_json: null,
 				created_at_ms: BASE + 25_000
 			},
@@ -226,6 +232,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				priority: 'high',
 				labels: ['stacked-pr'],
 				preferred_workflow_id: 'refactor-stacked-v2',
+				preferred_harness_id: null,
 				external_metadata_json: null,
 				created_at_ms: BASE + 30_000
 			},
@@ -243,6 +250,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				priority: 'normal',
 				labels: [],
 				preferred_workflow_id: null,
+				preferred_harness_id: null,
 				external_metadata_json: null,
 				created_at_ms: BASE + 5_000
 			}
@@ -253,6 +261,8 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				requirement_id: 'req-atlas-checkout',
 				workflow_id: 'default-sdlc-v1',
 				workflow_yaml: 'id: default-sdlc-v1\n',
+				harness_id: 'pi-plain',
+				node_id: 'local',
 				status: 'waiting_for_human',
 				current_stage: 'review',
 				workspace: {
@@ -320,6 +330,8 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				requirement_id: 'req-m2-ssh',
 				workflow_id: 'default-sdlc-v1',
 				workflow_yaml: 'id: default-sdlc-v1\n',
+				harness_id: 'pi-plain',
+				node_id: 'local',
 				status: 'waiting_for_human',
 				current_stage: 'plan',
 				workspace: {
@@ -345,6 +357,8 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				requirement_id: 'req-m2-herder',
 				workflow_id: 'default-sdlc-v1',
 				workflow_yaml: 'id: default-sdlc-v1\n',
+				harness_id: 'pi-plain',
+				node_id: 'local',
 				status: 'waiting_for_human',
 				current_stage: 'discover',
 				workspace: {
@@ -370,6 +384,8 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				requirement_id: 'req-m2-plugins',
 				workflow_id: 'default-sdlc-v1',
 				workflow_yaml: 'id: default-sdlc-v1\n',
+				harness_id: 'pi-plain',
+				node_id: 'local',
 				status: 'waiting_for_human',
 				current_stage: 'plan',
 				workspace: {
@@ -395,6 +411,8 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				requirement_id: 'req-m1b-tui',
 				workflow_id: 'default-sdlc-v1',
 				workflow_yaml: 'id: default-sdlc-v1\n',
+				harness_id: 'pi-plain',
+				node_id: 'local',
 				status: 'paused_for_takeover',
 				current_stage: 'implement',
 				workspace: {
@@ -420,6 +438,8 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				requirement_id: 'req-m0-domain',
 				workflow_id: 'default-sdlc-v1',
 				workflow_yaml: 'id: default-sdlc-v1\n',
+				harness_id: 'pi-plain',
+				node_id: 'local',
 				status: 'completed',
 				current_stage: 'pr_deploy',
 				workspace: {
@@ -445,6 +465,8 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				requirement_id: 'req-atlas-stacked-v2',
 				workflow_id: 'refactor-stacked-v2',
 				workflow_yaml: 'id: refactor-stacked-v2\nversion: 2\nworkflow_family: refactor-stacked\n',
+				harness_id: 'pi-plain',
+				node_id: 'local',
 				status: 'waiting_for_human',
 				current_stage: 'pr_signoff',
 				workspace: {
@@ -754,6 +776,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				parent_attempt_id: null,
 				transition_reason: 'plan_approved',
 				node_id: 'local',
+				harness_id: 'pi-plain',
 				persona_id: 'careful-implementer',
 				mux_handle: null,
 				last_event_offset: 4800,
@@ -775,6 +798,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				parent_attempt_id: 'att-atlas-impl-1',
 				transition_reason: 'pass',
 				node_id: 'local',
+				harness_id: 'pi-plain',
 				persona_id: 'careful-implementer',
 				mux_handle: null,
 				last_event_offset: 1800,
@@ -796,6 +820,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				parent_attempt_id: 'att-atlas-test-1',
 				transition_reason: 'test_fail: sdk retry header test',
 				node_id: 'local',
+				harness_id: 'pi-plain',
 				persona_id: 'careful-implementer',
 				mux_handle: null,
 				last_event_offset: 3600,
@@ -817,6 +842,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				parent_attempt_id: 'att-atlas-impl-2',
 				transition_reason: 'tests_green',
 				node_id: 'local',
+				harness_id: 'pi-plain',
 				persona_id: 'adversarial-reviewer',
 				mux_handle: {
 					node_id: 'local',
@@ -845,6 +871,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				parent_attempt_id: null,
 				transition_reason: 'initial',
 				node_id: 'local',
+				harness_id: 'pi-plain',
 				persona_id: 'staff-architect',
 				mux_handle: {
 					node_id: 'local',
@@ -873,6 +900,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				parent_attempt_id: null,
 				transition_reason: 'initial',
 				node_id: 'local',
+				harness_id: 'pi-plain',
 				persona_id: 'staff-explorer',
 				mux_handle: {
 					node_id: 'local',
@@ -901,6 +929,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				parent_attempt_id: null,
 				transition_reason: 'initial',
 				node_id: 'local',
+				harness_id: 'pi-plain',
 				persona_id: 'staff-architect',
 				mux_handle: {
 					node_id: 'local',
@@ -929,6 +958,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				parent_attempt_id: null,
 				transition_reason: 'initial',
 				node_id: 'local',
+				harness_id: 'pi-plain',
 				persona_id: 'careful-implementer',
 				mux_handle: {
 					node_id: 'local',
@@ -957,6 +987,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				parent_attempt_id: null,
 				transition_reason: 'initial',
 				node_id: 'local',
+				harness_id: 'pi-plain',
 				persona_id: 'careful-implementer',
 				mux_handle: null,
 				last_event_offset: 256,
@@ -978,6 +1009,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				parent_attempt_id: null,
 				transition_reason: 'initial_v2',
 				node_id: 'local',
+				harness_id: 'pi-plain',
 				persona_id: 'staff-explorer',
 				mux_handle: null,
 				last_event_offset: 800,
@@ -999,6 +1031,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				parent_attempt_id: 'att-gw-disc-1',
 				transition_reason: 'pass',
 				node_id: 'local',
+				harness_id: 'pi-plain',
 				persona_id: 'staff-architect',
 				mux_handle: null,
 				last_event_offset: 1200,
@@ -1020,6 +1053,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				parent_attempt_id: 'att-gw-plan-1',
 				transition_reason: 'pass',
 				node_id: null,
+				harness_id: null,
 				persona_id: null,
 				mux_handle: null,
 				last_event_offset: 0,
@@ -1041,6 +1075,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				parent_attempt_id: null,
 				transition_reason: 'change_loop_start',
 				node_id: 'local',
+				harness_id: 'pi-plain',
 				persona_id: 'careful-implementer',
 				mux_handle: null,
 				last_event_offset: 2400,
@@ -1062,6 +1097,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				parent_attempt_id: 'att-gw-sdk-impl-1',
 				transition_reason: 'restack_conflict:repo-atlas-sdk',
 				node_id: 'local',
+				harness_id: 'pi-plain',
 				persona_id: 'careful-implementer',
 				mux_handle: null,
 				last_event_offset: 1800,
@@ -1083,6 +1119,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				parent_attempt_id: 'att-gw-sdk-cr-1',
 				transition_reason: 'pass',
 				node_id: 'local',
+				harness_id: 'pi-plain',
 				persona_id: 'merge-verifier',
 				mux_handle: null,
 				last_event_offset: 1400,
@@ -1104,6 +1141,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				parent_attempt_id: 'att-gw-sdk-mv-1',
 				transition_reason: 'human:approve',
 				node_id: 'local',
+				harness_id: 'pi-plain',
 				persona_id: 'release-operator',
 				mux_handle: null,
 				last_event_offset: 600,
@@ -1125,6 +1163,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				parent_attempt_id: 'att-gw-sdk-push-1',
 				transition_reason: 'pass',
 				node_id: null,
+				harness_id: null,
 				persona_id: null,
 				mux_handle: null,
 				last_event_offset: 0,
@@ -1146,6 +1185,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				parent_attempt_id: null,
 				transition_reason: 'change_loop_start',
 				node_id: 'local',
+				harness_id: 'pi-plain',
 				persona_id: 'careful-implementer',
 				mux_handle: null,
 				last_event_offset: 2100,
@@ -1167,6 +1207,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				parent_attempt_id: 'att-gw-web-impl-1',
 				transition_reason: 'pass',
 				node_id: 'local',
+				harness_id: 'pi-plain',
 				persona_id: 'adversarial-reviewer',
 				mux_handle: null,
 				last_event_offset: 1600,
@@ -1188,6 +1229,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				parent_attempt_id: 'att-gw-web-tr-1',
 				transition_reason: 'pass',
 				node_id: null,
+				harness_id: null,
 				persona_id: null,
 				mux_handle: null,
 				last_event_offset: 0,
@@ -1503,9 +1545,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				stage_budget_cap_usd: 2.5,
 				skills: ['cross-arch-check', 'living-docs'],
 				extensions: ['factory-bridge.ts'],
-				mcp_allowlist: { servers: [] },
-				default_harness_id: 'pi-plain',
-				harness_priority: []
+				mcp_allowlist: { servers: [] }
 			},
 			{
 				id: 'careful-implementer',
@@ -1522,9 +1562,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				stage_budget_cap_usd: 4.5,
 				skills: ['rust-workspace', 'sveltekit-tailwind'],
 				extensions: ['factory-bridge.ts'],
-				mcp_allowlist: { servers: [] },
-				default_harness_id: 'pi-plain',
-				harness_priority: []
+				mcp_allowlist: { servers: [] }
 			},
 			{
 				id: 'docs-curator',
@@ -1540,9 +1578,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				stage_budget_cap_usd: 1.75,
 				skills: ['living-docs', 'architecture-check'],
 				extensions: ['factory-bridge.ts'],
-				mcp_allowlist: { servers: [] },
-				default_harness_id: 'pi-plain',
-				harness_priority: []
+				mcp_allowlist: { servers: [] }
 			},
 			{
 				id: 'merge-verifier',
@@ -1558,9 +1594,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				stage_budget_cap_usd: 2.25,
 				skills: ['conflict-audit', 'cross-arch-check'],
 				extensions: ['factory-bridge.ts'],
-				mcp_allowlist: { servers: [] },
-				default_harness_id: 'pi-plain',
-				harness_priority: []
+				mcp_allowlist: { servers: [] }
 			},
 			{
 				id: 'release-operator',
@@ -1585,9 +1619,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 							env_passthrough: ['GITHUB_READONLY_TOKEN']
 						}
 					]
-				},
-				default_harness_id: 'pi-plain',
-				harness_priority: []
+				}
 			},
 			{
 				id: 'staff-architect',
@@ -1602,9 +1634,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				stage_budget_cap_usd: 3.0,
 				skills: ['grill-me', 'architecture-check'],
 				extensions: ['factory-bridge.ts'],
-				mcp_allowlist: { servers: [] },
-				default_harness_id: 'pi-plain',
-				harness_priority: []
+				mcp_allowlist: { servers: [] }
 			},
 			{
 				id: 'staff-explorer',
@@ -1619,9 +1649,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				stage_budget_cap_usd: 1.5,
 				skills: ['repo-discovery', 'adr-reader'],
 				extensions: ['factory-bridge.ts'],
-				mcp_allowlist: { servers: [] },
-				default_harness_id: 'pi-plain',
-				harness_priority: []
+				mcp_allowlist: { servers: [] }
 			},
 			{
 				id: 'test-verifier',
@@ -1636,9 +1664,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				stage_budget_cap_usd: 2.0,
 				skills: [],
 				extensions: ['factory-bridge.ts'],
-				mcp_allowlist: { servers: [] },
-				default_harness_id: 'pi-plain',
-				harness_priority: []
+				mcp_allowlist: { servers: [] }
 			}
 		],
 		harness_types: [

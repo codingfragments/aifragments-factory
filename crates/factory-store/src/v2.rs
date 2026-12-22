@@ -1140,6 +1140,7 @@ impl FactoryStore {
                     "requirement `{requirement_id}` transitioned out of `queued` concurrently"
                 )));
             }
+            self.verify_run_workflow_harnesses_exist(run, attempt)?;
             self.upsert_run(run)?;
             if let Some((plan, change)) = singleton_plan_and_change {
                 self.upsert_plan(plan)?;
@@ -1224,6 +1225,7 @@ impl FactoryStore {
         now_ms: i64,
     ) -> StoreResult<()> {
         self.with_write_tx(|_tx| {
+            self.verify_run_workflow_harnesses_exist(run, attempt)?;
             self.upsert_requirement(requirement)?;
             self.upsert_run(run)?;
             if let Some((plan, change)) = singleton_plan_and_change {

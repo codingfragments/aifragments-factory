@@ -52,6 +52,7 @@ pub struct StartRequirementInput {
     pub target_repo_ids: Vec<String>,
     pub work_kind: Option<RequirementWorkKind>,
     pub workflow_yaml: Option<String>,
+    pub harness_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -128,6 +129,18 @@ impl FactoryEngine {
             pr_plugin: None,
             wait_last_polled_ms: Mutex::new(std::collections::BTreeMap::new()),
         }
+    }
+
+    fn assert_run_pinned_to_transport(&self, run: &Run) -> EngineResult<()> {
+        if &run.node_id != self.transport.node_id() {
+            return Err(EngineError::InvalidState(format!(
+                "run `{}` is pinned to node `{}` but executing transport is `{}` (all stages in one Run stay on the same Node)",
+                run.id,
+                run.node_id.as_str(),
+                self.transport.node_id().as_str()
+            )));
+        }
+        Ok(())
     }
 
     pub fn set_config_dir(&self, dir: PathBuf) {
@@ -221,40 +234,62 @@ impl FactoryEngine {
         let workflow = parse_and_validate_workflow(&workflow_yaml)?;
         let first_stage = workflow.stages[0].clone();
 
-        let (project, target_repos, first_persona) = with_store(store, |s| {
-            let project = s
-                .list_projects()?
-                .into_iter()
-                .find(|p| p.id == input.project_id)
-                .ok_or_else(|| EngineError::NotFound {
-                    entity: "project",
-                    id: input.project_id.clone(),
-                })?;
-
-            let all_repos = s.list_repositories()?;
-            let mut target_repos = Vec::with_capacity(input.target_repo_ids.len());
-            for rid in &input.target_repo_ids {
-                let repo = all_repos
-                    .iter()
-                    .find(|r| r.id == *rid && r.project_id == project.id)
-                    .cloned()
+        let (project, target_repos, first_persona, resolved_run_harness_id) =
+            with_store(store, |s| {
+                let project = s
+                    .list_projects()?
+                    .into_iter()
+                    .find(|p| p.id == input.project_id)
                     .ok_or_else(|| EngineError::NotFound {
-                        entity: "repository",
-                        id: rid.clone(),
+                        entity: "project",
+                        id: input.project_id.clone(),
                     })?;
-                target_repos.push(repo);
-            }
-            if target_repos.is_empty() {
-                return Err(EngineError::Workspace(WorkspaceError::EmptyRepos));
-            }
 
-            // Validate EVERY workflow stage Persona before creating worktrees.
-            for stage in &workflow.stages {
-                let _ = resolve_persona_strict(s, &stage.persona)?;
-            }
-            let first_persona = resolve_persona_strict(s, &first_stage.persona)?;
-            Ok((project, target_repos, first_persona))
-        })?;
+                let all_repos = s.list_repositories()?;
+                let mut target_repos = Vec::with_capacity(input.target_repo_ids.len());
+                for rid in &input.target_repo_ids {
+                    let repo = all_repos
+                        .iter()
+                        .find(|r| r.id == *rid && r.project_id == project.id)
+                        .cloned()
+                        .ok_or_else(|| EngineError::NotFound {
+                            entity: "repository",
+                            id: rid.clone(),
+                        })?;
+                    target_repos.push(repo);
+                }
+                if target_repos.is_empty() {
+                    return Err(EngineError::Workspace(WorkspaceError::EmptyRepos));
+                }
+
+                // Validate EVERY workflow stage Persona before creating worktrees.
+                for stage in &workflow.stages {
+                    let _ = resolve_persona_strict(s, &stage.persona)?;
+                }
+                let first_persona = resolve_persona_strict(s, &first_stage.persona)?;
+                let global_default = s.get_global_default_harness()?;
+                let profiles = s.list_harness_profiles()?;
+                let exec_node = s
+                    .list_nodes()?
+                    .into_iter()
+                    .find(|n| &n.id == self.transport.node_id());
+                let run_harness = resolve_target_harness_for_stage(
+                    None,
+                    None,
+                    input.harness_id.as_deref(),
+                    project.default_harness_id.as_deref(),
+                    &global_default,
+                    exec_node.as_ref(),
+                    &profiles,
+                )?;
+                Ok((project, target_repos, first_persona, run_harness.id))
+            })?;
+        let (project, target_repos, first_persona, resolved_run_harness_id) = (
+            project,
+            target_repos,
+            first_persona,
+            resolved_run_harness_id,
+        );
 
         let topology = load_optional_topology(&project)?;
 
@@ -299,6 +334,7 @@ impl FactoryEngine {
             priority: RequirementPriority::Normal,
             labels: Vec::new(),
             preferred_workflow_id: None,
+            preferred_harness_id: input.harness_id.clone(),
             external_metadata_json: None,
             created_at_ms: now_ms,
         };
@@ -308,6 +344,8 @@ impl FactoryEngine {
             requirement_id: req_id.clone(),
             workflow_id: workflow.id.clone(),
             workflow_yaml,
+            harness_id: resolved_run_harness_id.clone(),
+            node_id: self.transport.node_id().clone(),
             status: RunStatus::Queued,
             current_stage: first_stage.id.clone(),
             workspace: workspace.clone(),
@@ -329,6 +367,7 @@ impl FactoryEngine {
             parent_attempt_id: None,
             transition_reason: Some("initial".into()),
             node_id: Some(self.transport.node_id().clone()),
+            harness_id: Some(resolved_run_harness_id),
             persona_id: Some(first_persona.id.clone()),
             mux_handle: None,
             last_event_offset: 0,
@@ -651,7 +690,8 @@ impl FactoryEngine {
                         attempt_no: *next_attempt_no,
                         parent_attempt_id: Some(gated_attempt.id.clone()),
                         transition_reason: Some(reason.clone()),
-                        node_id: Some(self.transport.node_id().clone()),
+                        node_id: Some(run.node_id.clone()),
+                        harness_id: None,
                         persona_id: Some(persona.id.clone()),
                         mux_handle: None,
                         last_event_offset: 0,
@@ -829,7 +869,8 @@ impl FactoryEngine {
                         attempt_no: *next_attempt_no,
                         parent_attempt_id: Some(parent_attempt.id.clone()),
                         transition_reason: Some(reason.clone()),
-                        node_id: Some(self.transport.node_id().clone()),
+                        node_id: Some(run.node_id.clone()),
+                        harness_id: None,
                         persona_id: Some(persona.id.clone()),
                         mux_handle: None,
                         last_event_offset: 0,
@@ -1015,6 +1056,18 @@ impl FactoryEngine {
                 None
             };
             let (resolved_harness_profile, resolved_harness_type_cfg) = with_store(store, |s| {
+                self.assert_run_pinned_to_transport(run)?;
+                if let Some(ref pinned) = attempt.node_id
+                    && pinned != &run.node_id
+                {
+                    return Err(EngineError::InvalidState(format!(
+                        "attempt `{}` is pinned to node `{}` which disagrees with run `{}` node `{}` (all stages in one Run stay on the same Node)",
+                        attempt.id,
+                        pinned.as_str(),
+                        run.id,
+                        run.node_id.as_str()
+                    )));
+                }
                 if let Some(ref pinned) = attempt.node_id
                     && pinned != self.transport.node_id()
                 {
@@ -1027,25 +1080,25 @@ impl FactoryEngine {
                 }
                 let profiles = s.list_harness_profiles()?;
                 let all_nodes = s.list_nodes()?;
-                let exec_node_id = attempt
-                    .node_id
-                    .as_ref()
-                    .map(|n| n.as_str())
-                    .unwrap_or(self.transport.node_id().as_str());
+                let exec_node_id = run.node_id.as_str();
                 let node = all_nodes.into_iter().find(|n| n.id.as_str() == exec_node_id);
-                if attempt.node_id.is_some() && node.is_none() {
+                if node.is_none() && (attempt.node_id.is_some() || run.node_id != NodeId::local()) {
                     return Err(EngineError::NotFound {
                         entity: "node",
                         id: exec_node_id.to_string(),
                     });
                 }
+                let global_default = s.get_global_default_harness()?;
                 let mut resolved = resolve_target_harness_for_stage(
+                    attempt.harness_id.as_deref(),
                     stage_harness_override.as_deref(),
+                    Some(run.harness_id.as_str()),
                     project.default_harness_id.as_deref(),
-                    persona,
+                    &global_default,
                     node.as_ref(),
                     &profiles,
                 )?;
+                s.update_stage_attempt_harness(&attempt.id, &resolved.id)?;
                 if resolved.agent_dir_mode == HarnessAgentDirMode::FactoryManaged {
                     let config_root = self.effective_config_dir();
                     let resolved_dir =
@@ -1648,6 +1701,10 @@ impl FactoryEngine {
             target_repo_ids: chosen_repo_ids,
             work_kind: Some(existing_req.work_kind),
             workflow_yaml: Some(effective_workflow_yaml.clone()),
+            harness_id: req_opts
+                .harness_id
+                .clone()
+                .or_else(|| existing_req.preferred_harness_id.clone()),
         };
 
         self.start_requirement_v2_inner(
@@ -1697,55 +1754,103 @@ impl FactoryEngine {
             workflow.stages[0].clone()
         };
 
-        let (project, target_repos, first_persona_opt) = with_store(store, |s| {
-            let project = s
-                .list_projects()?
-                .into_iter()
-                .find(|p| p.id == input.project_id)
-                .ok_or_else(|| EngineError::NotFound {
-                    entity: "project",
-                    id: input.project_id.clone(),
-                })?;
-            let all_repos = s.list_repositories()?;
-            let mut target_repos = Vec::with_capacity(input.target_repo_ids.len());
-            for rid in &input.target_repo_ids {
-                let repo = all_repos
-                    .iter()
-                    .find(|r| r.id == *rid && r.project_id == project.id)
-                    .cloned()
+        let (project, target_repos, first_persona_opt, resolved_run_harness_id) =
+            with_store(store, |s| {
+                let project = s
+                    .list_projects()?
+                    .into_iter()
+                    .find(|p| p.id == input.project_id)
                     .ok_or_else(|| EngineError::NotFound {
-                        entity: "repository",
-                        id: rid.clone(),
+                        entity: "project",
+                        id: input.project_id.clone(),
                     })?;
-                target_repos.push(repo);
-            }
-            if target_repos.is_empty() {
-                return Err(EngineError::Workspace(WorkspaceError::EmptyRepos));
-            }
-            for st in &workflow.stages {
-                if st.kind == StageKind::Harness
-                    && let Some(ref pid) = st.persona
-                {
-                    let _ = resolve_persona_strict(s, pid)?;
+                let all_repos = s.list_repositories()?;
+                let mut target_repos = Vec::with_capacity(input.target_repo_ids.len());
+                for rid in &input.target_repo_ids {
+                    let repo = all_repos
+                        .iter()
+                        .find(|r| r.id == *rid && r.project_id == project.id)
+                        .cloned()
+                        .ok_or_else(|| EngineError::NotFound {
+                            entity: "repository",
+                            id: rid.clone(),
+                        })?;
+                    target_repos.push(repo);
                 }
-                for inner in &st.stages {
-                    if inner.kind == StageKind::Harness
-                        && let Some(ref pid) = inner.persona
+                if target_repos.is_empty() {
+                    return Err(EngineError::Workspace(WorkspaceError::EmptyRepos));
+                }
+                for st in &workflow.stages {
+                    if st.kind == StageKind::Harness
+                        && let Some(ref pid) = st.persona
                     {
                         let _ = resolve_persona_strict(s, pid)?;
                     }
+                    for inner in &st.stages {
+                        if inner.kind == StageKind::Harness
+                            && let Some(ref pid) = inner.persona
+                        {
+                            let _ = resolve_persona_strict(s, pid)?;
+                        }
+                    }
                 }
-            }
-            let first_persona_opt = if first_stage.kind == StageKind::Harness {
-                Some(resolve_persona_strict(
-                    s,
-                    first_stage.persona.as_deref().unwrap_or_default(),
-                )?)
-            } else {
-                None
-            };
-            Ok((project, target_repos, first_persona_opt))
-        })?;
+                let first_persona_opt = if first_stage.kind == StageKind::Harness {
+                    Some(resolve_persona_strict(
+                        s,
+                        first_stage.persona.as_deref().unwrap_or_default(),
+                    )?)
+                } else {
+                    None
+                };
+                let global_default = s.get_global_default_harness()?;
+                let profiles = s.list_harness_profiles()?;
+                let exec_node = s
+                    .list_nodes()?
+                    .into_iter()
+                    .find(|n| &n.id == self.transport.node_id());
+                let run_harness = resolve_target_harness_for_stage(
+                    None,
+                    None,
+                    input.harness_id.as_deref(),
+                    project.default_harness_id.as_deref(),
+                    &global_default,
+                    exec_node.as_ref(),
+                    &profiles,
+                )?;
+                // Preflight-validate EVERY outer and nested stage's explicit harness override BEFORE
+                // materializing worktrees or persisting Runs!
+                for st in &workflow.stages {
+                    if st.kind == StageKind::Harness
+                        && let Some(ref stage_h) = st.harness
+                    {
+                        let _ = resolve_target_harness_for_stage(
+                            None,
+                            Some(stage_h.as_str()),
+                            Some(run_harness.id.as_str()),
+                            project.default_harness_id.as_deref(),
+                            &global_default,
+                            exec_node.as_ref(),
+                            &profiles,
+                        )?;
+                    }
+                    for inner in &st.stages {
+                        if inner.kind == StageKind::Harness
+                            && let Some(ref stage_h) = inner.harness
+                        {
+                            let _ = resolve_target_harness_for_stage(
+                                None,
+                                Some(stage_h.as_str()),
+                                Some(run_harness.id.as_str()),
+                                project.default_harness_id.as_deref(),
+                                &global_default,
+                                exec_node.as_ref(),
+                                &profiles,
+                            )?;
+                        }
+                    }
+                }
+                Ok((project, target_repos, first_persona_opt, run_harness.id))
+            })?;
 
         let topology = load_optional_topology(&project)?;
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -1786,6 +1891,7 @@ impl FactoryEngine {
                 priority: RequirementPriority::Normal,
                 labels: Vec::new(),
                 preferred_workflow_id: None,
+                preferred_harness_id: None,
                 external_metadata_json: None,
                 created_at_ms: now_ms,
             };
@@ -1843,6 +1949,8 @@ impl FactoryEngine {
             requirement_id: req_id.clone(),
             workflow_id: workflow.id.clone(),
             workflow_yaml,
+            harness_id: resolved_run_harness_id.clone(),
+            node_id: self.transport.node_id().clone(),
             status: initial_run_status,
             current_stage: first_stage.id.clone(),
             workspace: workspace.clone(),
@@ -1900,6 +2008,10 @@ impl FactoryEngine {
                     parent_attempt_id: None,
                     transition_reason: Some("initial_v2".into()),
                     node_id: Some(self.transport.node_id().clone()),
+                    harness_id: first_stage
+                        .harness
+                        .clone()
+                        .or(Some(resolved_run_harness_id)),
                     persona_id: Some(p.id.clone()),
                     mux_handle: None,
                     last_event_offset: 0,
@@ -2955,7 +3067,8 @@ impl FactoryEngine {
                 attempt_no: next_no,
                 parent_attempt_id: Some(gated_attempt.id.clone()),
                 transition_reason: Some(format!("restack_conflict:{repo_id}")),
-                node_id: Some(self.transport.node_id().clone()),
+                node_id: Some(run.node_id.clone()),
+                harness_id: None,
                 persona_id: push_stage.persona.clone(),
                 mux_handle: None,
                 last_event_offset: 0,
@@ -3397,6 +3510,7 @@ impl FactoryEngine {
                         )?;
                         (planned, false)
                     } else {
+                        self.assert_run_pinned_to_transport(&run)?;
                         let topology = load_optional_topology(&project)?;
                         let (node_rec, proj_roots, repo_overrides) =
                             self.resolve_executing_node_and_mappings(store, now_ms)?;
@@ -3495,7 +3609,8 @@ impl FactoryEngine {
                                 attempt_no: next_no,
                                 parent_attempt_id: Some(gated_attempt.id.clone()),
                                 transition_reason: Some(format!("human:{chosen_transition}")),
-                                node_id: Some(self.transport.node_id().clone()),
+                                node_id: Some(run.node_id.clone()),
+                                harness_id: None,
                                 persona_id: Some(persona.id.clone()),
                                 mux_handle: None,
                                 last_event_offset: 0,
@@ -4165,25 +4280,33 @@ impl FactoryEngine {
         let pending_waits = with_store(store, |s| Ok(s.list_external_waits(Some(run_id), true)?))?;
         let mut triggered = 0usize;
         for w in pending_waits {
-            let (declared_transitions, poll_interval_ms) = with_store(store, |s| {
-                let run = s.list_runs()?.into_iter().find(|r| r.id == w.run_id);
-                let att = s
-                    .list_stage_attempts(Some(&w.run_id))?
-                    .into_iter()
-                    .find(|a| a.id == w.attempt_id);
-                if let (Some(r), Some(a)) = (run, att)
-                    && let Ok(wf) = parse_and_validate_workflow_v2(&r.workflow_yaml)
-                    && let Ok(st) = find_stage_v2(&wf, &a.stage_id, a.change_id.is_some())
-                {
-                    let interval_ms = st
-                        .sensor
+            let (declared_transitions, poll_interval_ms, run_pinned_node) =
+                with_store(store, |s| {
+                    let run = s.list_runs()?.into_iter().find(|r| r.id == w.run_id);
+                    let run_node = run
                         .as_ref()
-                        .map(|sc| (sc.poll_interval_secs as i64).saturating_mul(1000))
-                        .unwrap_or(90_000);
-                    return Ok((Some(st.transitions.clone()), interval_ms));
-                }
-                Ok((None, 90_000))
-            })?;
+                        .map(|r| r.node_id.clone())
+                        .unwrap_or_else(|| self.transport.node_id().clone());
+                    let att = s
+                        .list_stage_attempts(Some(&w.run_id))?
+                        .into_iter()
+                        .find(|a| a.id == w.attempt_id);
+                    if let (Some(r), Some(a)) = (run, att)
+                        && let Ok(wf) = parse_and_validate_workflow_v2(&r.workflow_yaml)
+                        && let Ok(st) = find_stage_v2(&wf, &a.stage_id, a.change_id.is_some())
+                    {
+                        let interval_ms = st
+                            .sensor
+                            .as_ref()
+                            .map(|sc| (sc.poll_interval_secs as i64).saturating_mul(1000))
+                            .unwrap_or(90_000);
+                        return Ok((Some(st.transitions.clone()), interval_ms, run_node));
+                    }
+                    Ok((None, 90_000, run_node))
+                })?;
+            if &run_pinned_node != self.transport.node_id() {
+                continue;
+            }
 
             // P1 #1: Enforce the pinned stage's `poll_interval_secs` BEFORE invoking the external
             // plugin (recording `now_ms` before the call so unsuccessful polls also back off cleanly!).
@@ -4209,7 +4332,7 @@ impl FactoryEngine {
                     &w.run_id,
                     &w.id,
                     declared_transitions.as_ref(),
-                    self.transport.node_id(),
+                    &run_pinned_node,
                     now_ms,
                 )
                 .await
@@ -4249,11 +4372,14 @@ impl FactoryEngine {
         now_ms: i64,
     ) -> EngineResult<usize> {
         let (workflow_opt, actions) = with_store(store, |s| {
-            let wf = s
-                .list_runs()?
-                .into_iter()
-                .find(|r| r.id == run_id)
-                .and_then(|r| parse_and_validate_workflow_v2(&r.workflow_yaml).ok());
+            let run = s.list_runs()?.into_iter().find(|r| r.id == run_id);
+            if run
+                .as_ref()
+                .is_some_and(|r| &r.node_id != self.transport.node_id())
+            {
+                return Ok((None, Vec::new()));
+            }
+            let wf = run.and_then(|r| parse_and_validate_workflow_v2(&r.workflow_yaml).ok());
             let entries: Vec<TaskMemoryEntry> = s
                 .list_task_memory_entries(run_id, None)?
                 .into_iter()
@@ -4471,6 +4597,12 @@ impl FactoryEngine {
                         && let Ok(plan_stage) = resolve_replan_stage_v2(&workflow)
                     {
                         let maybe_aid = with_store(store, |s| {
+                            let pinned_node = s
+                                .list_runs()?
+                                .into_iter()
+                                .find(|r| r.id == run_id)
+                                .map(|r| r.node_id)
+                                .unwrap_or_else(|| self.transport.node_id().clone());
                             let prior = s.list_stage_attempts(Some(run_id))?;
                             let next_no = prior
                                 .iter()
@@ -4494,7 +4626,8 @@ impl FactoryEngine {
                                 attempt_no: next_no,
                                 parent_attempt_id: None,
                                 transition_reason: Some("sensor:auto_replan_v2".into()),
-                                node_id: Some(self.transport.node_id().clone()),
+                                node_id: Some(pinned_node),
+                                harness_id: None,
                                 persona_id: plan_stage.persona.clone(),
                                 mux_handle: None,
                                 last_event_offset: 0,
@@ -4580,8 +4713,17 @@ impl FactoryEngine {
         let Some(ref plugin) = self.pr_plugin else {
             return Ok(0);
         };
-        // Fail-closed: a closed Run never dispatches outstanding Git/PR restack work.
-        if !with_store(store, |s| Ok(s.is_run_advanceable(run_id)?))? {
+        // Fail-closed: a closed Run or a Run pinned to another Node never dispatches Git/PR restack work here.
+        let run_eligible = with_store(store, |s| {
+            if !s.is_run_advanceable(run_id)? {
+                return Ok(false);
+            }
+            Ok(s.list_runs()?
+                .into_iter()
+                .find(|r| r.id == run_id)
+                .is_some_and(|r| &r.node_id == self.transport.node_id()))
+        })?;
+        if !run_eligible {
             return Ok(0);
         }
         let pending_prs: Vec<(ChangeRepoPr, String, String)> = with_store(store, |s| {
@@ -4979,7 +5121,8 @@ impl FactoryEngine {
                         attempt_no: next_no,
                         parent_attempt_id: Some(parent_attempt.id.clone()),
                         transition_reason: Some(reason.to_string()),
-                        node_id: Some(self.transport.node_id().clone()),
+                        node_id: Some(run.node_id.clone()),
+                        harness_id: None,
                         persona_id: Some(persona.id.clone()),
                         mux_handle: None,
                         last_event_offset: 0,
@@ -5254,6 +5397,7 @@ impl FactoryEngine {
         allow_draft_promotion: bool,
         now_ms: i64,
     ) -> EngineResult<(Plan, Vec<Change>, Vec<StageAttempt>)> {
+        self.assert_run_pinned_to_transport(run)?;
         let Some(loop_stage) = workflow
             .stages
             .iter()
@@ -5576,7 +5720,8 @@ impl FactoryEngine {
                     attempt_no: 1,
                     parent_attempt_id: None,
                     transition_reason: Some("change_loop_start".into()),
-                    node_id: Some(self.transport.node_id().clone()),
+                    node_id: Some(run.node_id.clone()),
+                    harness_id: None,
                     persona_id: Some(first_persona.id.clone()),
                     mux_handle: None,
                     last_event_offset: 0,
@@ -5807,6 +5952,7 @@ impl FactoryEngine {
         workflow: &WorkflowSpecV2,
         now_ms: i64,
     ) -> EngineResult<StageAdvanceOutcome> {
+        self.assert_run_pinned_to_transport(run)?;
         let (plan_to_activate, materialized_changes, fanout_attempts) = self
             .prepare_change_loop_entry(
                 store,
@@ -6086,6 +6232,12 @@ impl FactoryEngine {
             // P0 #3: Route EVERY `all_merged` outer target (e.g. `doc`) consistently!
             if let Ok(outer_stage) = find_stage_v2(workflow, loop_target, false) {
                 let maybe_att_id = with_store(store, |s| {
+                    let pinned_node = s
+                        .list_runs()?
+                        .into_iter()
+                        .find(|r| r.id == run_id)
+                        .map(|r| r.node_id)
+                        .unwrap_or_else(|| self.transport.node_id().clone());
                     let prior = s.list_stage_attempts(Some(run_id))?;
                     if let Some(existing) = prior.iter().find(|a| {
                         a.stage_id == outer_stage.id
@@ -6123,7 +6275,8 @@ impl FactoryEngine {
                                 attempt_no: next_no,
                                 parent_attempt_id: None,
                                 transition_reason: Some("all_changes_merged".into()),
-                                node_id: Some(self.transport.node_id().clone()),
+                                node_id: Some(pinned_node),
+                                harness_id: None,
                                 persona_id: outer_stage.persona.clone(),
                                 mux_handle: None,
                                 last_event_offset: 0,
@@ -6289,7 +6442,8 @@ impl FactoryEngine {
                             attempt_no: next_no,
                             parent_attempt_id: Some(gated_attempt.id.clone()),
                             transition_reason: Some("all_changes_merged".into()),
-                            node_id: Some(self.transport.node_id().clone()),
+                            node_id: Some(run.node_id.clone()),
+                            harness_id: None,
                             persona_id: outer_stage.persona.clone(),
                             mux_handle: None,
                             last_event_offset: 0,
@@ -6480,6 +6634,7 @@ impl FactoryEngine {
             parent_attempt_id: Some(parent_attempt.id.clone()),
             transition_reason: Some("require_human_confirm".into()),
             node_id: None,
+            harness_id: None,
             persona_id: None,
             mux_handle: None,
             last_event_offset: 0,
@@ -6577,6 +6732,7 @@ impl FactoryEngine {
             parent_attempt_id: Some(parent_attempt.id.clone()),
             transition_reason: Some("require_human_confirm".into()),
             node_id: None,
+            harness_id: None,
             persona_id: None,
             mux_handle: None,
             last_event_offset: 0,
@@ -6669,6 +6825,7 @@ impl FactoryEngine {
                 parent_attempt_id: None,
                 transition_reason: Some("require_human_confirm".into()),
                 node_id: None,
+                harness_id: None,
                 persona_id: None,
                 mux_handle: None,
                 last_event_offset: 0,
@@ -7782,18 +7939,23 @@ fn append_change_assignment_to_prompt(base_prompt: &str, change: &Change) -> Str
 /// **Run-to-Node Pinning Invariant (Multi-Node Fleet Ready):**
 /// All stages of a Run stay pinned to one Node (no cross-node worktree or memory sync).
 /// Every stage therefore resolves strictly against `pinned_node.provided_harnesses` and fails
-/// closed if the pinned Node does not provide any eligible harness.
+/// Resolve the target `HarnessProfile` for a stage attempt on its pinned Node.
 ///
-/// Precedence:
-/// 1. Explicit `stage_harness` override (`WorkflowStageSpecV2.harness`) — strict (must exist & be
-///    provided by `pinned_node`, never silently downgraded to another harness!).
-/// 2. Optional `project_harness` (`Project.default_harness_id`) + Persona's ordered preferences
-///    (`default_harness_id`, then `harness_priority`), selecting the first registered profile
-///    advertised by `pinned_node`.
+/// Precedence (Phase A):
+/// 1. Explicit `attempt_harness` override (stamped on `StageAttempt.harness_id`, e.g. from human gate).
+/// 2. Explicit `stage_harness` override (`WorkflowStageSpecV2.harness` in workflow YAML).
+/// 3. Run-level harness (`Run.harness_id`, bound at instantiation).
+/// 4. Optional Project default (`Project.default_harness_id`).
+/// 5. Global Factory Default (`factory_settings.default_harness_id`, defaulting to `pi-plain`).
+///
+/// Strict on the pinned Node: never silently downgrades an explicit target harness to an unrelated
+/// profile when the pinned Node does not provide it.
 pub fn resolve_target_harness_for_stage(
+    attempt_harness: Option<&str>,
     stage_harness: Option<&str>,
+    run_harness: Option<&str>,
     project_harness: Option<&str>,
-    persona: &ResolvedPersona,
+    global_default_harness: &str,
     pinned_node: Option<&Node>,
     profiles: &[HarnessProfile],
 ) -> EngineResult<HarnessProfile> {
@@ -7814,73 +7976,60 @@ pub fn resolve_target_harness_for_stage(
         })
     };
 
-    // 1. Explicit stage-level override is strict on the pinned Node.
-    if let Some(explicit) = stage_harness.map(str::trim).filter(|s| !s.is_empty()) {
-        if !node_allows(explicit) {
-            let node_label = pinned_node.map(|n| n.id.as_str()).unwrap_or("unknown");
-            let provided = pinned_node
-                .map(|n| n.provided_harnesses.clone())
-                .unwrap_or_default();
-            return Err(EngineError::InvalidState(format!(
-                "pinned node `{node_label}` does not provide stage-required harness `{explicit}` (node provides: {provided:?}; all stages in one Run stay on the same Node)"
-            )));
-        }
-        return lookup_profile(explicit).ok_or_else(|| EngineError::NotFound {
-            entity: "harness_profile",
-            id: explicit.to_string(),
-        });
+    let selected = [
+        attempt_harness,
+        stage_harness,
+        run_harness,
+        project_harness,
+        Some(global_default_harness),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|s| !s.is_empty())
+    .unwrap_or(DEFAULT_HARNESS_ID);
+
+    let profile = lookup_profile(selected).ok_or_else(|| EngineError::NotFound {
+        entity: "harness_profile",
+        id: selected.to_string(),
+    })?;
+
+    if profile.kind != HarnessKind::Pi {
+        return Err(EngineError::InvalidState(format!(
+            "harness profile `{}` uses kind `{:?}` which is not yet executable by workflow runs (Pi profiles only; non-Pi profiles remain testable interactively via Test in Rex)",
+            profile.id, profile.kind
+        )));
     }
 
-    // 2. Project default -> Persona default -> Persona priority fallbacks.
-    let mut prefs: Vec<&str> = Vec::new();
-    if let Some(ph) = project_harness.map(str::trim).filter(|s| !s.is_empty()) {
-        prefs.push(ph);
-    }
-    for h in persona.ordered_harness_preferences() {
-        if !prefs.contains(&h) {
-            prefs.push(h);
-        }
-    }
-
-    let mut rejected_by_node = false;
-    for hid in &prefs {
-        if !node_allows(hid) {
-            rejected_by_node = true;
-            continue;
-        }
-        if let Some(found) = lookup_profile(hid) {
-            return Ok(found);
-        }
-    }
-
-    if rejected_by_node {
+    if !node_allows(&profile.id) {
         let node_label = pinned_node.map(|n| n.id.as_str()).unwrap_or("unknown");
         let provided = pinned_node
             .map(|n| n.provided_harnesses.clone())
             .unwrap_or_default();
         return Err(EngineError::InvalidState(format!(
-            "pinned node `{node_label}` does not provide any harness requested for persona `{}` (requested: {prefs:?}; node provides: {provided:?})",
-            persona.id
+            "pinned node `{node_label}` does not provide required harness `{}` (node provides: {provided:?}; all stages in one Run stay on the same Node)",
+            profile.id
         )));
     }
 
-    Err(EngineError::NotFound {
-        entity: "harness_profile",
-        id: prefs
-            .first()
-            .copied()
-            .unwrap_or(DEFAULT_HARNESS_ID)
-            .to_string(),
-    })
+    Ok(profile)
 }
 
-/// Backward-compatible wrapper resolving strictly from Persona preferences + pinned Node.
+/// Resolve the default harness profile strictly from `global_default_harness` + pinned Node.
 pub fn resolve_target_harness_profile(
-    persona: &ResolvedPersona,
+    global_default_harness: &str,
     node: Option<&Node>,
     profiles: &[HarnessProfile],
 ) -> EngineResult<HarnessProfile> {
-    resolve_target_harness_for_stage(None, None, persona, node, profiles)
+    resolve_target_harness_for_stage(
+        None,
+        None,
+        None,
+        None,
+        global_default_harness,
+        node,
+        profiles,
+    )
 }
 
 fn append_operator_comments_to_prompt(base_prompt: String, comments: &[RunComment]) -> String {
@@ -8336,7 +8485,7 @@ mod operator_comment_prompt_tests {
             }],
         )]);
 
-        let mut persona = ResolvedPersona {
+        let persona = ResolvedPersona {
             id: "staff-architect".into(),
             name: "Staff Architect".into(),
             role: "Plan".into(),
@@ -8351,13 +8500,11 @@ mod operator_comment_prompt_tests {
             skills: vec![],
             extensions: vec![],
             mcp_allowlist: McpAllowlist::default(),
-            default_harness_id: "pi-gw".into(),
-            harness_priority: vec!["pi-plain".into()],
         };
 
         let profiles = vec![plain.clone(), gw.clone()];
 
-        // 1. Node advertising both picks default `pi-gw` and uses `pi-gw.persona_models["staff-architect"]`.
+        // 1. Global Factory Default `pi-gw` picks `pi-gw` and uses `pi-gw.persona_models["staff-architect"]`.
         let node_both = Node {
             id: NodeId::local(),
             label: "local".into(),
@@ -8377,7 +8524,7 @@ mod operator_comment_prompt_tests {
                 checked_at_ms: 1,
             },
         };
-        let picked = resolve_target_harness_profile(&persona, Some(&node_both), &profiles).unwrap();
+        let picked = resolve_target_harness_profile("pi-gw", Some(&node_both), &profiles).unwrap();
         assert_eq!(picked.id, "pi-gw");
         assert_eq!(
             picked.effective_models_for_persona(&persona)[0].qualified_id(),
@@ -8392,33 +8539,64 @@ mod operator_comment_prompt_tests {
             "gw-default/vendor/default-gw"
         );
 
-        // 1c. Stage override > Project default > Persona preference!
+        // 1c. Exact precedence: attempt > stage > run > project > global default!
+        let attempt_override = resolve_target_harness_for_stage(
+            Some("pi-gw"),
+            Some("pi-plain"),
+            Some("pi-plain"),
+            Some("pi-plain"),
+            "pi-plain",
+            Some(&node_both),
+            &profiles,
+        )
+        .unwrap();
+        assert_eq!(attempt_override.id, "pi-gw");
+
         let stage_override = resolve_target_harness_for_stage(
+            None,
             Some("pi-plain"),
             Some("pi-gw"),
-            &persona,
+            Some("pi-gw"),
+            "pi-gw",
             Some(&node_both),
             &profiles,
         )
         .unwrap();
         assert_eq!(stage_override.id, "pi-plain");
 
-        // 2. Node advertising ONLY `pi-plain` falls back to `harness_priority` -> `pi-plain`.
+        let run_override = resolve_target_harness_for_stage(
+            None,
+            None,
+            Some("pi-gw"),
+            Some("pi-plain"),
+            "pi-plain",
+            Some(&node_both),
+            &profiles,
+        )
+        .unwrap();
+        assert_eq!(run_override.id, "pi-gw");
+
+        let project_override = resolve_target_harness_for_stage(
+            None,
+            None,
+            None,
+            Some("pi-gw"),
+            "pi-plain",
+            Some(&node_both),
+            &profiles,
+        )
+        .unwrap();
+        assert_eq!(project_override.id, "pi-gw");
+
+        // 2. Node pinned to ONLY `pi-plain` rejects `pi-gw` cleanly (strict Run-to-Node Pinning)!
         let mut node_plain_only = node_both.clone();
         node_plain_only.provided_harnesses = vec!["pi-plain".into()];
-        let fallback =
-            resolve_target_harness_profile(&persona, Some(&node_plain_only), &profiles).unwrap();
-        assert_eq!(fallback.id, "pi-plain");
-        assert_eq!(
-            fallback.effective_models_for_persona(&persona)[0].qualified_id(),
-            "anthropic/claude-sonnet-4-6"
-        );
-
-        // 2b. Stage requiring `pi-gw` on a Node pinned to `pi-plain` fails closed (Run-to-Node Pinning)!
         let pinned_err = resolve_target_harness_for_stage(
+            None,
+            None,
             Some("pi-gw"),
             None,
-            &persona,
+            "pi-plain",
             Some(&node_plain_only),
             &profiles,
         )
@@ -8426,13 +8604,12 @@ mod operator_comment_prompt_tests {
         .to_string();
         assert!(pinned_err.contains("pinned node"));
 
-        // 3. Node advertising only `codex-cli` rejects cleanly with InvalidState.
+        // 3. Node advertising only `codex-cli` rejects `pi-plain` with InvalidState.
         let mut node_codex = node_both;
         node_codex.provided_harnesses = vec!["codex-cli".into()];
-        persona.harness_priority.clear();
-        let err = resolve_target_harness_profile(&persona, Some(&node_codex), &profiles)
+        let err = resolve_target_harness_profile("pi-plain", Some(&node_codex), &profiles)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("does not provide any harness"));
+        assert!(err.contains("does not provide required harness"));
     }
 }

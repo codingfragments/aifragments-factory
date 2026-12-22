@@ -455,6 +455,12 @@
 						<dd class="font-mono text-ctp-subtext1">{run.workflow_id}</dd>
 					</div>
 					<div class="flex gap-1.5">
+						<dt class="text-ctp-overlay1">Harness / Node</dt>
+						<dd class="font-mono text-ctp-lavender">
+							{run.harness_id || 'pi-plain'} <span class="text-ctp-overlay1">on {run.node_id || 'local'}</span>
+						</dd>
+					</div>
+					<div class="flex gap-1.5">
 						<dt class="text-ctp-overlay1">Family</dt>
 						<dd class="font-mono text-ctp-subtext1">{requirement.workflow_family}</dd>
 					</div>
@@ -1282,8 +1288,13 @@
 									</span>
 									<span class="font-mono text-[10px] text-ctp-subtext0">{att.status}</span>
 								</div>
-								<div class="text-[11px] text-ctp-subtext0">
-									{att.stage_kind} · {att.persona_id ?? 'coordinator'}
+								<div class="flex flex-wrap items-center gap-1.5 text-[11px] text-ctp-subtext0">
+									<span>{att.stage_kind} · {att.persona_id ?? 'coordinator'}</span>
+									{#if att.harness_id}
+										<span class="rounded border border-ctp-lavender/40 bg-ctp-lavender/12 px-1.5 py-0.2 font-mono text-[10px] text-ctp-lavender">
+											{att.harness_id}
+										</span>
+									{/if}
 								</div>
 								{#if att.transition_reason}
 									<div class="text-[11px] font-mono text-ctp-yellow">

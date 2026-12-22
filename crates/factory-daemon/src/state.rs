@@ -1569,7 +1569,25 @@ impl AppState {
             let profiles =
                 crate::config_dir::load_config_harnesses(&cfg_dir).map_err(ApiError::Internal)?;
             for profile in profiles {
+                store
+                    .check_harness_kind_change_allowed(&profile)
+                    .map_err(|e| {
+                        ApiError::Internal(format!(
+                            "cannot sync harness `{}` from disk into SQLite: {e}",
+                            profile.id
+                        ))
+                    })?;
                 store.upsert_harness_profile(&profile)?;
+            }
+            if let Ok(manifest) = crate::config_dir::load_manifest(&cfg_dir)
+                && let Some(ref def_hid) = manifest.default_harness_id
+                && !def_hid.trim().is_empty()
+            {
+                store.set_global_default_harness(def_hid).map_err(|err| {
+                    ApiError::Internal(format!(
+                        "invalid `default_harness_id` `{def_hid}` in config.yaml: {err}"
+                    ))
+                })?;
             }
         }
 
@@ -1579,11 +1597,6 @@ impl AppState {
             )
             .map_err(ApiError::Internal)?;
             for persona in disk_personas {
-                store
-                    .validate_persona_harness_references(&persona)
-                    .map_err(|e| {
-                        ApiError::Internal(format!("invalid persona `{}`: {e}", persona.id))
-                    })?;
                 store.upsert_persona(&persona)?;
             }
         } else {
@@ -1648,6 +1661,14 @@ impl AppState {
                 .insert_harness_profile_if_absent(&builtin_pi_plain_profile())
                 .map_err(|e| format!("failed to seed built-in harness profile: {e}"))?;
             for profile in harnesses {
+                store
+                    .check_harness_kind_change_allowed(&profile)
+                    .map_err(|e| {
+                        format!(
+                            "cannot sync harness `{}` from disk into SQLite: {e}",
+                            profile.id
+                        )
+                    })?;
                 store.upsert_harness_profile(&profile).map_err(|e| {
                     format!("failed to sync harness `{}` into SQLite: {e}", profile.id)
                 })?;
@@ -1888,8 +1909,6 @@ pub(crate) fn default_live_personas() -> Vec<ResolvedPersona> {
             skills: vec![],
             extensions: vec!["factory-bridge.ts".into()],
             mcp_allowlist: McpAllowlist::default(),
-            default_harness_id: DEFAULT_HARNESS_ID.into(),
-            harness_priority: vec![],
         }
     };
     vec![

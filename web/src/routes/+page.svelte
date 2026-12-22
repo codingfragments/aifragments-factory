@@ -10,6 +10,7 @@
 		statusBadgeClasses
 	} from '$lib/board';
 	import WorkflowStepsDag from '$lib/components/WorkflowStepsDag.svelte';
+	import { isWorkflowExecutableHarness, resolveQueuedStartHarnessId } from '$lib/harnesses';
 	import type { Requirement, RequirementWorkKind } from '$lib/generated';
 	import {
 		getWorkflowDisplayMeta,
@@ -61,7 +62,24 @@
 	let selectedRepoIds = $state<string[]>([]);
 	let selectedWorkKind = $state<RequirementWorkKind>('story');
 	let newWorkflowOverrideId = $state<string | null>(null);
+	let selectedHarnessOverrideId = $state<string>('');
+	let queuedHarnessOverrideId = $state<string>('');
 	let newReqTitle = $state('');
+
+	const newReqProjectDefaultHarness = $derived(
+		missionStore.snapshot.projects.find((p) => p.id === selectedProjectId)?.default_harness_id ??
+			null
+	);
+	const newReqEffectiveDefaultHarness = $derived(
+		newReqProjectDefaultHarness || missionStore.snapshot.default_harness_id || 'pi-plain'
+	);
+	const queuedProjectDefaultHarness = $derived(
+		missionStore.snapshot.projects.find((p) => p.id === startQueuedReq?.project_id)
+			?.default_harness_id ?? null
+	);
+	const queuedEffectiveDefaultHarness = $derived(
+		queuedProjectDefaultHarness || missionStore.snapshot.default_harness_id || 'pi-plain'
+	);
 	let newReqDescription = $state('');
 	let newReqError = $state<string | null>(null);
 	let startingReq = $state(false);
@@ -130,6 +148,7 @@
 			.map((r) => r.id);
 		queuedRepoIds = req.target_repo_ids.length > 0 ? [...req.target_repo_ids] : projRepos;
 		queuedWorkflowOverrideId = null;
+		queuedHarnessOverrideId = req.preferred_harness_id ?? '';
 		startQueuedError = null;
 	}
 
@@ -170,7 +189,12 @@
 				workflow_id: useDaemonStoredPref ? null : queuedSelection.effectiveId,
 				workflow_yaml: useDaemonStoredPref ? null : JSON.stringify(queuedWorkflowSpec),
 				delivery_override: null,
-				skip_enqueue: false
+				skip_enqueue: false,
+				harness_id: resolveQueuedStartHarnessId(
+					queuedHarnessOverrideId,
+					startQueuedReq.preferred_harness_id,
+					queuedEffectiveDefaultHarness
+				)
 			});
 			startQueuedReq = null;
 			await missionStore.refreshState();
@@ -222,6 +246,7 @@
 				priority: 'normal',
 				labels: [],
 				preferred_workflow_id: selectedWorkflowId,
+				preferred_harness_id: selectedHarnessOverrideId || undefined,
 				external_ref: null,
 				external_metadata_json: null
 			});
@@ -271,6 +296,7 @@
 			.map((r) => r.id);
 		selectedWorkKind = 'story';
 		newWorkflowOverrideId = null;
+		selectedHarnessOverrideId = '';
 		newReqError = null;
 		newReqOpen = true;
 	}
@@ -313,7 +339,8 @@
 				description: newReqDescription,
 				target_repo_ids: selectedRepoIds,
 				work_kind: selectedWorkKind,
-				workflow_yaml: workflowYaml
+				workflow_yaml: workflowYaml,
+				harness_id: selectedHarnessOverrideId || undefined
 			});
 			if (runId) {
 				newReqOpen = false;
@@ -398,9 +425,31 @@
 			<div
 				class="px-4 py-2.5 border-b border-ctp-surface0 bg-ctp-base/70 flex items-center justify-between"
 			>
-				<div class="flex items-center gap-3">
+				<div class="flex flex-wrap items-center gap-3">
 					<h2 class="text-sm font-semibold text-ctp-text">{lane.project.name}</h2>
 					<span class="text-[11px] font-mono text-ctp-overlay1">{lane.project.workflow_id}</span>
+					<label class="inline-flex items-center gap-1.5 text-[11px] text-ctp-subtext0">
+						<span>Harness:</span>
+						<select
+							aria-label={`Default harness for ${lane.project.name}`}
+							disabled={!missionStore.canMutate}
+							value={lane.project.default_harness_id ?? ''}
+							onchange={(ev) => {
+								const val = (ev.currentTarget as HTMLSelectElement).value;
+								void missionStore.updateProjectHarness(lane.project.id, val || null);
+							}}
+							class="rounded border border-ctp-surface1 bg-ctp-base px-2 py-0.5 font-mono text-[11px] text-ctp-text disabled:opacity-50"
+						>
+							<option value="">
+								Inherit ({missionStore.snapshot.default_harness_id || 'pi-plain'})
+							</option>
+							{#each missionStore.snapshot.harness_profiles ?? [] as hp (hp.id)}
+								<option value={hp.id} disabled={!isWorkflowExecutableHarness(hp)}>
+									{hp.id}{isWorkflowExecutableHarness(hp) ? '' : ' (Rex test only)'}
+								</option>
+							{/each}
+						</select>
+					</label>
 				</div>
 				<div class="flex items-center gap-2 text-xs">
 					<span class="text-ctp-subtext0">{lane.totalRuns} runs</span>
@@ -743,6 +792,23 @@
 					{/if}
 				</div>
 
+				<label class="space-y-1 block">
+					<span class="text-ctp-subtext0">Target Harness (pins this Run; defaults to Project / Factory Default)</span>
+					<select
+						bind:value={selectedHarnessOverrideId}
+						class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-xs text-ctp-text"
+					>
+						<option value="">
+							Default ({newReqEffectiveDefaultHarness}{newReqProjectDefaultHarness ? ' — project default' : ' — factory default'})
+						</option>
+						{#each missionStore.snapshot.harness_profiles ?? [] as hp (hp.id)}
+							<option value={hp.id} disabled={!isWorkflowExecutableHarness(hp)}>
+								{hp.name} ({hp.id} · {hp.kind}){isWorkflowExecutableHarness(hp) ? '' : ' — Rex test only'}
+							</option>
+						{/each}
+					</select>
+				</label>
+
 				<div class="space-y-1.5">
 					<span class="text-ctp-subtext0 block">Target Repositories (1..N isolated worktrees)</span>
 					<div class="grid sm:grid-cols-2 gap-1.5">
@@ -1056,6 +1122,23 @@
 						</div>
 					{/if}
 				</div>
+
+				<label class="space-y-1 block">
+					<span class="text-ctp-subtext0">Target Harness (pins this Run; defaults to Project / Factory Default)</span>
+					<select
+						bind:value={queuedHarnessOverrideId}
+						class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-xs text-ctp-text"
+					>
+						<option value="">
+							Default ({queuedEffectiveDefaultHarness}{queuedProjectDefaultHarness ? ' — project default' : ' — factory default'})
+						</option>
+						{#each missionStore.snapshot.harness_profiles ?? [] as hp (hp.id)}
+							<option value={hp.id} disabled={!isWorkflowExecutableHarness(hp)}>
+								{hp.name} ({hp.id} · {hp.kind}){isWorkflowExecutableHarness(hp) ? '' : ' — Rex test only'}
+							</option>
+						{/each}
+					</select>
+				</label>
 
 				<div class="space-y-1.5">
 					<span class="text-ctp-subtext0 block">Target Repositories (1..N isolated worktrees)</span>

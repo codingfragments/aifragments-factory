@@ -356,6 +356,7 @@ async fn execute_mcp_tool(
                     priority: parsed.priority,
                     labels: parsed.labels,
                     preferred_workflow_id: parsed.preferred_workflow,
+                    preferred_harness_id: None,
                     external_ref,
                     external_metadata_json: None,
                 })
@@ -872,6 +873,7 @@ mod tests {
                 &req_id,
                 &PatchRequirementRequest {
                     preferred_workflow_id: Some(None),
+                    preferred_harness_id: None,
                     ..Default::default()
                 },
             )

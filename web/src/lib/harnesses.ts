@@ -177,9 +177,10 @@ export function auditPersonaOnHarness(
 export function auditPersonaModelAlignment(
 	persona: ResolvedPersona,
 	profiles: HarnessProfile[],
-	catalogs: Record<string, HarnessCatalogSnapshot | undefined>
+	catalogs: Record<string, HarnessCatalogSnapshot | undefined>,
+	targetHarnessId = 'pi-plain'
 ): PersonaModelAlignment {
-	const harnessId = persona.default_harness_id || 'pi-plain';
+	const harnessId = targetHarnessId || 'pi-plain';
 	const profile = profiles.find((p) => p.id === harnessId);
 	if (!profile) {
 		return {
@@ -315,6 +316,30 @@ export function harnessTestStatusBadge(
 		case 'stopped':
 			return { label: 'stopped', tone: 'muted' };
 	}
+}
+
+export function isWorkflowExecutableHarness(profile: HarnessProfile): boolean {
+	return profile.kind === 'pi';
+}
+
+/**
+ * Compute the exact `harness_id` payload for `POST /api/requirements/{id}/start`:
+ * - Explicit override selected -> send that override.
+ * - "Default" (`''`) selected while the queued requirement had a stored `preferred_harness_id` ->
+ *   explicitly send `effectiveDefault` so the daemon does NOT silently reuse `preferred_harness_id`!
+ * - "Default" (`''`) selected with no stored preference -> omit (`undefined`) so daemon resolves default.
+ */
+export function resolveQueuedStartHarnessId(
+	selectedOverride: string,
+	storedPreferred: string | null | undefined,
+	effectiveDefault: string
+): string | undefined {
+	const trimmed = selectedOverride.trim();
+	if (trimmed) return trimmed;
+	if (storedPreferred && storedPreferred.trim()) {
+		return effectiveDefault;
+	}
+	return undefined;
 }
 
 /**

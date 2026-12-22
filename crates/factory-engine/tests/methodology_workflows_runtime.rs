@@ -202,8 +202,6 @@ fn seed_builtin_personas(store: &FactoryStore) {
                 skills: vec![],
                 extensions: vec![],
                 mcp_allowlist: McpAllowlist::default(),
-                default_harness_id: DEFAULT_HARNESS_ID.into(),
-                harness_priority: vec![],
             })
             .unwrap();
     }
@@ -365,6 +363,7 @@ async fn superpowers_tdd_delivers_stage_prompt_outputs_and_task_memory_handoffs(
                 target_repo_ids: vec!["repo-api".into()],
                 work_kind: None,
                 workflow_yaml: Some(SUPERPOWERS_TDD_V2_YAML.into()),
+                harness_id: None,
             },
         )
         .await
@@ -492,6 +491,7 @@ async fn gsd_waves_parallel_change_task_memory_isolation_and_budget_cap() {
                 target_repo_ids: vec!["repo-api".into()],
                 work_kind: None,
                 workflow_yaml: Some(GSD_WAVES_V2_YAML.into()),
+                harness_id: None,
             },
         )
         .await
@@ -703,6 +703,7 @@ async fn ralph_oracle_delivers_prompt_and_auto_replans_without_replacement_draft
                 target_repo_ids: vec!["repo-api".into()],
                 work_kind: None,
                 workflow_yaml: Some(RALPH_ORACLE_V2_YAML.into()),
+                harness_id: None,
             },
         )
         .await
@@ -916,6 +917,7 @@ changes:
                 target_repo_ids: vec!["repo-api".into()],
                 work_kind: None,
                 workflow_yaml: Some(custom_yaml),
+                harness_id: None,
             },
         )
         .await
@@ -986,6 +988,7 @@ async fn methodology_workflow_conflict_recovery_through_revision_reverify_and_pu
                 target_repo_ids: vec!["repo-api".into()],
                 work_kind: None,
                 workflow_yaml: Some(GSD_WAVES_V2_YAML.into()),
+                harness_id: None,
             },
         )
         .await
@@ -1105,6 +1108,7 @@ changes:
         status: StageAttemptStatus::Running,
         persona_id: Some("careful-implementer".into()),
         node_id: Some(NodeId::local()),
+        harness_id: None,
         parent_attempt_id: Some(imp0.id.clone()),
         transition_reason: Some("restack_conflict:repo-api".into()),
         verdict: None,
@@ -1352,6 +1356,7 @@ async fn task_memory_validation_replay_idempotency_and_truncation_rejection() {
                 target_repo_ids: vec!["repo-api".into()],
                 work_kind: None,
                 workflow_yaml: Some(GSD_WAVES_V2_YAML.into()),
+                harness_id: None,
             },
         )
         .await
@@ -1527,6 +1532,7 @@ stages:
                 target_repo_ids: vec!["repo-api".into()],
                 work_kind: None,
                 workflow_yaml: Some(flat_yaml.into()),
+                harness_id: None,
             },
         )
         .await
@@ -1654,6 +1660,7 @@ stages:
                 target_repo_ids: vec!["repo-api".into()],
                 work_kind: None,
                 workflow_yaml: Some(same_id_yaml.into()),
+                harness_id: None,
             },
         )
         .await

@@ -34,6 +34,8 @@ pub fn api_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/health", get(get_health))
         .route("/api/state", get(get_state))
+        .route("/api/settings", get(get_settings))
+        .route("/api/settings/default-harness", put(put_default_harness))
         .route("/api/workflows", get(get_workflows))
         .route("/api/personas", post(post_create_persona))
         .route(
@@ -478,10 +480,13 @@ async fn post_launch_stage(
             .list_nodes()?
             .into_iter()
             .find(|n| n.id == *state.transport.node_id());
+        let global_default = store.get_global_default_harness()?;
         let mut resolved = factory_engine::orchestrator::resolve_target_harness_for_stage(
             None,
+            None,
+            None,
             existing_project_harness.as_deref(),
-            &persona,
+            &global_default,
             local_node.as_ref(),
             &profiles,
         )?;
@@ -551,6 +556,7 @@ async fn post_launch_stage(
         priority: RequirementPriority::Normal,
         labels: vec![],
         preferred_workflow_id: None,
+        preferred_harness_id: None,
         external_metadata_json: None,
         created_at_ms: now_ms,
     };
@@ -559,6 +565,8 @@ async fn post_launch_stage(
         requirement_id: req_id,
         workflow_id: "default-sdlc-v1".into(),
         workflow_yaml: DEFAULT_WORKFLOW_YAML.into(),
+        harness_id: resolved_harness_profile.id.clone(),
+        node_id: NodeId::local(),
         status: RunStatus::Queued,
         current_stage: stage_id.clone(),
         workspace: workspace.clone(),
@@ -579,6 +587,7 @@ async fn post_launch_stage(
         parent_attempt_id: None,
         transition_reason: Some("manual_m0_launch".into()),
         node_id: Some(NodeId::local()),
+        harness_id: Some(resolved_harness_profile.id.clone()),
         persona_id: Some(persona.id.clone()),
         mux_handle: None,
         last_event_offset: 0,
@@ -1504,6 +1513,16 @@ async fn post_start_requirement(
         ));
     }
 
+    let req_harness_id = req
+        .harness_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(ref hid) = req_harness_id {
+        validate_safe_id(hid, "harness_id")?;
+    }
+
     let started = state
         .engine
         .start_requirement(
@@ -1515,6 +1534,7 @@ async fn post_start_requirement(
                 target_repo_ids: req.target_repo_ids,
                 work_kind: req.work_kind,
                 workflow_yaml: req.workflow_yaml,
+                harness_id: req_harness_id,
             },
         )
         .await?;
@@ -1714,6 +1734,20 @@ fn build_queued_requirement_from_request(
     if let Some(ref wf_id) = preferred_workflow_id {
         validate_safe_id(wf_id, "preferred_workflow_id")?;
     }
+    let preferred_harness_id = req
+        .preferred_harness_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(ref hid) = preferred_harness_id {
+        validate_safe_id(hid, "preferred_harness_id")?;
+        if hid != DEFAULT_HARNESS_ID && store.get_harness_profile(hid)?.is_none() {
+            return Err(ApiError::BadRequest(format!(
+                "unknown preferred_harness_id `{hid}`"
+            )));
+        }
+    }
 
     let req_uuid = Uuid::new_v4().simple().to_string();
     let req_id = format!("req-{req_uuid}");
@@ -1746,6 +1780,7 @@ fn build_queued_requirement_from_request(
             priority: req.priority,
             labels,
             preferred_workflow_id,
+            preferred_harness_id,
             external_metadata_json,
             created_at_ms: now_ms,
         },
@@ -2062,6 +2097,7 @@ async fn post_sync_tracker_requirements(
                 priority: issue.priority.unwrap_or_default(),
                 labels: issue.labels,
                 preferred_workflow_id,
+                preferred_harness_id: None,
                 external_ref: Some(ExternalRequirementRef {
                     source_plugin: plugin_id.clone(),
                     external_id: issue.external_id,
@@ -2407,6 +2443,12 @@ async fn patch_requirement(
             validate_safe_id(trimmed, "preferred_workflow_id")?;
         }
     }
+    if let Some(Some(ref hid)) = patch.preferred_harness_id {
+        let trimmed = hid.trim();
+        if !trimmed.is_empty() {
+            validate_safe_id(trimmed, "preferred_harness_id")?;
+        }
+    }
 
     let updated = {
         let store = state
@@ -2438,6 +2480,17 @@ async fn patch_requirement(
                 }
             }
             patch.target_repo_ids = Some(resolved);
+        }
+        if let Some(Some(ref hid)) = patch.preferred_harness_id {
+            let trimmed = hid.trim();
+            if !trimmed.is_empty()
+                && trimmed != DEFAULT_HARNESS_ID
+                && store.get_harness_profile(trimmed)?.is_none()
+            {
+                return Err(ApiError::BadRequest(format!(
+                    "unknown preferred_harness_id `{trimmed}`"
+                )));
+            }
         }
         store.patch_queued_requirement(&requirement_id, &patch)?
     };
@@ -3017,6 +3070,7 @@ async fn post_promote_feedback(
             priority: req.priority,
             labels,
             preferred_workflow_id: req.preferred_workflow_id,
+            preferred_harness_id: None,
             external_ref: Some(ExternalRequirementRef {
                 source_plugin: "feedback".into(),
                 external_id: fb.id.clone(),
@@ -3411,7 +3465,6 @@ async fn post_create_persona(
         .store
         .lock()
         .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-    validate_persona_harness_references(&store, &persona)?;
 
     // Check target path collision AND reject same-ID files added on disk after startup BEFORE mutating SQLite!
     if let Some(ref dir) = cfg_dir {
@@ -3504,7 +3557,6 @@ async fn put_update_persona(
         .store
         .lock()
         .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-    validate_persona_harness_references(&store, &persona)?;
 
     if let Some(ref dir) = cfg_dir {
         crate::config_dir::resolve_persona_file_path(dir, &persona.id)
@@ -4035,13 +4087,68 @@ async fn validate_local_git_default_branch(
 
 // ---- Multi-Harness Profiles, Model Catalog & Node Harness Bindings ----
 
-fn validate_persona_harness_references(
-    store: &FactoryStore,
-    persona: &ResolvedPersona,
-) -> ApiResult<()> {
-    store
-        .validate_persona_harness_references(persona)
-        .map_err(|e| ApiError::BadRequest(e.to_string()))
+async fn get_settings(State(state): State<Arc<AppState>>) -> ApiResult<Json<FactorySettings>> {
+    let default_harness_id = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store.get_global_default_harness()?
+    };
+    Ok(Json(FactorySettings { default_harness_id }))
+}
+
+async fn put_default_harness(
+    State(state): State<Arc<AppState>>,
+    payload: Result<Json<UpdateDefaultHarnessRequest>, JsonRejection>,
+) -> ApiResult<Json<UpdateDefaultHarnessResponse>> {
+    let Json(req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+    let clean = req.default_harness_id.trim();
+    validate_safe_id(clean, "default_harness_id")?;
+
+    let _crud_guard = state
+        .harness_crud_lock
+        .lock()
+        .map_err(|_| ApiError::Internal("harness_crud_lock mutex poisoned".into()))?;
+    let cfg_dir = state.active_config_dir();
+
+    // Hold the store mutex across SQLite update + config.yaml write-through + compensation so no
+    // concurrent snapshot or run start can ever observe a transient default from a failing PUT!
+    let updated = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let previous = store.get_global_default_harness()?;
+        let next = store
+            .set_global_default_harness(clean)
+            .map_err(|err| match err {
+                factory_store::StoreError::CorruptRecord(msg) => ApiError::BadRequest(msg),
+                other => other.into(),
+            })?;
+        if let Some(ref dir) = cfg_dir
+            && let Err(err) = crate::config_dir::write_manifest_default_harness(dir, &next)
+        {
+            if let Err(rb_err) = store.set_global_default_harness(&previous) {
+                return Err(ApiError::Internal(format!(
+                    "failed to persist default_harness_id to config.yaml ({err}) AND failed to roll back SQLite to `{previous}` ({rb_err})"
+                )));
+            }
+            return Err(ApiError::Internal(format!(
+                "failed to persist default_harness_id to config.yaml: {err}"
+            )));
+        }
+        next
+    };
+
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "default_harness_updated".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    Ok(Json(UpdateDefaultHarnessResponse {
+        ok: true,
+        default_harness_id: updated,
+    }))
 }
 
 fn harness_config_base_dir(state: &AppState) -> std::path::PathBuf {
@@ -4222,6 +4329,13 @@ async fn post_import_harness(
                 profile.id
             )));
         }
+        store
+            .check_harness_kind_change_allowed(&profile)
+            .map_err(|err| match err {
+                factory_store::StoreError::CorruptRecord(msg) => ApiError::BadRequest(msg),
+                factory_store::StoreError::TransitionConflict(msg) => ApiError::Conflict(msg),
+                other => other.into(),
+            })?;
         store.upsert_harness_profile(&profile)?;
         if let Some(dir) = cfg_dir
             && let Err(err) = crate::config_dir::write_harness_profile_yaml(&dir, &profile)
@@ -4283,6 +4397,13 @@ async fn put_update_harness(
             .lock()
             .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
         let previous = store.get_harness_profile(&harness_id)?;
+        store
+            .check_harness_kind_change_allowed(&profile)
+            .map_err(|err| match err {
+                factory_store::StoreError::CorruptRecord(msg) => ApiError::BadRequest(msg),
+                factory_store::StoreError::TransitionConflict(msg) => ApiError::Conflict(msg),
+                other => other.into(),
+            })?;
         let updated = store.update_harness_profile_if_exists(&profile)?;
         if !updated {
             return Err(ApiError::NotFound(format!(
@@ -4350,16 +4471,21 @@ async fn delete_harness(
                     "built-in harness profile `{harness_id}` cannot be deleted"
                 )));
             }
-            HarnessProfileDeleteOutcome::ReferencedByPersonas { persona_ids } => {
+            HarnessProfileDeleteOutcome::ReferencedByGlobalDefault => {
                 return Err(ApiError::Conflict(format!(
-                    "cannot delete harness profile `{harness_id}`: still referenced by persona(s): {}",
-                    persona_ids.join(", ")
+                    "cannot delete harness profile `{harness_id}`: it is currently the Global Factory Default harness (switch the default first)"
                 )));
             }
             HarnessProfileDeleteOutcome::ReferencedByProjects { project_ids } => {
                 return Err(ApiError::Conflict(format!(
                     "cannot delete harness profile `{harness_id}`: set as default harness on project(s): {}",
                     project_ids.join(", ")
+                )));
+            }
+            HarnessProfileDeleteOutcome::ReferencedByActiveRuns { run_ids } => {
+                return Err(ApiError::Conflict(format!(
+                    "cannot delete harness profile `{harness_id}`: actively used by run(s): {}",
+                    run_ids.join(", ")
                 )));
             }
             HarnessProfileDeleteOutcome::SoleHarnessOnNodes { node_ids } => {

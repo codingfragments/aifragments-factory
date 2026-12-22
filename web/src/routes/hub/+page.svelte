@@ -589,7 +589,7 @@
 			{#each missionStore.snapshot.personas as p (p.id)}
 				{@const builtin = isBuiltinPersonaId(p.id)}
 				{@const deleting = deletingPersonaIds.has(p.id)}
-				{@const targetHid = p.default_harness_id || 'pi-plain'}
+				{@const targetHid = missionStore.snapshot.default_harness_id || 'pi-plain'}
 				{@const targetProfile = (missionStore.snapshot.harness_profiles ?? []).find(
 					(h) => h.id === targetHid
 				)}
@@ -605,9 +605,6 @@
 											built-in
 										</span>
 									{/if}
-									<span class="rounded border border-ctp-lavender/40 bg-ctp-lavender/12 px-1.5 py-0.2 font-mono text-[9px] text-ctp-lavender">
-										{p.default_harness_id || 'pi-plain'}
-									</span>
 								</div>
 								<div class="font-mono text-[11px] text-ctp-overlay1">{p.id}</div>
 							</div>
@@ -639,12 +636,7 @@
 						<div class="space-y-1">
 							<div class="flex items-center justify-between gap-2 text-[11px] text-ctp-subtext0">
 								<span>
-									Models on <span class="font-mono text-ctp-lavender">{targetHid}</span>
-									{#if p.harness_priority.length > 0}
-										<span class="font-mono text-[10px] text-ctp-overlay1">
-											(fallback: {p.harness_priority.join(' -> ')})
-										</span>
-									{/if}
+									Models on Factory Default <span class="font-mono text-ctp-lavender">{targetHid}</span>
 								</span>
 								<button
 									type="button"
@@ -1851,58 +1843,9 @@
 				></textarea>
 			</label>
 
-			<div class="grid sm:grid-cols-2 gap-3">
-				<label class="space-y-1 block">
-					<span class="text-[11px] text-ctp-subtext0">Default Target Harness</span>
-					<select
-						disabled={personaSaving}
-						bind:value={personaDraft.default_harness_id}
-						onchange={() => {
-							personaDraft.harness_priority = (personaDraft.harness_priority ?? []).filter(
-								(h) => h !== personaDraft.default_harness_id
-							);
-						}}
-						class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-ctp-text"
-					>
-						{#each missionStore.snapshot.harness_profiles ?? [] as hp (hp.id)}
-							<option value={hp.id}>{hp.id} — {hp.name}</option>
-						{:else}
-							<option value="pi-plain">pi-plain</option>
-						{/each}
-					</select>
-				</label>
-				<div class="space-y-1">
-					<span class="text-[11px] text-ctp-subtext0">Fallback Harness Priority</span>
-					<div class="flex flex-wrap gap-1.5 pt-1">
-						{#each (missionStore.snapshot.harness_profiles ?? []).filter(
-							(hp) => hp.id !== (personaDraft.default_harness_id || 'pi-plain')
-						) as hp (hp.id)}
-							{@const selected = (personaDraft.harness_priority ?? []).includes(hp.id)}
-							<button
-								type="button"
-								disabled={personaSaving}
-								onclick={() => {
-									const cur = personaDraft.harness_priority ?? [];
-									personaDraft.harness_priority = selected
-										? cur.filter((x) => x !== hp.id)
-										: [...cur, hp.id];
-								}}
-								class="rounded border px-2 py-1 font-mono text-[11px] cursor-pointer {selected
-									? 'border-ctp-lavender bg-ctp-lavender/20 text-ctp-lavender'
-									: 'border-ctp-surface1 bg-ctp-base text-ctp-subtext0'}"
-							>
-								{selected ? '✓ ' : '+ '}{hp.id}
-							</button>
-						{:else}
-							<span class="text-[11px] text-ctp-overlay1">No other harnesses defined yet</span>
-						{/each}
-					</div>
-				</div>
-			</div>
-
 			<div class="rounded-md border border-ctp-surface0 bg-ctp-base px-3 py-2 text-[11px] text-ctp-subtext0">
-				Concrete models are owned and configured per Harness Profile under
-				<strong>Harnesses -&gt; Persona Models</strong> (with the searchable Model Catalog Picker).
+				Personas are harness-agnostic. Set the <strong>Global Factory Default</strong> harness and per-Persona model mappings under
+				<strong>Harnesses -&gt; Persona Models</strong>.
 			</div>
 
 			<div class="grid sm:grid-cols-2 gap-3">

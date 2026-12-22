@@ -25,7 +25,11 @@ import type { StageAttempt } from "./StageAttempt";
 /**
  * Complete read snapshot served by `GET /api/state` and Static Demo Mode.
  */
-export type FactorySnapshot = { demo_mode: boolean, projects: Array<Project>, repositories: Array<Repository>, nodes: Array<Node>, requirements: Array<Requirement>, runs: Array<Run>, plans: Array<Plan>, changes: Array<Change>, change_repo_prs: Array<ChangeRepoPr>, stage_attempts: Array<StageAttempt>, artifacts: Array<ArtifactRecord>, gates: Array<GateRecord>, external_waits: Array<ExternalWait>, telemetry_summaries: Array<RunTelemetrySummary>, personas: Array<ResolvedPersona>, 
+export type FactorySnapshot = { demo_mode: boolean, 
+/**
+ * Global Factory Default Harness Profile ID (used when neither Run nor Project overrides).
+ */
+default_harness_id: string, projects: Array<Project>, repositories: Array<Repository>, nodes: Array<Node>, requirements: Array<Requirement>, runs: Array<Run>, plans: Array<Plan>, changes: Array<Change>, change_repo_prs: Array<ChangeRepoPr>, stage_attempts: Array<StageAttempt>, artifacts: Array<ArtifactRecord>, gates: Array<GateRecord>, external_waits: Array<ExternalWait>, telemetry_summaries: Array<RunTelemetrySummary>, personas: Array<ResolvedPersona>, 
 /**
  * Shared per-Harness-Type capability defaults (`pi`, `codex`, `claude_code`, `custom_pty`).
  */

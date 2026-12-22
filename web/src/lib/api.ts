@@ -12,6 +12,7 @@ import type {
 	CreateRunCommentRequest,
 	DeleteHarnessProfileResponse,
 	DeletePersonaResponse,
+	FactorySettings,
 	FactorySnapshot,
 	FeedbackItem,
 	FocusOutcome,
@@ -58,6 +59,8 @@ import type {
 	SteerMode,
 	SteerStageRequest,
 	StopHarnessTestResponse,
+	UpdateDefaultHarnessRequest,
+	UpdateDefaultHarnessResponse,
 	UpdateFeedbackStatusRequest,
 	UpdateFeedbackStatusResponse,
 	UpdateNodeHarnessesRequest,
@@ -744,6 +747,23 @@ export const factoryApi = {
 				signal
 			}
 		);
+	},
+
+	async getSettings(base = DEFAULT_API_BASE, signal?: AbortSignal): Promise<FactorySettings> {
+		return fetchJson<FactorySettings>(`${base}/api/settings`, { signal });
+	},
+
+	async setDefaultHarness(
+		defaultHarnessId: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<UpdateDefaultHarnessResponse> {
+		const body: UpdateDefaultHarnessRequest = { default_harness_id: defaultHarnessId };
+		return fetchJson<UpdateDefaultHarnessResponse>(`${base}/api/settings/default-harness`, {
+			method: 'PUT',
+			body: JSON.stringify(body),
+			signal
+		});
 	},
 
 	async listHarnessTests(

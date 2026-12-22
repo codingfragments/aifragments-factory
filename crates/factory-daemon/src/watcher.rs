@@ -399,7 +399,7 @@ pub async fn reconcile_external_waits_and_restacks(state: &AppState) -> Result<u
         let _guard = run_lock.lock().await;
         // Feedback fb-6fa47fc4 / fb-5d70e3ee: a closed Run must never resume automated work —
         // re-check under the Run lock so a concurrent abort/archive always wins over recovery.
-        let run_is_closed = {
+        let run_is_closed_or_remote = {
             let store = state
                 .store
                 .lock()
@@ -410,13 +410,14 @@ pub async fn reconcile_external_waits_and_restacks(state: &AppState) -> Result<u
                 .into_iter()
                 .find(|r| r.id == run_id)
                 .is_none_or(|r| {
-                    matches!(
-                        r.status,
-                        RunStatus::Cancelled | RunStatus::Failed | RunStatus::Completed
-                    )
+                    r.node_id != *state.transport.node_id()
+                        || matches!(
+                            r.status,
+                            RunStatus::Cancelled | RunStatus::Failed | RunStatus::Completed
+                        )
                 })
         };
-        if run_is_closed {
+        if run_is_closed_or_remote {
             continue;
         }
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -1536,8 +1537,6 @@ mod tests {
                 skills: vec![],
                 extensions: vec!["factory-bridge.ts".into()],
                 mcp_allowlist: McpAllowlist::default(),
-                default_harness_id: DEFAULT_HARNESS_ID.into(),
-                harness_priority: vec![],
             })
             .unwrap();
         store
@@ -1591,6 +1590,7 @@ mod tests {
                     priority: RequirementPriority::Normal,
                     labels: vec![],
                     preferred_workflow_id: None,
+                    preferred_harness_id: None,
                     external_metadata_json: None,
                     created_at_ms: 1,
                 })
@@ -1601,6 +1601,8 @@ mod tests {
                     requirement_id: req_id.into(),
                     workflow_id: "default-sdlc-v1".into(),
                     workflow_yaml: "id: default-sdlc-v1\nstages: []\n".into(),
+                    harness_id: DEFAULT_HARNESS_ID.into(),
+                    node_id: NodeId::local(),
                     status: RunStatus::Queued,
                     current_stage: "implement".into(),
                     workspace: ws.clone(),
@@ -1623,6 +1625,7 @@ mod tests {
                     parent_attempt_id: None,
                     transition_reason: reason,
                     node_id: Some(NodeId::local()),
+                    harness_id: None,
                     persona_id: Some("careful-implementer".into()),
                     mux_handle: None,
                     last_event_offset: 0,

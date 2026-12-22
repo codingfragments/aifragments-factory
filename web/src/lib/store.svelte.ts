@@ -1291,15 +1291,16 @@ export class FactoryMissionStore {
 				this.showNotice('warn', 'Cannot delete built-in harness', error);
 				return { ok: false, error };
 			}
-			const refs = this.snapshot.personas
-				.filter(
-					(p) =>
-						p.default_harness_id === harnessId ||
-						p.harness_priority.includes(harnessId)
-				)
+			if (this.snapshot.default_harness_id === harnessId) {
+				const error = `harness \`${harnessId}\` is currently the Global Factory Default (switch the default first)`;
+				this.showNotice('warn', 'Cannot delete Global Default harness', error);
+				return { ok: false, error };
+			}
+			const refProjects = this.snapshot.projects
+				.filter((p) => p.default_harness_id === harnessId)
 				.map((p) => p.id);
-			if (refs.length > 0) {
-				const error = `harness \`${harnessId}\` is still referenced by persona(s): ${refs.join(', ')}`;
+			if (refProjects.length > 0) {
+				const error = `harness \`${harnessId}\` is set as default harness on project(s): ${refProjects.join(', ')}`;
 				this.showNotice('warn', 'Harness still in use', error);
 				return { ok: false, error };
 			}
@@ -1538,6 +1539,35 @@ export class FactoryMissionStore {
 			if (gen !== this.modeGeneration) return { ok: false };
 			const error = err instanceof Error ? err.message : String(err);
 			this.showNotice('error', 'Failed to update harness type defaults', error);
+			return { ok: false, error };
+		}
+	}
+
+	async setGlobalDefaultHarness(
+		harnessId: string
+	): Promise<{ ok: boolean; error?: string }> {
+		if (!this.canMutate) {
+			return { ok: false, error: 'Wait for daemon connection before changing default harness.' };
+		}
+		if (this.staticMode) {
+			this.snapshot.default_harness_id = harnessId;
+			this.showNotice('success', `Global Factory Default set to ${harnessId} (Demo)`);
+			return { ok: true };
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			const res = await factoryApi.setDefaultHarness(harnessId, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return { ok: false };
+			this.snapshot.default_harness_id = res.default_harness_id;
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return { ok: false };
+			this.showNotice('success', `Global Factory Default set to ${res.default_harness_id}`);
+			return { ok: true };
+		} catch (err) {
+			if (gen !== this.modeGeneration) return { ok: false };
+			const error = err instanceof Error ? err.message : String(err);
+			this.showNotice('error', 'Failed to update default harness', error);
 			return { ok: false, error };
 		}
 	}

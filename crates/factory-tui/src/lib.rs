@@ -986,6 +986,7 @@ mod tests {
             priority: RequirementPriority::Normal,
             labels: vec![],
             preferred_workflow_id: None,
+            preferred_harness_id: None,
             external_metadata_json: None,
             created_at_ms: 100,
         });
@@ -1003,6 +1004,7 @@ mod tests {
             priority: RequirementPriority::High,
             labels: vec![],
             preferred_workflow_id: None,
+            preferred_harness_id: None,
             external_metadata_json: None,
             created_at_ms: 50,
         });
@@ -1045,6 +1047,7 @@ mod tests {
                 priority: RequirementPriority::Normal,
                 labels: vec![],
                 preferred_workflow_id: None,
+                preferred_harness_id: None,
                 external_metadata_json: None,
                 created_at_ms: 1000 - i,
             });

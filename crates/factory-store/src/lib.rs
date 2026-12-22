@@ -72,8 +72,9 @@ pub enum HarnessProfileDeleteOutcome {
     Deleted,
     NotFound,
     BuiltInProtected,
-    ReferencedByPersonas { persona_ids: Vec<String> },
+    ReferencedByGlobalDefault,
     ReferencedByProjects { project_ids: Vec<String> },
+    ReferencedByActiveRuns { run_ids: Vec<String> },
     SoleHarnessOnNodes { node_ids: Vec<String> },
 }
 
@@ -146,6 +147,11 @@ const MIGRATIONS: &[MigrationSpec] = &[
     MigrationSpec {
         version: 11,
         sql: include_str!("../migrations/0011_harness_profiles.sql"),
+        requires_fk_rebuild: false,
+    },
+    MigrationSpec {
+        version: 12,
+        sql: include_str!("../migrations/0012_global_default_and_run_binding.sql"),
         requires_fk_rebuild: false,
     },
 ];
@@ -871,17 +877,16 @@ impl FactoryStore {
             return Ok(HarnessProfileDeleteOutcome::BuiltInProtected);
         }
 
-        let personas = self.list_personas()?;
-        let referencing: Vec<String> = personas
-            .into_iter()
-            .filter(|p| p.default_harness_id == id || p.harness_priority.iter().any(|h| h == id))
-            .map(|p| p.id)
-            .collect();
-        if !referencing.is_empty() {
+        let global_default: Option<String> = tx
+            .query_row(
+                "SELECT value FROM factory_settings WHERE key = 'default_harness_id'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if global_default.as_deref() == Some(id) {
             tx.commit()?;
-            return Ok(HarnessProfileDeleteOutcome::ReferencedByPersonas {
-                persona_ids: referencing,
-            });
+            return Ok(HarnessProfileDeleteOutcome::ReferencedByGlobalDefault);
         }
 
         let projects = self.list_projects()?;
@@ -894,6 +899,14 @@ impl FactoryStore {
             tx.commit()?;
             return Ok(HarnessProfileDeleteOutcome::ReferencedByProjects {
                 project_ids: ref_projects,
+            });
+        }
+
+        let active_runs = Self::active_run_ids_referencing_harness_on(&tx, id)?;
+        if !active_runs.is_empty() {
+            tx.commit()?;
+            return Ok(HarnessProfileDeleteOutcome::ReferencedByActiveRuns {
+                run_ids: active_runs,
             });
         }
 
@@ -932,28 +945,226 @@ impl FactoryStore {
         Ok(HarnessProfileDeleteOutcome::Deleted)
     }
 
-    /// Shared referential-integrity check verifying every harness profile referenced by `persona`
-    /// either equals `pi-plain` or exists in `harness_profiles`.
-    pub fn validate_persona_harness_references(
-        &self,
-        persona: &ResolvedPersona,
-    ) -> StoreResult<()> {
-        let profiles = self.list_harness_profiles()?;
-        let exists = |id: &str| id == DEFAULT_HARNESS_ID || profiles.iter().any(|p| p.id == id);
-        if !exists(&persona.default_harness_id) {
-            return Err(StoreError::CorruptRecord(format!(
-                "unknown persona.default_harness_id `{}`",
-                persona.default_harness_id
-            )));
-        }
-        for hid in &persona.harness_priority {
-            if !exists(hid) {
-                return Err(StoreError::CorruptRecord(format!(
-                    "unknown harness `{hid}` in persona.harness_priority"
-                )));
+    /// Read the active Global Factory Default Harness Profile ID (defaults to `pi-plain`).
+    pub fn get_global_default_harness(&self) -> StoreResult<String> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM factory_settings WHERE key = 'default_harness_id'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_HARNESS_ID.to_string()))
+    }
+
+    /// Atomically update the Global Factory Default Harness Profile ID after verifying the target
+    /// profile exists (or equals `pi-plain`) and is executable by the workflow engine (`HarnessKind::Pi`).
+    pub fn set_global_default_harness(&self, harness_id: &str) -> StoreResult<String> {
+        let clean = harness_id.trim();
+        validate_safe_domain_id(clean, "default_harness_id").map_err(StoreError::CorruptRecord)?;
+        let tx = self.begin_tx(TransactionBehavior::Immediate)?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT profile_json FROM harness_profiles WHERE id = ?1",
+                params![clean],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(r) => {
+                let profile: HarnessProfile = serde_json::from_str(&r)?;
+                if profile.kind != HarnessKind::Pi {
+                    return Err(StoreError::CorruptRecord(format!(
+                        "harness profile `{clean}` uses kind `{:?}` which is not yet executable by the workflow engine (Pi profiles only; non-Pi profiles remain testable via Test in Rex)",
+                        profile.kind
+                    )));
+                }
+            }
+            None if clean == DEFAULT_HARNESS_ID => {}
+            None => {
+                return Err(StoreError::NotFound {
+                    entity: "harness_profile",
+                    id: clean.to_string(),
+                });
             }
         }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        tx.execute(
+            "INSERT INTO factory_settings (key, value, updated_at_ms)
+             VALUES ('default_harness_id', ?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET
+               value = excluded.value,
+               updated_at_ms = excluded.updated_at_ms",
+            params![clean, now_ms],
+        )?;
+        tx.commit()?;
+        Ok(clean.to_string())
+    }
+
+    /// Reject changing a workflow-protected profile (`pi-plain`, active Global Default, Project
+    /// default, or any profile referenced by a non-terminal Run / StageAttempt) to a non-Pi kind.
+    pub fn check_harness_kind_change_allowed(&self, profile: &HarnessProfile) -> StoreResult<()> {
+        if profile.kind == HarnessKind::Pi {
+            return Ok(());
+        }
+        if profile.id == DEFAULT_HARNESS_ID {
+            return Err(StoreError::CorruptRecord(format!(
+                "built-in harness `{}` must remain kind `pi`",
+                DEFAULT_HARNESS_ID
+            )));
+        }
+        if self.get_global_default_harness()? == profile.id {
+            return Err(StoreError::TransitionConflict(format!(
+                "cannot change harness `{}` to non-Pi kind `{:?}` while it is the Global Factory Default (switch the default first)",
+                profile.id, profile.kind
+            )));
+        }
+        let ref_projects: Vec<String> = self
+            .list_projects()?
+            .into_iter()
+            .filter(|p| p.default_harness_id.as_deref() == Some(profile.id.as_str()))
+            .map(|p| p.id)
+            .collect();
+        if !ref_projects.is_empty() {
+            return Err(StoreError::TransitionConflict(format!(
+                "cannot change harness `{}` to non-Pi kind `{:?}`: set as default on project(s): {}",
+                profile.id,
+                profile.kind,
+                ref_projects.join(", ")
+            )));
+        }
+        let active_runs = Self::active_run_ids_referencing_harness_on(&self.conn, &profile.id)?;
+        if !active_runs.is_empty() {
+            return Err(StoreError::TransitionConflict(format!(
+                "cannot change harness `{}` to non-Pi kind `{:?}`: actively used by run(s): {}",
+                profile.id,
+                profile.kind,
+                active_runs.join(", ")
+            )));
+        }
         Ok(())
+    }
+
+    /// Extract every explicit non-empty outer and nested `stage.harness` override from `workflow_yaml`.
+    fn collect_workflow_yaml_harness_overrides(wf_yaml: &str) -> Vec<String> {
+        let Ok(spec) = serde_yaml::from_str::<WorkflowSpecV2>(wf_yaml) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for st in &spec.stages {
+            if let Some(h) = st
+                .harness
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && !out.iter().any(|x| x == h)
+            {
+                out.push(h.to_string());
+            }
+            for inner in &st.stages {
+                if let Some(h) = inner
+                    .harness
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && !out.iter().any(|x| x == h)
+                {
+                    out.push(h.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    /// Return all non-terminal Run IDs referencing `harness_id` via:
+    /// 1. `runs.harness_id` (Run-level binding),
+    /// 2. any `stage_attempts.harness_id` belonging to the Run, OR
+    /// 3. any explicit outer or nested `stage.harness` override in the Run's pinned `workflow_yaml`
+    ///    (protecting future stages on runs currently parked at an earlier stage such as `enqueue`).
+    fn active_run_ids_referencing_harness_on(
+        conn: &Connection,
+        harness_id: &str,
+    ) -> StoreResult<Vec<String>> {
+        let mut stmt = conn.prepare(
+            "SELECT r.id, r.harness_id, r.workflow_yaml,
+                    EXISTS (
+                      SELECT 1 FROM stage_attempts a
+                      WHERE a.run_id = r.id AND a.harness_id = ?1
+                    ) AS has_attempt_ref
+             FROM runs r
+             WHERE r.status NOT IN ('completed', 'failed', 'cancelled')
+             ORDER BY r.id ASC",
+        )?;
+        let mut rows = stmt.query(params![harness_id])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let run_id: String = row.get(0)?;
+            let run_harness: String = row.get(1)?;
+            let wf_yaml: String = row.get(2)?;
+            let has_attempt_ref: i64 = row.get(3)?;
+            let referenced = run_harness == harness_id
+                || has_attempt_ref != 0
+                || Self::collect_workflow_yaml_harness_overrides(&wf_yaml)
+                    .iter()
+                    .any(|h| h == harness_id);
+            if referenced {
+                out.push(run_id);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Revalidate inside an active write transaction that `run.harness_id`, `attempt.harness_id`,
+    /// AND every explicit outer/nested `stage.harness` override in `run.workflow_yaml` still exist
+    /// and remain workflow-executable (`HarnessKind::Pi`).
+    pub(crate) fn verify_run_workflow_harnesses_exist(
+        &self,
+        run: &Run,
+        attempt: &StageAttempt,
+    ) -> StoreResult<()> {
+        self.verify_workflow_harness_exists(&run.harness_id)?;
+        if let Some(ref att_h) = attempt.harness_id {
+            self.verify_workflow_harness_exists(att_h)?;
+        }
+        for stage_h in Self::collect_workflow_yaml_harness_overrides(&run.workflow_yaml) {
+            self.verify_workflow_harness_exists(&stage_h)?;
+        }
+        Ok(())
+    }
+
+    /// Revalidate inside an active write transaction that `harness_id` still exists and is
+    /// workflow-executable (`HarnessKind::Pi`), preventing concurrent DELETE or non-Pi downgrade
+    /// from leaving dangling Run/Attempt bindings.
+    pub(crate) fn verify_workflow_harness_exists(&self, harness_id: &str) -> StoreResult<()> {
+        let clean = harness_id.trim();
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT profile_json FROM harness_profiles WHERE id = ?1",
+                params![clean],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(r) => {
+                let profile: HarnessProfile = serde_json::from_str(&r)?;
+                if profile.kind != HarnessKind::Pi {
+                    return Err(StoreError::TransitionConflict(format!(
+                        "harness profile `{clean}` uses kind `{:?}` which is not executable by workflow runs",
+                        profile.kind
+                    )));
+                }
+                Ok(())
+            }
+            None if clean == DEFAULT_HARNESS_ID => Ok(()),
+            None => Err(StoreError::TransitionConflict(format!(
+                "harness profile `{clean}` was deleted concurrently before run creation; retry with an existing harness"
+            ))),
+        }
     }
 
     /// Count active or admitted `kind: harness` stage attempts currently occupying execution slots
@@ -1998,9 +2209,10 @@ impl FactoryStore {
             "INSERT INTO requirements (
                 id, project_id, slug, title, description, target_repos_json, workflow_family,
                 status, source_plugin, external_id, external_key, external_url,
-                work_kind, priority, labels_json, preferred_workflow_id, external_metadata_json, created_at_ms
+                work_kind, priority, labels_json, preferred_workflow_id, preferred_harness_id,
+                external_metadata_json, created_at_ms
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
              ON CONFLICT(id) DO UPDATE SET
                project_id = excluded.project_id,
                slug = excluded.slug,
@@ -2017,6 +2229,7 @@ impl FactoryStore {
                priority = excluded.priority,
                labels_json = excluded.labels_json,
                preferred_workflow_id = excluded.preferred_workflow_id,
+               preferred_harness_id = excluded.preferred_harness_id,
                external_metadata_json = excluded.external_metadata_json",
             params![
                 req.id,
@@ -2035,6 +2248,7 @@ impl FactoryStore {
                 priority,
                 labels_json,
                 req.preferred_workflow_id,
+                req.preferred_harness_id,
                 req.external_metadata_json,
                 req.created_at_ms,
             ],
@@ -2054,7 +2268,8 @@ impl FactoryStore {
         let priority_s: String = row.get(13)?;
         let labels_s: String = row.get(14)?;
         let preferred_workflow_id: Option<String> = row.get(15)?;
-        let external_metadata_json: Option<String> = row.get(16)?;
+        let preferred_harness_id: Option<String> = row.get(16)?;
+        let external_metadata_json: Option<String> = row.get(17)?;
         let external_ref = match (source_plugin, external_id) {
             (Some(sp), Some(eid)) => Some(ExternalRequirementRef {
                 source_plugin: sp,
@@ -2078,8 +2293,9 @@ impl FactoryStore {
             priority: decode_enum("requirements.priority", &priority_s)?,
             labels: serde_json::from_str(&labels_s)?,
             preferred_workflow_id,
+            preferred_harness_id,
             external_metadata_json,
-            created_at_ms: row.get(17)?,
+            created_at_ms: row.get(18)?,
         })
     }
 
@@ -2087,7 +2303,8 @@ impl FactoryStore {
         let mut stmt = self.conn.prepare(
             "SELECT id, project_id, slug, title, description, target_repos_json, workflow_family,
                     status, source_plugin, external_id, external_key, external_url,
-                    work_kind, priority, labels_json, preferred_workflow_id, external_metadata_json, created_at_ms
+                    work_kind, priority, labels_json, preferred_workflow_id, preferred_harness_id,
+                    external_metadata_json, created_at_ms
              FROM requirements WHERE id = ?1",
         )?;
         let mut rows = stmt.query(params![id])?;
@@ -2102,7 +2319,8 @@ impl FactoryStore {
         let mut stmt = self.conn.prepare(
             "SELECT id, project_id, slug, title, description, target_repos_json, workflow_family,
                     status, source_plugin, external_id, external_key, external_url,
-                    work_kind, priority, labels_json, preferred_workflow_id, external_metadata_json, created_at_ms
+                    work_kind, priority, labels_json, preferred_workflow_id, preferred_harness_id,
+                    external_metadata_json, created_at_ms
              FROM requirements ORDER BY created_at_ms DESC, id ASC",
         )?;
         let mut rows = stmt.query([])?;
@@ -2216,6 +2434,13 @@ impl FactoryStore {
                     .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned);
             }
+            if let Some(ref pref_h) = patch.preferred_harness_id {
+                req.preferred_harness_id = pref_h
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+            }
             if patch.archive == Some(true) {
                 req.status = RequirementStatus::Archived;
             }
@@ -2259,13 +2484,15 @@ impl FactoryStore {
         let pr_set_json = serde_json::to_string(&run.pr_set)?;
         self.conn.execute(
             "INSERT INTO runs (
-                id, requirement_id, workflow_id, workflow_yaml, status, current_stage,
+                id, requirement_id, workflow_id, workflow_yaml, harness_id, node_id, status, current_stage,
                 workspace_json, workspace_materialized, pr_set_json, created_at_ms, updated_at_ms
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(id) DO UPDATE SET
                workflow_id = excluded.workflow_id,
                workflow_yaml = excluded.workflow_yaml,
+               harness_id = excluded.harness_id,
+               node_id = excluded.node_id,
                status = excluded.status,
                current_stage = excluded.current_stage,
                workspace_json = excluded.workspace_json,
@@ -2277,6 +2504,8 @@ impl FactoryStore {
                 run.requirement_id,
                 run.workflow_id,
                 run.workflow_yaml,
+                run.harness_id,
+                run.node_id.as_str(),
                 status,
                 run.current_stage,
                 workspace_json,
@@ -2286,6 +2515,43 @@ impl FactoryStore {
                 run.updated_at_ms,
             ],
         )?;
+        Ok(())
+    }
+
+    pub fn update_run_harness(
+        &self,
+        run_id: &str,
+        harness_id: &str,
+        updated_at_ms: i64,
+    ) -> StoreResult<()> {
+        let affected = self.conn.execute(
+            "UPDATE runs SET harness_id = ?1, updated_at_ms = ?2 WHERE id = ?3",
+            params![harness_id, updated_at_ms, run_id],
+        )?;
+        if affected == 0 {
+            return Err(StoreError::NotFound {
+                entity: "run",
+                id: run_id.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn update_stage_attempt_harness(
+        &self,
+        attempt_id: &str,
+        harness_id: &str,
+    ) -> StoreResult<()> {
+        let affected = self.conn.execute(
+            "UPDATE stage_attempts SET harness_id = ?1 WHERE id = ?2",
+            params![harness_id, attempt_id],
+        )?;
+        if affected == 0 {
+            return Err(StoreError::NotFound {
+                entity: "stage_attempt",
+                id: attempt_id.to_string(),
+            });
+        }
         Ok(())
     }
 
@@ -2366,29 +2632,32 @@ impl FactoryStore {
 
     pub fn list_runs(&self) -> StoreResult<Vec<Run>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, requirement_id, workflow_id, workflow_yaml, status, current_stage,
+            "SELECT id, requirement_id, workflow_id, workflow_yaml, harness_id, node_id, status, current_stage,
                     workspace_json, workspace_materialized, pr_set_json, created_at_ms, updated_at_ms
              FROM runs ORDER BY updated_at_ms DESC, id ASC",
         )?;
         let mut rows = stmt.query([])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
-            let status_s: String = row.get(4)?;
-            let workspace_s: String = row.get(6)?;
-            let materialized_i: i64 = row.get(7)?;
-            let pr_set_s: String = row.get(8)?;
+            let node_s: String = row.get(5)?;
+            let status_s: String = row.get(6)?;
+            let workspace_s: String = row.get(8)?;
+            let materialized_i: i64 = row.get(9)?;
+            let pr_set_s: String = row.get(10)?;
             out.push(Run {
                 id: row.get(0)?,
                 requirement_id: row.get(1)?,
                 workflow_id: row.get(2)?,
                 workflow_yaml: row.get(3)?,
+                harness_id: row.get(4)?,
+                node_id: NodeId(node_s),
                 status: decode_enum("runs.status", &status_s)?,
-                current_stage: row.get(5)?,
+                current_stage: row.get(7)?,
                 workspace: serde_json::from_str(&workspace_s)?,
                 workspace_materialized: materialized_i != 0,
                 pr_set: serde_json::from_str(&pr_set_s)?,
-                created_at_ms: row.get(9)?,
-                updated_at_ms: row.get(10)?,
+                created_at_ms: row.get(11)?,
+                updated_at_ms: row.get(12)?,
             });
         }
         Ok(out)
@@ -2419,10 +2688,11 @@ impl FactoryStore {
                 "INSERT INTO stage_attempts (
                     id, run_id, change_id, stage_id, stage_kind, board_column, stage_label,
                     attempt_no, parent_attempt_id, transition_reason,
-                    node_id, persona_id, mux_handle_json, last_event_offset, status, verdict,
+                    node_id, harness_id, persona_id, mux_handle_json, last_event_offset, status, verdict,
                     outcome_transition, started_at_ms, ended_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
                  ON CONFLICT(id) DO UPDATE SET
+                   harness_id = COALESCE(excluded.harness_id, stage_attempts.harness_id),
                    mux_handle_json = excluded.mux_handle_json,
                    status = excluded.status,
                    verdict = excluded.verdict,
@@ -2440,6 +2710,7 @@ impl FactoryStore {
                     attempt.parent_attempt_id,
                     attempt.transition_reason,
                     attempt.node_id.as_ref().map(NodeId::as_str),
+                    attempt.harness_id,
                     attempt.persona_id,
                     mux_handle_json,
                     offset,
@@ -3302,9 +3573,10 @@ impl FactoryStore {
             .transpose()?;
 
         self.with_write_tx(|tx| {
+            self.verify_run_workflow_harnesses_exist(run, initial_attempt)?;
             tx.execute(
-                "INSERT INTO requirements (id, project_id, slug, title, description, target_repos_json, status, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO requirements (id, project_id, slug, title, description, target_repos_json, status, preferred_harness_id, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     requirement.id,
                     requirement.project_id,
@@ -3313,17 +3585,20 @@ impl FactoryStore {
                     requirement.description,
                     req_repos,
                     req_status,
+                    requirement.preferred_harness_id,
                     requirement.created_at_ms,
                 ],
             )?;
             tx.execute(
-                "INSERT INTO runs (id, requirement_id, workflow_id, workflow_yaml, status, current_stage, workspace_json, pr_set_json, created_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                "INSERT INTO runs (id, requirement_id, workflow_id, workflow_yaml, harness_id, node_id, status, current_stage, workspace_json, pr_set_json, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     run.id,
                     run.requirement_id,
                     run.workflow_id,
                     run.workflow_yaml,
+                    run.harness_id,
+                    run.node_id.as_str(),
                     run_status,
                     run.current_stage,
                     ws_json,
@@ -3342,9 +3617,9 @@ impl FactoryStore {
                 "INSERT INTO stage_attempts (
                     id, run_id, change_id, stage_id, stage_kind, board_column, stage_label,
                     attempt_no, parent_attempt_id, transition_reason,
-                    node_id, persona_id, mux_handle_json, last_event_offset, status, verdict,
+                    node_id, harness_id, persona_id, mux_handle_json, last_event_offset, status, verdict,
                     outcome_transition, started_at_ms, ended_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
                 params![
                     initial_attempt.id,
                     initial_attempt.run_id,
@@ -3357,6 +3632,7 @@ impl FactoryStore {
                     initial_attempt.parent_attempt_id,
                     initial_attempt.transition_reason,
                     initial_attempt.node_id.as_ref().map(NodeId::as_str),
+                    initial_attempt.harness_id,
                     initial_attempt.persona_id,
                     mux_json,
                     offset,
@@ -3526,9 +3802,9 @@ impl FactoryStore {
                 "INSERT INTO stage_attempts (
                     id, run_id, change_id, stage_id, stage_kind, board_column, stage_label,
                     attempt_no, parent_attempt_id, transition_reason,
-                    node_id, persona_id, mux_handle_json, last_event_offset, status, verdict,
+                    node_id, harness_id, persona_id, mux_handle_json, last_event_offset, status, verdict,
                     outcome_transition, started_at_ms, ended_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, ?13, ?14, NULL, NULL, ?15, NULL)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, ?14, ?15, NULL, NULL, ?16, NULL)",
                 params![
                     next_attempt.id,
                     next_attempt.run_id,
@@ -3541,6 +3817,7 @@ impl FactoryStore {
                     next_attempt.parent_attempt_id,
                     next_attempt.transition_reason,
                     next_attempt.node_id.as_ref().map(NodeId::as_str),
+                    next_attempt.harness_id,
                     next_attempt.persona_id,
                     offset,
                     att_status,
@@ -3848,9 +4125,9 @@ impl FactoryStore {
                     "INSERT INTO stage_attempts (
                         id, run_id, change_id, stage_id, stage_kind, board_column, stage_label,
                         attempt_no, parent_attempt_id, transition_reason,
-                        node_id, persona_id, mux_handle_json, last_event_offset, status, verdict,
+                        node_id, harness_id, persona_id, mux_handle_json, last_event_offset, status, verdict,
                         outcome_transition, started_at_ms, ended_at_ms
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, ?13, ?14, NULL, NULL, ?15, NULL)",
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, ?14, ?15, NULL, NULL, ?16, NULL)",
                     params![
                         att.id,
                         att.run_id,
@@ -3863,6 +4140,7 @@ impl FactoryStore {
                         att.parent_attempt_id,
                         att.transition_reason,
                         att.node_id.as_ref().map(NodeId::as_str),
+                        att.harness_id,
                         att.persona_id,
                         offset,
                         att_status,
@@ -4078,6 +4356,7 @@ impl FactoryStore {
                     wt.repo_id = resolved_repo_id.clone();
                 }
             }
+            self.verify_run_workflow_harnesses_exist(&run_owned, attempt)?;
             self.upsert_requirement(&req_owned)?;
             self.upsert_run(&run_owned)?;
             self.upsert_stage_attempt(attempt)?;
@@ -4089,13 +4368,13 @@ impl FactoryStore {
         let sql = if run_id.is_some() {
             "SELECT id, run_id, change_id, stage_id, stage_kind, board_column, stage_label,
                     attempt_no, parent_attempt_id, transition_reason,
-                    node_id, persona_id, mux_handle_json, last_event_offset, status, verdict,
+                    node_id, harness_id, persona_id, mux_handle_json, last_event_offset, status, verdict,
                     outcome_transition, started_at_ms, ended_at_ms
              FROM stage_attempts WHERE run_id = ?1 ORDER BY started_at_ms ASC, rowid ASC"
         } else {
             "SELECT id, run_id, change_id, stage_id, stage_kind, board_column, stage_label,
                     attempt_no, parent_attempt_id, transition_reason,
-                    node_id, persona_id, mux_handle_json, last_event_offset, status, verdict,
+                    node_id, harness_id, persona_id, mux_handle_json, last_event_offset, status, verdict,
                     outcome_transition, started_at_ms, ended_at_ms
              FROM stage_attempts ORDER BY started_at_ms ASC, rowid ASC"
         };
@@ -4110,10 +4389,11 @@ impl FactoryStore {
             let stage_kind_s: String = row.get(4)?;
             let board_col_s: String = row.get(5)?;
             let node_s: Option<String> = row.get(10)?;
-            let mux_s: Option<String> = row.get(12)?;
-            let offset_i64: i64 = row.get(13)?;
-            let status_s: String = row.get(14)?;
-            let verdict_s: Option<String> = row.get(15)?;
+            let harness_id: Option<String> = row.get(11)?;
+            let mux_s: Option<String> = row.get(13)?;
+            let offset_i64: i64 = row.get(14)?;
+            let status_s: String = row.get(15)?;
+            let verdict_s: Option<String> = row.get(16)?;
             out.push(StageAttempt {
                 id: row.get(0)?,
                 run_id: row.get(1)?,
@@ -4126,16 +4406,17 @@ impl FactoryStore {
                 parent_attempt_id: row.get(8)?,
                 transition_reason: row.get(9)?,
                 node_id: node_s.map(NodeId),
-                persona_id: row.get(11)?,
+                harness_id,
+                persona_id: row.get(12)?,
                 mux_handle: mux_s.map(|s| serde_json::from_str(&s)).transpose()?,
                 last_event_offset: offset_i64.max(0) as u64,
                 status: decode_enum("stage_attempts.status", &status_s)?,
                 verdict: verdict_s
                     .map(|s| decode_enum("stage_attempts.verdict", &s))
                     .transpose()?,
-                outcome_transition: row.get(16)?,
-                started_at_ms: row.get(17)?,
-                ended_at_ms: row.get(18)?,
+                outcome_transition: row.get(17)?,
+                started_at_ms: row.get(18)?,
+                ended_at_ms: row.get(19)?,
             });
         }
         Ok(out)
@@ -5159,6 +5440,7 @@ impl FactoryStore {
         }
         let snapshot = FactorySnapshot {
             demo_mode,
+            default_harness_id: self.get_global_default_harness()?,
             projects: self.list_projects()?,
             repositories: self.list_repositories()?,
             nodes: self.list_nodes()?,
@@ -5490,6 +5772,12 @@ pub fn merge_requirement_for_upsert_with_kind(
         merged.preferred_workflow_id = incoming.preferred_workflow_id.clone();
         changed = true;
     }
+    if incoming.preferred_harness_id.is_some()
+        && merged.preferred_harness_id != incoming.preferred_harness_id
+    {
+        merged.preferred_harness_id = incoming.preferred_harness_id.clone();
+        changed = true;
+    }
     if merged.external_ref != incoming.external_ref {
         merged.external_ref = incoming.external_ref.clone();
         changed = true;
@@ -5590,6 +5878,7 @@ mod tests {
             priority: RequirementPriority::Normal,
             labels: vec![],
             preferred_workflow_id: None,
+            preferred_harness_id: None,
             external_metadata_json: None,
             created_at_ms: 1,
         };
@@ -5599,6 +5888,8 @@ mod tests {
             requirement_id: requirement.id.clone(),
             workflow_id: "feature-sdlc-v2".into(),
             workflow_yaml: "id: wf\nversion: 2\nworkflow_family: test\nstages: []\n".into(),
+            harness_id: DEFAULT_HARNESS_ID.into(),
+            node_id: NodeId::local(),
             status: RunStatus::WaitingForHuman,
             current_stage: "plan_signoff".into(),
             workspace: RequirementWorkspace::new(
@@ -5630,6 +5921,7 @@ mod tests {
             parent_attempt_id: None,
             transition_reason: None,
             node_id: None,
+            harness_id: None,
             persona_id: None,
             mux_handle: None,
             last_event_offset: 0,
@@ -6235,6 +6527,7 @@ mod tests {
             parent_attempt_id: Some("att-atlas-disc-1".into()),
             transition_reason: None,
             node_id: Some(NodeId::local()),
+            harness_id: None,
             persona_id: Some("careful-implementer".into()),
             mux_handle: None,
             last_event_offset: 0,
@@ -6262,6 +6555,7 @@ mod tests {
             parent_attempt_id: None,
             transition_reason: None,
             node_id: Some(NodeId::local()),
+            harness_id: None,
             persona_id: Some("staff-architect".into()),
             mux_handle: None,
             last_event_offset: 0,
@@ -6282,6 +6576,8 @@ mod tests {
             requirement_id: "req-m2-ssh".into(),
             workflow_id: "default-sdlc-v1".into(),
             workflow_yaml: DEFAULT_WORKFLOW_YAML.into(),
+            harness_id: DEFAULT_HARNESS_ID.into(),
+            node_id: NodeId::local(),
             status: RunStatus::Queued,
             current_stage: "discover".into(),
             workspace: RequirementWorkspace {
@@ -6604,6 +6900,7 @@ mod tests {
             parent_attempt_id: Some("att-leg-1".into()),
             transition_reason: Some("gate_approved".into()),
             node_id: Some(NodeId::local()),
+            harness_id: None,
             persona_id: Some("careful-implementer".into()),
             mux_handle: None,
             last_event_offset: 0,
@@ -6629,8 +6926,6 @@ mod tests {
                 skills: vec![],
                 extensions: vec![],
                 mcp_allowlist: McpAllowlist::default(),
-                default_harness_id: DEFAULT_HARNESS_ID.into(),
-                harness_priority: vec![],
             })
             .unwrap();
         reopened
@@ -6727,6 +7022,7 @@ mod tests {
             parent_attempt_id: None,
             transition_reason: None,
             node_id: Some(NodeId::local()),
+            harness_id: None,
             persona_id: Some("careful-implementer".into()),
             mux_handle: None,
             last_event_offset: 0,
@@ -6762,6 +7058,7 @@ mod tests {
             parent_attempt_id: None,
             transition_reason: None,
             node_id: None,
+            harness_id: None,
             persona_id: None,
             mux_handle: None,
             last_event_offset: 0,
@@ -7070,6 +7367,7 @@ mod tests {
             priority: RequirementPriority::Normal,
             labels: vec!["enhancement".into()],
             preferred_workflow_id: Some("bugfix-fast-v2".into()),
+            preferred_harness_id: None,
             external_metadata_json: None,
             created_at_ms: 100,
         };
@@ -7143,6 +7441,7 @@ mod tests {
             priority: RequirementPriority::Normal,
             labels: vec![],
             preferred_workflow_id: None,
+            preferred_harness_id: None,
             external_metadata_json: None,
             created_at_ms: 1,
         };
@@ -7152,6 +7451,8 @@ mod tests {
             requirement_id: requirement.id.clone(),
             workflow_id: "feature-sdlc-v2".into(),
             workflow_yaml: "id: wf\nversion: 2\nworkflow_family: test\nstages: []\n".into(),
+            harness_id: DEFAULT_HARNESS_ID.into(),
+            node_id: NodeId::local(),
             status: RunStatus::Running,
             current_stage: "implement".into(),
             workspace: RequirementWorkspace::new(
@@ -7184,6 +7485,7 @@ mod tests {
                 parent_attempt_id: None,
                 transition_reason: None,
                 node_id: Some(NodeId::local()),
+                harness_id: None,
                 persona_id: Some(
                     store
                         .list_personas()
@@ -7359,5 +7661,93 @@ mod tests {
             .find(|g| g.id == "gate-ask-1")
             .unwrap();
         assert_eq!(ask_resolved.status, GateStatus::Resolved);
+    }
+
+    #[test]
+    fn migration_0012_backfills_project_default_harness_and_attempt_node_id() {
+        let tmp = std::env::temp_dir().join(format!(
+            "factory-store-mig12-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("state.db");
+
+        // Build a real schema-v11 database (migrations 1..=11) populated with a non-default
+        // project harness (`pi-gw`) and a non-local historical attempt (`ssh-worker-1`).
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    applied_at_ms INTEGER NOT NULL
+                );",
+            )
+            .unwrap();
+            for spec in MIGRATIONS.iter().filter(|m| m.version <= 11) {
+                conn.execute_batch(spec.sql).unwrap();
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, 1)",
+                    params![spec.version],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO projects (id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, default_harness_id, created_at_ms)
+                 VALUES ('proj-1', 'proj-1', 'Proj 1', 'feature-sdlc-v2', '/tmp/mem', 0, 0, 0, 'pi-gw', 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO requirements (id, project_id, slug, title, description, target_repos_json, status, created_at_ms)
+                 VALUES ('req-1', 'proj-1', 'req-1', 'Legacy Req', 'desc', '[]', 'active', 1)",
+                [],
+            )
+            .unwrap();
+            let ws_json = serde_json::to_string(
+                &RequirementWorkspace::new(
+                    "/tmp/ws",
+                    vec![RepoWorktree {
+                        repo_id: "r1".into(),
+                        slug: "app".into(),
+                        path: "/tmp/ws/app".into(),
+                        branch: "main".into(),
+                        base_ref: "main".into(),
+                    }],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO runs (id, requirement_id, workflow_id, workflow_yaml, status, current_stage, workspace_json, pr_set_json, created_at_ms, updated_at_ms)
+                 VALUES ('run-legacy', 'req-1', 'feature-sdlc-v2', 'id: feature-sdlc-v2', 'running', 'implement', ?1, '[]', 1, 2)",
+                params![ws_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO nodes (id, label, transport_kind, mux_kind, work_root, health_json)
+                 VALUES ('ssh-worker-1', 'Worker 1', 'ssh', 'rex', '/srv/work', '{}')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO stage_attempts (id, run_id, stage_id, attempt_no, node_id, persona_id, last_event_offset, status, started_at_ms)
+                 VALUES ('att-legacy-1', 'run-legacy', 'implement', 1, 'ssh-worker-1', 'careful-implementer', 0, 'running', 10)",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Open with FactoryStore -> runs migration 12 and backfills harness_id & node_id!
+        let store = FactoryStore::open(&db_path).unwrap();
+        let run = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == "run-legacy")
+            .unwrap();
+        assert_eq!(run.harness_id, "pi-gw");
+        assert_eq!(run.node_id, NodeId("ssh-worker-1".into()));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

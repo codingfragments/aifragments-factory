@@ -514,8 +514,6 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
                 env_passthrough: vec!["SEC_TOKEN".into()],
             }],
         },
-        default_harness_id: DEFAULT_HARNESS_ID.into(),
-        harness_priority: vec![],
     })
     .unwrap();
 
@@ -571,6 +569,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         priority: RequirementPriority::High,
         labels: vec![],
         preferred_workflow_id: None,
+        preferred_harness_id: None,
         external_metadata_json: None,
         created_at_ms: 100,
     })
@@ -580,6 +579,8 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         requirement_id: "req-1".into(),
         workflow_id: "feature-sdlc-v2".into(),
         workflow_yaml: factory_engine::FEATURE_SDLC_V2_YAML.into(),
+        harness_id: DEFAULT_HARNESS_ID.into(),
+        node_id: NodeId::local(),
         status: RunStatus::Completed,
         current_stage: "discover".into(),
         workspace: ws.clone(),
@@ -698,6 +699,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         parent_attempt_id: None,
         transition_reason: None,
         node_id: Some(NodeId::from("devbox-eu-1")),
+        harness_id: None,
         persona_id: Some("sec-auditor".into()),
         mux_handle: None,
         last_event_offset: 0,
@@ -1077,6 +1079,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         priority: RequirementPriority::Normal,
         labels: vec![],
         preferred_workflow_id: None,
+        preferred_harness_id: None,
         external_metadata_json: None,
         created_at_ms: 706,
     })
@@ -1086,6 +1089,8 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         requirement_id: "req-beta-owned".into(),
         workflow_id: "feature-sdlc-v2".into(),
         workflow_yaml: factory_engine::FEATURE_SDLC_V2_YAML.into(),
+        harness_id: DEFAULT_HARNESS_ID.into(),
+        node_id: NodeId::local(),
         status: RunStatus::Completed,
         current_stage: "discover".into(),
         workspace: ws.clone(),
@@ -1123,6 +1128,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         priority: RequirementPriority::Normal,
         labels: vec![],
         preferred_workflow_id: None,
+        preferred_harness_id: None,
         external_metadata_json: None,
         created_at_ms: 707,
     });
@@ -1132,6 +1138,8 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         requirement_id: "req-beta-owned".into(),
         workflow_id: "feature-sdlc-v2".into(),
         workflow_yaml: factory_engine::FEATURE_SDLC_V2_YAML.into(),
+        harness_id: DEFAULT_HARNESS_ID.into(),
+        node_id: NodeId::local(),
         status: RunStatus::Completed,
         current_stage: "discover".into(),
         workspace: ws.clone(),
@@ -1155,6 +1163,8 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         requirement_id: "req-1".into(), // Atlas requirement ID trying to mask Beta's existing `run-beta-owned`!
         workflow_id: "feature-sdlc-v2".into(),
         workflow_yaml: factory_engine::FEATURE_SDLC_V2_YAML.into(),
+        harness_id: DEFAULT_HARNESS_ID.into(),
+        node_id: NodeId::local(),
         status: RunStatus::Completed,
         current_stage: "discover".into(),
         workspace: ws.clone(),
@@ -1202,6 +1212,8 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         requirement_id: "req-does-not-exist".into(),
         workflow_id: "feature-sdlc-v2".into(),
         workflow_yaml: factory_engine::FEATURE_SDLC_V2_YAML.into(),
+        harness_id: DEFAULT_HARNESS_ID.into(),
+        node_id: NodeId::local(),
         status: RunStatus::Completed,
         current_stage: "discover".into(),
         workspace: ws.clone(),
@@ -1261,6 +1273,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         priority: RequirementPriority::Normal,
         labels: vec![],
         preferred_workflow_id: None,
+        preferred_harness_id: None,
         external_metadata_json: None,
         created_at_ms: 711,
     })
@@ -1280,6 +1293,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         priority: RequirementPriority::Normal,
         labels: vec![],
         preferred_workflow_id: None,
+        preferred_harness_id: None,
         external_metadata_json: None,
         created_at_ms: 712,
     });

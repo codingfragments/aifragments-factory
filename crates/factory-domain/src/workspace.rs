@@ -475,6 +475,8 @@ pub struct Requirement {
     #[serde(default)]
     pub preferred_workflow_id: Option<String>,
     #[serde(default)]
+    pub preferred_harness_id: Option<String>,
+    #[serde(default)]
     pub external_metadata_json: Option<String>,
     #[ts(type = "number")]
     pub created_at_ms: i64,

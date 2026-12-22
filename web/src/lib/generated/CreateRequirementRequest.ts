@@ -11,4 +11,4 @@ project_id: string, title: string, description: string,
 /**
  * Optional target repository IDs or slugs; may be left empty while `Queued` and confirmed at Run start.
  */
-target_repo_ids: Array<string>, work_kind?: RequirementWorkKind, priority: RequirementPriority, labels: Array<string>, preferred_workflow_id: string | null, external_ref: ExternalRequirementRef | null, external_metadata_json: string | null, };
+target_repo_ids: Array<string>, work_kind?: RequirementWorkKind, priority: RequirementPriority, labels: Array<string>, preferred_workflow_id: string | null, preferred_harness_id?: string, external_ref: ExternalRequirementRef | null, external_metadata_json: string | null, };
