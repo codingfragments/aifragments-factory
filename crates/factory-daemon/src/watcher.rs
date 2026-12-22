@@ -497,7 +497,31 @@ pub async fn reconcile_queued_v2_harness_attempts(state: &AppState) -> Result<us
                     ts_ms: chrono::Utc::now().timestamp_millis(),
                 });
             }
-            Ok(false) => {}
+            Ok(false) => {
+                // Phase B: If a capacity-deferred queued attempt transitioned into a pending
+                // `HarnessSelection` gate (0 Rex panes spawned), broadcast `GatePending` + `StateUpdated`
+                // so live Web/TUI clients immediately see the new decision!
+                let opened_gate = state.store.lock().ok().and_then(|store| {
+                    store.list_gates(true).ok()?.into_iter().find(|g| {
+                        g.run_id == att.run_id
+                            && g.attempt_id == att.id
+                            && g.gate_type == GateType::HarnessSelection
+                    })
+                });
+                if let Some(gate) = opened_gate {
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    state.broadcast(DaemonSseEvent::GatePending {
+                        run_id: gate.run_id,
+                        attempt_id: gate.attempt_id,
+                        gate_id: gate.id,
+                        gate_type: GateType::HarnessSelection,
+                    });
+                    state.broadcast(DaemonSseEvent::StateUpdated {
+                        reason: "harness_selection_gate_opened".into(),
+                        ts_ms: now_ms,
+                    });
+                }
+            }
             Err(err) => {
                 warn!(
                     "failed launching queued v2 attempt {}/{}: {err}",

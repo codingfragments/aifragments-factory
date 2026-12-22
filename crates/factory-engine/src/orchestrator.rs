@@ -1880,35 +1880,21 @@ impl FactoryEngine {
                     exec_node.as_ref(),
                     &profiles,
                 )?;
-                // Preflight-validate EVERY outer and nested stage's explicit harness override BEFORE
-                // materializing worktrees or persisting Runs!
+                // Preflight-validate EVERY outer and nested stage's explicit harness override for
+                // existence and executable Pi kind BEFORE materializing worktrees or persisting Runs;
+                // node-allowlist incompatibility on a valid Pi stage override defers cleanly to the
+                // Phase B `HarnessSelection` human gate (`NodeUnsupported`) when the stage runs!
                 for st in &workflow.stages {
                     if st.kind == StageKind::Harness
                         && let Some(ref stage_h) = st.harness
                     {
-                        let _ = resolve_target_harness_for_stage(
-                            None,
-                            Some(stage_h.as_str()),
-                            Some(run_harness.id.as_str()),
-                            project.default_harness_id.as_deref(),
-                            &global_default,
-                            exec_node.as_ref(),
-                            &profiles,
-                        )?;
+                        validate_workflow_harness_exists_and_executable(stage_h, &profiles)?;
                     }
                     for inner in &st.stages {
                         if inner.kind == StageKind::Harness
                             && let Some(ref stage_h) = inner.harness
                         {
-                            let _ = resolve_target_harness_for_stage(
-                                None,
-                                Some(stage_h.as_str()),
-                                Some(run_harness.id.as_str()),
-                                project.default_harness_id.as_deref(),
-                                &global_default,
-                                exec_node.as_ref(),
-                                &profiles,
-                            )?;
+                            validate_workflow_harness_exists_and_executable(stage_h, &profiles)?;
                         }
                     }
                 }
@@ -8158,6 +8144,38 @@ pub fn evaluate_stage_harness_compatibility(
         reason,
         compatible_harness_ids,
     })
+}
+
+/// Validate that `harness_id` exists (or equals `pi-plain`) and is workflow-executable
+/// (`HarnessKind::Pi`), without failing on Node allowlist mismatch (which escalates cleanly to
+/// `GateType::HarnessSelection` with `NodeUnsupported` when the stage runs).
+pub fn validate_workflow_harness_exists_and_executable(
+    harness_id: &str,
+    profiles: &[HarnessProfile],
+) -> EngineResult<HarnessProfile> {
+    let clean = harness_id.trim();
+    let profile = profiles
+        .iter()
+        .find(|p| p.id == clean)
+        .cloned()
+        .or_else(|| {
+            if clean == DEFAULT_HARNESS_ID {
+                Some(builtin_pi_plain_profile())
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| EngineError::NotFound {
+            entity: "harness_profile",
+            id: clean.to_string(),
+        })?;
+    if profile.kind != HarnessKind::Pi {
+        return Err(EngineError::InvalidState(format!(
+            "harness profile `{}` uses kind `{:?}` which is not yet executable by workflow runs (Pi profiles only; non-Pi profiles remain testable interactively via Test in Rex)",
+            profile.id, profile.kind
+        )));
+    }
+    Ok(profile)
 }
 
 /// Resolve the target `HarnessProfile` for a stage attempt on its pinned Node.

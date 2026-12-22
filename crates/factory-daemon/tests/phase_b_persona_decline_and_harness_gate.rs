@@ -374,6 +374,29 @@ async fn phase_b_declined_persona_and_missing_models_inject_harness_selection_ga
     assert_eq!(mux.spawn_count(), 1);
     {
         let store = state.store.lock().unwrap();
+        // P0 #1: Resolved HarnessSelection gate MUST NOT enter worker delivery or block DAG advancement!
+        assert!(
+            store.list_undelivered_resolved_gates().unwrap().is_empty(),
+            "HarnessSelection gate must never appear in undelivered worker gates"
+        );
+        assert!(
+            store
+                .list_outstanding_gate_ids(&s1.run_id)
+                .unwrap()
+                .is_empty(),
+            "HarnessSelection gate must never appear in outstanding worker gates"
+        );
+        let res_file = state
+            .work_root
+            .join("stages")
+            .join(&s1.attempt_id)
+            .join("gates")
+            .join(format!("{}.res.json", gate1.id));
+        assert!(
+            !res_file.exists(),
+            "coordinator gate must never write .res.json"
+        );
+
         let run1 = store
             .list_runs()
             .unwrap()
@@ -393,6 +416,77 @@ async fn phase_b_declined_persona_and_missing_models_inject_harness_selection_ga
         assert_eq!(att1.harness_id.as_deref(), Some("pi-alt"));
         assert_eq!(att1.status, StageAttemptStatus::Running);
     }
+
+    // P1 #6: Replay-safe idempotency — identical retry returns 200 with 0 duplicate spawns;
+    // conflicting retry returns 409 Conflict!
+    let r_replay_same = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/gates/{}/resolve", gate1.id))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "response": { "harness_id": "pi-alt", "apply_to_run": false }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_replay_same.status(), StatusCode::OK);
+    assert_eq!(
+        mux.spawn_count(),
+        1,
+        "idempotent replay must not spawn a second Rex pane"
+    );
+
+    let r_replay_conflict = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/gates/{}/resolve", gate1.id))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "response": { "harness_id": "pi-plain", "apply_to_run": true }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_replay_conflict.status(), StatusCode::CONFLICT);
+
+    // P0 #1 (end-to-end): Completing the resumed attempt advances cleanly to `implement`!
+    {
+        let store = state.store.lock().unwrap();
+        let mut att1 = store
+            .list_stage_attempts(Some(&s1.run_id))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == s1.attempt_id)
+            .unwrap();
+        att1.status = StageAttemptStatus::Succeeded;
+        att1.verdict = Some(StageVerdict::Pass);
+        att1.outcome_transition = Some("pass".into());
+        att1.ended_at_ms = Some(1000);
+        store.upsert_stage_attempt(&att1).unwrap();
+    }
+    state
+        .engine
+        .advance_after_stage_completion(&state.store, &s1.run_id, &s1.attempt_id, None, None, None)
+        .await
+        .unwrap();
+    {
+        let store = state.store.lock().unwrap();
+        let attempts1 = store.list_stage_attempts(Some(&s1.run_id)).unwrap();
+        assert!(
+            attempts1.iter().any(|a| a.stage_id == "implement"),
+            "workflow must advance to `implement` after resolved HarnessSelection gate!"
+        );
+    }
+    assert_eq!(mux.spawn_count(), 2);
 
     // 4. Start Run #2 on `pi-gw` and resolve with `apply_to_run: true` -> switches `run.harness_id` to `pi-alt`!
     let r_start2 = app
@@ -444,7 +538,7 @@ async fn phase_b_declined_persona_and_missing_models_inject_harness_selection_ga
         .await
         .unwrap();
     assert_eq!(r_ok2.status(), StatusCode::OK);
-    assert_eq!(mux.spawn_count(), 2);
+    assert_eq!(mux.spawn_count(), 3);
     {
         let store = state.store.lock().unwrap();
         let run2 = store
@@ -489,7 +583,7 @@ async fn phase_b_declined_persona_and_missing_models_inject_harness_selection_ga
     let s3: StartRequirementResponse = json_body(r_start3).await;
     assert_eq!(
         mux.spawn_count(),
-        2,
+        3,
         "unmapped model must spawn 0 Rex panes"
     );
     let gate3 = state
@@ -508,6 +602,145 @@ async fn phase_b_declined_persona_and_missing_models_inject_harness_selection_ga
             ..
         }
     ));
+
+    // 6. P1 #4: NeedsIntervention runs MUST reject HarnessSelection resolution without clearing quarantine!
+    {
+        let store = state.store.lock().unwrap();
+        store
+            .update_run_status(&s3.run_id, RunStatus::NeedsIntervention, None, 3000)
+            .unwrap();
+    }
+    let r_quarantined = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/gates/{}/resolve", gate3.id))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "response": { "harness_id": "pi-alt", "apply_to_run": false }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_quarantined.status(), StatusCode::BAD_REQUEST);
+    {
+        let store = state.store.lock().unwrap();
+        let run3 = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == s3.run_id)
+            .unwrap();
+        assert_eq!(run3.status, RunStatus::NeedsIntervention);
+    }
+
+    // 7. P0 #2 & P1 #5: Parked HarnessSelection consumes ZERO node slots (max_concurrent_stages = 1)
+    //    AND a stage override unavailable on `local` (`NodeUnsupported`) passes preflight and opens a gate!
+    {
+        let store = state.store.lock().unwrap();
+        for (req_id, rid) in [
+            (&s1.requirement_id, &s1.run_id),
+            (&s2.requirement_id, &s2.run_id),
+            (&s3.requirement_id, &s3.run_id),
+        ] {
+            store
+                .close_run_and_archive_requirement_atomic(req_id, Some(rid.as_str()), 4000)
+                .unwrap();
+        }
+        let mut local_node = store
+            .list_nodes()
+            .unwrap()
+            .into_iter()
+            .find(|n| n.id == NodeId::local())
+            .unwrap();
+        local_node.max_concurrent_stages = Some(1);
+        local_node.provided_harnesses = vec!["pi-plain".into()];
+        store.upsert_node(&local_node).unwrap();
+    }
+
+    let mut wf_node_unsupported =
+        factory_engine::parse_and_validate_workflow_v2(factory_engine::BUGFIX_FAST_V2_YAML)
+            .unwrap();
+    wf_node_unsupported.stages[0].harness = Some("pi-alt".into());
+    let r_start4 = app
+        .clone()
+        .oneshot(
+            Request::post("/api/requirements/start")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&StartRequirementRequest {
+                        project_id: project_id.clone(),
+                        title: "Node Unsupported Stage".into(),
+                        description: "Should park with NodeUnsupported and consume 0 slots".into(),
+                        target_repo_ids: vec![repo_id.clone()],
+                        work_kind: Some(RequirementWorkKind::Bug),
+                        workflow_yaml: Some(serde_yaml::to_string(&wf_node_unsupported).unwrap()),
+                        harness_id: Some("pi-plain".into()),
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_start4.status(), StatusCode::OK);
+    let s4: StartRequirementResponse = json_body(r_start4).await;
+    {
+        let store = state.store.lock().unwrap();
+        let g4 = store
+            .list_gates(true)
+            .unwrap()
+            .into_iter()
+            .find(|g| g.run_id == s4.run_id)
+            .unwrap();
+        assert!(matches!(
+            g4.request,
+            GatePayload::HarnessSelection {
+                reason: HarnessSelectionReason::NodeUnsupported,
+                ..
+            }
+        ));
+        assert_eq!(
+            store
+                .count_active_harness_attempts_on_node("local", None)
+                .unwrap(),
+            0,
+            "pre-spawn HarnessSelection wait must occupy 0 node execution slots"
+        );
+    }
+
+    let spawns_before_r5 = mux.spawn_count();
+    let r_start5 = app
+        .clone()
+        .oneshot(
+            Request::post("/api/requirements/start")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&StartRequirementRequest {
+                        project_id: project_id.clone(),
+                        title: "Independent Compatible Run".into(),
+                        description: "Must not be blocked by Run 4's pre-spawn selection gate"
+                            .into(),
+                        target_repo_ids: vec![repo_id.clone()],
+                        work_kind: Some(RequirementWorkKind::Bug),
+                        workflow_yaml: Some(factory_engine::BUGFIX_FAST_V2_YAML.into()),
+                        harness_id: Some("pi-plain".into()),
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_start5.status(), StatusCode::OK);
+    assert_eq!(
+        mux.spawn_count(),
+        spawns_before_r5 + 1,
+        "independent compatible run must spawn immediately despite Run 4 parked at HarnessSelection"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

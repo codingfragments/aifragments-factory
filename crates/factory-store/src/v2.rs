@@ -1373,6 +1373,20 @@ impl FactoryStore {
                     "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
                     params![agg, now_ms, run_id],
                 )?;
+                // Freed a concurrency slot in the change loop: enqueue replenishment so an
+                // independent ready Change can immediately claim the freed slot!
+                let payload = serde_json::json!({ "kind": "schedule_loop" }).to_string();
+                self.upsert_task_memory_entry(&TaskMemoryEntry {
+                    id: format!("tm-sched-{run_id}"),
+                    run_id: run_id.to_string(),
+                    change_id: None,
+                    scope_kind: TaskMemoryScopeKind::Initiative,
+                    mem_key: "control/pending_action/schedule_loop".into(),
+                    revision: 1,
+                    content_sha256: format!("{:064x}", now_ms as u64),
+                    content: payload,
+                    updated_at_ms: now_ms,
+                })?;
             } else {
                 tx.execute(
                     "UPDATE runs SET status = ?1, current_stage = ?2, updated_at_ms = ?3 WHERE id = ?4",
@@ -1412,6 +1426,17 @@ impl FactoryStore {
                     gate.gate_type
                 )));
             }
+            if gate.status == GateStatus::Resolved {
+                if gate.response.as_ref() == Some(response) {
+                    // Replay-safe idempotency: identical response returns success without
+                    // repeating binding mutations or spawning a second Rex pane.
+                    return Ok((gate.run_id, gate.attempt_id));
+                }
+                return Err(StoreError::GateConflict {
+                    gate_id: gate_id.to_string(),
+                    reason: "gate is already resolved with a different response".into(),
+                });
+            }
             if gate.status != GateStatus::Pending {
                 return Err(StoreError::GateConflict {
                     gate_id: gate_id.to_string(),
@@ -1444,12 +1469,83 @@ impl FactoryStore {
                 })?;
             if matches!(
                 run.status,
-                RunStatus::Cancelled | RunStatus::Failed | RunStatus::Completed
+                RunStatus::Cancelled
+                    | RunStatus::Failed
+                    | RunStatus::Completed
+                    | RunStatus::PausedForTakeover
+                    | RunStatus::NeedsIntervention
             ) {
                 return Err(StoreError::TransitionConflict(format!(
-                    "run `{}` is already terminal (`{:?}`)",
+                    "run `{}` is in status `{:?}` and cannot resolve HarnessSelection gate",
                     run.id, run.status
                 )));
+            }
+
+            // Verify target attempt is still a current, unconsumed, pre-spawn WaitingForHuman harness attempt!
+            let (att_consumed, att_row) = {
+                let consumed: Option<i64> = tx
+                    .query_row(
+                        "SELECT consumed_at_ms FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
+                        params![gate.attempt_id, gate.run_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .ok_or_else(|| StoreError::NotFound {
+                        entity: "stage_attempt",
+                        id: gate.attempt_id.clone(),
+                    })?;
+                let row = self
+                    .list_stage_attempts(Some(&gate.run_id))?
+                    .into_iter()
+                    .find(|a| a.id == gate.attempt_id)
+                    .ok_or_else(|| StoreError::NotFound {
+                        entity: "stage_attempt",
+                        id: gate.attempt_id.clone(),
+                    })?;
+                (consumed, row)
+            };
+            if att_consumed.is_some()
+                || att_row.stage_kind != StageKind::Harness
+                || att_row.status != StageAttemptStatus::WaitingForHuman
+                || att_row.mux_handle.is_some()
+            {
+                return Err(StoreError::TransitionConflict(format!(
+                    "attempt `{}` is no longer an eligible pre-spawn WaitingForHuman harness attempt (status={:?}, has_mux={}, consumed={})",
+                    att_row.id,
+                    att_row.status,
+                    att_row.mux_handle.is_some(),
+                    att_consumed.is_some()
+                )));
+            }
+            if let Some(ref cid) = att_row.change_id {
+                let active_plan_id = self.get_active_plan(&gate.run_id)?.map(|p| p.id);
+                let ch = self
+                    .list_changes(Some(&gate.run_id), None)?
+                    .into_iter()
+                    .find(|c| c.id == *cid)
+                    .ok_or_else(|| StoreError::NotFound {
+                        entity: "change",
+                        id: cid.clone(),
+                    })?;
+                if active_plan_id.as_deref() != Some(ch.plan_id.as_str()) {
+                    return Err(StoreError::TransitionConflict(format!(
+                        "change `{cid}` does not belong to the active Plan for run `{}`",
+                        gate.run_id
+                    )));
+                }
+                if matches!(
+                    ch.status,
+                    ChangeStatus::PausedForTakeover
+                        | ChangeStatus::NeedsIntervention
+                        | ChangeStatus::Merged
+                        | ChangeStatus::Superseded
+                        | ChangeStatus::Cancelled
+                ) {
+                    return Err(StoreError::TransitionConflict(format!(
+                        "change `{cid}` is `{:?}` and cannot resolve HarnessSelection gate",
+                        ch.status
+                    )));
+                }
             }
 
             // Revalidate chosen harness inside the write transaction: exists, Pi kind, allowed by

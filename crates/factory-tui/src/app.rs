@@ -1330,7 +1330,37 @@ impl App {
             }
             _ => None,
         };
-        self.modal = Some(ActiveModal::Gate(GateModalState::from_gate(&gate)));
+        let mut modal = GateModalState::from_gate(&gate);
+        if let GateModalKind::HarnessSelection {
+            ref persona_id,
+            ref node_id,
+            ref mut compatible_harness_ids,
+            ..
+        } = modal.kind
+            && !self.snapshot.harness_profiles.is_empty()
+        {
+            let node = self.snapshot.nodes.iter().find(|n| &n.id == node_id);
+            let persona = self.snapshot.personas.iter().find(|p| &p.id == persona_id);
+            let mut live: Vec<String> = self
+                .snapshot
+                .harness_profiles
+                .iter()
+                .filter(|hp| {
+                    hp.kind == HarnessKind::Pi
+                        && node.is_none_or(|n| {
+                            n.provided_harnesses.is_empty()
+                                || n.provided_harnesses.iter().any(|h| h == &hp.id)
+                        })
+                        && hp.supports_persona(persona_id)
+                        && persona.is_none_or(|p| !hp.effective_models_for_persona(p).is_empty())
+                })
+                .map(|hp| hp.id.clone())
+                .collect();
+            live.sort();
+            live.dedup();
+            *compatible_harness_ids = live;
+        }
+        self.modal = Some(ActiveModal::Gate(modal));
         conc_cmd
     }
 
@@ -1556,6 +1586,7 @@ impl App {
                     *apply_to_run = !*apply_to_run;
                     None
                 }
+                KeyCode::Enter => submit(gm, &mut self.submitting),
                 _ => None,
             },
             GateModalKind::StageApproval {

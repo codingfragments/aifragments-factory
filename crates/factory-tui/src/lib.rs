@@ -1180,4 +1180,70 @@ mod tests {
             assert!(acknowledge_blockers);
         }
     }
+
+    #[tokio::test]
+    async fn tui_harness_selection_modal_requires_explicit_selection_and_submits_on_enter() {
+        let client = DemoTuiClient::new().unwrap();
+        let mut snap = client.fetch_state().await.unwrap();
+        let run_id = snap.runs[0].id.clone();
+        let att_id = snap.stage_attempts[0].id.clone();
+        snap.gates.push(GateRecord {
+            id: "gate-hsel-tui".into(),
+            run_id,
+            attempt_id: att_id,
+            gate_type: GateType::HarnessSelection,
+            request: GatePayload::HarnessSelection {
+                stage_id: "discover".into(),
+                stage_label: Some("Discover".into()),
+                persona_id: "staff-explorer".into(),
+                blocked_harness_id: "pi-gw".into(),
+                reason: HarnessSelectionReason::DeclinedPersona,
+                compatible_harness_ids: vec!["pi-plain".into()],
+                node_id: NodeId::local(),
+                allow_apply_to_run: true,
+            },
+            response: None,
+            status: GateStatus::Pending,
+            created_at_ms: 100,
+            resolved_at_ms: None,
+        });
+
+        let mut app = App::new(
+            snap,
+            ThemeKind::Macchiato,
+            false,
+            "http://127.0.0.1:4170".into(),
+        );
+        let gate = app
+            .snapshot
+            .gates
+            .iter()
+            .find(|g| g.id == "gate-hsel-tui")
+            .unwrap()
+            .clone();
+        app.modal = Some(ActiveModal::Gate(crate::app::GateModalState::from_gate(
+            &gate,
+        )));
+
+        // Enter before Space shows validation error and submits nothing.
+        assert!(app.handle_key(key(KeyCode::Enter)).is_none());
+        if let Some(ActiveModal::Gate(ref gm)) = app.modal {
+            assert!(gm.error.is_some());
+        } else {
+            panic!("modal should remain open on validation error");
+        }
+
+        // Space selects `pi-plain`, 'r' toggles apply_to_run=true, Enter emits ResolveGate!
+        assert!(app.handle_key(key(KeyCode::Char(' '))).is_none());
+        assert!(app.handle_key(key(KeyCode::Char('r'))).is_none());
+        let cmd = app.handle_key(key(KeyCode::Enter));
+        match cmd {
+            Some(AppCommand::ResolveGate { gate_id, response }) => {
+                assert_eq!(gate_id, "gate-hsel-tui");
+                assert_eq!(response["harness_id"], "pi-plain");
+                assert_eq!(response["apply_to_run"], true);
+            }
+            other => panic!("expected AppCommand::ResolveGate, got {other:?}"),
+        }
+    }
 }

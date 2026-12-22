@@ -1184,7 +1184,8 @@ impl FactoryStore {
              WHERE node_id = ?1
                AND stage_kind = 'harness'
                AND (
-                 status IN ('running', 'waiting_for_human', 'paused_for_takeover')
+                 status IN ('running', 'paused_for_takeover')
+                 OR (status = 'waiting_for_human' AND mux_handle_json IS NOT NULL)
                  OR (status = 'queued' AND admitted_at_ms IS NOT NULL AND mux_handle_json IS NULL)
                  OR (
                    status = 'needs_intervention'
@@ -1223,7 +1224,8 @@ impl FactoryStore {
                        WHERE a.change_id = c.id
                          AND a.stage_kind = 'harness'
                          AND (
-                           a.status IN ('running', 'waiting_for_human', 'paused_for_takeover')
+                           a.status IN ('running', 'paused_for_takeover')
+                           OR (a.status = 'waiting_for_human' AND a.mux_handle_json IS NOT NULL)
                            OR (a.status = 'queued' AND a.admitted_at_ms IS NOT NULL AND a.mux_handle_json IS NULL)
                            OR (
                              a.status = 'needs_intervention'
@@ -1246,7 +1248,8 @@ impl FactoryStore {
                      WHERE a.change_id = c.id
                        AND a.stage_kind = 'harness'
                        AND (
-                         a.status IN ('running', 'waiting_for_human', 'paused_for_takeover')
+                         a.status IN ('running', 'paused_for_takeover')
+                         OR (a.status = 'waiting_for_human' AND a.mux_handle_json IS NOT NULL)
                          OR (a.status = 'queued' AND a.admitted_at_ms IS NOT NULL AND a.mux_handle_json IS NULL)
                          OR (
                            a.status = 'needs_intervention'
@@ -3138,7 +3141,7 @@ impl FactoryStore {
             let remaining: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM gates
                  WHERE run_id = ?1
-                   AND gate_type NOT IN ('stage_approval', 'human_stage_decision')
+                   AND gate_type IN ('ask', 'brief', 'grill')
                    AND (status = 'pending' OR (status = 'resolved' AND delivered_at_ms IS NULL))",
                 params![run_id],
                 |r| r.get(0),
@@ -3180,7 +3183,7 @@ impl FactoryStore {
             "SELECT id, run_id, attempt_id, gate_type, status, request_json, response_json, created_at_ms, resolved_at_ms
              FROM gates
              WHERE status = 'resolved' AND delivered_at_ms IS NULL
-               AND gate_type NOT IN ('stage_approval', 'human_stage_decision')
+               AND gate_type IN ('ask', 'brief', 'grill')
              ORDER BY resolved_at_ms ASC, id ASC",
         )?;
         let mut rows = stmt.query([])?;
@@ -4232,7 +4235,7 @@ impl FactoryStore {
         let mut stmt = self.conn.prepare(
             "SELECT id FROM gates
              WHERE run_id = ?1
-               AND gate_type NOT IN ('stage_approval', 'human_stage_decision')
+               AND gate_type IN ('ask', 'brief', 'grill')
                AND (status = 'pending' OR (status = 'resolved' AND delivered_at_ms IS NULL))
              ORDER BY created_at_ms ASC, id ASC",
         )?;
@@ -5671,7 +5674,7 @@ pub(crate) fn verify_consumable_parent_attempt(
         "SELECT COUNT(*) FROM gates
          WHERE run_id = ?1
            AND attempt_id = ?2
-           AND gate_type NOT IN ('stage_approval', 'human_stage_decision')
+           AND gate_type IN ('ask', 'brief', 'grill')
            AND (status = 'pending' OR (status = 'resolved' AND delivered_at_ms IS NULL))",
         params![run_id, parent_attempt_id],
         |r| r.get(0),
@@ -5680,7 +5683,7 @@ pub(crate) fn verify_consumable_parent_attempt(
         "SELECT COUNT(*) FROM gates
          WHERE run_id = ?1
            AND attempt_id = ?2
-           AND gate_type IN ('stage_approval', 'human_stage_decision')
+           AND gate_type IN ('stage_approval', 'human_stage_decision', 'harness_selection')
            AND status = 'pending'",
         params![run_id, parent_attempt_id],
         |r| r.get(0),

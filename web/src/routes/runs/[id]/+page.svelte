@@ -1277,9 +1277,11 @@
 							</div>
 						{:else if gate.request.type === 'harness_selection'}
 							{@const hs = gate.request}
+							{@const hasLiveCatalog = (missionStore.snapshot.harness_profiles ?? []).length > 0}
 							{@const liveChoices = liveCompatibleHarnessesForGate(hs.persona_id, hs.node_id)}
-							{@const choices = liveChoices.length > 0 ? liveChoices : hs.compatible_harness_ids}
-							{@const chosenHarness = harnessSelectionChoice[gate.id] ?? choices[0] ?? ''}
+							{@const choices = hasLiveCatalog ? liveChoices : hs.compatible_harness_ids}
+							{@const rawChoice = harnessSelectionChoice[gate.id]}
+							{@const chosenHarness = rawChoice && choices.includes(rawChoice) ? rawChoice : (choices[0] ?? '')}
 							{@const applyToRun = harnessSelectionApplyToRun[gate.id] ?? false}
 							<div class="space-y-3">
 								<div class="space-y-1">
