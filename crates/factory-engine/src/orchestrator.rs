@@ -2499,14 +2499,16 @@ impl FactoryEngine {
                                         now_ms,
                                     )
                                     .await?;
-                                let _ = with_store(store, |s| {
-                                    s.delete_task_memory_entry_by_key(
-                                        &run.id,
-                                        None,
-                                        "control/pending_action/schedule_loop",
-                                    )?;
-                                    Ok(())
-                                });
+                                if !matches!(out.decision, DagDecision::AdvanceStage { .. }) {
+                                    let _ = with_store(store, |s| {
+                                        s.delete_task_memory_entry_by_key(
+                                            &run.id,
+                                            None,
+                                            "control/pending_action/schedule_loop",
+                                        )?;
+                                        Ok(())
+                                    });
+                                }
                                 return Ok(out);
                             }
                         }
