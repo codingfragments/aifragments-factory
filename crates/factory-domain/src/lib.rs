@@ -605,10 +605,8 @@ mod tests {
         HarnessTestStatus::export_all_to(&out_dir).expect("export HarnessTestStatus");
         HarnessTestSession::export_all_to(&out_dir).expect("export HarnessTestSession");
         StartHarnessTestRequest::export_all_to(&out_dir).expect("export StartHarnessTestRequest");
-        StartHarnessTestResponse::export_all_to(&out_dir)
-            .expect("export StartHarnessTestResponse");
-        ListHarnessTestsResponse::export_all_to(&out_dir)
-            .expect("export ListHarnessTestsResponse");
+        StartHarnessTestResponse::export_all_to(&out_dir).expect("export StartHarnessTestResponse");
+        ListHarnessTestsResponse::export_all_to(&out_dir).expect("export ListHarnessTestsResponse");
         StopHarnessTestResponse::export_all_to(&out_dir).expect("export StopHarnessTestResponse");
 
         let mut stems = vec![

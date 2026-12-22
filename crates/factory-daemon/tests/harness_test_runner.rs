@@ -317,7 +317,10 @@ async fn pi_harness_test_full_lifecycle_and_board_isolation() {
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri(format!("/api/harness-tests/{}/focus-rex", started.session.id))
+                .uri(format!(
+                    "/api/harness-tests/{}/focus-rex",
+                    started.session.id
+                ))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -357,7 +360,10 @@ async fn pi_harness_test_full_lifecycle_and_board_isolation() {
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri(format!("/api/harness-tests/{}/focus-rex", started.session.id))
+                .uri(format!(
+                    "/api/harness-tests/{}/focus-rex",
+                    started.session.id
+                ))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -439,7 +445,11 @@ async fn pty_fallback_harness_test_preserves_custom_cwd_and_sends_optional_promp
         assert_eq!(guard.spawned.len(), 1);
         assert_eq!(guard.spawned[0].1.command, vec!["codex".to_string()]);
         assert_eq!(guard.sent_inputs.len(), 1);
-        assert!(guard.sent_inputs[0].1.contains("Say hello and print your model."));
+        assert!(
+            guard.sent_inputs[0]
+                .1
+                .contains("Say hello and print your model.")
+        );
         assert!(guard.sent_inputs[0].2);
     }
 
@@ -457,7 +467,10 @@ async fn pty_fallback_harness_test_preserves_custom_cwd_and_sends_optional_promp
         .unwrap();
     assert_eq!(stop_resp.status(), StatusCode::OK);
     assert!(sentinel_file.exists());
-    assert_eq!(std::fs::read_to_string(&sentinel_file).unwrap(), "keep me intact");
+    assert_eq!(
+        std::fs::read_to_string(&sentinel_file).unwrap(),
+        "keep me intact"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -547,7 +560,7 @@ async fn harness_test_validation_guards_and_token_auth() {
             .unwrap();
     }
 
-    let auth_store = AuthStore::open(&tmp.join("auth.db")).unwrap();
+    let auth_store = AuthStore::open(tmp.join("auth.db")).unwrap();
     let issued = auth_store
         .create_token("ci", &[TokenScope::Read, TokenScope::IntakeWrite], 1)
         .unwrap();
@@ -606,7 +619,11 @@ async fn harness_test_validation_guards_and_token_auth() {
     assert_eq!(r2.status(), StatusCode::BAD_REQUEST);
 
     // Relative / traversal / non-existent cwd -> 400
-    for bad_cwd in ["relative/path", "/tmp/../etc", "/nonexistent/factory-xyz-dir"] {
+    for bad_cwd in [
+        "relative/path",
+        "/tmp/../etc",
+        "/nonexistent/factory-xyz-dir",
+    ] {
         let r_cwd = app
             .clone()
             .oneshot(
@@ -640,7 +657,10 @@ async fn harness_test_validation_guards_and_token_auth() {
                 .method("POST")
                 .uri("/api/harness-tests")
                 .header("content-type", "application/json")
-                .header("authorization", format!("Bearer {}", issued.plaintext_token))
+                .header(
+                    "authorization",
+                    format!("Bearer {}", issued.plaintext_token),
+                )
                 .body(Body::from(req_body))
                 .unwrap(),
         )

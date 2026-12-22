@@ -74,10 +74,7 @@ pub fn api_router(state: Arc<AppState>) -> Router {
             "/api/harness-tests/{id}/focus-rex",
             post(post_focus_harness_test_rex),
         )
-        .route(
-            "/api/harness-tests/{id}/stop",
-            post(post_stop_harness_test),
-        )
+        .route("/api/harness-tests/{id}/stop", post(post_stop_harness_test))
         .route("/api/events", get(get_events_sse))
         .route("/api/runs/{run_id}/events", get(get_run_events))
         .route(
@@ -5110,15 +5107,17 @@ async fn post_start_harness_test(
     let effective_caps =
         resolve_effective_harness_capabilities(Some(&type_cfg), &profile, &eff_persona);
 
+    struct SpawnedHarnessTest {
+        tier: HarnessTier,
+        mcp_enabled: bool,
+        mcp_servers: Vec<String>,
+        extensions: Vec<String>,
+        skills: Vec<String>,
+        mux_handle: MuxHandle,
+    }
+
     // Prepare environment & build spawn spec for either Tier-1 Pi or Tier-2 PTY fallback.
-    let spawn_result: ApiResult<(
-        HarnessTier,
-        bool,
-        Vec<String>,
-        Vec<String>,
-        Vec<String>,
-        MuxHandle,
-    )> = async {
+    let spawn_result: ApiResult<SpawnedHarnessTest> = async {
         let (tier, prepared, spawn_spec, pty_adapter) = if profile.kind == HarnessKind::Pi {
             let prepared = state
                 .harness
@@ -5185,18 +5184,25 @@ async fn post_start_harness_test(
             (Vec::new(), Vec::new(), Vec::new())
         };
 
-        Ok((
+        Ok(SpawnedHarnessTest {
             tier,
-            prepared.mcp_enabled,
+            mcp_enabled: prepared.mcp_enabled,
             mcp_servers,
             extensions,
             skills,
             mux_handle,
-        ))
+        })
     }
     .await;
 
-    let (tier, mcp_enabled, mcp_servers, extensions, skills, mux_handle) = match spawn_result {
+    let SpawnedHarnessTest {
+        tier,
+        mcp_enabled,
+        mcp_servers,
+        extensions,
+        skills,
+        mux_handle,
+    } = match spawn_result {
         Ok(val) => val,
         Err(err) => {
             let _ = tokio::fs::remove_dir_all(&test_root).await;
@@ -5295,11 +5301,7 @@ async fn post_stop_harness_test(
         if let Err(err) = state.mux.kill_block(&session.mux_handle).await {
             tracing::debug!("harness test `{test_id}` kill_block ignored error: {err}");
         }
-        if let Err(err) = state
-            .mux
-            .kill_session(&session.mux_handle.session_id)
-            .await
-        {
+        if let Err(err) = state.mux.kill_session(&session.mux_handle.session_id).await {
             tracing::debug!("harness test `{test_id}` kill_session ignored error: {err}");
         }
     }
