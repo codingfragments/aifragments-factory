@@ -4,6 +4,15 @@ import type { ModelSpec } from "./ModelSpec";
 
 export type ResolvedPersona = { id: string, name: string, role: string, system_instructions: string, 
 /**
- * Ordered model chain: index 0 is the primary model; subsequent entries are failovers.
+ * Ordered model chain (legacy fallback when a Harness Profile defines neither
+ * `persona_models[id]` nor `default_models`). Optional in harness-centric Persona configs.
  */
-models: Array<ModelSpec>, max_transient_errors_before_failover: number, stage_budget_cap_usd: number | null, skills: Array<string>, extensions: Array<string>, mcp_allowlist: McpAllowlist, };
+models: Array<ModelSpec>, max_transient_errors_before_failover: number, stage_budget_cap_usd: number | null, skills: Array<string>, extensions: Array<string>, mcp_allowlist: McpAllowlist, 
+/**
+ * Preferred target harness profile ID (e.g. `pi-plain`, `pi-dd`, `codex`).
+ */
+default_harness_id: string, 
+/**
+ * Ordered fallback harness profile IDs used when a Node does not provide `default_harness_id`.
+ */
+harness_priority: Array<string>, };

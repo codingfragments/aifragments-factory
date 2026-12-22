@@ -4,7 +4,12 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use factory_domain::{ResolvedPersona, WorkflowSpecV2};
+#[cfg(test)]
+use factory_domain::DEFAULT_HARNESS_ID;
+use factory_domain::{
+    HarnessProfile, HarnessTypeConfig, ResolvedPersona, WorkflowSpecV2,
+    validate_and_normalize_harness_profile, validate_and_normalize_harness_type_config,
+};
 use factory_engine::{BUILTIN_WORKFLOW_YAMLS, load_workflows_from_dir, load_workflows_with_paths};
 use factory_store::FactoryStore;
 use serde::{Deserialize, Serialize};
@@ -18,6 +23,8 @@ pub const CONFIG_MANIFEST_FILE: &str = "config.yaml";
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 pub const WORKFLOWS_SUBDIR: &str = "workflows";
 pub const PERSONAS_SUBDIR: &str = "personas";
+pub const HARNESSES_SUBDIR: &str = "harnesses";
+pub const HARNESS_TYPES_SUBDIR: &str = "harness-types";
 pub const DEFAULT_DB_FILENAME: &str = "state.db";
 pub const DEFAULT_WORK_SUBDIR: &str = "work";
 
@@ -282,6 +289,296 @@ pub fn workflows_dir(config_dir: &Path) -> PathBuf {
 
 pub fn personas_dir(config_dir: &Path) -> PathBuf {
     config_dir.join(PERSONAS_SUBDIR)
+}
+
+pub fn harnesses_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join(HARNESSES_SUBDIR)
+}
+
+pub fn harness_types_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join(HARNESS_TYPES_SUBDIR)
+}
+
+/// Load and validate all `*.yaml`/`*.yml` HarnessTypeConfig files inside `<config_dir>/harness-types/`.
+pub fn load_config_harness_types(config_dir: &Path) -> Result<Vec<HarnessTypeConfig>, String> {
+    let dir = harness_types_dir(config_dir);
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let entries =
+        fs::read_dir(&dir).map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("failed to read entry in {}: {e}", dir.display()))?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_yaml = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"));
+        if is_yaml {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+
+    let mut out = Vec::with_capacity(paths.len());
+    let mut seen = BTreeSet::new();
+    for path in paths {
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let parsed: HarnessTypeConfig = serde_yaml::from_str(&raw)
+            .map_err(|e| format!("invalid harness-type YAML {}: {e}", path.display()))?;
+        let normalized = validate_and_normalize_harness_type_config(parsed)
+            .map_err(|e| format!("invalid harness-type config in {}: {e}", path.display()))?;
+        if !seen.insert(normalized.kind) {
+            return Err(format!(
+                "duplicate harness-type kind `{}` in {}",
+                normalized.kind.slug(),
+                path.display()
+            ));
+        }
+        out.push(normalized);
+    }
+    Ok(out)
+}
+
+/// Locate the existing YAML file owning `kind` inside `<config_dir>/harness-types/` (preserving
+/// `.yml` or custom filenames), or return canonical `<config_dir>/harness-types/<kind>.yaml` ONLY
+/// if unoccupied. Rejects collisions when `<kind>.yaml` is already owned by a different kind.
+pub fn resolve_harness_type_file_path(
+    config_dir: &Path,
+    kind: factory_domain::HarnessKind,
+) -> Result<(PathBuf, bool), String> {
+    let dir = harness_types_dir(config_dir);
+    let canonical = dir.join(format!("{}.yaml", kind.slug()));
+    if !dir.exists() {
+        return Ok((canonical, false));
+    }
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let entries =
+        fs::read_dir(&dir).map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("failed to read entry in {}: {e}", dir.display()))?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_yaml = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"));
+        if is_yaml {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+
+    let mut matched: Option<PathBuf> = None;
+    let mut canonical_owner: Option<factory_domain::HarnessKind> = None;
+    for path in paths {
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let parsed: HarnessTypeConfig = serde_yaml::from_str(&raw)
+            .map_err(|e| format!("invalid harness-type YAML {}: {e}", path.display()))?;
+        if path == canonical {
+            canonical_owner = Some(parsed.kind);
+        }
+        if parsed.kind == kind {
+            if let Some(prev) = &matched {
+                return Err(format!(
+                    "duplicate harness-type `{}` found in both `{}` and `{}`",
+                    kind.slug(),
+                    prev.display(),
+                    path.display()
+                ));
+            }
+            matched = Some(path);
+        }
+    }
+    if let Some(existing) = matched {
+        return Ok((existing, true));
+    }
+    if let Some(other) = canonical_owner {
+        return Err(format!(
+            "cannot write `{}` for harness-type `{}`: file is already owned by `{}`",
+            canonical.display(),
+            kind.slug(),
+            other.slug()
+        ));
+    }
+    // Reject occupied canonical paths even on case-insensitive filesystems (e.g. `PI.YAML` owned by another kind).
+    if canonical.exists() {
+        return Err(format!(
+            "cannot write `{}` for harness-type `{}`: destination path is already occupied on disk",
+            canonical.display(),
+            kind.slug()
+        ));
+    }
+    Ok((canonical, false))
+}
+
+/// Atomically write `<config_dir>/harness-types/<resolved_filename>` (preserving `.yml`/custom
+/// filenames and rejecting collisions with unrelated kinds).
+pub fn write_harness_type_yaml(
+    config_dir: &Path,
+    cfg: &HarnessTypeConfig,
+) -> Result<PathBuf, String> {
+    let dir = harness_types_dir(config_dir);
+    fs::create_dir_all(&dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+    let (target, _) = resolve_harness_type_file_path(config_dir, cfg.kind)?;
+    let yaml = serde_yaml::to_string(cfg).map_err(|e| {
+        format!(
+            "failed to serialize harness-type `{}`: {e}",
+            cfg.kind.slug()
+        )
+    })?;
+    write_file_atomic(&target, yaml.as_bytes())?;
+    Ok(target)
+}
+
+/// Load and validate all `*.yaml`/`*.yml` Harness Profile files directly inside `<config_dir>/harnesses/`.
+/// Returns `Ok(vec![])` if the directory does not exist yet.
+pub fn load_config_harnesses(config_dir: &Path) -> Result<Vec<HarnessProfile>, String> {
+    let dir = harnesses_dir(config_dir);
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let entries =
+        fs::read_dir(&dir).map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("failed to read entry in {}: {e}", dir.display()))?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_yaml = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"));
+        if is_yaml {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+
+    let mut out = Vec::with_capacity(paths.len());
+    let mut seen = BTreeSet::new();
+    for path in paths {
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let parsed: HarnessProfile = serde_yaml::from_str(&raw)
+            .map_err(|e| format!("invalid harness YAML {}: {e}", path.display()))?;
+        let normalized = validate_and_normalize_harness_profile(parsed)
+            .map_err(|e| format!("invalid harness profile in {}: {e}", path.display()))?;
+        if !seen.insert(normalized.id.clone()) {
+            return Err(format!(
+                "duplicate harness profile id `{}` in {}",
+                normalized.id,
+                path.display()
+            ));
+        }
+        out.push(normalized);
+    }
+    Ok(out)
+}
+
+/// Locate the existing YAML file owning `id` inside `<config_dir>/harnesses/` (preserving `.yml`
+/// or custom filenames), or return canonical `<config_dir>/harnesses/<id>.yaml` ONLY if unoccupied.
+/// Rejects collisions when `<id>.yaml` is already owned by a different embedded harness ID.
+pub fn resolve_harness_file_path(config_dir: &Path, id: &str) -> Result<(PathBuf, bool), String> {
+    let dir = harnesses_dir(config_dir);
+    let canonical = dir.join(format!("{id}.yaml"));
+    if !dir.exists() {
+        return Ok((canonical, false));
+    }
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let entries =
+        fs::read_dir(&dir).map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("failed to read entry in {}: {e}", dir.display()))?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_yaml = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"));
+        if is_yaml {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+
+    let mut matched: Option<PathBuf> = None;
+    let mut canonical_owner: Option<String> = None;
+    for path in paths {
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let parsed: HarnessProfile = serde_yaml::from_str(&raw)
+            .map_err(|e| format!("invalid harness YAML {}: {e}", path.display()))?;
+        let embedded_id = parsed.id.trim().to_string();
+        if path == canonical {
+            canonical_owner = Some(embedded_id.clone());
+        }
+        if embedded_id == id {
+            if let Some(prev) = &matched {
+                return Err(format!(
+                    "duplicate harness id `{id}` found in both `{}` and `{}`",
+                    prev.display(),
+                    path.display()
+                ));
+            }
+            matched = Some(path);
+        }
+    }
+
+    if let Some(existing) = matched {
+        return Ok((existing, true));
+    }
+    if let Some(other_id) = canonical_owner {
+        return Err(format!(
+            "cannot write `{}` for harness `{id}`: file is already owned by harness `{other_id}`",
+            canonical.display()
+        ));
+    }
+    if canonical.exists() {
+        return Err(format!(
+            "cannot write `{}` for harness `{id}`: destination path is already occupied on disk",
+            canonical.display()
+        ));
+    }
+    Ok((canonical, false))
+}
+
+/// Atomically write `<config_dir>/harnesses/<resolved_filename>` (preserving existing `.yml` or
+/// custom filenames and rejecting collisions with unrelated IDs).
+pub fn write_harness_profile_yaml(
+    config_dir: &Path,
+    profile: &HarnessProfile,
+) -> Result<PathBuf, String> {
+    let dir = harnesses_dir(config_dir);
+    fs::create_dir_all(&dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+    let (target, _) = resolve_harness_file_path(config_dir, &profile.id)?;
+    let yaml = serde_yaml::to_string(profile)
+        .map_err(|e| format!("failed to serialize harness `{}`: {e}", profile.id))?;
+    write_file_atomic(&target, yaml.as_bytes())?;
+    Ok(target)
+}
+
+/// Remove the YAML file owning `id` inside `<config_dir>/harnesses/` (whether `.yaml`, `.yml`, or
+/// custom-named) and propagate any filesystem failure.
+pub fn remove_harness_profile_yaml(config_dir: &Path, id: &str) -> Result<(), String> {
+    let (target, existed) = resolve_harness_file_path(config_dir, id)?;
+    if existed && target.is_file() {
+        fs::remove_file(&target)
+            .map_err(|e| format!("failed to remove {}: {e}", target.display()))?;
+    }
+    Ok(())
 }
 
 pub fn is_initialized_config_dir(config_dir: &Path) -> bool {
@@ -1612,6 +1909,8 @@ mod tests {
             skills: vec![],
             extensions: vec!["factory-bridge.ts".into()],
             mcp_allowlist: McpAllowlist::default(),
+            default_harness_id: DEFAULT_HARNESS_ID.into(),
+            harness_priority: vec![],
         };
         store.upsert_persona(&custom_ops).unwrap();
         drop(store);
@@ -1736,6 +2035,8 @@ mod tests {
             skills: vec!["sec-review".into()],
             extensions: vec!["factory-bridge.ts".into()],
             mcp_allowlist: McpAllowlist::default(),
+            default_harness_id: DEFAULT_HARNESS_ID.into(),
+            harness_priority: vec![],
         };
 
         // Invalid model provider containing `/`
@@ -1827,6 +2128,8 @@ mod tests {
             skills: vec![],
             extensions: vec!["factory-bridge.ts".into()],
             mcp_allowlist: McpAllowlist::default(),
+            default_harness_id: DEFAULT_HARNESS_ID.into(),
+            harness_priority: vec![],
         };
         let custom_yml_path = personas_dir(&dir).join("custom-release-op.yml");
         fs::write(&custom_yml_path, serialize_persona_yaml(&p).unwrap()).unwrap();
@@ -2026,6 +2329,8 @@ mod tests {
             skills: vec![],
             extensions: vec!["factory-bridge.ts".into()],
             mcp_allowlist: McpAllowlist::default(),
+            default_harness_id: DEFAULT_HARNESS_ID.into(),
+            harness_priority: vec![],
         };
         let alice_file = personas_dir(&unicode_dir).join("alice.yaml");
         fs::write(&alice_file, serialize_persona_yaml(&bob).unwrap()).unwrap();

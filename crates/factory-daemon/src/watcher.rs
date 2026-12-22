@@ -508,6 +508,10 @@ pub async fn reconcile_queued_v2_harness_attempts(state: &AppState) -> Result<us
                         | factory_engine::EngineError::InvalidWorkflow { .. }
                         | factory_engine::EngineError::NotFound { .. }
                         | factory_engine::EngineError::BundleIntegrityConflict { .. }
+                        | factory_engine::EngineError::Harness(
+                            factory_harness::HarnessError::NoModelsConfigured(_)
+                                | factory_harness::HarnessError::UnsupportedHarnessKind { .. }
+                        )
                 ) {
                     let now_ms = chrono::Utc::now().timestamp_millis();
                     if let Ok(store) = state.store.lock() {
@@ -1502,6 +1506,7 @@ mod tests {
                 work_root: "/work".into(),
                 projects_root: None,
                 max_concurrent_stages: Some(2),
+                provided_harnesses: vec![],
                 health: NodeHealth {
                     status: NodeStatus::Online,
                     message: None,
@@ -1528,6 +1533,8 @@ mod tests {
                 skills: vec![],
                 extensions: vec!["factory-bridge.ts".into()],
                 mcp_allowlist: McpAllowlist::default(),
+                default_harness_id: DEFAULT_HARNESS_ID.into(),
+                harness_priority: vec![],
             })
             .unwrap();
         store
@@ -1541,6 +1548,7 @@ mod tests {
                     trust_project_pi: false,
                     trust_project_workflows: false,
                     strict_arch_blocking: false,
+                    default_harness_id: None,
                     created_at_ms: 1,
                 },
                 &[Repository {

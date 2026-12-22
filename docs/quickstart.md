@@ -134,7 +134,11 @@ Both the embedded Web UI and `factory` CLI talk strictly to the loopback HTTP + 
 |---|---|
 | `GET /api/health`, `GET /api/state`, `GET /api/events` | Health probes, single-revision `FactorySnapshot`, and live SSE stream |
 | `GET /api/workflows` | Built-in Workflow v2 playbook catalog |
-| `POST /api/personas`, `PUT/DELETE /api/personas/{id}` | Persona CRUD with validation & built-in/reference `409` protection |
+| `POST /api/personas`, `PUT/DELETE /api/personas/{id}` | Persona CRUD with target harness binding, validation & built-in/reference `409` protection |
+| `GET /api/harness-types`, `PUT /api/harness-types/{kind}` | Shared per-Harness-Type default skills, extensions & MCP servers (`<config_dir>/harness-types/*.yaml`) |
+| `GET/POST /api/harnesses`, `PUT/DELETE /api/harnesses/{id}`, `/import`, `/export.yaml` | Vendor-neutral Harness Profile CRUD (with `persona_models`, `default_models`, capability declines) & portable YAML import/export |
+| `GET /api/harnesses/{id}/models`, `POST /refresh-catalog`, `/copy-host-catalog` | Live model catalog discovery, dry-run/apply refresh & host `models.json` copy (never `auth.json`) |
+| `PUT /api/nodes/{id}/harnesses`, `PUT /api/projects/{id}/harness` | Configure which Harness Profiles a compute Node advertises and optional Project default harness |
 | `POST /api/projects`, `POST /api/requirements/start` | Project/repo onboarding & Requirement pipeline launch |
 | `GET /api/runs/{run_id}/events`, `GET /api/artifacts/{id}/content` | Persisted `HarnessEvent[]` history & bounded artifact viewer |
 | `POST /api/stages/launch` | Quick single-stage interactive `pi` launch inside Rex |

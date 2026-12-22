@@ -453,7 +453,9 @@ describe('FactoryMissionStore mode isolation, SSE reconnect resync & static gate
 			stage_budget_cap_usd: 3.0,
 			skills: ['threat-model'],
 			extensions: ['factory-bridge.ts'],
-			mcp_allowlist: { servers: [] }
+			mcp_allowlist: { servers: [] },
+			default_harness_id: 'pi-plain',
+			harness_priority: []
 		});
 		expect(created.ok).toBe(true);
 		expect(store.snapshot.personas).toHaveLength(initialCount + 1);
@@ -468,7 +470,9 @@ describe('FactoryMissionStore mode isolation, SSE reconnect resync & static gate
 			stage_budget_cap_usd: null,
 			skills: [],
 			extensions: [],
-			mcp_allowlist: { servers: [] }
+			mcp_allowlist: { servers: [] },
+			default_harness_id: 'pi-plain',
+			harness_priority: []
 		});
 		expect(dup.ok).toBe(false);
 
@@ -482,7 +486,9 @@ describe('FactoryMissionStore mode isolation, SSE reconnect resync & static gate
 			stage_budget_cap_usd: 4.5,
 			skills: ['threat-model'],
 			extensions: ['factory-bridge.ts'],
-			mcp_allowlist: { servers: [] }
+			mcp_allowlist: { servers: [] },
+			default_harness_id: 'pi-plain',
+			harness_priority: []
 		});
 		expect(updated.ok).toBe(true);
 		expect(store.snapshot.personas.find((p) => p.id === 'sec-auditor')?.name).toBe(
@@ -680,5 +686,491 @@ describe('Operator comments, run abort & task archiving (fb-37dc8f1d / fb-6fa47f
 		expect(
 			store.snapshot.gates.filter((g) => g.run_id === runBefore.id && g.status === 'pending')
 		).toHaveLength(0);
+	});
+});
+
+describe('Harness profiles & model catalog mode isolation (P0 #4 / P0 #5)', () => {
+	it('connectLive clears static-demo catalogs, loads live catalog, and Static Demo restores fixtures', async () => {
+		const liveSnap = createStaticDemoSnapshot();
+		liveSnap.demo_mode = false;
+		const liveCatalog = {
+			harness_id: 'pi-plain',
+			agent_dir: '/live/agent',
+			models_json_exists: true,
+			models_store_exists: false,
+			last_modified_ms: 999,
+			models: [
+				{
+					provider: 'live-gw',
+					id: 'vendor/live-model',
+					qualified_id: 'live-gw/vendor/live-model',
+					name: 'Live Only Model',
+					source: 'custom',
+					reasoning: true,
+					context_window: 500_000,
+					max_tokens: 64_000,
+					cost_input_per_m: 1,
+					cost_output_per_m: 2,
+					base_url_host: 'live.example.invalid',
+					curated: true
+				}
+			],
+			warnings: []
+		};
+
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((input: string) => {
+				if (input.endsWith('/api/state')) {
+					return Promise.resolve(
+						new Response(JSON.stringify(liveSnap), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				if (input.endsWith('/api/workflows')) {
+					return Promise.resolve(
+						new Response(JSON.stringify({ workflows: [] }), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				if (input.includes('/api/harnesses/pi-plain/models')) {
+					return Promise.resolve(
+						new Response(JSON.stringify(liveCatalog), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				if (input.includes('/api/harnesses/codex-cli/models')) {
+					return Promise.resolve(
+						new Response(JSON.stringify({ ...liveCatalog, harness_id: 'codex-cli', models: [] }), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				return Promise.resolve(new Response('not found', { status: 404 }));
+			})
+		);
+		vi.stubGlobal('EventSource', FakeEventSource);
+
+		const store = new FactoryMissionStore();
+		// Initially in demo mode: fixture catalog has 3 builtin models
+		expect(store.harnessCatalogs['pi-plain']?.models).toHaveLength(3);
+
+		await store.connectLive();
+		await new Promise((r) => setTimeout(r, 20));
+		expect(store.staticMode).toBe(false);
+		expect(store.harnessCatalogs['pi-plain']?.models).toHaveLength(1);
+		expect(store.harnessCatalogs['pi-plain']?.models[0].qualified_id).toBe(
+			'live-gw/vendor/live-model'
+		);
+
+		// Switching back to Static Demo restores deterministic fixtures (never retains live catalog!)
+		store.enableStaticDemoMode();
+		expect(store.harnessCatalogs['pi-plain']?.models).toHaveLength(3);
+		expect(store.harnessCatalogs['pi-plain']?.models[0].qualified_id).toBe(
+			'anthropic/claude-sonnet-4-6'
+		);
+	});
+
+	it('static demo: harness CRUD, built-in protection, and node provided_harnesses work cleanly', async () => {
+		const store = new FactoryMissionStore();
+		store.enableStaticDemoMode();
+
+		const created = await store.createHarness({
+			id: 'pi-gw-demo',
+			name: 'Pi Gateway Demo',
+			description: 'Managed gateway',
+			kind: 'pi',
+			binary: 'pi',
+			builtin: false,
+			agent_dir_mode: 'factory_managed',
+			managed_agent_dir: null,
+			host_symlinks: [],
+			extra_extensions: [],
+			extra_skills: [],
+			declined_skills: [],
+			declined_extensions: [],
+			declined_mcp_servers: [],
+			stage_env: { FLAG: '1' },
+			env_passthrough: [],
+			mcp_allowlist: { servers: [] },
+			enabled_models: [],
+			default_models: [],
+			persona_models: {},
+			writable_dirs: [],
+			catalog_refresh: null
+		});
+		expect(created.ok).toBe(true);
+		expect(store.snapshot.harness_profiles.some((h) => h.id === 'pi-gw-demo')).toBe(true);
+
+		// Built-in `pi-plain` cannot be deleted
+		expect((await store.deleteHarness('pi-plain')).ok).toBe(false);
+
+		// Update node provided harnesses
+		const nodeUpd = await store.updateNodeHarnesses('local', ['pi-plain', 'pi-gw-demo']);
+		expect(nodeUpd.ok).toBe(true);
+		expect(store.snapshot.nodes.find((n) => n.id === 'local')?.provided_harnesses).toEqual([
+			'pi-plain',
+			'pi-gw-demo'
+		]);
+
+		// Delete unreferenced custom harness succeeds
+		expect((await store.deleteHarness('pi-gw-demo')).ok).toBe(true);
+		expect(store.snapshot.harness_profiles.some((h) => h.id === 'pi-gw-demo')).toBe(false);
+	});
+
+	it('P1 #5: stale in-flight catalog GET cannot overwrite a newer refresh or resurrect a deleted profile', async () => {
+		const liveSnap = createStaticDemoSnapshot();
+		liveSnap.demo_mode = false;
+		let currentSnap = JSON.parse(JSON.stringify(liveSnap));
+
+		let resolveSlowGet!: (resp: Response) => void;
+		let getCalls = 0;
+		const staleCat = {
+			harness_id: 'codex-cli',
+			agent_dir: '/old',
+			models_json_exists: true,
+			models_store_exists: false,
+			last_modified_ms: 1,
+			models: [
+				{
+					provider: 'old',
+					id: 'stale-model',
+					qualified_id: 'old/stale-model',
+					name: 'Stale',
+					source: 'custom',
+					reasoning: false,
+					context_window: 1000,
+					max_tokens: 1000,
+					cost_input_per_m: null,
+					cost_output_per_m: null,
+					base_url_host: null,
+					curated: true
+				}
+			],
+			warnings: []
+		};
+		const freshCat = {
+			...staleCat,
+			agent_dir: '/fresh',
+			models: [
+				{
+					...staleCat.models[0],
+					provider: 'fresh',
+					id: 'new-model',
+					qualified_id: 'fresh/new-model',
+					name: 'Fresh'
+				}
+			]
+		};
+
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((input: string) => {
+				if (input.endsWith('/api/state')) {
+					return Promise.resolve(
+						new Response(JSON.stringify(currentSnap), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				if (input.endsWith('/api/workflows')) {
+					return Promise.resolve(
+						new Response(JSON.stringify({ workflows: [] }), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				if (input.includes('/api/harnesses/codex-cli/models')) {
+					getCalls += 1;
+					if (getCalls >= 2) {
+						return new Promise<Response>((resolve) => {
+							resolveSlowGet = resolve;
+						});
+					}
+					return Promise.resolve(
+						new Response(JSON.stringify(staleCat), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				if (input.includes('/api/harnesses/codex-cli/refresh-catalog')) {
+					return Promise.resolve(
+						new Response(
+							JSON.stringify({
+								ok: true,
+								harness_id: 'codex-cli',
+								dry_run: false,
+								changed: true,
+								exit_code: 0,
+								added: ['fresh/new-model'],
+								removed: [],
+								notices: [],
+								stdout: '',
+								stderr: '',
+								catalog: freshCat
+							}),
+							{ status: 200, headers: { 'content-type': 'application/json' } }
+						)
+					);
+				}
+				if (input.includes('/api/harnesses/pi-plain/models')) {
+					return Promise.resolve(
+						new Response(JSON.stringify({ ...freshCat, harness_id: 'pi-plain', models: [] }), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				return Promise.resolve(new Response('not found', { status: 404 }));
+			})
+		);
+		vi.stubGlobal('EventSource', FakeEventSource);
+
+		const store = new FactoryMissionStore();
+		await store.connectLive();
+		await new Promise((r) => setTimeout(r, 15));
+
+		// Start a slow GET for codex-cli, then complete a newer refresh BEFORE the slow GET resolves!
+		const slowGetPromise = store.loadHarnessModels('codex-cli');
+		await store.refreshHarnessCatalog('codex-cli', { dry_run: false, args: [] });
+		expect(store.harnessCatalogs['codex-cli']?.models[0].qualified_id).toBe('fresh/new-model');
+
+		// Now the stale GET finishes — MUST NOT overwrite the newer refresh!
+		resolveSlowGet(
+			new Response(JSON.stringify(staleCat), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			})
+		);
+		await slowGetPromise;
+		expect(store.harnessCatalogs['codex-cli']?.models[0].qualified_id).toBe('fresh/new-model');
+
+		// Start another slow GET for codex-cli, then delete codex-cli in state & refreshState()!
+		const deletedGetPromise = store.loadHarnessModels('codex-cli');
+		currentSnap = {
+			...currentSnap,
+			harness_profiles: currentSnap.harness_profiles.filter(
+				(h: { id: string }) => h.id !== 'codex-cli'
+			)
+		};
+		await store.refreshState();
+		expect(store.harnessCatalogs['codex-cli']).toBeUndefined();
+		resolveSlowGet(
+			new Response(JSON.stringify(staleCat), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			})
+		);
+		await deletedGetPromise;
+		expect(store.harnessCatalogs['codex-cli']).toBeUndefined();
+	});
+
+	it('P1: a GET started during an in-flight refresh cannot suppress the refresh result', async () => {
+		const liveSnap = createStaticDemoSnapshot();
+		liveSnap.demo_mode = false;
+		let resolveRefresh!: (resp: Response) => void;
+		const oldCat = {
+			harness_id: 'codex-cli',
+			agent_dir: '/old',
+			models_json_exists: true,
+			models_store_exists: false,
+			last_modified_ms: 1,
+			models: [
+				{
+					provider: 'old',
+					id: 'before-refresh',
+					qualified_id: 'old/before-refresh',
+					name: 'Old',
+					source: 'custom',
+					reasoning: false,
+					context_window: 1000,
+					max_tokens: 1000,
+					cost_input_per_m: null,
+					cost_output_per_m: null,
+					base_url_host: null,
+					curated: true
+				}
+			],
+			warnings: []
+		};
+		const newCat = {
+			...oldCat,
+			agent_dir: '/new',
+			models: [
+				{
+					...oldCat.models[0],
+					provider: 'new',
+					id: 'after-refresh',
+					qualified_id: 'new/after-refresh',
+					name: 'New'
+				}
+			]
+		};
+
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((input: string) => {
+				if (input.endsWith('/api/state')) {
+					return Promise.resolve(
+						new Response(JSON.stringify(liveSnap), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				if (input.endsWith('/api/workflows')) {
+					return Promise.resolve(
+						new Response(JSON.stringify({ workflows: [] }), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				if (input.includes('/api/harnesses/codex-cli/models')) {
+					return Promise.resolve(
+						new Response(JSON.stringify(oldCat), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				if (input.includes('/api/harnesses/codex-cli/refresh-catalog')) {
+					return new Promise<Response>((resolve) => {
+						resolveRefresh = resolve;
+					});
+				}
+				if (input.includes('/api/harnesses/pi-plain/models')) {
+					return Promise.resolve(
+						new Response(JSON.stringify({ ...oldCat, harness_id: 'pi-plain', models: [] }), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				return Promise.resolve(new Response('not found', { status: 404 }));
+			})
+		);
+		vi.stubGlobal('EventSource', FakeEventSource);
+
+		const store = new FactoryMissionStore();
+		await store.connectLive();
+		await new Promise((r) => setTimeout(r, 15));
+
+		// 1. Start slow refresh
+		const refreshPromise = store.refreshHarnessCatalog('codex-cli', { dry_run: false, args: [] });
+		// 2. While refresh is in flight, user triggers Reload Catalog (GET returns oldCat)
+		await store.loadHarnessModels('codex-cli');
+		expect(store.harnessCatalogs['codex-cli']?.models[0].qualified_id).toBe('old/before-refresh');
+		// 3. Now refresh finishes — its fresh catalog MUST win (NOT be suppressed by the earlier GET!)
+		resolveRefresh(
+			new Response(
+				JSON.stringify({
+					ok: true,
+					harness_id: 'codex-cli',
+					dry_run: false,
+					changed: true,
+					exit_code: 0,
+					added: ['new/after-refresh'],
+					removed: [],
+					notices: [],
+					stdout: '',
+					stderr: '',
+					catalog: newCat
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			)
+		);
+		await refreshPromise;
+		expect(store.harnessCatalogs['codex-cli']?.models[0].qualified_id).toBe('new/after-refresh');
+	});
+
+	it('P1 #5: persistent store mutation guard survives component remounts and blocks concurrent PUTs', async () => {
+		const liveSnap = createStaticDemoSnapshot();
+		liveSnap.demo_mode = false;
+		let resolvePut!: (resp: Response) => void;
+		let putCount = 0;
+
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((input: string, init?: RequestInit) => {
+				if (input.endsWith('/api/state')) {
+					return Promise.resolve(
+						new Response(JSON.stringify(liveSnap), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				if (input.endsWith('/api/workflows')) {
+					return Promise.resolve(
+						new Response(JSON.stringify({ workflows: [] }), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				if (input.includes('/models')) {
+					return Promise.resolve(
+						new Response(
+							JSON.stringify({
+								harness_id: 'pi-plain',
+								agent_dir: '/live',
+								models_json_exists: true,
+								models_store_exists: false,
+								last_modified_ms: 1,
+								models: [],
+								warnings: []
+							}),
+							{ status: 200, headers: { 'content-type': 'application/json' } }
+						)
+					);
+				}
+				if (input.endsWith('/api/harnesses/pi-plain') && init?.method === 'PUT') {
+					putCount += 1;
+					return new Promise<Response>((resolve) => {
+						resolvePut = resolve;
+					});
+				}
+				return Promise.resolve(new Response('not found', { status: 404 }));
+			})
+		);
+		vi.stubGlobal('EventSource', FakeEventSource);
+
+		const store = new FactoryMissionStore();
+		await store.connectLive();
+		const plain = store.snapshot.harness_profiles.find((h) => h.id === 'pi-plain')!;
+
+		const firstPut = store.updateHarness('pi-plain', {
+			...plain,
+			declined_extensions: ['/opt/ext-a.ts']
+		});
+		// Store-level guard stays active (surviving any Hub tab switch/remount!)
+		expect(store.isHarnessMutating('pi-plain')).toBe(true);
+		const overlapping = await store.updateHarness('pi-plain', {
+			...plain,
+			name: 'Stale Draft'
+		});
+		expect(overlapping.ok).toBe(false);
+		expect(putCount).toBe(1);
+
+		resolvePut(
+			new Response(JSON.stringify({ ok: true, harness: plain }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			})
+		);
+		const firstRes = await firstPut;
+		expect(firstRes.ok).toBe(true);
+		expect(store.isHarnessMutating('pi-plain')).toBe(false);
 	});
 });

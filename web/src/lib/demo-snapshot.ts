@@ -1,5 +1,5 @@
 import builtinWorkflowsJson from './generated/builtin-workflows.json';
-import type { FactorySnapshot, HarnessEvent, WorkflowSpecV2 } from './generated';
+import type { FactorySnapshot, HarnessCatalogSnapshot, HarnessEvent, WorkflowSpecV2 } from './generated';
 
 const BASE = 1_760_000_000_000;
 
@@ -22,6 +22,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				trust_project_pi: false,
 				trust_project_workflows: false,
 				strict_arch_blocking: false,
+				default_harness_id: null,
 				created_at_ms: BASE
 			},
 			{
@@ -33,6 +34,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				trust_project_pi: false,
 				trust_project_workflows: false,
 				strict_arch_blocking: false,
+				default_harness_id: null,
 				created_at_ms: BASE + 1_000
 			}
 		],
@@ -92,6 +94,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				work_root: '~/.aifragments-factory/work',
 				projects_root: null,
 				max_concurrent_stages: null,
+				provided_harnesses: ['pi-plain'],
 				health: {
 					status: 'online',
 					message: 'Rex server connected; pi 1.8.0 ready',
@@ -110,6 +113,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				work_root: '/home/dev/.aifragments-factory/work',
 				projects_root: '/home/dev/projects',
 				max_concurrent_stages: 4,
+				provided_harnesses: ['pi-plain', 'codex-cli'],
 				health: {
 					status: 'offline',
 					message: 'Configured for M2 outbound SSH fleet',
@@ -1499,7 +1503,9 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				stage_budget_cap_usd: 2.5,
 				skills: ['cross-arch-check', 'living-docs'],
 				extensions: ['factory-bridge.ts'],
-				mcp_allowlist: { servers: [] }
+				mcp_allowlist: { servers: [] },
+				default_harness_id: 'pi-plain',
+				harness_priority: []
 			},
 			{
 				id: 'careful-implementer',
@@ -1516,7 +1522,9 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				stage_budget_cap_usd: 4.5,
 				skills: ['rust-workspace', 'sveltekit-tailwind'],
 				extensions: ['factory-bridge.ts'],
-				mcp_allowlist: { servers: [] }
+				mcp_allowlist: { servers: [] },
+				default_harness_id: 'pi-plain',
+				harness_priority: []
 			},
 			{
 				id: 'docs-curator',
@@ -1532,7 +1540,9 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				stage_budget_cap_usd: 1.75,
 				skills: ['living-docs', 'architecture-check'],
 				extensions: ['factory-bridge.ts'],
-				mcp_allowlist: { servers: [] }
+				mcp_allowlist: { servers: [] },
+				default_harness_id: 'pi-plain',
+				harness_priority: []
 			},
 			{
 				id: 'merge-verifier',
@@ -1548,7 +1558,9 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				stage_budget_cap_usd: 2.25,
 				skills: ['conflict-audit', 'cross-arch-check'],
 				extensions: ['factory-bridge.ts'],
-				mcp_allowlist: { servers: [] }
+				mcp_allowlist: { servers: [] },
+				default_harness_id: 'pi-plain',
+				harness_priority: []
 			},
 			{
 				id: 'release-operator',
@@ -1573,7 +1585,9 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 							env_passthrough: ['GITHUB_READONLY_TOKEN']
 						}
 					]
-				}
+				},
+				default_harness_id: 'pi-plain',
+				harness_priority: []
 			},
 			{
 				id: 'staff-architect',
@@ -1588,7 +1602,9 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				stage_budget_cap_usd: 3.0,
 				skills: ['grill-me', 'architecture-check'],
 				extensions: ['factory-bridge.ts'],
-				mcp_allowlist: { servers: [] }
+				mcp_allowlist: { servers: [] },
+				default_harness_id: 'pi-plain',
+				harness_priority: []
 			},
 			{
 				id: 'staff-explorer',
@@ -1603,7 +1619,9 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				stage_budget_cap_usd: 1.5,
 				skills: ['repo-discovery', 'adr-reader'],
 				extensions: ['factory-bridge.ts'],
-				mcp_allowlist: { servers: [] }
+				mcp_allowlist: { servers: [] },
+				default_harness_id: 'pi-plain',
+				harness_priority: []
 			},
 			{
 				id: 'test-verifier',
@@ -1618,7 +1636,81 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				stage_budget_cap_usd: 2.0,
 				skills: [],
 				extensions: ['factory-bridge.ts'],
-				mcp_allowlist: { servers: [] }
+				mcp_allowlist: { servers: [] },
+				default_harness_id: 'pi-plain',
+				harness_priority: []
+			}
+		],
+		harness_types: [
+			{ kind: 'pi', skills: [], extensions: [], mcp_allowlist: { servers: [] } },
+			{ kind: 'codex', skills: [], extensions: [], mcp_allowlist: { servers: [] } },
+			{ kind: 'claude_code', skills: [], extensions: [], mcp_allowlist: { servers: [] } },
+			{ kind: 'custom_pty', skills: [], extensions: [], mcp_allowlist: { servers: [] } }
+		],
+		harness_profiles: [
+			{
+				id: 'pi-plain',
+				name: 'Pi (Plain Isolated)',
+				description:
+					'Default isolated Pi harness symlinking host auth.json & models.json with only factory-bridge.ts.',
+				kind: 'pi',
+				binary: 'pi',
+				builtin: true,
+				agent_dir_mode: 'host_symlink',
+				managed_agent_dir: null,
+				host_symlinks: ['auth.json', 'models.json'],
+				extra_extensions: [],
+				extra_skills: [],
+				declined_skills: [],
+				declined_extensions: [],
+				declined_mcp_servers: [],
+				stage_env: {},
+				env_passthrough: [],
+				mcp_allowlist: { servers: [] },
+				enabled_models: [],
+				default_models: [
+					{ provider: 'anthropic', id: 'claude-sonnet-4-6', thinking: 'medium' },
+					{ provider: 'openai', id: 'gpt-6.3-astra', thinking: 'medium' }
+				],
+				persona_models: {
+					'staff-explorer': [
+						{ provider: 'anthropic', id: 'claude-sonnet-4-6', thinking: 'medium' },
+						{ provider: 'openai', id: 'gpt-6.3-astra', thinking: 'medium' }
+					],
+					'staff-architect': [
+						{ provider: 'anthropic', id: 'claude-opus-4-6', thinking: 'high' },
+						{ provider: 'openai', id: 'gpt-6.3-astra', thinking: 'high' }
+					],
+					'adversarial-reviewer': [
+						{ provider: 'openai', id: 'gpt-6.3-astra', thinking: 'high' }
+					]
+				},
+				writable_dirs: [],
+				catalog_refresh: null
+			},
+			{
+				id: 'codex-cli',
+				name: 'Codex CLI (M3 Planned)',
+				description: 'Multi-harness placeholder profile for Nodes advertising OpenAI Codex CLI.',
+				kind: 'codex',
+				binary: 'codex',
+				builtin: false,
+				agent_dir_mode: 'factory_managed',
+				managed_agent_dir: null,
+				host_symlinks: [],
+				extra_extensions: [],
+				extra_skills: [],
+				declined_skills: [],
+				declined_extensions: [],
+				declined_mcp_servers: [],
+				stage_env: {},
+				env_passthrough: [],
+				mcp_allowlist: { servers: [] },
+				enabled_models: ['openai/gpt-6.3-astra'],
+				default_models: [{ provider: 'openai', id: 'gpt-6.3-astra', thinking: 'high' }],
+				persona_models: {},
+				writable_dirs: [],
+				catalog_refresh: null
 			}
 		],
 		memory_docs: [
@@ -1900,3 +1992,82 @@ export const STATIC_DEMO_ARTIFACTS: Record<string, string> = {
  * into `web/src/lib/generated/builtin-workflows.json` and verified by cargo test.
  */
 export const STATIC_DEMO_WORKFLOWS: WorkflowSpecV2[] = builtinWorkflowsJson as WorkflowSpecV2[];
+
+export const STATIC_DEMO_HARNESS_CATALOGS: Record<string, HarnessCatalogSnapshot> = {
+	'pi-plain': {
+		harness_id: 'pi-plain',
+		agent_dir: '~/.pi/agent',
+		models_json_exists: true,
+		models_store_exists: true,
+		last_modified_ms: BASE + 50_000,
+		models: [
+			{
+				provider: 'anthropic',
+				id: 'claude-sonnet-4-6',
+				qualified_id: 'anthropic/claude-sonnet-4-6',
+				name: 'Claude Sonnet 4.6',
+				source: 'builtin',
+				reasoning: true,
+				context_window: 200_000,
+				max_tokens: 64_000,
+				cost_input_per_m: 3.0,
+				cost_output_per_m: 15.0,
+				base_url_host: 'api.anthropic.com',
+				curated: true
+			},
+			{
+				provider: 'anthropic',
+				id: 'claude-opus-4-6',
+				qualified_id: 'anthropic/claude-opus-4-6',
+				name: 'Claude Opus 4.6',
+				source: 'builtin',
+				reasoning: true,
+				context_window: 200_000,
+				max_tokens: 64_000,
+				cost_input_per_m: 15.0,
+				cost_output_per_m: 75.0,
+				base_url_host: 'api.anthropic.com',
+				curated: true
+			},
+			{
+				provider: 'openai',
+				id: 'gpt-6.3-astra',
+				qualified_id: 'openai/gpt-6.3-astra',
+				name: 'GPT-6.3 Astra',
+				source: 'builtin',
+				reasoning: true,
+				context_window: 272_000,
+				max_tokens: 128_000,
+				cost_input_per_m: 8.0,
+				cost_output_per_m: 40.0,
+				base_url_host: 'api.openai.com',
+				curated: true
+			}
+		],
+		warnings: []
+	},
+	'codex-cli': {
+		harness_id: 'codex-cli',
+		agent_dir: '~/.aifragments-factory/harnesses/codex-cli/agent',
+		models_json_exists: false,
+		models_store_exists: false,
+		last_modified_ms: BASE + 50_000,
+		models: [
+			{
+				provider: 'openai',
+				id: 'gpt-6.3-astra',
+				qualified_id: 'openai/gpt-6.3-astra',
+				name: 'GPT-6.3 Astra',
+				source: 'custom',
+				reasoning: true,
+				context_window: 272_000,
+				max_tokens: 128_000,
+				cost_input_per_m: 8.0,
+				cost_output_per_m: 40.0,
+				base_url_host: 'api.openai.com',
+				curated: true
+			}
+		],
+		warnings: []
+	}
+};

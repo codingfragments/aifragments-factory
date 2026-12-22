@@ -99,6 +99,11 @@ pub enum TopCommand {
         #[command(subcommand)]
         command: PersonaCommand,
     },
+    /// Manage target Harness Profiles (`pi-plain`, custom profiles), model catalogs, and YAML import/export.
+    Harness {
+        #[command(subcommand)]
+        command: HarnessCommand,
+    },
     /// Inspect built-in Workflow v2 playbooks or validate custom YAML offline.
     Workflow {
         #[command(subcommand)]
@@ -139,6 +144,37 @@ pub enum TopCommand {
     Completions(CompletionsArgs),
     /// Print CLI binary version and connected daemon version.
     Version,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum HarnessCommand {
+    /// List configured target harness profiles.
+    List,
+    /// Show details of a harness profile.
+    Show { id: String },
+    /// List discovered models available in a harness profile's catalog.
+    Models { id: String },
+    /// Run a harness profile's configured `catalog_refresh` command (`--dry-run` to preview).
+    Refresh {
+        id: String,
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Optional trailing args / preset passed to the refresh command.
+        #[arg(trailing_var_arg = true)]
+        args: Vec<String>,
+    },
+    /// Copy host `~/.pi/agent/models.json` into a `factory_managed` harness profile (never copies auth.json).
+    CopyHostCatalog { id: String },
+    /// Import a harness profile YAML/JSON file from outside the repo (e.g. ~/.dotfiles).
+    Import {
+        file: PathBuf,
+        #[arg(long, default_value_t = false)]
+        overwrite: bool,
+    },
+    /// Export a harness profile as portable YAML to stdout.
+    Export { id: String },
+    /// Delete an unreferenced non-builtin harness profile.
+    Delete { id: String },
 }
 
 #[derive(Debug, Clone, Args)]
@@ -1187,6 +1223,7 @@ pub fn build_project_add_request(args: &ProjectAddArgs) -> CliResult<CreateProje
         memory_root,
         trust_project_pi: args.trust_pi,
         strict_arch_blocking: args.strict_arch,
+        default_harness_id: None,
         repositories: repos,
     })
 }
@@ -3540,6 +3577,154 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                 }
             }
             Ok(0)
+        }
+        TopCommand::Harness { command } => {
+            let client = FactoryClient::new(&url)?;
+            match command {
+                HarnessCommand::List => {
+                    let profiles = client.list_harnesses().await?;
+                    if json {
+                        print_json(&profiles)?;
+                    } else if profiles.is_empty() {
+                        println!("No harness profiles configured.");
+                    } else {
+                        for p in &profiles {
+                            let tag = if p.builtin { " [built-in]" } else { "" };
+                            println!(
+                                "{:<18} {:<12} {:<15} {}{}",
+                                p.id,
+                                format!("{:?}", p.kind),
+                                format!("{:?}", p.agent_dir_mode),
+                                p.name,
+                                tag
+                            );
+                        }
+                    }
+                    Ok(0)
+                }
+                HarnessCommand::Show { id } => {
+                    let profiles = client.list_harnesses().await?;
+                    let profile = profiles
+                        .into_iter()
+                        .find(|p| p.id == id)
+                        .ok_or_else(|| CliError::Message(format!("harness `{id}` not found")))?;
+                    if json {
+                        print_json(&profile)?;
+                    } else {
+                        let yaml = serde_yaml::to_string(&profile)
+                            .map_err(|e| CliError::Message(e.to_string()))?;
+                        print!("{yaml}");
+                    }
+                    Ok(0)
+                }
+                HarnessCommand::Models { id } => {
+                    let cat = client.get_harness_models(&id).await?;
+                    if json {
+                        print_json(&cat)?;
+                    } else {
+                        println!(
+                            "Harness `{}` catalog ({} models, dir: {})",
+                            cat.harness_id,
+                            cat.models.len(),
+                            cat.agent_dir
+                        );
+                        for w in &cat.warnings {
+                            println!("  ! {w}");
+                        }
+                        for m in &cat.models {
+                            let src = match m.source {
+                                HarnessModelSource::Custom => "custom ",
+                                HarnessModelSource::Builtin => "builtin",
+                            };
+                            let ctx = m
+                                .context_window
+                                .map(|c| format!("{}k", c / 1000))
+                                .unwrap_or_else(|| "-".into());
+                            println!("  [{src}] {:<46} {:<6} {}", m.qualified_id, ctx, m.name);
+                        }
+                    }
+                    Ok(0)
+                }
+                HarnessCommand::Refresh { id, dry_run, args } => {
+                    let resp = client
+                        .refresh_harness_catalog(
+                            &id,
+                            &RefreshHarnessCatalogRequest { dry_run, args },
+                        )
+                        .await?;
+                    if json {
+                        print_json(&resp)?;
+                    } else {
+                        let mode = if resp.dry_run { " [dry-run]" } else { "" };
+                        println!(
+                            "Refresh `{}`{mode}: ok={} exit={} changed={} models={}",
+                            resp.harness_id,
+                            resp.ok,
+                            resp.exit_code,
+                            resp.changed,
+                            resp.catalog.models.len()
+                        );
+                        if !resp.added.is_empty() {
+                            println!("  + added: {}", resp.added.join(", "));
+                        }
+                        if !resp.removed.is_empty() {
+                            println!("  - removed: {}", resp.removed.join(", "));
+                        }
+                        for n in &resp.notices {
+                            println!("  * {n}");
+                        }
+                        if !resp.ok && !resp.stderr.trim().is_empty() {
+                            eprintln!("{}", resp.stderr.trim());
+                        }
+                    }
+                    Ok(if resp.ok { 0 } else { 1 })
+                }
+                HarnessCommand::CopyHostCatalog { id } => {
+                    let resp = client.copy_host_catalog(&id).await?;
+                    if json {
+                        print_json(&resp)?;
+                    } else {
+                        println!(
+                            "Copied {} into `{}` ({} models discovered)",
+                            resp.copied_files.join(", "),
+                            resp.harness_id,
+                            resp.catalog.models.len()
+                        );
+                    }
+                    Ok(0)
+                }
+                HarnessCommand::Import { file, overwrite } => {
+                    let yaml = std::fs::read_to_string(&file).map_err(|e| {
+                        CliError::Message(format!("failed to read `{}`: {e}", file.display()))
+                    })?;
+                    let resp = client
+                        .import_harness(&ImportHarnessProfileRequest { yaml, overwrite })
+                        .await?;
+                    if json {
+                        print_json(&resp)?;
+                    } else {
+                        println!(
+                            "Imported harness profile `{}` ({})",
+                            resp.harness.id, resp.harness.name
+                        );
+                    }
+                    Ok(0)
+                }
+                HarnessCommand::Export { id } => {
+                    let yaml = client.export_harness_yaml(&id).await?;
+                    print!("{yaml}");
+                    Ok(0)
+                }
+                HarnessCommand::Delete { id } => {
+                    let resp = client.delete_harness(&id).await?;
+                    if json {
+                        print_json(&resp)?;
+                    } else {
+                        println!("Deleted harness profile `{}`", resp.id);
+                    }
+                    Ok(0)
+                }
+            }
         }
         TopCommand::Feedback { command } => {
             let client = FactoryClient::new(&url)?;

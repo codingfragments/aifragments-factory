@@ -221,6 +221,10 @@ pub struct Project {
     pub trust_project_workflows: bool,
     #[serde(default)]
     pub strict_arch_blocking: bool,
+    /// Optional project-level default target Harness Profile ID (overridden by stage-level `harness`,
+    /// falling back to Persona preferences when `None`).
+    #[serde(default)]
+    pub default_harness_id: Option<String>,
     #[ts(type = "number")]
     pub created_at_ms: i64,
 }
@@ -287,6 +291,9 @@ pub struct Node {
     /// Optional per-Node concurrent `kind: harness` stage ceiling summed across all Runs (RFC-006 §5.1).
     #[serde(default)]
     pub max_concurrent_stages: Option<u32>,
+    /// Harness profile IDs advertised by this Node (empty means all locally ready profiles).
+    #[serde(default)]
+    pub provided_harnesses: Vec<String>,
     pub health: NodeHealth,
 }
 

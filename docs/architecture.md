@@ -64,7 +64,7 @@ flowchart TB
 The daemon owns all durable state, scheduling, artifact storage, durable memory FTS5 indexing & Awareness Journal recovery (plus separate coordinator-local Task memory storage), persona/skill bundling, and out-of-process plugin execution. Closing a browser tab or TUI never interrupts running agents.
 
 ### Dual Thin Clients
-Both UIs consume the exact same Coordinator HTTP + SSE API (`GET /api/state`, `GET /api/events`, `/api/gates/*`, `/api/stages/*`, `/api/runs/*` (events, comments, abort), `/api/requirements/*` (start, archive, comment-pr-link), `/api/personas*`, `/api/workflows`, `/api/memory/*`, `/api/feedback*`):
+Both UIs consume the exact same Coordinator HTTP + SSE API (`GET /api/state`, `GET /api/events`, `/api/gates/*`, `/api/stages/*`, `/api/runs/*` (events, comments, abort), `/api/requirements/*` (start, archive, comment-pr-link), `/api/personas*`, `/api/harness-types*`, `/api/harnesses*`, `/api/nodes/{id}/harnesses`, `/api/projects/{id}/harness`, `/api/workflows`, `/api/memory/*`, `/api/feedback*`):
 1. **Browser UI (SvelteKit 2 / Svelte 5 + Tailwind CSS v4):**
    - **7-Column Semantic Swimlane Kanban (`/`):** Parallel status across all projects, repositories, and mixed Workflow v2 playbooks (`intake`, `discover`, `plan`, `implement`, `verify`, `pr_and_merge`, `done`), showing private per-card stage labels, `Human Gate`/`External Wait` badges, Plan/Change progress, and attention alerts.
    - **Interactive Branching Task-History DAG (`/runs/[id]`):** Renders `Requirement → Run → Outer Stages & Plans (v1..vN) → Changes (logical depends_on vs. Git stacked PR lineage) → StageAttempts` with a synchronized Node Inspector & Inline Artifact Viewer.

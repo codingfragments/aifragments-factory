@@ -25,6 +25,8 @@ export interface StageEnvConfig {
   max_transient_errors_before_failover: number;
   stage_budget_cap_usd: number | null;
   fallback_rates?: Record<string, FallbackRateSpec>;
+  /** Strictly non-secret profile stage_env entries applied inside the worker process (never via rex --env). */
+  stage_env?: Record<string, string>;
 }
 
 interface InboxEnvelope {
@@ -369,6 +371,16 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
     max_transient_errors_before_failover: 2,
     stage_budget_cap_usd: null,
   };
+
+  // Apply non-secret HarnessProfile `stage_env` entries synchronously at extension load time so
+  // sibling extensions (e.g. web search) see them without relaxing Rex's strict `--env` allowlist.
+  if (config.stage_env && typeof config.stage_env === "object") {
+    for (const [k, v] of Object.entries(config.stage_env)) {
+      if (k !== "FACTORY_STAGE_DIR" && typeof v === "string") {
+        process.env[k] = v;
+      }
+    }
+  }
 
   const cursorPath = path.join(stageDir, "bridge-cursor.json");
   const { cursor: savedCursor, corruptError } = loadCursorFile(cursorPath);

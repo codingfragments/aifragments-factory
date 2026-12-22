@@ -1,12 +1,15 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
+	import HarnessModelsPanel from '$lib/components/HarnessModelsPanel.svelte';
 	import WorkflowStepsDag from '$lib/components/WorkflowStepsDag.svelte';
+	import { resolveModelsForPersonaOnHarness } from '$lib/harnesses';
 	import type {
 		MemoryAwarenessEvent,
 		MemoryDoc,
 		MemoryLayer,
 		MemorySourceKind,
+		Node,
 		ResolvedPersona,
 		WorkflowStageSpecV2
 	} from '$lib/generated';
@@ -39,9 +42,10 @@
 	} from '$lib/hub';
 	import { missionStore } from '$lib/store.svelte';
 
-	type HubTab = 'personas' | 'workflows' | 'skills' | 'memory' | 'nodes' | 'telemetry';
+	type HubTab = 'personas' | 'harnesses' | 'workflows' | 'skills' | 'memory' | 'nodes' | 'telemetry';
 	const VALID_TABS: readonly HubTab[] = [
 		'personas',
+		'harnesses',
 		'workflows',
 		'skills',
 		'memory',
@@ -51,6 +55,7 @@
 
 	function initialTabFromUrl(): HubTab {
 		const raw = page.url.searchParams.get('tab');
+		if (raw === 'models') return 'harnesses';
 		if (raw && (VALID_TABS as readonly string[]).includes(raw)) {
 			return raw as HubTab;
 		}
@@ -67,6 +72,29 @@
 	let personaFormError = $state<string | null>(null);
 	let personaSaving = $state(false);
 	let deletingPersonaIds = $state<Set<string>>(new Set());
+
+	// ---- Node Provided Harnesses dialog ----
+	let nodeHarnessesDialogEl = $state<HTMLDialogElement | null>(null);
+	let editingNode = $state<Node | null>(null);
+	let editingNodeHarnesses = $state<string[]>([]);
+	let savingNodeHarnesses = $state(false);
+
+	function openEditNodeHarnesses(node: Node) {
+		editingNode = node;
+		editingNodeHarnesses = [...(node.provided_harnesses ?? [])];
+		nodeHarnessesDialogEl?.showModal();
+	}
+
+	async function saveNodeHarnesses() {
+		if (!editingNode) return;
+		savingNodeHarnesses = true;
+		try {
+			const res = await missionStore.updateNodeHarnesses(editingNode.id, editingNodeHarnesses);
+			if (res.ok) nodeHarnessesDialogEl?.close();
+		} finally {
+			savingNodeHarnesses = false;
+		}
+	}
 
 	// ---- Memory & Awareness state (query-bound + content-revision-checked) ----
 	let memoryQuery = $state('');
@@ -499,6 +527,11 @@
 	<div class="flex flex-wrap gap-1.5 border-b border-ctp-surface0 pb-3 text-xs" role="tablist">
 		{#each [
 			{ id: 'personas', label: `Personas (${missionStore.snapshot.personas.length})`, badge: 0 },
+			{
+				id: 'harnesses',
+				label: `Harnesses (${(missionStore.snapshot.harness_profiles ?? []).length})`,
+				badge: 0
+			},
 			{ id: 'workflows', label: `Workflows (${effectiveWorkflows.length})`, badge: 0 },
 			{
 				id: 'skills',
@@ -546,6 +579,11 @@
 			{#each missionStore.snapshot.personas as p (p.id)}
 				{@const builtin = isBuiltinPersonaId(p.id)}
 				{@const deleting = deletingPersonaIds.has(p.id)}
+				{@const targetHid = p.default_harness_id || 'pi-plain'}
+				{@const targetProfile = (missionStore.snapshot.harness_profiles ?? []).find(
+					(h) => h.id === targetHid
+				)}
+				{@const resolvedModels = resolveModelsForPersonaOnHarness(targetProfile, p)}
 				<div class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-4 space-y-3 text-xs flex flex-col justify-between">
 					<div class="space-y-2.5">
 						<div class="flex items-start justify-between gap-2">
@@ -557,6 +595,9 @@
 											built-in
 										</span>
 									{/if}
+									<span class="rounded border border-ctp-lavender/40 bg-ctp-lavender/12 px-1.5 py-0.2 font-mono text-[9px] text-ctp-lavender">
+										{p.default_harness_id || 'pi-plain'}
+									</span>
 								</div>
 								<div class="font-mono text-[11px] text-ctp-overlay1">{p.id}</div>
 							</div>
@@ -586,11 +627,25 @@
 						<p class="text-ctp-subtext1">{p.role}</p>
 
 						<div class="space-y-1">
-							<div class="text-[11px] text-ctp-subtext0">
-								Ordered Model Failover Chain (threshold: {p.max_transient_errors_before_failover} transient errors):
+							<div class="flex items-center justify-between gap-2 text-[11px] text-ctp-subtext0">
+								<span>
+									Models on <span class="font-mono text-ctp-lavender">{targetHid}</span>
+									{#if p.harness_priority.length > 0}
+										<span class="font-mono text-[10px] text-ctp-overlay1">
+											(fallback: {p.harness_priority.join(' -> ')})
+										</span>
+									{/if}
+								</span>
+								<button
+									type="button"
+									onclick={() => (activeTab = 'harnesses')}
+									class="text-[10px] text-ctp-lavender hover:underline cursor-pointer"
+								>
+									Configure in Harnesses -&gt;
+								</button>
 							</div>
 							<div class="flex flex-wrap gap-1.5">
-								{#each p.models as m, i}
+								{#each resolvedModels.models as m, i}
 									<span
 										class="rounded border px-2 py-0.5 font-mono text-[11px] {i === 0
 											? 'border-ctp-lavender/50 bg-ctp-lavender/15 text-ctp-lavender'
@@ -598,6 +653,8 @@
 									>
 										{i === 0 ? 'primary' : `fallback #${i}`}: {m.provider}/{m.id}:{m.thinking}
 									</span>
+								{:else}
+									<span class="text-[11px] italic text-ctp-overlay1">Configured per harness</span>
 								{/each}
 							</div>
 						</div>
@@ -640,6 +697,11 @@
 		</div>
 
 	<!-- PILLAR 2: WORKFLOW v2 PLAYBOOK CATALOG -->
+	<!-- PILLAR 2: HARNESSES (PROFILES, TYPE DEFAULTS & PERSONA MODEL MAPPINGS) -->
+	{:else if activeTab === 'harnesses'}
+		<HarnessModelsPanel />
+
+	<!-- PILLAR 3: WORKFLOW V2 CATALOG -->
 	{:else if activeTab === 'workflows'}
 		<div class="space-y-4">
 			{#if !missionStore.staticMode && missionStore.workflowsError}
@@ -1540,6 +1602,29 @@
 							{#if node.health.message}
 								<p class="text-ctp-subtext0">{node.health.message}</p>
 							{/if}
+							<div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-ctp-surface0">
+								<div class="flex flex-wrap items-center gap-1">
+									<span class="text-[10px] text-ctp-overlay1">Provided harnesses:</span>
+									{#if (node.provided_harnesses ?? []).length === 0}
+										<span class="rounded border border-ctp-surface1 bg-ctp-base px-1.5 py-0.5 font-mono text-[10px] text-ctp-subtext1">
+											all local profiles
+										</span>
+									{:else}
+										{#each node.provided_harnesses as hid (hid)}
+											<span class="rounded border border-ctp-lavender/45 bg-ctp-lavender/12 px-1.5 py-0.5 font-mono text-[10px] text-ctp-lavender">
+												{hid}
+											</span>
+										{/each}
+									{/if}
+								</div>
+								<button
+									type="button"
+									onclick={() => openEditNodeHarnesses(node)}
+									class="rounded border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2 py-0.5 text-[10px] text-ctp-text cursor-pointer"
+								>
+									Configure Harnesses…
+								</button>
+							</div>
 						</div>
 					{/each}
 				</div>
@@ -1745,18 +1830,59 @@
 				></textarea>
 			</label>
 
-			<label class="space-y-1 block">
-				<span class="text-[11px] text-ctp-subtext0">
-					Ordered Model Failover Chain (one per line: <span class="font-mono">provider/model-id:thinking</span>)
-				</span>
-				<textarea
-					rows="3"
-					required
-					disabled={personaSaving}
-					bind:value={personaDraft.modelsText}
-					class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-ctp-text"
-				></textarea>
-			</label>
+			<div class="grid sm:grid-cols-2 gap-3">
+				<label class="space-y-1 block">
+					<span class="text-[11px] text-ctp-subtext0">Default Target Harness</span>
+					<select
+						disabled={personaSaving}
+						bind:value={personaDraft.default_harness_id}
+						onchange={() => {
+							personaDraft.harness_priority = (personaDraft.harness_priority ?? []).filter(
+								(h) => h !== personaDraft.default_harness_id
+							);
+						}}
+						class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-ctp-text"
+					>
+						{#each missionStore.snapshot.harness_profiles ?? [] as hp (hp.id)}
+							<option value={hp.id}>{hp.id} — {hp.name}</option>
+						{:else}
+							<option value="pi-plain">pi-plain</option>
+						{/each}
+					</select>
+				</label>
+				<div class="space-y-1">
+					<span class="text-[11px] text-ctp-subtext0">Fallback Harness Priority</span>
+					<div class="flex flex-wrap gap-1.5 pt-1">
+						{#each (missionStore.snapshot.harness_profiles ?? []).filter(
+							(hp) => hp.id !== (personaDraft.default_harness_id || 'pi-plain')
+						) as hp (hp.id)}
+							{@const selected = (personaDraft.harness_priority ?? []).includes(hp.id)}
+							<button
+								type="button"
+								disabled={personaSaving}
+								onclick={() => {
+									const cur = personaDraft.harness_priority ?? [];
+									personaDraft.harness_priority = selected
+										? cur.filter((x) => x !== hp.id)
+										: [...cur, hp.id];
+								}}
+								class="rounded border px-2 py-1 font-mono text-[11px] cursor-pointer {selected
+									? 'border-ctp-lavender bg-ctp-lavender/20 text-ctp-lavender'
+									: 'border-ctp-surface1 bg-ctp-base text-ctp-subtext0'}"
+							>
+								{selected ? '✓ ' : '+ '}{hp.id}
+							</button>
+						{:else}
+							<span class="text-[11px] text-ctp-overlay1">No other harnesses defined yet</span>
+						{/each}
+					</div>
+				</div>
+			</div>
+
+			<div class="rounded-md border border-ctp-surface0 bg-ctp-base px-3 py-2 text-[11px] text-ctp-subtext0">
+				Concrete models are owned and configured per Harness Profile under
+				<strong>Harnesses -&gt; Persona Models</strong> (with the searchable Model Catalog Picker).
+			</div>
 
 			<div class="grid sm:grid-cols-2 gap-3">
 				<label class="space-y-1 block">
@@ -1959,6 +2085,83 @@
 						: personaModalMode === 'edit'
 							? 'Save Changes'
 							: 'Create Persona'}
+				</button>
+			</div>
+		</form>
+	{/if}
+</dialog>
+
+<!-- Configure Node Provided Harnesses Dialog -->
+<dialog
+	bind:this={nodeHarnessesDialogEl}
+	class="m-auto w-full max-w-md rounded-xl border border-ctp-surface1 bg-ctp-mantle p-5 text-xs text-ctp-text backdrop:bg-black/60"
+>
+	{#if editingNode}
+		<form
+			onsubmit={(ev) => {
+				ev.preventDefault();
+				void saveNodeHarnesses();
+			}}
+			class="space-y-4"
+		>
+			<div class="flex items-center justify-between">
+				<div>
+					<h3 class="text-sm font-semibold">Provided Harnesses — {editingNode.label}</h3>
+					<div class="font-mono text-[11px] text-ctp-overlay1">node: {editingNode.id}</div>
+				</div>
+				<button
+					type="button"
+					onclick={() => nodeHarnessesDialogEl?.close()}
+					class="text-ctp-overlay1 hover:text-ctp-text cursor-pointer"
+				>
+					✕
+				</button>
+			</div>
+
+			<p class="text-[11px] text-ctp-subtext0">
+				Select which harness profiles this Node advertises. Leave all unchecked to allow any
+				configured local profile on this Node.
+			</p>
+
+			<div class="space-y-1.5 rounded-lg border border-ctp-surface0 bg-ctp-base p-3">
+				{#each missionStore.snapshot.harness_profiles ?? [] as hp (hp.id)}
+					<label class="flex items-center justify-between gap-2 py-1 cursor-pointer">
+						<span class="flex items-center gap-2">
+							<input
+								type="checkbox"
+								checked={editingNodeHarnesses.includes(hp.id)}
+								onchange={(ev) => {
+									const checked = (ev.currentTarget as HTMLInputElement).checked;
+									editingNodeHarnesses = checked
+										? [...editingNodeHarnesses, hp.id]
+										: editingNodeHarnesses.filter((id) => id !== hp.id);
+								}}
+								class="accent-ctp-lavender"
+							/>
+							<span class="font-mono text-ctp-text">{hp.id}</span>
+							<span class="text-ctp-subtext0">{hp.name}</span>
+						</span>
+						<span class="rounded bg-ctp-surface0 px-1.5 py-0.5 font-mono text-[10px] text-ctp-overlay1">
+							{hp.kind}
+						</span>
+					</label>
+				{/each}
+			</div>
+
+			<div class="flex justify-end gap-2 pt-2 border-t border-ctp-surface0">
+				<button
+					type="button"
+					onclick={() => nodeHarnessesDialogEl?.close()}
+					class="rounded-md border border-ctp-surface1 px-3 py-1.5 text-ctp-subtext1 hover:bg-ctp-surface0 cursor-pointer"
+				>
+					Cancel
+				</button>
+				<button
+					type="submit"
+					disabled={savingNodeHarnesses}
+					class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3.5 py-1.5 font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-50"
+				>
+					{savingNodeHarnesses ? 'Saving…' : 'Save Node Harnesses'}
 				</button>
 			</div>
 		</form>

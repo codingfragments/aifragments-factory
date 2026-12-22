@@ -280,6 +280,7 @@ stages:
             work_root: "/work".into(),
             projects_root: None,
             max_concurrent_stages: Some(8),
+            provided_harnesses: vec![],
             health: NodeHealth {
                 status: NodeStatus::Online,
                 message: None,
@@ -306,6 +307,8 @@ stages:
                 skills: vec![],
                 extensions: vec!["factory-bridge.ts".into()],
                 mcp_allowlist: McpAllowlist::default(),
+                default_harness_id: DEFAULT_HARNESS_ID.into(),
+                harness_priority: vec![],
             })
             .unwrap();
         }
@@ -319,6 +322,7 @@ stages:
                 trust_project_pi: false,
                 trust_project_workflows: false,
                 strict_arch_blocking: false,
+                default_harness_id: None,
                 created_at_ms: 1,
             },
             &sample_repos(),
@@ -1226,6 +1230,7 @@ stages:
             work_root: "/work".into(),
             projects_root: None,
             max_concurrent_stages: Some(4),
+            provided_harnesses: vec![],
             health: NodeHealth {
                 status: NodeStatus::Online,
                 message: None,
@@ -1251,6 +1256,8 @@ stages:
             skills: vec![],
             extensions: vec!["factory-bridge.ts".into()],
             mcp_allowlist: McpAllowlist::default(),
+            default_harness_id: DEFAULT_HARNESS_ID.into(),
+            harness_priority: vec![],
         })
         .unwrap();
         s.create_project_with_repositories(
@@ -1263,6 +1270,7 @@ stages:
                 trust_project_pi: false,
                 trust_project_workflows: false,
                 strict_arch_blocking: false,
+                default_harness_id: None,
                 created_at_ms: 1,
             },
             &[Repository {
@@ -2006,6 +2014,7 @@ stages:
             work_root: "/work".into(),
             projects_root: None,
             max_concurrent_stages: Some(4),
+            provided_harnesses: vec![],
             health: NodeHealth {
                 status: NodeStatus::Online,
                 message: None,
@@ -2031,6 +2040,8 @@ stages:
             skills: vec![],
             extensions: vec!["factory-bridge.ts".into()],
             mcp_allowlist: McpAllowlist::default(),
+            default_harness_id: DEFAULT_HARNESS_ID.into(),
+            harness_priority: vec![],
         })
         .unwrap();
         s.create_project_with_repositories(
@@ -2043,6 +2054,7 @@ stages:
                 trust_project_pi: false,
                 trust_project_workflows: false,
                 strict_arch_blocking: false,
+                default_harness_id: None,
                 created_at_ms: 1,
             },
             &[Repository {
@@ -2582,6 +2594,7 @@ stages:
             work_root: base_dir.to_string_lossy().into_owned(),
             projects_root: None,
             max_concurrent_stages: Some(1),
+            provided_harnesses: vec![],
             health: NodeHealth {
                 status: NodeStatus::Online,
                 message: None,
@@ -2607,6 +2620,8 @@ stages:
             skills: vec![],
             extensions: vec![],
             mcp_allowlist: McpAllowlist::default(),
+            default_harness_id: DEFAULT_HARNESS_ID.into(),
+            harness_priority: vec![],
         })
         .unwrap();
         s.create_project_with_repositories(
@@ -2619,6 +2634,7 @@ stages:
                 trust_project_pi: false,
                 trust_project_workflows: false,
                 strict_arch_blocking: false,
+                default_harness_id: None,
                 created_at_ms: 1,
             },
             &[Repository {
@@ -2907,6 +2923,7 @@ stages:
             work_root: base_dir.to_string_lossy().into_owned(),
             projects_root: None,
             max_concurrent_stages: Some(1),
+            provided_harnesses: vec![],
             health: NodeHealth {
                 status: NodeStatus::Online,
                 message: None,
@@ -2932,6 +2949,8 @@ stages:
             skills: vec![],
             extensions: vec!["factory-bridge.ts".into()],
             mcp_allowlist: McpAllowlist::default(),
+            default_harness_id: DEFAULT_HARNESS_ID.into(),
+            harness_priority: vec![],
         })
         .unwrap();
         s.create_project_with_repositories(
@@ -2944,6 +2963,7 @@ stages:
                 trust_project_pi: false,
                 trust_project_workflows: false,
                 strict_arch_blocking: false,
+                default_harness_id: None,
                 created_at_ms: 1,
             },
             &[Repository {
@@ -3178,6 +3198,7 @@ stages:
             work_root: base_dir.to_string_lossy().into_owned(),
             projects_root: None,
             max_concurrent_stages: Some(2),
+            provided_harnesses: vec![],
             health: NodeHealth {
                 status: NodeStatus::Online,
                 message: None,
@@ -3203,6 +3224,8 @@ stages:
             skills: vec![],
             extensions: vec![],
             mcp_allowlist: McpAllowlist::default(),
+            default_harness_id: DEFAULT_HARNESS_ID.into(),
+            harness_priority: vec![],
         })
         .unwrap();
         s.create_project_with_repositories(
@@ -3215,6 +3238,7 @@ stages:
                 trust_project_pi: false,
                 trust_project_workflows: false,
                 strict_arch_blocking: false,
+                default_harness_id: None,
                 created_at_ms: 1,
             },
             &[Repository {

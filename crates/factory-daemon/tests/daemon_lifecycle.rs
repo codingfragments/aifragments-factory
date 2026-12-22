@@ -179,6 +179,7 @@ fn failed_bind_does_not_mutate_existing_queued_launch_intent_in_live_db() {
                 work_root: tmp.to_string_lossy().into_owned(),
                 projects_root: None,
                 max_concurrent_stages: None,
+                provided_harnesses: vec![],
                 health: NodeHealth {
                     status: NodeStatus::Online,
                     message: None,
@@ -198,6 +199,7 @@ fn failed_bind_does_not_mutate_existing_queued_launch_intent_in_live_db() {
             trust_project_pi: false,
             trust_project_workflows: false,
             strict_arch_blocking: false,
+            default_harness_id: None,
             created_at_ms: 1,
         };
         let repo = Repository {
@@ -289,6 +291,8 @@ fn failed_bind_does_not_mutate_existing_queued_launch_intent_in_live_db() {
                 skills: vec![],
                 extensions: vec![],
                 mcp_allowlist: McpAllowlist::default(),
+                default_harness_id: DEFAULT_HARNESS_ID.into(),
+                harness_priority: vec![],
             })
             .unwrap();
         store

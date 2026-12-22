@@ -325,6 +325,10 @@ pub struct WorkflowStageSpecV2 {
     pub board_column: SemanticBoardColumn,
     #[serde(default)]
     pub persona: Option<String>,
+    /// Optional stage-level target Harness Profile ID (highest precedence over Project & Persona;
+    /// must be provided by the Run's pinned Node per the Run-to-Node Pinning Invariant).
+    #[serde(default)]
+    pub harness: Option<String>,
     #[serde(default)]
     pub prompt: Option<String>,
     #[serde(default)]

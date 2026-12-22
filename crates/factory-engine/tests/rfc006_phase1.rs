@@ -170,6 +170,7 @@ async fn rfc006_phase1_lazy_outer_worktree_editable_enqueue_and_safe_cancel() {
             work_root: work_root.to_string_lossy().into_owned(),
             projects_root: None,
             max_concurrent_stages: None,
+            provided_harnesses: vec![],
             health: NodeHealth {
                 status: NodeStatus::Online,
                 message: None,
@@ -196,6 +197,8 @@ async fn rfc006_phase1_lazy_outer_worktree_editable_enqueue_and_safe_cancel() {
                 skills: vec![],
                 extensions: vec!["factory-bridge.ts".into()],
                 mcp_allowlist: McpAllowlist::default(),
+                default_harness_id: DEFAULT_HARNESS_ID.into(),
+                harness_priority: vec![],
             })
             .unwrap();
         }
@@ -209,6 +212,7 @@ async fn rfc006_phase1_lazy_outer_worktree_editable_enqueue_and_safe_cancel() {
                 trust_project_pi: false,
                 trust_project_workflows: false,
                 strict_arch_blocking: false,
+                default_harness_id: None,
                 created_at_ms: 1,
             },
             &[

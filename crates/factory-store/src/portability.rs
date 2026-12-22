@@ -677,6 +677,7 @@ impl FactoryStore {
             let valid = validate_and_normalize_persona_domain(p.clone(), true).map_err(|e| {
                 StoreError::CorruptRecord(format!("invalid persona `{}`: {e}", p.id))
             })?;
+            self.validate_persona_harness_references(&valid)?;
             validated_personas.push(valid);
         }
 
@@ -1240,6 +1241,7 @@ impl FactoryStore {
                         work_root: REDACTED_LOCAL_PATH_PLACEHOLDER.to_string(),
                         projects_root: None,
                         max_concurrent_stages: None,
+                        provided_harnesses: vec![],
                         health: NodeHealth {
                             status: NodeStatus::Offline,
                             message: Some("Historical stub node created on bundle import".into()),

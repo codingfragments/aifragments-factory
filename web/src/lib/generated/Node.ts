@@ -12,4 +12,8 @@ projects_root: string | null,
 /**
  * Optional per-Node concurrent `kind: harness` stage ceiling summed across all Runs (RFC-006 §5.1).
  */
-max_concurrent_stages: number | null, health: NodeHealth, };
+max_concurrent_stages: number | null, 
+/**
+ * Harness profile IDs advertised by this Node (empty means all locally ready profiles).
+ */
+provided_harnesses: Array<string>, health: NodeHealth, };
