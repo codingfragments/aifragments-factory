@@ -124,7 +124,7 @@ export class FactoryMissionStore {
 	private harnessCatalogMutationSeq = new Map<string, number>();
 
 	isHarnessMutating(harnessId: string | undefined | null): boolean {
-		return Boolean(harnessId && this.mutatingHarnessIds[harnessId]);
+		return Boolean(harnessId && this.mutatingHarnessIds[harnessId] === true);
 	}
 	staticMode = $state<boolean>(false);
 	connected = $state<boolean>(false);
@@ -1208,7 +1208,7 @@ export class FactoryMissionStore {
 		if (!this.canMutate) {
 			return { ok: false, error: 'Wait for daemon connection before updating harness profiles.' };
 		}
-		if (this.mutatingHarnessIds[harnessId]) {
+		if (this.mutatingHarnessIds[harnessId] === true) {
 			return {
 				ok: false,
 				error: `Another update for harness \`${harnessId}\` is already in progress.`
