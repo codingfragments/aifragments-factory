@@ -4,6 +4,7 @@ import {
 	auditPersonaModelAlignment,
 	auditPersonaOnHarness,
 	collectProjectRepoCwdOptions,
+	cwdAllowsProjectTrust,
 	filterHarnessModels,
 	formatContextWindow,
 	harnessesForNode,
@@ -136,5 +137,21 @@ describe('harnesses helpers & harness-owned persona model alignment', () => {
 		expect(harnessTestStatusBadge('exited', 1)).toEqual({ label: 'exited (1)', tone: 'red' });
 		expect(harnessTestStatusBadge('missing', null)).toEqual({ label: 'missing', tone: 'amber' });
 		expect(harnessTestStatusBadge('stopped', null)).toEqual({ label: 'stopped', tone: 'muted' });
+
+		// Project trust policy helper matches daemon rules
+		const projects = [
+			{ ...snap.projects[0]!, id: 'p-untrusted', trust_project_pi: false },
+			{ ...snap.projects[0]!, id: 'p-trusted', trust_project_pi: true }
+		];
+		const repos = [
+			{ ...snap.repositories[0]!, id: 'r-1', project_id: 'p-untrusted', local_path: '/ws/untrusted' },
+			{ ...snap.repositories[0]!, id: 'r-2', project_id: 'p-trusted', local_path: '/ws/trusted' }
+		];
+		expect(cwdAllowsProjectTrust(null, projects, repos)).toBe(false);
+		expect(cwdAllowsProjectTrust('/tmp/scratch', projects, repos)).toBe(false);
+		expect(cwdAllowsProjectTrust('/ws/untrusted', projects, repos)).toBe(false);
+		expect(cwdAllowsProjectTrust('/ws/trusted', projects, repos)).toBe(true);
+		expect(cwdAllowsProjectTrust('/ws/trusted/subdir', projects, repos)).toBe(true);
+		expect(cwdAllowsProjectTrust('/ws/trusted-other', projects, repos)).toBe(false);
 	});
 });

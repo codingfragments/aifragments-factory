@@ -126,6 +126,8 @@ export class FactoryMissionStore {
 	mutatingHarnessIds = $state<Record<string, boolean>>({});
 	private harnessCatalogReadSeq = new Map<string, number>();
 	private harnessCatalogMutationSeq = new Map<string, number>();
+	private harnessTestReadSeq = 0;
+	private harnessTestMutationSeq = 0;
 
 	isHarnessMutating(harnessId: string | undefined | null): boolean {
 		return Boolean(harnessId && this.mutatingHarnessIds[harnessId] === true);
@@ -210,6 +212,8 @@ export class FactoryMissionStore {
 		this.harnessCatalogs = deepClonePlain(STATIC_DEMO_HARNESS_CATALOGS);
 		this.harnessTests = [];
 		this.harnessTestsLoading = false;
+		this.harnessTestReadSeq += 1;
+		this.harnessTestMutationSeq += 1;
 		this.harnessCatalogReadSeq.clear();
 		this.harnessCatalogMutationSeq.clear();
 		this.mutatingHarnessIds = {};
@@ -234,6 +238,8 @@ export class FactoryMissionStore {
 		this.harnessCatalogs = {};
 		this.harnessTests = [];
 		this.harnessTestsLoading = false;
+		this.harnessTestReadSeq += 1;
+		this.harnessTestMutationSeq += 1;
 		this.harnessCatalogReadSeq.clear();
 		this.harnessCatalogMutationSeq.clear();
 		this.mutatingHarnessIds = {};
@@ -271,6 +277,8 @@ export class FactoryMissionStore {
 			this.harnessCatalogs = deepClonePlain(STATIC_DEMO_HARNESS_CATALOGS);
 			this.harnessTests = [];
 			this.harnessTestsLoading = false;
+			this.harnessTestReadSeq += 1;
+			this.harnessTestMutationSeq += 1;
 			this.harnessCatalogReadSeq.clear();
 			this.harnessCatalogMutationSeq.clear();
 			this.mutatingHarnessIds = {};
@@ -1571,17 +1579,25 @@ export class FactoryMissionStore {
 			return this.harnessTests;
 		}
 		const gen = this.modeGeneration;
+		const readSeq = ++this.harnessTestReadSeq;
+		const mutSeq = this.harnessTestMutationSeq;
 		const signal = this.modeAbortController?.signal;
 		this.harnessTestsLoading = true;
 		try {
 			const sessions = await factoryApi.listHarnessTests(DEFAULT_API_BASE, signal);
-			if (gen !== this.modeGeneration) return [];
+			if (
+				gen !== this.modeGeneration ||
+				readSeq !== this.harnessTestReadSeq ||
+				mutSeq !== this.harnessTestMutationSeq
+			) {
+				return this.harnessTests;
+			}
 			this.harnessTests = sessions;
 			return sessions;
 		} catch {
 			return this.harnessTests;
 		} finally {
-			if (gen === this.modeGeneration) {
+			if (gen === this.modeGeneration && readSeq === this.harnessTestReadSeq) {
 				this.harnessTestsLoading = false;
 			}
 		}
@@ -1604,6 +1620,9 @@ export class FactoryMissionStore {
 		try {
 			const res = await factoryApi.startHarnessTest(payload, DEFAULT_API_BASE, signal);
 			if (gen !== this.modeGeneration) return { ok: false };
+			this.harnessTestMutationSeq += 1;
+			this.harnessTestReadSeq += 1;
+			this.harnessTestsLoading = false;
 			this.harnessTests = [
 				res.session,
 				...this.harnessTests.filter((s) => s.id !== res.session.id)
@@ -1671,6 +1690,9 @@ export class FactoryMissionStore {
 		try {
 			const res = await factoryApi.stopHarnessTest(testId, DEFAULT_API_BASE, signal);
 			if (gen !== this.modeGeneration) return { ok: false };
+			this.harnessTestMutationSeq += 1;
+			this.harnessTestReadSeq += 1;
+			this.harnessTestsLoading = false;
 			this.harnessTests = this.harnessTests.map((s) => (s.id === testId ? res.session : s));
 			this.showNotice('info', `Stopped harness test (${res.session.harness_id})`, 'Rex pane killed and scratch files cleaned up.');
 			return { ok: true, session: res.session };

@@ -155,6 +155,8 @@ pub struct AppState {
     gate_reconcile_backoff: Mutex<BTreeMap<(&'static str, String), GateReconcileBackoff>>,
     /// Ephemeral interactive harness test sessions launched from Web Hub (never creates Runs/Requirements).
     harness_tests: Mutex<BTreeMap<String, HarnessTestSession>>,
+    /// Per-`test_id` async locks serializing stop/cleanup mutations.
+    harness_test_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     pub memory_sync_lock: Arc<AsyncRwLock<()>>,
 }
 
@@ -210,6 +212,11 @@ impl AppState {
         } else {
             discover_configured_tracker_plugins(None)
         };
+        let recovered_harness_tests = if demo_mode {
+            BTreeMap::new()
+        } else {
+            load_harness_tests_registry(&work_root)
+        };
         Arc::new(Self {
             store: Arc::new(Mutex::new(store)),
             transport,
@@ -238,7 +245,8 @@ impl AppState {
             tracker_sync_locks: Mutex::new(BTreeMap::new()),
             tracker_comment_locks: Mutex::new(BTreeMap::new()),
             gate_reconcile_backoff: Mutex::new(BTreeMap::new()),
-            harness_tests: Mutex::new(BTreeMap::new()),
+            harness_tests: Mutex::new(recovered_harness_tests),
+            harness_test_locks: Mutex::new(BTreeMap::new()),
             memory_sync_lock: Arc::new(AsyncRwLock::new(())),
         })
     }
@@ -1060,9 +1068,33 @@ impl AppState {
         self.work_root.join("harness-tests")
     }
 
+    pub fn harness_tests_registry_path(&self) -> PathBuf {
+        self.harness_tests_root().join("registry.json")
+    }
+
     pub fn harness_test_dir(&self, test_id: &str) -> ApiResult<PathBuf> {
         validate_safe_id(test_id, "test_id")?;
         Ok(self.harness_tests_root().join(test_id))
+    }
+
+    pub fn harness_test_lock(&self, test_id: &str) -> ApiResult<Arc<AsyncMutex<()>>> {
+        let mut locks = self
+            .harness_test_locks
+            .lock()
+            .map_err(|_| ApiError::Internal("harness_test_locks mutex poisoned".into()))?;
+        Ok(locks
+            .entry(test_id.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone())
+    }
+
+    fn persist_harness_tests_locked(&self, map: &BTreeMap<String, HarnessTestSession>) {
+        if self.demo_mode {
+            return;
+        }
+        if let Err(err) = save_harness_tests_registry(&self.work_root, map) {
+            tracing::warn!("failed to persist harness tests registry: {err}");
+        }
     }
 
     pub fn insert_harness_test(&self, session: HarnessTestSession) -> ApiResult<()> {
@@ -1085,6 +1117,7 @@ impl AppState {
                 guard.remove(&id);
             }
         }
+        self.persist_harness_tests_locked(&guard);
         Ok(())
     }
 
@@ -1131,7 +1164,86 @@ impl AppState {
         if ended_at_ms.is_some() && entry.ended_at_ms.is_none() {
             entry.ended_at_ms = ended_at_ms;
         }
-        Ok(Some(entry.clone()))
+        let cloned = entry.clone();
+        self.persist_harness_tests_locked(&guard);
+        Ok(Some(cloned))
+    }
+
+    /// Conditionally apply a live `mux.block_status` probe ONLY when the authoritative registry
+    /// entry is still `Running`, preventing a concurrent `STOP` from ever being overwritten.
+    /// Always returns the authoritative post-check entry from the registry.
+    pub fn update_harness_test_status_if_running(
+        &self,
+        id: &str,
+        status: HarnessTestStatus,
+        exit_code: Option<i32>,
+        ended_at_ms: Option<i64>,
+    ) -> ApiResult<Option<HarnessTestSession>> {
+        let mut guard = self
+            .harness_tests
+            .lock()
+            .map_err(|_| ApiError::Internal("harness_tests mutex poisoned".into()))?;
+        let Some(entry) = guard.get_mut(id) else {
+            return Ok(None);
+        };
+        let mut changed = false;
+        if entry.status == HarnessTestStatus::Running && status != HarnessTestStatus::Running {
+            entry.status = status;
+            if exit_code.is_some() {
+                entry.exit_code = exit_code;
+            }
+            if ended_at_ms.is_some() && entry.ended_at_ms.is_none() {
+                entry.ended_at_ms = ended_at_ms;
+            }
+            changed = true;
+        }
+        let cloned = entry.clone();
+        if changed {
+            self.persist_harness_tests_locked(&guard);
+        }
+        Ok(Some(cloned))
+    }
+
+    /// Reconcile live Rex liveness for all tracked `Running` harness test sessions without
+    /// ever terminating human-controlled sessions or resurrecting `Stopped` sessions.
+    pub async fn reconcile_harness_tests(&self) -> ApiResult<Vec<HarnessTestSession>> {
+        let snapshot = self.list_harness_tests()?;
+        if self.demo_mode {
+            return Ok(snapshot);
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        for session in snapshot {
+            if session.status != HarnessTestStatus::Running {
+                continue;
+            }
+            match self.mux.block_status(&session.mux_handle).await {
+                Ok(factory_mux::BlockStatus::Running) => {}
+                Ok(factory_mux::BlockStatus::Exited { exit_code }) => {
+                    let _ = self.update_harness_test_status_if_running(
+                        &session.id,
+                        HarnessTestStatus::Exited,
+                        exit_code,
+                        Some(now_ms),
+                    );
+                }
+                Ok(factory_mux::BlockStatus::Missing) => {
+                    let _ = self.update_harness_test_status_if_running(
+                        &session.id,
+                        HarnessTestStatus::Missing,
+                        None,
+                        Some(now_ms),
+                    );
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        "harness test `{}` block_status probe failed: {err}",
+                        session.id
+                    );
+                }
+            }
+        }
+        // Return the authoritative post-reconciliation snapshot from the registry!
+        self.list_harness_tests()
     }
 
     pub fn gate_response_path(&self, attempt_id: &str, gate_id: &str) -> ApiResult<PathBuf> {
@@ -1937,4 +2049,45 @@ fn discover_configured_tracker_plugins(
     config_dir: Option<&Path>,
 ) -> BTreeMap<String, Arc<dyn TrackerPlugin>> {
     discover_tracker_plugins_with_roots(config_dir, None)
+}
+
+fn load_harness_tests_registry(work_root: &Path) -> BTreeMap<String, HarnessTestSession> {
+    let path = work_root.join("harness-tests").join("registry.json");
+    let raw = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return BTreeMap::new(),
+        Err(err) => {
+            tracing::warn!(
+                "failed to read harness tests registry `{}`: {err}",
+                path.display()
+            );
+            return BTreeMap::new();
+        }
+    };
+    match serde_json::from_slice::<Vec<HarnessTestSession>>(&raw) {
+        Ok(list) => list.into_iter().map(|s| (s.id.clone(), s)).collect(),
+        Err(err) => {
+            tracing::warn!(
+                "corrupt harness tests registry `{}` ignored: {err}",
+                path.display()
+            );
+            BTreeMap::new()
+        }
+    }
+}
+
+fn save_harness_tests_registry(
+    work_root: &Path,
+    map: &BTreeMap<String, HarnessTestSession>,
+) -> std::io::Result<()> {
+    let dir = work_root.join("harness-tests");
+    std::fs::create_dir_all(&dir)?;
+    let dest = dir.join("registry.json");
+    let tmp = dir.join(format!(".registry.{}.tmp", Uuid::new_v4().simple()));
+    let sessions: Vec<&HarnessTestSession> = map.values().collect();
+    let payload = serde_json::to_vec_pretty(&sessions)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    std::fs::write(&tmp, payload)?;
+    std::fs::rename(&tmp, &dest)?;
+    Ok(())
 }

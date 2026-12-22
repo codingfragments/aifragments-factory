@@ -158,6 +158,10 @@
 												{session.extensions.length} ext · {session.skills.length} skill
 											</span>
 										{/if}
+									{:else}
+										<span class="text-ctp-overlay1">
+											direct binary PTY (no model/MCP flags injected)
+										</span>
 									{/if}
 								</div>
 

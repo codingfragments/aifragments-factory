@@ -316,3 +316,32 @@ export function harnessTestStatusBadge(
 			return { label: 'stopped', tone: 'muted' };
 	}
 }
+
+/**
+ * Check whether a target working directory belongs to a registered repository whose owning
+ * Project explicitly enables `trust_project_pi`. Matches daemon policy enforcement.
+ */
+export function cwdAllowsProjectTrust(
+	cwd: string | null | undefined,
+	projects: Project[],
+	repositories: Repository[]
+): boolean {
+	const raw = cwd?.trim();
+	if (!raw) return false;
+	const norm = raw.replace(/\/+$/, '') || '/';
+	const projectById = new Map(projects.map((p) => [p.id, p]));
+	const matchedProjectIds = new Set<string>();
+	for (const repo of repositories) {
+		const repoRaw = repo.local_path?.trim();
+		if (!repoRaw) continue;
+		const repoNorm = repoRaw.replace(/\/+$/, '') || '/';
+		if (norm === repoNorm || norm.startsWith(`${repoNorm}/`)) {
+			matchedProjectIds.add(repo.project_id);
+		}
+	}
+	if (matchedProjectIds.size === 0) return false;
+	for (const pid of matchedProjectIds) {
+		if (!projectById.get(pid)?.trust_project_pi) return false;
+	}
+	return true;
+}

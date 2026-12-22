@@ -3,6 +3,7 @@
 	import {
 		agentDirModeLabel,
 		collectProjectRepoCwdOptions,
+		cwdAllowsProjectTrust,
 		harnessesForNode,
 		harnessKindLabel,
 		nodeProvidesHarness,
@@ -70,6 +71,23 @@
 	const missingPiModels = $derived(
 		Boolean(selectedProfile && selectedProfile.kind === 'pi' && resolvedModels.models.length === 0)
 	);
+
+	const effectivePreviewCwd = $derived(
+		cwdMode === 'project' ? selectedRepoPath : cwdMode === 'custom' ? customCwd : null
+	);
+	const cwdAllowsTrust = $derived(
+		cwdAllowsProjectTrust(
+			effectivePreviewCwd,
+			missionStore.snapshot.projects ?? [],
+			missionStore.snapshot.repositories ?? []
+		)
+	);
+
+	$effect(() => {
+		if (!cwdAllowsTrust && trustProjectPi) {
+			trustProjectPi = false;
+		}
+	});
 
 	const canLaunch = $derived(
 		!busy &&
@@ -168,7 +186,7 @@
 				persona_id: selectedPersona.id,
 				cwd: resolvedCwd,
 				prompt: prompt.trim() ? prompt.trim() : null,
-				trust_project_pi: selectedProfile.kind === 'pi' ? trustProjectPi : null
+				trust_project_pi: selectedProfile.kind === 'pi' && cwdAllowsTrust ? trustProjectPi : false
 			});
 			if (!res.ok || !res.session) {
 				error = res.error ?? 'Failed to start harness test session.';
@@ -296,7 +314,7 @@
 						{/if}
 					{:else}
 						<span class="text-ctp-subtext0">
-							Spawns <code class="text-ctp-text">{selectedProfile.binary}</code> directly in an interactive Rex PTY pane with <code class="text-ctp-text">keep_open=true</code>.
+							Spawns <code class="text-ctp-text">{selectedProfile.binary}</code> directly in an interactive Rex PTY pane (<code class="text-ctp-text">keep_open=true</code>) without injecting model, MCP, or extension flags. Persona instructions are sent only when an optional initial prompt is entered.
 						</span>
 					{/if}
 				</div>
@@ -378,9 +396,24 @@
 				<span>Focus Rex pane automatically after launch</span>
 			</label>
 			{#if selectedProfile?.kind === 'pi'}
-				<label class="inline-flex items-center gap-1.5 cursor-pointer">
-					<input type="checkbox" bind:checked={trustProjectPi} class="accent-ctp-lavender" />
-					<span>Trust project <code class="font-mono">.pi</code> (<code class="font-mono">--approve</code>)</span>
+				<label
+					class="inline-flex items-center gap-1.5 {cwdAllowsTrust ? 'cursor-pointer' : 'opacity-55 cursor-not-allowed'}"
+					title={cwdAllowsTrust
+						? 'Owning project permits --approve'
+						: 'Requires a registered project repo with trust_project_pi enabled'}
+				>
+					<input
+						type="checkbox"
+						disabled={!cwdAllowsTrust}
+						bind:checked={trustProjectPi}
+						class="accent-ctp-lavender"
+					/>
+					<span>
+						Trust project <code class="font-mono">.pi</code> (<code class="font-mono">--approve</code>)
+						{#if !cwdAllowsTrust}
+							<span class="text-[10px] text-ctp-overlay1">(enforced --no-approve)</span>
+						{/if}
+					</span>
 				</label>
 			{/if}
 		</div>
