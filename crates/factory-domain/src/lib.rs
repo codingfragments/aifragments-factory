@@ -610,6 +610,7 @@ mod tests {
         CommentTrackerPrLinkResponse::export_all_to(&out_dir)
             .expect("export CommentTrackerPrLinkResponse");
         HarnessTestStatus::export_all_to(&out_dir).expect("export HarnessTestStatus");
+        HarnessSelectionReason::export_all_to(&out_dir).expect("export HarnessSelectionReason");
         HarnessTestSession::export_all_to(&out_dir).expect("export HarnessTestSession");
         StartHarnessTestRequest::export_all_to(&out_dir).expect("export StartHarnessTestRequest");
         StartHarnessTestResponse::export_all_to(&out_dir).expect("export StartHarnessTestResponse");
@@ -791,6 +792,7 @@ mod tests {
             "UpdateProjectHarnessRequest",
             "UpdateProjectHarnessResponse",
             "HarnessTestStatus",
+            "HarnessSelectionReason",
             "HarnessTestSession",
             "StartHarnessTestRequest",
             "StartHarnessTestResponse",

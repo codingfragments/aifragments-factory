@@ -231,6 +231,19 @@ pub enum GateModalKind {
         draft: QuestionDraft,
         editing_custom: bool,
     },
+    HarnessSelection {
+        stage_id: String,
+        stage_label: String,
+        persona_id: String,
+        blocked_harness_id: String,
+        reason: HarnessSelectionReason,
+        compatible_harness_ids: Vec<String>,
+        node_id: NodeId,
+        cursor: usize,
+        selected_idx: Option<usize>,
+        allow_apply_to_run: bool,
+        apply_to_run: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -358,6 +371,28 @@ impl GateModalState {
                 draft: QuestionDraft::from_question(question),
                 editing_custom: false,
             },
+            GatePayload::HarnessSelection {
+                stage_id,
+                stage_label,
+                persona_id,
+                blocked_harness_id,
+                reason,
+                compatible_harness_ids,
+                node_id,
+                allow_apply_to_run,
+            } => GateModalKind::HarnessSelection {
+                stage_id: stage_id.clone(),
+                stage_label: stage_label.clone().unwrap_or_else(|| stage_id.clone()),
+                persona_id: persona_id.clone(),
+                blocked_harness_id: blocked_harness_id.clone(),
+                reason: *reason,
+                compatible_harness_ids: compatible_harness_ids.clone(),
+                node_id: node_id.clone(),
+                cursor: 0,
+                selected_idx: None,
+                allow_apply_to_run: *allow_apply_to_run,
+                apply_to_run: false,
+            },
         };
         Self {
             gate_id: gate.id.clone(),
@@ -381,6 +416,26 @@ impl GateModalState {
                 } else {
                     Ok(serde_json::json!({ "approved": decision, "note": trimmed }))
                 }
+            }
+            GateModalKind::HarnessSelection {
+                compatible_harness_ids,
+                selected_idx,
+                apply_to_run,
+                ..
+            } => {
+                let Some(idx) = selected_idx else {
+                    return Err(
+                        "Explicitly select a compatible harness with Space before submitting."
+                            .into(),
+                    );
+                };
+                let chosen = compatible_harness_ids
+                    .get(*idx)
+                    .ok_or_else(|| "no compatible harness available on this node".to_string())?;
+                Ok(serde_json::json!({
+                    "harness_id": chosen,
+                    "apply_to_run": *apply_to_run,
+                }))
             }
             GateModalKind::HumanStageDecision {
                 transitions,
@@ -1275,7 +1330,37 @@ impl App {
             }
             _ => None,
         };
-        self.modal = Some(ActiveModal::Gate(GateModalState::from_gate(&gate)));
+        let mut modal = GateModalState::from_gate(&gate);
+        if let GateModalKind::HarnessSelection {
+            ref persona_id,
+            ref node_id,
+            ref mut compatible_harness_ids,
+            ..
+        } = modal.kind
+            && !self.snapshot.harness_profiles.is_empty()
+        {
+            let node = self.snapshot.nodes.iter().find(|n| &n.id == node_id);
+            let persona = self.snapshot.personas.iter().find(|p| &p.id == persona_id);
+            let mut live: Vec<String> = self
+                .snapshot
+                .harness_profiles
+                .iter()
+                .filter(|hp| {
+                    hp.kind == HarnessKind::Pi
+                        && node.is_none_or(|n| {
+                            n.provided_harnesses.is_empty()
+                                || n.provided_harnesses.iter().any(|h| h == &hp.id)
+                        })
+                        && hp.supports_persona(persona_id)
+                        && persona.is_none_or(|p| !hp.effective_models_for_persona(p).is_empty())
+                })
+                .map(|hp| hp.id.clone())
+                .collect();
+            live.sort();
+            live.dedup();
+            *compatible_harness_ids = live;
+        }
+        self.modal = Some(ActiveModal::Gate(modal));
         conc_cmd
     }
 
@@ -1473,6 +1558,37 @@ impl App {
         };
 
         match &mut gm.kind {
+            GateModalKind::HarnessSelection {
+                compatible_harness_ids,
+                cursor,
+                selected_idx,
+                allow_apply_to_run,
+                apply_to_run,
+                ..
+            } => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *cursor = cursor.saturating_sub(1);
+                    None
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if *cursor + 1 < compatible_harness_ids.len() {
+                        *cursor += 1;
+                    }
+                    None
+                }
+                KeyCode::Char(' ') => {
+                    if *cursor < compatible_harness_ids.len() {
+                        *selected_idx = Some(*cursor);
+                    }
+                    None
+                }
+                KeyCode::Char('r') if *allow_apply_to_run => {
+                    *apply_to_run = !*apply_to_run;
+                    None
+                }
+                KeyCode::Enter => submit(gm, &mut self.submitting),
+                _ => None,
+            },
             GateModalKind::StageApproval {
                 approved,
                 note,

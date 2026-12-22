@@ -244,6 +244,7 @@ export function emptyHarnessProfileDraft(): HarnessProfile {
 		declined_skills: [],
 		declined_extensions: [],
 		declined_mcp_servers: [],
+		declined_personas: [],
 		stage_env: {},
 		env_passthrough: [],
 		mcp_allowlist: { servers: [] },

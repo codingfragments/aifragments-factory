@@ -356,6 +356,7 @@ mod tests {
             declined_skills: vec![],
             declined_extensions: vec![],
             declined_mcp_servers: vec![],
+            declined_personas: vec![],
             stage_env: Default::default(),
             env_passthrough: vec![],
             mcp_allowlist: McpAllowlist::default(),

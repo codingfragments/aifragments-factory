@@ -178,10 +178,14 @@
 		}
 	}
 
-	// ---- Toggle Inherited Capability Decline directly on selected Harness Profile ----
+	// ---- Toggle Inherited Capability or Persona Decline directly on selected Harness Profile ----
 	let updatingCapability = $state(false);
 	async function toggleDeclinedCapability(
-		field: 'declined_skills' | 'declined_extensions' | 'declined_mcp_servers',
+		field:
+			| 'declined_skills'
+			| 'declined_extensions'
+			| 'declined_mcp_servers'
+			| 'declined_personas',
 		value: string
 	) {
 		if (!selectedProfile || profileMutationBusy) return;
@@ -910,6 +914,7 @@
 								<thead class="border-b border-ctp-surface0 text-[10px] uppercase tracking-wider text-ctp-overlay1">
 									<tr>
 										<th class="py-2 pr-3">Persona</th>
+										<th class="py-2 pr-3">Support</th>
 										<th class="py-2 pr-3">Mapping</th>
 										<th class="py-2 pr-3">Primary Model</th>
 										<th class="py-2 pr-3">Fallbacks</th>
@@ -921,10 +926,26 @@
 									{#each personaMappings as { persona, alignment } (persona.id)}
 										{@const primary = alignment.effectiveModels[0]}
 										{@const fallbacks = alignment.effectiveModels.slice(1)}
-										<tr class="hover:bg-ctp-base/40">
+										{@const personaDeclined = (selectedProfile.declined_personas ?? []).includes(persona.id)}
+										<tr class="hover:bg-ctp-base/40 {personaDeclined ? 'opacity-70' : ''}">
 											<td class="py-2.5 pr-3">
 												<div class="font-medium text-ctp-text">{persona.name}</div>
 												<div class="font-mono text-[10px] text-ctp-overlay1">{persona.id}</div>
+											</td>
+											<td class="py-2.5 pr-3">
+												<button
+													type="button"
+													disabled={profileMutationBusy || updatingCapability}
+													onclick={() => void toggleDeclinedCapability('declined_personas', persona.id)}
+													title={personaDeclined
+														? 'Declined on this harness (workflow stages needing this persona will ask you to pick another harness). Click to re-enable.'
+														: 'Supported on this harness. Click to decline this persona.'}
+													class="rounded border px-2 py-0.5 text-[10px] font-medium cursor-pointer disabled:opacity-50 {personaDeclined
+														? 'border-ctp-yellow/55 bg-ctp-yellow/15 text-ctp-yellow hover:bg-ctp-yellow/25'
+														: 'border-ctp-green/40 bg-ctp-green/12 text-ctp-status-green hover:bg-ctp-green/20'}"
+												>
+													{personaDeclined ? 'Declined' : 'Supported'}
+												</button>
 											</td>
 											<td class="py-2.5 pr-3">
 												{#if alignment.modelSource === 'persona_mapping'}

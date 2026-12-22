@@ -13026,6 +13026,7 @@ process.stdout.write(JSON.stringify({ changed: true, added: ["gw-alpha/vendor/mo
             declined_skills: vec![],
             declined_extensions: vec![],
             declined_mcp_servers: vec![],
+            declined_personas: vec![],
             stage_env: std::collections::BTreeMap::from([("GW_MODE".into(), "strict".into())]),
             env_passthrough: vec![],
             mcp_allowlist: McpAllowlist::default(),

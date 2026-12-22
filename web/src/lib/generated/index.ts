@@ -76,6 +76,7 @@ export type * from './HarnessModelInfo';
 export type * from './HarnessModelSource';
 export type * from './HarnessProfile';
 export type * from './HarnessProfileActionResponse';
+export type * from './HarnessSelectionReason';
 export type * from './HarnessTestSession';
 export type * from './HarnessTestStatus';
 export type * from './HarnessTier';

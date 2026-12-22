@@ -51,6 +51,10 @@ declined_extensions: Array<string>,
  */
 declined_mcp_servers: Array<string>, 
 /**
+ * Persona IDs explicitly declined by this harness profile (empty = supports every persona).
+ */
+declined_personas: Array<string>, 
+/**
  * Strictly non-secret environment variables injected into launched stage processes
  * (e.g. non-secret feature/endpoint tuning). Secret-looking keys/values are rejected.
  */

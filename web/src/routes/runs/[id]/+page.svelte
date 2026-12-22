@@ -3,17 +3,55 @@
 	import { factoryApi } from '$lib/api';
 	import { formatRunStatus, statusBadgeClasses } from '$lib/board';
 	import TaskHistoryDag from '$lib/components/TaskHistoryDag.svelte';
+	import {
+		isWorkflowExecutableHarness,
+		nodeProvidesHarness,
+		resolveModelsForPersonaOnHarness
+	} from '$lib/harnesses';
 	import { getWorkKindMeta } from '$lib/workflow-dag';
 	import type {
 		ArchCheckReport,
 		AskQuestion,
 		GateRecord,
+		HarnessSelectionReason,
 		JsonValue,
 		PlanConcurrencyReport,
 		StageAttemptStatus,
 		SteerMode
 	} from '$lib/generated';
 	import { missionStore } from '$lib/store.svelte';
+
+	let harnessSelectionChoice = $state<Record<string, string>>({});
+	let harnessSelectionApplyToRun = $state<Record<string, boolean>>({});
+
+	function formatHarnessSelectionReason(reason: HarnessSelectionReason): string {
+		switch (reason) {
+			case 'declined_persona':
+				return 'Persona is explicitly declined on this harness';
+			case 'no_models_configured':
+				return 'No models are mapped for this persona on this harness';
+			case 'node_unsupported':
+				return 'Pinned worker node does not provide this harness';
+		}
+	}
+
+	function liveCompatibleHarnessesForGate(personaId: string, nodeId: string): string[] {
+		const node = missionStore.snapshot.nodes.find((n) => n.id === nodeId);
+		const persona = missionStore.snapshot.personas.find((p) => p.id === personaId);
+		const profiles = missionStore.snapshot.harness_profiles ?? [];
+		return profiles
+			.filter((hp) => {
+				if (!isWorkflowExecutableHarness(hp)) return false;
+				if (node && !nodeProvidesHarness(node, hp.id)) return false;
+				if ((hp.declined_personas ?? []).includes(personaId)) return false;
+				if (persona) {
+					const { models } = resolveModelsForPersonaOnHarness(hp, persona);
+					if (models.length === 0) return false;
+				}
+				return true;
+			})
+			.map((hp) => hp.id);
+	}
 
 	const runId = $derived(page.params.id ?? '');
 	const run = $derived(missionStore.snapshot.runs.find((r) => r.id === runId));
@@ -1236,6 +1274,101 @@
 										</button>
 									{/each}
 								</div>
+							</div>
+						{:else if gate.request.type === 'harness_selection'}
+							{@const hs = gate.request}
+							{@const hasLiveCatalog = (missionStore.snapshot.harness_profiles ?? []).length > 0}
+							{@const liveChoices = liveCompatibleHarnessesForGate(hs.persona_id, hs.node_id)}
+							{@const choices = hasLiveCatalog ? liveChoices : hs.compatible_harness_ids}
+							{@const rawChoice = harnessSelectionChoice[gate.id]}
+							{@const chosenHarness = rawChoice && choices.includes(rawChoice) ? rawChoice : (choices[0] ?? '')}
+							{@const applyToRun = harnessSelectionApplyToRun[gate.id] ?? false}
+							<div class="space-y-3">
+								<div class="space-y-1">
+									<div class="text-sm font-semibold text-ctp-status-yellow">
+										Select Harness for {hs.stage_label ?? hs.stage_id}
+									</div>
+									<p class="text-xs text-ctp-subtext1">
+										Persona <code class="font-mono text-ctp-text">{hs.persona_id}</code> cannot run on
+										<code class="font-mono text-ctp-text">{hs.blocked_harness_id}</code>
+										(node <code class="font-mono text-ctp-text">{hs.node_id}</code>):
+										<strong>{formatHarnessSelectionReason(hs.reason)}</strong>.
+									</p>
+								</div>
+
+								{#if choices.length === 0}
+									<div class="rounded-lg border border-ctp-red/45 bg-ctp-red/12 p-3 text-xs text-ctp-red space-y-1.5">
+										<div>
+											No compatible Pi harness is currently enabled on node <code class="font-mono">{hs.node_id}</code> for persona <code class="font-mono">{hs.persona_id}</code>.
+										</div>
+										<div>
+											Enable or map models on a harness in
+											<a href="/hub?tab=harnesses" class="underline font-semibold text-ctp-lavender">Hub -&gt; Harnesses</a>,
+											then return here to resume (or abort this Run).
+										</div>
+									</div>
+								{:else}
+									<div class="space-y-1.5">
+										<span class="block text-[11px] font-medium text-ctp-subtext0">
+											Compatible Harnesses on <code class="font-mono">{hs.node_id}</code>
+										</span>
+										<div class="flex flex-wrap gap-2">
+											{#each choices as hid (hid)}
+												{@const hp = (missionStore.snapshot.harness_profiles ?? []).find((h) => h.id === hid)}
+												{@const selected = chosenHarness === hid}
+												<button
+													type="button"
+													onclick={() => {
+														harnessSelectionChoice = {
+															...harnessSelectionChoice,
+															[gate.id]: hid
+														};
+													}}
+													class="rounded-md border px-3 py-1.5 text-xs font-mono transition cursor-pointer {selected
+														? 'border-ctp-lavender bg-ctp-lavender/20 text-ctp-lavender font-semibold'
+														: 'border-ctp-surface1 bg-ctp-base text-ctp-subtext1 hover:text-ctp-text'}"
+												>
+													{selected ? '● ' : '○ '}{hp ? `${hp.name} (${hid})` : hid}
+												</button>
+											{/each}
+										</div>
+									</div>
+
+									{#if hs.allow_apply_to_run}
+										<label class="inline-flex items-center gap-2 text-xs text-ctp-subtext1 cursor-pointer">
+											<input
+												type="checkbox"
+												checked={applyToRun}
+												onchange={(ev) => {
+													harnessSelectionApplyToRun = {
+														...harnessSelectionApplyToRun,
+														[gate.id]: (ev.currentTarget as HTMLInputElement).checked
+													};
+												}}
+												class="accent-ctp-lavender"
+											/>
+											<span>
+												Switch this Run's default harness to <code class="font-mono text-ctp-lavender">{chosenHarness}</code> for all remaining stages
+												<span class="text-ctp-overlay1">(unchecked = this stage only)</span>
+											</span>
+										</label>
+									{/if}
+
+									<div class="flex items-center gap-2 pt-1">
+										<button
+											type="button"
+											disabled={!chosenHarness}
+											onclick={() =>
+												void missionStore.resolveGate(gate.id, {
+													harness_id: chosenHarness,
+													apply_to_run: hs.allow_apply_to_run ? applyToRun : false
+												})}
+											class="rounded-md bg-ctp-action-success hover:bg-ctp-action-success-hover px-3.5 py-1.5 text-xs font-semibold text-ctp-action-success-text cursor-pointer disabled:opacity-45"
+										>
+											Use {chosenHarness} &amp; Resume Stage
+										</button>
+									</div>
+								{/if}
 							</div>
 						{/if}
 					</div>
