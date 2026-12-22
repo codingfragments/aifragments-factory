@@ -1088,13 +1088,16 @@ impl AppState {
             .clone())
     }
 
-    fn persist_harness_tests_locked(&self, map: &BTreeMap<String, HarnessTestSession>) {
+    fn persist_harness_tests_locked(
+        &self,
+        map: &BTreeMap<String, HarnessTestSession>,
+    ) -> ApiResult<()> {
         if self.demo_mode {
-            return;
+            return Ok(());
         }
-        if let Err(err) = save_harness_tests_registry(&self.work_root, map) {
-            tracing::warn!("failed to persist harness tests registry: {err}");
-        }
+        save_harness_tests_registry(&self.work_root, map).map_err(|err| {
+            ApiError::Internal(format!("failed to persist harness tests registry: {err}"))
+        })
     }
 
     pub fn insert_harness_test(&self, session: HarnessTestSession) -> ApiResult<()> {
@@ -1102,22 +1105,24 @@ impl AppState {
             .harness_tests
             .lock()
             .map_err(|_| ApiError::Internal("harness_tests mutex poisoned".into()))?;
-        guard.insert(session.id.clone(), session);
+        let mut candidate = guard.clone();
+        candidate.insert(session.id.clone(), session);
         // Keep bounded memory by pruning oldest Stopped sessions when exceeding 50 entries.
         const MAX_TRACKED_HARNESS_TESTS: usize = 50;
-        if guard.len() > MAX_TRACKED_HARNESS_TESTS {
-            let mut stopped: Vec<(i64, String)> = guard
+        if candidate.len() > MAX_TRACKED_HARNESS_TESTS {
+            let mut stopped: Vec<(i64, String)> = candidate
                 .values()
                 .filter(|s| s.status == HarnessTestStatus::Stopped)
                 .map(|s| (s.started_at_ms, s.id.clone()))
                 .collect();
             stopped.sort_by_key(|(ts, _)| *ts);
-            let excess = guard.len().saturating_sub(MAX_TRACKED_HARNESS_TESTS);
+            let excess = candidate.len().saturating_sub(MAX_TRACKED_HARNESS_TESTS);
             for (_, id) in stopped.into_iter().take(excess) {
-                guard.remove(&id);
+                candidate.remove(&id);
             }
         }
-        self.persist_harness_tests_locked(&guard);
+        self.persist_harness_tests_locked(&candidate)?;
+        *guard = candidate;
         Ok(())
     }
 
@@ -1154,10 +1159,15 @@ impl AppState {
             .harness_tests
             .lock()
             .map_err(|_| ApiError::Internal("harness_tests mutex poisoned".into()))?;
-        let Some(entry) = guard.get_mut(id) else {
+        if !guard.contains_key(id) {
             return Ok(None);
-        };
+        }
+        let mut candidate = guard.clone();
+        let entry = candidate.get_mut(id).expect("checked contains_key");
         entry.status = status;
+        if status == HarnessTestStatus::Stopped {
+            entry.takeover_active = false;
+        }
         if exit_code.is_some() {
             entry.exit_code = exit_code;
         }
@@ -1165,12 +1175,13 @@ impl AppState {
             entry.ended_at_ms = ended_at_ms;
         }
         let cloned = entry.clone();
-        self.persist_harness_tests_locked(&guard);
+        self.persist_harness_tests_locked(&candidate)?;
+        *guard = candidate;
         Ok(Some(cloned))
     }
 
-    /// Conditionally apply a live `mux.block_status` probe ONLY when the authoritative registry
-    /// entry is still `Running`, preventing a concurrent `STOP` from ever being overwritten.
+    /// Conditionally apply a live `mux.block_status` / takeover probe ONLY when the authoritative
+    /// registry entry is still `Running`, preventing a concurrent `STOP` from ever being overwritten.
     /// Always returns the authoritative post-check entry from the registry.
     pub fn update_harness_test_status_if_running(
         &self,
@@ -1178,16 +1189,22 @@ impl AppState {
         status: HarnessTestStatus,
         exit_code: Option<i32>,
         ended_at_ms: Option<i64>,
+        takeover_active: Option<bool>,
     ) -> ApiResult<Option<HarnessTestSession>> {
         let mut guard = self
             .harness_tests
             .lock()
             .map_err(|_| ApiError::Internal("harness_tests mutex poisoned".into()))?;
-        let Some(entry) = guard.get_mut(id) else {
+        let Some(existing) = guard.get(id) else {
             return Ok(None);
         };
+        if existing.status != HarnessTestStatus::Running {
+            return Ok(Some(existing.clone()));
+        }
+        let mut candidate = guard.clone();
+        let entry = candidate.get_mut(id).expect("checked existing");
         let mut changed = false;
-        if entry.status == HarnessTestStatus::Running && status != HarnessTestStatus::Running {
+        if status != HarnessTestStatus::Running {
             entry.status = status;
             if exit_code.is_some() {
                 entry.exit_code = exit_code;
@@ -1197,15 +1214,23 @@ impl AppState {
             }
             changed = true;
         }
+        if let Some(tk) = takeover_active
+            && entry.takeover_active != tk
+        {
+            entry.takeover_active = tk;
+            changed = true;
+        }
         let cloned = entry.clone();
         if changed {
-            self.persist_harness_tests_locked(&guard);
+            self.persist_harness_tests_locked(&candidate)?;
+            *guard = candidate;
         }
         Ok(Some(cloned))
     }
 
-    /// Reconcile live Rex liveness for all tracked `Running` harness test sessions without
-    /// ever terminating human-controlled sessions or resurrecting `Stopped` sessions.
+    /// Reconcile live Rex liveness and Pi bridge takeover state for all tracked `Running` harness
+    /// test sessions without ever terminating human-controlled sessions or resurrecting `Stopped`
+    /// sessions.
     pub async fn reconcile_harness_tests(&self) -> ApiResult<Vec<HarnessTestSession>> {
         let snapshot = self.list_harness_tests()?;
         if self.demo_mode {
@@ -1216,14 +1241,36 @@ impl AppState {
             if session.status != HarnessTestStatus::Running {
                 continue;
             }
+            if session.mux_handle.block_id.is_empty() {
+                continue;
+            }
+            let takeover = if session.tier == HarnessTier::Structured {
+                match read_pi_bridge_takeover_state(Path::new(&session.stage_dir)) {
+                    Ok(active) => Some(active),
+                    Err(_) => Some(true), // Fail closed on corrupt/unreadable bridge cursor
+                }
+            } else {
+                None
+            };
             match self.mux.block_status(&session.mux_handle).await {
-                Ok(factory_mux::BlockStatus::Running) => {}
+                Ok(factory_mux::BlockStatus::Running) => {
+                    if takeover.is_some() {
+                        let _ = self.update_harness_test_status_if_running(
+                            &session.id,
+                            HarnessTestStatus::Running,
+                            None,
+                            None,
+                            takeover,
+                        );
+                    }
+                }
                 Ok(factory_mux::BlockStatus::Exited { exit_code }) => {
                     let _ = self.update_harness_test_status_if_running(
                         &session.id,
                         HarnessTestStatus::Exited,
                         exit_code,
                         Some(now_ms),
+                        Some(false),
                     );
                 }
                 Ok(factory_mux::BlockStatus::Missing) => {
@@ -1232,6 +1279,7 @@ impl AppState {
                         HarnessTestStatus::Missing,
                         None,
                         Some(now_ms),
+                        Some(false),
                     );
                 }
                 Err(err) => {
@@ -1286,7 +1334,30 @@ impl AppState {
     ) -> ApiResult<u64> {
         validate_safe_id(attempt_id, "attempt_id")?;
         let stage_dir = self.stage_dir(attempt_id)?;
-        let lock = self.attempt_lock(attempt_id)?;
+        self.dispatch_inbox_command_to_dir(attempt_id, &stage_dir, handle, command)
+            .await
+    }
+
+    pub async fn dispatch_harness_test_inbox_command(
+        &self,
+        test_id: &str,
+        stage_dir: &Path,
+        handle: &MuxHandle,
+        command: HarnessCommand,
+    ) -> ApiResult<u64> {
+        validate_safe_id(test_id, "test_id")?;
+        self.dispatch_inbox_command_to_dir(test_id, stage_dir, handle, command)
+            .await
+    }
+
+    async fn dispatch_inbox_command_to_dir(
+        &self,
+        mailbox_key: &str,
+        stage_dir: &Path,
+        handle: &MuxHandle,
+        command: HarnessCommand,
+    ) -> ApiResult<u64> {
+        let lock = self.attempt_lock(mailbox_key)?;
         let _guard = lock.lock().await;
 
         let current_seq = {
@@ -1295,11 +1366,11 @@ impl AppState {
                     .inbox_seqs
                     .lock()
                     .map_err(|_| ApiError::Internal("inbox_seqs mutex poisoned".into()))?;
-                map.get(attempt_id).copied()
+                map.get(mailbox_key).copied()
             };
             match cached {
                 Some(seq) => seq,
-                None => self.recover_inbox_seq_fail_closed(&stage_dir).await?,
+                None => self.recover_inbox_seq_fail_closed(stage_dir).await?,
             }
         };
 
@@ -1321,7 +1392,7 @@ impl AppState {
                 .inbox_seqs
                 .lock()
                 .map_err(|_| ApiError::Internal("inbox_seqs mutex poisoned".into()))?;
-            map.remove(attempt_id);
+            map.remove(mailbox_key);
         }
 
         self.harness
@@ -1329,7 +1400,7 @@ impl AppState {
                 self.transport.as_ref(),
                 self.mux.as_ref(),
                 handle,
-                &stage_dir,
+                stage_dir,
                 &envelope,
             )
             .await?;
@@ -1339,7 +1410,7 @@ impl AppState {
                 .inbox_seqs
                 .lock()
                 .map_err(|_| ApiError::Internal("inbox_seqs mutex poisoned".into()))?;
-            map.insert(attempt_id.to_string(), next_seq);
+            map.insert(mailbox_key.to_string(), next_seq);
         }
 
         Ok(next_seq)
@@ -2049,6 +2120,31 @@ fn discover_configured_tracker_plugins(
     config_dir: Option<&Path>,
 ) -> BTreeMap<String, Arc<dyn TrackerPlugin>> {
     discover_tracker_plugins_with_roots(config_dir, None)
+}
+
+/// Read authoritative Pi bridge takeover state from `<stage_dir>/bridge-cursor.json`.
+///
+/// - Missing cursor file (`NotFound`) means the bridge has not recorded human takeover (`Ok(false)`).
+/// - Any unreadable or corrupt cursor file, or missing/non-boolean `takeoverActive`, fails closed (`Err`).
+pub fn read_pi_bridge_takeover_state(stage_dir: &Path) -> Result<bool, String> {
+    let cursor_path = stage_dir.join("bridge-cursor.json");
+    let raw = match std::fs::read(&cursor_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(format!("failed to read `{}`: {err}", cursor_path.display()));
+        }
+    };
+    let val: serde_json::Value = serde_json::from_slice(&raw)
+        .map_err(|err| format!("corrupt JSON in `{}`: {err}", cursor_path.display()))?;
+    val.get("takeoverActive")
+        .and_then(|v| v.as_bool())
+        .ok_or_else(|| {
+            format!(
+                "missing boolean `takeoverActive` in `{}`",
+                cursor_path.display()
+            )
+        })
 }
 
 fn load_harness_tests_registry(work_root: &Path) -> BTreeMap<String, HarnessTestSession> {

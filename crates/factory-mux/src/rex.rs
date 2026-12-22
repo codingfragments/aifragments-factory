@@ -313,6 +313,13 @@ fn stderr_indicates_not_found(stderr: &str) -> bool {
         || lower.contains("unknown session")
 }
 
+fn stderr_indicates_session_not_found(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    (lower.contains("session target") && lower.contains("not found"))
+        || lower.contains("no such session")
+        || lower.contains("unknown session")
+}
+
 #[async_trait]
 impl MultiplexerAdapter for RexAdapter {
     fn kind(&self) -> MuxKind {
@@ -555,9 +562,17 @@ impl MultiplexerAdapter for RexAdapter {
     }
 
     async fn kill_session(&self, session_id: &str) -> MuxResult<()> {
-        self.exec_rex_ok(vec!["kill".into(), session_id.to_string()], None)
+        let out = self
+            .exec_rex(vec!["kill".into(), session_id.to_string()], None)
             .await?;
-        Ok(())
+        if out.exit_code == 0 || stderr_indicates_session_not_found(&out.stderr) {
+            return Ok(());
+        }
+        Err(MuxError::CommandFailed {
+            command: format!("rex kill {session_id}"),
+            exit_code: out.exit_code,
+            stderr: out.stderr,
+        })
     }
 
     async fn list_clients(&self) -> MuxResult<Vec<MuxClientInfo>> {
@@ -957,5 +972,32 @@ mod tests {
         assert_eq!(calls[0].stdin.as_deref(), Some(b"--weird-flag".as_slice()));
         assert!(calls[0].args.contains(&"--submit".to_string()));
         assert!(calls[1].args.contains(&"close".to_string()));
+    }
+
+    #[tokio::test]
+    async fn kill_session_treats_explicit_session_not_found_as_absent_but_propagates_other_errors()
+    {
+        let runner = MockRunner::with_responses(vec![
+            RunnerOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "error: session target `sess-gone` not found".into(),
+            },
+            RunnerOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "error: block target `blk-1` not found".into(),
+            },
+            RunnerOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "error: failed to connect to rex daemon".into(),
+            },
+        ]);
+        let adapter = RexAdapter::new(NodeId::local(), None, runner);
+
+        adapter.kill_session("sess-gone").await.unwrap();
+        assert!(adapter.kill_session("sess-block-only").await.is_err());
+        assert!(adapter.kill_session("sess-conn-err").await.is_err());
     }
 }

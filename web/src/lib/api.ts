@@ -783,6 +783,23 @@ export const factoryApi = {
 		);
 	},
 
+	async handbackHarnessTest(
+		testId: string,
+		note?: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<CommandAck> {
+		const body: HandbackRequest = { note: note ?? null };
+		return fetchJson<CommandAck>(
+			`${base}/api/harness-tests/${encodeURIComponent(testId)}/handback`,
+			{
+				method: 'POST',
+				body: JSON.stringify(body),
+				signal
+			}
+		);
+	},
+
 	async stopHarnessTest(
 		testId: string,
 		base = DEFAULT_API_BASE,

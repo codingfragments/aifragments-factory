@@ -37,6 +37,17 @@
 		}
 	}
 
+	async function handleHandback(session: HarnessTestSession) {
+		busyIds = { ...busyIds, [session.id]: true };
+		try {
+			await missionStore.handbackHarnessTest(session.id);
+		} finally {
+			const next = { ...busyIds };
+			delete next[session.id];
+			busyIds = next;
+		}
+	}
+
 	async function handleStop(session: HarnessTestSession) {
 		busyIds = { ...busyIds, [session.id]: true };
 		try {
@@ -124,6 +135,11 @@
 									>
 										{badge.label}
 									</span>
+									{#if session.takeover_active && session.status === 'running'}
+										<span class="rounded-full border border-ctp-yellow/55 bg-ctp-yellow/18 px-2 py-0.5 font-mono text-[10px] font-medium text-ctp-yellow">
+											Takeover Active
+										</span>
+									{/if}
 									<span class="font-semibold text-ctp-text">{session.harness_name}</span>
 									<span class="font-mono text-[10px] text-ctp-subtext0">({session.harness_id})</span>
 									<span class="text-ctp-overlay0">·</span>
@@ -179,14 +195,26 @@
 
 							<div class="flex flex-wrap items-center gap-1.5 shrink-0">
 								{#if session.status !== 'stopped'}
-									<button
-										type="button"
-										disabled={isBusy}
-										onclick={() => void handleFocus(session)}
-										class="rounded bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-2.5 py-1 text-[11px] font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-50"
-									>
-										Open in Rex
-									</button>
+									{#if session.mux_handle.block_id}
+										<button
+											type="button"
+											disabled={isBusy}
+											onclick={() => void handleFocus(session)}
+											class="rounded bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-2.5 py-1 text-[11px] font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-50"
+										>
+											Open in Rex
+										</button>
+									{/if}
+									{#if session.takeover_active && session.status === 'running'}
+										<button
+											type="button"
+											disabled={isBusy}
+											onclick={() => void handleHandback(session)}
+											class="rounded border border-ctp-yellow/55 bg-ctp-yellow/15 hover:bg-ctp-yellow/25 px-2.5 py-1 text-[11px] font-medium text-ctp-yellow cursor-pointer disabled:opacity-50"
+										>
+											Handback
+										</button>
+									{/if}
 									<button
 										type="button"
 										onclick={() => void copyFocusCommand(session)}

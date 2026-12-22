@@ -401,6 +401,7 @@ export class FactoryMissionStore {
 						parsed.event_type === 'state_updated' &&
 						(parsed.reason === 'harness_test_started' ||
 							parsed.reason === 'harness_test_stopped' ||
+							parsed.reason === 'harness_test_handback' ||
 							parsed.reason === 'stream_lag_resync')
 					) {
 						void this.loadHarnessTests();
@@ -1605,7 +1606,7 @@ export class FactoryMissionStore {
 
 	async startHarnessTest(
 		payload: StartHarnessTestRequest
-	): Promise<{ ok: boolean; session?: HarnessTestSession; error?: string }> {
+	): Promise<{ ok: boolean; session?: HarnessTestSession; warning?: string | null; error?: string }> {
 		if (this.staticMode || this.snapshot.demo_mode) {
 			const error =
 				'Live harness tests require a live factoryd instance (restart without --demo).';
@@ -1623,21 +1624,61 @@ export class FactoryMissionStore {
 			this.harnessTestMutationSeq += 1;
 			this.harnessTestReadSeq += 1;
 			this.harnessTestsLoading = false;
-			this.harnessTests = [
-				res.session,
-				...this.harnessTests.filter((s) => s.id !== res.session.id)
-			];
-			this.showNotice(
-				'success',
-				`Started harness test (${res.session.harness_id})`,
-				`Persona ${res.session.persona_name} on ${res.session.node_id}.`,
-				res.session.manual_focus_command
-			);
-			return { ok: true, session: res.session };
+			// Never let a delayed Start response resurrect a session already known to be Stopped!
+			const existing = this.harnessTests.find((s) => s.id === res.session.id);
+			if (!existing || existing.status !== 'stopped') {
+				this.harnessTests = [
+					res.session,
+					...this.harnessTests.filter((s) => s.id !== res.session.id)
+				];
+			}
+			if (res.warning) {
+				this.showNotice(
+					'warn',
+					`Started harness test (${res.session.harness_id}) with warning`,
+					res.warning,
+					res.session.manual_focus_command
+				);
+			} else {
+				this.showNotice(
+					'success',
+					`Started harness test (${res.session.harness_id})`,
+					`Persona ${res.session.persona_name} on ${res.session.node_id}.`,
+					res.session.manual_focus_command
+				);
+			}
+			return { ok: true, session: res.session, warning: res.warning ?? null };
 		} catch (err) {
 			if (gen !== this.modeGeneration) return { ok: false };
 			const error = err instanceof Error ? err.message : String(err);
 			this.showNotice('error', 'Failed to start harness test', error);
+			return { ok: false, error };
+		}
+	}
+
+	async handbackHarnessTest(
+		testId: string,
+		note?: string
+	): Promise<{ ok: boolean; error?: string }> {
+		if (!this.canMutate || this.staticMode) {
+			return { ok: false, error: 'Daemon not connected.' };
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			await factoryApi.handbackHarnessTest(testId, note, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return { ok: false };
+			this.showNotice(
+				'info',
+				'Sent handback to Pi bridge',
+				'Takeover lease release queued; you can now Stop & Clean Up once cleared.'
+			);
+			void this.loadHarnessTests();
+			return { ok: true };
+		} catch (err) {
+			if (gen !== this.modeGeneration) return { ok: false };
+			const error = err instanceof Error ? err.message : String(err);
+			this.showNotice('error', 'Failed to hand back harness test', error);
 			return { ok: false, error };
 		}
 	}
@@ -1693,7 +1734,10 @@ export class FactoryMissionStore {
 			this.harnessTestMutationSeq += 1;
 			this.harnessTestReadSeq += 1;
 			this.harnessTestsLoading = false;
-			this.harnessTests = this.harnessTests.map((s) => (s.id === testId ? res.session : s));
+			const exists = this.harnessTests.some((s) => s.id === testId);
+			this.harnessTests = exists
+				? this.harnessTests.map((s) => (s.id === testId ? res.session : s))
+				: [res.session, ...this.harnessTests];
 			this.showNotice('info', `Stopped harness test (${res.session.harness_id})`, 'Rex pane killed and scratch files cleaned up.');
 			return { ok: true, session: res.session };
 		} catch (err) {

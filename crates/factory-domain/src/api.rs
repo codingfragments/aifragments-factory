@@ -705,6 +705,8 @@ pub struct HarnessTestSession {
     pub skills: Vec<String>,
     pub status: HarnessTestStatus,
     pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub takeover_active: bool,
     #[ts(type = "number")]
     pub started_at_ms: i64,
     #[ts(type = "number | null")]
@@ -733,6 +735,8 @@ pub struct StartHarnessTestRequest {
 pub struct StartHarnessTestResponse {
     pub ok: bool,
     pub session: HarnessTestSession,
+    #[serde(default)]
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

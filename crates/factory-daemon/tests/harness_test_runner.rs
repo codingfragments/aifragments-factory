@@ -23,6 +23,8 @@ struct MockMuxState {
     killed_blocks: Vec<MuxHandle>,
     killed_sessions: Vec<String>,
     block_statuses: BTreeMap<String, BlockStatus>,
+    fail_spawn_block: bool,
+    fail_send_input: bool,
     fail_kill_block: bool,
     fail_kill_session: bool,
     pause_next_status_probe: Option<(Arc<Notify>, Arc<Notify>, BlockStatus)>,
@@ -52,6 +54,12 @@ impl MockMux {
         let mut g = self.inner.lock().unwrap();
         g.fail_kill_block = fail_block;
         g.fail_kill_session = fail_session;
+    }
+
+    fn set_spawn_and_input_failures(&self, fail_spawn: bool, fail_input: bool) {
+        let mut g = self.inner.lock().unwrap();
+        g.fail_spawn_block = fail_spawn;
+        g.fail_send_input = fail_input;
     }
 
     fn pause_next_status_probe(
@@ -88,6 +96,12 @@ impl MultiplexerAdapter for MockMux {
 
     async fn spawn_block(&self, session_id: &str, spec: SpawnSpec) -> MuxResult<MuxHandle> {
         let mut guard = self.inner.lock().unwrap();
+        if guard.fail_spawn_block {
+            return Err(MuxError::InvalidJson {
+                command: "rex window new --json".into(),
+                message: "simulated post-window-create JSON decode error".into(),
+            });
+        }
         guard.next_id += 1;
         let id = guard.next_id;
         let block_id = format!("blk-{id}");
@@ -130,9 +144,15 @@ impl MultiplexerAdapter for MockMux {
     }
 
     async fn send_input(&self, handle: &MuxHandle, text: &str, submit: bool) -> MuxResult<()> {
-        self.inner
-            .lock()
-            .unwrap()
+        let mut guard = self.inner.lock().unwrap();
+        if guard.fail_send_input {
+            return Err(MuxError::CommandFailed {
+                command: "rex send".into(),
+                exit_code: 1,
+                stderr: "simulated PTY send_input failure".into(),
+            });
+        }
+        guard
             .sent_inputs
             .push((handle.clone(), text.to_string(), submit));
         Ok(())
@@ -152,10 +172,11 @@ impl MultiplexerAdapter for MockMux {
             });
         }
         guard.killed_blocks.push(handle.clone());
-        guard.block_statuses.insert(
-            handle.block_id.clone(),
-            BlockStatus::Exited { exit_code: Some(0) },
-        );
+        // Mirror real Rex `block close`: once closed, the block itself probes as `Missing`
+        // even though the enclosing Rex session still exists until `kill_session` succeeds!
+        guard
+            .block_statuses
+            .insert(handle.block_id.clone(), BlockStatus::Missing);
         Ok(())
     }
 
@@ -738,7 +759,8 @@ async fn stop_preserves_state_and_files_on_mux_or_fs_failure_and_allows_retry() 
         HarnessTestStatus::Running
     );
 
-    // 2. Allow kill_block, fail kill_session while block_status is Exited (not Missing) -> 500, files preserved!
+    // 2. Allow kill_block (which leaves block_status == Missing, matching real Rex!),
+    //    fail kill_session -> MUST STILL return 500 and preserve files & retryability!
     mux.set_kill_failures(false, true);
     let fail2 = app
         .clone()
@@ -762,35 +784,39 @@ async fn stop_preserves_state_and_files_on_mux_or_fs_failure_and_allows_retry() 
         HarnessTestStatus::Stopped
     );
 
-    // 3. Filesystem cleanup failure (Unix read-only subdir prevents unlink) -> 500, session NOT Stopped!
+    // 3. Filesystem cleanup failure (only asserted when the OS enforces 0o500 for current UID)
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         mux.set_kill_failures(false, false);
         let stage_dir = test_root.join("stage");
         std::fs::set_permissions(&stage_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
-        let fail_fs = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(format!("/api/harness-tests/{}/stop", started.session.id))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(fail_fs.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert_ne!(
-            state
-                .get_harness_test(&started.session.id)
-                .unwrap()
-                .unwrap()
-                .status,
-            HarnessTestStatus::Stopped
-        );
+        let mode_enforced = std::fs::File::create(stage_dir.join(".perm-probe")).is_err();
+        if mode_enforced {
+            let fail_fs = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/harness-tests/{}/stop", started.session.id))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(fail_fs.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert_ne!(
+                state
+                    .get_harness_test(&started.session.id)
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                HarnessTestStatus::Stopped
+            );
+        }
         // Restore permissions so retry succeeds.
         std::fs::set_permissions(&stage_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_file(stage_dir.join(".perm-probe"));
     }
 
     // 4. Retry stop now succeeds cleanly and marks Stopped!
@@ -1340,6 +1366,317 @@ async fn harness_test_validation_guards_and_token_auth() {
         .await
         .unwrap();
     assert_eq!(r_auth.status(), StatusCode::FORBIDDEN);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn pi_takeover_blocks_destructive_stop_until_explicit_handback() {
+    let (state, mux, tmp) = setup_test_app("takeover-stop", false);
+    let app = build_app(state.clone());
+
+    let start_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/harness-tests")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&StartHarnessTestRequest {
+                        harness_id: DEFAULT_HARNESS_ID.into(),
+                        node_id: "local".into(),
+                        persona_id: "staff-explorer".into(),
+                        cwd: None,
+                        prompt: None,
+                        trust_project_pi: None,
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start_resp.status(), StatusCode::OK);
+    let started: StartHarnessTestResponse = json_body(start_resp).await;
+    let stage_dir = std::path::PathBuf::from(&started.session.stage_dir);
+    let cursor_path = stage_dir.join("bridge-cursor.json");
+    let test_root = state.harness_test_dir(&started.session.id).unwrap();
+
+    // 1. Human types in Rex -> factory-bridge persists `takeoverActive: true`
+    std::fs::write(&cursor_path, r#"{"takeoverActive": true}"#).unwrap();
+
+    // GET reflects `takeover_active: true`
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/harness-tests")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let listed: ListHarnessTestsResponse = json_body(list_resp).await;
+    assert!(listed.sessions[0].takeover_active);
+
+    // STOP MUST be rejected with 409 Conflict — ZERO mux kills, ZERO fs deletion!
+    let stop_blocked = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/harness-tests/{}/stop", started.session.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stop_blocked.status(), StatusCode::CONFLICT);
+    assert!(test_root.exists());
+    {
+        let guard = mux.inner.lock().unwrap();
+        assert!(guard.killed_blocks.is_empty());
+        assert!(guard.killed_sessions.is_empty());
+    }
+
+    // 2. Corrupt bridge-cursor.json MUST fail closed with 409 Conflict too!
+    std::fs::write(&cursor_path, "{corrupt json").unwrap();
+    let stop_corrupt = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/harness-tests/{}/stop", started.session.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stop_corrupt.status(), StatusCode::CONFLICT);
+    assert!(test_root.exists());
+
+    // 3. Explicit handback delivers `ResumeTakeover` to `inbox.jsonl`
+    let hb_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/harness-tests/{}/handback",
+                    started.session.id
+                ))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"note":"done testing"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hb_resp.status(), StatusCode::OK);
+    let inbox_raw = std::fs::read_to_string(stage_dir.join("inbox.jsonl")).unwrap();
+    assert!(inbox_raw.contains("resume_takeover"));
+
+    // 4. Bridge clears `takeoverActive: false` -> Stop now succeeds cleanly!
+    std::fs::write(&cursor_path, r#"{"takeoverActive": false}"#).unwrap();
+    let stop_ok = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/harness-tests/{}/stop", started.session.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stop_ok.status(), StatusCode::OK);
+    assert!(!test_root.exists());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn registry_persistence_failure_rolls_back_spawned_rex_session() {
+    let (state, mux, tmp) = setup_test_app("registry-write-fail", false);
+    // Block atomic rename onto `registry.json` deterministically across all OS / UIDs by
+    // placing a non-empty directory at `registry.json`.
+    let reg_dir = state.harness_tests_registry_path();
+    std::fs::create_dir_all(reg_dir.join("blocker")).unwrap();
+
+    let app = build_app(state.clone());
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/harness-tests")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&StartHarnessTestRequest {
+                        harness_id: DEFAULT_HARNESS_ID.into(),
+                        node_id: "local".into(),
+                        persona_id: "staff-explorer".into(),
+                        cwd: None,
+                        prompt: None,
+                        trust_project_pi: None,
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    // Spawned Rex block + session MUST have been rolled back, and memory registry stays empty!
+    {
+        let guard = mux.inner.lock().unwrap();
+        assert_eq!(guard.spawned.len(), 1);
+        assert_eq!(guard.killed_blocks.len(), 1);
+        assert_eq!(guard.killed_sessions.len(), 1);
+    }
+    assert!(state.list_harness_tests().unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn failed_spawn_with_failed_kill_session_preserves_recoverable_ownership() {
+    let (state, mux, tmp) = setup_test_app("orphan-spawn", false);
+    mux.set_spawn_and_input_failures(true, false);
+    mux.set_kill_failures(false, true);
+
+    let app = build_app(state.clone());
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/harness-tests")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&StartHarnessTestRequest {
+                        harness_id: DEFAULT_HARNESS_ID.into(),
+                        node_id: "local".into(),
+                        persona_id: "staff-explorer".into(),
+                        cwd: None,
+                        prompt: None,
+                        trust_project_pi: None,
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    // Ownership record MUST be persisted and visible via GET so operator can retry Stop!
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/harness-tests")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let listed: ListHarnessTestsResponse = json_body(list_resp).await;
+    assert_eq!(listed.sessions.len(), 1);
+    let orphan = &listed.sessions[0];
+    assert!(orphan.mux_handle.block_id.is_empty());
+    let orphan_root = state.harness_test_dir(&orphan.id).unwrap();
+    assert!(orphan_root.exists());
+
+    // Once Rex recovers, Stop cleans up the orphaned session and directory!
+    mux.set_kill_failures(false, false);
+    let stop_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/harness-tests/{}/stop", orphan.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stop_resp.status(), StatusCode::OK);
+    let stopped: StopHarnessTestResponse = json_body(stop_resp).await;
+    assert_eq!(stopped.session.status, HarnessTestStatus::Stopped);
+    assert!(!orphan_root.exists());
+    assert_eq!(mux.inner.lock().unwrap().killed_sessions.len(), 1);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn pty_prompt_delivery_failure_surfaces_nonfatal_warning() {
+    let (state, mux, tmp) = setup_test_app("pty-warn", false);
+    {
+        let store = state.store.lock().unwrap();
+        store
+            .upsert_harness_profile(&HarnessProfile {
+                id: "codex-warn".into(),
+                name: "Codex Warn".into(),
+                description: String::new(),
+                kind: HarnessKind::Codex,
+                binary: "codex".into(),
+                builtin: false,
+                agent_dir_mode: HarnessAgentDirMode::HostSymlink,
+                managed_agent_dir: None,
+                host_symlinks: vec![],
+                extra_extensions: vec![],
+                extra_skills: vec![],
+                declined_skills: vec![],
+                declined_extensions: vec![],
+                declined_mcp_servers: vec![],
+                stage_env: BTreeMap::new(),
+                env_passthrough: vec![],
+                mcp_allowlist: McpAllowlist::default(),
+                enabled_models: vec![],
+                default_models: vec![],
+                persona_models: BTreeMap::new(),
+                writable_dirs: vec![],
+                catalog_refresh: None,
+            })
+            .unwrap();
+    }
+    mux.set_spawn_and_input_failures(false, true);
+
+    let app = build_app(state.clone());
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/harness-tests")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&StartHarnessTestRequest {
+                        harness_id: "codex-warn".into(),
+                        node_id: "local".into(),
+                        persona_id: "staff-explorer".into(),
+                        cwd: None,
+                        prompt: Some("Hello Codex".into()),
+                        trust_project_pi: None,
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let started: StartHarnessTestResponse = json_body(resp).await;
+    assert_eq!(started.session.status, HarnessTestStatus::Running);
+    assert!(
+        started
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("optional initial prompt could not be delivered")),
+        "expected nonfatal prompt delivery warning, got {:?}",
+        started.warning
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

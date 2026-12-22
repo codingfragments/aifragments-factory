@@ -1211,14 +1211,19 @@ describe('Harness profiles & model catalog mode isolation (P0 #4 / P0 #5)', () =
 			skills: [],
 			status,
 			exit_code: null,
+			takeover_active: false,
 			started_at_ms: 1000,
 			ended_at_ms: status === 'stopped' ? 2000 : null
 		});
 
 		const pendingGets: Array<(resp: Response) => void> = [];
+		let deferStart = false;
+		let resolveDeferredStart!: (resp: Response) => void;
 		const s1 = makeSession('htest-1', 'running');
 		const s2 = makeSession('htest-2', 'running');
 		const s2Stopped = makeSession('htest-2', 'stopped');
+		const s3 = makeSession('htest-3', 'running');
+		const s3Stopped = makeSession('htest-3', 'stopped');
 
 		vi.stubGlobal(
 			'fetch',
@@ -1261,8 +1266,13 @@ describe('Harness profiles & model catalog mode isolation (P0 #4 / P0 #5)', () =
 					});
 				}
 				if (input.endsWith('/api/harness-tests') && init?.method === 'POST') {
+					if (deferStart) {
+						return new Promise<Response>((resolve) => {
+							resolveDeferredStart = resolve;
+						});
+					}
 					return Promise.resolve(
-						new Response(JSON.stringify({ ok: true, session: s2 }), {
+						new Response(JSON.stringify({ ok: true, session: s2, warning: null }), {
 							status: 200,
 							headers: { 'content-type': 'application/json' }
 						})
@@ -1276,9 +1286,25 @@ describe('Harness profiles & model catalog mode isolation (P0 #4 / P0 #5)', () =
 						})
 					);
 				}
+				if (input.endsWith('/api/harness-tests/htest-2/handback') && init?.method === 'POST') {
+					return Promise.resolve(
+						new Response(JSON.stringify({ ok: true, seq: 1, cmd_id: 'cmd-1' }), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
 				if (input.endsWith('/api/harness-tests/htest-2/stop') && init?.method === 'POST') {
 					return Promise.resolve(
 						new Response(JSON.stringify({ ok: true, session: s2Stopped }), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				if (input.endsWith('/api/harness-tests/htest-3/stop') && init?.method === 'POST') {
+					return Promise.resolve(
+						new Response(JSON.stringify({ ok: true, session: s3Stopped }), {
 							status: 200,
 							headers: { 'content-type': 'application/json' }
 						})
@@ -1370,5 +1396,55 @@ describe('Harness profiles & model catalog mode isolation (P0 #4 / P0 #5)', () =
 		);
 		await getDuringStop;
 		expect(store.harnessTests.find((s) => s.id === 'htest-2')?.status).toBe('stopped');
+
+		// 4. Handback posts cleanly
+		const hb = await store.handbackHarnessTest('htest-2');
+		expect(hb.ok).toBe(true);
+		// Flush handback's triggered GET
+		while (pendingGets.length > 0) {
+			pendingGets.shift()!(
+				new Response(JSON.stringify({ sessions: [s2Stopped, s1] }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				})
+			);
+		}
+		await Promise.resolve();
+
+		// 5. Delayed Start POST resolving AFTER Stop must NEVER resurrect htest-3 back to running,
+		//    and must still surface nonfatal delivery warnings!
+		deferStart = true;
+		const slowStart = store.startHarnessTest({
+			harness_id: 'pi-plain',
+			node_id: 'local',
+			persona_id: 'staff-explorer',
+			cwd: null,
+			prompt: 'hello',
+			trust_project_pi: false
+		});
+		// Simulate another client/SSE discovering htest-3 and stopping it before POST returns.
+		store.harnessTests = [s3, ...store.harnessTests];
+		const stoppedS3 = await store.stopHarnessTest('htest-3');
+		expect(stoppedS3.ok).toBe(true);
+		expect(store.harnessTests.find((s) => s.id === 'htest-3')?.status).toBe('stopped');
+
+		resolveDeferredStart(
+			new Response(
+				JSON.stringify({
+					ok: true,
+					session: s3,
+					warning: 'optional initial prompt could not be delivered'
+				}),
+				{
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				}
+			)
+		);
+		const slowRes = await slowStart;
+		expect(slowRes.ok).toBe(true);
+		expect(slowRes.warning).toContain('optional initial prompt');
+		expect(store.harnessTests.find((s) => s.id === 'htest-3')?.status).toBe('stopped');
+		expect(store.notice?.tone).toBe('warn');
 	});
 });
