@@ -118,6 +118,177 @@ export interface WorkflowGroupSection {
 	workflows: WorkflowSpecV2[];
 }
 
+export type WorkflowUseCaseFilter =
+	| 'all'
+	| 'core'
+	| 'methodology'
+	| 'custom'
+	| 'parallel_dag'
+	| 'stacked'
+	| 'fast_low_gates'
+	| 'spec_tdd'
+	| 'readonly_docs';
+
+export interface WorkflowFilterPill {
+	id: WorkflowUseCaseFilter;
+	label: string;
+	hint: string;
+}
+
+export const WORKFLOW_FILTER_PILLS: readonly WorkflowFilterPill[] = [
+	{ id: 'all', label: 'All', hint: 'Show every workflow' },
+	{ id: 'core', label: 'Core', hint: 'Work-type defaults (feature, bug, refactor, spike, docs)' },
+	{ id: 'methodology', label: 'Methodology', hint: 'GSD, Superpowers TDD, OpenSpec, Ralph, BMAD' },
+	{ id: 'custom', label: 'Custom', hint: 'User-authored YAML workflows' },
+	{ id: 'parallel_dag', label: 'Parallel DAG', hint: 'Fans out independent Changes concurrently' },
+	{ id: 'stacked', label: 'Stacked PRs', hint: 'Branches dependent Changes off parent PRs' },
+	{ id: 'fast_low_gates', label: 'Fast / Low Gates', hint: '0–1 human gates for rapid flow' },
+	{ id: 'spec_tdd', label: 'Spec & TDD Rigor', hint: 'Multi-stage review, TDD, or PRD/spec sign-offs' },
+	{ id: 'readonly_docs', label: 'Read-Only / Docs', hint: 'Zero-PR spikes or documentation workflows' }
+];
+
+export interface WorkflowRowOverview {
+	group: WorkflowGroupKind;
+	groupLabel: string;
+	fanOutLabel: string;
+	concurrencyBadge: string | null;
+	overlapGuard: boolean;
+	branchLabel: string;
+	outerCount: number;
+	innerCount: number;
+	humanGateCount: number;
+	waitSensorCount: number;
+	isParallelDag: boolean;
+	isStacked: boolean;
+	isReadOnlyOrDocs: boolean;
+}
+
+export function getWorkflowRowOverview(wf: WorkflowSpecV2): WorkflowRowOverview {
+	const group = classifyWorkflowGroup(wf.id);
+	const groupLabel = group === 'core' ? 'Core' : group === 'methodology' ? 'Methodology' : 'Custom';
+	const loop = wf.stages.find((s) => s.kind === 'change_loop') ?? null;
+	const innerStages = loop?.stages ?? [];
+	const allStages = [...wf.stages, ...innerStages];
+	const humanGateCount = allStages.filter((s) => s.kind === 'human').length;
+	const waitSensorCount = allStages.filter((s) => s.kind === 'wait').length;
+	const execMode = loop?.execution ?? null;
+	const isParallelDag = execMode === 'dependency_dag';
+	const isStacked = wf.delivery.branch_strategy === 'stacked';
+	const flatPr = !loop && isFlatDeliveryWorkflow(wf);
+	const isReadOnlyOrDocs =
+		(!loop && !flatPr) ||
+		wf.workflow_family.includes('doc') ||
+		wf.workflow_family.includes('spike') ||
+		wf.id.includes('doc') ||
+		wf.id.includes('spike');
+
+	const fanOutLabel = loop
+		? isParallelDag
+			? '1..N Changes · Parallel DAG'
+			: '1..N Changes · Sequential'
+		: flatPr
+			? 'Single Change (1 PR)'
+			: 'Read-only · 0 PRs';
+
+	const concurrencyBadge =
+		loop?.max_concurrent_changes != null
+			? `max ${loop.max_concurrent_changes} active`
+			: isParallelDag
+				? 'unbounded'
+				: null;
+
+	return {
+		group,
+		groupLabel,
+		fanOutLabel,
+		concurrencyBadge,
+		overlapGuard: loop?.concurrency_policy === 'block_on_overlap',
+		branchLabel: isStacked ? 'Stacked PRs' : 'Rebase on main',
+		outerCount: wf.stages.length,
+		innerCount: innerStages.length,
+		humanGateCount,
+		waitSensorCount,
+		isParallelDag,
+		isStacked,
+		isReadOnlyOrDocs
+	};
+}
+
+export function matchesWorkflowFilter(
+	wf: WorkflowSpecV2,
+	filter: WorkflowUseCaseFilter
+): boolean {
+	if (filter === 'all') return true;
+	const ov = getWorkflowRowOverview(wf);
+	switch (filter) {
+		case 'core':
+			return ov.group === 'core';
+		case 'methodology':
+			return ov.group === 'methodology';
+		case 'custom':
+			return ov.group === 'custom';
+		case 'parallel_dag':
+			return ov.isParallelDag;
+		case 'stacked':
+			return ov.isStacked;
+		case 'fast_low_gates':
+			return ov.humanGateCount <= 1;
+		case 'spec_tdd':
+			return (
+				wf.id.includes('tdd') ||
+				wf.id.includes('spec') ||
+				wf.id.includes('bmad') ||
+				ov.innerCount >= 9 ||
+				ov.humanGateCount >= 3
+			);
+		case 'readonly_docs':
+			return ov.isReadOnlyOrDocs;
+	}
+}
+
+export type WorkflowPageSize = 'all' | 5 | 10;
+
+export function filterAndPaginateWorkflows(
+	workflows: readonly WorkflowSpecV2[],
+	opts: {
+		filter: WorkflowUseCaseFilter;
+		query?: string;
+		page?: number;
+		pageSize?: WorkflowPageSize;
+	}
+): {
+	filtered: WorkflowSpecV2[];
+	items: WorkflowSpecV2[];
+	page: number;
+	totalPages: number;
+} {
+	const needle = (opts.query ?? '').trim().toLowerCase();
+	const filtered = workflows.filter((wf) => {
+		if (!matchesWorkflowFilter(wf, opts.filter)) return false;
+		if (!needle) return true;
+		const hay = `${wf.id} ${wf.workflow_family} ${wf.summary ?? ''} ${wf.best_use ?? ''} ${wf.description ?? ''}`.toLowerCase();
+		return hay.includes(needle);
+	});
+	const pageSize = opts.pageSize ?? 'all';
+	if (pageSize === 'all') {
+		return {
+			filtered,
+			items: filtered,
+			page: 1,
+			totalPages: 1
+		};
+	}
+	const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+	const safePage = Math.min(totalPages, Math.max(1, Math.floor(opts.page ?? 1)));
+	const start = (safePage - 1) * pageSize;
+	return {
+		filtered,
+		items: filtered.slice(start, start + pageSize),
+		page: safePage,
+		totalPages
+	};
+}
+
 export function groupWorkflowsForCatalog(workflows: readonly WorkflowSpecV2[]): WorkflowGroupSection[] {
 	const core: WorkflowSpecV2[] = [];
 	const methodology: WorkflowSpecV2[] = [];

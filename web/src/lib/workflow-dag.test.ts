@@ -7,14 +7,17 @@ import {
 	clampZoom,
 	classifyWorkflowGroup,
 	computeFitScale,
+	filterAndPaginateWorkflows,
 	formatStageKindPlain,
 	getWorkKindMeta,
+	getWorkflowRowOverview,
 	groupWorkflowsForCatalog,
 	isFlatDeliveryWorkflow,
 	recommendWorkflowIdForWorkKind,
 	REQUIREMENT_WORK_KINDS,
 	resolveWorkflowSelection,
 	shouldClearSelectionOnRecoveryCollapse,
+	WORKFLOW_FILTER_PILLS,
 	zoomAroundPoint
 } from './workflow-dag';
 
@@ -425,5 +428,50 @@ describe('workflow-dag glossary, grouping, selection & collision-free compound S
 		const worldAfterY = (160 - z.panY) / z.scale;
 		expect(worldAfterX).toBeCloseTo(worldBeforeX, 6);
 		expect(worldAfterY).toBeCloseTo(worldBeforeY, 6);
+	});
+
+	test('filters and paginates Workflow Catalog rows cleanly across use-case pills and search queries', () => {
+		expect(WORKFLOW_FILTER_PILLS.length).toBeGreaterThanOrEqual(8);
+
+		const parallel = filterAndPaginateWorkflows(BUILTIN_WORKFLOWS, { filter: 'parallel_dag' });
+		expect(parallel.filtered.map((w) => w.id)).toEqual(['gsd-waves-v2', 'ralph-oracle-v2']);
+
+		const stacked = filterAndPaginateWorkflows(BUILTIN_WORKFLOWS, { filter: 'stacked' });
+		expect(stacked.filtered.map((w) => w.id)).toEqual(['refactor-stacked-v2', 'gsd-waves-v2']);
+
+		const lowGates = filterAndPaginateWorkflows(BUILTIN_WORKFLOWS, { filter: 'fast_low_gates' });
+		expect(lowGates.filtered.map((w) => w.id)).toContain('bugfix-fast-v2');
+		expect(lowGates.filtered.map((w) => w.id)).toContain('ralph-oracle-v2');
+
+		const roDocs = filterAndPaginateWorkflows(BUILTIN_WORKFLOWS, { filter: 'readonly_docs' });
+		expect(roDocs.filtered.map((w) => w.id)).toEqual(['research-spike-v2', 'doc-sync-v2']);
+
+		// Paged mode (5 per page across 10 built-ins)
+		const p1 = filterAndPaginateWorkflows(BUILTIN_WORKFLOWS, {
+			filter: 'all',
+			page: 1,
+			pageSize: 5
+		});
+		expect(p1.totalPages).toBe(2);
+		expect(p1.items).toHaveLength(5);
+		const p2 = filterAndPaginateWorkflows(BUILTIN_WORKFLOWS, {
+			filter: 'all',
+			page: 99,
+			pageSize: 5
+		});
+		expect(p2.page).toBe(2);
+		expect(p2.items).toHaveLength(5);
+
+		// Search query narrows cleanly
+		const searched = filterAndPaginateWorkflows(BUILTIN_WORKFLOWS, {
+			filter: 'all',
+			query: 'oracle'
+		});
+		expect(searched.filtered.map((w) => w.id)).toEqual(['ralph-oracle-v2']);
+
+		const gsdOv = getWorkflowRowOverview(BUILTIN_WORKFLOWS.find((w) => w.id === 'gsd-waves-v2')!);
+		expect(gsdOv.concurrencyBadge).toBe('max 3 active');
+		expect(gsdOv.overlapGuard).toBe(true);
+		expect(gsdOv.branchLabel).toBe('Stacked PRs');
 	});
 });

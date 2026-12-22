@@ -11,9 +11,14 @@
 		WorkflowStageSpecV2
 	} from '$lib/generated';
 	import {
+		filterAndPaginateWorkflows,
 		formatStageKindPlain,
 		formatTerminalTarget,
-		groupWorkflowsForCatalog
+		getWorkflowRowOverview,
+		matchesWorkflowFilter,
+		WORKFLOW_FILTER_PILLS,
+		type WorkflowPageSize,
+		type WorkflowUseCaseFilter
 	} from '$lib/workflow-dag';
 	import {
 		awarenessAttentionCount,
@@ -30,7 +35,6 @@
 		memoryDocsRevision,
 		parsePersonaFormDraft,
 		personaToFormDraft,
-		summarizeWorkflowStages,
 		type PersonaFormDraft
 	} from '$lib/hub';
 	import { missionStore } from '$lib/store.svelte';
@@ -77,8 +81,14 @@
 
 	const currentMemoryDocsRev = $derived(memoryDocsRevision(missionStore.snapshot.memory_docs));
 
-	// ---- Workflow Catalog state ----
-	let selectedWorkflowId = $state<string | null>(null);
+	// ---- Workflow Catalog table + side-panel / full-screen drawer state ----
+	let inspectedWorkflowId = $state<string | null>(null);
+	let workflowDetailFullscreen = $state(false);
+	let workflowFilter = $state<WorkflowUseCaseFilter>('all');
+	let workflowSearch = $state('');
+	let workflowPageSize = $state<WorkflowPageSize>('all');
+	let workflowPage = $state(1);
+	let workflowDrawerScrollEl = $state<HTMLDivElement | null>(null);
 
 	// P1-4 & P2-3: Reset page-local modal and search state whenever mode/connection generation changes.
 	let lastObservedSnapshotGen = -1;
@@ -132,9 +142,54 @@
 	});
 
 	const effectiveWorkflows = $derived(missionStore.workflows);
-	const selectedWorkflow = $derived(
-		effectiveWorkflows.find((w) => w.id === selectedWorkflowId) ?? effectiveWorkflows[0] ?? null
+	const workflowTable = $derived(
+		filterAndPaginateWorkflows(effectiveWorkflows, {
+			filter: workflowFilter,
+			query: workflowSearch,
+			page: workflowPage,
+			pageSize: workflowPageSize
+		})
 	);
+	const inspectedWorkflow = $derived(
+		inspectedWorkflowId
+			? (effectiveWorkflows.find((w) => w.id === inspectedWorkflowId) ?? null)
+			: null
+	);
+
+	function openWorkflowDetail(workflowId: string, fullscreen = false) {
+		inspectedWorkflowId = workflowId;
+		workflowDetailFullscreen = fullscreen;
+		if (workflowDrawerScrollEl) {
+			workflowDrawerScrollEl.scrollTop = 0;
+		}
+	}
+
+	function closeWorkflowDetail() {
+		inspectedWorkflowId = null;
+		workflowDetailFullscreen = false;
+	}
+
+	function selectWorkflowFilter(f: WorkflowUseCaseFilter) {
+		workflowFilter = f;
+		workflowPage = 1;
+	}
+
+	function setWorkflowPageSize(size: WorkflowPageSize) {
+		workflowPageSize = size;
+		workflowPage = 1;
+	}
+
+	$effect(() => {
+		if (activeTab !== 'workflows' && inspectedWorkflowId !== null) {
+			closeWorkflowDetail();
+		}
+	});
+
+	function handleGlobalKeydown(e: KeyboardEvent) {
+		if (e.key === 'Escape' && inspectedWorkflow) {
+			closeWorkflowDetail();
+		}
+	}
 
 	const skillsCatalog = $derived(buildSkillsExtensionsCatalog(missionStore.snapshot.personas));
 	const unackedAwarenessCount = $derived(
@@ -380,6 +435,8 @@
 	}
 </script>
 
+<svelte:window onkeydown={handleGlobalKeydown} />
+
 <div class="w-full space-y-5">
 	<div class="flex flex-wrap items-start justify-between gap-3">
 		<div>
@@ -564,72 +621,274 @@
 				</div>
 			{/if}
 
-			<div class="grid lg:grid-cols-[320px_minmax(0,1fr)] gap-4 items-start">
-				<div class="space-y-4">
-					{#each groupWorkflowsForCatalog(effectiveWorkflows) as section (section.group)}
-						<div class="space-y-2">
-							<div class="px-1">
-								<div class="text-[11px] font-semibold uppercase tracking-wider text-ctp-subtext0">
-									{section.title} ({section.workflows.length})
-								</div>
-								<div class="text-[10px] text-ctp-overlay1">{section.subtitle}</div>
-							</div>
-							{#each section.workflows as wf (wf.id)}
-								{@const stageSummary = summarizeWorkflowStages(wf)}
-								{@const meta = getWorkflowDisplayMeta(wf)}
-								{@const isSelected = selectedWorkflow?.id === wf.id}
+			<!-- Filter Pills + Search + Scroll/Paging Toolbar -->
+			<div class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-3.5 space-y-3">
+				<div class="flex flex-wrap items-center justify-between gap-3">
+					<div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter workflows by use case">
+						{#each WORKFLOW_FILTER_PILLS as pill (pill.id)}
+							{@const count = effectiveWorkflows.filter((w) => matchesWorkflowFilter(w, pill.id)).length}
+							{@const active = workflowFilter === pill.id}
+							{#if pill.id === 'all' || count > 0}
 								<button
 									type="button"
-									onclick={() => (selectedWorkflowId = wf.id)}
-									class="w-full text-left rounded-xl border p-3.5 transition cursor-pointer space-y-1.5 {isSelected
-										? 'border-ctp-lavender/60 bg-ctp-lavender/12'
-										: 'border-ctp-surface0 bg-ctp-mantle hover:border-ctp-surface1'}"
+									aria-pressed={active}
+									title={pill.hint}
+									onclick={() => selectWorkflowFilter(pill.id)}
+									class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition cursor-pointer {active
+										? 'border-ctp-lavender/70 bg-ctp-lavender/18 text-ctp-lavender'
+										: 'border-ctp-surface1 bg-ctp-base text-ctp-subtext1 hover:border-ctp-surface2 hover:text-ctp-text'}"
 								>
-									<div class="flex items-center justify-between gap-2">
-										<span class="font-mono text-xs font-semibold text-ctp-text">{wf.id}</span>
-										<span class="rounded border border-ctp-surface1 bg-ctp-base px-1.5 py-0.5 font-mono text-[10px] text-ctp-subtext0">
-											{wf.delivery.branch_strategy === 'stacked' ? 'stacked PRs' : 'rebase on main'}
-										</span>
-									</div>
-									<p class="text-[11px] text-ctp-text leading-snug">{meta.summary}</p>
-									{#if meta.bestUse}
-										<p class="text-[10px] text-ctp-subtext1 leading-snug">
-											<span class="font-semibold text-ctp-teal">Best use:</span>
-											{meta.bestUse}
-										</p>
-									{/if}
-									<div class="flex flex-wrap gap-1.5 pt-1 text-[10px] font-mono text-ctp-subtext0">
-										<span>{stageSummary.outerCount} outer</span>
-										{#if stageSummary.changeLoopCount > 0}
-											<span>· Change (1 PR) fan-out</span>
-										{/if}
-										{#if stageSummary.changeExecutionMode}
-											<span>· {stageSummary.changeExecutionMode === 'dependency_dag' ? 'parallel DAG' : 'sequential'}</span>
-										{/if}
-										<span>· {stageSummary.humanGateCount} gate{stageSummary.humanGateCount === 1 ? '' : 's'}</span>
-										{#if stageSummary.waitSensorCount > 0}
-											<span>· {stageSummary.waitSensorCount} sensor</span>
-										{/if}
-									</div>
+									<span>{pill.label}</span>
+									<span class="font-mono text-[10px] opacity-80">{count}</span>
+								</button>
+							{/if}
+						{/each}
+					</div>
+
+					<div class="flex flex-wrap items-center gap-2 text-xs">
+						<input
+							type="search"
+							bind:value={workflowSearch}
+							oninput={() => (workflowPage = 1)}
+							placeholder="Filter by ID, summary, or use case…"
+							aria-label="Search workflows"
+							class="w-56 rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1 text-xs text-ctp-text placeholder:text-ctp-overlay0 focus:border-ctp-lavender focus:outline-none"
+						/>
+						<div
+							class="inline-flex items-center rounded-md border border-ctp-surface1 bg-ctp-base divide-x divide-ctp-surface0 font-mono text-[10px]"
+							role="group"
+							aria-label="Table scroll or pagination mode"
+						>
+							{#each (['all', 5, 10] as const) as sz (String(sz))}
+								<button
+									type="button"
+									aria-pressed={workflowPageSize === sz}
+									onclick={() => setWorkflowPageSize(sz)}
+									class="px-2 py-1 transition cursor-pointer {workflowPageSize === sz
+										? 'bg-ctp-lavender/18 text-ctp-lavender font-semibold'
+										: 'text-ctp-subtext0 hover:text-ctp-text'}"
+								>
+									{sz === 'all' ? 'Scroll all' : `${sz}/page`}
 								</button>
 							{/each}
 						</div>
-					{/each}
+					</div>
 				</div>
 
-				{#if selectedWorkflow}
-					{@const selectedMeta = getWorkflowDisplayMeta(selectedWorkflow)}
-					<div class="min-w-0 rounded-xl border border-ctp-surface0 bg-ctp-mantle p-5 space-y-4 text-xs">
-						<div class="flex flex-wrap items-start justify-between gap-3 border-b border-ctp-surface0 pb-3">
-							<div class="space-y-2 w-full">
-								<div class="flex flex-wrap items-center gap-2">
-									<h2 class="text-base font-semibold text-ctp-text font-mono">
-										{selectedWorkflow.id}
-									</h2>
-									<span class="rounded bg-ctp-lavender/15 border border-ctp-lavender/40 px-2 py-0.5 font-mono text-[10px] text-ctp-lavender">
-										v{selectedWorkflow.version} · {selectedWorkflow.workflow_family}
-									</span>
-								</div>
+				<!-- Full-Width Scrollable Workflow Table (preserves own scroll independently of side panel) -->
+				<div class="overflow-auto max-h-[calc(100vh-300px)] rounded-lg border border-ctp-surface0 bg-ctp-base">
+					{#if workflowTable.items.length === 0}
+						<div class="p-6 text-center text-xs text-ctp-subtext0">
+							No workflows match the current filter.
+						</div>
+					{:else}
+						<table class="w-full text-left border-collapse text-xs">
+							<thead class="sticky top-0 z-10 bg-ctp-mantle border-b border-ctp-surface0 text-[10px] uppercase tracking-wider text-ctp-subtext0">
+								<tr>
+									<th class="px-3.5 py-2.5 font-semibold w-[220px]">Workflow</th>
+									<th class="px-3.5 py-2.5 font-semibold">Main Summary &amp; Best Use</th>
+									<th class="px-3.5 py-2.5 font-semibold w-[205px]">Fan-Out &amp; Concurrency</th>
+									<th class="px-3.5 py-2.5 font-semibold w-[145px]">Delivery</th>
+									<th class="px-3.5 py-2.5 font-semibold w-[140px]">Gates &amp; Steps</th>
+									<th class="px-3.5 py-2.5 font-semibold text-right w-[135px]">Inspect</th>
+								</tr>
+							</thead>
+							<tbody class="divide-y divide-ctp-surface0">
+								{#each workflowTable.items as wf (wf.id)}
+									{@const meta = getWorkflowDisplayMeta(wf)}
+									{@const ov = getWorkflowRowOverview(wf)}
+									{@const isSelected = inspectedWorkflowId === wf.id}
+									<tr
+										onclick={() => openWorkflowDetail(wf.id, false)}
+										class="transition cursor-pointer align-top {isSelected
+											? 'bg-ctp-lavender/12'
+											: 'hover:bg-ctp-mantle/70'}"
+									>
+										<td class="px-3.5 py-3">
+											<div class="font-mono text-xs font-semibold text-ctp-text">{wf.id}</div>
+											<div class="flex flex-wrap items-center gap-1.5 mt-1">
+												<span
+													class="rounded border px-1.5 py-0.2 font-mono text-[9.5px] {ov.group === 'core'
+														? 'border-ctp-blue/45 bg-ctp-blue/12 text-ctp-status-blue'
+														: ov.group === 'methodology'
+															? 'border-ctp-mauve/45 bg-ctp-mauve/12 text-ctp-mauve'
+															: 'border-ctp-teal/45 bg-ctp-teal/12 text-ctp-teal'}"
+												>
+													{ov.groupLabel}
+												</span>
+												<span class="font-mono text-[10px] text-ctp-overlay1">v{wf.version}</span>
+											</div>
+										</td>
+										<td class="px-3.5 py-3 space-y-1 max-w-xl">
+											<p class="text-xs text-ctp-text leading-snug">{meta.summary}</p>
+											{#if meta.bestUse}
+												<p class="text-[11px] text-ctp-subtext1 leading-snug">
+													<span class="font-semibold text-ctp-teal">Best use:</span>
+													{meta.bestUse}
+												</p>
+											{/if}
+										</td>
+										<td class="px-3.5 py-3 space-y-1 font-mono text-[10.5px]">
+											<div class="text-ctp-text font-medium">{ov.fanOutLabel}</div>
+											<div class="flex flex-wrap gap-1">
+												{#if ov.concurrencyBadge}
+													<span class="rounded border border-ctp-teal/40 bg-ctp-teal/10 px-1.5 py-0.2 text-[9.5px] text-ctp-teal">
+														{ov.concurrencyBadge}
+													</span>
+												{/if}
+												{#if ov.overlapGuard}
+													<span class="rounded border border-ctp-yellow/40 bg-ctp-yellow/10 px-1.5 py-0.2 text-[9.5px] text-ctp-status-yellow">
+														overlap-guard
+													</span>
+												{/if}
+											</div>
+										</td>
+										<td class="px-3.5 py-3 font-mono text-[10.5px]">
+											<span
+												class="inline-block rounded border px-1.5 py-0.5 text-[10px] {ov.isStacked
+													? 'border-ctp-mauve/45 bg-ctp-mauve/12 text-ctp-mauve'
+													: 'border-ctp-surface1 bg-ctp-mantle text-ctp-subtext1'}"
+											>
+												{ov.branchLabel}
+											</span>
+											<div class="text-[10px] text-ctp-overlay1 mt-1">
+												merge: {wf.delivery.merge_mode}
+											</div>
+										</td>
+										<td class="px-3.5 py-3 font-mono text-[10.5px] text-ctp-subtext1 space-y-0.5">
+											<div>
+												<span class="text-ctp-status-yellow font-semibold">{ov.humanGateCount}</span>
+												human gate{ov.humanGateCount === 1 ? '' : 's'}
+											</div>
+											{#if ov.waitSensorCount > 0}
+												<div>
+													<span class="text-ctp-lavender font-semibold">{ov.waitSensorCount}</span>
+													wait sensor{ov.waitSensorCount === 1 ? '' : 's'}
+												</div>
+											{/if}
+											<div class="text-[10px] text-ctp-overlay1">
+												{ov.outerCount} outer{ov.innerCount > 0 ? ` · ${ov.innerCount} inner` : ''}
+											</div>
+										</td>
+										<td class="px-3.5 py-3 text-right">
+											<div class="inline-flex items-center gap-1">
+												<button
+													type="button"
+													onclick={(e) => {
+														e.stopPropagation();
+														openWorkflowDetail(wf.id, false);
+													}}
+													class="rounded border border-ctp-lavender/45 bg-ctp-lavender/12 hover:bg-ctp-lavender/22 px-2 py-1 text-[11px] font-medium text-ctp-lavender cursor-pointer"
+												>
+													Details →
+												</button>
+												<button
+													type="button"
+													title="Open full-screen DAG & specification"
+													aria-label="Open {wf.id} full screen"
+													onclick={(e) => {
+														e.stopPropagation();
+														openWorkflowDetail(wf.id, true);
+													}}
+													class="rounded border border-ctp-surface1 bg-ctp-mantle hover:bg-ctp-surface0 px-1.5 py-1 text-[11px] text-ctp-subtext1 hover:text-ctp-text cursor-pointer"
+												>
+													⤢
+												</button>
+											</div>
+										</td>
+									</tr>
+								{/each}
+							</tbody>
+						</table>
+					{/if}
+				</div>
+
+				<!-- Footer count + Pagination Controls -->
+				<div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-ctp-subtext0">
+					<div>
+						Showing <strong class="text-ctp-text">{workflowTable.items.length}</strong> of
+						<strong class="text-ctp-text">{workflowTable.filtered.length}</strong> matching workflows
+						({effectiveWorkflows.length} total) · Click any row to open the side panel.
+					</div>
+					{#if workflowPageSize !== 'all' && workflowTable.totalPages > 1}
+						<div class="inline-flex items-center gap-1.5 font-mono text-[10.5px]">
+							<button
+								type="button"
+								disabled={workflowTable.page <= 1}
+								onclick={() => (workflowPage = Math.max(1, workflowTable.page - 1))}
+								class="rounded border border-ctp-surface1 bg-ctp-base px-2 py-0.5 text-ctp-subtext1 hover:text-ctp-text disabled:opacity-35 cursor-pointer"
+							>
+								← Prev
+							</button>
+							<span class="px-1 text-ctp-text">
+								Page {workflowTable.page} / {workflowTable.totalPages}
+							</span>
+							<button
+								type="button"
+								disabled={workflowTable.page >= workflowTable.totalPages}
+								onclick={() => (workflowPage = Math.min(workflowTable.totalPages, workflowTable.page + 1))}
+								class="rounded border border-ctp-surface1 bg-ctp-base px-2 py-0.5 text-ctp-subtext1 hover:text-ctp-text disabled:opacity-35 cursor-pointer"
+							>
+								Next →
+							</button>
+						</div>
+					{/if}
+				</div>
+			</div>
+
+			<!-- Independent-Scroll Slide-Over Side Panel / Full-Screen Workflow Detail Drawer -->
+			{#if inspectedWorkflow}
+				{@const selectedMeta = getWorkflowDisplayMeta(inspectedWorkflow)}
+				{@const selectedOv = getWorkflowRowOverview(inspectedWorkflow)}
+				<div class="fixed inset-0 z-40">
+					<!-- Backdrop -->
+					<button
+						type="button"
+						aria-label="Close workflow detail panel"
+						onclick={closeWorkflowDetail}
+						class="fixed inset-0 bg-ctp-crust/65 backdrop-blur-[1px] cursor-default"
+					></button>
+
+					<!-- Drawer / Full-Screen Panel with its OWN independent scroll container -->
+					<div
+						role="dialog"
+						aria-modal="true"
+						aria-label="Workflow details for {inspectedWorkflow.id}"
+						class="fixed z-50 flex flex-col bg-ctp-mantle border border-ctp-surface1 shadow-2xl {workflowDetailFullscreen
+							? 'inset-3 rounded-xl'
+							: 'inset-y-0 right-0 w-full max-w-4xl border-l border-y-0 border-r-0'}"
+					>
+						<!-- Sticky Drawer Header -->
+						<div class="shrink-0 px-5 py-3.5 border-b border-ctp-surface0 bg-ctp-base/90 flex flex-wrap items-center justify-between gap-3 {workflowDetailFullscreen ? 'rounded-t-xl' : ''}">
+							<div class="flex flex-wrap items-center gap-2 min-w-0">
+								<h2 class="text-base font-semibold text-ctp-text font-mono truncate">
+									{inspectedWorkflow.id}
+								</h2>
+								<span class="rounded bg-ctp-lavender/15 border border-ctp-lavender/40 px-2 py-0.5 font-mono text-[10px] text-ctp-lavender">
+									v{inspectedWorkflow.version} · {selectedOv.groupLabel} · {inspectedWorkflow.workflow_family}
+								</span>
+							</div>
+							<div class="flex items-center gap-2 text-xs">
+								<button
+									type="button"
+									onclick={() => (workflowDetailFullscreen = !workflowDetailFullscreen)}
+									class="rounded-md border border-ctp-surface1 bg-ctp-mantle hover:bg-ctp-surface0 px-2.5 py-1 text-[11px] font-medium text-ctp-text cursor-pointer"
+								>
+									{workflowDetailFullscreen ? '⤡ Dock Side Panel' : '⤢ Full Screen'}
+								</button>
+								<button
+									type="button"
+									onclick={closeWorkflowDetail}
+									class="rounded-md border border-ctp-surface1 bg-ctp-mantle hover:bg-ctp-surface0 px-2.5 py-1 text-[11px] text-ctp-subtext1 hover:text-ctp-text cursor-pointer"
+								>
+									Close ✕
+								</button>
+							</div>
+						</div>
+
+						<!-- Independent Scrollable Body -->
+						<div bind:this={workflowDrawerScrollEl} class="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
+							<div class="space-y-2">
 								<p class="text-xs font-medium text-ctp-text leading-relaxed">
 									{selectedMeta.summary}
 								</p>
@@ -643,161 +902,157 @@
 									<p class="text-ctp-subtext1 leading-relaxed">{selectedMeta.description}</p>
 								{/if}
 							</div>
-						</div>
 
-						<div class="grid sm:grid-cols-2 xl:grid-cols-4 gap-2.5">
-							<div class="rounded-lg border border-ctp-surface0 bg-ctp-base p-2.5">
-								<div class="text-[10px] uppercase tracking-wider text-ctp-subtext0">Branch Strategy</div>
-								<div class="font-mono text-ctp-text font-semibold mt-0.5">
-									{selectedWorkflow.delivery.branch_strategy}
+							<div class="grid sm:grid-cols-2 xl:grid-cols-4 gap-2.5">
+								<div class="rounded-lg border border-ctp-surface0 bg-ctp-base p-2.5">
+									<div class="text-[10px] uppercase tracking-wider text-ctp-subtext0">Branch Strategy</div>
+									<div class="font-mono text-ctp-text font-semibold mt-0.5">
+										{selectedOv.branchLabel}
+									</div>
+									<div class="text-[10px] text-ctp-subtext0 mt-0.5">
+										merge: {inspectedWorkflow.delivery.merge_mode}
+									</div>
 								</div>
-								<div class="text-[10px] text-ctp-subtext0 mt-0.5">
-									merge: {selectedWorkflow.delivery.merge_mode}
+								<div class="rounded-lg border border-ctp-surface0 bg-ctp-base p-2.5">
+									<div class="text-[10px] uppercase tracking-wider text-ctp-subtext0">Plan Invalidation</div>
+									<div class="font-mono text-ctp-text font-semibold mt-0.5">
+										{inspectedWorkflow.delivery.on_plan_invalidated}
+									</div>
+									<div class="text-[10px] text-ctp-subtext0 mt-0.5">
+										max revisions: {inspectedWorkflow.delivery.max_plan_revisions}
+									</div>
+								</div>
+								<div class="rounded-lg border border-ctp-surface0 bg-ctp-base p-2.5">
+									<div class="text-[10px] uppercase tracking-wider text-ctp-subtext0">Conflict Policy</div>
+									<div class="font-mono text-ctp-text font-semibold mt-0.5">
+										{inspectedWorkflow.delivery.conflict_policy.mode}
+									</div>
+									<div class="text-[10px] text-ctp-subtext0 mt-0.5">
+										{inspectedWorkflow.delivery.conflict_policy.resolver_persona} → {inspectedWorkflow.delivery.conflict_policy.verifier_persona}
+									</div>
+								</div>
+								<div class="rounded-lg border border-ctp-surface0 bg-ctp-base p-2.5">
+									<div class="text-[10px] uppercase tracking-wider text-ctp-subtext0">Task Memory Cap</div>
+									<div class="font-mono text-ctp-text font-semibold mt-0.5">
+										{Math.round(inspectedWorkflow.memory_defaults.task_max_bytes / 1024)} KiB
+									</div>
+									<div class="text-[10px] text-ctp-subtext0 mt-0.5">
+										{inspectedWorkflow.memory_defaults.task_max_bytes.toLocaleString()} bytes per slice
+									</div>
 								</div>
 							</div>
-							<div class="rounded-lg border border-ctp-surface0 bg-ctp-base p-2.5">
-								<div class="text-[10px] uppercase tracking-wider text-ctp-subtext0">Plan Invalidation</div>
-								<div class="font-mono text-ctp-text font-semibold mt-0.5">
-									{selectedWorkflow.delivery.on_plan_invalidated}
-								</div>
-								<div class="text-[10px] text-ctp-subtext0 mt-0.5">
-									max revisions: {selectedWorkflow.delivery.max_plan_revisions}
-								</div>
+
+							<!-- Full Interactive Compound Workflow Steps DAG (zoom/pan + collapse/expand) -->
+							<div class="rounded-xl border border-ctp-surface0 bg-ctp-base/70 p-3.5">
+								<WorkflowStepsDag workflow={inspectedWorkflow} />
 							</div>
-							<div class="rounded-lg border border-ctp-surface0 bg-ctp-base p-2.5">
-								<div class="text-[10px] uppercase tracking-wider text-ctp-subtext0">Conflict Policy</div>
-								<div class="font-mono text-ctp-text font-semibold mt-0.5">
-									{selectedWorkflow.delivery.conflict_policy.mode}
-								</div>
-								<div class="text-[10px] text-ctp-subtext0 mt-0.5">
-									{selectedWorkflow.delivery.conflict_policy.resolver_persona} → {selectedWorkflow.delivery.conflict_policy.verifier_persona}
-								</div>
-							</div>
-							<div class="rounded-lg border border-ctp-surface0 bg-ctp-base p-2.5">
-								<div class="text-[10px] uppercase tracking-wider text-ctp-subtext0">Task Memory Cap</div>
-								<div class="font-mono text-ctp-text font-semibold mt-0.5">
-									{Math.round(selectedWorkflow.memory_defaults.task_max_bytes / 1024)} KiB
-								</div>
-								<div class="text-[10px] text-ctp-subtext0 mt-0.5">
-									{selectedWorkflow.memory_defaults.task_max_bytes.toLocaleString()} bytes per slice
-								</div>
-							</div>
-						</div>
 
-						<!-- Interactive Compound Workflow Steps DAG (#44) -->
-						<div class="rounded-xl border border-ctp-surface0 bg-ctp-base/70 p-3.5">
-							<WorkflowStepsDag workflow={selectedWorkflow} />
-						</div>
-
-						<details class="rounded-lg border border-ctp-surface0 bg-ctp-base/50 p-3">
-							<summary class="text-[11px] font-semibold uppercase tracking-wider text-ctp-subtext0 cursor-pointer select-none">
-								Raw Declarative Stage List ({selectedWorkflow.stages.length} outer stages)
-							</summary>
-							<div class="space-y-2 mt-3">
-								{#each selectedWorkflow.stages as stage, idx (stage.id)}
-									<div class="rounded-lg border border-ctp-surface0 bg-ctp-base p-3 space-y-2">
-										<div class="flex flex-wrap items-center justify-between gap-2">
-											<div class="flex flex-wrap items-center gap-2">
-												<span class="font-mono text-[10px] text-ctp-overlay1">#{idx + 1}</span>
-												<span class="font-semibold text-ctp-text">
-													{stage.label ?? stage.id}
-												</span>
-												<span class="font-mono text-[11px] text-ctp-overlay1">{stage.id}</span>
-												<span
-													title="YAML kind: {stage.kind}"
-													class="rounded border px-1.5 py-0.5 font-mono text-[10px] {stageKindBadgeClass(stage.kind)}"
-												>
-													{formatStageKindPlain(stage.kind)}
-												</span>
-												<span class="rounded border border-ctp-surface1 bg-ctp-mantle px-1.5 py-0.5 font-mono text-[10px] text-ctp-subtext0">
-													col:{stage.board_column}
-												</span>
-											</div>
-											<div class="flex flex-wrap items-center gap-1.5 text-[10px] font-mono text-ctp-subtext0">
-												{#if stage.persona}
-													<span class="text-ctp-lavender">@{stage.persona}</span>
-												{/if}
-												{#if stage.sensor}
-													<span class="text-ctp-teal">
-														sensor:{stage.sensor.plugin} ({stage.sensor.poll_interval_secs}s)
+							<details class="rounded-lg border border-ctp-surface0 bg-ctp-base/50 p-3">
+								<summary class="text-[11px] font-semibold uppercase tracking-wider text-ctp-subtext0 cursor-pointer select-none">
+									Raw Declarative Stage List ({inspectedWorkflow.stages.length} outer stages)
+								</summary>
+								<div class="space-y-2 mt-3">
+									{#each inspectedWorkflow.stages as stage, idx (stage.id)}
+										<div class="rounded-lg border border-ctp-surface0 bg-ctp-base p-3 space-y-2">
+											<div class="flex flex-wrap items-center justify-between gap-2">
+												<div class="flex flex-wrap items-center gap-2">
+													<span class="font-mono text-[10px] text-ctp-overlay1">#{idx + 1}</span>
+													<span class="font-semibold text-ctp-text">
+														{stage.label ?? stage.id}
 													</span>
-												{/if}
-												{#if stage.max_concurrent_changes != null}
-													<span class="rounded border border-ctp-teal/40 bg-ctp-teal/10 px-1.5 py-0.5 text-ctp-teal">
-														max {stage.max_concurrent_changes} Changes
+													<span class="font-mono text-[11px] text-ctp-overlay1">{stage.id}</span>
+													<span
+														title="YAML kind: {stage.kind}"
+														class="rounded border px-1.5 py-0.5 font-mono text-[10px] {stageKindBadgeClass(stage.kind)}"
+													>
+														{formatStageKindPlain(stage.kind)}
 													</span>
-												{/if}
-												{#if stage.concurrency_policy === 'block_on_overlap'}
-													<span class="rounded border border-ctp-yellow/40 bg-ctp-yellow/10 px-1.5 py-0.5 text-ctp-status-yellow">
-														overlap-guard
+													<span class="rounded border border-ctp-surface1 bg-ctp-mantle px-1.5 py-0.5 font-mono text-[10px] text-ctp-subtext0">
+														col:{stage.board_column}
 													</span>
-												{/if}
-												{#if stage.allow_plan_edit}
-													<span class="rounded border border-ctp-yellow/40 bg-ctp-yellow/10 px-1.5 py-0.5 text-ctp-status-yellow">
-														plan-edit
-													</span>
-												{/if}
-												{#if stage.require_human_confirm}
-													<span class="rounded border border-ctp-yellow/40 bg-ctp-yellow/10 px-1.5 py-0.5 text-ctp-status-yellow">
-														human-confirm
-													</span>
-												{/if}
-											</div>
-										</div>
-
-										{#if formatTransitions(stage.transitions).length > 0}
-											<div class="flex flex-wrap gap-1.5 text-[10px] font-mono">
-												{#each formatTransitions(stage.transitions) as [k, target]}
-													<span class="rounded bg-ctp-mantle border border-ctp-surface0 px-1.5 py-0.5 text-ctp-subtext1">
-														{k} → <span class="text-ctp-text">{formatTerminalTarget(target)}</span>
-													</span>
-												{/each}
-											</div>
-										{/if}
-
-										{#if stage.stages.length > 0}
-											<div class="mt-2 pt-2 border-t border-ctp-surface0 space-y-1.5">
-												<div class="text-[10px] font-semibold uppercase tracking-wider text-ctp-teal">
-													Per-Change Fan-Out · Change (1 PR) ({stage.execution ?? 'sequential'} · source: {stage.source ?? 'plan.yaml#changes'})
 												</div>
-												<div class="grid sm:grid-cols-2 gap-2">
-													{#each stage.stages as child (child.id)}
-														<div class="rounded border border-ctp-surface0 bg-ctp-mantle p-2 space-y-1">
-															<div class="flex items-center justify-between gap-1.5">
-																<span class="font-medium text-ctp-text">{child.label ?? child.id}</span>
-																<span
-																	title="YAML kind: {child.kind}"
-																	class="rounded border px-1.5 py-0.2 font-mono text-[9px] {stageKindBadgeClass(child.kind)}"
-																>
-																	{formatStageKindPlain(child.kind)}
-																</span>
-															</div>
-															<div class="flex items-center justify-between text-[10px] font-mono text-ctp-subtext0">
-																<span>{child.id} · col:{child.board_column}</span>
-																{#if child.persona}
-																	<span class="text-ctp-lavender">@{child.persona}</span>
-																{:else if child.sensor}
-																	<span class="text-ctp-teal">
-																		{child.sensor.plugin} ({child.sensor.poll_interval_secs}s)
-																	</span>
-																{/if}
-															</div>
-														</div>
+												<div class="flex flex-wrap items-center gap-1.5 text-[10px] font-mono text-ctp-subtext0">
+													{#if stage.persona}
+														<span class="text-ctp-lavender">@{stage.persona}</span>
+													{/if}
+													{#if stage.sensor}
+														<span class="text-ctp-teal">
+															sensor:{stage.sensor.plugin} ({stage.sensor.poll_interval_secs}s)
+														</span>
+													{/if}
+													{#if stage.max_concurrent_changes != null}
+														<span class="rounded border border-ctp-teal/40 bg-ctp-teal/10 px-1.5 py-0.5 text-ctp-teal">
+															max {stage.max_concurrent_changes} Changes
+														</span>
+													{/if}
+													{#if stage.concurrency_policy === 'block_on_overlap'}
+														<span class="rounded border border-ctp-yellow/40 bg-ctp-yellow/10 px-1.5 py-0.5 text-ctp-status-yellow">
+															overlap-guard
+														</span>
+													{/if}
+													{#if stage.allow_plan_edit}
+														<span class="rounded border border-ctp-yellow/40 bg-ctp-yellow/10 px-1.5 py-0.5 text-ctp-status-yellow">
+															plan-edit
+														</span>
+													{/if}
+													{#if stage.require_human_confirm}
+														<span class="rounded border border-ctp-yellow/40 bg-ctp-yellow/10 px-1.5 py-0.5 text-ctp-status-yellow">
+															human-confirm
+														</span>
+													{/if}
+												</div>
+											</div>
+
+											{#if formatTransitions(stage.transitions).length > 0}
+												<div class="flex flex-wrap gap-1.5 text-[10px] font-mono">
+													{#each formatTransitions(stage.transitions) as [k, target]}
+														<span class="rounded bg-ctp-mantle border border-ctp-surface0 px-1.5 py-0.5 text-ctp-subtext1">
+															{k} → <span class="text-ctp-text">{formatTerminalTarget(target)}</span>
+														</span>
 													{/each}
 												</div>
-											</div>
-										{/if}
-									</div>
-								{/each}
-							</div>
-						</details>
+											{/if}
+
+											{#if stage.stages.length > 0}
+												<div class="mt-2 pt-2 border-t border-ctp-surface0 space-y-1.5">
+													<div class="text-[10px] font-semibold uppercase tracking-wider text-ctp-teal">
+														Per-Change Fan-Out · Change (1 PR) ({stage.execution ?? 'sequential'} · source: {stage.source ?? 'plan.yaml#changes'})
+													</div>
+													<div class="grid sm:grid-cols-2 gap-2">
+														{#each stage.stages as child (child.id)}
+															<div class="rounded border border-ctp-surface0 bg-ctp-mantle p-2 space-y-1">
+																<div class="flex items-center justify-between gap-1.5">
+																	<span class="font-medium text-ctp-text">{child.label ?? child.id}</span>
+																	<span
+																		title="YAML kind: {child.kind}"
+																		class="rounded border px-1.5 py-0.2 font-mono text-[9px] {stageKindBadgeClass(child.kind)}"
+																	>
+																		{formatStageKindPlain(child.kind)}
+																	</span>
+																</div>
+																<div class="flex items-center justify-between text-[10px] font-mono text-ctp-subtext0">
+																	<span>{child.id} · col:{child.board_column}</span>
+																	{#if child.persona}
+																		<span class="text-ctp-lavender">@{child.persona}</span>
+																	{:else if child.sensor}
+																		<span class="text-ctp-teal">
+																			{child.sensor.plugin} ({child.sensor.poll_interval_secs}s)
+																		</span>
+																	{/if}
+																</div>
+															</div>
+														{/each}
+													</div>
+												</div>
+											{/if}
+										</div>
+									{/each}
+								</div>
+							</details>
+						</div>
 					</div>
-				{:else}
-					<div class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-6 text-xs text-ctp-subtext0">
-						No Workflow v2 playbooks loaded.
-					</div>
-				{/if}
-			</div>
+				</div>
+			{/if}
 		</div>
 
 	<!-- PILLAR 3: SKILLS, EXTENSIONS & PERSONA-LAYER MCP DECLARATIONS -->
