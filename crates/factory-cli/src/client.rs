@@ -578,4 +578,26 @@ impl FactoryClient {
             .await?;
         Self::decode_json(resp).await
     }
+
+    pub async fn get_settings(&self) -> CliResult<FactorySettings> {
+        let resp = self
+            .http
+            .get(self.endpoint(&["api", "settings"])?)
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
+    pub async fn set_default_harness(&self, id: &str) -> CliResult<UpdateDefaultHarnessResponse> {
+        Self::check_id(id)?;
+        let resp = self
+            .http
+            .put(self.endpoint(&["api", "settings", "default-harness"])?)
+            .json(&UpdateDefaultHarnessRequest {
+                default_harness_id: id.to_string(),
+            })
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
 }

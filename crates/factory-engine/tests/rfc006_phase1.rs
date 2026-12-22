@@ -197,8 +197,6 @@ async fn rfc006_phase1_lazy_outer_worktree_editable_enqueue_and_safe_cancel() {
                 skills: vec![],
                 extensions: vec!["factory-bridge.ts".into()],
                 mcp_allowlist: McpAllowlist::default(),
-                default_harness_id: DEFAULT_HARNESS_ID.into(),
-                harness_priority: vec![],
             })
             .unwrap();
         }
@@ -272,6 +270,7 @@ async fn rfc006_phase1_lazy_outer_worktree_editable_enqueue_and_safe_cancel() {
         priority: RequirementPriority::Normal,
         labels: vec!["triage".into()],
         preferred_workflow_id: None,
+        preferred_harness_id: None,
         external_metadata_json: None,
         created_at_ms: 10,
     };
@@ -370,6 +369,7 @@ async fn rfc006_phase1_lazy_outer_worktree_editable_enqueue_and_safe_cancel() {
         priority: RequirementPriority::High,
         labels: vec![],
         preferred_workflow_id: None,
+        preferred_harness_id: None,
         external_metadata_json: None,
         created_at_ms: 30,
     };
@@ -500,6 +500,7 @@ stages:
         priority: RequirementPriority::Normal,
         labels: vec![],
         preferred_workflow_id: None,
+        preferred_harness_id: None,
         external_metadata_json: None,
         created_at_ms: 50,
     };
@@ -664,6 +665,7 @@ stages:
             priority: RequirementPriority::Normal,
             labels: vec![],
             preferred_workflow_id: None,
+            preferred_harness_id: None,
             external_metadata_json: None,
             created_at_ms: 70,
         };
@@ -673,6 +675,8 @@ stages:
             requirement_id: "req-cas-5".into(),
             workflow_id: "enqueue-test-v2".into(),
             workflow_yaml: ENQUEUE_WORKFLOW_YAML.into(),
+            harness_id: DEFAULT_HARNESS_ID.into(),
+            node_id: NodeId::local(),
             status: RunStatus::WaitingForHuman,
             current_stage: "enqueue".into(),
             workspace: pre_ws.clone(),
@@ -693,6 +697,7 @@ stages:
             parent_attempt_id: None,
             transition_reason: None,
             node_id: None,
+            harness_id: None,
             persona_id: None,
             mux_handle: None,
             last_event_offset: 0,

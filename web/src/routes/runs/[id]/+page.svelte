@@ -455,6 +455,12 @@
 						<dd class="font-mono text-ctp-subtext1">{run.workflow_id}</dd>
 					</div>
 					<div class="flex gap-1.5">
+						<dt class="text-ctp-overlay1">Harness / Node</dt>
+						<dd class="font-mono text-ctp-lavender">
+							{run.harness_id || 'pi-plain'} <span class="text-ctp-overlay1">on {run.node_id || 'local'}</span>
+						</dd>
+					</div>
+					<div class="flex gap-1.5">
 						<dt class="text-ctp-overlay1">Family</dt>
 						<dd class="font-mono text-ctp-subtext1">{requirement.workflow_family}</dd>
 					</div>

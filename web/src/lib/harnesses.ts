@@ -177,9 +177,10 @@ export function auditPersonaOnHarness(
 export function auditPersonaModelAlignment(
 	persona: ResolvedPersona,
 	profiles: HarnessProfile[],
-	catalogs: Record<string, HarnessCatalogSnapshot | undefined>
+	catalogs: Record<string, HarnessCatalogSnapshot | undefined>,
+	targetHarnessId = 'pi-plain'
 ): PersonaModelAlignment {
-	const harnessId = persona.default_harness_id || 'pi-plain';
+	const harnessId = targetHarnessId || 'pi-plain';
 	const profile = profiles.find((p) => p.id === harnessId);
 	if (!profile) {
 		return {

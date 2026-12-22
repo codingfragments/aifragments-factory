@@ -12,6 +12,10 @@ export type StageAttempt = { id: string, run_id: string, change_id: string | nul
  */
 node_id: NodeId | null, 
 /**
+ * Actual Harness Profile ID executed by this stage attempt (`None` for zero-harness stages).
+ */
+harness_id: string | null, 
+/**
  * Persona ID (`Some` for `kind: harness`; MUST be `None` for `human`/`wait` stages).
  */
 persona_id: string | null, mux_handle: MuxHandle | null, last_event_offset: number, status: StageAttemptStatus, verdict: StageVerdict | null, 

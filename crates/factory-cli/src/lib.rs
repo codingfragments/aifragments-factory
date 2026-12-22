@@ -173,6 +173,8 @@ pub enum HarnessCommand {
     },
     /// Export a harness profile as portable YAML to stdout.
     Export { id: String },
+    /// Set the Global Factory Default harness profile ID.
+    SetDefault { id: String },
     /// Delete an unreferenced non-builtin harness profile.
     Delete { id: String },
 }
@@ -443,6 +445,10 @@ pub struct RunStartArgs {
     /// Workflow v2 playbook ID (`feature-sdlc-v2`, `bugfix-fast-v2`, `refactor-stacked-v2`, `research-spike-v2`, `doc-sync-v2`, `gsd-waves-v2`, `superpowers-tdd-v2`, `openspec-brownfield-v2`, `ralph-oracle-v2`, `bmad-agile-v2`), `default-sdlc-v1`, or path to a custom `.yaml` file.
     #[arg(long, default_value = "feature-sdlc-v2")]
     pub workflow: String,
+
+    /// Optional per-Run target harness override (defaults to Project default -> Factory Global Default).
+    #[arg(long)]
+    pub harness: Option<String>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -860,6 +866,10 @@ pub struct ReqStartArgs {
     /// Skip an initial `enqueue` human gate stage and enter the next stage directly.
     #[arg(long, default_value_t = false)]
     pub skip_enqueue: bool,
+
+    /// Optional per-Run target harness override.
+    #[arg(long)]
+    pub harness: Option<String>,
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -2349,6 +2359,7 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                             target_repo_ids,
                             work_kind: args.kind.map(Into::into),
                             workflow_yaml,
+                            harness_id: args.harness,
                         })
                         .await?;
                     if json {
@@ -2999,6 +3010,7 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                             priority: args.priority.into(),
                             labels: args.labels,
                             preferred_workflow_id: args.workflow,
+                            preferred_harness_id: None,
                             external_ref,
                             external_metadata_json: None,
                         })
@@ -3239,6 +3251,7 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                                 workflow_yaml,
                                 delivery_override: None,
                                 skip_enqueue: args.skip_enqueue,
+                                harness_id: args.harness,
                             },
                         )
                         .await?;
@@ -3583,13 +3596,29 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
             match command {
                 HarnessCommand::List => {
                     let profiles = client.list_harnesses().await?;
+                    let default_id = client
+                        .get_settings()
+                        .await
+                        .map(|s| s.default_harness_id)
+                        .unwrap_or_else(|_| DEFAULT_HARNESS_ID.to_string());
                     if json {
                         print_json(&profiles)?;
                     } else if profiles.is_empty() {
                         println!("No harness profiles configured.");
                     } else {
                         for p in &profiles {
-                            let tag = if p.builtin { " [built-in]" } else { "" };
+                            let mut tags = Vec::new();
+                            if p.id == default_id {
+                                tags.push("default");
+                            }
+                            if p.builtin {
+                                tags.push("built-in");
+                            }
+                            let tag = if tags.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" [{}]", tags.join(", "))
+                            };
                             println!(
                                 "{:<18} {:<12} {:<15} {}{}",
                                 p.id,
@@ -3713,6 +3742,18 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                 HarnessCommand::Export { id } => {
                     let yaml = client.export_harness_yaml(&id).await?;
                     print!("{yaml}");
+                    Ok(0)
+                }
+                HarnessCommand::SetDefault { id } => {
+                    let resp = client.set_default_harness(&id).await?;
+                    if json {
+                        print_json(&resp)?;
+                    } else {
+                        println!(
+                            "Global Factory Default harness set to `{}`",
+                            resp.default_harness_id
+                        );
+                    }
                     Ok(0)
                 }
                 HarnessCommand::Delete { id } => {

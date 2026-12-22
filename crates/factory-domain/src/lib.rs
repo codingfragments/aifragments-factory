@@ -23,11 +23,18 @@ pub use portability::*;
 pub use workflow::*;
 pub use workspace::*;
 
+fn default_factory_harness_id() -> String {
+    DEFAULT_HARNESS_ID.to_string()
+}
+
 /// Complete read snapshot served by `GET /api/state` and Static Demo Mode.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct FactorySnapshot {
     pub demo_mode: bool,
+    /// Global Factory Default Harness Profile ID (used when neither Run nor Project overrides).
+    #[serde(default = "default_factory_harness_id")]
+    pub default_harness_id: String,
     pub projects: Vec<Project>,
     pub repositories: Vec<Repository>,
     pub nodes: Vec<Node>,
@@ -608,6 +615,11 @@ mod tests {
         StartHarnessTestResponse::export_all_to(&out_dir).expect("export StartHarnessTestResponse");
         ListHarnessTestsResponse::export_all_to(&out_dir).expect("export ListHarnessTestsResponse");
         StopHarnessTestResponse::export_all_to(&out_dir).expect("export StopHarnessTestResponse");
+        FactorySettings::export_all_to(&out_dir).expect("export FactorySettings");
+        UpdateDefaultHarnessRequest::export_all_to(&out_dir)
+            .expect("export UpdateDefaultHarnessRequest");
+        UpdateDefaultHarnessResponse::export_all_to(&out_dir)
+            .expect("export UpdateDefaultHarnessResponse");
 
         let mut stems = vec![
             "ArchCheckReport",
@@ -784,6 +796,9 @@ mod tests {
             "StartHarnessTestResponse",
             "ListHarnessTestsResponse",
             "StopHarnessTestResponse",
+            "FactorySettings",
+            "UpdateDefaultHarnessRequest",
+            "UpdateDefaultHarnessResponse",
             "WorkflowCatalogResponse",
             "PatchRequirementRequest",
             "PersonaActionResponse",

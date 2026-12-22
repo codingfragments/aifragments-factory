@@ -453,9 +453,7 @@ describe('FactoryMissionStore mode isolation, SSE reconnect resync & static gate
 			stage_budget_cap_usd: 3.0,
 			skills: ['threat-model'],
 			extensions: ['factory-bridge.ts'],
-			mcp_allowlist: { servers: [] },
-			default_harness_id: 'pi-plain',
-			harness_priority: []
+			mcp_allowlist: { servers: [] }
 		});
 		expect(created.ok).toBe(true);
 		expect(store.snapshot.personas).toHaveLength(initialCount + 1);
@@ -470,9 +468,7 @@ describe('FactoryMissionStore mode isolation, SSE reconnect resync & static gate
 			stage_budget_cap_usd: null,
 			skills: [],
 			extensions: [],
-			mcp_allowlist: { servers: [] },
-			default_harness_id: 'pi-plain',
-			harness_priority: []
+			mcp_allowlist: { servers: [] }
 		});
 		expect(dup.ok).toBe(false);
 
@@ -486,9 +482,7 @@ describe('FactoryMissionStore mode isolation, SSE reconnect resync & static gate
 			stage_budget_cap_usd: 4.5,
 			skills: ['threat-model'],
 			extensions: ['factory-bridge.ts'],
-			mcp_allowlist: { servers: [] },
-			default_harness_id: 'pi-plain',
-			harness_priority: []
+			mcp_allowlist: { servers: [] }
 		});
 		expect(updated.ok).toBe(true);
 		expect(store.snapshot.personas.find((p) => p.id === 'sec-auditor')?.name).toBe(

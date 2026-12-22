@@ -3,12 +3,6 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::harness::DEFAULT_HARNESS_ID;
-
-fn default_persona_harness_id() -> String {
-    DEFAULT_HARNESS_ID.to_string()
-}
-
 /// Canonical built-in personas required by built-in workflows and recreated by live defaults.
 /// These cannot be deleted via the Persona CRUD API.
 pub const BUILTIN_PERSONA_IDS: &[&str] = &[
@@ -113,12 +107,6 @@ pub struct ResolvedPersona {
     pub skills: Vec<String>,
     pub extensions: Vec<String>,
     pub mcp_allowlist: McpAllowlist,
-    /// Preferred target harness profile ID (e.g. `pi-plain`, `pi-dd`, `codex`).
-    #[serde(default = "default_persona_harness_id")]
-    pub default_harness_id: String,
-    /// Ordered fallback harness profile IDs used when a Node does not provide `default_harness_id`.
-    #[serde(default)]
-    pub harness_priority: Vec<String>,
 }
 
 /// Pure safe identifier validator (`[A-Za-z0-9_-]{1,128}`) shared across domain, store, daemon, and CLI.
@@ -231,25 +219,6 @@ pub fn validate_and_normalize_persona_domain(
     if !persona.models.is_empty() {
         validate_and_normalize_model_chain(&mut persona.models, "persona.models")?;
     }
-
-    persona.default_harness_id = persona.default_harness_id.trim().to_string();
-    if persona.default_harness_id.is_empty() {
-        persona.default_harness_id = DEFAULT_HARNESS_ID.to_string();
-    }
-    validate_safe_domain_id(&persona.default_harness_id, "persona.default_harness_id")?;
-
-    let mut normalized_priority = Vec::with_capacity(persona.harness_priority.len());
-    for raw in &persona.harness_priority {
-        let h = raw.trim();
-        if h.is_empty() || h == persona.default_harness_id {
-            continue;
-        }
-        validate_safe_domain_id(h, "persona.harness_priority")?;
-        if !normalized_priority.iter().any(|existing| existing == h) {
-            normalized_priority.push(h.to_string());
-        }
-    }
-    persona.harness_priority = normalized_priority;
 
     if persona.max_transient_errors_before_failover == 0
         || persona.max_transient_errors_before_failover > 20
@@ -444,24 +413,5 @@ pub fn validate_and_normalize_mcp_allowlist(
 impl ResolvedPersona {
     pub fn primary_model(&self) -> Option<&ModelSpec> {
         self.models.first()
-    }
-
-    /// Return the ordered list of preferred harness profile IDs for this Persona
-    /// (`default_harness_id` first, followed by `harness_priority` without duplicates).
-    pub fn ordered_harness_preferences(&self) -> Vec<&str> {
-        let mut out = Vec::with_capacity(1 + self.harness_priority.len());
-        let def = self.default_harness_id.trim();
-        if !def.is_empty() {
-            out.push(def);
-        } else {
-            out.push(DEFAULT_HARNESS_ID);
-        }
-        for h in &self.harness_priority {
-            let trimmed = h.trim();
-            if !trimmed.is_empty() && !out.contains(&trimmed) {
-                out.push(trimmed);
-            }
-        }
-        out
     }
 }

@@ -429,8 +429,6 @@ mod tests {
             skills: vec!["grill-me".into()],
             extensions: vec!["factory-bridge.ts".into()],
             mcp_allowlist: McpAllowlist::default(),
-            default_harness_id: DEFAULT_HARNESS_ID.into(),
-            harness_priority: vec![],
         };
 
         let first = builder
@@ -527,6 +525,7 @@ stages:
             parent_attempt_id: None,
             transition_reason: None,
             node_id: Some(NodeId::local()),
+            harness_id: None,
             persona_id: Some("p".into()),
             mux_handle: None,
             last_event_offset: 0,
@@ -649,6 +648,7 @@ stages:
                     target_repo_ids: vec!["repo-factory".into()],
                     work_kind: None,
                     workflow_yaml: None,
+                    harness_id: None,
                 },
             )
             .await
@@ -898,6 +898,7 @@ stages:
                     target_repo_ids: vec!["repo-factory".into()],
                     work_kind: None,
                     workflow_yaml: None,
+                    harness_id: None,
                 },
             )
             .await;
@@ -929,6 +930,7 @@ stages:
                         target_repo_ids: vec!["repo-factory".into()],
                         work_kind: None,
                         workflow_yaml: None,
+                        harness_id: None,
                     },
                 )
                 .await,

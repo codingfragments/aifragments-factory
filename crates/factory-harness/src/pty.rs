@@ -298,8 +298,6 @@ mod tests {
                 skills: vec![],
                 extensions: vec![],
                 mcp_allowlist: McpAllowlist::default(),
-                default_harness_id: DEFAULT_HARNESS_ID.into(),
-                harness_priority: vec![],
             },
             initial_prompt: "Implement the retry backoff helper.".into(),
             budget_cap_usd: None,

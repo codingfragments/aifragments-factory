@@ -619,8 +619,6 @@ mod tests {
                 skills: vec!["grill-me".into()],
                 extensions: vec!["factory-bridge.ts".into(), "extra-check.ts".into()],
                 mcp_allowlist,
-                default_harness_id: factory_domain::DEFAULT_HARNESS_ID.into(),
-                harness_priority: vec![],
             },
             initial_prompt: "Draft the plan.".into(),
             budget_cap_usd: None,

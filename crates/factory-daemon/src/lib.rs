@@ -520,6 +520,7 @@ mod tests {
                 parent_attempt_id: None,
                 transition_reason: Some("test".into()),
                 node_id: Some(NodeId::local()),
+                harness_id: None,
                 persona_id: Some("careful-implementer".into()),
                 mux_handle: None,
                 last_event_offset: 0,
@@ -658,6 +659,7 @@ mod tests {
             parent_attempt_id: None,
             transition_reason: None,
             node_id: Some(NodeId::local()),
+            harness_id: None,
             persona_id: Some("p".into()),
             mux_handle: None,
             last_event_offset: 0,
@@ -854,6 +856,7 @@ mod tests {
             priority: RequirementPriority::Normal,
             labels: vec![],
             preferred_workflow_id: None,
+            preferred_harness_id: None,
             external_metadata_json: None,
             created_at_ms: 2,
         };
@@ -862,6 +865,8 @@ mod tests {
             requirement_id: "req-1".into(),
             workflow_id: "strict-wf-v2".into(),
             workflow_yaml: DEFAULT_WORKFLOW_YAML.into(),
+            harness_id: DEFAULT_HARNESS_ID.into(),
+            node_id: NodeId::local(),
             status: RunStatus::Running,
             current_stage: "pr_deploy".into(),
             workspace: ws,
@@ -882,6 +887,7 @@ mod tests {
             parent_attempt_id: None,
             transition_reason: None,
             node_id: Some(NodeId::local()),
+            harness_id: None,
             persona_id: Some("release-operator".into()),
             mux_handle: Some(MuxHandle {
                 node_id: NodeId::local(),
@@ -916,8 +922,6 @@ mod tests {
                 skills: vec![],
                 extensions: vec![],
                 mcp_allowlist: McpAllowlist::default(),
-                default_harness_id: DEFAULT_HARNESS_ID.into(),
-                harness_priority: vec![],
             })
             .unwrap();
         let resolved = store
@@ -1642,8 +1646,6 @@ mod tests {
                 skills: vec![],
                 extensions: vec![],
                 mcp_allowlist: McpAllowlist::default(),
-                default_harness_id: DEFAULT_HARNESS_ID.into(),
-                harness_priority: vec![],
             })
             .unwrap();
 
@@ -3246,6 +3248,7 @@ mod tests {
                                 target_repo_ids: vec![created.repositories[0].id.clone()],
                                 work_kind: None,
                                 workflow_yaml: Some(factory_engine::FEATURE_SDLC_V2_YAML.into()),
+                                harness_id: None,
                             })
                             .unwrap(),
                         ))
@@ -3360,6 +3363,7 @@ mod tests {
                     parent_attempt_id: None,
                     transition_reason: Some("pass".into()),
                     node_id: Some(NodeId::local()),
+                    harness_id: None,
                     persona_id: Some("staff-architect".into()),
                     mux_handle: None,
                     last_event_offset: 0,
@@ -4333,6 +4337,7 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                             target_repo_ids: vec![repo_id.clone()],
                             work_kind: None,
                             workflow_yaml: Some(factory_engine::FEATURE_SDLC_V2_YAML.into()),
+                            harness_id: None,
                         })
                         .unwrap(),
                     ))
@@ -4978,6 +4983,7 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                             target_repo_ids: vec![repo_id.clone()],
                             work_kind: None,
                             workflow_yaml: Some(factory_engine::REFACTOR_STACKED_V2_YAML.into()),
+                            harness_id: None,
                         })
                         .unwrap(),
                     ))
@@ -5519,6 +5525,7 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                             target_repo_ids: vec![repo_id.clone()],
                             work_kind: None,
                             workflow_yaml: Some(factory_engine::BUGFIX_FAST_V2_YAML.into()),
+                            harness_id: None,
                         })
                         .unwrap(),
                     ))
@@ -5555,6 +5562,7 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                 parent_attempt_id: None,
                 transition_reason: None,
                 node_id: Some(NodeId::local()),
+                harness_id: None,
                 persona_id: Some("release-operator".into()),
                 mux_handle: None,
                 last_event_offset: 0,
@@ -5806,6 +5814,7 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                                     workflow_yaml: Some(
                                         factory_engine::REFACTOR_STACKED_V2_YAML.into(),
                                     ),
+                                    harness_id: None,
                                 })
                                 .unwrap(),
                             ))
@@ -5995,6 +6004,7 @@ changes:
                 parent_attempt_id: None,
                 transition_reason: None,
                 node_id: Some(NodeId::local()),
+                harness_id: None,
                 persona_id: Some("release-operator".into()),
                 mux_handle: None,
                 last_event_offset: 0,
@@ -6093,6 +6103,7 @@ changes:
                 parent_attempt_id: None,
                 transition_reason: Some(format!("restack_conflict:{repo_a_id}")),
                 node_id: Some(NodeId::local()),
+                harness_id: None,
                 persona_id: Some("release-operator".into()),
                 mux_handle: None,
                 last_event_offset: 0,
@@ -6295,6 +6306,7 @@ changes:
                     parent_attempt_id: None,
                     transition_reason: None,
                     node_id: None,
+                    harness_id: None,
                     persona_id: None,
                     mux_handle: None,
                     last_event_offset: 0,
@@ -6386,6 +6398,7 @@ stages:
                                     target_repo_ids: vec![repo_a_id.clone()],
                                     work_kind: None,
                                     workflow_yaml: Some(human_wf_yaml.into()),
+                                    harness_id: None,
                                 })
                                 .unwrap(),
                             ))
@@ -6424,6 +6437,7 @@ stages:
                     parent_attempt_id: None,
                     transition_reason: None,
                     node_id: None,
+                    harness_id: None,
                     persona_id: None,
                     mux_handle: None,
                     last_event_offset: 0,
@@ -6513,6 +6527,7 @@ stages:
                     parent_attempt_id: None,
                     transition_reason: None,
                     node_id: None,
+                    harness_id: None,
                     persona_id: None,
                     mux_handle: None,
                     last_event_offset: 0,
@@ -6816,6 +6831,7 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                                     workflow_yaml: Some(
                                         factory_engine::REFACTOR_STACKED_V2_YAML.into(),
                                     ),
+                                    harness_id: None,
                                 })
                                 .unwrap(),
                             ))
@@ -7413,6 +7429,7 @@ stages:
                                     target_repo_ids: vec![repo_a_id.clone(), repo_b_id.clone()],
                                     work_kind: None,
                                     workflow_yaml: Some(two_repo_human_wf.into()),
+                                    harness_id: None,
                                 })
                                 .unwrap(),
                             ))
@@ -7534,6 +7551,7 @@ stages:
                 parent_attempt_id: None,
                 transition_reason: None,
                 node_id: Some(NodeId::local()),
+                harness_id: None,
                 persona_id: Some("release-operator".into()),
                 mux_handle: None,
                 last_event_offset: 0,
@@ -7842,6 +7860,7 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                                     workflow_yaml: Some(
                                         factory_engine::REFACTOR_STACKED_V2_YAML.into(),
                                     ),
+                                    harness_id: None,
                                 })
                                 .unwrap(),
                             ))
@@ -7948,6 +7967,7 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                 parent_attempt_id: None,
                 transition_reason: None,
                 node_id: Some(NodeId::local()),
+                harness_id: None,
                 persona_id: Some("careful-implementer".into()),
                 mux_handle: None,
                 last_event_offset: 0,
@@ -8054,6 +8074,7 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                 parent_attempt_id: None,
                 transition_reason: None,
                 node_id: Some(NodeId::local()),
+                harness_id: None,
                 persona_id: Some("release-operator".into()),
                 mux_handle: None,
                 last_event_offset: 0,
@@ -8898,6 +8919,7 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                 parent_attempt_id: Some(cr_post_id),
                 transition_reason: Some("human:revise".into()),
                 node_id: Some(NodeId::local()),
+                harness_id: None,
                 persona_id: Some("careful-implementer".into()),
                 mux_handle: None,
                 last_event_offset: 0,
@@ -8996,6 +9018,7 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                 parent_attempt_id: None,
                 transition_reason: None,
                 node_id: Some(NodeId::local()),
+                harness_id: None,
                 persona_id: Some("release-operator".into()),
                 mux_handle: None,
                 last_event_offset: 0,
@@ -9085,6 +9108,7 @@ stages:
                                     target_repo_ids: vec![repo_a_id.clone()],
                                     work_kind: None,
                                     workflow_yaml: Some(hg_wf.into()),
+                                    harness_id: None,
                                 })
                                 .unwrap(),
                             ))
@@ -9421,6 +9445,7 @@ if (req.method === 'pr.poll') {{
                                     target_repo_ids: vec![repo_id.clone()],
                                     work_kind: None,
                                     workflow_yaml: Some(wf_45s),
+                                    harness_id: None,
                                 })
                                 .unwrap(),
                             ))
@@ -9541,6 +9566,7 @@ if (req.method === 'pr.poll') {{
                     parent_attempt_id: None,
                     transition_reason: None,
                     node_id: None,
+                    harness_id: None,
                     persona_id: None,
                     mux_handle: None,
                     last_event_offset: 0,
@@ -9643,6 +9669,7 @@ if (req.method === 'pr.poll') {{
                 parent_attempt_id: Some(imp_att.id),
                 transition_reason: None,
                 node_id: Some(remote_node_id.clone()),
+                harness_id: None,
                 persona_id: Some("release-operator".into()),
                 mux_handle: None,
                 last_event_offset: 0,
@@ -9710,6 +9737,7 @@ if (req.method === 'pr.poll') {{
                     parent_attempt_id: None,
                     transition_reason: None,
                     node_id: None,
+                    harness_id: None,
                     persona_id: None,
                     mux_handle: None,
                     last_event_offset: 0,
@@ -9776,6 +9804,7 @@ if (req.method === 'pr.poll') {{
                                     workflow_yaml: Some(
                                         factory_engine::FEATURE_SDLC_V2_YAML.into(),
                                     ),
+                                    harness_id: None,
                                 })
                                 .unwrap(),
                             ))
@@ -9875,6 +9904,7 @@ if (req.method === 'pr.poll') {{
                     parent_attempt_id: None,
                     transition_reason: None,
                     node_id: None,
+                    harness_id: None,
                     persona_id: None,
                     mux_handle: None,
                     last_event_offset: 0,
@@ -10080,8 +10110,6 @@ if (req.method === 'pr.poll') {{
                     env_passthrough: vec!["SEC_AUDIT_TOKEN".into()],
                 }],
             },
-            default_harness_id: DEFAULT_HARNESS_ID.into(),
-            harness_priority: vec![],
         };
         let create_resp = app
             .clone()
@@ -10419,6 +10447,7 @@ if (req.method === 'pr.poll') {{
                 priority: RequirementPriority::Normal,
                 labels: vec![],
                 preferred_workflow_id: None,
+                preferred_harness_id: None,
                 external_metadata_json: None,
                 created_at_ms: 1,
             };
@@ -10427,6 +10456,8 @@ if (req.method === 'pr.poll') {{
                 requirement_id: "req-race".into(),
                 workflow_id: "default-sdlc-v1".into(),
                 workflow_yaml: DEFAULT_WORKFLOW_YAML.into(),
+                harness_id: DEFAULT_HARNESS_ID.into(),
+                node_id: NodeId::local(),
                 status: RunStatus::Running,
                 current_stage: "implement".into(),
                 workspace: race_ws,
@@ -10447,6 +10478,7 @@ if (req.method === 'pr.poll') {{
                 parent_attempt_id: None,
                 transition_reason: None,
                 node_id: Some(NodeId::local()),
+                harness_id: None,
                 persona_id: Some("security-auditor".into()),
                 mux_handle: None,
                 last_event_offset: 0,
@@ -11358,6 +11390,7 @@ if (req.method === 'pr.poll') {{
                             target_repo_ids: vec![created.repositories[0].id.clone()],
                             work_kind: None,
                             workflow_yaml: Some(factory_engine::FEATURE_SDLC_V2_YAML.into()),
+                            harness_id: None,
                         })
                         .unwrap(),
                     ))
@@ -11918,6 +11951,7 @@ if (req.method === 'pr.poll') {{
                             target_repo_ids: vec![created.repositories[0].id.clone()],
                             work_kind: None,
                             workflow_yaml: Some(factory_engine::FEATURE_SDLC_V2_YAML.into()),
+                            harness_id: None,
                         })
                         .unwrap(),
                     ))
@@ -12158,6 +12192,7 @@ if (req.method === 'pr.poll') {{
             priority: RequirementPriority::Normal,
             labels: vec![],
             preferred_workflow_id: None,
+            preferred_harness_id: None,
             external_metadata_json: None,
             created_at_ms: 10,
         };
@@ -12450,6 +12485,7 @@ stages:
                             target_repo_ids: vec![id_a.clone(), id_b.clone()],
                             work_kind: None,
                             workflow_yaml: Some(missing_persona_wf.into()),
+                            harness_id: None,
                         })
                         .unwrap(),
                     ))
@@ -12607,6 +12643,7 @@ stages:
                     priority: RequirementPriority::Normal,
                     labels: vec![],
                     preferred_workflow_id: None,
+                    preferred_harness_id: None,
                     external_metadata_json: None,
                     created_at_ms: 100,
                 })
@@ -12617,6 +12654,8 @@ stages:
                     requirement_id: req_m_id.into(),
                     workflow_id: "two-repo-merge-v2".into(),
                     workflow_yaml: merge_wf.into(),
+                    harness_id: DEFAULT_HARNESS_ID.into(),
+                    node_id: NodeId::local(),
                     status: RunStatus::WaitingForHuman,
                     current_stage: "final_merge".into(),
                     workspace: ws.clone(),
@@ -12718,6 +12757,7 @@ stages:
                     parent_attempt_id: None,
                     transition_reason: None,
                     node_id: Some(NodeId::local()),
+                    harness_id: None,
                     persona_id: None,
                     mux_handle: None,
                     last_event_offset: 0,
@@ -13131,9 +13171,7 @@ process.stdout.write(JSON.stringify({ changed: true, added: ["gw-alpha/vendor/mo
                 }],
             );
             store.upsert_harness_profile(&hp).unwrap();
-            let mut p = store.get_persona("staff-explorer").unwrap().unwrap();
-            p.default_harness_id = "pi-gw".into();
-            store.upsert_persona(&p).unwrap();
+            store.set_global_default_harness("pi-gw").unwrap();
         }
         let app_manual = build_app(state_manual.clone());
         // Also exercise `PUT /api/harness-types/pi` (writes `<config_dir>/harness-types/pi.yaml`)!
@@ -13348,9 +13386,7 @@ process.stdout.write(JSON.stringify({ changed: true, added: ["gw-alpha/vendor/mo
         assert_eq!(r_node_sole.status(), StatusCode::OK);
         {
             let store = state.store.lock().unwrap();
-            let mut p = store.get_persona("staff-explorer").unwrap().unwrap();
-            p.default_harness_id = "pi-plain".into();
-            store.upsert_persona(&p).unwrap();
+            store.set_global_default_harness("pi-plain").unwrap();
         }
         let r_del_sole = app
             .clone()
@@ -13398,33 +13434,34 @@ process.stdout.write(JSON.stringify({ changed: true, added: ["gw-alpha/vendor/mo
             .unwrap();
         assert_eq!(r_node.status(), StatusCode::OK);
 
-        let mut explorer = state
-            .store
-            .lock()
-            .unwrap()
-            .get_persona("staff-explorer")
-            .unwrap()
-            .unwrap();
-        explorer.default_harness_id = "pi-gw".into();
-        explorer.harness_priority = vec!["pi-plain".into()];
-        explorer.models = vec![ModelSpec {
-            provider: "gw-alpha".into(),
-            id: "vendor/model-x".into(),
-            thinking: ThinkingLevel::Medium,
-        }];
-        let r_upd_p = app
+        // Set `pi-gw` as Global Factory Default via PUT /api/settings/default-harness
+        let r_set_def = app
             .clone()
             .oneshot(
-                Request::put("/api/personas/staff-explorer")
+                Request::put("/api/settings/default-harness")
                     .header("content-type", "application/json")
-                    .body(Body::from(serde_json::to_string(&explorer).unwrap()))
+                    .body(Body::from(r#"{"default_harness_id":"pi-gw"}"#))
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(r_upd_p.status(), StatusCode::OK);
+        assert_eq!(r_set_def.status(), StatusCode::OK);
+        // Verify GET /api/settings reflects the new Global Default!
+        let r_get_def = app
+            .clone()
+            .oneshot(Request::get("/api/settings").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r_get_def.status(), StatusCode::OK);
+        let settings: FactorySettings = serde_json::from_slice(
+            &axum::body::to_bytes(r_get_def.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(settings.default_harness_id, "pi-gw");
 
-        // Referenced harness cannot be deleted (409 Conflict).
+        // Active Global Default harness cannot be deleted (409 Conflict).
         let r_del_ref = app
             .clone()
             .oneshot(
@@ -13436,20 +13473,18 @@ process.stdout.write(JSON.stringify({ changed: true, added: ["gw-alpha/vendor/mo
             .unwrap();
         assert_eq!(r_del_ref.status(), StatusCode::CONFLICT);
 
-        // Reassign persona back to `pi-plain`, then delete `pi-gw` cleanly (also prunes Node binding).
-        explorer.default_harness_id = "pi-plain".into();
-        explorer.harness_priority.clear();
-        let r_upd_p2 = app
+        // Switch Global Factory Default back to `pi-plain`, then delete `pi-gw` cleanly (also prunes Node binding).
+        let r_reset_def = app
             .clone()
             .oneshot(
-                Request::put("/api/personas/staff-explorer")
+                Request::put("/api/settings/default-harness")
                     .header("content-type", "application/json")
-                    .body(Body::from(serde_json::to_string(&explorer).unwrap()))
+                    .body(Body::from(r#"{"default_harness_id":"pi-plain"}"#))
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(r_upd_p2.status(), StatusCode::OK);
+        assert_eq!(r_reset_def.status(), StatusCode::OK);
 
         let r_del_ok = app
             .clone()

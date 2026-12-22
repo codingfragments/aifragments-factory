@@ -4,8 +4,6 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(test)]
-use factory_domain::DEFAULT_HARNESS_ID;
 use factory_domain::{
     HarnessProfile, HarnessTypeConfig, ResolvedPersona, WorkflowSpecV2,
     validate_and_normalize_harness_profile, validate_and_normalize_harness_type_config,
@@ -96,6 +94,9 @@ pub struct ConfigManifest {
     pub initialized_at_ms: i64,
     #[serde(default)]
     pub updated_at_ms: i64,
+    /// Optional Global Factory Default Harness Profile ID persisted alongside `state.db`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_harness_id: Option<String>,
     /// SHA-256 digests of unmodified built-in workflow files written by `config init`/`config update`.
     #[serde(default)]
     pub managed_workflow_hashes: BTreeMap<String, String>,
@@ -120,6 +121,7 @@ impl ConfigManifest {
             work_root: DEFAULT_WORK_SUBDIR.to_string(),
             initialized_at_ms: now_ms,
             updated_at_ms: now_ms,
+            default_harness_id: None,
             managed_workflow_hashes: BTreeMap::new(),
             managed_persona_hashes: BTreeMap::new(),
         }
@@ -593,6 +595,31 @@ pub fn load_manifest(config_dir: &Path) -> Result<ConfigManifest, String> {
         .map_err(|e| format!("invalid YAML in {}: {e}", path.display()))?;
     manifest.validate()?;
     Ok(manifest)
+}
+
+/// Atomically update `default_harness_id` inside `<config-dir>/config.yaml` (when initialized).
+pub fn write_manifest_default_harness(config_dir: &Path, harness_id: &str) -> Result<(), String> {
+    if !is_initialized_config_dir(config_dir) {
+        return Ok(());
+    }
+    let mut manifest = load_manifest(config_dir)?;
+    manifest.default_harness_id = Some(harness_id.to_string());
+    manifest.updated_at_ms = chrono::Utc::now().timestamp_millis();
+    let yaml = serde_yaml::to_string(&manifest)
+        .map_err(|e| format!("failed to serialize config.yaml: {e}"))?;
+    let path = manifest_path(config_dir);
+    let seq = TMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = config_dir.join(format!(".config.yaml.{}.{seq}.tmp", std::process::id()));
+    fs::write(&tmp, yaml).map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+    fs::rename(&tmp, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!(
+            "failed to rename {} -> {}: {e}",
+            tmp.display(),
+            path.display()
+        )
+    })?;
+    Ok(())
 }
 
 pub fn sha256_hex(content: &str) -> String {
@@ -1909,8 +1936,6 @@ mod tests {
             skills: vec![],
             extensions: vec!["factory-bridge.ts".into()],
             mcp_allowlist: McpAllowlist::default(),
-            default_harness_id: DEFAULT_HARNESS_ID.into(),
-            harness_priority: vec![],
         };
         store.upsert_persona(&custom_ops).unwrap();
         drop(store);
@@ -2035,8 +2060,6 @@ mod tests {
             skills: vec!["sec-review".into()],
             extensions: vec!["factory-bridge.ts".into()],
             mcp_allowlist: McpAllowlist::default(),
-            default_harness_id: DEFAULT_HARNESS_ID.into(),
-            harness_priority: vec![],
         };
 
         // Invalid model provider containing `/`
@@ -2128,8 +2151,6 @@ mod tests {
             skills: vec![],
             extensions: vec!["factory-bridge.ts".into()],
             mcp_allowlist: McpAllowlist::default(),
-            default_harness_id: DEFAULT_HARNESS_ID.into(),
-            harness_priority: vec![],
         };
         let custom_yml_path = personas_dir(&dir).join("custom-release-op.yml");
         fs::write(&custom_yml_path, serialize_persona_yaml(&p).unwrap()).unwrap();
@@ -2329,8 +2350,6 @@ mod tests {
             skills: vec![],
             extensions: vec!["factory-bridge.ts".into()],
             mcp_allowlist: McpAllowlist::default(),
-            default_harness_id: DEFAULT_HARNESS_ID.into(),
-            harness_priority: vec![],
         };
         let alice_file = personas_dir(&unicode_dir).join("alice.yaml");
         fs::write(&alice_file, serialize_persona_yaml(&bob).unwrap()).unwrap();

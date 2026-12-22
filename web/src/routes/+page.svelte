@@ -61,7 +61,24 @@
 	let selectedRepoIds = $state<string[]>([]);
 	let selectedWorkKind = $state<RequirementWorkKind>('story');
 	let newWorkflowOverrideId = $state<string | null>(null);
+	let selectedHarnessOverrideId = $state<string>('');
+	let queuedHarnessOverrideId = $state<string>('');
 	let newReqTitle = $state('');
+
+	const newReqProjectDefaultHarness = $derived(
+		missionStore.snapshot.projects.find((p) => p.id === selectedProjectId)?.default_harness_id ??
+			null
+	);
+	const newReqEffectiveDefaultHarness = $derived(
+		newReqProjectDefaultHarness || missionStore.snapshot.default_harness_id || 'pi-plain'
+	);
+	const queuedProjectDefaultHarness = $derived(
+		missionStore.snapshot.projects.find((p) => p.id === startQueuedReq?.project_id)
+			?.default_harness_id ?? null
+	);
+	const queuedEffectiveDefaultHarness = $derived(
+		queuedProjectDefaultHarness || missionStore.snapshot.default_harness_id || 'pi-plain'
+	);
 	let newReqDescription = $state('');
 	let newReqError = $state<string | null>(null);
 	let startingReq = $state(false);
@@ -130,6 +147,7 @@
 			.map((r) => r.id);
 		queuedRepoIds = req.target_repo_ids.length > 0 ? [...req.target_repo_ids] : projRepos;
 		queuedWorkflowOverrideId = null;
+		queuedHarnessOverrideId = req.preferred_harness_id ?? '';
 		startQueuedError = null;
 	}
 
@@ -170,7 +188,8 @@
 				workflow_id: useDaemonStoredPref ? null : queuedSelection.effectiveId,
 				workflow_yaml: useDaemonStoredPref ? null : JSON.stringify(queuedWorkflowSpec),
 				delivery_override: null,
-				skip_enqueue: false
+				skip_enqueue: false,
+				harness_id: queuedHarnessOverrideId || undefined
 			});
 			startQueuedReq = null;
 			await missionStore.refreshState();
@@ -222,6 +241,7 @@
 				priority: 'normal',
 				labels: [],
 				preferred_workflow_id: selectedWorkflowId,
+				preferred_harness_id: selectedHarnessOverrideId || undefined,
 				external_ref: null,
 				external_metadata_json: null
 			});
@@ -271,6 +291,7 @@
 			.map((r) => r.id);
 		selectedWorkKind = 'story';
 		newWorkflowOverrideId = null;
+		selectedHarnessOverrideId = '';
 		newReqError = null;
 		newReqOpen = true;
 	}
@@ -313,7 +334,8 @@
 				description: newReqDescription,
 				target_repo_ids: selectedRepoIds,
 				work_kind: selectedWorkKind,
-				workflow_yaml: workflowYaml
+				workflow_yaml: workflowYaml,
+				harness_id: selectedHarnessOverrideId || undefined
 			});
 			if (runId) {
 				newReqOpen = false;
@@ -743,6 +765,23 @@
 					{/if}
 				</div>
 
+				<label class="space-y-1 block">
+					<span class="text-ctp-subtext0">Target Harness (pins this Run; defaults to Project / Factory Default)</span>
+					<select
+						bind:value={selectedHarnessOverrideId}
+						class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-xs text-ctp-text"
+					>
+						<option value="">
+							Default ({newReqEffectiveDefaultHarness}{newReqProjectDefaultHarness ? ' — project default' : ' — factory default'})
+						</option>
+						{#each missionStore.snapshot.harness_profiles ?? [] as hp (hp.id)}
+							<option value={hp.id}>
+								{hp.name} ({hp.id} · {hp.kind})
+							</option>
+						{/each}
+					</select>
+				</label>
+
 				<div class="space-y-1.5">
 					<span class="text-ctp-subtext0 block">Target Repositories (1..N isolated worktrees)</span>
 					<div class="grid sm:grid-cols-2 gap-1.5">
@@ -1056,6 +1095,23 @@
 						</div>
 					{/if}
 				</div>
+
+				<label class="space-y-1 block">
+					<span class="text-ctp-subtext0">Target Harness (pins this Run; defaults to Project / Factory Default)</span>
+					<select
+						bind:value={queuedHarnessOverrideId}
+						class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-xs text-ctp-text"
+					>
+						<option value="">
+							Default ({queuedEffectiveDefaultHarness}{queuedProjectDefaultHarness ? ' — project default' : ' — factory default'})
+						</option>
+						{#each missionStore.snapshot.harness_profiles ?? [] as hp (hp.id)}
+							<option value={hp.id}>
+								{hp.name} ({hp.id} · {hp.kind})
+							</option>
+						{/each}
+					</select>
+				</label>
 
 				<div class="space-y-1.5">
 					<span class="text-ctp-subtext0 block">Target Repositories (1..N isolated worktrees)</span>

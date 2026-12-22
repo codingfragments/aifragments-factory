@@ -1571,6 +1571,12 @@ impl AppState {
             for profile in profiles {
                 store.upsert_harness_profile(&profile)?;
             }
+            if let Ok(manifest) = crate::config_dir::load_manifest(&cfg_dir)
+                && let Some(ref def_hid) = manifest.default_harness_id
+                && !def_hid.trim().is_empty()
+            {
+                let _ = store.set_global_default_harness(def_hid);
+            }
         }
 
         if let Some(cfg_dir) = self.active_config_dir() {
@@ -1579,11 +1585,6 @@ impl AppState {
             )
             .map_err(ApiError::Internal)?;
             for persona in disk_personas {
-                store
-                    .validate_persona_harness_references(&persona)
-                    .map_err(|e| {
-                        ApiError::Internal(format!("invalid persona `{}`: {e}", persona.id))
-                    })?;
                 store.upsert_persona(&persona)?;
             }
         } else {
@@ -1888,8 +1889,6 @@ pub(crate) fn default_live_personas() -> Vec<ResolvedPersona> {
             skills: vec![],
             extensions: vec!["factory-bridge.ts".into()],
             mcp_allowlist: McpAllowlist::default(),
-            default_harness_id: DEFAULT_HARNESS_ID.into(),
-            harness_priority: vec![],
         }
     };
     vec![

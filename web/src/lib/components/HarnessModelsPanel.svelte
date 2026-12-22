@@ -684,6 +684,7 @@
 					{@const mappedCount = Object.keys(p.persona_models ?? {}).length}
 					{@const providingNodes = nodesProvidingHarness(p.id)}
 					{@const active = selectedProfile?.id === p.id}
+					{@const isGlobalDefault = (missionStore.snapshot.default_harness_id || 'pi-plain') === p.id}
 					<button
 						type="button"
 						onclick={() => (selectedHarnessId = p.id)}
@@ -693,9 +694,16 @@
 					>
 						<div class="flex items-center justify-between gap-1.5">
 							<span class="text-xs font-semibold text-ctp-text truncate">{p.name}</span>
-							<span class="shrink-0 font-mono text-[9px] uppercase text-ctp-overlay1">
-								{p.kind}
-							</span>
+							<div class="flex items-center gap-1 shrink-0">
+								{#if isGlobalDefault}
+									<span class="rounded border border-ctp-yellow/55 bg-ctp-yellow/18 px-1.5 py-0.2 font-mono text-[9px] font-semibold text-ctp-yellow">
+										★ Default
+									</span>
+								{/if}
+								<span class="font-mono text-[9px] uppercase text-ctp-overlay1">
+									{p.kind}
+								</span>
+							</div>
 						</div>
 						<div class="font-mono text-[10px] text-ctp-subtext0">{p.id}</div>
 						<div class="flex flex-wrap gap-1 text-[10px] text-ctp-overlay1">
@@ -715,12 +723,18 @@
 			{@const customCount = selectedCatalog?.models.filter((m) => m.source === 'custom').length ?? 0}
 			{@const builtinCount = selectedCatalog?.models.filter((m) => m.source === 'builtin').length ?? 0}
 			{@const providingNodes = nodesProvidingHarness(selectedProfile.id)}
+			{@const isSelectedGlobalDefault = (missionStore.snapshot.default_harness_id || 'pi-plain') === selectedProfile.id}
 			<section class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-4 space-y-4">
 				<!-- Profile Header -->
 				<div class="flex flex-wrap items-start justify-between gap-3 border-b border-ctp-surface0 pb-3">
 					<div class="space-y-1">
 						<div class="flex flex-wrap items-center gap-2">
 							<h3 class="text-base font-semibold text-ctp-text">{selectedProfile.name}</h3>
+							{#if isSelectedGlobalDefault}
+								<span class="rounded border border-ctp-yellow/55 bg-ctp-yellow/18 px-2 py-0.5 font-mono text-[10px] font-semibold text-ctp-yellow">
+									★ Factory Default
+								</span>
+							{/if}
 							<span class="rounded border border-ctp-surface1 bg-ctp-base px-1.5 py-0.5 font-mono text-[10px] text-ctp-subtext1">
 								{selectedProfile.id}
 							</span>
@@ -742,6 +756,16 @@
 					</div>
 
 					<div class="flex flex-wrap items-center gap-1.5">
+						{#if !isSelectedGlobalDefault}
+							<button
+								type="button"
+								disabled={profileMutationBusy}
+								onclick={() => void missionStore.setGlobalDefaultHarness(selectedProfile.id)}
+								class="rounded border border-ctp-yellow/55 bg-ctp-yellow/15 hover:bg-ctp-yellow/25 px-2.5 py-1 text-[11px] font-semibold text-ctp-yellow cursor-pointer disabled:opacity-50"
+							>
+								★ Set as Factory Default
+							</button>
+						{/if}
 						<button
 							type="button"
 							onclick={() => openHarnessTestModal(selectedProfile.id)}
@@ -804,8 +828,12 @@
 						{#if !selectedProfile.builtin}
 							<button
 								type="button"
+								disabled={isSelectedGlobalDefault}
+								title={isSelectedGlobalDefault
+									? 'Switch the Factory Default harness before deleting this profile'
+									: 'Delete harness profile'}
 								onclick={() => void missionStore.deleteHarness(selectedProfile.id)}
-								class="rounded border border-ctp-red/40 bg-ctp-red/10 hover:bg-ctp-red/20 px-2.5 py-1 text-[11px] text-ctp-red cursor-pointer"
+								class="rounded border border-ctp-red/40 bg-ctp-red/10 hover:bg-ctp-red/20 px-2.5 py-1 text-[11px] text-ctp-red cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
 							>
 								Delete
 							</button>

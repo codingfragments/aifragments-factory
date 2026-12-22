@@ -484,6 +484,10 @@ fn default_workspace_materialized() -> bool {
     true
 }
 
+fn default_run_harness_id() -> String {
+    crate::harness::DEFAULT_HARNESS_ID.to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct Run {
@@ -491,6 +495,12 @@ pub struct Run {
     pub requirement_id: String,
     pub workflow_id: String,
     pub workflow_yaml: String,
+    /// Harness profile pinned to this workflow instance (Run) at instantiation.
+    #[serde(default = "default_run_harness_id")]
+    pub harness_id: String,
+    /// Concrete worker Node pinned to this workflow instance (Run) for its entire lifetime.
+    #[serde(default = "NodeId::local")]
+    pub node_id: NodeId,
     pub status: RunStatus,
     pub current_stage: String,
     pub workspace: RequirementWorkspace,
@@ -525,6 +535,9 @@ pub struct StageAttempt {
     pub transition_reason: Option<String>,
     /// Worker node ID (`Some` for `kind: harness`; nullable for zero-harness `human`/`wait` stages).
     pub node_id: Option<NodeId>,
+    /// Actual Harness Profile ID executed by this stage attempt (`None` for zero-harness stages).
+    #[serde(default)]
+    pub harness_id: Option<String>,
     /// Persona ID (`Some` for `kind: harness`; MUST be `None` for `human`/`wait` stages).
     pub persona_id: Option<String>,
     pub mux_handle: Option<MuxHandle>,

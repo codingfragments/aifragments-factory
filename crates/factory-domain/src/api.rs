@@ -225,6 +225,10 @@ pub struct StartRequirementRequest {
     pub work_kind: Option<RequirementWorkKind>,
     #[serde(default)]
     pub workflow_yaml: Option<String>,
+    /// Optional per-Run harness override (defaults to Project default -> Factory Global Default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub harness_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -259,6 +263,9 @@ pub struct CreateRequirementRequest {
     pub labels: Vec<String>,
     #[serde(default)]
     pub preferred_workflow_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub preferred_harness_id: Option<String>,
     #[serde(default)]
     pub external_ref: Option<ExternalRequirementRef>,
     #[serde(default)]
@@ -333,6 +340,13 @@ pub struct PatchRequirementRequest {
     )]
     #[ts(optional)]
     pub preferred_workflow_id: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    #[ts(optional)]
+    pub preferred_harness_id: Option<Option<String>>,
     /// Set `Some(true)` to transition a `Queued` Requirement to `Archived`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -401,6 +415,10 @@ pub struct StartQueuedRequirementRequest {
     pub delivery_override: Option<DeliveryConfig>,
     #[serde(default)]
     pub skip_enqueue: bool,
+    /// Optional per-Run harness override (overrides requirement preferred_harness_id / project / global default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub harness_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -750,4 +768,23 @@ pub struct ListHarnessTestsResponse {
 pub struct StopHarnessTestResponse {
     pub ok: bool,
     pub session: HarnessTestSession,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FactorySettings {
+    pub default_harness_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UpdateDefaultHarnessRequest {
+    pub default_harness_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UpdateDefaultHarnessResponse {
+    pub ok: bool,
+    pub default_harness_id: String,
 }

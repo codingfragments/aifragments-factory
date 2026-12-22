@@ -2,7 +2,7 @@
 import type { RequirementPriority } from "./RequirementPriority";
 import type { RequirementWorkKind } from "./RequirementWorkKind";
 
-export type PatchRequirementRequest = { title?: string, description?: string, target_repo_ids?: Array<string>, work_kind?: RequirementWorkKind, priority?: RequirementPriority, labels?: Array<string>, preferred_workflow_id?: string | null, 
+export type PatchRequirementRequest = { title?: string, description?: string, target_repo_ids?: Array<string>, work_kind?: RequirementWorkKind, priority?: RequirementPriority, labels?: Array<string>, preferred_workflow_id?: string | null, preferred_harness_id?: string | null, 
 /**
  * Set `Some(true)` to transition a `Queued` Requirement to `Archived`.
  */

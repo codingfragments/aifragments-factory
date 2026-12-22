@@ -277,8 +277,6 @@ fn setup_test_app_with_mux(
             skills: vec![],
             extensions: vec![],
             mcp_allowlist: McpAllowlist::default(),
-            default_harness_id: DEFAULT_HARNESS_ID.into(),
-            harness_priority: vec![],
         })
         .unwrap();
     let transport = Arc::new(LocalTransport::new(NodeId::local()));
@@ -1001,8 +999,6 @@ async fn bundle_never_persists_interactive_prompt_and_missing_resource_leaks_no_
                 skills: vec!["demo-skill".into()],
                 extensions: vec![],
                 mcp_allowlist: McpAllowlist::default(),
-                default_harness_id: DEFAULT_HARNESS_ID.into(),
-                harness_priority: vec![],
             })
             .unwrap();
         store
@@ -1021,8 +1017,6 @@ async fn bundle_never_persists_interactive_prompt_and_missing_resource_leaks_no_
                 skills: vec!["nonexistent-skill".into()],
                 extensions: vec![],
                 mcp_allowlist: McpAllowlist::default(),
-                default_harness_id: DEFAULT_HARNESS_ID.into(),
-                harness_priority: vec![],
             })
             .unwrap();
     }
