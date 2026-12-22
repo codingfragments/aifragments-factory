@@ -81,14 +81,17 @@
 
 	const currentMemoryDocsRev = $derived(memoryDocsRevision(missionStore.snapshot.memory_docs));
 
-	// ---- Workflow Catalog table + side-panel / full-screen drawer state ----
+	// ---- Workflow Catalog table + native modal <dialog> side-panel / full-screen drawer state ----
 	let inspectedWorkflowId = $state<string | null>(null);
 	let workflowDetailFullscreen = $state(false);
 	let workflowFilter = $state<WorkflowUseCaseFilter>('all');
 	let workflowSearch = $state('');
 	let workflowPageSize = $state<WorkflowPageSize>('all');
 	let workflowPage = $state(1);
+	let workflowDialogEl = $state<HTMLDialogElement | null>(null);
 	let workflowDrawerScrollEl = $state<HTMLDivElement | null>(null);
+	let workflowTableScrollEl = $state<HTMLDivElement | null>(null);
+	let lastWorkflowTriggerEl: HTMLElement | null = null;
 
 	// P1-4 & P2-3: Reset page-local modal and search state whenever mode/connection generation changes.
 	let lastObservedSnapshotGen = -1;
@@ -102,6 +105,13 @@
 			personaSaving = false;
 			if (personaDialogEl?.open) {
 				personaDialogEl.close();
+			}
+			inspectedWorkflowId = null;
+			workflowDetailFullscreen = false;
+			workflowFilter = 'all';
+			workflowPage = 1;
+			if (workflowDialogEl?.open) {
+				workflowDialogEl.close();
 			}
 			memoryResults = null;
 			submittedMemoryQuery = '';
@@ -156,7 +166,29 @@
 			: null
 	);
 
+	// Pass 7 P1: Sync native `<dialog>` with `showModal()` for real browser focus trapping,
+	// inert background, Escape cancellation, and focus restoration to the invoking control!
+	$effect(() => {
+		const dialog = workflowDialogEl;
+		if (!dialog) return;
+		if (inspectedWorkflow !== null && !dialog.open) {
+			dialog.showModal();
+		} else if (inspectedWorkflow === null && dialog.open) {
+			dialog.close();
+		}
+	});
+
+	function resetWorkflowTableScroll() {
+		if (workflowTableScrollEl) {
+			workflowTableScrollEl.scrollTop = 0;
+		}
+	}
+
 	function openWorkflowDetail(workflowId: string, fullscreen = false) {
+		if (inspectedWorkflowId === null && typeof document !== 'undefined') {
+			lastWorkflowTriggerEl =
+				document.activeElement instanceof HTMLElement ? document.activeElement : null;
+		}
 		inspectedWorkflowId = workflowId;
 		workflowDetailFullscreen = fullscreen;
 		if (workflowDrawerScrollEl) {
@@ -165,18 +197,30 @@
 	}
 
 	function closeWorkflowDetail() {
+		const returnFocusEl = lastWorkflowTriggerEl;
+		lastWorkflowTriggerEl = null;
 		inspectedWorkflowId = null;
 		workflowDetailFullscreen = false;
+		if (returnFocusEl && returnFocusEl.isConnected) {
+			queueMicrotask(() => returnFocusEl.focus());
+		}
 	}
 
 	function selectWorkflowFilter(f: WorkflowUseCaseFilter) {
 		workflowFilter = f;
 		workflowPage = 1;
+		resetWorkflowTableScroll();
 	}
 
 	function setWorkflowPageSize(size: WorkflowPageSize) {
 		workflowPageSize = size;
 		workflowPage = 1;
+		resetWorkflowTableScroll();
+	}
+
+	function setWorkflowPage(nextPage: number) {
+		workflowPage = nextPage;
+		resetWorkflowTableScroll();
 	}
 
 	$effect(() => {
@@ -184,12 +228,6 @@
 			closeWorkflowDetail();
 		}
 	});
-
-	function handleGlobalKeydown(e: KeyboardEvent) {
-		if (e.key === 'Escape' && inspectedWorkflow) {
-			closeWorkflowDetail();
-		}
-	}
 
 	const skillsCatalog = $derived(buildSkillsExtensionsCatalog(missionStore.snapshot.personas));
 	const unackedAwarenessCount = $derived(
@@ -435,8 +473,6 @@
 	}
 </script>
 
-<svelte:window onkeydown={handleGlobalKeydown} />
-
 <div class="w-full space-y-5">
 	<div class="flex flex-wrap items-start justify-between gap-3">
 		<div>
@@ -628,7 +664,7 @@
 						{#each WORKFLOW_FILTER_PILLS as pill (pill.id)}
 							{@const count = effectiveWorkflows.filter((w) => matchesWorkflowFilter(w, pill.id)).length}
 							{@const active = workflowFilter === pill.id}
-							{#if pill.id === 'all' || count > 0}
+							{#if pill.id === 'all' || count > 0 || active}
 								<button
 									type="button"
 									aria-pressed={active}
@@ -649,7 +685,10 @@
 						<input
 							type="search"
 							bind:value={workflowSearch}
-							oninput={() => (workflowPage = 1)}
+							oninput={() => {
+								workflowPage = 1;
+								resetWorkflowTableScroll();
+							}}
 							placeholder="Filter by ID, summary, or use case…"
 							aria-label="Search workflows"
 							class="w-56 rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1 text-xs text-ctp-text placeholder:text-ctp-overlay0 focus:border-ctp-lavender focus:outline-none"
@@ -676,7 +715,10 @@
 				</div>
 
 				<!-- Full-Width Scrollable Workflow Table (preserves own scroll independently of side panel) -->
-				<div class="overflow-auto max-h-[calc(100vh-300px)] rounded-lg border border-ctp-surface0 bg-ctp-base">
+				<div
+					bind:this={workflowTableScrollEl}
+					class="overflow-auto max-h-[calc(100vh-300px)] rounded-lg border border-ctp-surface0 bg-ctp-base"
+				>
 					{#if workflowTable.items.length === 0}
 						<div class="p-6 text-center text-xs text-ctp-subtext0">
 							No workflows match the current filter.
@@ -815,7 +857,7 @@
 							<button
 								type="button"
 								disabled={workflowTable.page <= 1}
-								onclick={() => (workflowPage = Math.max(1, workflowTable.page - 1))}
+								onclick={() => setWorkflowPage(Math.max(1, workflowTable.page - 1))}
 								class="rounded border border-ctp-surface1 bg-ctp-base px-2 py-0.5 text-ctp-subtext1 hover:text-ctp-text disabled:opacity-35 cursor-pointer"
 							>
 								← Prev
@@ -826,7 +868,7 @@
 							<button
 								type="button"
 								disabled={workflowTable.page >= workflowTable.totalPages}
-								onclick={() => (workflowPage = Math.min(workflowTable.totalPages, workflowTable.page + 1))}
+								onclick={() => setWorkflowPage(Math.min(workflowTable.totalPages, workflowTable.page + 1))}
 								class="rounded border border-ctp-surface1 bg-ctp-base px-2 py-0.5 text-ctp-subtext1 hover:text-ctp-text disabled:opacity-35 cursor-pointer"
 							>
 								Next →
@@ -836,27 +878,30 @@
 				</div>
 			</div>
 
-			<!-- Independent-Scroll Slide-Over Side Panel / Full-Screen Workflow Detail Drawer -->
-			{#if inspectedWorkflow}
-				{@const selectedMeta = getWorkflowDisplayMeta(inspectedWorkflow)}
-				{@const selectedOv = getWorkflowRowOverview(inspectedWorkflow)}
-				<div class="fixed inset-0 z-40">
-					<!-- Backdrop -->
-					<button
-						type="button"
-						aria-label="Close workflow detail panel"
-						onclick={closeWorkflowDetail}
-						class="fixed inset-0 bg-ctp-crust/65 backdrop-blur-[1px] cursor-default"
-					></button>
-
-					<!-- Drawer / Full-Screen Panel with its OWN independent scroll container -->
+			<!-- Native Modal <dialog> Side Panel / Full-Screen Drawer (browser focus trap + inert background + Escape + focus restore) -->
+			<dialog
+				bind:this={workflowDialogEl}
+				aria-label={inspectedWorkflow ? `Workflow details for ${inspectedWorkflow.id}` : 'Workflow details'}
+				oncancel={(e) => {
+					e.preventDefault();
+					closeWorkflowDetail();
+				}}
+				onclick={(e) => {
+					if (e.target === workflowDialogEl) {
+						closeWorkflowDetail();
+					}
+				}}
+				class="bg-transparent p-0 text-ctp-text backdrop:bg-ctp-crust/65 backdrop:backdrop-blur-[1px] {workflowDetailFullscreen
+					? 'm-auto h-[calc(100dvh-1.5rem)] max-h-[calc(100dvh-1.5rem)] w-[calc(100vw-1.5rem)] max-w-none'
+					: 'm-0 ml-auto h-dvh max-h-dvh w-full max-w-4xl'}"
+			>
+				{#if inspectedWorkflow}
+					{@const selectedMeta = getWorkflowDisplayMeta(inspectedWorkflow)}
+					{@const selectedOv = getWorkflowRowOverview(inspectedWorkflow)}
 					<div
-						role="dialog"
-						aria-modal="true"
-						aria-label="Workflow details for {inspectedWorkflow.id}"
-						class="fixed z-50 flex flex-col bg-ctp-mantle border border-ctp-surface1 shadow-2xl {workflowDetailFullscreen
-							? 'inset-3 rounded-xl'
-							: 'inset-y-0 right-0 w-full max-w-4xl border-l border-y-0 border-r-0'}"
+						class="flex h-full w-full flex-col bg-ctp-mantle border border-ctp-surface1 shadow-2xl {workflowDetailFullscreen
+							? 'rounded-xl'
+							: 'border-l border-y-0 border-r-0'}"
 					>
 						<!-- Sticky Drawer Header -->
 						<div class="shrink-0 px-5 py-3.5 border-b border-ctp-surface0 bg-ctp-base/90 flex flex-wrap items-center justify-between gap-3 {workflowDetailFullscreen ? 'rounded-t-xl' : ''}">
@@ -1051,8 +1096,8 @@
 							</details>
 						</div>
 					</div>
-				</div>
-			{/if}
+				{/if}
+			</dialog>
 		</div>
 
 	<!-- PILLAR 3: SKILLS, EXTENSIONS & PERSONA-LAYER MCP DECLARATIONS -->

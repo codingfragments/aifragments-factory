@@ -163,6 +163,14 @@ export interface WorkflowRowOverview {
 	isReadOnlyOrDocs: boolean;
 }
 
+function hasIdentifierToken(raw: string, tokens: readonly string[]): boolean {
+	const parts = raw
+		.toLowerCase()
+		.split(/[^a-z0-9]+/)
+		.filter((p) => p.length > 0);
+	return tokens.some((tok) => parts.includes(tok));
+}
+
 export function getWorkflowRowOverview(wf: WorkflowSpecV2): WorkflowRowOverview {
 	const group = classifyWorkflowGroup(wf.id);
 	const groupLabel = group === 'core' ? 'Core' : group === 'methodology' ? 'Methodology' : 'Custom';
@@ -175,12 +183,11 @@ export function getWorkflowRowOverview(wf: WorkflowSpecV2): WorkflowRowOverview 
 	const isParallelDag = execMode === 'dependency_dag';
 	const isStacked = wf.delivery.branch_strategy === 'stacked';
 	const flatPr = !loop && isFlatDeliveryWorkflow(wf);
+	// Pass 7 P2: Use strict token-boundary matching so unrelated IDs like `docker-build-v2` never match Docs!
 	const isReadOnlyOrDocs =
 		(!loop && !flatPr) ||
-		wf.workflow_family.includes('doc') ||
-		wf.workflow_family.includes('spike') ||
-		wf.id.includes('doc') ||
-		wf.id.includes('spike');
+		hasIdentifierToken(wf.workflow_family, ['doc', 'docs', 'documentation', 'spike', 'research']) ||
+		hasIdentifierToken(wf.id, ['doc', 'docs', 'documentation', 'spike', 'research']);
 
 	const fanOutLabel = loop
 		? isParallelDag
@@ -235,9 +242,8 @@ export function matchesWorkflowFilter(
 			return ov.humanGateCount <= 1;
 		case 'spec_tdd':
 			return (
-				wf.id.includes('tdd') ||
-				wf.id.includes('spec') ||
-				wf.id.includes('bmad') ||
+				hasIdentifierToken(wf.id, ['tdd', 'spec', 'openspec', 'bmad']) ||
+				hasIdentifierToken(wf.workflow_family, ['tdd', 'spec', 'openspec', 'bmad']) ||
 				ov.innerCount >= 9 ||
 				ov.humanGateCount >= 3
 			);

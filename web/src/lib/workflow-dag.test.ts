@@ -430,8 +430,18 @@ describe('workflow-dag glossary, grouping, selection & collision-free compound S
 		expect(worldAfterY).toBeCloseTo(worldBeforeY, 6);
 	});
 
-	test('filters and paginates Workflow Catalog rows cleanly across use-case pills and search queries', () => {
-		expect(WORKFLOW_FILTER_PILLS.length).toBeGreaterThanOrEqual(8);
+	test('filters and paginates Workflow Catalog rows cleanly across use-case pills, token boundaries & search queries', () => {
+		expect(WORKFLOW_FILTER_PILLS.map((p) => p.id)).toEqual([
+			'all',
+			'core',
+			'methodology',
+			'custom',
+			'parallel_dag',
+			'stacked',
+			'fast_low_gates',
+			'spec_tdd',
+			'readonly_docs'
+		]);
 
 		const parallel = filterAndPaginateWorkflows(BUILTIN_WORKFLOWS, { filter: 'parallel_dag' });
 		expect(parallel.filtered.map((w) => w.id)).toEqual(['gsd-waves-v2', 'ralph-oracle-v2']);
@@ -443,10 +453,40 @@ describe('workflow-dag glossary, grouping, selection & collision-free compound S
 		expect(lowGates.filtered.map((w) => w.id)).toContain('bugfix-fast-v2');
 		expect(lowGates.filtered.map((w) => w.id)).toContain('ralph-oracle-v2');
 
+		const specTdd = filterAndPaginateWorkflows(BUILTIN_WORKFLOWS, { filter: 'spec_tdd' });
+		expect(specTdd.filtered.map((w) => w.id)).toContain('superpowers-tdd-v2');
+		expect(specTdd.filtered.map((w) => w.id)).toContain('openspec-brownfield-v2');
+		expect(specTdd.filtered.map((w) => w.id)).toContain('bmad-agile-v2');
+
 		const roDocs = filterAndPaginateWorkflows(BUILTIN_WORKFLOWS, { filter: 'readonly_docs' });
 		expect(roDocs.filtered.map((w) => w.id)).toEqual(['research-spike-v2', 'doc-sync-v2']);
 
-		// Paged mode (5 per page across 10 built-ins)
+		// Pass 7 P2: Token-boundary matching prevents false positives on `docker-build-v2` and `inspection-v2`!
+		const bugBase = BUILTIN_WORKFLOWS.find((w) => w.id === 'bugfix-fast-v2')!;
+		const customDocker: WorkflowSpecV2 = {
+			...bugBase,
+			id: 'docker-build-v2',
+			workflow_family: 'docker-build'
+		};
+		const customInspection: WorkflowSpecV2 = {
+			...bugBase,
+			id: 'inspection-v2',
+			workflow_family: 'inspection'
+		};
+		expect(
+			filterAndPaginateWorkflows([customDocker, customInspection], { filter: 'readonly_docs' })
+				.filtered
+		).toHaveLength(0);
+		expect(
+			filterAndPaginateWorkflows([customDocker, customInspection], { filter: 'spec_tdd' }).filtered
+		).toHaveLength(0);
+		expect(
+			filterAndPaginateWorkflows([customDocker, customInspection], { filter: 'custom' }).filtered.map(
+				(w) => w.id
+			)
+		).toEqual(['docker-build-v2', 'inspection-v2']);
+
+		// Paged mode (5/page & 10/page)
 		const p1 = filterAndPaginateWorkflows(BUILTIN_WORKFLOWS, {
 			filter: 'all',
 			page: 1,
@@ -461,13 +501,25 @@ describe('workflow-dag glossary, grouping, selection & collision-free compound S
 		});
 		expect(p2.page).toBe(2);
 		expect(p2.items).toHaveLength(5);
-
-		// Search query narrows cleanly
-		const searched = filterAndPaginateWorkflows(BUILTIN_WORKFLOWS, {
+		const p10 = filterAndPaginateWorkflows(BUILTIN_WORKFLOWS, {
 			filter: 'all',
+			page: 1,
+			pageSize: 10
+		});
+		expect(p10.totalPages).toBe(1);
+		expect(p10.items).toHaveLength(10);
+
+		// Combined filter + search + empty match
+		const searched = filterAndPaginateWorkflows(BUILTIN_WORKFLOWS, {
+			filter: 'parallel_dag',
 			query: 'oracle'
 		});
 		expect(searched.filtered.map((w) => w.id)).toEqual(['ralph-oracle-v2']);
+		const emptySearch = filterAndPaginateWorkflows(BUILTIN_WORKFLOWS, {
+			filter: 'core',
+			query: 'oracle'
+		});
+		expect(emptySearch.filtered).toHaveLength(0);
 
 		const gsdOv = getWorkflowRowOverview(BUILTIN_WORKFLOWS.find((w) => w.id === 'gsd-waves-v2')!);
 		expect(gsdOv.concurrencyBadge).toBe('max 3 active');
