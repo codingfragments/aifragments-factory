@@ -835,6 +835,7 @@ mod tests {
             declined_skills: vec![],
             declined_extensions: vec![],
             declined_mcp_servers: vec![],
+            declined_personas: vec![],
             stage_env: BTreeMap::from([
                 ("FEATURE_FLAG".into(), "1".into()),
                 (

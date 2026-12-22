@@ -791,6 +791,7 @@ describe('Harness profiles & model catalog mode isolation (P0 #4 / P0 #5)', () =
 			declined_skills: [],
 			declined_extensions: [],
 			declined_mcp_servers: [],
+			declined_personas: [],
 			stage_env: { FLAG: '1' },
 			env_passthrough: [],
 			mcp_allowlist: { servers: [] },

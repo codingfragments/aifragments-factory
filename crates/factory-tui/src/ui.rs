@@ -645,6 +645,44 @@ fn render_gates_view(frame: &mut Frame, app: &App, area: Rect, p: &ThemePalette)
                     Style::default().fg(p.teal),
                 )));
             }
+            GatePayload::HarnessSelection {
+                stage_id,
+                stage_label,
+                persona_id,
+                blocked_harness_id,
+                reason,
+                compatible_harness_ids,
+                node_id,
+                ..
+            } => {
+                detail_lines.push(Line::from(Span::styled(
+                    format!(
+                        "Harness Selection: {} (persona={persona_id})",
+                        stage_label.clone().unwrap_or_else(|| stage_id.clone())
+                    ),
+                    Style::default()
+                        .fg(p.status_yellow)
+                        .add_modifier(Modifier::BOLD),
+                )));
+                detail_lines.push(Line::from(Span::styled(
+                    format!(
+                        "Blocked harness: {blocked_harness_id} ({reason:?}) on node {}",
+                        node_id.as_str()
+                    ),
+                    Style::default().fg(p.text),
+                )));
+                detail_lines.push(Line::from(Span::styled(
+                    format!(
+                        "Compatible harnesses: [{}]",
+                        if compatible_harness_ids.is_empty() {
+                            "none".to_string()
+                        } else {
+                            compatible_harness_ids.join(" | ")
+                        }
+                    ),
+                    Style::default().fg(p.teal),
+                )));
+            }
         }
         detail_lines.push(Line::raw(""));
         detail_lines.push(Line::from(Span::styled(
@@ -1234,6 +1272,72 @@ fn render_gate_modal(
     let mut focus_line_idx: usize = 0;
 
     match &gm.kind {
+        GateModalKind::HarnessSelection {
+            stage_label,
+            persona_id,
+            blocked_harness_id,
+            reason,
+            compatible_harness_ids,
+            node_id,
+            cursor,
+            selected_idx,
+            allow_apply_to_run,
+            apply_to_run,
+            ..
+        } => {
+            body.push(Line::from(Span::styled(
+                format!("Harness Selection: {stage_label} (persona={persona_id})"),
+                Style::default()
+                    .fg(p.status_yellow)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            body.push(Line::from(Span::styled(
+                format!(
+                    "Blocked: {blocked_harness_id} ({reason:?}) on node {}",
+                    node_id.as_str()
+                ),
+                Style::default().fg(p.subtext0),
+            )));
+            if compatible_harness_ids.is_empty() {
+                body.push(Line::from(Span::styled(
+                    "No compatible Pi harness is enabled on this node.",
+                    Style::default().fg(p.status_red),
+                )));
+            } else {
+                for (i, hid) in compatible_harness_ids.iter().enumerate() {
+                    if i == *cursor {
+                        focus_line_idx = body.len();
+                    }
+                    let marker = if *selected_idx == Some(i) {
+                        "●"
+                    } else {
+                        "○"
+                    };
+                    let style = if i == *cursor {
+                        Style::default()
+                            .fg(p.accent_fg)
+                            .bg(p.lavender)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(p.text)
+                    };
+                    body.push(Line::from(Span::styled(format!(" {marker} {hid} "), style)));
+                }
+            }
+            if *allow_apply_to_run {
+                body.push(Line::from(Span::styled(
+                    format!(
+                        "Scope ('r' toggle): {}",
+                        if *apply_to_run {
+                            "[x] Switch Run default for remaining stages"
+                        } else {
+                            "[ ] This stage only (default)"
+                        }
+                    ),
+                    Style::default().fg(p.teal),
+                )));
+            }
+        }
         GateModalKind::StageApproval {
             stage_id,
             approved,

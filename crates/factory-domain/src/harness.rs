@@ -194,6 +194,9 @@ pub struct HarnessProfile {
     /// Inherited `HarnessTypeConfig.mcp_allowlist` server names explicitly declined by this profile.
     #[serde(default)]
     pub declined_mcp_servers: Vec<String>,
+    /// Persona IDs explicitly declined by this harness profile (empty = supports every persona).
+    #[serde(default)]
+    pub declined_personas: Vec<String>,
     /// Strictly non-secret environment variables injected into launched stage processes
     /// (e.g. non-secret feature/endpoint tuning). Secret-looking keys/values are rejected.
     #[serde(default)]
@@ -307,6 +310,11 @@ impl HarnessProfile {
         }
         persona.models.as_slice()
     }
+
+    /// Returns `true` when this harness profile supports `persona_id` (opt-out via `declined_personas`).
+    pub fn supports_persona(&self, persona_id: &str) -> bool {
+        !self.declined_personas.iter().any(|p| p == persona_id)
+    }
 }
 
 /// Built-in `pi-plain` profile matching Factory's default isolated Pi setup 1:1.
@@ -370,6 +378,7 @@ pub fn builtin_pi_plain_profile() -> HarnessProfile {
         declined_skills: Vec::new(),
         declined_extensions: Vec::new(),
         declined_mcp_servers: Vec::new(),
+        declined_personas: Vec::new(),
         stage_env: BTreeMap::new(),
         env_passthrough: Vec::new(),
         mcp_allowlist: McpAllowlist::default(),
@@ -603,6 +612,19 @@ pub fn validate_and_normalize_harness_profile(
         }
         *list = deduped;
     }
+
+    let mut norm_declined_personas = Vec::with_capacity(profile.declined_personas.len());
+    for raw in &profile.declined_personas {
+        let pid = raw.trim();
+        if pid.is_empty() {
+            continue;
+        }
+        validate_safe_domain_id(pid, "harness.declined_personas[]")?;
+        if !norm_declined_personas.iter().any(|e| e == pid) {
+            norm_declined_personas.push(pid.to_string());
+        }
+    }
+    profile.declined_personas = norm_declined_personas;
 
     if !profile.default_models.is_empty() {
         validate_and_normalize_model_chain(&mut profile.default_models, "harness.default_models")?;

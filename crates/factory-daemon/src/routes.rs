@@ -1198,6 +1198,62 @@ async fn post_resolve_gate(
                 }
                 state.clear_gate_reconcile_backoff("human_stage_decision", &gate_id);
             }
+        } else if gate_type == GateType::HarnessSelection {
+            // Phase B: Coordinator-only `HarnessSelection` gate — NEVER writes worker `.res.json`!
+            let chosen_harness_id = req
+                .response
+                .get("harness_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::BadRequest(
+                        "HarnessSelection response requires non-empty string `harness_id` field"
+                            .into(),
+                    )
+                })?;
+            validate_safe_id(chosen_harness_id, "harness_id")?;
+            let apply_to_run = match req.response.get("apply_to_run") {
+                None | Some(serde_json::Value::Null) => false,
+                Some(serde_json::Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(ApiError::BadRequest(
+                        "HarnessSelection `apply_to_run` must be a boolean".into(),
+                    ));
+                }
+            };
+
+            let run_lock = state.run_lock(&run_id)?;
+            let _guard = run_lock.lock().await;
+
+            if state.demo_mode {
+                let store = state
+                    .store
+                    .lock()
+                    .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+                store.resolve_gate(&gate_id, &req.response, now_ms)?;
+            } else {
+                state
+                    .engine
+                    .advance_after_harness_selection_gate(
+                        &state.store,
+                        &gate_id,
+                        chosen_harness_id,
+                        apply_to_run,
+                        &req.response,
+                        now_ms,
+                    )
+                    .await
+                    .map_err(|err| match err {
+                        factory_engine::EngineError::Store(
+                            factory_store::StoreError::TransitionConflict(msg),
+                        ) => ApiError::BadRequest(msg),
+                        factory_engine::EngineError::Store(
+                            factory_store::StoreError::CorruptRecord(msg),
+                        ) => ApiError::BadRequest(msg),
+                        other => other.into(),
+                    })?;
+            }
         } else if !state.demo_mode {
             // P0 #3: Validate boolean `approved` AND acquire per-run lock BEFORE persisting!
             if req

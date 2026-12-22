@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use ts_rs::TS;
 
+use crate::ids::NodeId;
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum GateValidationError {
     #[error("gate_type `{declared:?}` does not match payload type `{actual:?}`")]
@@ -47,12 +49,18 @@ pub enum GateType {
     StageApproval,
     /// Coordinator-only v2 pure human decision stage (`kind: human`, zero harness — RFC-004 §3.4).
     HumanStageDecision,
+    /// Coordinator-only injected human decision gate when a stage's Persona is declined or lacks
+    /// models on the active harness (Phase B).
+    HarnessSelection,
 }
 
 impl GateType {
     /// Coordinator-only gates are NEVER written to worker `.res.json` files.
     pub fn is_coordinator_only(self) -> bool {
-        matches!(self, Self::StageApproval | Self::HumanStageDecision)
+        matches!(
+            self,
+            Self::StageApproval | Self::HumanStageDecision | Self::HarnessSelection
+        )
     }
 
     /// Worker-delivered gates (`Ask`, `Brief`, `Grill`) resume an existing running harness.
@@ -153,6 +161,16 @@ pub struct GrillDecision {
     pub selected: String,
 }
 
+/// Why the coordinator injected a `HarnessSelection` human gate before launching a stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum HarnessSelectionReason {
+    DeclinedPersona,
+    NoModelsConfigured,
+    NodeUnsupported,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[ts(export)]
@@ -199,6 +217,19 @@ pub enum GatePayload {
         #[serde(default)]
         concurrency_review_required: bool,
     },
+    HarnessSelection {
+        stage_id: String,
+        #[serde(default)]
+        stage_label: Option<String>,
+        persona_id: String,
+        blocked_harness_id: String,
+        reason: HarnessSelectionReason,
+        #[serde(default)]
+        compatible_harness_ids: Vec<String>,
+        node_id: NodeId,
+        #[serde(default)]
+        allow_apply_to_run: bool,
+    },
 }
 
 impl GatePayload {
@@ -209,6 +240,7 @@ impl GatePayload {
             Self::Grill { .. } => GateType::Grill,
             Self::StageApproval { .. } => GateType::StageApproval,
             Self::HumanStageDecision { .. } => GateType::HumanStageDecision,
+            Self::HarnessSelection { .. } => GateType::HarnessSelection,
         }
     }
 
@@ -272,6 +304,19 @@ impl GatePayload {
                 }
                 if transitions.is_empty() || transitions.iter().any(|t| t.trim().is_empty()) {
                     return Err(GateValidationError::EmptyTransitions);
+                }
+            }
+            Self::HarnessSelection {
+                stage_id,
+                persona_id,
+                blocked_harness_id,
+                ..
+            } => {
+                if stage_id.trim().is_empty()
+                    || persona_id.trim().is_empty()
+                    || blocked_harness_id.trim().is_empty()
+                {
+                    return Err(GateValidationError::EmptyStageId);
                 }
             }
         }

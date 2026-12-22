@@ -1040,74 +1040,137 @@ impl FactoryEngine {
             }
         }
 
-        let pre_spawn_res: EngineResult<(String, SpawnSpec, String)> = async {
-            // Run-to-Node Pinning Invariant: enforce pinned Node identity, Node existence, AND
-            // target Harness resolution BEFORE any worker-side transport writes (worktrees,
-            // bundles, or artifact inputs)!
-            let stage_harness_override: Option<String> = if !is_legacy_v1_yaml(&run.workflow_yaml)
-                && let Ok(wf_v2) = parse_and_validate_workflow_v2(&run.workflow_yaml)
+        // Phase B: Check Persona + Node compatibility BEFORE entering pre-spawn worker writes!
+        // If the target harness declines this persona, has no mapped models, or is disallowed on
+        // the Run's pinned Node, park the StageAttempt in `WaitingForHuman` and inject a
+        // coordinator-only `GateType::HarnessSelection` gate (0 tokens, 0 Rex panes, 0 slot leaks!).
+        let stage_harness_override: Option<String> = if !is_legacy_v1_yaml(&run.workflow_yaml)
+            && let Ok(wf_v2) = parse_and_validate_workflow_v2(&run.workflow_yaml)
+        {
+            let in_loop = attempt.change_id.is_some()
+                && stage_is_inside_change_loop(&wf_v2, &attempt.stage_id);
+            find_stage_v2(&wf_v2, &attempt.stage_id, in_loop)
+                .ok()
+                .and_then(|st| st.harness.clone())
+        } else {
+            None
+        };
+
+        let resolved_or_parked = with_store(store, |s| {
+            self.assert_run_pinned_to_transport(run)?;
+            if let Some(ref pinned) = attempt.node_id
+                && pinned != &run.node_id
             {
-                let in_loop = attempt.change_id.is_some()
-                    && stage_is_inside_change_loop(&wf_v2, &attempt.stage_id);
-                find_stage_v2(&wf_v2, &attempt.stage_id, in_loop)
-                    .ok()
-                    .and_then(|st| st.harness.clone())
-            } else {
-                None
-            };
-            let (resolved_harness_profile, resolved_harness_type_cfg) = with_store(store, |s| {
-                self.assert_run_pinned_to_transport(run)?;
-                if let Some(ref pinned) = attempt.node_id
-                    && pinned != &run.node_id
-                {
-                    return Err(EngineError::InvalidState(format!(
-                        "attempt `{}` is pinned to node `{}` which disagrees with run `{}` node `{}` (all stages in one Run stay on the same Node)",
-                        attempt.id,
-                        pinned.as_str(),
-                        run.id,
-                        run.node_id.as_str()
-                    )));
+                return Err(EngineError::InvalidState(format!(
+                    "attempt `{}` is pinned to node `{}` which disagrees with run `{}` node `{}` (all stages in one Run stay on the same Node)",
+                    attempt.id,
+                    pinned.as_str(),
+                    run.id,
+                    run.node_id.as_str()
+                )));
+            }
+            if let Some(ref pinned) = attempt.node_id
+                && pinned != self.transport.node_id()
+            {
+                return Err(EngineError::InvalidState(format!(
+                    "attempt `{}` is pinned to node `{}` but executing transport is `{}` (all stages in one Run stay on the same Node)",
+                    attempt.id,
+                    pinned.as_str(),
+                    self.transport.node_id().as_str()
+                )));
+            }
+            let profiles = s.list_harness_profiles()?;
+            let all_nodes = s.list_nodes()?;
+            let exec_node_id = run.node_id.as_str();
+            let node = all_nodes
+                .into_iter()
+                .find(|n| n.id.as_str() == exec_node_id);
+            if node.is_none() && (attempt.node_id.is_some() || run.node_id != NodeId::local()) {
+                return Err(EngineError::NotFound {
+                    entity: "node",
+                    id: exec_node_id.to_string(),
+                });
+            }
+            let global_default = s.get_global_default_harness()?;
+            match evaluate_stage_harness_compatibility(
+                attempt.harness_id.as_deref(),
+                stage_harness_override.as_deref(),
+                Some(run.harness_id.as_str()),
+                project.default_harness_id.as_deref(),
+                &global_default,
+                persona,
+                node.as_ref(),
+                &profiles,
+            )? {
+                StageHarnessCheck::Compatible(boxed) => {
+                    let mut resolved = *boxed;
+                    s.update_stage_attempt_harness(&attempt.id, &resolved.id)?;
+                    if resolved.agent_dir_mode == HarnessAgentDirMode::FactoryManaged {
+                        let config_root = self.effective_config_dir();
+                        let resolved_dir =
+                            factory_harness::resolve_profile_agent_dir(&resolved, &config_root);
+                        resolved.managed_agent_dir =
+                            Some(resolved_dir.to_string_lossy().into_owned());
+                    }
+                    let type_cfg = s.get_harness_type(resolved.kind)?;
+                    Ok(Ok((resolved, type_cfg)))
                 }
-                if let Some(ref pinned) = attempt.node_id
-                    && pinned != self.transport.node_id()
-                {
-                    return Err(EngineError::InvalidState(format!(
-                        "attempt `{}` is pinned to node `{}` but executing transport is `{}` (all stages in one Run stay on the same Node)",
-                        attempt.id,
-                        pinned.as_str(),
-                        self.transport.node_id().as_str()
-                    )));
+                StageHarnessCheck::NeedsHumanSelection {
+                    blocked_harness_id,
+                    reason,
+                    compatible_harness_ids,
+                } => {
+                    let gate = GateRecord {
+                        id: format!("gate-hsel-{}", Uuid::new_v4().simple()),
+                        run_id: run.id.clone(),
+                        attempt_id: attempt.id.clone(),
+                        gate_type: GateType::HarnessSelection,
+                        request: GatePayload::HarnessSelection {
+                            stage_id: attempt.stage_id.clone(),
+                            stage_label: attempt.stage_label.clone(),
+                            persona_id: persona.id.clone(),
+                            blocked_harness_id,
+                            reason,
+                            compatible_harness_ids,
+                            node_id: run.node_id.clone(),
+                            allow_apply_to_run: true,
+                        },
+                        response: None,
+                        status: GateStatus::Pending,
+                        created_at_ms: now_ms,
+                        resolved_at_ms: None,
+                    };
+                    s.park_attempt_for_harness_selection_gate(
+                        &run.id,
+                        &attempt.id,
+                        attempt.change_id.as_deref(),
+                        &attempt.stage_id,
+                        &gate,
+                        now_ms,
+                    )?;
+                    let mut parked = attempt.clone();
+                    parked.status = StageAttemptStatus::WaitingForHuman;
+                    parked.mux_handle = None;
+                    Ok(Err(parked))
                 }
-                let profiles = s.list_harness_profiles()?;
-                let all_nodes = s.list_nodes()?;
-                let exec_node_id = run.node_id.as_str();
-                let node = all_nodes.into_iter().find(|n| n.id.as_str() == exec_node_id);
-                if node.is_none() && (attempt.node_id.is_some() || run.node_id != NodeId::local()) {
-                    return Err(EngineError::NotFound {
-                        entity: "node",
-                        id: exec_node_id.to_string(),
-                    });
-                }
-                let global_default = s.get_global_default_harness()?;
-                let mut resolved = resolve_target_harness_for_stage(
-                    attempt.harness_id.as_deref(),
-                    stage_harness_override.as_deref(),
-                    Some(run.harness_id.as_str()),
-                    project.default_harness_id.as_deref(),
-                    &global_default,
-                    node.as_ref(),
-                    &profiles,
-                )?;
-                s.update_stage_attempt_harness(&attempt.id, &resolved.id)?;
-                if resolved.agent_dir_mode == HarnessAgentDirMode::FactoryManaged {
-                    let config_root = self.effective_config_dir();
-                    let resolved_dir =
-                        factory_harness::resolve_profile_agent_dir(&resolved, &config_root);
-                    resolved.managed_agent_dir = Some(resolved_dir.to_string_lossy().into_owned());
-                }
-                let type_cfg = s.get_harness_type(resolved.kind)?;
-                Ok((resolved, type_cfg))
-            })?;
+            }
+        });
+
+        let (resolved_harness_profile, resolved_harness_type_cfg) = match resolved_or_parked {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(parked_attempt)) => {
+                return Ok((parked_attempt, String::new()));
+            }
+            Err(err) => {
+                let _ = crate::admission::StageAdmissionController::release_reservation(
+                    store,
+                    &attempt.id,
+                );
+                return Err(err);
+            }
+        };
+
+        let pre_spawn_res: EngineResult<(String, SpawnSpec, String)> = async {
 
             let (all_docs, fts_hits) = with_store(store, |s| {
             let all_docs = s.list_memory_docs()?;
@@ -5008,6 +5071,42 @@ impl FactoryEngine {
         Ok(cascaded)
     }
 
+    /// Resolve an injected coordinator-only `GateType::HarnessSelection` gate atomically, stamp the
+    /// chosen harness onto the parked `StageAttempt` (and optionally `Run.harness_id` when
+    /// `apply_to_run` is true), and launch the newly unblocked stage (Phase B).
+    pub async fn advance_after_harness_selection_gate(
+        &self,
+        store: &Mutex<FactoryStore>,
+        gate_id: &str,
+        chosen_harness_id: &str,
+        apply_to_run: bool,
+        response: &serde_json::Value,
+        now_ms: i64,
+    ) -> EngineResult<(String, String, bool)> {
+        let (run_id, attempt_id, run_matches_transport) = with_store(store, |s| {
+            let (rid, aid) = s.resolve_harness_selection_gate_atomic(
+                gate_id,
+                chosen_harness_id,
+                apply_to_run,
+                response,
+                now_ms,
+            )?;
+            let matches_transport = s
+                .list_runs()?
+                .into_iter()
+                .find(|r| r.id == rid)
+                .is_some_and(|r| &r.node_id == self.transport.node_id());
+            Ok((rid, aid, matches_transport))
+        })?;
+        let launched = if run_matches_transport {
+            self.launch_queued_v2_attempt(store, &run_id, &attempt_id)
+                .await?
+        } else {
+            false
+        };
+        Ok((run_id, attempt_id, launched))
+    }
+
     /// Launch a durably committed `Queued` Workflow v2 `StageKind::Harness` attempt (P0 #3 & P1 #7).
     /// Defers cleanly while Run or Change holds `PausedForTakeover`!
     pub async fn launch_queued_v2_attempt(
@@ -7939,6 +8038,128 @@ fn append_change_assignment_to_prompt(base_prompt: &str, change: &Change) -> Str
 /// **Run-to-Node Pinning Invariant (Multi-Node Fleet Ready):**
 /// All stages of a Run stay pinned to one Node (no cross-node worktree or memory sync).
 /// Every stage therefore resolves strictly against `pinned_node.provided_harnesses` and fails
+/// Result of Phase B Persona + Node compatibility evaluation prior to launching a stage attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StageHarnessCheck {
+    Compatible(Box<HarnessProfile>),
+    NeedsHumanSelection {
+        blocked_harness_id: String,
+        reason: HarnessSelectionReason,
+        compatible_harness_ids: Vec<String>,
+    },
+}
+
+/// Phase C seam: automatic Persona->Harness fallback rule evaluator.
+/// Returns `None` in Phase B so every incompatibility escalates cleanly to the human decision gate.
+pub fn resolve_fallback_harness(
+    _persona_id: &str,
+    _blocked_harness_id: &str,
+    _compatible_harness_ids: &[String],
+) -> Option<String> {
+    None
+}
+
+/// Evaluate whether the resolved target harness for a stage can execute `persona` on `pinned_node`.
+///
+/// - Missing or non-Pi target profile returns an explicit error (fail fast).
+/// - If the profile is disallowed on `pinned_node`, declines `persona.id`, or has zero effective
+///   models for `persona`, computes all compatible Pi harnesses available on `pinned_node`,
+///   consults `resolve_fallback_harness` (Phase C seam), and otherwise returns
+///   `StageHarnessCheck::NeedsHumanSelection` so the coordinator injects a `HarnessSelection` gate.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_stage_harness_compatibility(
+    attempt_harness: Option<&str>,
+    stage_harness: Option<&str>,
+    run_harness: Option<&str>,
+    project_harness: Option<&str>,
+    global_default_harness: &str,
+    persona: &ResolvedPersona,
+    pinned_node: Option<&Node>,
+    profiles: &[HarnessProfile],
+) -> EngineResult<StageHarnessCheck> {
+    let node_allows = |hid: &str| match pinned_node {
+        Some(n) if !n.provided_harnesses.is_empty() => {
+            n.provided_harnesses.iter().any(|p| p == hid)
+        }
+        _ => true,
+    };
+
+    let mut all_profiles: Vec<HarnessProfile> = profiles.to_vec();
+    if !all_profiles.iter().any(|p| p.id == DEFAULT_HARNESS_ID) {
+        all_profiles.push(builtin_pi_plain_profile());
+    }
+
+    let lookup_profile = |hid: &str| -> Option<HarnessProfile> {
+        all_profiles.iter().find(|p| p.id == hid).cloned()
+    };
+
+    let selected = [
+        attempt_harness,
+        stage_harness,
+        run_harness,
+        project_harness,
+        Some(global_default_harness),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|s| !s.is_empty())
+    .unwrap_or(DEFAULT_HARNESS_ID);
+
+    let profile = lookup_profile(selected).ok_or_else(|| EngineError::NotFound {
+        entity: "harness_profile",
+        id: selected.to_string(),
+    })?;
+
+    if profile.kind != HarnessKind::Pi {
+        return Err(EngineError::InvalidState(format!(
+            "harness profile `{}` uses kind `{:?}` which is not yet executable by workflow runs (Pi profiles only; non-Pi profiles remain testable interactively via Test in Rex)",
+            profile.id, profile.kind
+        )));
+    }
+
+    let incompatibility = if !node_allows(&profile.id) {
+        Some(HarnessSelectionReason::NodeUnsupported)
+    } else if !profile.supports_persona(&persona.id) {
+        Some(HarnessSelectionReason::DeclinedPersona)
+    } else if profile.effective_models_for_persona(persona).is_empty() {
+        Some(HarnessSelectionReason::NoModelsConfigured)
+    } else {
+        None
+    };
+
+    let Some(reason) = incompatibility else {
+        return Ok(StageHarnessCheck::Compatible(Box::new(profile)));
+    };
+
+    let mut compatible_harness_ids: Vec<String> = all_profiles
+        .iter()
+        .filter(|cand| {
+            cand.id != profile.id
+                && cand.kind == HarnessKind::Pi
+                && node_allows(&cand.id)
+                && cand.supports_persona(&persona.id)
+                && !cand.effective_models_for_persona(persona).is_empty()
+        })
+        .map(|cand| cand.id.clone())
+        .collect();
+    compatible_harness_ids.sort();
+    compatible_harness_ids.dedup();
+
+    if let Some(fallback_id) =
+        resolve_fallback_harness(&persona.id, &profile.id, &compatible_harness_ids)
+        && let Some(fb_profile) = lookup_profile(&fallback_id)
+    {
+        return Ok(StageHarnessCheck::Compatible(Box::new(fb_profile)));
+    }
+
+    Ok(StageHarnessCheck::NeedsHumanSelection {
+        blocked_harness_id: profile.id,
+        reason,
+        compatible_harness_ids,
+    })
+}
+
 /// Resolve the target `HarnessProfile` for a stage attempt on its pinned Node.
 ///
 /// Precedence (Phase A):

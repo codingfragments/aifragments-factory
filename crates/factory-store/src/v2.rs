@@ -1284,6 +1284,277 @@ impl FactoryStore {
         })
     }
 
+    /// Atomically park an admitted/queued `kind: harness` StageAttempt in `WaitingForHuman`,
+    /// releasing its `admitted_at_ms` capacity slot and registering a coordinator-only
+    /// `GateType::HarnessSelection` gate (Phase B). Zero tokens spent, zero Rex panes spawned.
+    pub fn park_attempt_for_harness_selection_gate(
+        &self,
+        run_id: &str,
+        attempt_id: &str,
+        change_id: Option<&str>,
+        stage_id: &str,
+        gate: &GateRecord,
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        if gate.gate_type != GateType::HarnessSelection {
+            return Err(StoreError::TransitionConflict(
+                "park_attempt_for_harness_selection_gate requires GateType::HarnessSelection"
+                    .into(),
+            ));
+        }
+        gate.validate()
+            .map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
+
+        self.with_write_tx(|tx| {
+            let run_status_s: String = tx
+                .query_row("SELECT status FROM runs WHERE id = ?1", params![run_id], |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .ok_or_else(|| StoreError::NotFound {
+                    entity: "run",
+                    id: run_id.to_string(),
+                })?;
+            let run_status: RunStatus = decode_enum("runs.status", &run_status_s)?;
+            if matches!(
+                run_status,
+                RunStatus::Cancelled | RunStatus::Failed | RunStatus::Completed
+            ) {
+                return Err(StoreError::TransitionConflict(format!(
+                    "run `{run_id}` is already terminal (`{run_status:?}`); cannot inject HarnessSelection gate"
+                )));
+            }
+
+            let att_status_s: String = tx
+                .query_row(
+                    "SELECT status FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
+                    params![attempt_id, run_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| StoreError::NotFound {
+                    entity: "stage_attempt",
+                    id: attempt_id.to_string(),
+                })?;
+            let att_status: StageAttemptStatus =
+                decode_enum("stage_attempts.status", &att_status_s)?;
+            if matches!(
+                att_status,
+                StageAttemptStatus::PausedForTakeover
+                    | StageAttemptStatus::Succeeded
+                    | StageAttemptStatus::Failed
+                    | StageAttemptStatus::Aborted
+            ) {
+                return Err(StoreError::TransitionConflict(format!(
+                    "attempt `{attempt_id}` is `{att_status:?}` and cannot be parked for HarnessSelection"
+                )));
+            }
+
+            let wait_att = encode_enum(&StageAttemptStatus::WaitingForHuman)?;
+            tx.execute(
+                "UPDATE stage_attempts
+                 SET status = ?1, admitted_at_ms = NULL, spawn_started_at_ms = NULL
+                 WHERE id = ?2 AND run_id = ?3",
+                params![wait_att, attempt_id, run_id],
+            )?;
+            let _ = self.register_gate_request(gate)?;
+
+            let wait_run = encode_enum(&RunStatus::WaitingForHuman)?;
+            if let Some(cid) = change_id {
+                let wait_ch = encode_enum(&ChangeStatus::WaitingForHuman)?;
+                tx.execute(
+                    "UPDATE changes SET status = ?1, current_stage = ?2, updated_at_ms = ?3
+                     WHERE id = ?4 AND run_id = ?5",
+                    params![wait_ch, stage_id, now_ms, cid, run_id],
+                )?;
+                let changes = self.list_changes(Some(run_id), None)?;
+                let agg = encode_enum(&aggregate_run_status_from_changes(&changes))?;
+                tx.execute(
+                    "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                    params![agg, now_ms, run_id],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE runs SET status = ?1, current_stage = ?2, updated_at_ms = ?3 WHERE id = ?4",
+                    params![wait_run, stage_id, now_ms, run_id],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Atomically validate and resolve a pending coordinator-only `GateType::HarnessSelection` gate,
+    /// stamp `chosen_harness_id` onto the parked `StageAttempt` (and optionally `Run.harness_id`
+    /// when `apply_to_run` is true), and re-queue the attempt for immediate dispatch (Phase B).
+    pub fn resolve_harness_selection_gate_atomic(
+        &self,
+        gate_id: &str,
+        chosen_harness_id: &str,
+        apply_to_run: bool,
+        response: &serde_json::Value,
+        now_ms: i64,
+    ) -> StoreResult<(String, String)> {
+        let clean = chosen_harness_id.trim();
+        validate_safe_domain_id(clean, "harness_id").map_err(StoreError::CorruptRecord)?;
+
+        self.with_write_tx(|tx| {
+            let gate = self
+                .list_gates(false)?
+                .into_iter()
+                .find(|g| g.id == gate_id)
+                .ok_or_else(|| StoreError::NotFound {
+                    entity: "gate",
+                    id: gate_id.to_string(),
+                })?;
+            if gate.gate_type != GateType::HarnessSelection {
+                return Err(StoreError::TransitionConflict(format!(
+                    "gate `{gate_id}` is `{:?}`, not `HarnessSelection`",
+                    gate.gate_type
+                )));
+            }
+            if gate.status != GateStatus::Pending {
+                return Err(StoreError::GateConflict {
+                    gate_id: gate_id.to_string(),
+                    reason: format!("gate is already `{:?}`", gate.status),
+                });
+            }
+            let GatePayload::HarnessSelection {
+                ref persona_id,
+                allow_apply_to_run,
+                ..
+            } = gate.request
+            else {
+                return Err(StoreError::CorruptRecord(format!(
+                    "gate `{gate_id}` payload mismatch"
+                )));
+            };
+            if apply_to_run && !allow_apply_to_run {
+                return Err(StoreError::TransitionConflict(format!(
+                    "gate `{gate_id}` does not allow applying harness selection to the rest of the run"
+                )));
+            }
+
+            let run = self
+                .list_runs()?
+                .into_iter()
+                .find(|r| r.id == gate.run_id)
+                .ok_or_else(|| StoreError::NotFound {
+                    entity: "run",
+                    id: gate.run_id.clone(),
+                })?;
+            if matches!(
+                run.status,
+                RunStatus::Cancelled | RunStatus::Failed | RunStatus::Completed
+            ) {
+                return Err(StoreError::TransitionConflict(format!(
+                    "run `{}` is already terminal (`{:?}`)",
+                    run.id, run.status
+                )));
+            }
+
+            // Revalidate chosen harness inside the write transaction: exists, Pi kind, allowed by
+            // `run.node_id`, supports `persona_id`, and has non-empty effective models for `persona_id`!
+            self.verify_workflow_harness_exists(clean)?;
+            let profile = match self.get_harness_profile(clean)? {
+                Some(p) => p,
+                None if clean == DEFAULT_HARNESS_ID => builtin_pi_plain_profile(),
+                None => {
+                    return Err(StoreError::NotFound {
+                        entity: "harness_profile",
+                        id: clean.to_string(),
+                    });
+                }
+            };
+            let node = self
+                .list_nodes()?
+                .into_iter()
+                .find(|n| n.id == run.node_id);
+            if let Some(ref n) = node
+                && !n.provided_harnesses.is_empty()
+                && !n.provided_harnesses.iter().any(|h| h == &profile.id)
+            {
+                return Err(StoreError::TransitionConflict(format!(
+                    "pinned node `{}` does not provide harness `{}`",
+                    n.id.as_str(),
+                    profile.id
+                )));
+            }
+            if !profile.supports_persona(persona_id) {
+                return Err(StoreError::TransitionConflict(format!(
+                    "harness `{}` declines persona `{persona_id}`",
+                    profile.id
+                )));
+            }
+            let persona = self.get_persona(persona_id)?.ok_or_else(|| StoreError::NotFound {
+                entity: "persona",
+                id: persona_id.clone(),
+            })?;
+            if profile.effective_models_for_persona(&persona).is_empty() {
+                return Err(StoreError::TransitionConflict(format!(
+                    "harness `{}` has no models configured for persona `{persona_id}`",
+                    profile.id
+                )));
+            }
+
+            let resp_json = serde_json::to_string(response)?;
+            let resolved_s = encode_enum(&GateStatus::Resolved)?;
+            let updated_gate = tx.execute(
+                "UPDATE gates
+                 SET status = ?1, response_json = ?2, resolved_at_ms = ?3, consumed_at_ms = ?3
+                 WHERE id = ?4 AND status = 'pending'",
+                params![resolved_s, resp_json, now_ms, gate_id],
+            )?;
+            if updated_gate == 0 {
+                return Err(StoreError::GateConflict {
+                    gate_id: gate_id.to_string(),
+                    reason: "gate was already resolved concurrently".into(),
+                });
+            }
+
+            let queued_att = encode_enum(&StageAttemptStatus::Queued)?;
+            tx.execute(
+                "UPDATE stage_attempts
+                 SET harness_id = ?1, status = ?2, admitted_at_ms = NULL, spawn_started_at_ms = NULL
+                 WHERE id = ?3 AND run_id = ?4",
+                params![profile.id, queued_att, gate.attempt_id, gate.run_id],
+            )?;
+
+            if apply_to_run {
+                tx.execute(
+                    "UPDATE runs SET harness_id = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                    params![profile.id, now_ms, gate.run_id],
+                )?;
+            }
+
+            let att = self
+                .list_stage_attempts(Some(&gate.run_id))?
+                .into_iter()
+                .find(|a| a.id == gate.attempt_id);
+            if let Some(cid) = att.as_ref().and_then(|a| a.change_id.as_deref()) {
+                let queued_ch = encode_enum(&ChangeStatus::Running)?;
+                tx.execute(
+                    "UPDATE changes SET status = ?1, updated_at_ms = ?2
+                     WHERE id = ?3 AND run_id = ?4",
+                    params![queued_ch, now_ms, cid, gate.run_id],
+                )?;
+                let changes = self.list_changes(Some(&gate.run_id), None)?;
+                let agg = encode_enum(&aggregate_run_status_from_changes(&changes))?;
+                tx.execute(
+                    "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                    params![agg, now_ms, gate.run_id],
+                )?;
+            } else {
+                let queued_run = encode_enum(&RunStatus::Queued)?;
+                tx.execute(
+                    "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                    params![queued_run, now_ms, gate.run_id],
+                )?;
+            }
+
+            Ok((gate.run_id, gate.attempt_id))
+        })
+    }
+
     /// Atomically persist a zero-harness `kind: wait` StageAttempt AND register its `ExternalWait`
     /// + set Run/Change status to `WaitingForExternal` in ONE tx (P0 #1).
     pub fn open_wait_stage_and_external_wait_atomic(
