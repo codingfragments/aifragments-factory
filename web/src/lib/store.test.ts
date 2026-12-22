@@ -646,13 +646,21 @@ describe('Operator comments, run abort & task archiving (fb-37dc8f1d / fb-6fa47f
 		).toBe(true);
 	});
 
-	it('static demo: archiveRequirement archives a completed task', async () => {
+	it('static demo: archiveRequirement archives the task and closes a non-terminal run', async () => {
 		const store = new FactoryMissionStore();
 		store.enableStaticDemoMode();
+
+		const runBefore = store.snapshot.runs.find((r) => r.requirement_id === 'req-atlas-checkout')!;
+		expect(['completed', 'failed', 'cancelled']).not.toContain(runBefore.status);
 
 		expect(await store.archiveRequirement('req-atlas-checkout', 'operator_archive')).toBe(true);
 		expect(
 			store.snapshot.requirements.find((r) => r.id === 'req-atlas-checkout')!.status
 		).toBe('archived');
+		// Live semantics: a non-terminal Run is cancelled, its gates and waits neutralized.
+		expect(store.snapshot.runs.find((r) => r.id === runBefore.id)!.status).toBe('cancelled');
+		expect(
+			store.snapshot.gates.filter((g) => g.run_id === runBefore.id && g.status === 'pending')
+		).toHaveLength(0);
 	});
 });

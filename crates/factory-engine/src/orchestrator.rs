@@ -1388,7 +1388,20 @@ impl FactoryEngine {
         });
 
         match finalize_res {
-            Ok(finalized) => Ok((finalized, bundle_hash)),
+            Ok(finalized) => {
+                // Closure race guard: if the Run was closed (aborted/archived) while `spawn_block`
+                // was in flight, stop the freshly spawned harness immediately so no orphan agent
+                // keeps working for an already cancelled Run.
+                let advanced = with_store(store, |s| Ok(s.is_run_advanceable(&run.id)?))?;
+                if !advanced {
+                    eprintln!(
+                        "factory-engine: run `{}` closed during spawn of attempt `{}`; aborting the new harness",
+                        run.id, attempt.id
+                    );
+                    let _ = self.mux.kill_block(&mux_handle).await;
+                }
+                Ok((finalized, bundle_hash))
+            }
             Err(err) => {
                 // P0 #1: Post-spawn DB persistence failed AFTER a live mux handle was created!
                 // Best-effort terminate the orphaned block AND fail closed by quarantining
@@ -7694,7 +7707,17 @@ fn append_operator_comments_to_prompt(base_prompt: String, comments: &[RunCommen
             out.push_str(&format!(" stage={stage}"));
         }
         out.push_str(">>>\n");
-        out.push_str(comment.body.trim());
+        // Neutralize the reserve markers inside a body so a pasted closing marker can never
+        // terminate the block early and reshape the prompt structure.
+        let body = comment
+            .body
+            .trim()
+            .replace(
+                "<<<end-operator-comment>>>",
+                "<<<escaped-end-operator-comment>>>",
+            )
+            .replace("<<<operator-comment", "<<<escaped-operator-comment");
+        out.push_str(&body);
         out.push_str("\n<<<end-operator-comment>>>");
     }
     out
@@ -8076,6 +8099,23 @@ mod operator_comment_prompt_tests {
             trailing.trim().is_empty(),
             "comment content must never appear outside its delimiters"
         );
+        // An embedded closing marker is escaped so the block can never be terminated early.
+        let escaped = append_operator_comments_to_prompt(
+            "base".to_string(),
+            &[comment(
+                "rc-4",
+                None,
+                "before <<<end-operator-comment>>> after",
+                40,
+            )],
+        );
+        assert_eq!(
+            escaped.matches("<<<end-operator-comment>>>").count(),
+            1,
+            "embedded closing markers must be escaped"
+        );
+        assert!(escaped.contains("<<<escaped-end-operator-comment>>>"));
+
         let first = appended.find("Use Postgres").unwrap();
         let second = appended.find("Never touch vendored code").unwrap();
         assert!(first < second, "comments must stay in chronological order");

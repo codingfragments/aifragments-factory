@@ -390,7 +390,10 @@ export class FactoryMissionStore {
 				run_id: runId,
 				requirement_id:
 					this.snapshot.runs.find((r) => r.id === runId)?.requirement_id ?? '',
-				stage_id: options.stageId ?? null,
+				stage_id:
+					options.stageId ??
+					this.snapshot.stage_attempts.find((a) => a.id === options.attemptId)?.stage_id ??
+					null,
 				attempt_id: options.attemptId ?? null,
 				body: trimmed,
 				created_at_ms: Date.now()
@@ -442,11 +445,17 @@ export class FactoryMissionStore {
 			if (gen !== this.modeGeneration) return false;
 			await this.refreshState();
 			if (gen !== this.modeGeneration) return false;
-			this.showNotice(
-				'success',
-				'Run aborted and task archived',
-				`${res.cancelled_gates} gate(s) cancelled · ${res.aborted_attempts} attempt(s) aborted`
-			);
+			const summary = `${res.cancelled_gates} gate(s) cancelled · ${res.aborted_attempts} attempt(s) aborted`;
+			if (res.dispatch_failures.length > 0) {
+				// The Run is closed durably, but at least one live agent could not be told to stop.
+				this.showNotice(
+					'warn',
+					'Run aborted, but some agents could not be stopped',
+					`${res.dispatch_failures.join('; ')} — ${summary}`
+				);
+			} else {
+				this.showNotice('success', 'Run aborted and task archived', summary);
+			}
 			return true;
 		} catch (err) {
 			if (gen !== this.modeGeneration) return false;
@@ -459,7 +468,7 @@ export class FactoryMissionStore {
 	async archiveRequirement(requirementId: string, reason?: string): Promise<boolean> {
 		if (this.staticMode) {
 			const run = this.snapshot.runs.find((r) => r.requirement_id === requirementId);
-			if (run) closeRunInSnapshot(this.snapshot, run.id, false);
+			if (run) closeRunInSnapshot(this.snapshot, run.id, true);
 			const requirement = this.snapshot.requirements.find((r) => r.id === requirementId);
 			if (requirement) requirement.status = 'archived';
 			this.showNotice('success', 'Task archived (Demo)', reason);
@@ -468,11 +477,24 @@ export class FactoryMissionStore {
 		const gen = this.modeGeneration;
 		const signal = this.modeAbortController?.signal;
 		try {
-			await factoryApi.archiveRequirement(requirementId, reason, DEFAULT_API_BASE, signal);
+			const res = await factoryApi.archiveRequirement(
+				requirementId,
+				reason,
+				DEFAULT_API_BASE,
+				signal
+			);
 			if (gen !== this.modeGeneration) return false;
 			await this.refreshState();
 			if (gen !== this.modeGeneration) return false;
-			this.showNotice('success', 'Task archived', reason);
+			if (res.dispatch_failures.length > 0) {
+				this.showNotice(
+					'warn',
+					'Task archived, but some agents could not be stopped',
+					res.dispatch_failures.join('; ')
+				);
+			} else {
+				this.showNotice('success', 'Task archived', reason);
+			}
 			return true;
 		} catch (err) {
 			if (gen !== this.modeGeneration) return false;

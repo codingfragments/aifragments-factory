@@ -55,6 +55,11 @@ interface PersistedCursor {
   pendingCompletion: PendingCompletion | null;
   cumulativeCostUsd: number;
   budgetExhausted: boolean;
+  /**
+   * Durable Run-level abort latch: once set, NO automated prompt is ever sent again.
+   * Optional so cursors written by older bridge builds still load (treated as `false`).
+   */
+  aborted?: boolean;
   modelIndex: number;
   failoverExhausted: boolean;
 }
@@ -85,6 +90,8 @@ interface BridgeState {
   failoverExhausted: boolean;
   cumulativeCostUsd: number;
   budgetExhausted: boolean;
+  /** Durable Run-level abort latch (see `PersistedCursor.aborted`). */
+  aborted: boolean;
   pendingModelSwitchKind: "automatic_failover" | "manual_override" | null;
   pendingModelSwitchReason: string | null;
   lastModelQualified: string;
@@ -298,6 +305,7 @@ function loadCursorFile(
     !isValidPending(obj.pendingCompletion) ||
     !isNonNegNum(obj.cumulativeCostUsd) ||
     typeof obj.budgetExhausted !== "boolean" ||
+    (obj.aborted !== undefined && typeof obj.aborted !== "boolean") ||
     !isNonNegInt(obj.modelIndex) ||
     typeof obj.failoverExhausted !== "boolean"
   ) {
@@ -397,6 +405,7 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
     failoverExhausted: savedCursor?.failoverExhausted ?? false,
     cumulativeCostUsd: savedCursor?.cumulativeCostUsd ?? 0,
     budgetExhausted: savedCursor?.budgetExhausted ?? false,
+    aborted: savedCursor?.aborted ?? false,
     pendingModelSwitchKind: null,
     pendingModelSwitchReason: null,
     lastModelQualified: config.models[initialModelIndex]
@@ -428,6 +437,7 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
       pendingCompletion: state.pendingCompletion,
       cumulativeCostUsd: state.cumulativeCostUsd,
       budgetExhausted: state.budgetExhausted,
+      aborted: state.aborted,
       modelIndex: state.modelIndex,
       failoverExhausted: state.failoverExhausted,
     };
@@ -574,7 +584,7 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
     switch (cmd.type) {
       case "steer": {
         if (!cmd.message) return;
-        if (state.stageCompleted || state.budgetExhausted) {
+        if (state.stageCompleted || state.budgetExhausted || state.aborted) {
           emit({
             kind: "error",
             code: state.budgetExhausted ? "budget_cap_reached" : "stage_already_completed",
@@ -593,7 +603,7 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
       }
       case "follow_up": {
         if (!cmd.message) return;
-        if (state.stageCompleted || state.budgetExhausted) {
+        if (state.stageCompleted || state.budgetExhausted || state.aborted) {
           emit({
             kind: "error",
             code: state.budgetExhausted ? "budget_cap_reached" : "stage_already_completed",
@@ -640,6 +650,10 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
         break;
       }
       case "abort": {
+        // Durable Run closure: latch BEFORE aborting so a replayed inbox (or a later automated
+        // prompt) can never restart work the coordinator already cancelled.
+        state.aborted = true;
+        persistCursor();
         ctx.abort();
         break;
       }
@@ -653,7 +667,13 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
             ts_ms: nowMs(),
           });
           updateStatusBanner(ctx, "AUTO");
-          if (cmd.note && cmd.note.trim() && !state.stageCompleted && !state.budgetExhausted) {
+          if (
+            cmd.note &&
+            cmd.note.trim() &&
+            !state.aborted &&
+            !state.stageCompleted &&
+            !state.budgetExhausted
+          ) {
             const noteMsg = `Human handed control back with note: ${cmd.note.trim()}`;
             if (ctx.isIdle()) {
               pi.sendUserMessage(noteMsg);
@@ -932,6 +952,7 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
     // P0-1: Send initial prompt BEFORE persisting initialPromptSent = true.
     if (
       !state.initialPromptSent &&
+      !state.aborted &&
       !state.takeoverActive &&
       !state.stageCompleted &&
       !state.budgetExhausted &&

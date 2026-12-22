@@ -745,6 +745,49 @@ describe("factory-bridge runtime invariants", () => {
     await h2.fire("session_shutdown", {});
   });
 
+  test("fb-5d70e3ee: a durable abort latch survives reload and suppresses the initial prompt", async () => {
+    const stageDir = createStageDir(
+      {
+        stage_run_id: "st-abort-latch",
+        models: [{ provider: "anthropic", id: "claude-sonnet-4-6", thinking: "high" }],
+        max_transient_errors_before_failover: 2,
+        stage_budget_cap_usd: null,
+      },
+      "Do the whole implementation now"
+    );
+    // Abort arrives BEFORE the bridge ever sends its initial prompt (operator aborted on spawn).
+    fs.writeFileSync(
+      path.join(stageDir, "inbox.jsonl"),
+      JSON.stringify({ seq: 1, cmd_id: "c1", type: "abort", reason: "operator_abort" }) + "\n"
+    );
+
+    process.env.FACTORY_STAGE_DIR = stageDir;
+    const h1 = new MockPiHarness();
+    factoryBridgeExtension(h1.api() as never);
+    await h1.fire("session_start", {});
+    await new Promise((r) => setTimeout(r, 30));
+    expect(h1.abortedCount).toBe(1);
+    expect(h1.sentUserMessages).toHaveLength(0);
+
+    // A later automated steer over the SAME inbox must also be ignored after reload.
+    await h1.fire("session_shutdown", {});
+    fs.appendFileSync(
+      path.join(stageDir, "inbox.jsonl"),
+      JSON.stringify({ seq: 2, cmd_id: "c2", type: "steer", message: "keep going" }) + "\n"
+    );
+    const h2 = new MockPiHarness();
+    factoryBridgeExtension(h2.api() as never);
+    await h2.fire("session_start", {});
+    await new Promise((r) => setTimeout(r, 30));
+    expect(h2.sentUserMessages).toHaveLength(0);
+    expect(
+      readEvents(stageDir).some(
+        (e) => e.kind === "error" && e.code === "stage_already_completed"
+      )
+    ).toBe(true);
+    await h2.fire("session_shutdown", {});
+  });
+
   test("RFC-004 P1-4: factory_complete_stage emits named transition and preserves it across reload", async () => {
     const stageDirect = createStageDir({
       stage_run_id: "st-named-transition-direct",

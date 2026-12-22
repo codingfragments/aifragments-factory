@@ -765,8 +765,17 @@ async fn post_steer_stage(
     // here must close the Run instead of failing with "stage attempt has no active mux handle".
     let Some(handle) = attempt.mux_handle.clone() else {
         if matches!(command, HarnessCommand::Abort { .. }) {
+            // Only a HUMAN stage legitimately has no mux handle for an abort; every other
+            // handle-less attempt must use the explicit `POST /api/runs/{id}/abort` endpoint.
+            if attempt.stage_kind != StageKind::Human {
+                return Err(ApiError::Conflict(format!(
+                    "stage attempt `{attempt_id}` has no live mux handle ({:?} stage, status={:?}); use POST /api/runs/{}/abort to abort the whole Run",
+                    attempt.stage_kind, attempt.status, attempt.run_id
+                )));
+            }
             let reason = match &command {
-                HarnessCommand::Abort { reason } => reason.clone(),
+                HarnessCommand::Abort { reason } => validate_close_reason(Some(reason), "aborted")?
+                    .unwrap_or_else(|| "operator_abort".to_string()),
                 _ => "operator_abort".to_string(),
             };
             let run_lock = state.run_lock(&attempt.run_id)?;
@@ -786,27 +795,18 @@ async fn post_steer_stage(
             // Stop ANY other live harness of this Run (concurrent Change fan-out), then close.
             let _ = abort_live_harnesses(&state, &attempt.run_id, &reason).await;
             let now_ms = chrono::Utc::now().timestamp_millis();
-            let outcome = {
+            let _outcome = {
                 let store = state
                     .store
                     .lock()
                     .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-                store.close_run_and_archive_requirement_atomic(
+                store.close_run_and_archive_requirement_with_reason(
                     &requirement_id,
                     Some(&attempt.run_id),
+                    Some(("aborted", reason.as_str())),
                     now_ms,
                 )?
             };
-            if outcome.first_closure {
-                record_closure_reason(
-                    &state,
-                    &requirement_id,
-                    &attempt.run_id,
-                    "aborted",
-                    &Some(reason.clone()),
-                    now_ms,
-                );
-            }
             state.broadcast(DaemonSseEvent::StateUpdated {
                 reason: "run_aborted".into(),
                 ts_ms: now_ms,
@@ -2467,11 +2467,17 @@ async fn abort_live_harnesses(
                 .filter_map(|a| a.mux_handle.map(|h| (a.id, h)))
                 .collect(),
             Err(e) => {
-                tracing::warn!("cannot enumerate live attempts for `{run_id}`: {e}");
-                return (0, Vec::new());
+                let msg = format!("cannot enumerate live attempts for `{run_id}`: {e}");
+                tracing::warn!("{msg}");
+                return (0, vec![msg]);
             }
         },
-        Err(_) => return (0, Vec::new()),
+        Err(_) => {
+            return (
+                0,
+                vec!["store mutex poisoned while enumerating live attempts".to_string()],
+            );
+        }
     };
     let mut dispatched = 0usize;
     let mut failures = Vec::new();
@@ -2497,49 +2503,25 @@ async fn abort_live_harnesses(
     (dispatched, failures)
 }
 
-/// Validate an operator-supplied closure reason before any mutation happens.
-fn validate_close_reason(reason: &Option<String>) -> ApiResult<Option<String>> {
-    match reason.as_deref() {
-        None => Ok(None),
-        Some(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return Ok(None);
-            }
-            if trimmed.chars().count() > FactoryStore::MAX_RUN_COMMENT_CHARS {
-                return Err(ApiError::BadRequest(format!(
-                    "reason exceeds {} characters",
-                    FactoryStore::MAX_RUN_COMMENT_CHARS
-                )));
-            }
-            Ok(Some(trimmed.to_string()))
-        }
-    }
-}
-
-/// Record the operator's closure reason ONCE (never on idempotent retries).
-fn record_closure_reason(
-    state: &AppState,
-    requirement_id: &str,
-    run_id: &str,
-    label: &str,
-    reason: &Option<String>,
-    now_ms: i64,
-) {
-    let Some(reason) = reason.as_deref() else {
-        return;
+/// Validate an operator-supplied closure reason before ANY mutation happens.
+///
+/// Bounds the fully formatted comment (`"<label>: <reason>"`) so the stored comment can never be
+/// rejected by the store after the closure already committed.
+fn validate_close_reason(reason: Option<&str>, label: &str) -> ApiResult<Option<String>> {
+    let Some(raw) = reason else {
+        return Ok(None);
     };
-    if let Ok(store) = state.store.lock() {
-        let _ = store.insert_run_comment(&RunComment {
-            id: format!("rc-{}", Uuid::new_v4().simple()),
-            run_id: run_id.to_string(),
-            requirement_id: requirement_id.to_string(),
-            stage_id: None,
-            attempt_id: None,
-            body: format!("{label}: {reason}"),
-            created_at_ms: now_ms,
-        });
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
     }
+    let budget = FactoryStore::MAX_RUN_COMMENT_CHARS - label.chars().count() - 2;
+    if trimmed.chars().count() > budget {
+        return Err(ApiError::BadRequest(format!(
+            "reason exceeds {budget} characters (reserving room for the `{label}: ` prefix)"
+        )));
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 /// Archive a Requirement on ANY human step (including a stable final `completed` Run) and, when its
@@ -2550,12 +2532,16 @@ async fn post_archive_requirement(
     payload: Option<Json<CloseRunRequest>>,
 ) -> ApiResult<Json<CloseRunResponse>> {
     validate_safe_id(&requirement_id, "requirement_id")?;
-    let reason = validate_close_reason(&payload.and_then(|Json(p)| p.reason))?;
+    let reason = validate_close_reason(
+        payload.as_ref().and_then(|Json(p)| p.reason.as_deref()),
+        "archived",
+    )?;
     let req_lock = state.requirement_lock(&requirement_id)?;
     let _req_guard = req_lock.lock().await;
 
-    // Resolve the target Run first so live harnesses can be stopped BEFORE the durable closure.
-    let target_run = {
+    // Resolve the target Run, then hold its Run lock so closure serializes against recovery,
+    // gate advancement and in-flight harness launches.
+    let target_run_id = {
         let store = state
             .store
             .lock()
@@ -2570,17 +2556,27 @@ async fn post_archive_requirement(
             .into_iter()
             .filter(|r| r.requirement_id == requirement_id)
             .max_by_key(|r| (r.updated_at_ms, r.created_at_ms, r.id.clone()))
+            .map(|r| r.id)
+    };
+    let _run_guard_owned;
+    let _run_guard = match target_run_id.as_deref() {
+        Some(run_id) => {
+            _run_guard_owned = state.run_lock(run_id)?.lock_owned().await;
+            Some(&_run_guard_owned)
+        }
+        None => None,
     };
 
-    let (dispatched, archive_dispatch_failures) = if let Some(ref run) = target_run {
-        abort_live_harnesses(
-            &state,
-            &run.id,
-            reason.as_deref().unwrap_or("operator_archive"),
-        )
-        .await
-    } else {
-        (0, Vec::new())
+    let (dispatched, archive_dispatch_failures) = match target_run_id.as_deref() {
+        Some(run_id) => {
+            abort_live_harnesses(
+                &state,
+                run_id,
+                reason.as_deref().unwrap_or("operator_archive"),
+            )
+            .await
+        }
+        None => (0, Vec::new()),
     };
 
     let now_ms = chrono::Utc::now().timestamp_millis();
@@ -2589,13 +2585,14 @@ async fn post_archive_requirement(
             .store
             .lock()
             .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-        store.close_run_and_archive_requirement_atomic(&requirement_id, None, now_ms)?
+        let reason_arg = reason.as_deref().map(|r| ("archived", r));
+        store.close_run_and_archive_requirement_with_reason(
+            &requirement_id,
+            target_run_id.as_deref(),
+            reason_arg,
+            now_ms,
+        )?
     };
-    if outcome.first_closure
-        && let Some(run_id) = outcome.run_id.as_deref()
-    {
-        record_closure_reason(&state, &requirement_id, run_id, "archived", &reason, now_ms);
-    }
     state.broadcast(DaemonSseEvent::StateUpdated {
         reason: "requirement_archived".into(),
         ts_ms: now_ms,
@@ -2625,8 +2622,11 @@ async fn post_abort_run(
     payload: Option<Json<CloseRunRequest>>,
 ) -> ApiResult<Json<CloseRunResponse>> {
     validate_safe_id(&run_id, "run_id")?;
-    let reason = validate_close_reason(&payload.and_then(|Json(p)| p.reason))?
-        .unwrap_or_else(|| "operator_abort".to_string());
+    let reason = validate_close_reason(
+        payload.as_ref().and_then(|Json(p)| p.reason.as_deref()),
+        "aborted",
+    )?
+    .unwrap_or_else(|| "operator_abort".to_string());
 
     let run_lock = state.run_lock(&run_id)?;
     let _run_guard = run_lock.lock().await;
@@ -2652,18 +2652,13 @@ async fn post_abort_run(
             .store
             .lock()
             .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-        store.close_run_and_archive_requirement_atomic(&requirement_id, Some(&run_id), now_ms)?
-    };
-    if outcome.first_closure {
-        record_closure_reason(
-            &state,
+        store.close_run_and_archive_requirement_with_reason(
             &requirement_id,
-            &run_id,
-            "aborted",
-            &Some(reason.clone()),
+            Some(&run_id),
+            Some(("aborted", reason.as_str())),
             now_ms,
-        );
-    }
+        )?
+    };
 
     state.broadcast(DaemonSseEvent::StateUpdated {
         reason: "run_aborted".into(),

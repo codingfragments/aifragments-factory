@@ -1316,6 +1316,16 @@ impl FactoryStore {
         let run_ni = encode_enum(&RunStatus::NeedsIntervention)?;
         let ch_ni = encode_enum(&ChangeStatus::NeedsIntervention)?;
         self.with_write_tx(|tx| {
+            // Durable closure guard: a closed (aborted/archived) Run records the process-exit
+            // evidence only — the lifecycle projection (attempt/Change/Run status) is preserved.
+            if run_is_durably_closed(tx, run_id)? {
+                tx.execute(
+                    "UPDATE stage_attempts SET process_exited_at_ms = ?1
+                     WHERE id = ?2 AND run_id = ?3",
+                    params![exited_at_ms, attempt_id, run_id],
+                )?;
+                return Ok(());
+            }
             let change_id: Option<String> = tx
                 .query_row(
                     "SELECT change_id FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
@@ -2280,19 +2290,12 @@ impl FactoryStore {
                 )?;
             }
 
-            // Durable closure guard: once a Run is `cancelled` (or otherwise terminal for lifecycle
-            // purposes) NO late/stale worker projection may mutate attempt/run/change lifecycle. The
-            // telemetry & artifact rows above are still persisted for the audit trail.
-            let run_terminal_for_lifecycle: bool = tx
-                .query_row(
-                    "SELECT 1 FROM runs WHERE id = ?1 AND status IN ('cancelled', 'failed')",
-                    params![run_id],
-                    |row| row.get::<_, i64>(0),
-                )
-                .optional()?
-                .is_some();
+            // Durable closure guard: once a Run is closed NO late/stale worker projection may
+            // mutate attempt/run/change lifecycle. Telemetry & artifact rows above are still
+            // persisted for the audit trail.
+            let run_closed = run_is_durably_closed(tx, run_id)?;
 
-            if let Some(tr) = transition.filter(|_| !run_terminal_for_lifecycle) {
+            if let Some(tr) = transition.filter(|_| !run_closed) {
                 // P0 #2 & P1 #13: Scope current-attempt eligibility to `(run_id, change_id)` so
                 // concurrent Changes NEVER drop each other's completion outcomes while late events
                 // on stale/consumed attempts still cannot overwrite an already-advanced lifecycle!
@@ -2444,17 +2447,9 @@ impl FactoryStore {
         now_ms: i64,
     ) -> StoreResult<(GateRecord, bool)> {
         self.with_write_tx(|tx| {
-            // Durable closure guard: a closed (`cancelled`) Run never accepts a NEW gate request,
-            // so a late worker gate can not resurrect a human step after abort/archive.
-            let run_cancelled: bool = tx
-                .query_row(
-                    "SELECT 1 FROM runs WHERE id = ?1 AND status = 'cancelled'",
-                    params![gate.run_id],
-                    |row| row.get::<_, i64>(0),
-                )
-                .optional()?
-                .is_some();
-            if run_cancelled {
+            // Durable closure guard: a closed Run never accepts a NEW gate request, so a late
+            // worker gate can not resurrect a human step after abort/archive.
+            if run_is_durably_closed(tx, &gate.run_id)? {
                 return Ok((gate.clone(), false));
             }
 
@@ -4527,18 +4522,7 @@ impl FactoryStore {
     /// The body is trimmed; empty bodies and bodies longer than
     /// `MAX_RUN_COMMENT_CHARS` are rejected so a comment can never be silently truncated.
     pub fn insert_run_comment(&self, comment: &RunComment) -> StoreResult<()> {
-        let body = comment.body.trim();
-        if body.is_empty() {
-            return Err(StoreError::CorruptRecord(
-                "run comment body must not be empty".into(),
-            ));
-        }
-        if body.chars().count() > Self::MAX_RUN_COMMENT_CHARS {
-            return Err(StoreError::CorruptRecord(format!(
-                "run comment body exceeds {} characters",
-                Self::MAX_RUN_COMMENT_CHARS
-            )));
-        }
+        let body = validate_run_comment_body(&comment.body)?;
         self.conn.execute(
             "INSERT INTO run_comments (id, run_id, requirement_id, stage_id, attempt_id, body, created_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -4565,22 +4549,7 @@ impl FactoryStore {
     /// Used by sensor polling, restack recovery and control-action reconciliation as a single
     /// fail-closed gate so a closed (aborted/archived) Run never resumes automated work.
     pub fn is_run_advanceable(&self, run_id: &str) -> StoreResult<bool> {
-        let status_s: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT status FROM runs WHERE id = ?1",
-                params![run_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(status_s) = status_s else {
-            return Ok(false);
-        };
-        let status: RunStatus = decode_enum("runs.status", &status_s)?;
-        Ok(!matches!(
-            status,
-            RunStatus::Cancelled | RunStatus::Failed | RunStatus::Completed
-        ))
+        Ok(!run_is_durably_closed(&self.conn, run_id)?)
     }
 
     /// List operator comments in chronological order, optionally scoped to one Run.
@@ -4642,6 +4611,19 @@ impl FactoryStore {
         &self,
         requirement_id: &str,
         run_id: Option<&str>,
+        now_ms: i64,
+    ) -> StoreResult<RunClosureOutcome> {
+        self.close_run_and_archive_requirement_with_reason(requirement_id, run_id, None, now_ms)
+    }
+
+    /// Like `close_run_and_archive_requirement_atomic`, additionally persisting the operator's
+    /// closure `reason` (as a `RunComment`) INSIDE the same transaction — but only on the FIRST
+    /// closure so idempotent retries never duplicate it and a crash cannot lose it.
+    pub fn close_run_and_archive_requirement_with_reason(
+        &self,
+        requirement_id: &str,
+        run_id: Option<&str>,
+        reason: Option<(&str, &str)>,
         now_ms: i64,
     ) -> StoreResult<RunClosureOutcome> {
         let req_status_s = encode_enum(&RequirementStatus::Archived)?;
@@ -4763,8 +4745,28 @@ impl FactoryStore {
                 "UPDATE requirements SET status = ?1 WHERE id = ?2",
                 params![req_status_s, requirement_id],
             )?;
-            // True only for the first closure: callers use it to record the reason comment once.
+            // True only for the first closure: the operator reason comment is persisted once,
+            // transactionally, so retries never duplicate it and a crash cannot lose it.
             outcome.first_closure = previous_req_status != RequirementStatus::Archived;
+            if outcome.first_closure
+                && let Some((label, reason)) = reason
+                && let Some(ref run) = outcome.run_id
+            {
+                let body = format!("{label}: {}", reason.trim());
+                let body = validate_run_comment_body(&body)?;
+                tx.execute(
+                    "INSERT INTO run_comments (id, run_id, requirement_id, stage_id, attempt_id, body, created_at_ms)
+                     VALUES (?1, ?2, ?3, NULL, NULL, ?4, ?5)
+                     ON CONFLICT(id) DO NOTHING",
+                    params![
+                        format!("rc-{}", uuid::Uuid::new_v4().simple()),
+                        run,
+                        requirement_id,
+                        body,
+                        now_ms
+                    ],
+                )?;
+            }
             Ok(outcome)
         })
     }
@@ -4825,6 +4827,58 @@ impl FactoryStore {
         };
         tx.commit()?;
         Ok(snapshot)
+    }
+}
+
+/// Validate (and trim) an operator-comment body, rejecting empty/oversized input so a comment is
+/// never silently truncated or dropped.
+pub(crate) fn validate_run_comment_body(raw: &str) -> StoreResult<&str> {
+    let body = raw.trim();
+    if body.is_empty() {
+        return Err(StoreError::CorruptRecord(
+            "run comment body must not be empty".into(),
+        ));
+    }
+    if body.chars().count() > FactoryStore::MAX_RUN_COMMENT_CHARS {
+        return Err(StoreError::CorruptRecord(format!(
+            "run comment body exceeds {} characters",
+            FactoryStore::MAX_RUN_COMMENT_CHARS
+        )));
+    }
+    Ok(body)
+}
+
+/// Single durable-closure predicate shared by every lifecycle-mutating store path.
+///
+/// A Run is considered CLOSED (and therefore must never receive another lifecycle mutation —
+/// only telemetry, artifacts and process-exit evidence) when:
+/// - its status is `cancelled`, `failed` or `completed`, OR
+/// - its owning Requirement is `archived` (covers archiving a stable final Run), OR
+/// - the Run row is missing entirely (fail closed).
+pub(crate) fn run_is_durably_closed(conn: &Connection, run_id: &str) -> StoreResult<bool> {
+    let row: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT r.status, req.status FROM runs r
+             LEFT JOIN requirements req ON req.id = r.requirement_id
+             WHERE r.id = ?1",
+            params![run_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((run_status_s, req_status_s)) = row else {
+        return Ok(true);
+    };
+    let run_status: RunStatus = decode_enum("runs.status", &run_status_s)?;
+    if matches!(
+        run_status,
+        RunStatus::Cancelled | RunStatus::Failed | RunStatus::Completed
+    ) {
+        return Ok(true);
+    }
+    match req_status_s {
+        Some(s) => Ok(decode_enum::<RequirementStatus>("requirements.status", &s)?
+            == RequirementStatus::Archived),
+        None => Ok(false),
     }
 }
 
