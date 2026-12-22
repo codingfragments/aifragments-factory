@@ -308,6 +308,14 @@ async fn phase_b_declined_persona_and_missing_models_inject_harness_selection_ga
             .filter(|g| g.run_id == s1.run_id)
             .collect();
         assert_eq!(gates.len(), 1);
+        // P2: Flat singleton workflow (`bugfix-fast-v2`, no `change_loop`) MUST NOT emit `schedule_loop`!
+        let sched_entries = store.list_task_memory_entries(&s1.run_id, None).unwrap();
+        assert!(
+            !sched_entries
+                .iter()
+                .any(|e| e.mem_key == "control/pending_action/schedule_loop"),
+            "flat singleton workflow must never emit schedule_loop intent"
+        );
         gates[0].clone()
     };
     assert_eq!(gate1.gate_type, GateType::HarnessSelection);
@@ -741,6 +749,158 @@ async fn phase_b_declined_persona_and_missing_models_inject_harness_selection_ga
         spawns_before_r5 + 1,
         "independent compatible run must spawn immediately despite Run 4 parked at HarnessSelection"
     );
+
+    // 8. P1: Consecutive parked Changes in a ChangeLoop (max_concurrent_changes=1, 3 independent Changes):
+    //    Change A parks -> records schedule_loop; reconciliation materializes Change B (clears A's intent),
+    //    Change B ALSO parks -> records fresh schedule_loop (MUST NOT be deleted by outer reconciliation!);
+    //    next reconciliation materializes Change C!
+    let s5_res: StartRequirementResponse = json_body(r_start5).await;
+    {
+        let store = state.store.lock().unwrap();
+        for (req_id, rid) in [
+            (&s4.requirement_id, &s4.run_id),
+            (&s5_res.requirement_id, &s5_res.run_id),
+        ] {
+            store
+                .close_run_and_archive_requirement_atomic(req_id, Some(rid.as_str()), 5000)
+                .unwrap();
+        }
+        let mut local_node = store
+            .list_nodes()
+            .unwrap()
+            .into_iter()
+            .find(|n| n.id == NodeId::local())
+            .unwrap();
+        local_node.max_concurrent_stages = None;
+        local_node.provided_harnesses = vec![];
+        store.upsert_node(&local_node).unwrap();
+
+        // Create a `pi-decline-impl` harness that declines `careful-implementer` (the first ChangeLoop stage)
+        let decl_impl = sample_pi_profile("pi-decline-impl", vec!["careful-implementer"], true);
+        store.upsert_harness_profile(&decl_impl).unwrap();
+
+        let mut dag_wf =
+            factory_engine::parse_and_validate_workflow_v2(factory_engine::GSD_WAVES_V2_YAML)
+                .unwrap();
+        for st in &mut dag_wf.stages {
+            if st.kind == StageKind::ChangeLoop {
+                st.max_concurrent_changes = Some(1);
+            }
+        }
+        let dag_wf_yaml = serde_yaml::to_string(&dag_wf).unwrap();
+
+        let ws = RequirementWorkspace::new(
+            tmp.join("dag-ws").to_string_lossy(),
+            vec![RepoWorktree {
+                repo_id: repo_id.clone(),
+                slug: "repo".into(),
+                path: repo_dir.to_string_lossy().into_owned(),
+                branch: "main".into(),
+                base_ref: "main".into(),
+            }],
+        )
+        .unwrap();
+        let req_dag = Requirement {
+            id: "req-dag-replenish".into(),
+            project_id: project_id.clone(),
+            slug: "req-dag-replenish".into(),
+            title: "DAG Replenish".into(),
+            description: "3 independent changes".into(),
+            target_repo_ids: vec![repo_id.clone()],
+            workflow_family: "gsd-waves".into(),
+            status: RequirementStatus::Active,
+            external_ref: None,
+            work_kind: RequirementWorkKind::Story,
+            priority: RequirementPriority::Normal,
+            labels: vec![],
+            preferred_workflow_id: None,
+            preferred_harness_id: Some("pi-decline-impl".into()),
+            external_metadata_json: None,
+            created_at_ms: 5100,
+        };
+        let run_dag = Run {
+            id: "run-dag-replenish".into(),
+            requirement_id: "req-dag-replenish".into(),
+            workflow_id: dag_wf.id.clone(),
+            workflow_yaml: dag_wf_yaml,
+            harness_id: "pi-decline-impl".into(),
+            node_id: NodeId::local(),
+            status: RunStatus::Running,
+            current_stage: "execute_changes".into(),
+            workspace: ws.clone(),
+            workspace_materialized: true,
+            pr_set: vec![],
+            created_at_ms: 5100,
+            updated_at_ms: 5100,
+        };
+        let plan_yaml = "plan_version: 1\nsummary: 3 independent changes\nchanges:\n  - id: ch-a\n    title: Change A\n    target_repos: [repo]\n    depends_on: []\n    touched_paths: [\"repo:a.txt\"]\n  - id: ch-b\n    title: Change B\n    target_repos: [repo]\n    depends_on: []\n    touched_paths: [\"repo:b.txt\"]\n  - id: ch-c\n    title: Change C\n    target_repos: [repo]\n    depends_on: []\n    touched_paths: [\"repo:c.txt\"]\n";
+        let plan_dag = Plan {
+            id: "plan-dag-1".into(),
+            run_id: "run-dag-replenish".into(),
+            version: 1,
+            implicit: false,
+            status: PlanStatus::Active,
+            summary: "3 independent changes".into(),
+            plan_yaml: plan_yaml.into(),
+            delivery_override_json: None,
+            created_at_ms: 5100,
+            approved_at_ms: Some(5100),
+        };
+        store.upsert_requirement(&req_dag).unwrap();
+        store.upsert_run(&run_dag).unwrap();
+        store.upsert_plan(&plan_dag).unwrap();
+        // Seed initial schedule_loop intent to kick off Change A from plan_yaml
+        store
+            .upsert_task_memory_entry(&TaskMemoryEntry {
+                id: "tm-sched-run-dag-replenish".into(),
+                run_id: "run-dag-replenish".into(),
+                change_id: None,
+                scope_kind: TaskMemoryScopeKind::Initiative,
+                mem_key: "control/pending_action/schedule_loop".into(),
+                revision: 1,
+                content_sha256: "b".repeat(64),
+                content: r#"{"kind":"schedule_loop"}"#.into(),
+                updated_at_ms: 5100,
+            })
+            .unwrap();
+    }
+
+    // Pass 1: materializes Change A -> A parks at HarnessSelection & writes fresh schedule_loop!
+    state
+        .engine
+        .reconcile_pending_v2_control_actions_for_run(&state.store, "run-dag-replenish", 5200)
+        .await
+        .unwrap();
+    // Pass 2: materializes Change B -> B parks at HarnessSelection & writes fresh schedule_loop!
+    state
+        .engine
+        .reconcile_pending_v2_control_actions_for_run(&state.store, "run-dag-replenish", 5300)
+        .await
+        .unwrap();
+    // Pass 3: MUST STILL find B's fresh schedule_loop intent and materialize Change C!
+    state
+        .engine
+        .reconcile_pending_v2_control_actions_for_run(&state.store, "run-dag-replenish", 5400)
+        .await
+        .unwrap();
+
+    {
+        let store = state.store.lock().unwrap();
+        let ch_states: Vec<(String, ChangeStatus)> = store
+            .list_changes(Some("run-dag-replenish"), None)
+            .unwrap()
+            .into_iter()
+            .map(|c| (c.slug, c.status))
+            .collect();
+        for slug in ["ch-a", "ch-b", "ch-c"] {
+            assert!(
+                ch_states
+                    .iter()
+                    .any(|(s, st)| s == slug && *st == ChangeStatus::WaitingForHuman),
+                "expected {slug} materialized and parked at WaitingForHuman; states={ch_states:?}"
+            );
+        }
+    }
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

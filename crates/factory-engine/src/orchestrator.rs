@@ -1140,11 +1140,17 @@ impl FactoryEngine {
                         created_at_ms: now_ms,
                         resolved_at_ms: None,
                     };
+                    let in_change_loop = !is_legacy_v1_yaml(&run.workflow_yaml)
+                        && attempt.change_id.is_some()
+                        && parse_and_validate_workflow_v2(&run.workflow_yaml)
+                            .ok()
+                            .is_some_and(|wf| stage_is_inside_change_loop(&wf, &attempt.stage_id));
                     s.park_attempt_for_harness_selection_gate(
                         &run.id,
                         &attempt.id,
                         attempt.change_id.as_deref(),
                         &attempt.stage_id,
+                        in_change_loop,
                         &gate,
                         now_ms,
                     )?;
@@ -4530,7 +4536,7 @@ impl FactoryEngine {
                             let _ = self
                                 .drain_eligible_queued_attempts_for_run(store, run_id)
                                 .await?;
-                            let _ = self
+                            let outcome = self
                                 .schedule_ready_changes_in_loop(
                                     store,
                                     &project,
@@ -4540,9 +4546,15 @@ impl FactoryEngine {
                                     now_ms,
                                 )
                                 .await?;
-                            // `schedule_ready_changes_in_loop` already clears `schedule_loop` atomically
-                            // when fanout occurs; clear here if no Queued Changes remain ready!
-                            clear_intent = true;
+                            // `schedule_ready_changes_in_loop` already clears the original
+                            // `schedule_loop` intent atomically when fanout occurs; only clear
+                            // here if NO fanout occurred so a fresh `schedule_loop` intent recorded
+                            // by a newly-parked Change is NEVER deleted!
+                            if matches!(outcome.decision, DagDecision::AdvanceStage { .. }) {
+                                handled += 1;
+                            } else {
+                                clear_intent = true;
+                            }
                         }
                     } else {
                         clear_intent = true;

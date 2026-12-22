@@ -1287,12 +1287,14 @@ impl FactoryStore {
     /// Atomically park an admitted/queued `kind: harness` StageAttempt in `WaitingForHuman`,
     /// releasing its `admitted_at_ms` capacity slot and registering a coordinator-only
     /// `GateType::HarnessSelection` gate (Phase B). Zero tokens spent, zero Rex panes spawned.
+    #[allow(clippy::too_many_arguments)]
     pub fn park_attempt_for_harness_selection_gate(
         &self,
         run_id: &str,
         attempt_id: &str,
         change_id: Option<&str>,
         stage_id: &str,
+        record_schedule_loop_intent: bool,
         gate: &GateRecord,
         now_ms: i64,
     ) -> StoreResult<()> {
@@ -1373,20 +1375,22 @@ impl FactoryStore {
                     "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
                     params![agg, now_ms, run_id],
                 )?;
-                // Freed a concurrency slot in the change loop: enqueue replenishment so an
-                // independent ready Change can immediately claim the freed slot!
-                let payload = serde_json::json!({ "kind": "schedule_loop" }).to_string();
-                self.upsert_task_memory_entry(&TaskMemoryEntry {
-                    id: format!("tm-sched-{run_id}"),
-                    run_id: run_id.to_string(),
-                    change_id: None,
-                    scope_kind: TaskMemoryScopeKind::Initiative,
-                    mem_key: "control/pending_action/schedule_loop".into(),
-                    revision: 1,
-                    content_sha256: format!("{:064x}", now_ms as u64),
-                    content: payload,
-                    updated_at_ms: now_ms,
-                })?;
+                if record_schedule_loop_intent {
+                    // Freed a concurrency slot in a ChangeLoop: enqueue replenishment so an
+                    // independent ready Change can immediately claim the freed slot!
+                    let payload = serde_json::json!({ "kind": "schedule_loop" }).to_string();
+                    self.upsert_task_memory_entry(&TaskMemoryEntry {
+                        id: format!("tm-sched-{run_id}"),
+                        run_id: run_id.to_string(),
+                        change_id: None,
+                        scope_kind: TaskMemoryScopeKind::Initiative,
+                        mem_key: "control/pending_action/schedule_loop".into(),
+                        revision: 1,
+                        content_sha256: format!("{:064x}", now_ms as u64),
+                        content: payload,
+                        updated_at_ms: now_ms,
+                    })?;
+                }
             } else {
                 tx.execute(
                     "UPDATE runs SET status = ?1, current_stage = ?2, updated_at_ms = ?3 WHERE id = ?4",
