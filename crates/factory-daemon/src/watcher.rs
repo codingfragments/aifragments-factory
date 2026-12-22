@@ -399,7 +399,7 @@ pub async fn reconcile_external_waits_and_restacks(state: &AppState) -> Result<u
         let _guard = run_lock.lock().await;
         // Feedback fb-6fa47fc4 / fb-5d70e3ee: a closed Run must never resume automated work —
         // re-check under the Run lock so a concurrent abort/archive always wins over recovery.
-        let run_is_closed = {
+        let run_is_closed_or_remote = {
             let store = state
                 .store
                 .lock()
@@ -410,13 +410,14 @@ pub async fn reconcile_external_waits_and_restacks(state: &AppState) -> Result<u
                 .into_iter()
                 .find(|r| r.id == run_id)
                 .is_none_or(|r| {
-                    matches!(
-                        r.status,
-                        RunStatus::Cancelled | RunStatus::Failed | RunStatus::Completed
-                    )
+                    r.node_id != *state.transport.node_id()
+                        || matches!(
+                            r.status,
+                            RunStatus::Cancelled | RunStatus::Failed | RunStatus::Completed
+                        )
                 })
         };
-        if run_is_closed {
+        if run_is_closed_or_remote {
             continue;
         }
         let now_ms = chrono::Utc::now().timestamp_millis();

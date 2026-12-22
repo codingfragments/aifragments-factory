@@ -986,26 +986,29 @@ impl FactoryStore {
         let clean = harness_id.trim();
         validate_safe_domain_id(clean, "default_harness_id").map_err(StoreError::CorruptRecord)?;
         let tx = self.begin_tx(TransactionBehavior::Immediate)?;
-        if clean != DEFAULT_HARNESS_ID {
-            let raw: Option<String> = tx
-                .query_row(
-                    "SELECT profile_json FROM harness_profiles WHERE id = ?1",
-                    params![clean],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let Some(raw) = raw else {
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT profile_json FROM harness_profiles WHERE id = ?1",
+                params![clean],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(r) => {
+                let profile: HarnessProfile = serde_json::from_str(&r)?;
+                if profile.kind != HarnessKind::Pi {
+                    return Err(StoreError::CorruptRecord(format!(
+                        "harness profile `{clean}` uses kind `{:?}` which is not yet executable by the workflow engine (Pi profiles only; non-Pi profiles remain testable via Test in Rex)",
+                        profile.kind
+                    )));
+                }
+            }
+            None if clean == DEFAULT_HARNESS_ID => {}
+            None => {
                 return Err(StoreError::NotFound {
                     entity: "harness_profile",
                     id: clean.to_string(),
                 });
-            };
-            let profile: HarnessProfile = serde_json::from_str(&raw)?;
-            if profile.kind != HarnessKind::Pi {
-                return Err(StoreError::CorruptRecord(format!(
-                    "harness profile `{clean}` uses kind `{:?}` which is not yet executable by the workflow engine (Pi profiles only; non-Pi profiles remain testable via Test in Rex)",
-                    profile.kind
-                )));
             }
         }
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -1021,14 +1024,74 @@ impl FactoryStore {
         Ok(clean.to_string())
     }
 
-    /// Revalidate inside an active write transaction that `harness_id` still exists and is
-    /// workflow-executable (`HarnessKind::Pi`), preventing concurrent DELETE from leaving dangling
-    /// Run/Attempt bindings.
-    pub(crate) fn verify_workflow_harness_exists(&self, harness_id: &str) -> StoreResult<()> {
-        let clean = harness_id.trim();
-        if clean == DEFAULT_HARNESS_ID {
+    /// Reject changing a workflow-protected profile (`pi-plain`, active Global Default, Project
+    /// default, or any profile referenced by a non-terminal Run / StageAttempt) to a non-Pi kind.
+    pub fn check_harness_kind_change_allowed(&self, profile: &HarnessProfile) -> StoreResult<()> {
+        if profile.kind == HarnessKind::Pi {
             return Ok(());
         }
+        if profile.id == DEFAULT_HARNESS_ID {
+            return Err(StoreError::CorruptRecord(format!(
+                "built-in harness `{}` must remain kind `pi`",
+                DEFAULT_HARNESS_ID
+            )));
+        }
+        if self.get_global_default_harness()? == profile.id {
+            return Err(StoreError::TransitionConflict(format!(
+                "cannot change harness `{}` to non-Pi kind `{:?}` while it is the Global Factory Default (switch the default first)",
+                profile.id, profile.kind
+            )));
+        }
+        let ref_projects: Vec<String> = self
+            .list_projects()?
+            .into_iter()
+            .filter(|p| p.default_harness_id.as_deref() == Some(profile.id.as_str()))
+            .map(|p| p.id)
+            .collect();
+        if !ref_projects.is_empty() {
+            return Err(StoreError::TransitionConflict(format!(
+                "cannot change harness `{}` to non-Pi kind `{:?}`: set as default on project(s): {}",
+                profile.id,
+                profile.kind,
+                ref_projects.join(", ")
+            )));
+        }
+        let active_runs: Vec<String> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT DISTINCT r.id FROM runs r
+                 WHERE r.status NOT IN ('completed', 'failed', 'cancelled')
+                   AND (
+                     r.harness_id = ?1
+                     OR EXISTS (
+                       SELECT 1 FROM stage_attempts a
+                       WHERE a.run_id = r.id AND a.harness_id = ?1
+                     )
+                   )
+                 ORDER BY r.id ASC",
+            )?;
+            let mut rows = stmt.query(params![profile.id])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(row.get(0)?);
+            }
+            out
+        };
+        if !active_runs.is_empty() {
+            return Err(StoreError::TransitionConflict(format!(
+                "cannot change harness `{}` to non-Pi kind `{:?}`: actively used by run(s): {}",
+                profile.id,
+                profile.kind,
+                active_runs.join(", ")
+            )));
+        }
+        Ok(())
+    }
+
+    /// Revalidate inside an active write transaction that `harness_id` still exists and is
+    /// workflow-executable (`HarnessKind::Pi`), preventing concurrent DELETE or non-Pi downgrade
+    /// from leaving dangling Run/Attempt bindings.
+    pub(crate) fn verify_workflow_harness_exists(&self, harness_id: &str) -> StoreResult<()> {
+        let clean = harness_id.trim();
         let raw: Option<String> = self
             .conn
             .query_row(
@@ -1037,19 +1100,22 @@ impl FactoryStore {
                 |row| row.get(0),
             )
             .optional()?;
-        let Some(raw) = raw else {
-            return Err(StoreError::TransitionConflict(format!(
+        match raw {
+            Some(r) => {
+                let profile: HarnessProfile = serde_json::from_str(&r)?;
+                if profile.kind != HarnessKind::Pi {
+                    return Err(StoreError::TransitionConflict(format!(
+                        "harness profile `{clean}` uses kind `{:?}` which is not executable by workflow runs",
+                        profile.kind
+                    )));
+                }
+                Ok(())
+            }
+            None if clean == DEFAULT_HARNESS_ID => Ok(()),
+            None => Err(StoreError::TransitionConflict(format!(
                 "harness profile `{clean}` was deleted concurrently before run creation; retry with an existing harness"
-            )));
-        };
-        let profile: HarnessProfile = serde_json::from_str(&raw)?;
-        if profile.kind != HarnessKind::Pi {
-            return Err(StoreError::TransitionConflict(format!(
-                "harness profile `{clean}` uses kind `{:?}` which is not executable by workflow runs",
-                profile.kind
-            )));
+            ))),
         }
-        Ok(())
     }
 
     /// Count active or admitted `kind: harness` stage attempts currently occupying execution slots
@@ -4243,6 +4309,10 @@ impl FactoryStore {
                 if wt.repo_id == repo.id {
                     wt.repo_id = resolved_repo_id.clone();
                 }
+            }
+            self.verify_workflow_harness_exists(&run_owned.harness_id)?;
+            if let Some(ref att_h) = attempt.harness_id {
+                self.verify_workflow_harness_exists(att_h)?;
             }
             self.upsert_requirement(&req_owned)?;
             self.upsert_run(&run_owned)?;

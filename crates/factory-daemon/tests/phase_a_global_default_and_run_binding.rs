@@ -490,7 +490,91 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
         "rejected non-Pi workflow start must persist zero runs"
     );
 
-    // 10. Transactional run-creation guard rejects a concurrently-deleted custom harness!
+    // 9b. Later-stage non-Pi override (e.g. enqueue -> fix with harness: codex-pty) is ALSO rejected
+    //     at preflight BEFORE persisting any Run or creating worktrees!
+    let wf_late_codex = "id: late-codex-v2\nversion: 2\nworkflow_family: bugfix-fast\ndelivery:\n  branch_strategy: rebase_on_main\n  merge_mode: human_pr\n  on_plan_invalidated: escalate_human\n  max_plan_revisions: 1\n  conflict_policy:\n    mode: human_gate\n    max_attempts: 1\nstages:\n  - id: enqueue\n    kind: human\n    board_column: backlog\n    transitions:\n      start: fix\n  - id: fix\n    kind: harness\n    board_column: implement\n    persona: careful-implementer\n    harness: codex-pty\n    transitions:\n      pass: done\n  - id: done\n    kind: human\n    board_column: done\n    transitions: {}\n"
+        .to_string();
+    let r_late_codex = app
+        .clone()
+        .oneshot(
+            Request::post("/api/requirements/start")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&StartRequirementRequest {
+                        project_id: project_id.clone(),
+                        title: "Reject Late Stage Non-Pi".into(),
+                        description: "Must fail preflight before persisting enqueue run".into(),
+                        target_repo_ids: vec![repo_id.clone()],
+                        work_kind: Some(RequirementWorkKind::Bug),
+                        workflow_yaml: Some(wf_late_codex),
+                        harness_id: None,
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_late_codex.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        state.store.lock().unwrap().list_runs().unwrap().len(),
+        runs_before_codex
+    );
+
+    // 9c. Updating OR overwrite-importing a protected profile (`pi-gw` Global Default, or `pi-plain`)
+    //     to a non-Pi kind MUST be rejected (409 for active Global Default, 400 for `pi-plain`)!
+    {
+        let mut downgraded_gw = sample_profile("pi-gw", "Pi Gateway Downgraded");
+        downgraded_gw.kind = HarnessKind::Codex;
+        downgraded_gw.binary = "codex".into();
+
+        let r_put_downgrade = app
+            .clone()
+            .oneshot(
+                Request::put("/api/harnesses/pi-gw")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&downgraded_gw).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_put_downgrade.status(), StatusCode::CONFLICT);
+
+        let r_imp_downgrade = app
+            .clone()
+            .oneshot(
+                Request::post("/api/harnesses/import")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&ImportHarnessProfileRequest {
+                            yaml: serde_yaml::to_string(&downgraded_gw).unwrap(),
+                            overwrite: true,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_imp_downgrade.status(), StatusCode::CONFLICT);
+
+        let mut downgraded_plain = builtin_pi_plain_profile();
+        downgraded_plain.kind = HarnessKind::CustomPty;
+        let r_plain_downgrade = app
+            .clone()
+            .oneshot(
+                Request::put("/api/harnesses/pi-plain")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&downgraded_plain).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_plain_downgrade.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // 10. Transactional run-creation guard rejects a concurrently-deleted custom harness
+    //     across BOTH v2 persistence AND manual `persist_launch_intent`!
     {
         let store = state.store.lock().unwrap();
         let req_ghost = Requirement {
@@ -568,6 +652,27 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
             err,
             factory_store::StoreError::TransitionConflict(_)
         ));
+
+        let default_proj = store.list_projects().unwrap().into_iter().next().unwrap();
+        let default_repo = store
+            .list_repositories()
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let err_manual = store
+            .persist_launch_intent(
+                &default_proj,
+                &default_repo,
+                &req_ghost,
+                &run_ghost,
+                &att_ghost,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err_manual,
+            factory_store::StoreError::TransitionConflict(_)
+        ));
     }
 
     // 11. Run-to-node pinning: an engine on `node-b` refuses to launch a Queued attempt whose Run is pinned to `local`!
@@ -636,6 +741,21 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
         assert!(
             err.contains("pinned to node"),
             "expected run-level node pinning error, got: {err}"
+        );
+        // Recovery paths on mismatched `node-b` also skip `local`-pinned runs with 0 operations!
+        assert_eq!(
+            engine_b
+                .reconcile_pending_v2_control_actions_for_run(&state.store, &started1.run_id, 2000)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            engine_b
+                .reconcile_pending_restacks_for_run(&state.store, &started1.run_id, 2000)
+                .await
+                .unwrap(),
+            0
         );
     }
 

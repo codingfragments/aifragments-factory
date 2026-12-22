@@ -3599,8 +3599,8 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                     let default_id = client
                         .get_settings()
                         .await
-                        .map(|s| s.default_harness_id)
-                        .unwrap_or_else(|_| DEFAULT_HARNESS_ID.to_string());
+                        .ok()
+                        .map(|s| s.default_harness_id);
                     if json {
                         print_json(&profiles)?;
                     } else if profiles.is_empty() {
@@ -3608,7 +3608,7 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                     } else {
                         for p in &profiles {
                             let mut tags = Vec::new();
-                            if p.id == default_id {
+                            if default_id.as_deref() == Some(p.id.as_str()) {
                                 tags.push("default");
                             }
                             if p.builtin {

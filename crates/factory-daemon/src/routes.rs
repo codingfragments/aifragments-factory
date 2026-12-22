@@ -4329,6 +4329,13 @@ async fn post_import_harness(
                 profile.id
             )));
         }
+        store
+            .check_harness_kind_change_allowed(&profile)
+            .map_err(|err| match err {
+                factory_store::StoreError::CorruptRecord(msg) => ApiError::BadRequest(msg),
+                factory_store::StoreError::TransitionConflict(msg) => ApiError::Conflict(msg),
+                other => other.into(),
+            })?;
         store.upsert_harness_profile(&profile)?;
         if let Some(dir) = cfg_dir
             && let Err(err) = crate::config_dir::write_harness_profile_yaml(&dir, &profile)
@@ -4390,6 +4397,13 @@ async fn put_update_harness(
             .lock()
             .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
         let previous = store.get_harness_profile(&harness_id)?;
+        store
+            .check_harness_kind_change_allowed(&profile)
+            .map_err(|err| match err {
+                factory_store::StoreError::CorruptRecord(msg) => ApiError::BadRequest(msg),
+                factory_store::StoreError::TransitionConflict(msg) => ApiError::Conflict(msg),
+                other => other.into(),
+            })?;
         let updated = store.update_harness_profile_if_exists(&profile)?;
         if !updated {
             return Err(ApiError::NotFound(format!(

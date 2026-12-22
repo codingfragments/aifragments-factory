@@ -1817,18 +1817,37 @@ impl FactoryEngine {
                     exec_node.as_ref(),
                     &profiles,
                 )?;
-                if first_stage.kind == StageKind::Harness
-                    && let Some(ref stage_h) = first_stage.harness
-                {
-                    let _ = resolve_target_harness_for_stage(
-                        None,
-                        Some(stage_h.as_str()),
-                        Some(run_harness.id.as_str()),
-                        project.default_harness_id.as_deref(),
-                        &global_default,
-                        exec_node.as_ref(),
-                        &profiles,
-                    )?;
+                // Preflight-validate EVERY outer and nested stage's explicit harness override BEFORE
+                // materializing worktrees or persisting Runs!
+                for st in &workflow.stages {
+                    if st.kind == StageKind::Harness
+                        && let Some(ref stage_h) = st.harness
+                    {
+                        let _ = resolve_target_harness_for_stage(
+                            None,
+                            Some(stage_h.as_str()),
+                            Some(run_harness.id.as_str()),
+                            project.default_harness_id.as_deref(),
+                            &global_default,
+                            exec_node.as_ref(),
+                            &profiles,
+                        )?;
+                    }
+                    for inner in &st.stages {
+                        if inner.kind == StageKind::Harness
+                            && let Some(ref stage_h) = inner.harness
+                        {
+                            let _ = resolve_target_harness_for_stage(
+                                None,
+                                Some(stage_h.as_str()),
+                                Some(run_harness.id.as_str()),
+                                project.default_harness_id.as_deref(),
+                                &global_default,
+                                exec_node.as_ref(),
+                                &profiles,
+                            )?;
+                        }
+                    }
                 }
                 Ok((project, target_repos, first_persona_opt, run_harness.id))
             })?;
@@ -4353,11 +4372,14 @@ impl FactoryEngine {
         now_ms: i64,
     ) -> EngineResult<usize> {
         let (workflow_opt, actions) = with_store(store, |s| {
-            let wf = s
-                .list_runs()?
-                .into_iter()
-                .find(|r| r.id == run_id)
-                .and_then(|r| parse_and_validate_workflow_v2(&r.workflow_yaml).ok());
+            let run = s.list_runs()?.into_iter().find(|r| r.id == run_id);
+            if run
+                .as_ref()
+                .is_some_and(|r| &r.node_id != self.transport.node_id())
+            {
+                return Ok((None, Vec::new()));
+            }
+            let wf = run.and_then(|r| parse_and_validate_workflow_v2(&r.workflow_yaml).ok());
             let entries: Vec<TaskMemoryEntry> = s
                 .list_task_memory_entries(run_id, None)?
                 .into_iter()
@@ -4691,8 +4713,17 @@ impl FactoryEngine {
         let Some(ref plugin) = self.pr_plugin else {
             return Ok(0);
         };
-        // Fail-closed: a closed Run never dispatches outstanding Git/PR restack work.
-        if !with_store(store, |s| Ok(s.is_run_advanceable(run_id)?))? {
+        // Fail-closed: a closed Run or a Run pinned to another Node never dispatches Git/PR restack work here.
+        let run_eligible = with_store(store, |s| {
+            if !s.is_run_advanceable(run_id)? {
+                return Ok(false);
+            }
+            Ok(s.list_runs()?
+                .into_iter()
+                .find(|r| r.id == run_id)
+                .is_some_and(|r| &r.node_id == self.transport.node_id()))
+        })?;
+        if !run_eligible {
             return Ok(0);
         }
         let pending_prs: Vec<(ChangeRepoPr, String, String)> = with_store(store, |s| {
@@ -5366,6 +5397,7 @@ impl FactoryEngine {
         allow_draft_promotion: bool,
         now_ms: i64,
     ) -> EngineResult<(Plan, Vec<Change>, Vec<StageAttempt>)> {
+        self.assert_run_pinned_to_transport(run)?;
         let Some(loop_stage) = workflow
             .stages
             .iter()
@@ -5920,6 +5952,7 @@ impl FactoryEngine {
         workflow: &WorkflowSpecV2,
         now_ms: i64,
     ) -> EngineResult<StageAdvanceOutcome> {
+        self.assert_run_pinned_to_transport(run)?;
         let (plan_to_activate, materialized_changes, fanout_attempts) = self
             .prepare_change_loop_entry(
                 store,
