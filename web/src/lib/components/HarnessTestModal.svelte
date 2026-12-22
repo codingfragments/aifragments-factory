@@ -193,7 +193,9 @@
 				return;
 			}
 			if (autoFocusRex) {
-				await missionStore.focusHarnessTestRex(res.session.id);
+				await missionStore.focusHarnessTestRex(res.session.id, {
+					suppressSuccessNotice: Boolean(res.warning)
+				});
 			}
 			onStarted?.(res.session);
 			onClose();

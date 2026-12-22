@@ -1286,6 +1286,14 @@ describe('Harness profiles & model catalog mode isolation (P0 #4 / P0 #5)', () =
 						})
 					);
 				}
+				if (input.endsWith('/api/harness-tests/htest-3/focus-rex') && init?.method === 'POST') {
+					return Promise.resolve(
+						new Response(JSON.stringify({ outcome: 'focused', client_id: 'rex-main' }), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
 				if (input.endsWith('/api/harness-tests/htest-2/handback') && init?.method === 'POST') {
 					return Promise.resolve(
 						new Response(JSON.stringify({ ok: true, seq: 1, cmd_id: 'cmd-1' }), {
@@ -1446,5 +1454,12 @@ describe('Harness profiles & model catalog mode isolation (P0 #4 / P0 #5)', () =
 		expect(slowRes.warning).toContain('optional initial prompt');
 		expect(store.harnessTests.find((s) => s.id === 'htest-3')?.status).toBe('stopped');
 		expect(store.notice?.tone).toBe('warn');
+
+		// Autofocus immediately after a Start-with-warning must preserve the warning notice!
+		await store.focusHarnessTestRex('htest-3', {
+			suppressSuccessNotice: Boolean(slowRes.warning)
+		});
+		expect(store.notice?.tone).toBe('warn');
+		expect(store.notice?.detail).toContain('optional initial prompt');
 	});
 });

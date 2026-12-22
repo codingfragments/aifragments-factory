@@ -1683,7 +1683,10 @@ export class FactoryMissionStore {
 		}
 	}
 
-	async focusHarnessTestRex(testId: string): Promise<FocusOutcome | null> {
+	async focusHarnessTestRex(
+		testId: string,
+		opts?: { suppressSuccessNotice?: boolean }
+	): Promise<FocusOutcome | null> {
 		const session = this.harnessTests.find((s) => s.id === testId);
 		if (this.staticMode || this.snapshot.demo_mode) {
 			const cmd = session?.manual_focus_command ?? 'rex ls';
@@ -1706,7 +1709,13 @@ export class FactoryMissionStore {
 			);
 			if (gen !== this.modeGeneration) return null;
 			if (outcome.outcome === 'focused') {
-				this.showNotice('success', 'Switched Rex to harness test pane', `Client: ${outcome.client_id}`);
+				if (!opts?.suppressSuccessNotice) {
+					this.showNotice(
+						'success',
+						'Switched Rex to harness test pane',
+						`Client: ${outcome.client_id}`
+					);
+				}
 			} else if (outcome.outcome === 'manual_hint') {
 				this.showNotice('warn', 'Rex focus manual hint', outcome.reason, outcome.cli_command);
 			} else {

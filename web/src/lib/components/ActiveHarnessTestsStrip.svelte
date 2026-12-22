@@ -135,7 +135,7 @@
 									>
 										{badge.label}
 									</span>
-									{#if session.takeover_active && session.status === 'running'}
+									{#if session.takeover_active && session.status !== 'stopped'}
 										<span class="rounded-full border border-ctp-yellow/55 bg-ctp-yellow/18 px-2 py-0.5 font-mono text-[10px] font-medium text-ctp-yellow">
 											Takeover Active
 										</span>
@@ -205,7 +205,7 @@
 											Open in Rex
 										</button>
 									{/if}
-									{#if session.takeover_active && session.status === 'running'}
+									{#if session.takeover_active}
 										<button
 											type="button"
 											disabled={isBusy}

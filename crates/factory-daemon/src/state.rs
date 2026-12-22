@@ -1228,9 +1228,9 @@ impl AppState {
         Ok(Some(cloned))
     }
 
-    /// Reconcile live Rex liveness and Pi bridge takeover state for all tracked `Running` harness
+    /// Reconcile live Rex liveness and Pi bridge takeover state for all tracked non-stopped harness
     /// test sessions without ever terminating human-controlled sessions or resurrecting `Stopped`
-    /// sessions.
+    /// sessions. Propagates registry persistence errors so callers never observe silent stale state.
     pub async fn reconcile_harness_tests(&self) -> ApiResult<Vec<HarnessTestSession>> {
         let snapshot = self.list_harness_tests()?;
         if self.demo_mode {
@@ -1238,10 +1238,7 @@ impl AppState {
         }
         let now_ms = chrono::Utc::now().timestamp_millis();
         for session in snapshot {
-            if session.status != HarnessTestStatus::Running {
-                continue;
-            }
-            if session.mux_handle.block_id.is_empty() {
+            if session.status == HarnessTestStatus::Stopped {
                 continue;
             }
             let takeover = if session.tier == HarnessTier::Structured {
@@ -1252,35 +1249,44 @@ impl AppState {
             } else {
                 None
             };
+            if session.mux_handle.block_id.is_empty() {
+                if let Some(tk) = takeover {
+                    self.update_harness_test_takeover_if_not_stopped(&session.id, tk)?;
+                }
+                continue;
+            }
+            if session.status != HarnessTestStatus::Running {
+                continue;
+            }
             match self.mux.block_status(&session.mux_handle).await {
                 Ok(factory_mux::BlockStatus::Running) => {
                     if takeover.is_some() {
-                        let _ = self.update_harness_test_status_if_running(
+                        self.update_harness_test_status_if_running(
                             &session.id,
                             HarnessTestStatus::Running,
                             None,
                             None,
                             takeover,
-                        );
+                        )?;
                     }
                 }
                 Ok(factory_mux::BlockStatus::Exited { exit_code }) => {
-                    let _ = self.update_harness_test_status_if_running(
+                    self.update_harness_test_status_if_running(
                         &session.id,
                         HarnessTestStatus::Exited,
                         exit_code,
                         Some(now_ms),
                         Some(false),
-                    );
+                    )?;
                 }
                 Ok(factory_mux::BlockStatus::Missing) => {
-                    let _ = self.update_harness_test_status_if_running(
+                    self.update_harness_test_status_if_running(
                         &session.id,
                         HarnessTestStatus::Missing,
                         None,
                         Some(now_ms),
                         Some(false),
-                    );
+                    )?;
                 }
                 Err(err) => {
                     tracing::debug!(
@@ -1292,6 +1298,32 @@ impl AppState {
         }
         // Return the authoritative post-reconciliation snapshot from the registry!
         self.list_harness_tests()
+    }
+
+    pub fn update_harness_test_takeover_if_not_stopped(
+        &self,
+        id: &str,
+        takeover_active: bool,
+    ) -> ApiResult<Option<HarnessTestSession>> {
+        let mut guard = self
+            .harness_tests
+            .lock()
+            .map_err(|_| ApiError::Internal("harness_tests mutex poisoned".into()))?;
+        let Some(existing) = guard.get(id) else {
+            return Ok(None);
+        };
+        if existing.status == HarnessTestStatus::Stopped
+            || existing.takeover_active == takeover_active
+        {
+            return Ok(Some(existing.clone()));
+        }
+        let mut candidate = guard.clone();
+        let entry = candidate.get_mut(id).expect("checked existing");
+        entry.takeover_active = takeover_active;
+        let cloned = entry.clone();
+        self.persist_harness_tests_locked(&candidate)?;
+        *guard = candidate;
+        Ok(Some(cloned))
     }
 
     pub fn gate_response_path(&self, attempt_id: &str, gate_id: &str) -> ApiResult<PathBuf> {
@@ -2122,10 +2154,12 @@ fn discover_configured_tracker_plugins(
     discover_tracker_plugins_with_roots(config_dir, None)
 }
 
-/// Read authoritative Pi bridge takeover state from `<stage_dir>/bridge-cursor.json`.
+/// Read authoritative Pi bridge takeover state from `<stage_dir>/bridge-cursor.json`,
+/// matching the strict schema validation performed by `factory-bridge.ts::loadCursorFile`.
 ///
 /// - Missing cursor file (`NotFound`) means the bridge has not recorded human takeover (`Ok(false)`).
-/// - Any unreadable or corrupt cursor file, or missing/non-boolean `takeoverActive`, fails closed (`Err`).
+/// - Any unreadable, malformed, or schema-incomplete cursor file fails closed (`Err`), matching
+///   the bridge's own fail-closed takeover behavior.
 pub fn read_pi_bridge_takeover_state(stage_dir: &Path) -> Result<bool, String> {
     let cursor_path = stage_dir.join("bridge-cursor.json");
     let raw = match std::fs::read(&cursor_path) {
@@ -2137,14 +2171,81 @@ pub fn read_pi_bridge_takeover_state(stage_dir: &Path) -> Result<bool, String> {
     };
     let val: serde_json::Value = serde_json::from_slice(&raw)
         .map_err(|err| format!("corrupt JSON in `{}`: {err}", cursor_path.display()))?;
-    val.get("takeoverActive")
-        .and_then(|v| v.as_bool())
-        .ok_or_else(|| {
-            format!(
-                "missing boolean `takeoverActive` in `{}`",
-                cursor_path.display()
-            )
-        })
+    let Some(obj) = val.as_object() else {
+        return Err(format!(
+            "cursor JSON root in `{}` is not an object",
+            cursor_path.display()
+        ));
+    };
+
+    let is_non_neg_int = |key: &str| -> bool {
+        let Some(v) = obj.get(key) else {
+            return false;
+        };
+        if let Some(u) = v.as_u64() {
+            return u <= MAX_SAFE_JS_INT;
+        }
+        if let Some(f) = v.as_f64() {
+            return f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= MAX_SAFE_JS_INT as f64;
+        }
+        false
+    };
+    let is_non_neg_num = |key: &str| -> bool {
+        obj.get(key)
+            .and_then(|v| v.as_f64())
+            .is_some_and(|f| f.is_finite() && f >= 0.0)
+    };
+    let is_bool = |key: &str| -> bool { obj.get(key).is_some_and(|v| v.is_boolean()) };
+
+    let completed_verdict_ok = obj
+        .get("completedVerdict")
+        .is_some_and(|v| v.is_null() || v.is_string());
+
+    let pending_completion_ok = match obj.get("pendingCompletion") {
+        Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Object(p)) => {
+            let transition_ok = match p.get("transition") {
+                None => true,
+                Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+                Some(_) => false,
+            };
+            p.get("verdict").is_some_and(|v| v.is_string())
+                && transition_ok
+                && p.get("summary").is_some_and(|v| v.is_string())
+                && p.get("ts_ms")
+                    .and_then(|v| v.as_f64())
+                    .is_some_and(f64::is_finite)
+        }
+        _ => false,
+    };
+
+    let aborted_ok = match obj.get("aborted") {
+        None => true,
+        Some(v) => v.is_boolean(),
+    };
+
+    if !is_non_neg_int("inboxOffset")
+        || !is_non_neg_int("lastProcessedSeq")
+        || !is_bool("initialPromptSent")
+        || !is_bool("takeoverActive")
+        || !is_bool("stageCompleted")
+        || !completed_verdict_ok
+        || !pending_completion_ok
+        || !is_non_neg_num("cumulativeCostUsd")
+        || !is_bool("budgetExhausted")
+        || !aborted_ok
+        || !is_non_neg_int("modelIndex")
+        || !is_bool("failoverExhausted")
+    {
+        return Err(format!(
+            "cursor `{}` failed strict Pi bridge schema validation (missing or invalid fields)",
+            cursor_path.display()
+        ));
+    }
+
+    Ok(obj["takeoverActive"]
+        .as_bool()
+        .expect("validated takeoverActive bool"))
 }
 
 fn load_harness_tests_registry(work_root: &Path) -> BTreeMap<String, HarnessTestSession> {

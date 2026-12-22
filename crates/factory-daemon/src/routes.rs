@@ -5429,6 +5429,10 @@ async fn post_handback_harness_test(
     body: Option<Json<HandbackRequest>>,
 ) -> ApiResult<Json<CommandAck>> {
     validate_safe_id(&test_id, "test_id")?;
+    // Serialize Handback with Stop so Handback can NEVER recreate `stage/inbox.jsonl` after Stop cleans up!
+    let lock = state.harness_test_lock(&test_id)?;
+    let _guard = lock.lock().await;
+
     let session = state
         .get_harness_test(&test_id)?
         .ok_or_else(|| ApiError::NotFound(format!("harness test `{test_id}`")))?;
@@ -5484,37 +5488,31 @@ async fn post_stop_harness_test(
     }
 
     if !state.demo_mode {
-        // Human Agency Always Wins (AGENTS.md §1 & RFC-002): for live Tier-1 Pi sessions,
-        // verify bridge takeover state (fail closed if cursor is unreadable/corrupt) BEFORE
-        // terminating Rex or deleting stage files!
-        if session.tier == HarnessTier::Structured && !session.mux_handle.block_id.is_empty() {
-            let block_alive = match state.mux.block_status(&session.mux_handle).await {
-                Ok(BlockStatus::Exited { .. } | BlockStatus::Missing) => false,
-                Ok(BlockStatus::Running) | Err(_) => true,
+        // Human Agency Always Wins (AGENTS.md §1 & RFC-002): for Tier-1 Pi sessions (including
+        // recoverable orphans whose `block_id` is empty/unknown!), verify strict bridge takeover
+        // state (fail closed if cursor is unreadable/incomplete/corrupt) BEFORE terminating Rex
+        // or deleting stage files!
+        if session.tier == HarnessTier::Structured {
+            let block_alive = if session.mux_handle.block_id.is_empty() {
+                // Unknown block ID does not prove no Pi process started; fail closed.
+                true
+            } else {
+                match state.mux.block_status(&session.mux_handle).await {
+                    Ok(BlockStatus::Exited { .. } | BlockStatus::Missing) => false,
+                    Ok(BlockStatus::Running) | Err(_) => true,
+                }
             };
             if block_alive {
                 match read_pi_bridge_takeover_state(StdPath::new(&session.stage_dir)) {
                     Ok(false) => {}
                     Ok(true) => {
-                        let _ = state.update_harness_test_status_if_running(
-                            &test_id,
-                            HarnessTestStatus::Running,
-                            None,
-                            None,
-                            Some(true),
-                        );
+                        let _ = state.update_harness_test_takeover_if_not_stopped(&test_id, true);
                         return Err(ApiError::Conflict(format!(
                             "human takeover is active in Rex on harness test `{test_id}`; hand back explicitly before stopping"
                         )));
                     }
                     Err(cursor_err) => {
-                        let _ = state.update_harness_test_status_if_running(
-                            &test_id,
-                            HarnessTestStatus::Running,
-                            None,
-                            None,
-                            Some(true),
-                        );
+                        let _ = state.update_harness_test_takeover_if_not_stopped(&test_id, true);
                         return Err(ApiError::Conflict(format!(
                             "cannot verify Pi bridge takeover state for harness test `{test_id}` (failing closed): {cursor_err}"
                         )));
