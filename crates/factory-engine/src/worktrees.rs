@@ -484,9 +484,22 @@ impl WorktreeManager {
 
                     let add_out = transport.exec(&add_cmd, None, GIT_TIMEOUT).await?;
                     if add_out.exit_code != 0 {
+                        let raw_err = add_out.stderr.trim().to_string();
+                        let message = if branch_check.exit_code != 0 {
+                            diagnose_worktree_base_ref_error(
+                                transport,
+                                &repo.local_path,
+                                &repo.slug,
+                                &eff_base,
+                                raw_err,
+                            )
+                            .await
+                        } else {
+                            raw_err
+                        };
                         return Err(EngineError::GitFailed {
                             repo: repo.slug.clone(),
-                            message: add_out.stderr.trim().to_string(),
+                            message,
                         });
                     }
                     created_for_rollback.push((repo.local_path.clone(), wt_path.clone()));
@@ -938,4 +951,216 @@ fn is_safe_rel_path(rel: &str) -> bool {
         && rel
             .split(['/', '\\'])
             .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// Enrich a failed `git worktree add -b <branch> <wt> <base_ref>` error via `NodeTransport`
+/// so operators immediately see whether the repo has zero commits (unborn HEAD) or uses a
+/// different default branch (e.g. `master` instead of `main`).
+async fn diagnose_worktree_base_ref_error(
+    transport: &dyn NodeTransport,
+    repo_git_dir: &str,
+    repo_slug: &str,
+    base_ref: &str,
+    raw_err: String,
+) -> String {
+    let base_commit = format!("{base_ref}^{{commit}}");
+    let base_ok = transport
+        .exec(
+            &[
+                "git".into(),
+                "-C".into(),
+                repo_git_dir.to_string(),
+                "rev-parse".into(),
+                "--verify".into(),
+                "--quiet".into(),
+                base_commit,
+            ],
+            None,
+            GIT_TIMEOUT,
+        )
+        .await
+        .map(|o| o.exit_code == 0)
+        .unwrap_or(true);
+    if base_ok {
+        return raw_err;
+    }
+
+    let head_has_commit = transport
+        .exec(
+            &[
+                "git".into(),
+                "-C".into(),
+                repo_git_dir.to_string(),
+                "rev-parse".into(),
+                "--verify".into(),
+                "--quiet".into(),
+                "HEAD^{commit}".into(),
+            ],
+            None,
+            GIT_TIMEOUT,
+        )
+        .await
+        .map(|o| o.exit_code == 0)
+        .unwrap_or(false);
+
+    if !head_has_commit {
+        return format!(
+            "repository `{repo_slug}` has no commits yet (unborn HEAD); create an initial commit on `{base_ref}` before starting a run ({raw_err})"
+        );
+    }
+
+    let current_branch = transport
+        .exec(
+            &[
+                "git".into(),
+                "-C".into(),
+                repo_git_dir.to_string(),
+                "symbolic-ref".into(),
+                "--short".into(),
+                "HEAD".into(),
+            ],
+            None,
+            GIT_TIMEOUT,
+        )
+        .await
+        .ok()
+        .filter(|o| o.exit_code == 0)
+        .map(|o| o.stdout.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    match current_branch {
+        Some(cur) => format!(
+            "base ref `{base_ref}` does not exist in `{repo_slug}` (current HEAD branch is `{cur}`); update the repository's default_branch or create `{base_ref}` ({raw_err})"
+        ),
+        None => format!(
+            "base ref `{base_ref}` does not exist in `{repo_slug}`; update the repository's default_branch or create `{base_ref}` ({raw_err})"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use factory_transport::LocalTransport;
+    use std::process::Command;
+
+    #[tokio::test]
+    async fn worktree_error_diagnoses_unborn_repo_and_mismatched_default_branch() {
+        let tmp =
+            std::env::temp_dir().join(format!("factory-wt-diag-{}", uuid::Uuid::new_v4().simple()));
+        let unborn_dir = tmp.join("unborn");
+        let master_dir = tmp.join("master-only");
+        let work_root = tmp.join("work");
+        std::fs::create_dir_all(&unborn_dir).unwrap();
+        std::fs::create_dir_all(&master_dir).unwrap();
+
+        assert!(
+            Command::new("git")
+                .args(["init", "-b", "main"])
+                .current_dir(&unborn_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        assert!(
+            Command::new("git")
+                .args(["init", "-b", "master"])
+                .current_dir(&master_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        std::fs::write(master_dir.join("README.md"), "hi").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t", "add", "."])
+                .current_dir(&master_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-m",
+                    "init",
+                ])
+                .current_dir(&master_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        let transport = LocalTransport::local();
+        let mgr = WorktreeManager::new(work_root);
+
+        let unborn_repo = Repository {
+            id: "repo-unborn".into(),
+            project_id: "proj-1".into(),
+            slug: "todoapp".into(),
+            git_url: None,
+            rel_path: None,
+            local_path: unborn_dir.to_string_lossy().into_owned(),
+            default_branch: "main".into(),
+            arch_role: "service".into(),
+            in_repo_memory_paths: vec![],
+        };
+        let err_unborn = mgr
+            .prepare_workspace(
+                &transport,
+                "proj",
+                "req-1",
+                "first-req",
+                &[unborn_repo],
+                None,
+            )
+            .await
+            .unwrap_err();
+        let msg_unborn = err_unborn.to_string();
+        assert!(
+            msg_unborn.contains("has no commits yet (unborn HEAD)"),
+            "expected unborn HEAD diagnostic, got: {msg_unborn}"
+        );
+
+        let master_repo = Repository {
+            id: "repo-master".into(),
+            project_id: "proj-1".into(),
+            slug: "dotfiles".into(),
+            git_url: None,
+            rel_path: None,
+            local_path: master_dir.to_string_lossy().into_owned(),
+            default_branch: "main".into(),
+            arch_role: "workspace".into(),
+            in_repo_memory_paths: vec![],
+        };
+        let err_master = mgr
+            .prepare_workspace(
+                &transport,
+                "proj",
+                "req-2",
+                "second-req",
+                &[master_repo],
+                None,
+            )
+            .await
+            .unwrap_err();
+        let msg_master = err_master.to_string();
+        assert!(
+            msg_master.contains("base ref `main` does not exist in `dotfiles`")
+                && msg_master.contains("current HEAD branch is `master`"),
+            "expected branch mismatch diagnostic, got: {msg_master}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

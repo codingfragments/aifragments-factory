@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use factory_domain::*;
 use factory_engine::FactoryEngine;
@@ -100,6 +101,14 @@ impl std::fmt::Display for VerifiedArtifactError {
     }
 }
 
+/// Per-gate exponential backoff state for background coordinator-gate reconciliation,
+/// preventing tight 2-second retry loops on deterministic failures (e.g. invalid git branch).
+#[derive(Debug, Clone)]
+struct GateReconcileBackoff {
+    consecutive_failures: u32,
+    next_retry_at: Instant,
+}
+
 pub struct AppState {
     pub store: Arc<Mutex<FactoryStore>>,
     pub transport: Arc<dyn NodeTransport>,
@@ -140,6 +149,8 @@ pub struct AppState {
     tracker_sync_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     /// Per-`(plugin_id, external_id, pr_url)` locks serializing read-marker + post-comment (P1 #5).
     tracker_comment_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
+    /// Per-`(scope, gate_id)` exponential backoff for failed background gate reconciliations.
+    gate_reconcile_backoff: Mutex<BTreeMap<(&'static str, String), GateReconcileBackoff>>,
     pub memory_sync_lock: Arc<AsyncRwLock<()>>,
 }
 
@@ -221,8 +232,57 @@ impl AppState {
             explicit_tracker_plugins: Mutex::new(BTreeMap::new()),
             tracker_sync_locks: Mutex::new(BTreeMap::new()),
             tracker_comment_locks: Mutex::new(BTreeMap::new()),
+            gate_reconcile_backoff: Mutex::new(BTreeMap::new()),
             memory_sync_lock: Arc::new(AsyncRwLock::new(())),
         })
+    }
+
+    pub fn gate_reconcile_due(&self, scope: &'static str, gate_id: &str, now: Instant) -> bool {
+        let Ok(guard) = self.gate_reconcile_backoff.lock() else {
+            return true;
+        };
+        guard
+            .get(&(scope, gate_id.to_string()))
+            .is_none_or(|b| now >= b.next_retry_at)
+    }
+
+    pub fn record_gate_reconcile_failure(
+        &self,
+        scope: &'static str,
+        gate_id: &str,
+        now: Instant,
+    ) -> Duration {
+        let Ok(mut guard) = self.gate_reconcile_backoff.lock() else {
+            return Duration::from_secs(4);
+        };
+        let entry = guard
+            .entry((scope, gate_id.to_string()))
+            .or_insert(GateReconcileBackoff {
+                consecutive_failures: 0,
+                next_retry_at: now,
+            });
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        let shift = entry.consecutive_failures.saturating_sub(1).min(4);
+        let secs = (4u64 << shift).min(60);
+        let delay = Duration::from_secs(secs);
+        entry.next_retry_at = now + delay;
+        delay
+    }
+
+    pub fn clear_gate_reconcile_backoff(&self, scope: &'static str, gate_id: &str) {
+        if let Ok(mut guard) = self.gate_reconcile_backoff.lock() {
+            guard.remove(&(scope, gate_id.to_string()));
+        }
+    }
+
+    pub fn prune_gate_reconcile_backoff(
+        &self,
+        scope: &'static str,
+        active_gate_ids: &BTreeSet<String>,
+    ) {
+        if let Ok(mut guard) = self.gate_reconcile_backoff.lock() {
+            guard.retain(|(s, gid), _| *s != scope || active_gate_ids.contains(gid));
+        }
     }
 
     /// Shared verified bounded artifact read used by BOTH HTTP `/api/artifacts/{id}/content`

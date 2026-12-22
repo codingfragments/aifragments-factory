@@ -11077,4 +11077,370 @@ if (req.method === 'pr.poll') {{
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn project_branch_validation_gate_reopen_and_watcher_backoff() {
+        use std::process::Command;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "factory-branch-gate-fix-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let unborn_dir = tmp.join("unborn-app");
+        let master_dir = tmp.join("dotfiles");
+        let mem_root = tmp.join("memory");
+        let work_root = tmp.join("work");
+        std::fs::create_dir_all(&unborn_dir).unwrap();
+        std::fs::create_dir_all(&master_dir).unwrap();
+        std::fs::create_dir_all(&mem_root).unwrap();
+        std::fs::create_dir_all(&work_root).unwrap();
+
+        assert!(
+            Command::new("git")
+                .args(["init", "-b", "main"])
+                .current_dir(&unborn_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["init", "-b", "master"])
+                .current_dir(&master_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        std::fs::write(master_dir.join("README.md"), "# dotfiles").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t", "add", "."])
+                .current_dir(&master_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-m",
+                    "init",
+                ])
+                .current_dir(&master_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        let store = FactoryStore::open(tmp.join("state.db")).unwrap();
+        let state = AppState::new(
+            store,
+            Arc::new(LocalTransport::local()),
+            Arc::new(FakeMux::new()),
+            Arc::new(PiHarnessAdapter::new()),
+            work_root.clone(),
+            false,
+        );
+        state.ensure_live_defaults().unwrap();
+        let app = build_app(state.clone());
+
+        // 1. POST /api/projects rejects an unborn git repo with 400 Bad Request!
+        let r_unborn = app
+            .clone()
+            .oneshot(
+                Request::post("/api/projects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "slug": "unborn",
+                            "name": "Unborn",
+                            "memory_root": mem_root.to_string_lossy(),
+                            "trust_project_pi": false,
+                            "strict_arch_blocking": false,
+                            "repositories": [{
+                                "slug": "todoapp",
+                                "local_path": unborn_dir.to_string_lossy(),
+                                "default_branch": "main",
+                                "arch_role": "service"
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_unborn.status(), StatusCode::BAD_REQUEST);
+        let unborn_body = String::from_utf8(
+            axum::body::to_bytes(r_unborn.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            unborn_body.contains("has no commits yet (unborn HEAD)"),
+            "expected unborn HEAD message, got: {unborn_body}"
+        );
+
+        // 2. POST /api/projects rejects `default_branch: "main"` on a `master`-only repo!
+        let r_mismatch = app
+            .clone()
+            .oneshot(
+                Request::post("/api/projects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "slug": "dots",
+                            "name": "Dots",
+                            "memory_root": mem_root.to_string_lossy(),
+                            "trust_project_pi": false,
+                            "strict_arch_blocking": false,
+                            "repositories": [{
+                                "slug": "dotfiles",
+                                "local_path": master_dir.to_string_lossy(),
+                                "default_branch": "main",
+                                "arch_role": "workspace"
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_mismatch.status(), StatusCode::BAD_REQUEST);
+        let mismatch_body = String::from_utf8(
+            axum::body::to_bytes(r_mismatch.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            mismatch_body.contains("detected default branch: `master`"),
+            "expected master hint, got: {mismatch_body}"
+        );
+
+        // 3. POST /api/projects succeeds with `default_branch: "master"`.
+        let r_ok = app
+            .clone()
+            .oneshot(
+                Request::post("/api/projects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "slug": "dots",
+                            "name": "Dots",
+                            "memory_root": mem_root.to_string_lossy(),
+                            "trust_project_pi": false,
+                            "strict_arch_blocking": false,
+                            "repositories": [{
+                                "slug": "dotfiles",
+                                "local_path": master_dir.to_string_lossy(),
+                                "default_branch": "master",
+                                "arch_role": "workspace"
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status(), StatusCode::OK);
+        let created: CreateProjectResponse = serde_json::from_slice(
+            &axum::body::to_bytes(r_ok.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        // 4. Quick-launch (`POST /api/stages/launch`) auto-detects `master` (never hardcodes `main`)
+        //    and rejects an unborn git repo up front with 400 Bad Request!
+        let r_launch_unborn = app
+            .clone()
+            .oneshot(
+                Request::post("/api/stages/launch")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "project_name": "unborn-quick",
+                            "repo_path": unborn_dir.to_string_lossy(),
+                            "title": "Quick unborn",
+                            "prompt": "do something"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_launch_unborn.status(), StatusCode::BAD_REQUEST);
+
+        let r_launch_master = app
+            .clone()
+            .oneshot(
+                Request::post("/api/stages/launch")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "project_name": "quick-dots",
+                            "repo_path": master_dir.to_string_lossy(),
+                            "title": "Quick master",
+                            "prompt": "inspect dotfiles"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_launch_master.status(), StatusCode::OK);
+        {
+            let store = state.store.lock().unwrap();
+            let quick_repo = store
+                .list_repositories()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == "repo-quick-dots-dotfiles")
+                .expect("quick-launch repo created");
+            assert_eq!(
+                quick_repo.default_branch, "master",
+                "quick-launch MUST auto-detect `master` instead of hardcoding `main`"
+            );
+        }
+
+        // 5. Simulate a repo whose `default_branch` becomes invalid AFTER registration (e.g. legacy DB),
+        //    then enqueue a `feature-sdlc-v2` requirement and click `start` via `POST /api/gates/{id}/resolve`:
+        //    the failure MUST reopen the unconsumed gate back to `Pending` (zero stranding, zero tight loop)!
+        {
+            let mut bad_repo = created.repositories[0].clone();
+            bad_repo.default_branch = "nonexistent-branch".into();
+            state
+                .store
+                .lock()
+                .unwrap()
+                .upsert_repository(&bad_repo)
+                .unwrap();
+        }
+        let r_start_req = app
+            .clone()
+            .oneshot(
+                Request::post("/api/requirements/start")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_string(&StartRequirementRequest {
+                            project_id: created.project.id.clone(),
+                            title: "Test broken branch".into(),
+                            description: "Verify gate reopens on worktree error".into(),
+                            target_repo_ids: vec![created.repositories[0].id.clone()],
+                            work_kind: None,
+                            workflow_yaml: Some(factory_engine::FEATURE_SDLC_V2_YAML.into()),
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_start_req.status(), StatusCode::OK);
+        let started: StartRequirementResponse = serde_json::from_slice(
+            &axum::body::to_bytes(r_start_req.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        let enqueue_gate = state
+            .store
+            .lock()
+            .unwrap()
+            .list_gates(true)
+            .unwrap()
+            .into_iter()
+            .find(|g| g.run_id == started.run_id && g.gate_type == GateType::HumanStageDecision)
+            .expect("enqueue HumanStageDecision gate must exist");
+
+        let r_resolve_fail = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/gates/{}/resolve", enqueue_gate.id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"response":{"transition":"start"}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_resolve_fail.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let fail_body = String::from_utf8(
+            axum::body::to_bytes(r_resolve_fail.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            fail_body.contains("base ref `nonexistent-branch` does not exist in `dotfiles`")
+                && fail_body.contains("current HEAD branch is `master`"),
+            "expected actionable worktree error, got: {fail_body}"
+        );
+
+        // Gate MUST be reopened back to `Pending` and NOT stranded in unconsumed resolved list!
+        {
+            let store = state.store.lock().unwrap();
+            let g = store
+                .list_gates(false)
+                .unwrap()
+                .into_iter()
+                .find(|g| g.id == enqueue_gate.id)
+                .unwrap();
+            assert_eq!(g.status, GateStatus::Pending);
+            assert!(g.response.is_none());
+            assert!(
+                store
+                    .list_unconsumed_resolved_human_stage_decisions()
+                    .unwrap()
+                    .is_empty(),
+                "failed synchronous resolve MUST NOT leave an unconsumed resolved gate"
+            );
+        }
+
+        // 6. Simulate a crash-stranded unconsumed HumanStageDecision gate and verify watcher backoff!
+        state
+            .store
+            .lock()
+            .unwrap()
+            .resolve_gate(
+                &enqueue_gate.id,
+                &serde_json::json!({"transition": "start"}),
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .unwrap();
+        assert_eq!(
+            watcher::reconcile_unconsumed_human_stage_decisions(&state)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(
+            !state.gate_reconcile_due(
+                "human_stage_decision",
+                &enqueue_gate.id,
+                std::time::Instant::now()
+            ),
+            "watcher MUST apply exponential backoff after reconciliation failure"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

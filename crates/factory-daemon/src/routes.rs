@@ -362,6 +362,15 @@ async fn post_launch_stage(
         .map(slugify)
         .unwrap_or_else(|| "repo".into());
     let repo_id = format!("repo-{project_slug}-{repo_slug}");
+    let detected_default_branch = detect_local_git_default_branch(StdPath::new(&req.repo_path))
+        .await
+        .unwrap_or_else(|| "main".into());
+    validate_local_git_default_branch(
+        &repo_slug,
+        StdPath::new(&req.repo_path),
+        &detected_default_branch,
+    )
+    .await?;
     let req_slug = format!("{}-{short_id}", slugify(&req.title));
     let req_id = format!("req-{short_id}");
     let run_id = format!("run-{short_id}");
@@ -380,7 +389,7 @@ async fn post_launch_stage(
             slug: repo_slug.clone(),
             path: req.repo_path.clone(),
             branch: "HEAD".into(),
-            base_ref: "main".into(),
+            base_ref: detected_default_branch.clone(),
         }],
     )
     .map_err(|e| ApiError::BadRequest(e.to_string()))?;
@@ -433,7 +442,7 @@ async fn post_launch_stage(
         git_url: None,
         rel_path: None,
         local_path: req.repo_path.clone(),
-        default_branch: "main".into(),
+        default_branch: detected_default_branch,
         arch_role: "workspace".into(),
         in_repo_memory_paths: vec![],
     };
@@ -975,10 +984,27 @@ async fn post_resolve_gate(
                 store.resolve_gate(&gate_id, &req.response, now_ms)?;
             }
             if !state.demo_mode {
-                let _ = state
+                if let Err(err) = state
                     .engine
                     .advance_after_human_stage_decision(&state.store, &run_id, &gate_id)
-                    .await?;
+                    .await
+                {
+                    let reopened = state
+                        .store
+                        .lock()
+                        .ok()
+                        .and_then(|store| store.reopen_unconsumed_gate(&gate_id).ok())
+                        .unwrap_or(false);
+                    if reopened {
+                        state.clear_gate_reconcile_backoff("human_stage_decision", &gate_id);
+                        state.broadcast(DaemonSseEvent::StateUpdated {
+                            reason: "gate_reopened_after_error".into(),
+                            ts_ms: chrono::Utc::now().timestamp_millis(),
+                        });
+                    }
+                    return Err(err.into());
+                }
+                state.clear_gate_reconcile_backoff("human_stage_decision", &gate_id);
             }
         } else if !state.demo_mode {
             // P0 #3: Validate boolean `approved` AND acquire per-run lock BEFORE persisting!
@@ -1018,10 +1044,27 @@ async fn post_resolve_gate(
                 store.resolve_gate(&gate_id, &req.response, now_ms)?;
             }
 
-            let _ = state
+            if let Err(err) = state
                 .engine
                 .advance_after_stage_gate(&state.store, &run_id, &gate_id)
-                .await?;
+                .await
+            {
+                let reopened = state
+                    .store
+                    .lock()
+                    .ok()
+                    .and_then(|store| store.reopen_unconsumed_gate(&gate_id).ok())
+                    .unwrap_or(false);
+                if reopened {
+                    state.clear_gate_reconcile_backoff("stage_approval", &gate_id);
+                    state.broadcast(DaemonSseEvent::StateUpdated {
+                        reason: "gate_reopened_after_error".into(),
+                        ts_ms: chrono::Utc::now().timestamp_millis(),
+                    });
+                }
+                return Err(err.into());
+            }
+            state.clear_gate_reconcile_backoff("stage_approval", &gate_id);
         } else {
             let store = state
                 .store
@@ -1124,11 +1167,21 @@ async fn post_create_project(
                 repo.slug
             )));
         }
-        if repo.default_branch.trim().is_empty() {
+        let trimmed_branch = repo.default_branch.trim();
+        if trimmed_branch.is_empty() {
             return Err(ApiError::BadRequest(format!(
                 "repository `{}` default_branch must not be empty",
                 repo.slug
             )));
+        }
+        validate_git_branch_name(&repo.slug, trimmed_branch)?;
+        if !repo.local_path.trim().is_empty() {
+            validate_local_git_default_branch(
+                &repo.slug,
+                StdPath::new(&repo.local_path),
+                trimmed_branch,
+            )
+            .await?;
         }
     }
 
@@ -1186,7 +1239,7 @@ async fn post_create_project(
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned),
             local_path: repo.local_path,
-            default_branch: repo.default_branch,
+            default_branch: repo.default_branch.trim().to_string(),
             arch_role: if repo.arch_role.trim().is_empty() {
                 "workspace".into()
             } else {
@@ -3150,5 +3203,148 @@ fn slugify(input: &str) -> String {
         "item".to_string()
     } else {
         trimmed.chars().take(48).collect()
+    }
+}
+
+const LOCAL_GIT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn validate_git_branch_name(repo_slug: &str, branch: &str) -> ApiResult<()> {
+    if branch.is_empty()
+        || branch.starts_with('-')
+        || branch.contains("..")
+        || branch.contains('\0')
+        || branch != branch.trim()
+        || !branch
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/' | b'.'))
+    {
+        return Err(ApiError::BadRequest(format!(
+            "repository `{repo_slug}` default_branch `{branch}` is not a valid git ref"
+        )));
+    }
+    Ok(())
+}
+
+async fn run_local_git(repo_dir: &StdPath, args: &[&str]) -> Option<std::process::Output> {
+    let fut = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output();
+    tokio::time::timeout(LOCAL_GIT_PROBE_TIMEOUT, fut)
+        .await
+        .ok()?
+        .ok()
+}
+
+/// Returns true only when `repo_dir` itself is a Git repository root (normal checkout, worktree,
+/// or bare repo) — avoiding accidentally walking up into an unrelated ancestor `.git` directory.
+async fn is_local_git_repo_root(repo_dir: &StdPath) -> bool {
+    if !repo_dir.is_dir() {
+        return false;
+    }
+    if repo_dir.join(".git").exists() {
+        return run_local_git(repo_dir, &["rev-parse", "--git-dir"])
+            .await
+            .is_some_and(|o| o.status.success());
+    }
+    run_local_git(repo_dir, &["rev-parse", "--is-bare-repository"])
+        .await
+        .is_some_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
+}
+
+/// Detect the default branch of a local Git repository without misidentifying a feature branch:
+/// 1. `refs/remotes/origin/HEAD` (strip `origin/`)
+/// 2. Existing local `refs/heads/main` or `refs/heads/master`
+/// 3. Fallback to `git symbolic-ref --short HEAD`
+async fn detect_local_git_default_branch(repo_dir: &StdPath) -> Option<String> {
+    if !is_local_git_repo_root(repo_dir).await {
+        return None;
+    }
+    if let Some(out) = run_local_git(
+        repo_dir,
+        &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+    )
+    .await
+        && out.status.success()
+    {
+        let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let stripped = raw.strip_prefix("origin/").unwrap_or(&raw).trim();
+        if !stripped.is_empty() {
+            let local_ref = format!("refs/heads/{stripped}");
+            if run_local_git(repo_dir, &["show-ref", "--verify", "--quiet", &local_ref])
+                .await
+                .is_some_and(|o| o.status.success())
+            {
+                return Some(stripped.to_string());
+            }
+        }
+    }
+    for candidate in ["main", "master"] {
+        let ref_name = format!("refs/heads/{candidate}");
+        if let Some(out) =
+            run_local_git(repo_dir, &["show-ref", "--verify", "--quiet", &ref_name]).await
+            && out.status.success()
+        {
+            return Some(candidate.to_string());
+        }
+    }
+    let out = run_local_git(repo_dir, &["symbolic-ref", "--short", "HEAD"]).await?;
+    if !out.status.success() {
+        return None;
+    }
+    let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if branch.is_empty() {
+        None
+    } else {
+        Some(branch)
+    }
+}
+
+/// When `repo_dir` is an existing local Git repository root, verify that `default_branch`
+/// resolves to a real commit — rejecting unborn (zero-commit) repos and branch mismatches
+/// (e.g. `main` vs `master`) up front with an actionable 400 Bad Request.
+async fn validate_local_git_default_branch(
+    repo_slug: &str,
+    repo_dir: &StdPath,
+    default_branch: &str,
+) -> ApiResult<()> {
+    if !is_local_git_repo_root(repo_dir).await {
+        return Ok(());
+    }
+    let commit_spec = format!("{default_branch}^{{commit}}");
+    let base_ok = run_local_git(
+        repo_dir,
+        &["rev-parse", "--verify", "--quiet", &commit_spec],
+    )
+    .await
+    .is_some_and(|o| o.status.success());
+    if base_ok {
+        return Ok(());
+    }
+
+    let head_has_commit = run_local_git(
+        repo_dir,
+        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+    )
+    .await
+    .is_some_and(|o| o.status.success());
+    if !head_has_commit {
+        return Err(ApiError::BadRequest(format!(
+            "repository `{repo_slug}` at `{}` has no commits yet (unborn HEAD); create an initial commit on `{default_branch}` before registering it",
+            repo_dir.display()
+        )));
+    }
+
+    match detect_local_git_default_branch(repo_dir).await {
+        Some(detected) if detected != default_branch => Err(ApiError::BadRequest(format!(
+            "repository `{repo_slug}` at `{}` does not have branch or commit `{default_branch}` (detected default branch: `{detected}`)",
+            repo_dir.display()
+        ))),
+        _ => Err(ApiError::BadRequest(format!(
+            "repository `{repo_slug}` at `{}` does not have branch or commit `{default_branch}`",
+            repo_dir.display()
+        ))),
     }
 }

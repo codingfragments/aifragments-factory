@@ -1116,6 +1116,7 @@ pub fn build_project_add_request(args: &ProjectAddArgs) -> CliResult<CreateProje
                 ))
             })?
         };
+        verify_git_branch_has_commit(git_root, &repo_slug, &default_branch)?;
 
         let in_repo_memory_paths = if !args.in_repo_memory.is_empty() {
             args.in_repo_memory.clone()
@@ -1239,7 +1240,18 @@ fn detect_git_default_branch(repo_dir: &Path) -> Option<String> {
     {
         let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
         let stripped = raw.strip_prefix("origin/").unwrap_or(&raw).trim();
-        if !stripped.is_empty() {
+        if !stripped.is_empty()
+            && let Ok(local_ok) = Command::new("git")
+                .args([
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{stripped}"),
+                ])
+                .current_dir(repo_dir)
+                .output()
+            && local_ok.status.success()
+        {
             return Some(stripped.to_string());
         }
     }
@@ -1271,6 +1283,63 @@ fn detect_git_default_branch(repo_dir: &Path) -> Option<String> {
         None
     } else {
         Some(branch)
+    }
+}
+
+/// Verify that `default_branch` resolves to an existing commit in `repo_dir` so empty
+/// (`git init` with unborn HEAD) repos and mismatched `--default-branch` flags fail up front
+/// with an actionable hint instead of breaking later during `git worktree add`.
+fn verify_git_branch_has_commit(
+    repo_dir: &Path,
+    repo_slug: &str,
+    default_branch: &str,
+) -> CliResult<()> {
+    if default_branch.is_empty()
+        || default_branch.starts_with('-')
+        || default_branch.contains("..")
+        || default_branch.contains('\0')
+        || default_branch != default_branch.trim()
+        || !default_branch
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/' | b'.'))
+    {
+        return Err(CliError::Message(format!(
+            "repository `{repo_slug}` default branch `{default_branch}` is not a valid git ref"
+        )));
+    }
+    let commit_spec = format!("{default_branch}^{{commit}}");
+    if let Ok(out) = Command::new("git")
+        .args(["rev-parse", "--verify", "--quiet", &commit_spec])
+        .current_dir(repo_dir)
+        .output()
+        && out.status.success()
+    {
+        return Ok(());
+    }
+
+    let head_has_commit = Command::new("git")
+        .args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+        .current_dir(repo_dir)
+        .output()
+        .is_ok_and(|o| o.status.success());
+
+    if !head_has_commit {
+        return Err(CliError::Message(format!(
+            "repository `{repo_slug}` at `{}` has no commits yet (unborn branch `{default_branch}`); create an initial commit first (e.g. git -C '{}' commit --allow-empty -m \"chore: initial commit\")",
+            repo_dir.display(),
+            repo_dir.display()
+        )));
+    }
+
+    match detect_git_default_branch(repo_dir) {
+        Some(detected) if detected != default_branch => Err(CliError::Message(format!(
+            "repository `{repo_slug}` at `{}` does not have branch or commit `{default_branch}` (detected default branch: `{detected}`)",
+            repo_dir.display()
+        ))),
+        _ => Err(CliError::Message(format!(
+            "repository `{repo_slug}` at `{}` does not have branch or commit `{default_branch}`",
+            repo_dir.display()
+        ))),
     }
 }
 
@@ -4344,5 +4413,119 @@ mcp_allowlist:
         legacy_srv.abort();
         let _ = std::fs::remove_dir_all(&other_dir);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_add_rejects_unborn_repo_and_validates_master_branch() {
+        let tmp = std::env::temp_dir().join(format!(
+            "factory-cli-branch-val-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let unborn = tmp.join("unborn-todo");
+        let master_repo = tmp.join("dotfiles");
+        std::fs::create_dir_all(&unborn).unwrap();
+        std::fs::create_dir_all(&master_repo).unwrap();
+
+        // 1. Fresh `git init` with zero commits -> rejected up front with actionable hint.
+        assert!(
+            Command::new("git")
+                .args(["init", "-b", "main"])
+                .current_dir(&unborn)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let unborn_err = build_project_add_request(&ProjectAddArgs {
+            paths: vec![unborn.clone()],
+            name: None,
+            slug: None,
+            memory_root: None,
+            in_repo_memory: vec![],
+            arch_role: "service".into(),
+            default_branch: None,
+            trust_pi: false,
+            strict_arch: false,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            unborn_err.contains("has no commits yet"),
+            "expected unborn HEAD message, got: {unborn_err}"
+        );
+
+        // 2. Repo with only `master` -> auto-detects `master`, rejects explicit `--default-branch main`.
+        assert!(
+            Command::new("git")
+                .args(["init", "-b", "master"])
+                .current_dir(&master_repo)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        std::fs::write(master_repo.join("README.md"), "# dotfiles").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t", "add", "."])
+                .current_dir(&master_repo)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-m",
+                    "init",
+                ])
+                .current_dir(&master_repo)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        let ok_req = build_project_add_request(&ProjectAddArgs {
+            paths: vec![master_repo.clone()],
+            name: None,
+            slug: None,
+            memory_root: None,
+            in_repo_memory: vec![],
+            arch_role: "workspace".into(),
+            default_branch: None,
+            trust_pi: false,
+            strict_arch: false,
+        })
+        .unwrap();
+        assert_eq!(ok_req.repositories[0].default_branch, "master");
+
+        let mismatch_err = build_project_add_request(&ProjectAddArgs {
+            paths: vec![master_repo],
+            name: None,
+            slug: None,
+            memory_root: None,
+            in_repo_memory: vec![],
+            arch_role: "workspace".into(),
+            default_branch: Some("main".into()),
+            trust_pi: false,
+            strict_arch: false,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            mismatch_err.contains("does not have branch or commit `main`")
+                && mismatch_err.contains("master"),
+            "expected mismatch error mentioning master, got: {mismatch_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
