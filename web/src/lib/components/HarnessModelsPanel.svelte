@@ -1,5 +1,7 @@
 <script lang="ts">
 	import { factoryApi } from '$lib/api';
+	import ActiveHarnessTestsStrip from '$lib/components/ActiveHarnessTestsStrip.svelte';
+	import HarnessTestModal from '$lib/components/HarnessTestModal.svelte';
 	import ModelCatalogPickerDialog from '$lib/components/ModelCatalogPickerDialog.svelte';
 	import type {
 		HarnessCatalogRefreshSpec,
@@ -78,6 +80,17 @@
 	// ---- Shared Model Catalog Picker Popup ----
 	let pickerOpen = $state(false);
 	let pickerHarnessId = $state('pi-plain');
+
+	// ---- Interactive Harness Test Modal ----
+	let testModalOpen = $state(false);
+	let testModalHarnessId = $state<string | null>(null);
+	let testModalPersonaId = $state<string | null>(null);
+
+	function openHarnessTestModal(harnessId: string, personaId?: string) {
+		testModalHarnessId = harnessId;
+		testModalPersonaId = personaId ?? null;
+		testModalOpen = true;
+	}
 	let pickerTitle = $state('Pick Model from Harness Catalog');
 	let pickerSelectedQid = $state<string | null>(null);
 	let pickerReadOnly = $state(false);
@@ -600,6 +613,8 @@
 </script>
 
 <div class="space-y-5">
+	<ActiveHarnessTestsStrip />
+
 	<!-- 1. Compact Harness Type Defaults Strip (inherited by all profiles of that kind) -->
 	<section class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-3.5 space-y-2.5">
 		<div class="flex flex-wrap items-center justify-between gap-2">
@@ -727,6 +742,13 @@
 					</div>
 
 					<div class="flex flex-wrap items-center gap-1.5">
+						<button
+							type="button"
+							onclick={() => openHarnessTestModal(selectedProfile.id)}
+							class="rounded bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-2.5 py-1 text-[11px] font-semibold text-ctp-action-primary-text cursor-pointer"
+						>
+							Test in Rex…
+						</button>
 						<button
 							type="button"
 							onclick={() =>
@@ -929,14 +951,23 @@
 												{/if}
 											</td>
 											<td class="py-2.5 text-right">
-												<button
-													type="button"
-													disabled={profileMutationBusy}
-													onclick={() => openEditPersonaMappingModal(persona)}
-													class="rounded border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2.5 py-1 text-[11px] font-medium text-ctp-text cursor-pointer disabled:opacity-50"
-												>
-													Pick Models…
-												</button>
+												<div class="inline-flex items-center gap-1.5">
+													<button
+														type="button"
+														onclick={() => openHarnessTestModal(selectedProfile.id, persona.id)}
+														class="rounded border border-ctp-lavender/45 bg-ctp-lavender/12 hover:bg-ctp-lavender/22 px-2 py-1 text-[11px] font-medium text-ctp-lavender cursor-pointer"
+													>
+														Test
+													</button>
+													<button
+														type="button"
+														disabled={profileMutationBusy}
+														onclick={() => openEditPersonaMappingModal(persona)}
+														class="rounded border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2.5 py-1 text-[11px] font-medium text-ctp-text cursor-pointer disabled:opacity-50"
+													>
+														Pick Models…
+													</button>
+												</div>
 											</td>
 										</tr>
 									{/each}
@@ -1978,3 +2009,10 @@
 		</div>
 	</div>
 </dialog>
+
+<HarnessTestModal
+	open={testModalOpen}
+	initialHarnessId={testModalHarnessId}
+	initialPersonaId={testModalPersonaId}
+	onClose={() => (testModalOpen = false)}
+/>

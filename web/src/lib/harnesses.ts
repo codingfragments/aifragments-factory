@@ -5,7 +5,11 @@ import type {
 	HarnessModelInfo,
 	HarnessModelSource,
 	HarnessProfile,
+	HarnessTestStatus,
 	ModelSpec,
+	Node,
+	Project,
+	Repository,
 	ResolvedPersona
 } from './generated';
 
@@ -248,4 +252,67 @@ export function emptyHarnessProfileDraft(): HarnessProfile {
 		writable_dirs: [],
 		catalog_refresh: null
 	};
+}
+
+export function nodeProvidesHarness(node: Node | undefined, harnessId: string): boolean {
+	if (!node) return false;
+	const list = node.provided_harnesses ?? [];
+	return list.length === 0 || list.includes(harnessId);
+}
+
+export function harnessesForNode(node: Node | undefined, profiles: HarnessProfile[]): HarnessProfile[] {
+	if (!node) return profiles;
+	return profiles.filter((p) => nodeProvidesHarness(node, p.id));
+}
+
+export function nodesForHarness(harnessId: string, nodes: Node[]): Node[] {
+	return nodes.filter((n) => nodeProvidesHarness(n, harnessId));
+}
+
+export interface ProjectRepoCwdOption {
+	label: string;
+	path: string;
+	projectId: string;
+	repoSlug: string;
+}
+
+export function collectProjectRepoCwdOptions(
+	projects: Project[],
+	repositories: Repository[]
+): ProjectRepoCwdOption[] {
+	const projectNames = new Map(projects.map((p) => [p.id, p.name]));
+	const seenPaths = new Set<string>();
+	const options: ProjectRepoCwdOption[] = [];
+	for (const repo of repositories) {
+		const path = repo.local_path?.trim();
+		if (!path || seenPaths.has(path)) continue;
+		seenPaths.add(path);
+		const projectName = projectNames.get(repo.project_id) ?? repo.project_id;
+		options.push({
+			label: `${projectName} / ${repo.slug}`,
+			path,
+			projectId: repo.project_id,
+			repoSlug: repo.slug
+		});
+	}
+	return options;
+}
+
+export function harnessTestStatusBadge(
+	status: HarnessTestStatus,
+	exitCode: number | null
+): { label: string; tone: 'green' | 'amber' | 'red' | 'muted' } {
+	switch (status) {
+		case 'running':
+			return { label: 'running', tone: 'green' };
+		case 'exited':
+			return {
+				label: exitCode != null ? `exited (${exitCode})` : 'exited',
+				tone: exitCode === 0 ? 'muted' : 'red'
+			};
+		case 'missing':
+			return { label: 'missing', tone: 'amber' };
+		case 'stopped':
+			return { label: 'stopped', tone: 'muted' };
+	}
 }

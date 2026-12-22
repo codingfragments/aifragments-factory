@@ -105,6 +105,7 @@ Deep-link directly to any pillar via `/hub?tab=personas|harnesses|workflows|skil
      - **Persona Models:** Default Fallback Chain + per-Persona model mapping owned by this Harness, using a dedicated searchable/filterable **Model Catalog Picker Popup** (plus **Bulk Assign Personas…**).
      - **Capabilities (Type & Profile):** Inherited Type skills/extensions/MCPs with live **Enabled / Declined** toggles, plus Profile additions.
      - **Runtime & Env:** Binary, agent-dir mode, host symlinks, writable dirs, non-secret `stage_env`, refresh command, and advertising Nodes.
+   - **Interactive Harness Test (`Test in Rex…`):** Launch one isolated instance of the selected Harness Profile + Persona on a compatible Node directly inside a dedicated Rex session (`keep_open=true`), without creating a Requirement or Run on the Mission Board. Starts idle at the interactive prompt (with optional working directory override and optional initial prompt), uses `PiHarnessAdapter` for Pi profiles and `GenericPtyHarnessAdapter` PTY fallback for Codex / Claude Code / Custom PTY profiles, and surfaces **Open in Rex**, a copyable `rex focus` command, live status refresh, and **Stop & Clean Up** in the **Harness Test Sessions** strip.
    - CLI parity via `factory harness list | show | models | refresh [--dry-run] | copy-host-catalog | import <file.yaml> | export <id> | delete <id>`.
 
    <picture>
@@ -145,7 +146,7 @@ Deep-link directly to any pillar via `/hub?tab=personas|harnesses|workflows|skil
    </picture>
 
 5. **Nodes & Plugins (`/hub?tab=nodes`):**
-   - Compute worker node cards (`local` + M2 SSH hints) showing `id`, `transport_kind`, `mux_kind`, `work_root`, optional outbound `ssh_host`, and `✓ git` / `✓ mux/rex` / `✓ harness/pi` probes.
+   - Compute worker node cards (`local` + M2 SSH hints) showing `id`, `transport_kind`, `mux_kind`, `work_root`, optional outbound `ssh_host`, `✓ git` / `✓ mux/rex` / `✓ harness/pi` probes, **Configure Harnesses…**, and **Test Harness…** (spawns an isolated interactive Rex test session pre-scoped to that Node's advertised harnesses, managed via the **Harness Test Sessions** strip).
    - Built-in & JSON-RPC 2.0 stdio plugin registry with versions and capability chips.
 
    <picture>
