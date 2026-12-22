@@ -1049,6 +1049,37 @@ impl FactoryStore {
         Ok(())
     }
 
+    /// Extract every explicit non-empty outer and nested `stage.harness` override from `workflow_yaml`.
+    fn collect_workflow_yaml_harness_overrides(wf_yaml: &str) -> Vec<String> {
+        let Ok(spec) = serde_yaml::from_str::<WorkflowSpecV2>(wf_yaml) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for st in &spec.stages {
+            if let Some(h) = st
+                .harness
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && !out.iter().any(|x| x == h)
+            {
+                out.push(h.to_string());
+            }
+            for inner in &st.stages {
+                if let Some(h) = inner
+                    .harness
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && !out.iter().any(|x| x == h)
+                {
+                    out.push(h.to_string());
+                }
+            }
+        }
+        out
+    }
+
     /// Return all non-terminal Run IDs referencing `harness_id` via:
     /// 1. `runs.harness_id` (Run-level binding),
     /// 2. any `stage_attempts.harness_id` belonging to the Run, OR
@@ -1075,26 +1106,34 @@ impl FactoryStore {
             let run_harness: String = row.get(1)?;
             let wf_yaml: String = row.get(2)?;
             let has_attempt_ref: i64 = row.get(3)?;
-            let mut referenced = run_harness == harness_id || has_attempt_ref != 0;
-            if !referenced && let Ok(spec) = serde_yaml::from_str::<WorkflowSpecV2>(&wf_yaml) {
-                'stages: for st in &spec.stages {
-                    if st.harness.as_deref().map(str::trim) == Some(harness_id) {
-                        referenced = true;
-                        break;
-                    }
-                    for inner in &st.stages {
-                        if inner.harness.as_deref().map(str::trim) == Some(harness_id) {
-                            referenced = true;
-                            break 'stages;
-                        }
-                    }
-                }
-            }
+            let referenced = run_harness == harness_id
+                || has_attempt_ref != 0
+                || Self::collect_workflow_yaml_harness_overrides(&wf_yaml)
+                    .iter()
+                    .any(|h| h == harness_id);
             if referenced {
                 out.push(run_id);
             }
         }
         Ok(out)
+    }
+
+    /// Revalidate inside an active write transaction that `run.harness_id`, `attempt.harness_id`,
+    /// AND every explicit outer/nested `stage.harness` override in `run.workflow_yaml` still exist
+    /// and remain workflow-executable (`HarnessKind::Pi`).
+    pub(crate) fn verify_run_workflow_harnesses_exist(
+        &self,
+        run: &Run,
+        attempt: &StageAttempt,
+    ) -> StoreResult<()> {
+        self.verify_workflow_harness_exists(&run.harness_id)?;
+        if let Some(ref att_h) = attempt.harness_id {
+            self.verify_workflow_harness_exists(att_h)?;
+        }
+        for stage_h in Self::collect_workflow_yaml_harness_overrides(&run.workflow_yaml) {
+            self.verify_workflow_harness_exists(&stage_h)?;
+        }
+        Ok(())
     }
 
     /// Revalidate inside an active write transaction that `harness_id` still exists and is
@@ -3534,10 +3573,7 @@ impl FactoryStore {
             .transpose()?;
 
         self.with_write_tx(|tx| {
-            self.verify_workflow_harness_exists(&run.harness_id)?;
-            if let Some(ref att_h) = initial_attempt.harness_id {
-                self.verify_workflow_harness_exists(att_h)?;
-            }
+            self.verify_run_workflow_harnesses_exist(run, initial_attempt)?;
             tx.execute(
                 "INSERT INTO requirements (id, project_id, slug, title, description, target_repos_json, status, preferred_harness_id, created_at_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -4320,10 +4356,7 @@ impl FactoryStore {
                     wt.repo_id = resolved_repo_id.clone();
                 }
             }
-            self.verify_workflow_harness_exists(&run_owned.harness_id)?;
-            if let Some(ref att_h) = attempt.harness_id {
-                self.verify_workflow_harness_exists(att_h)?;
-            }
+            self.verify_run_workflow_harnesses_exist(&run_owned, attempt)?;
             self.upsert_requirement(&req_owned)?;
             self.upsert_run(&run_owned)?;
             self.upsert_stage_attempt(attempt)?;

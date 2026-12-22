@@ -741,6 +741,33 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
             err_manual,
             factory_store::StoreError::TransitionConflict(_)
         ));
+
+        // Even when run.harness_id & attempt.harness_id are `pi-plain`, a missing/downgraded
+        // future stage override in `run.workflow_yaml` MUST ALSO fail inside the write transaction!
+        let mut wf_ghost_stage =
+            factory_engine::parse_and_validate_workflow_v2(factory_engine::FEATURE_SDLC_V2_YAML)
+                .unwrap();
+        wf_ghost_stage.stages[1].harness = Some("deleted-future-stage-harness".into());
+        let mut run_future_ghost = run_ghost.clone();
+        run_future_ghost.harness_id = DEFAULT_HARNESS_ID.into();
+        run_future_ghost.workflow_yaml = serde_yaml::to_string(&wf_ghost_stage).unwrap();
+        let mut att_future_ghost = att_ghost.clone();
+        att_future_ghost.harness_id = Some(DEFAULT_HARNESS_ID.into());
+        let err_future = store
+            .persist_requirement_start_v2_atomic(
+                &req_ghost,
+                &run_future_ghost,
+                None,
+                &att_future_ghost,
+                None,
+                None,
+                1,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err_future,
+            factory_store::StoreError::TransitionConflict(_)
+        ));
     }
 
     // 11. Run-to-node pinning: an engine on `node-b` refuses to launch a Queued attempt whose Run is pinned to `local`!
@@ -820,8 +847,8 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
                     run_id: started1.run_id.clone(),
                     change_id: None,
                     scope_kind: TaskMemoryScopeKind::Initiative,
-                    mem_key: "control/pending_action/abort".into(),
-                    content: r#"{"action":"abort"}"#.into(),
+                    mem_key: "control/pending_action/cancel".into(),
+                    content: r#"{"kind":"cancel_run"}"#.into(),
                     content_sha256: "0".repeat(64),
                     revision: 1,
                     updated_at_ms: 1500,
@@ -843,8 +870,8 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
             assert!(
                 remaining
                     .iter()
-                    .any(|e| e.mem_key == "control/pending_action/abort"),
-                "mismatched node-b must NOT consume or mutate local-pinned run's pending action"
+                    .any(|e| e.mem_key == "control/pending_action/cancel"),
+                "mismatched node-b must NOT consume or mutate local-pinned run's pending cancel_run action"
             );
             let run_still_active = store
                 .list_runs()
