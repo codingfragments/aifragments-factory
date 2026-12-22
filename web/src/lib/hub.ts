@@ -343,7 +343,6 @@ export interface PersonaFormDraft {
 	mcpServers: McpServerDraft[];
 	default_harness_id?: string;
 	harness_priority?: string[];
-	harness_model_overrides?: { [key in string]?: ModelSpec[] };
 }
 
 const VALID_THINKING: readonly ThinkingLevel[] = [
@@ -467,8 +466,7 @@ export function personaToFormDraft(persona: ResolvedPersona): PersonaFormDraft {
 			envPassthroughText: s.env_passthrough.join(', ')
 		})),
 		default_harness_id: persona.default_harness_id || 'pi-plain',
-		harness_priority: [...(persona.harness_priority ?? [])],
-		harness_model_overrides: deepClonePlain(persona.harness_model_overrides ?? {})
+		harness_priority: [...(persona.harness_priority ?? [])]
 	};
 }
 
@@ -478,15 +476,14 @@ export function emptyPersonaFormDraft(): PersonaFormDraft {
 		name: '',
 		role: '',
 		system_instructions: '',
-		modelsText: 'anthropic/claude-sonnet-4-6:high\nopenai/gpt-6.3-astra:high',
+		modelsText: '',
 		max_transient_errors_before_failover: '2',
 		stage_budget_cap_usd: '2.50',
 		skillsText: '',
 		extensionsText: 'factory-bridge.ts',
 		mcpServers: [],
 		default_harness_id: 'pi-plain',
-		harness_priority: [],
-		harness_model_overrides: {}
+		harness_priority: []
 	};
 }
 
@@ -521,12 +518,6 @@ export function parsePersonaFormDraft(
 		.split('\n')
 		.map((l) => l.trim())
 		.filter(Boolean);
-	if (modelLines.length === 0) {
-		return {
-			ok: false,
-			error: 'Provide at least one model in `provider/model-id:thinking` format.'
-		};
-	}
 
 	const models: ModelSpec[] = [];
 	for (const line of modelLines) {
@@ -736,8 +727,7 @@ export function parsePersonaFormDraft(
 			extensions: extensions.values,
 			mcp_allowlist: { servers },
 			default_harness_id: defaultHarnessId,
-			harness_priority: harnessPriority,
-			harness_model_overrides: deepClonePlain(draft.harness_model_overrides ?? {})
+			harness_priority: harnessPriority
 		}
 	};
 }

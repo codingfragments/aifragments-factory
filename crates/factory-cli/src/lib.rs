@@ -1223,6 +1223,7 @@ pub fn build_project_add_request(args: &ProjectAddArgs) -> CliResult<CreateProje
         memory_root,
         trust_project_pi: args.trust_pi,
         strict_arch_blocking: args.strict_arch,
+        default_harness_id: None,
         repositories: repos,
     })
 }

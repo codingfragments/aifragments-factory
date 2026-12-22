@@ -2,7 +2,9 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::gates::GateType;
-use crate::harness::{HarnessCatalogSnapshot, HarnessEvent, HarnessProfile, MuxHandle};
+use crate::harness::{
+    HarnessCatalogSnapshot, HarnessEvent, HarnessProfile, HarnessTypeConfig, MuxHandle,
+};
 use crate::memory::{
     FeedbackItem, FeedbackKind, FeedbackStatus, MemoryAwarenessEvent, MemoryDoc,
     MemoryProposalStatus,
@@ -197,6 +199,8 @@ pub struct CreateProjectRequest {
     pub trust_project_pi: bool,
     #[serde(default)]
     pub strict_arch_blocking: bool,
+    #[serde(default)]
+    pub default_harness_id: Option<String>,
     pub repositories: Vec<CreateRepositoryInput>,
 }
 
@@ -638,4 +642,24 @@ pub struct UpdateNodeHarnessesRequest {
 pub struct UpdateNodeHarnessesResponse {
     pub ok: bool,
     pub node: Node,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HarnessTypeActionResponse {
+    pub ok: bool,
+    pub harness_type: HarnessTypeConfig,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UpdateProjectHarnessRequest {
+    pub default_harness_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UpdateProjectHarnessResponse {
+    pub ok: bool,
+    pub project: Project,
 }

@@ -3,7 +3,7 @@
 	import { page } from '$app/state';
 	import HarnessModelsPanel from '$lib/components/HarnessModelsPanel.svelte';
 	import WorkflowStepsDag from '$lib/components/WorkflowStepsDag.svelte';
-	import { effectivePersonaModels } from '$lib/harnesses';
+	import { resolveModelsForPersonaOnHarness } from '$lib/harnesses';
 	import type {
 		MemoryAwarenessEvent,
 		MemoryDoc,
@@ -42,10 +42,10 @@
 	} from '$lib/hub';
 	import { missionStore } from '$lib/store.svelte';
 
-	type HubTab = 'personas' | 'models' | 'workflows' | 'skills' | 'memory' | 'nodes' | 'telemetry';
+	type HubTab = 'personas' | 'harnesses' | 'workflows' | 'skills' | 'memory' | 'nodes' | 'telemetry';
 	const VALID_TABS: readonly HubTab[] = [
 		'personas',
-		'models',
+		'harnesses',
 		'workflows',
 		'skills',
 		'memory',
@@ -55,6 +55,7 @@
 
 	function initialTabFromUrl(): HubTab {
 		const raw = page.url.searchParams.get('tab');
+		if (raw === 'models') return 'harnesses';
 		if (raw && (VALID_TABS as readonly string[]).includes(raw)) {
 			return raw as HubTab;
 		}
@@ -94,17 +95,6 @@
 			savingNodeHarnesses = false;
 		}
 	}
-
-	// Ensure catalog for personaDraft.default_harness_id is loaded when the Persona dialog is open
-	const personaDraftCatalogModels = $derived(
-		missionStore.harnessCatalogs[personaDraft.default_harness_id || 'pi-plain']?.models ?? []
-	);
-	$effect(() => {
-		const hid = personaDraft.default_harness_id || 'pi-plain';
-		if (personaModalMode !== null && !missionStore.harnessCatalogs[hid]) {
-			void missionStore.loadHarnessModels(hid);
-		}
-	});
 
 	// ---- Memory & Awareness state (query-bound + content-revision-checked) ----
 	let memoryQuery = $state('');
@@ -538,8 +528,8 @@
 		{#each [
 			{ id: 'personas', label: `Personas (${missionStore.snapshot.personas.length})`, badge: 0 },
 			{
-				id: 'models',
-				label: `Harnesses & Models (${(missionStore.snapshot.harness_profiles ?? []).length})`,
+				id: 'harnesses',
+				label: `Harnesses (${(missionStore.snapshot.harness_profiles ?? []).length})`,
 				badge: 0
 			},
 			{ id: 'workflows', label: `Workflows (${effectiveWorkflows.length})`, badge: 0 },
@@ -590,8 +580,10 @@
 				{@const builtin = isBuiltinPersonaId(p.id)}
 				{@const deleting = deletingPersonaIds.has(p.id)}
 				{@const targetHid = p.default_harness_id || 'pi-plain'}
-				{@const effModels = effectivePersonaModels(p, targetHid)}
-				{@const hasHarnessOverride = Boolean(p.harness_model_overrides?.[targetHid]?.length)}
+				{@const targetProfile = (missionStore.snapshot.harness_profiles ?? []).find(
+					(h) => h.id === targetHid
+				)}
+				{@const resolvedModels = resolveModelsForPersonaOnHarness(targetProfile, p)}
 				<div class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-4 space-y-3 text-xs flex flex-col justify-between">
 					<div class="space-y-2.5">
 						<div class="flex items-start justify-between gap-2">
@@ -635,15 +627,25 @@
 						<p class="text-ctp-subtext1">{p.role}</p>
 
 						<div class="space-y-1">
-							<div class="text-[11px] text-ctp-subtext0">
-								Effective Model Chain for <span class="font-mono text-ctp-lavender">{targetHid}</span>
-								{#if hasHarnessOverride}
-									<span class="ml-1 rounded bg-ctp-mauve/15 px-1 py-0.2 text-[9px] text-ctp-mauve">override</span>
-								{/if}
-								(threshold: {p.max_transient_errors_before_failover} transient errors):
+							<div class="flex items-center justify-between gap-2 text-[11px] text-ctp-subtext0">
+								<span>
+									Models on <span class="font-mono text-ctp-lavender">{targetHid}</span>
+									{#if p.harness_priority.length > 0}
+										<span class="font-mono text-[10px] text-ctp-overlay1">
+											(fallback: {p.harness_priority.join(' -> ')})
+										</span>
+									{/if}
+								</span>
+								<button
+									type="button"
+									onclick={() => (activeTab = 'harnesses')}
+									class="text-[10px] text-ctp-lavender hover:underline cursor-pointer"
+								>
+									Configure in Harnesses -&gt;
+								</button>
 							</div>
 							<div class="flex flex-wrap gap-1.5">
-								{#each effModels as m, i}
+								{#each resolvedModels.models as m, i}
 									<span
 										class="rounded border px-2 py-0.5 font-mono text-[11px] {i === 0
 											? 'border-ctp-lavender/50 bg-ctp-lavender/15 text-ctp-lavender'
@@ -651,6 +653,8 @@
 									>
 										{i === 0 ? 'primary' : `fallback #${i}`}: {m.provider}/{m.id}:{m.thinking}
 									</span>
+								{:else}
+									<span class="text-[11px] italic text-ctp-overlay1">Configured per harness</span>
 								{/each}
 							</div>
 						</div>
@@ -693,8 +697,8 @@
 		</div>
 
 	<!-- PILLAR 2: WORKFLOW v2 PLAYBOOK CATALOG -->
-	<!-- PILLAR 2: HARNESSES & MODELS -->
-	{:else if activeTab === 'models'}
+	<!-- PILLAR 2: HARNESSES (PROFILES, TYPE DEFAULTS & PERSONA MODEL MAPPINGS) -->
+	{:else if activeTab === 'harnesses'}
 		<HarnessModelsPanel />
 
 	<!-- PILLAR 3: WORKFLOW V2 CATALOG -->
@@ -1832,6 +1836,11 @@
 					<select
 						disabled={personaSaving}
 						bind:value={personaDraft.default_harness_id}
+						onchange={() => {
+							personaDraft.harness_priority = (personaDraft.harness_priority ?? []).filter(
+								(h) => h !== personaDraft.default_harness_id
+							);
+						}}
 						class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-ctp-text"
 					>
 						{#each missionStore.snapshot.harness_profiles ?? [] as hp (hp.id)}
@@ -1841,68 +1850,39 @@
 						{/each}
 					</select>
 				</label>
-				<label class="space-y-1 block">
-					<span class="text-[11px] text-ctp-subtext0">Quick-Add Model from Harness Catalog</span>
-					<select
-						disabled={personaSaving || personaDraftCatalogModels.length === 0}
-						class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-ctp-text"
-						onchange={(ev) => {
-							const sel = ev.currentTarget as HTMLSelectElement;
-							const qid = sel.value;
-							sel.value = '';
-							if (!qid) return;
-							const existing = personaDraft.modelsText.trim();
-							personaDraft.modelsText = existing ? `${existing}\n${qid}:high` : `${qid}:high`;
-						}}
-					>
-						<option value="">
-							{personaDraftCatalogModels.length > 0
-								? `Append from ${personaDraft.default_harness_id || 'pi-plain'} (${personaDraftCatalogModels.length} models)…`
-								: 'No discovered catalog models yet'}
-						</option>
-						{#each personaDraftCatalogModels as m (m.qualified_id)}
-							<option value={m.qualified_id}>
-								{m.qualified_id} [{m.source === 'custom' ? 'GW' : 'direct'}]
-							</option>
+				<div class="space-y-1">
+					<span class="text-[11px] text-ctp-subtext0">Fallback Harness Priority</span>
+					<div class="flex flex-wrap gap-1.5 pt-1">
+						{#each (missionStore.snapshot.harness_profiles ?? []).filter(
+							(hp) => hp.id !== (personaDraft.default_harness_id || 'pi-plain')
+						) as hp (hp.id)}
+							{@const selected = (personaDraft.harness_priority ?? []).includes(hp.id)}
+							<button
+								type="button"
+								disabled={personaSaving}
+								onclick={() => {
+									const cur = personaDraft.harness_priority ?? [];
+									personaDraft.harness_priority = selected
+										? cur.filter((x) => x !== hp.id)
+										: [...cur, hp.id];
+								}}
+								class="rounded border px-2 py-1 font-mono text-[11px] cursor-pointer {selected
+									? 'border-ctp-lavender bg-ctp-lavender/20 text-ctp-lavender'
+									: 'border-ctp-surface1 bg-ctp-base text-ctp-subtext0'}"
+							>
+								{selected ? '✓ ' : '+ '}{hp.id}
+							</button>
+						{:else}
+							<span class="text-[11px] text-ctp-overlay1">No other harnesses defined yet</span>
 						{/each}
-					</select>
-				</label>
+					</div>
+				</div>
 			</div>
 
-			{#if personaDraft.harness_model_overrides?.[personaDraft.default_harness_id || 'pi-plain']?.length}
-				{@const ovHid = personaDraft.default_harness_id || 'pi-plain'}
-				<div class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-ctp-yellow/50 bg-ctp-yellow/10 px-3 py-2 text-[11px] text-ctp-yellow">
-					<span>
-						Active per-harness model override for <code class="font-mono">{ovHid}</code> takes
-						precedence over the base chain below. Edit it in <strong>Harnesses &amp; Models</strong>
-						or clear it to use the base chain.
-					</span>
-					<button
-						type="button"
-						onclick={() => {
-							const copy = { ...(personaDraft.harness_model_overrides ?? {}) };
-							delete copy[ovHid];
-							personaDraft.harness_model_overrides = copy;
-						}}
-						class="shrink-0 rounded border border-ctp-yellow/50 bg-ctp-base px-2 py-0.5 text-[10px] text-ctp-text cursor-pointer"
-					>
-						Clear override
-					</button>
-				</div>
-			{/if}
-
-			<label class="space-y-1 block">
-				<span class="text-[11px] text-ctp-subtext0">
-					Ordered Model Failover Chain (one per line: <span class="font-mono">provider/model-id:thinking</span>)
-				</span>
-				<textarea
-					rows="3"
-					required
-					disabled={personaSaving}
-					bind:value={personaDraft.modelsText}
-					class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-ctp-text"
-				></textarea>
-			</label>
+			<div class="rounded-md border border-ctp-surface0 bg-ctp-base px-3 py-2 text-[11px] text-ctp-subtext0">
+				Concrete models are owned and configured per Harness Profile under
+				<strong>Harnesses -&gt; Persona Models</strong> (with the searchable Model Catalog Picker).
+			</div>
 
 			<div class="grid sm:grid-cols-2 gap-3">
 				<label class="space-y-1 block">

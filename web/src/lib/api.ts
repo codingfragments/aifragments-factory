@@ -19,8 +19,11 @@ import type {
 	HandbackRequest,
 	HarnessCatalogSnapshot,
 	HarnessEvent,
+	HarnessKind,
 	HarnessProfile,
 	HarnessProfileActionResponse,
+	HarnessTypeActionResponse,
+	HarnessTypeConfig,
 	HealthResponse,
 	ImportHarnessProfileRequest,
 	ImportRequirementsRequest,
@@ -54,6 +57,8 @@ import type {
 	UpdateFeedbackStatusResponse,
 	UpdateNodeHarnessesRequest,
 	UpdateNodeHarnessesResponse,
+	UpdateProjectHarnessRequest,
+	UpdateProjectHarnessResponse,
 	WorkflowCatalogResponse
 } from './generated';
 
@@ -688,6 +693,46 @@ export const factoryApi = {
 		const body: UpdateNodeHarnessesRequest = { provided_harnesses: providedHarnesses };
 		return fetchJson<UpdateNodeHarnessesResponse>(
 			`${base}/api/nodes/${encodeURIComponent(nodeId)}/harnesses`,
+			{
+				method: 'PUT',
+				body: JSON.stringify(body),
+				signal
+			}
+		);
+	},
+
+	async listHarnessTypes(
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<HarnessTypeConfig[]> {
+		return fetchJson<HarnessTypeConfig[]>(`${base}/api/harness-types`, { signal });
+	},
+
+	async updateHarnessType(
+		kind: HarnessKind,
+		config: HarnessTypeConfig,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<HarnessTypeActionResponse> {
+		return fetchJson<HarnessTypeActionResponse>(
+			`${base}/api/harness-types/${encodeURIComponent(kind)}`,
+			{
+				method: 'PUT',
+				body: JSON.stringify(config),
+				signal
+			}
+		);
+	},
+
+	async updateProjectHarness(
+		projectId: string,
+		defaultHarnessId: string | null,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<UpdateProjectHarnessResponse> {
+		const body: UpdateProjectHarnessRequest = { default_harness_id: defaultHarnessId };
+		return fetchJson<UpdateProjectHarnessResponse>(
+			`${base}/api/projects/${encodeURIComponent(projectId)}/harness`,
 			{
 				method: 'PUT',
 				body: JSON.stringify(body),

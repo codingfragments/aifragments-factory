@@ -1265,6 +1265,11 @@ impl AppState {
             store.upsert_harness_profile(&builtin_pi_plain_profile())?;
         }
         if let Some(cfg_dir) = self.live_data_root() {
+            let type_cfgs = crate::config_dir::load_config_harness_types(&cfg_dir)
+                .map_err(ApiError::Internal)?;
+            for tc in type_cfgs {
+                store.upsert_harness_type(&tc)?;
+            }
             let profiles =
                 crate::config_dir::load_config_harnesses(&cfg_dir).map_err(ApiError::Internal)?;
             for profile in profiles {
@@ -1322,6 +1327,7 @@ impl AppState {
     /// catalog into memory. Fails loudly if any workflow file in the directory is invalid.
     pub fn configure_local_config_dir(&self, dir: PathBuf) -> Result<(), String> {
         let workflows = crate::config_dir::load_config_workflows(&dir)?;
+        let harness_types = crate::config_dir::load_config_harness_types(&dir)?;
         let harnesses = crate::config_dir::load_config_harnesses(&dir)?;
         self.set_live_data_root(dir.clone());
         *self
@@ -1337,6 +1343,11 @@ impl AppState {
                 .store
                 .lock()
                 .map_err(|_| "store mutex poisoned".to_string())?;
+            for tc in harness_types {
+                store.upsert_harness_type(&tc).map_err(|e| {
+                    format!("failed to sync harness-type `{}`: {e}", tc.kind.slug())
+                })?;
+            }
             store
                 .insert_harness_profile_if_absent(&builtin_pi_plain_profile())
                 .map_err(|e| format!("failed to seed built-in harness profile: {e}"))?;
@@ -1583,7 +1594,6 @@ pub(crate) fn default_live_personas() -> Vec<ResolvedPersona> {
             mcp_allowlist: McpAllowlist::default(),
             default_harness_id: DEFAULT_HARNESS_ID.into(),
             harness_priority: vec![],
-            harness_model_overrides: Default::default(),
         }
     };
     vec![

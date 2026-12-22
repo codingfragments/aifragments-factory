@@ -6,7 +6,8 @@ use ts_rs::TS;
 use crate::gates::GateType;
 use crate::ids::{MAX_SAFE_JS_INT, MuxKind, NodeId};
 use crate::persona::{
-    McpAllowlist, ResolvedPersona, validate_and_normalize_mcp_allowlist, validate_safe_domain_id,
+    McpAllowlist, ModelSpec, ResolvedPersona, ThinkingLevel, validate_and_normalize_mcp_allowlist,
+    validate_and_normalize_model_chain, validate_safe_domain_id,
 };
 use crate::workflow::StageVerdict;
 use crate::workspace::RequirementWorkspace;
@@ -16,7 +17,9 @@ pub const DEFAULT_HARNESS_ID: &str = "pi-plain";
 
 /// Supported coding-agent harness adapter families.
 /// `Pi` is live Tier-1 today; `Codex`, `ClaudeCode`, and `CustomPty` model multi-harness M3 slots.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS,
+)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum HarnessKind {
@@ -25,6 +28,92 @@ pub enum HarnessKind {
     Codex,
     ClaudeCode,
     CustomPty,
+}
+
+impl HarnessKind {
+    pub const ALL: [Self; 4] = [Self::Pi, Self::Codex, Self::ClaudeCode, Self::CustomPty];
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Pi => "pi",
+            Self::Codex => "codex",
+            Self::ClaudeCode => "claude_code",
+            Self::CustomPty => "custom_pty",
+        }
+    }
+
+    pub fn parse_slug(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pi" => Some(Self::Pi),
+            "codex" => Some(Self::Codex),
+            "claude_code" | "claude-code" => Some(Self::ClaudeCode),
+            "custom_pty" | "custom-pty" => Some(Self::CustomPty),
+            _ => None,
+        }
+    }
+}
+
+/// Shared capability defaults for a Harness Type (`pi`, `codex`, `claude_code`, `custom_pty`).
+///
+/// Every `HarnessProfile` of this `kind` automatically inherits these `skills`, `extensions`, and
+/// `mcp_allowlist` servers unless it explicitly declines specific items in its `declined_*` lists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HarnessTypeConfig {
+    pub kind: HarnessKind,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    #[serde(default)]
+    pub mcp_allowlist: McpAllowlist,
+}
+
+impl HarnessTypeConfig {
+    pub fn empty(kind: HarnessKind) -> Self {
+        Self {
+            kind,
+            skills: Vec::new(),
+            extensions: Vec::new(),
+            mcp_allowlist: McpAllowlist::default(),
+        }
+    }
+}
+
+pub fn default_harness_type_configs() -> Vec<HarnessTypeConfig> {
+    HarnessKind::ALL
+        .into_iter()
+        .map(HarnessTypeConfig::empty)
+        .collect()
+}
+
+pub fn validate_and_normalize_harness_type_config(
+    mut cfg: HarnessTypeConfig,
+) -> Result<HarnessTypeConfig, String> {
+    for (field, list) in [
+        ("harness_type.skills", &mut cfg.skills),
+        ("harness_type.extensions", &mut cfg.extensions),
+    ] {
+        let mut deduped = Vec::with_capacity(list.len());
+        for raw in list.iter() {
+            let s = raw.trim();
+            if s.is_empty()
+                || s.len() > 400
+                || s.chars().any(|c| c.is_control())
+                || s.split(['/', '\\']).any(|seg| seg == "..")
+            {
+                return Err(format!(
+                    "{field} entry `{s}` must be a valid non-empty path without `..`"
+                ));
+            }
+            if !deduped.iter().any(|e| e == s) {
+                deduped.push(s.to_string());
+            }
+        }
+        *list = deduped;
+    }
+    validate_and_normalize_mcp_allowlist(&mut cfg.mcp_allowlist, "harness_type.mcp_allowlist")?;
+    Ok(cfg)
 }
 
 /// How a `Pi` harness profile constructs its isolated stage `pi-agent/` directory.
@@ -96,6 +185,15 @@ pub struct HarnessProfile {
     /// Extra skill directories/files (`--skill <path>`) loaded in addition to persona skills.
     #[serde(default)]
     pub extra_skills: Vec<String>,
+    /// Inherited `HarnessTypeConfig.skills` entries explicitly declined by this profile.
+    #[serde(default)]
+    pub declined_skills: Vec<String>,
+    /// Inherited `HarnessTypeConfig.extensions` entries explicitly declined by this profile.
+    #[serde(default)]
+    pub declined_extensions: Vec<String>,
+    /// Inherited `HarnessTypeConfig.mcp_allowlist` server names explicitly declined by this profile.
+    #[serde(default)]
+    pub declined_mcp_servers: Vec<String>,
     /// Strictly non-secret environment variables injected into launched stage processes
     /// (e.g. non-secret feature/endpoint tuning). Secret-looking keys/values are rejected.
     #[serde(default)]
@@ -109,6 +207,12 @@ pub struct HarnessProfile {
     /// Optional curated model allowlist (`provider/id`) written into stage `settings.json#enabledModels`.
     #[serde(default)]
     pub enabled_models: Vec<String>,
+    /// Default ordered model fallback chain for any Persona without an explicit entry in `persona_models`.
+    #[serde(default)]
+    pub default_models: Vec<ModelSpec>,
+    /// Canonical per-Persona ordered model chains owned by this Harness Profile (`persona_id -> ModelSpec[]`).
+    #[serde(default)]
+    pub persona_models: BTreeMap<String, Vec<ModelSpec>>,
     /// Relative subdirectories created under `<config_dir>/harnesses/<id>/` before launch
     /// (e.g. `["research-web/web-usage"]` for writable extension ledgers).
     #[serde(default)]
@@ -118,8 +222,139 @@ pub struct HarnessProfile {
     pub catalog_refresh: Option<HarnessCatalogRefreshSpec>,
 }
 
+/// Effective resolved capabilities for a stage launch (HarnessType defaults minus Profile declines
+/// plus Profile additions and Persona additions).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EffectiveHarnessCapabilities {
+    pub extra_extensions: Vec<String>,
+    pub extra_skills: Vec<String>,
+    pub mcp_allowlist: McpAllowlist,
+}
+
+/// Pure capability resolver combining `HarnessTypeConfig`, `HarnessProfile` (declines + additions),
+/// and `ResolvedPersona` MCP additions.
+pub fn resolve_effective_harness_capabilities(
+    type_cfg: Option<&HarnessTypeConfig>,
+    profile: &HarnessProfile,
+    persona: &ResolvedPersona,
+) -> EffectiveHarnessCapabilities {
+    let mut extra_extensions = Vec::new();
+    let mut extra_skills = Vec::new();
+    let mut type_mcp_filtered = McpAllowlist::default();
+
+    if let Some(tc) = type_cfg {
+        for ext in &tc.extensions {
+            if !profile.declined_extensions.iter().any(|d| d == ext)
+                && !extra_extensions.iter().any(|e| e == ext)
+            {
+                extra_extensions.push(ext.clone());
+            }
+        }
+        for skill in &tc.skills {
+            if !profile.declined_skills.iter().any(|d| d == skill)
+                && !extra_skills.iter().any(|s| s == skill)
+            {
+                extra_skills.push(skill.clone());
+            }
+        }
+        for srv in &tc.mcp_allowlist.servers {
+            if !profile.declined_mcp_servers.iter().any(|d| d == &srv.name) {
+                type_mcp_filtered.servers.push(srv.clone());
+            }
+        }
+    }
+
+    for ext in &profile.extra_extensions {
+        if !extra_extensions.iter().any(|e| e == ext) {
+            extra_extensions.push(ext.clone());
+        }
+    }
+    for skill in &profile.extra_skills {
+        if !extra_skills.iter().any(|s| s == skill) {
+            extra_skills.push(skill.clone());
+        }
+    }
+
+    let mcp_allowlist = crate::persona::resolve_mcp_allowlist(
+        &type_mcp_filtered,
+        &profile.mcp_allowlist,
+        &persona.mcp_allowlist,
+    );
+
+    EffectiveHarnessCapabilities {
+        extra_extensions,
+        extra_skills,
+        mcp_allowlist,
+    }
+}
+
+impl HarnessProfile {
+    /// Resolve the effective ordered model chain for `persona` when executing on this Harness:
+    /// 1. Explicit `self.persona_models[persona.id]` (when non-empty)
+    /// 2. Harness `self.default_models` (when non-empty)
+    /// 3. Backward-compatible fallback to `persona.models`
+    pub fn effective_models_for_persona<'a>(
+        &'a self,
+        persona: &'a ResolvedPersona,
+    ) -> &'a [ModelSpec] {
+        if let Some(chain) = self.persona_models.get(&persona.id)
+            && !chain.is_empty()
+        {
+            return chain.as_slice();
+        }
+        if !self.default_models.is_empty() {
+            return self.default_models.as_slice();
+        }
+        persona.models.as_slice()
+    }
+}
+
 /// Built-in `pi-plain` profile matching Factory's default isolated Pi setup 1:1.
 pub fn builtin_pi_plain_profile() -> HarnessProfile {
+    let sonnet = |thinking: ThinkingLevel| ModelSpec {
+        provider: "anthropic".to_string(),
+        id: "claude-sonnet-4-6".to_string(),
+        thinking,
+    };
+    let astra = |thinking: ThinkingLevel| ModelSpec {
+        provider: "openai".to_string(),
+        id: "gpt-6.3-astra".to_string(),
+        thinking,
+    };
+    let persona_models = BTreeMap::from([
+        (
+            "staff-explorer".to_string(),
+            vec![sonnet(ThinkingLevel::Medium), astra(ThinkingLevel::Medium)],
+        ),
+        (
+            "staff-architect".to_string(),
+            vec![sonnet(ThinkingLevel::High), astra(ThinkingLevel::High)],
+        ),
+        (
+            "careful-implementer".to_string(),
+            vec![sonnet(ThinkingLevel::High), astra(ThinkingLevel::Medium)],
+        ),
+        (
+            "adversarial-reviewer".to_string(),
+            vec![astra(ThinkingLevel::High), astra(ThinkingLevel::Medium)],
+        ),
+        (
+            "test-verifier".to_string(),
+            vec![sonnet(ThinkingLevel::Medium), astra(ThinkingLevel::Medium)],
+        ),
+        (
+            "merge-verifier".to_string(),
+            vec![astra(ThinkingLevel::High), astra(ThinkingLevel::Medium)],
+        ),
+        (
+            "release-operator".to_string(),
+            vec![sonnet(ThinkingLevel::Medium), astra(ThinkingLevel::Medium)],
+        ),
+        (
+            "docs-curator".to_string(),
+            vec![sonnet(ThinkingLevel::Medium), astra(ThinkingLevel::Medium)],
+        ),
+    ]);
     HarnessProfile {
         id: DEFAULT_HARNESS_ID.to_string(),
         name: "Pi (Plain Isolated)".to_string(),
@@ -132,10 +367,15 @@ pub fn builtin_pi_plain_profile() -> HarnessProfile {
         host_symlinks: vec!["auth.json".to_string(), "models.json".to_string()],
         extra_extensions: Vec::new(),
         extra_skills: Vec::new(),
+        declined_skills: Vec::new(),
+        declined_extensions: Vec::new(),
+        declined_mcp_servers: Vec::new(),
         stage_env: BTreeMap::new(),
         env_passthrough: Vec::new(),
         mcp_allowlist: McpAllowlist::default(),
         enabled_models: Vec::new(),
+        default_models: vec![sonnet(ThinkingLevel::Medium), astra(ThinkingLevel::Medium)],
+        persona_models,
         writable_dirs: Vec::new(),
         catalog_refresh: None,
     }
@@ -335,6 +575,15 @@ pub fn validate_and_normalize_harness_profile(
     for (field, list) in [
         ("harness.extra_extensions", &mut profile.extra_extensions),
         ("harness.extra_skills", &mut profile.extra_skills),
+        (
+            "harness.declined_extensions",
+            &mut profile.declined_extensions,
+        ),
+        ("harness.declined_skills", &mut profile.declined_skills),
+        (
+            "harness.declined_mcp_servers",
+            &mut profile.declined_mcp_servers,
+        ),
     ] {
         let mut deduped = Vec::with_capacity(list.len());
         for raw in list.iter() {
@@ -354,6 +603,23 @@ pub fn validate_and_normalize_harness_profile(
         }
         *list = deduped;
     }
+
+    if !profile.default_models.is_empty() {
+        validate_and_normalize_model_chain(&mut profile.default_models, "harness.default_models")?;
+    }
+    let mut normalized_pm = BTreeMap::new();
+    for (raw_pid, mut chain) in profile.persona_models {
+        let pid = raw_pid.trim().to_string();
+        validate_safe_domain_id(&pid, "harness.persona_models key")?;
+        if chain.is_empty() {
+            return Err(format!(
+                "harness.persona_models[{pid}] must include at least one model"
+            ));
+        }
+        validate_and_normalize_model_chain(&mut chain, &format!("harness.persona_models[{pid}]"))?;
+        normalized_pm.insert(pid, chain);
+    }
+    profile.persona_models = normalized_pm;
 
     let mut norm_env = BTreeMap::new();
     for (raw_k, raw_v) in profile.stage_env {
@@ -513,6 +779,9 @@ pub struct StageLaunchConfig {
     /// Optional resolved target `HarnessProfile` (defaults to `pi-plain` when `None`).
     #[serde(default)]
     pub harness_profile: Option<HarnessProfile>,
+    /// Optional `HarnessTypeConfig` providing shared type-level skills/extensions/MCP defaults.
+    #[serde(default)]
+    pub harness_type_config: Option<HarnessTypeConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

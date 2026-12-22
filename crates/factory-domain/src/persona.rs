@@ -117,9 +117,6 @@ pub struct ResolvedPersona {
     /// Ordered fallback harness profile IDs used when a Node does not provide `default_harness_id`.
     #[serde(default)]
     pub harness_priority: Vec<String>,
-    /// Optional per-harness model chains overriding `models` when running on a specific harness profile.
-    #[serde(default)]
-    pub harness_model_overrides: BTreeMap<String, Vec<ModelSpec>>,
 }
 
 /// Pure safe identifier validator (`[A-Za-z0-9_-]{1,128}`) shared across domain, store, daemon, and CLI.
@@ -229,10 +226,9 @@ pub fn validate_and_normalize_persona_domain(
         return Err("persona.system_instructions exceeds 16000 characters".into());
     }
 
-    if persona.models.is_empty() {
-        return Err("persona.models must include at least one primary model".into());
+    if !persona.models.is_empty() {
+        validate_and_normalize_model_chain(&mut persona.models, "persona.models")?;
     }
-    validate_and_normalize_model_chain(&mut persona.models, "persona.models")?;
 
     persona.default_harness_id = persona.default_harness_id.trim().to_string();
     if persona.default_harness_id.is_empty() {
@@ -252,23 +248,6 @@ pub fn validate_and_normalize_persona_domain(
         }
     }
     persona.harness_priority = normalized_priority;
-
-    let mut normalized_overrides = BTreeMap::new();
-    for (raw_hid, mut chain) in persona.harness_model_overrides {
-        let hid = raw_hid.trim().to_string();
-        validate_safe_domain_id(&hid, "persona.harness_model_overrides key")?;
-        if chain.is_empty() {
-            return Err(format!(
-                "persona.harness_model_overrides[{hid}] must include at least one model"
-            ));
-        }
-        validate_and_normalize_model_chain(
-            &mut chain,
-            &format!("persona.harness_model_overrides[{hid}]"),
-        )?;
-        normalized_overrides.insert(hid, chain);
-    }
-    persona.harness_model_overrides = normalized_overrides;
 
     if persona.max_transient_errors_before_failover == 0
         || persona.max_transient_errors_before_failover > 20
@@ -482,14 +461,5 @@ impl ResolvedPersona {
             }
         }
         out
-    }
-
-    /// Resolve the effective model chain for `harness_id`, falling back to `self.models`.
-    pub fn effective_models_for_harness(&self, harness_id: &str) -> &[ModelSpec] {
-        self.harness_model_overrides
-            .get(harness_id)
-            .filter(|v| !v.is_empty())
-            .map(Vec::as_slice)
-            .unwrap_or(&self.models)
     }
 }

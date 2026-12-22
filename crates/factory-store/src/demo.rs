@@ -40,10 +40,15 @@ fn seed_harness_profiles(store: &FactoryStore) -> StoreResult<()> {
         host_symlinks: vec![],
         extra_extensions: vec![],
         extra_skills: vec![],
+        declined_skills: vec![],
+        declined_extensions: vec![],
+        declined_mcp_servers: vec![],
         stage_env: Default::default(),
         env_passthrough: vec![],
         mcp_allowlist: McpAllowlist::default(),
         enabled_models: vec!["openai/gpt-6.3-astra".into()],
+        default_models: vec![],
+        persona_models: Default::default(),
         writable_dirs: vec![],
         catalog_refresh: None,
     })?;
@@ -121,7 +126,6 @@ fn seed_personas(store: &FactoryStore) -> StoreResult<()> {
             mcp_allowlist: McpAllowlist::default(),
             default_harness_id: DEFAULT_HARNESS_ID.into(),
             harness_priority: vec![],
-            harness_model_overrides: Default::default(),
         },
         ResolvedPersona {
             id: "staff-architect".into(),
@@ -149,7 +153,6 @@ fn seed_personas(store: &FactoryStore) -> StoreResult<()> {
             mcp_allowlist: McpAllowlist::default(),
             default_harness_id: DEFAULT_HARNESS_ID.into(),
             harness_priority: vec![],
-            harness_model_overrides: Default::default(),
         },
         ResolvedPersona {
             id: "careful-implementer".into(),
@@ -181,7 +184,6 @@ fn seed_personas(store: &FactoryStore) -> StoreResult<()> {
             mcp_allowlist: McpAllowlist::default(),
             default_harness_id: DEFAULT_HARNESS_ID.into(),
             harness_priority: vec![],
-            harness_model_overrides: Default::default(),
         },
         ResolvedPersona {
             id: "adversarial-reviewer".into(),
@@ -209,7 +211,6 @@ fn seed_personas(store: &FactoryStore) -> StoreResult<()> {
             mcp_allowlist: McpAllowlist::default(),
             default_harness_id: DEFAULT_HARNESS_ID.into(),
             harness_priority: vec![],
-            harness_model_overrides: Default::default(),
         },
         ResolvedPersona {
             id: "test-verifier".into(),
@@ -236,7 +237,6 @@ fn seed_personas(store: &FactoryStore) -> StoreResult<()> {
             mcp_allowlist: McpAllowlist::default(),
             default_harness_id: DEFAULT_HARNESS_ID.into(),
             harness_priority: vec![],
-            harness_model_overrides: Default::default(),
         },
         ResolvedPersona {
             id: "release-operator".into(),
@@ -271,7 +271,6 @@ fn seed_personas(store: &FactoryStore) -> StoreResult<()> {
             },
             default_harness_id: DEFAULT_HARNESS_ID.into(),
             harness_priority: vec![],
-            harness_model_overrides: Default::default(),
         },
         ResolvedPersona {
             id: "merge-verifier".into(),
@@ -299,7 +298,6 @@ fn seed_personas(store: &FactoryStore) -> StoreResult<()> {
             mcp_allowlist: McpAllowlist::default(),
             default_harness_id: DEFAULT_HARNESS_ID.into(),
             harness_priority: vec![],
-            harness_model_overrides: Default::default(),
         },
         ResolvedPersona {
             id: "docs-curator".into(),
@@ -327,7 +325,6 @@ fn seed_personas(store: &FactoryStore) -> StoreResult<()> {
             mcp_allowlist: McpAllowlist::default(),
             default_harness_id: DEFAULT_HARNESS_ID.into(),
             harness_priority: vec![],
-            harness_model_overrides: Default::default(),
         },
     ];
 
@@ -401,6 +398,7 @@ fn seed_projects_and_repos(store: &FactoryStore) -> StoreResult<()> {
         trust_project_pi: false,
         trust_project_workflows: false,
         strict_arch_blocking: false,
+        default_harness_id: None,
         created_at_ms: BASE_TS,
     })?;
 
@@ -413,6 +411,7 @@ fn seed_projects_and_repos(store: &FactoryStore) -> StoreResult<()> {
         trust_project_pi: false,
         trust_project_workflows: false,
         strict_arch_blocking: false,
+        default_harness_id: None,
         created_at_ms: BASE_TS + 1_000,
     })?;
 

@@ -14,8 +14,4 @@ default_harness_id: string,
 /**
  * Ordered fallback harness profile IDs used when a Node does not provide `default_harness_id`.
  */
-harness_priority: Array<string>, 
-/**
- * Optional per-harness model chains overriding `models` when running on a specific harness profile.
- */
-harness_model_overrides: { [key in string]?: Array<ModelSpec> }, };
+harness_priority: Array<string>, };

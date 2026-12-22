@@ -16,9 +16,12 @@ export type PersonaAlignmentStatus =
 	| 'unknown_harness'
 	| 'catalog_unloaded';
 
+export type ModelResolutionSource = 'persona_mapping' | 'harness_default' | 'persona_legacy';
+
 export interface PersonaModelAlignment {
 	harnessId: string;
 	effectiveModels: ModelSpec[];
+	modelSource: ModelResolutionSource;
 	status: PersonaAlignmentStatus;
 	messages: string[];
 }
@@ -73,38 +76,44 @@ export function splitQualifiedModelId(qualified: string): { provider: string; id
 	};
 }
 
-export function effectivePersonaModels(persona: ResolvedPersona, harnessId: string): ModelSpec[] {
-	const override = persona.harness_model_overrides?.[harnessId];
-	if (override && override.length > 0) {
-		return override;
+/**
+ * Resolve the effective model chain for `persona` when executing on `profile`:
+ * 1. `profile.persona_models[persona.id]` (explicit mapping owned by the Harness Profile)
+ * 2. `profile.default_models` (Harness default fallback chain for unmapped Personas)
+ * 3. `persona.models` (backward-compatible legacy fallback)
+ */
+export function resolveModelsForPersonaOnHarness(
+	profile: HarnessProfile | undefined,
+	persona: ResolvedPersona
+): { models: ModelSpec[]; source: ModelResolutionSource } {
+	if (profile) {
+		const explicit = profile.persona_models?.[persona.id];
+		if (explicit && explicit.length > 0) {
+			return { models: explicit, source: 'persona_mapping' };
+		}
+		if (profile.default_models && profile.default_models.length > 0) {
+			return { models: profile.default_models, source: 'harness_default' };
+		}
 	}
-	return persona.models;
+	return { models: persona.models, source: 'persona_legacy' };
 }
 
-export function auditPersonaModelAlignment(
+export function auditPersonaOnHarness(
+	profile: HarnessProfile,
 	persona: ResolvedPersona,
-	profiles: HarnessProfile[],
-	catalogs: Record<string, HarnessCatalogSnapshot | undefined>
+	catalog: HarnessCatalogSnapshot | undefined
 ): PersonaModelAlignment {
-	const harnessId = persona.default_harness_id || 'pi-plain';
-	const effectiveModels = effectivePersonaModels(persona, harnessId);
-	const profile = profiles.find((p) => p.id === harnessId);
-	if (!profile) {
-		return {
-			harnessId,
-			effectiveModels,
-			status: 'unknown_harness',
-			messages: [`Target harness \`${harnessId}\` is not configured.`]
-		};
-	}
-
-	const catalog = catalogs[harnessId];
+	const { models: effectiveModels, source: modelSource } = resolveModelsForPersonaOnHarness(
+		profile,
+		persona
+	);
 	if (!catalog) {
 		return {
-			harnessId,
+			harnessId: profile.id,
 			effectiveModels,
+			modelSource,
 			status: 'catalog_unloaded',
-			messages: [`Catalog for \`${harnessId}\` not loaded yet.`]
+			messages: [`Catalog for \`${profile.id}\` not loaded yet.`]
 		};
 	}
 
@@ -125,18 +134,18 @@ export function auditPersonaModelAlignment(
 
 	if (missing.length > 0) {
 		return {
-			harnessId,
+			harnessId: profile.id,
 			effectiveModels,
+			modelSource,
 			status: 'missing_model',
-			messages: [
-				`Not found in \`${harnessId}\` catalog: ${missing.join(', ')}`
-			]
+			messages: [`Not found in \`${profile.id}\` catalog: ${missing.join(', ')}`]
 		};
 	}
 	if (directBypass.length > 0) {
 		return {
-			harnessId,
+			harnessId: profile.id,
 			effectiveModels,
+			modelSource,
 			status: 'direct_api_warning',
 			messages: [
 				`Uses direct builtin API instead of custom/gateway provider: ${directBypass.join(', ')}`
@@ -144,11 +153,31 @@ export function auditPersonaModelAlignment(
 		};
 	}
 	return {
-		harnessId,
+		harnessId: profile.id,
 		effectiveModels,
+		modelSource,
 		status: 'aligned',
-		messages: [`All ${effectiveModels.length} model(s) verified in \`${harnessId}\` catalog.`]
+		messages: [`All ${effectiveModels.length} model(s) verified in \`${profile.id}\` catalog.`]
 	};
+}
+
+export function auditPersonaModelAlignment(
+	persona: ResolvedPersona,
+	profiles: HarnessProfile[],
+	catalogs: Record<string, HarnessCatalogSnapshot | undefined>
+): PersonaModelAlignment {
+	const harnessId = persona.default_harness_id || 'pi-plain';
+	const profile = profiles.find((p) => p.id === harnessId);
+	if (!profile) {
+		return {
+			harnessId,
+			effectiveModels: persona.models,
+			modelSource: 'persona_legacy',
+			status: 'unknown_harness',
+			messages: [`Target harness \`${harnessId}\` is not configured.`]
+		};
+	}
+	return auditPersonaOnHarness(profile, persona, catalogs[harnessId]);
 }
 
 export interface ModelFilterOptions {
@@ -198,10 +227,15 @@ export function emptyHarnessProfileDraft(): HarnessProfile {
 		host_symlinks: [],
 		extra_extensions: [],
 		extra_skills: [],
+		declined_skills: [],
+		declined_extensions: [],
+		declined_mcp_servers: [],
 		stage_env: {},
 		env_passthrough: [],
 		mcp_allowlist: { servers: [] },
 		enabled_models: [],
+		default_models: [],
+		persona_models: {},
 		writable_dirs: [],
 		catalog_refresh: null
 	};

@@ -3,6 +3,7 @@ import type { HarnessAgentDirMode } from "./HarnessAgentDirMode";
 import type { HarnessCatalogRefreshSpec } from "./HarnessCatalogRefreshSpec";
 import type { HarnessKind } from "./HarnessKind";
 import type { McpAllowlist } from "./McpAllowlist";
+import type { ModelSpec } from "./ModelSpec";
 
 /**
  * Vendor-neutral declarative Harness Profile managed in Factory config (`<config_dir>/harnesses/<id>.yaml`)
@@ -38,6 +39,18 @@ extra_extensions: Array<string>,
  */
 extra_skills: Array<string>, 
 /**
+ * Inherited `HarnessTypeConfig.skills` entries explicitly declined by this profile.
+ */
+declined_skills: Array<string>, 
+/**
+ * Inherited `HarnessTypeConfig.extensions` entries explicitly declined by this profile.
+ */
+declined_extensions: Array<string>, 
+/**
+ * Inherited `HarnessTypeConfig.mcp_allowlist` server names explicitly declined by this profile.
+ */
+declined_mcp_servers: Array<string>, 
+/**
  * Strictly non-secret environment variables injected into launched stage processes
  * (e.g. non-secret feature/endpoint tuning). Secret-looking keys/values are rejected.
  */
@@ -54,6 +67,14 @@ mcp_allowlist: McpAllowlist,
  * Optional curated model allowlist (`provider/id`) written into stage `settings.json#enabledModels`.
  */
 enabled_models: Array<string>, 
+/**
+ * Default ordered model fallback chain for any Persona without an explicit entry in `persona_models`.
+ */
+default_models: Array<ModelSpec>, 
+/**
+ * Canonical per-Persona ordered model chains owned by this Harness Profile (`persona_id -> ModelSpec[]`).
+ */
+persona_models: { [key in string]?: Array<ModelSpec> }, 
 /**
  * Relative subdirectories created under `<config_dir>/harnesses/<id>/` before launch
  * (e.g. `["research-web/web-usage"]` for writable extension ledgers).

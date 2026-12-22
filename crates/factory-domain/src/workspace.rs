@@ -221,6 +221,10 @@ pub struct Project {
     pub trust_project_workflows: bool,
     #[serde(default)]
     pub strict_arch_blocking: bool,
+    /// Optional project-level default target Harness Profile ID (overridden by stage-level `harness`,
+    /// falling back to Persona preferences when `None`).
+    #[serde(default)]
+    pub default_harness_id: Option<String>,
     #[ts(type = "number")]
     pub created_at_ms: i64,
 }

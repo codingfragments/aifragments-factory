@@ -9,7 +9,12 @@ import type { StageMemoryConfig } from "./StageMemoryConfig";
 /**
  * Declarative Workflow v2 stage definition (RFC-004 §4.3 & RFC-006 §5.1).
  */
-export type WorkflowStageSpecV2 = { id: string, label: string | null, kind: StageKind, board_column: SemanticBoardColumn, persona: string | null, prompt: string | null, max_retries: number | null, max_cycles: number | null, interactive_tools: Array<string>, checks: Array<string>, outputs: Array<string>, artifact_inputs: Array<string>, review_artifacts: Array<string>, allow_plan_edit: boolean, require_human_confirm: boolean, memory: StageMemoryConfig | null, sensor: SensorConfig | null, source: string | null, execution: ChangeExecutionMode | null, 
+export type WorkflowStageSpecV2 = { id: string, label: string | null, kind: StageKind, board_column: SemanticBoardColumn, persona: string | null, 
+/**
+ * Optional stage-level target Harness Profile ID (highest precedence over Project & Persona;
+ * must be provided by the Run's pinned Node per the Run-to-Node Pinning Invariant).
+ */
+harness: string | null, prompt: string | null, max_retries: number | null, max_cycles: number | null, interactive_tools: Array<string>, checks: Array<string>, outputs: Array<string>, artifact_inputs: Array<string>, review_artifacts: Array<string>, allow_plan_edit: boolean, require_human_confirm: boolean, memory: StageMemoryConfig | null, sensor: SensorConfig | null, source: string | null, execution: ChangeExecutionMode | null, 
 /**
  * Optional per-Plan active Change concurrency ceiling on `change_loop` stages (RFC-006 §5.1).
  */

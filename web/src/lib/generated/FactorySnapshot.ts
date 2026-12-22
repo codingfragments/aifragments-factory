@@ -6,6 +6,7 @@ import type { ExternalWait } from "./ExternalWait";
 import type { FeedbackItem } from "./FeedbackItem";
 import type { GateRecord } from "./GateRecord";
 import type { HarnessProfile } from "./HarnessProfile";
+import type { HarnessTypeConfig } from "./HarnessTypeConfig";
 import type { MemoryAwarenessEvent } from "./MemoryAwarenessEvent";
 import type { MemoryDoc } from "./MemoryDoc";
 import type { MemoryProposal } from "./MemoryProposal";
@@ -25,6 +26,10 @@ import type { StageAttempt } from "./StageAttempt";
  * Complete read snapshot served by `GET /api/state` and Static Demo Mode.
  */
 export type FactorySnapshot = { demo_mode: boolean, projects: Array<Project>, repositories: Array<Repository>, nodes: Array<Node>, requirements: Array<Requirement>, runs: Array<Run>, plans: Array<Plan>, changes: Array<Change>, change_repo_prs: Array<ChangeRepoPr>, stage_attempts: Array<StageAttempt>, artifacts: Array<ArtifactRecord>, gates: Array<GateRecord>, external_waits: Array<ExternalWait>, telemetry_summaries: Array<RunTelemetrySummary>, personas: Array<ResolvedPersona>, 
+/**
+ * Shared per-Harness-Type capability defaults (`pi`, `codex`, `claude_code`, `custom_pty`).
+ */
+harness_types: Array<HarnessTypeConfig>, 
 /**
  * Configured target Harness Profiles (`pi-plain` built-in plus any user-managed profiles).
  */

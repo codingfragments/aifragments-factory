@@ -300,12 +300,12 @@ mod tests {
                 mcp_allowlist: McpAllowlist::default(),
                 default_harness_id: DEFAULT_HARNESS_ID.into(),
                 harness_priority: vec![],
-                harness_model_overrides: Default::default(),
             },
             initial_prompt: "Implement the retry backoff helper.".into(),
             budget_cap_usd: None,
             trust_project_pi: false,
             harness_profile: None,
+            harness_type_config: None,
         };
 
         let transport = LocalTransport::local();

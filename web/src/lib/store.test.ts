@@ -455,8 +455,7 @@ describe('FactoryMissionStore mode isolation, SSE reconnect resync & static gate
 			extensions: ['factory-bridge.ts'],
 			mcp_allowlist: { servers: [] },
 			default_harness_id: 'pi-plain',
-			harness_priority: [],
-			harness_model_overrides: {}
+			harness_priority: []
 		});
 		expect(created.ok).toBe(true);
 		expect(store.snapshot.personas).toHaveLength(initialCount + 1);
@@ -473,8 +472,7 @@ describe('FactoryMissionStore mode isolation, SSE reconnect resync & static gate
 			extensions: [],
 			mcp_allowlist: { servers: [] },
 			default_harness_id: 'pi-plain',
-			harness_priority: [],
-			harness_model_overrides: {}
+			harness_priority: []
 		});
 		expect(dup.ok).toBe(false);
 
@@ -490,8 +488,7 @@ describe('FactoryMissionStore mode isolation, SSE reconnect resync & static gate
 			extensions: ['factory-bridge.ts'],
 			mcp_allowlist: { servers: [] },
 			default_harness_id: 'pi-plain',
-			harness_priority: [],
-			harness_model_overrides: {}
+			harness_priority: []
 		});
 		expect(updated.ok).toBe(true);
 		expect(store.snapshot.personas.find((p) => p.id === 'sec-auditor')?.name).toBe(
@@ -797,10 +794,15 @@ describe('Harness profiles & model catalog mode isolation (P0 #4 / P0 #5)', () =
 			host_symlinks: [],
 			extra_extensions: [],
 			extra_skills: [],
+			declined_skills: [],
+			declined_extensions: [],
+			declined_mcp_servers: [],
 			stage_env: { FLAG: '1' },
 			env_passthrough: [],
 			mcp_allowlist: { servers: [] },
 			enabled_models: [],
+			default_models: [],
+			persona_models: {},
 			writable_dirs: [],
 			catalog_refresh: null
 		});

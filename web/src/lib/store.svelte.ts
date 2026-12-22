@@ -20,7 +20,9 @@ import type {
 	FocusOutcome,
 	HarnessCatalogSnapshot,
 	HarnessEvent,
+	HarnessKind,
 	HarnessProfile,
+	HarnessTypeConfig,
 	JsonValue,
 	LaunchStageRequest,
 	MemoryDoc,
@@ -1243,8 +1245,7 @@ export class FactoryMissionStore {
 				.filter(
 					(p) =>
 						p.default_harness_id === harnessId ||
-						p.harness_priority.includes(harnessId) ||
-						Boolean(p.harness_model_overrides[harnessId])
+						p.harness_priority.includes(harnessId)
 				)
 				.map((p) => p.id);
 			if (refs.length > 0) {
@@ -1453,6 +1454,73 @@ export class FactoryMissionStore {
 			if (gen !== this.modeGeneration) return { ok: false };
 			const error = err instanceof Error ? err.message : String(err);
 			this.showNotice('error', 'Failed to update node harnesses', error);
+			return { ok: false, error };
+		}
+	}
+
+	async updateHarnessType(
+		kind: HarnessKind,
+		config: HarnessTypeConfig
+	): Promise<{ ok: boolean; error?: string }> {
+		if (!this.canMutate) {
+			return { ok: false, error: 'Wait for daemon connection before updating harness type defaults.' };
+		}
+		if (this.staticMode) {
+			const list = [...(this.snapshot.harness_types ?? [])];
+			const idx = list.findIndex((t) => t.kind === kind);
+			const next = deepClonePlain(config);
+			if (idx >= 0) list[idx] = next;
+			else list.push(next);
+			this.snapshot.harness_types = list;
+			this.showNotice('success', `Updated ${kind} type defaults (Demo)`);
+			return { ok: true };
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			await factoryApi.updateHarnessType(kind, config, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return { ok: false };
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return { ok: false };
+			this.showNotice('success', `Updated ${kind} type defaults`);
+			return { ok: true };
+		} catch (err) {
+			if (gen !== this.modeGeneration) return { ok: false };
+			const error = err instanceof Error ? err.message : String(err);
+			this.showNotice('error', 'Failed to update harness type defaults', error);
+			return { ok: false, error };
+		}
+	}
+
+	async updateProjectHarness(
+		projectId: string,
+		defaultHarnessId: string | null
+	): Promise<{ ok: boolean; error?: string }> {
+		if (!this.canMutate) {
+			return { ok: false, error: 'Wait for daemon connection before updating project harness.' };
+		}
+		if (this.staticMode) {
+			const list = [...this.snapshot.projects];
+			const idx = list.findIndex((p) => p.id === projectId);
+			if (idx === -1) return { ok: false, error: `project \`${projectId}\` not found` };
+			list[idx] = { ...list[idx], default_harness_id: defaultHarnessId };
+			this.snapshot.projects = list;
+			this.showNotice('success', 'Updated project default harness (Demo)');
+			return { ok: true };
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			await factoryApi.updateProjectHarness(projectId, defaultHarnessId, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return { ok: false };
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return { ok: false };
+			this.showNotice('success', 'Updated project default harness');
+			return { ok: true };
+		} catch (err) {
+			if (gen !== this.modeGeneration) return { ok: false };
+			const error = err instanceof Error ? err.message : String(err);
+			this.showNotice('error', 'Failed to update project harness', error);
 			return { ok: false, error };
 		}
 	}

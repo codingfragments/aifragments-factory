@@ -431,7 +431,6 @@ mod tests {
             mcp_allowlist: McpAllowlist::default(),
             default_harness_id: DEFAULT_HARNESS_ID.into(),
             harness_priority: vec![],
-            harness_model_overrides: Default::default(),
         };
 
         let first = builder
@@ -610,6 +609,7 @@ stages:
                 trust_project_pi: false,
                 trust_project_workflows: false,
                 strict_arch_blocking: false,
+                default_harness_id: None,
                 created_at_ms: 1,
             })
             .unwrap();

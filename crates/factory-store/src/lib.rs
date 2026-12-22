@@ -73,6 +73,7 @@ pub enum HarnessProfileDeleteOutcome {
     NotFound,
     BuiltInProtected,
     ReferencedByPersonas { persona_ids: Vec<String> },
+    ReferencedByProjects { project_ids: Vec<String> },
     SoleHarnessOnNodes { node_ids: Vec<String> },
 }
 
@@ -467,8 +468,8 @@ impl FactoryStore {
 
     pub fn upsert_project(&self, project: &Project) -> StoreResult<()> {
         self.conn.execute(
-            "INSERT INTO projects (id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO projects (id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, default_harness_id, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(id) DO UPDATE SET
                slug = excluded.slug,
                name = excluded.name,
@@ -476,7 +477,8 @@ impl FactoryStore {
                memory_root = excluded.memory_root,
                trust_project_pi = excluded.trust_project_pi,
                trust_project_workflows = excluded.trust_project_workflows,
-               strict_arch_blocking = excluded.strict_arch_blocking",
+               strict_arch_blocking = excluded.strict_arch_blocking,
+               default_harness_id = excluded.default_harness_id",
             params![
                 project.id,
                 project.slug,
@@ -486,6 +488,7 @@ impl FactoryStore {
                 bool_to_i64(project.trust_project_pi),
                 bool_to_i64(project.trust_project_workflows),
                 bool_to_i64(project.strict_arch_blocking),
+                project.default_harness_id,
                 project.created_at_ms,
             ],
         )?;
@@ -494,7 +497,7 @@ impl FactoryStore {
 
     pub fn list_projects(&self) -> StoreResult<Vec<Project>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, created_at_ms
+            "SELECT id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, default_harness_id, created_at_ms
              FROM projects ORDER BY created_at_ms ASC, id ASC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -507,10 +510,37 @@ impl FactoryStore {
                 trust_project_pi: row.get::<_, i64>(5)? != 0,
                 trust_project_workflows: row.get::<_, i64>(6)? != 0,
                 strict_arch_blocking: row.get::<_, i64>(7)? != 0,
-                created_at_ms: row.get(8)?,
+                default_harness_id: row.get(8)?,
+                created_at_ms: row.get(9)?,
             })
         })?;
         collect_rows(rows)
+    }
+
+    pub fn update_project_default_harness(
+        &self,
+        project_id: &str,
+        default_harness_id: Option<&str>,
+    ) -> StoreResult<Project> {
+        self.with_write_tx(|tx| {
+            let affected = tx.execute(
+                "UPDATE projects SET default_harness_id = ?2 WHERE id = ?1",
+                params![project_id, default_harness_id],
+            )?;
+            if affected == 0 {
+                return Err(StoreError::NotFound {
+                    entity: "project",
+                    id: project_id.to_string(),
+                });
+            }
+            self.list_projects()?
+                .into_iter()
+                .find(|p| p.id == project_id)
+                .ok_or_else(|| StoreError::NotFound {
+                    entity: "project",
+                    id: project_id.to_string(),
+                })
+        })
     }
 
     pub fn upsert_repository(&self, repo: &Repository) -> StoreResult<()> {
@@ -695,7 +725,55 @@ impl FactoryStore {
         })
     }
 
-    // ---- Harness Profiles ----
+    // ---- Harness Type Defaults & Harness Profiles ----
+
+    pub fn upsert_harness_type(&self, cfg: &HarnessTypeConfig) -> StoreResult<()> {
+        let kind_s = cfg.kind.slug();
+        let config_json = serde_json::to_string(cfg)?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.conn.execute(
+            "INSERT INTO harness_types (kind, config_json, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(kind) DO UPDATE SET
+               config_json = excluded.config_json,
+               updated_at_ms = excluded.updated_at_ms",
+            params![kind_s, config_json, now_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_harness_type(&self, kind: HarnessKind) -> StoreResult<HarnessTypeConfig> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT config_json FROM harness_types WHERE kind = ?1",
+                params![kind.slug()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(r) => Ok(serde_json::from_str(&r)?),
+            None => Ok(HarnessTypeConfig::empty(kind)),
+        }
+    }
+
+    pub fn list_harness_types(&self) -> StoreResult<Vec<HarnessTypeConfig>> {
+        let mut by_kind: std::collections::BTreeMap<HarnessKind, HarnessTypeConfig> =
+            default_harness_type_configs()
+                .into_iter()
+                .map(|c| (c.kind, c))
+                .collect();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT config_json FROM harness_types ORDER BY kind ASC")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let raw: String = row.get(0)?;
+            let parsed: HarnessTypeConfig = serde_json::from_str(&raw)?;
+            by_kind.insert(parsed.kind, parsed);
+        }
+        Ok(by_kind.into_values().collect())
+    }
 
     pub fn upsert_harness_profile(&self, profile: &HarnessProfile) -> StoreResult<()> {
         let kind_s = encode_enum(&profile.kind)?;
@@ -796,17 +874,26 @@ impl FactoryStore {
         let personas = self.list_personas()?;
         let referencing: Vec<String> = personas
             .into_iter()
-            .filter(|p| {
-                p.default_harness_id == id
-                    || p.harness_priority.iter().any(|h| h == id)
-                    || p.harness_model_overrides.contains_key(id)
-            })
+            .filter(|p| p.default_harness_id == id || p.harness_priority.iter().any(|h| h == id))
             .map(|p| p.id)
             .collect();
         if !referencing.is_empty() {
             tx.commit()?;
             return Ok(HarnessProfileDeleteOutcome::ReferencedByPersonas {
                 persona_ids: referencing,
+            });
+        }
+
+        let projects = self.list_projects()?;
+        let ref_projects: Vec<String> = projects
+            .into_iter()
+            .filter(|p| p.default_harness_id.as_deref() == Some(id))
+            .map(|p| p.id)
+            .collect();
+        if !ref_projects.is_empty() {
+            tx.commit()?;
+            return Ok(HarnessProfileDeleteOutcome::ReferencedByProjects {
+                project_ids: ref_projects,
             });
         }
 
@@ -863,13 +950,6 @@ impl FactoryStore {
             if !exists(hid) {
                 return Err(StoreError::CorruptRecord(format!(
                     "unknown harness `{hid}` in persona.harness_priority"
-                )));
-            }
-        }
-        for hid in persona.harness_model_overrides.keys() {
-            if !exists(hid) {
-                return Err(StoreError::CorruptRecord(format!(
-                    "unknown harness `{hid}` in persona.harness_model_overrides"
                 )));
             }
         }
@@ -3043,8 +3123,8 @@ impl FactoryStore {
                 )));
             }
             tx.execute(
-                "INSERT INTO projects (id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO projects (id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, default_harness_id, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     project.id,
                     project.slug,
@@ -3054,6 +3134,7 @@ impl FactoryStore {
                     bool_to_i64(project.trust_project_pi),
                     bool_to_i64(project.trust_project_workflows),
                     bool_to_i64(project.strict_arch_blocking),
+                    project.default_harness_id,
                     project.created_at_ms,
                 ],
             )?;
@@ -3894,7 +3975,7 @@ impl FactoryStore {
         self.with_write_tx(|tx| {
             let existing_proj: Option<Project> = tx
                 .query_row(
-                    "SELECT id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, created_at_ms
+                    "SELECT id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, default_harness_id, created_at_ms
                      FROM projects WHERE slug = ?1",
                     params![default_project.slug],
                     |row| {
@@ -3907,7 +3988,8 @@ impl FactoryStore {
                             trust_project_pi: row.get::<_, i64>(5)? != 0,
                             trust_project_workflows: row.get::<_, i64>(6)? != 0,
                             strict_arch_blocking: row.get::<_, i64>(7)? != 0,
-                            created_at_ms: row.get(8)?,
+                            default_harness_id: row.get(8)?,
+                            created_at_ms: row.get(9)?,
                         })
                     },
                 )
@@ -5072,6 +5154,7 @@ impl FactoryStore {
             external_waits: self.list_external_waits(None, false)?,
             telemetry_summaries,
             personas: self.list_personas()?,
+            harness_types: self.list_harness_types()?,
             harness_profiles: self.list_harness_profiles()?,
             memory_docs: self.list_memory_docs()?,
             memory_proposals: self.list_memory_proposals()?,
@@ -6529,7 +6612,6 @@ mod tests {
                 mcp_allowlist: McpAllowlist::default(),
                 default_harness_id: DEFAULT_HARNESS_ID.into(),
                 harness_priority: vec![],
-                harness_model_overrides: Default::default(),
             })
             .unwrap();
         reopened
@@ -6946,6 +7028,7 @@ mod tests {
                 trust_project_pi: false,
                 trust_project_workflows: false,
                 strict_arch_blocking: false,
+                default_harness_id: None,
                 created_at_ms: 1,
             })
             .unwrap();

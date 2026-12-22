@@ -780,6 +780,7 @@ mod tests {
             trust_project_pi: true,
             trust_project_workflows: false,
             strict_arch_blocking: true,
+            default_harness_id: None,
             created_at_ms: 1,
         };
         store.upsert_project(&custom_proj).unwrap();
@@ -814,6 +815,7 @@ mod tests {
             trust_project_pi: false,
             trust_project_workflows: false,
             strict_arch_blocking: false,
+            default_harness_id: None,
             created_at_ms: 2,
         };
         let repo = Repository {
@@ -916,7 +918,6 @@ mod tests {
                 mcp_allowlist: McpAllowlist::default(),
                 default_harness_id: DEFAULT_HARNESS_ID.into(),
                 harness_priority: vec![],
-                harness_model_overrides: Default::default(),
             })
             .unwrap();
         let resolved = store
@@ -1133,6 +1134,7 @@ mod tests {
                 trust_project_pi: false,
                 trust_project_workflows: false,
                 strict_arch_blocking: false,
+                default_harness_id: None,
                 created_at_ms: 1,
             })
             .unwrap();
@@ -1642,7 +1644,6 @@ mod tests {
                 mcp_allowlist: McpAllowlist::default(),
                 default_harness_id: DEFAULT_HARNESS_ID.into(),
                 harness_priority: vec![],
-                harness_model_overrides: Default::default(),
             })
             .unwrap();
 
@@ -10081,7 +10082,6 @@ if (req.method === 'pr.poll') {{
             },
             default_harness_id: DEFAULT_HARNESS_ID.into(),
             harness_priority: vec![],
-            harness_model_overrides: Default::default(),
         };
         let create_resp = app
             .clone()
@@ -10380,6 +10380,7 @@ if (req.method === 'pr.poll') {{
                 trust_project_pi: false,
                 trust_project_workflows: false,
                 strict_arch_blocking: false,
+                default_harness_id: None,
                 created_at_ms: 1,
             };
             let race_repo = Repository {
@@ -12982,10 +12983,15 @@ process.stdout.write(JSON.stringify({ changed: true, added: ["gw-alpha/vendor/mo
             host_symlinks: vec![],
             extra_extensions: vec![],
             extra_skills: vec![],
+            declined_skills: vec![],
+            declined_extensions: vec![],
+            declined_mcp_servers: vec![],
             stage_env: std::collections::BTreeMap::from([("GW_MODE".into(), "strict".into())]),
             env_passthrough: vec![],
             mcp_allowlist: McpAllowlist::default(),
             enabled_models: vec!["gw-alpha/vendor/model-x".into()],
+            default_models: vec![],
+            persona_models: Default::default(),
             writable_dirs: vec![],
             catalog_refresh: Some(HarnessCatalogRefreshSpec {
                 command: vec!["node".into(), refresh_script.to_string_lossy().into_owned()],
@@ -13115,19 +13121,42 @@ process.stdout.write(JSON.stringify({ changed: true, added: ["gw-alpha/vendor/mo
         state_manual.set_live_data_root(tmp.clone());
         {
             let store = state_manual.store.lock().unwrap();
-            let mut p = store.get_persona("staff-explorer").unwrap().unwrap();
-            p.default_harness_id = "pi-gw".into();
-            p.harness_model_overrides.insert(
-                "pi-gw".into(),
+            let mut hp = store.get_harness_profile("pi-gw").unwrap().unwrap();
+            hp.persona_models.insert(
+                "staff-explorer".into(),
                 vec![ModelSpec {
                     provider: "gw-alpha".into(),
                     id: "vendor/model-x".into(),
                     thinking: ThinkingLevel::High,
                 }],
             );
+            store.upsert_harness_profile(&hp).unwrap();
+            let mut p = store.get_persona("staff-explorer").unwrap().unwrap();
+            p.default_harness_id = "pi-gw".into();
             store.upsert_persona(&p).unwrap();
         }
         let app_manual = build_app(state_manual.clone());
+        // Also exercise `PUT /api/harness-types/pi` (writes `<config_dir>/harness-types/pi.yaml`)!
+        let r_ht = app_manual
+            .clone()
+            .oneshot(
+                Request::put("/api/harness-types/pi")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "kind": "pi",
+                            "skills": ["/opt/shared-skills/search"],
+                            "extensions": ["/opt/shared-ext/baseline.ts"],
+                            "mcp_allowlist": { "servers": [] }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ht.status(), StatusCode::OK);
+        assert!(tmp.join("harness-types/pi.yaml").is_file());
         let repo_manual = tmp.join("manual-repo");
         std::fs::create_dir_all(&repo_manual).unwrap();
         let r_manual_launch = app_manual
@@ -13260,7 +13289,6 @@ process.stdout.write(JSON.stringify({ changed: true, added: ["gw-alpha/vendor/mo
             let store = state.store.lock().unwrap();
             let mut p = store.get_persona("staff-explorer").unwrap().unwrap();
             p.default_harness_id = "pi-plain".into();
-            p.harness_model_overrides.clear();
             store.upsert_persona(&p).unwrap();
         }
         let r_del_sole = app

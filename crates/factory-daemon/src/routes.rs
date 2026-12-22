@@ -39,6 +39,8 @@ pub fn api_router(state: Arc<AppState>) -> Router {
             "/api/personas/{id}",
             put(put_update_persona).delete(delete_persona),
         )
+        .route("/api/harness-types", get(get_harness_types))
+        .route("/api/harness-types/{kind}", put(put_update_harness_type))
         .route(
             "/api/harnesses",
             get(get_harnesses).post(post_create_harness),
@@ -62,6 +64,7 @@ pub fn api_router(state: Arc<AppState>) -> Router {
             post(post_copy_host_catalog),
         )
         .route("/api/nodes/{id}/harnesses", put(put_node_harnesses))
+        .route("/api/projects/{id}/harness", put(put_project_harness))
         .route("/api/events", get(get_events_sse))
         .route("/api/runs/{run_id}/events", get(get_run_events))
         .route(
@@ -427,7 +430,7 @@ async fn post_launch_stage(
     )
     .map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
-    let (persona, effective_persona, resolved_harness_profile) = {
+    let (persona, effective_persona, resolved_harness_profile, resolved_harness_type_cfg) = {
         let store = state
             .store
             .lock()
@@ -452,11 +455,18 @@ async fn post_launch_stage(
         // P0 #1: Resolve target HarnessProfile BEFORE persisting launch intent or admitting a
         // capacity slot so incompatible Node/Harness rejections never leak reservations or orphans!
         let profiles = store.list_harness_profiles()?;
+        let existing_project_harness = store
+            .list_projects()?
+            .into_iter()
+            .find(|p| p.slug == project_slug)
+            .and_then(|p| p.default_harness_id);
         let local_node = store
             .list_nodes()?
             .into_iter()
             .find(|n| n.id == *state.transport.node_id());
-        let mut resolved = factory_engine::orchestrator::resolve_target_harness_profile(
+        let mut resolved = factory_engine::orchestrator::resolve_target_harness_for_stage(
+            None,
+            existing_project_harness.as_deref(),
             &persona,
             local_node.as_ref(),
             &profiles,
@@ -466,9 +476,10 @@ async fn post_launch_stage(
             let managed_dir = factory_harness::resolve_profile_agent_dir(&resolved, &base_dir);
             resolved.managed_agent_dir = Some(managed_dir.to_string_lossy().into_owned());
         }
+        let type_cfg = store.get_harness_type(resolved.kind)?;
         let mut eff = persona.clone();
-        eff.models = persona.effective_models_for_harness(&resolved.id).to_vec();
-        (persona, eff, resolved)
+        eff.models = resolved.effective_models_for_persona(&persona).to_vec();
+        (persona, eff, resolved, type_cfg)
     };
 
     // P1-6 & P1-8: Persist durable launch intent BEFORE spawning Rex/Pi, preserving
@@ -486,6 +497,7 @@ async fn post_launch_stage(
         trust_project_pi: req.trust_project_pi.unwrap_or(false),
         trust_project_workflows: false,
         strict_arch_blocking: false,
+        default_harness_id: None,
         created_at_ms: now_ms,
     };
     let repo_record = Repository {
@@ -621,6 +633,7 @@ async fn post_launch_stage(
         budget_cap_usd: None,
         trust_project_pi: effective_trust,
         harness_profile: Some(resolved_harness_profile),
+        harness_type_config: Some(resolved_harness_type_cfg),
     };
 
     let prep_result: ApiResult<(String, SpawnSpec)> = async {
@@ -1338,8 +1351,26 @@ async fn post_create_project(
         trust_project_pi: req.trust_project_pi,
         trust_project_workflows: false,
         strict_arch_blocking: req.strict_arch_blocking,
+        default_harness_id: req
+            .default_harness_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
         created_at_ms: now_ms,
     };
+    if let Some(ref hid) = project.default_harness_id {
+        validate_safe_id(hid, "project.default_harness_id")?;
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        if hid != DEFAULT_HARNESS_ID && store.get_harness_profile(hid)?.is_none() {
+            return Err(ApiError::BadRequest(format!(
+                "unknown project.default_harness_id `{hid}`"
+            )));
+        }
+    }
 
     let mut repositories = Vec::with_capacity(req.repositories.len());
     for repo in req.repositories {
@@ -4299,6 +4330,12 @@ async fn delete_harness(
                     persona_ids.join(", ")
                 )));
             }
+            HarnessProfileDeleteOutcome::ReferencedByProjects { project_ids } => {
+                return Err(ApiError::Conflict(format!(
+                    "cannot delete harness profile `{harness_id}`: set as default harness on project(s): {}",
+                    project_ids.join(", ")
+                )));
+            }
             HarnessProfileDeleteOutcome::SoleHarnessOnNodes { node_ids } => {
                 return Err(ApiError::Conflict(format!(
                     "cannot delete harness profile `{harness_id}`: it is the sole advertised harness on node(s): {} (reconfigure those nodes first)",
@@ -4710,5 +4747,113 @@ async fn put_node_harnesses(
     Ok(Json(UpdateNodeHarnessesResponse {
         ok: true,
         node: updated,
+    }))
+}
+
+async fn get_harness_types(
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<Json<Vec<HarnessTypeConfig>>> {
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+    Ok(Json(store.list_harness_types()?))
+}
+
+async fn put_update_harness_type(
+    State(state): State<Arc<AppState>>,
+    Path(kind_raw): Path<String>,
+    payload: Result<Json<HarnessTypeConfig>, JsonRejection>,
+) -> ApiResult<Json<HarnessTypeActionResponse>> {
+    let kind = HarnessKind::parse_slug(&kind_raw)
+        .ok_or_else(|| ApiError::BadRequest(format!("unknown harness kind `{kind_raw}`")))?;
+    let Json(payload) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+    if payload.kind != kind {
+        return Err(ApiError::BadRequest(format!(
+            "harness kind in path (`{}`) must match body (`{}`)",
+            kind.slug(),
+            payload.kind.slug()
+        )));
+    }
+    let cfg = validate_and_normalize_harness_type_config(payload).map_err(ApiError::BadRequest)?;
+
+    let _crud_guard = state
+        .harness_crud_lock
+        .lock()
+        .map_err(|_| ApiError::Internal("harness_crud_lock poisoned".into()))?;
+    let cfg_dir = if state.demo_mode {
+        None
+    } else {
+        state.live_data_root()
+    };
+
+    {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let previous = store.get_harness_type(kind)?;
+        store.upsert_harness_type(&cfg)?;
+        if let Some(dir) = cfg_dir
+            && let Err(err) = crate::config_dir::write_harness_type_yaml(&dir, &cfg)
+        {
+            let _ = store.upsert_harness_type(&previous);
+            return Err(ApiError::Internal(format!(
+                "failed to persist harness-type `{}` YAML: {err}",
+                kind.slug()
+            )));
+        }
+    }
+
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "harness_type_updated".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    Ok(Json(HarnessTypeActionResponse {
+        ok: true,
+        harness_type: cfg,
+    }))
+}
+
+async fn put_project_harness(
+    State(state): State<Arc<AppState>>,
+    Path(project_id): Path<String>,
+    payload: Result<Json<UpdateProjectHarnessRequest>, JsonRejection>,
+) -> ApiResult<Json<UpdateProjectHarnessResponse>> {
+    validate_safe_id(&project_id, "project_id")?;
+    let Json(req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+    let normalized = req
+        .default_harness_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(ref hid) = normalized {
+        validate_safe_id(hid, "default_harness_id")?;
+    }
+
+    let updated = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        if let Some(ref hid) = normalized
+            && hid != DEFAULT_HARNESS_ID
+            && store.get_harness_profile(hid)?.is_none()
+        {
+            return Err(ApiError::BadRequest(format!(
+                "unknown harness profile `{hid}`"
+            )));
+        }
+        store.update_project_default_harness(&project_id, normalized.as_deref())?
+    };
+
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "project_harness_updated".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    Ok(Json(UpdateProjectHarnessResponse {
+        ok: true,
+        project: updated,
     }))
 }

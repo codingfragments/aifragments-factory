@@ -22,6 +22,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				trust_project_pi: false,
 				trust_project_workflows: false,
 				strict_arch_blocking: false,
+				default_harness_id: null,
 				created_at_ms: BASE
 			},
 			{
@@ -33,6 +34,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				trust_project_pi: false,
 				trust_project_workflows: false,
 				strict_arch_blocking: false,
+				default_harness_id: null,
 				created_at_ms: BASE + 1_000
 			}
 		],
@@ -1503,8 +1505,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				extensions: ['factory-bridge.ts'],
 				mcp_allowlist: { servers: [] },
 				default_harness_id: 'pi-plain',
-				harness_priority: [],
-				harness_model_overrides: {}
+				harness_priority: []
 			},
 			{
 				id: 'careful-implementer',
@@ -1523,8 +1524,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				extensions: ['factory-bridge.ts'],
 				mcp_allowlist: { servers: [] },
 				default_harness_id: 'pi-plain',
-				harness_priority: [],
-				harness_model_overrides: {}
+				harness_priority: []
 			},
 			{
 				id: 'docs-curator',
@@ -1542,8 +1542,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				extensions: ['factory-bridge.ts'],
 				mcp_allowlist: { servers: [] },
 				default_harness_id: 'pi-plain',
-				harness_priority: [],
-				harness_model_overrides: {}
+				harness_priority: []
 			},
 			{
 				id: 'merge-verifier',
@@ -1561,8 +1560,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				extensions: ['factory-bridge.ts'],
 				mcp_allowlist: { servers: [] },
 				default_harness_id: 'pi-plain',
-				harness_priority: [],
-				harness_model_overrides: {}
+				harness_priority: []
 			},
 			{
 				id: 'release-operator',
@@ -1589,8 +1587,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 					]
 				},
 				default_harness_id: 'pi-plain',
-				harness_priority: [],
-				harness_model_overrides: {}
+				harness_priority: []
 			},
 			{
 				id: 'staff-architect',
@@ -1607,8 +1604,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				extensions: ['factory-bridge.ts'],
 				mcp_allowlist: { servers: [] },
 				default_harness_id: 'pi-plain',
-				harness_priority: [],
-				harness_model_overrides: {}
+				harness_priority: []
 			},
 			{
 				id: 'staff-explorer',
@@ -1625,8 +1621,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				extensions: ['factory-bridge.ts'],
 				mcp_allowlist: { servers: [] },
 				default_harness_id: 'pi-plain',
-				harness_priority: [],
-				harness_model_overrides: {}
+				harness_priority: []
 			},
 			{
 				id: 'test-verifier',
@@ -1643,9 +1638,14 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				extensions: ['factory-bridge.ts'],
 				mcp_allowlist: { servers: [] },
 				default_harness_id: 'pi-plain',
-				harness_priority: [],
-				harness_model_overrides: {}
+				harness_priority: []
 			}
+		],
+		harness_types: [
+			{ kind: 'pi', skills: [], extensions: [], mcp_allowlist: { servers: [] } },
+			{ kind: 'codex', skills: [], extensions: [], mcp_allowlist: { servers: [] } },
+			{ kind: 'claude_code', skills: [], extensions: [], mcp_allowlist: { servers: [] } },
+			{ kind: 'custom_pty', skills: [], extensions: [], mcp_allowlist: { servers: [] } }
 		],
 		harness_profiles: [
 			{
@@ -1661,10 +1661,30 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				host_symlinks: ['auth.json', 'models.json'],
 				extra_extensions: [],
 				extra_skills: [],
+				declined_skills: [],
+				declined_extensions: [],
+				declined_mcp_servers: [],
 				stage_env: {},
 				env_passthrough: [],
 				mcp_allowlist: { servers: [] },
 				enabled_models: [],
+				default_models: [
+					{ provider: 'anthropic', id: 'claude-sonnet-4-6', thinking: 'medium' },
+					{ provider: 'openai', id: 'gpt-6.3-astra', thinking: 'medium' }
+				],
+				persona_models: {
+					'staff-explorer': [
+						{ provider: 'anthropic', id: 'claude-sonnet-4-6', thinking: 'medium' },
+						{ provider: 'openai', id: 'gpt-6.3-astra', thinking: 'medium' }
+					],
+					'staff-architect': [
+						{ provider: 'anthropic', id: 'claude-opus-4-6', thinking: 'high' },
+						{ provider: 'openai', id: 'gpt-6.3-astra', thinking: 'high' }
+					],
+					'adversarial-reviewer': [
+						{ provider: 'openai', id: 'gpt-6.3-astra', thinking: 'high' }
+					]
+				},
 				writable_dirs: [],
 				catalog_refresh: null
 			},
@@ -1680,10 +1700,15 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				host_symlinks: [],
 				extra_extensions: [],
 				extra_skills: [],
+				declined_skills: [],
+				declined_extensions: [],
+				declined_mcp_servers: [],
 				stage_env: {},
 				env_passthrough: [],
 				mcp_allowlist: { servers: [] },
 				enabled_models: ['openai/gpt-6.3-astra'],
+				default_models: [{ provider: 'openai', id: 'gpt-6.3-astra', thinking: 'high' }],
+				persona_models: {},
 				writable_dirs: [],
 				catalog_refresh: null
 			}

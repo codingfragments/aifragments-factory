@@ -46,6 +46,9 @@ pub struct FactorySnapshot {
     pub external_waits: Vec<ExternalWait>,
     pub telemetry_summaries: Vec<RunTelemetrySummary>,
     pub personas: Vec<ResolvedPersona>,
+    /// Shared per-Harness-Type capability defaults (`pi`, `codex`, `claude_code`, `custom_pty`).
+    #[serde(default)]
+    pub harness_types: Vec<HarnessTypeConfig>,
     /// Configured target Harness Profiles (`pi-plain` built-in plus any user-managed profiles).
     #[serde(default)]
     pub harness_profiles: Vec<HarnessProfile>,
@@ -675,6 +678,8 @@ mod tests {
             "HarnessProfile",
             "HarnessProfileActionResponse",
             "HarnessTier",
+            "HarnessTypeActionResponse",
+            "HarnessTypeConfig",
             "HealthResponse",
             "ImportEntityCounts",
             "ImportHarnessProfileRequest",
@@ -765,6 +770,8 @@ mod tests {
             "UpdateFeedbackStatusResponse",
             "UpdateNodeHarnessesRequest",
             "UpdateNodeHarnessesResponse",
+            "UpdateProjectHarnessRequest",
+            "UpdateProjectHarnessResponse",
             "WorkflowCatalogResponse",
             "PatchRequirementRequest",
             "PersonaActionResponse",

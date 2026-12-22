@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use factory_domain::{
     HarnessAgentDirMode, HarnessCommandEnvelope, HarnessKind, HarnessTier, McpAllowlist, ModelSpec,
     MuxHandle, SpawnSpec, StageLaunchConfig, ThinkingLevel, builtin_pi_plain_profile,
-    resolve_mcp_allowlist,
+    resolve_effective_harness_capabilities,
 };
 use factory_mux::MultiplexerAdapter;
 use factory_transport::NodeTransport;
@@ -336,15 +336,17 @@ impl HarnessAdapter for PiHarnessAdapter {
                 .await?;
         }
 
-        // Write isolated opt-in mcp.json strictly from the merged Harness Profile + Persona allowlist.
-        let effective_mcp = resolve_mcp_allowlist(
-            &McpAllowlist::default(),
-            &profile.mcp_allowlist,
-            &cfg.persona.mcp_allowlist,
+        // Write isolated opt-in mcp.json strictly from HarnessType defaults (minus profile declines)
+        // + HarnessProfile additions + Persona additions.
+        let effective_caps = resolve_effective_harness_capabilities(
+            cfg.harness_type_config.as_ref(),
+            &profile,
+            &cfg.persona,
         );
-        let mcp_enabled = !effective_mcp.is_empty();
+        let mcp_enabled = !effective_caps.mcp_allowlist.is_empty();
         if mcp_enabled {
-            let mcp_json = serde_json::to_vec_pretty(&build_pi_mcp_json(&effective_mcp))?;
+            let mcp_json =
+                serde_json::to_vec_pretty(&build_pi_mcp_json(&effective_caps.mcp_allowlist))?;
             transport
                 .write_file_atomic(&agent_dir.join("mcp.json"), &mcp_json)
                 .await?;
@@ -474,7 +476,13 @@ impl HarnessAdapter for PiHarnessAdapter {
             prepared.bridge_extension_path.clone(),
         ];
 
-        for ext in &profile.extra_extensions {
+        let effective_caps = resolve_effective_harness_capabilities(
+            cfg.harness_type_config.as_ref(),
+            &profile,
+            &cfg.persona,
+        );
+
+        for ext in &effective_caps.extra_extensions {
             let expanded = expand_tilde_path(ext);
             command.push("-e".into());
             command.push(expanded.to_string_lossy().into_owned());
@@ -496,7 +504,7 @@ impl HarnessAdapter for PiHarnessAdapter {
         }
 
         command.push("--no-skills".into());
-        for skill in &profile.extra_skills {
+        for skill in &effective_caps.extra_skills {
             let expanded = expand_tilde_path(skill);
             command.push("--skill".into());
             command.push(expanded.to_string_lossy().into_owned());
@@ -613,12 +621,12 @@ mod tests {
                 mcp_allowlist,
                 default_harness_id: factory_domain::DEFAULT_HARNESS_ID.into(),
                 harness_priority: vec![],
-                harness_model_overrides: Default::default(),
             },
             initial_prompt: "Draft the plan.".into(),
             budget_cap_usd: None,
             trust_project_pi: trust,
             harness_profile: None,
+            harness_type_config: None,
         }
     }
 
@@ -826,6 +834,9 @@ mod tests {
             host_symlinks: vec!["plugin-oauth".into()],
             extra_extensions: vec!["/opt/ext/web-search/index.ts".into()],
             extra_skills: vec![],
+            declined_skills: vec![],
+            declined_extensions: vec![],
+            declined_mcp_servers: vec![],
             stage_env: BTreeMap::from([
                 ("FEATURE_FLAG".into(), "1".into()),
                 (
@@ -836,6 +847,8 @@ mod tests {
             env_passthrough: vec![],
             mcp_allowlist: McpAllowlist::default(),
             enabled_models: vec!["gw-a/model-1".into()],
+            default_models: vec![],
+            persona_models: Default::default(),
             writable_dirs: vec!["ledger".into()],
             catalog_refresh: None,
         });
@@ -858,6 +871,50 @@ mod tests {
         assert!(
             spec.command
                 .contains(&"/opt/ext/web-search/index.ts".to_string())
+        );
+
+        // HarnessType defaults inheritance + explicit profile decline check!
+        let mut type_cfg_test = cfg.clone();
+        type_cfg_test.harness_type_config = Some(factory_domain::HarnessTypeConfig {
+            kind: HarnessKind::Pi,
+            skills: vec![
+                "/opt/type-skill-a".into(),
+                "/opt/type-skill-declined".into(),
+            ],
+            extensions: vec![
+                "/opt/type-ext-keep.ts".into(),
+                "/opt/type-ext-skip.ts".into(),
+            ],
+            mcp_allowlist: McpAllowlist::default(),
+        });
+        type_cfg_test
+            .harness_profile
+            .as_mut()
+            .unwrap()
+            .declined_extensions = vec!["/opt/type-ext-skip.ts".into()];
+        type_cfg_test
+            .harness_profile
+            .as_mut()
+            .unwrap()
+            .declined_skills = vec!["/opt/type-skill-declined".into()];
+        let type_spec = adapter
+            .build_spawn_spec(&type_cfg_test, &prepared, "sess", "win")
+            .unwrap();
+        assert!(
+            type_spec
+                .command
+                .contains(&"/opt/type-ext-keep.ts".to_string())
+        );
+        assert!(
+            !type_spec
+                .command
+                .contains(&"/opt/type-ext-skip.ts".to_string())
+        );
+        assert!(type_spec.command.contains(&"/opt/type-skill-a".to_string()));
+        assert!(
+            !type_spec
+                .command
+                .contains(&"/opt/type-skill-declined".to_string())
         );
         // P0 #2 regression: Rex `--env` MUST remain strictly `FACTORY_STAGE_DIR` only, while
         // `stage.env.json` delivers non-secret `stage_env` to `factory-bridge.ts`!

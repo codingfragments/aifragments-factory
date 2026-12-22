@@ -209,6 +209,7 @@ fn rfc006_phase2_validates_credential_free_git_urls_without_secret_disclosure_an
         trust_project_pi: false,
         trust_project_workflows: false,
         strict_arch_blocking: false,
+        default_harness_id: None,
         created_at_ms: 1,
     };
     let repo = Repository {
@@ -353,6 +354,7 @@ async fn rfc006_phase2_production_bare_mirror_clone_refresh_and_origin_mismatch_
         trust_project_pi: false,
         trust_project_workflows: false,
         strict_arch_blocking: false,
+        default_harness_id: None,
         created_at_ms: 1,
     };
     let repo = Repository {
@@ -514,7 +516,6 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         },
         default_harness_id: DEFAULT_HARNESS_ID.into(),
         harness_priority: vec![],
-        harness_model_overrides: Default::default(),
     })
     .unwrap();
 
@@ -528,6 +529,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
             trust_project_pi: true,
             trust_project_workflows: false,
             strict_arch_blocking: false,
+            default_harness_id: None,
             created_at_ms: 100,
         },
         &[Repository {
@@ -1045,6 +1047,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
             trust_project_pi: false,
             trust_project_workflows: false,
             strict_arch_blocking: false,
+            default_harness_id: None,
             created_at_ms: 705,
         },
         &[Repository {
@@ -1385,6 +1388,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
                 trust_project_pi: false,
                 trust_project_workflows: false,
                 strict_arch_blocking: false,
+                default_harness_id: None,
                 created_at_ms: 1,
             },
             &[Repository {
