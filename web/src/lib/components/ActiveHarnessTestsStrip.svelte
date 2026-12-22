@@ -204,6 +204,14 @@
 										>
 											Open in Rex
 										</button>
+										<button
+											type="button"
+											onclick={() => void copyFocusCommand(session)}
+											title={session.manual_focus_command}
+											class="rounded border border-ctp-surface1 bg-ctp-mantle hover:bg-ctp-surface0 px-2 py-1 font-mono text-[10px] text-ctp-subtext1 cursor-pointer"
+										>
+											{copiedId === session.id ? 'Copied!' : 'Copy rex cmd'}
+										</button>
 									{/if}
 									{#if session.takeover_active}
 										<button
@@ -215,14 +223,6 @@
 											Handback
 										</button>
 									{/if}
-									<button
-										type="button"
-										onclick={() => void copyFocusCommand(session)}
-										title={session.manual_focus_command}
-										class="rounded border border-ctp-surface1 bg-ctp-mantle hover:bg-ctp-surface0 px-2 py-1 font-mono text-[10px] text-ctp-subtext1 cursor-pointer"
-									>
-										{copiedId === session.id ? 'Copied!' : 'Copy rex cmd'}
-									</button>
 									<button
 										type="button"
 										disabled={isBusy}

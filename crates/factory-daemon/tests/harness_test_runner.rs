@@ -1803,6 +1803,11 @@ async fn failed_spawn_with_failed_kill_session_preserves_recoverable_ownership_a
     assert_eq!(listed.sessions.len(), 1);
     let orphan = &listed.sessions[0];
     assert!(orphan.mux_handle.block_id.is_empty());
+    assert!(
+        !orphan.manual_focus_command.contains("kill"),
+        "orphan focus hint must never be a destructive kill command: {}",
+        orphan.manual_focus_command
+    );
     let orphan_root = state.harness_test_dir(&orphan.id).unwrap();
     assert!(orphan_root.exists());
 

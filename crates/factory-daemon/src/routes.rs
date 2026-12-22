@@ -5299,7 +5299,7 @@ async fn post_start_harness_test(
                 stage_dir: stage_dir.to_string_lossy().into_owned(),
                 scratch_workspace,
                 mux_handle: orphan_handle,
-                manual_focus_command: format!("rex kill {rex_session_id}"),
+                manual_focus_command: "rex ls".into(),
                 primary_model: None,
                 model_chain: Vec::new(),
                 agent_dir_mode: profile.agent_dir_mode,
