@@ -409,6 +409,14 @@ pub fn resolve_harness_type_file_path(
             other.slug()
         ));
     }
+    // Reject occupied canonical paths even on case-insensitive filesystems (e.g. `PI.YAML` owned by another kind).
+    if canonical.exists() {
+        return Err(format!(
+            "cannot write `{}` for harness-type `{}`: destination path is already occupied on disk",
+            canonical.display(),
+            kind.slug()
+        ));
+    }
     Ok((canonical, false))
 }
 
@@ -535,6 +543,12 @@ pub fn resolve_harness_file_path(config_dir: &Path, id: &str) -> Result<(PathBuf
     if let Some(other_id) = canonical_owner {
         return Err(format!(
             "cannot write `{}` for harness `{id}`: file is already owned by harness `{other_id}`",
+            canonical.display()
+        ));
+    }
+    if canonical.exists() {
+        return Err(format!(
+            "cannot write `{}` for harness `{id}`: destination path is already occupied on disk",
             canonical.display()
         ));
     }

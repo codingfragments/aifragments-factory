@@ -171,7 +171,7 @@
 		field: 'declined_skills' | 'declined_extensions' | 'declined_mcp_servers',
 		value: string
 	) {
-		if (!selectedProfile || updatingCapability) return;
+		if (!selectedProfile || profileMutationBusy) return;
 		updatingCapability = true;
 		try {
 			const updated = deepClonePlain(selectedProfile);
@@ -193,7 +193,7 @@
 	let chainSaving = $state(false);
 
 	function openEditDefaultModelsModal() {
-		if (!selectedProfile) return;
+		if (!selectedProfile || profileMutationBusy) return;
 		chainMode = 'default';
 		chainPersona = null;
 		chainUseHarnessDefault = false;
@@ -207,7 +207,7 @@
 	}
 
 	function openEditPersonaMappingModal(persona: ResolvedPersona) {
-		if (!selectedProfile) return;
+		if (!selectedProfile || profileMutationBusy) return;
 		chainMode = 'persona';
 		chainPersona = deepClonePlain(persona);
 		const explicit = selectedProfile.persona_models?.[persona.id];
@@ -298,7 +298,7 @@
 	let bulkError = $state<string | null>(null);
 
 	function openBulkMapModal() {
-		if (!selectedProfile) return;
+		if (!selectedProfile || profileMutationBusy) return;
 		bulkPersonaIds = personas.map((p) => p.id);
 		const first = selectedCatalog?.models[0];
 		const second = selectedCatalog?.models[1];
@@ -356,6 +356,9 @@
 	let hRefreshTimeout = $state(45);
 	let harnessSaveError = $state<string | null>(null);
 	let savingHarness = $state(false);
+	const profileMutationBusy = $derived(
+		updatingCapability || savingHarness || chainSaving || bulkBusy
+	);
 
 	function openCreateHarnessModal(seed?: HarnessProfile) {
 		harnessEditingId = null;
@@ -371,6 +374,7 @@
 	}
 
 	function openEditHarnessModal(profile: HarnessProfile) {
+		if (profileMutationBusy) return;
 		harnessEditingId = profile.id;
 		populateHarnessForm(deepClonePlain(profile));
 		harnessSaveError = null;
@@ -751,8 +755,9 @@
 						{/if}
 						<button
 							type="button"
+							disabled={profileMutationBusy}
 							onclick={() => openEditHarnessModal(selectedProfile)}
-							class="rounded border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2.5 py-1 text-[11px] text-ctp-text cursor-pointer"
+							class="rounded border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2.5 py-1 text-[11px] text-ctp-text cursor-pointer disabled:opacity-50"
 						>
 							Edit Settings…
 						</button>
@@ -825,15 +830,17 @@
 							<div class="flex items-center gap-2">
 								<button
 									type="button"
+									disabled={profileMutationBusy}
 									onclick={openEditDefaultModelsModal}
-									class="rounded border border-ctp-surface1 bg-ctp-mantle hover:bg-ctp-surface0 px-2.5 py-1 text-[11px] text-ctp-text cursor-pointer"
+									class="rounded border border-ctp-surface1 bg-ctp-mantle hover:bg-ctp-surface0 px-2.5 py-1 text-[11px] text-ctp-text cursor-pointer disabled:opacity-50"
 								>
 									Edit Default Chain…
 								</button>
 								<button
 									type="button"
+									disabled={profileMutationBusy}
 									onclick={openBulkMapModal}
-									class="rounded border border-ctp-lavender/50 bg-ctp-lavender/15 hover:bg-ctp-lavender/25 px-2.5 py-1 text-[11px] font-medium text-ctp-lavender cursor-pointer"
+									class="rounded border border-ctp-lavender/50 bg-ctp-lavender/15 hover:bg-ctp-lavender/25 px-2.5 py-1 text-[11px] font-medium text-ctp-lavender cursor-pointer disabled:opacity-50"
 								>
 									Bulk Assign Personas…
 								</button>
@@ -920,8 +927,9 @@
 											<td class="py-2.5 text-right">
 												<button
 													type="button"
+													disabled={profileMutationBusy}
 													onclick={() => openEditPersonaMappingModal(persona)}
-													class="rounded border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2.5 py-1 text-[11px] font-medium text-ctp-text cursor-pointer"
+													class="rounded border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2.5 py-1 text-[11px] font-medium text-ctp-text cursor-pointer disabled:opacity-50"
 												>
 													Pick Models…
 												</button>
@@ -965,7 +973,7 @@
 												</span>
 												<button
 													type="button"
-													disabled={updatingCapability}
+													disabled={profileMutationBusy}
 													onclick={() => void toggleDeclinedCapability('declined_extensions', ext)}
 													class="shrink-0 rounded border px-2 py-0.5 text-[10px] cursor-pointer disabled:opacity-50 {declined
 														? 'border-ctp-red/40 bg-ctp-red/10 text-ctp-red'
@@ -988,7 +996,7 @@
 												</span>
 												<button
 													type="button"
-													disabled={updatingCapability}
+													disabled={profileMutationBusy}
 													onclick={() => void toggleDeclinedCapability('declined_skills', sk)}
 													class="shrink-0 rounded border px-2 py-0.5 text-[10px] cursor-pointer disabled:opacity-50 {declined
 														? 'border-ctp-red/40 bg-ctp-red/10 text-ctp-red'
@@ -1011,7 +1019,7 @@
 												</span>
 												<button
 													type="button"
-													disabled={updatingCapability}
+													disabled={profileMutationBusy}
 													onclick={() => void toggleDeclinedCapability('declined_mcp_servers', srv.name)}
 													class="shrink-0 rounded border px-2 py-0.5 text-[10px] cursor-pointer disabled:opacity-50 {declined
 														? 'border-ctp-red/40 bg-ctp-red/10 text-ctp-red'

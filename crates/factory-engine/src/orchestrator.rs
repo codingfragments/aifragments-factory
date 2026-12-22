@@ -1000,6 +1000,62 @@ impl FactoryEngine {
         }
 
         let pre_spawn_res: EngineResult<(String, SpawnSpec, String)> = async {
+            // Run-to-Node Pinning Invariant: enforce pinned Node identity, Node existence, AND
+            // target Harness resolution BEFORE any worker-side transport writes (worktrees,
+            // bundles, or artifact inputs)!
+            let stage_harness_override: Option<String> = if !is_legacy_v1_yaml(&run.workflow_yaml)
+                && let Ok(wf_v2) = parse_and_validate_workflow_v2(&run.workflow_yaml)
+            {
+                let in_loop = attempt.change_id.is_some()
+                    && stage_is_inside_change_loop(&wf_v2, &attempt.stage_id);
+                find_stage_v2(&wf_v2, &attempt.stage_id, in_loop)
+                    .ok()
+                    .and_then(|st| st.harness.clone())
+            } else {
+                None
+            };
+            let (resolved_harness_profile, resolved_harness_type_cfg) = with_store(store, |s| {
+                if let Some(ref pinned) = attempt.node_id
+                    && pinned != self.transport.node_id()
+                {
+                    return Err(EngineError::InvalidState(format!(
+                        "attempt `{}` is pinned to node `{}` but executing transport is `{}` (all stages in one Run stay on the same Node)",
+                        attempt.id,
+                        pinned.as_str(),
+                        self.transport.node_id().as_str()
+                    )));
+                }
+                let profiles = s.list_harness_profiles()?;
+                let all_nodes = s.list_nodes()?;
+                let exec_node_id = attempt
+                    .node_id
+                    .as_ref()
+                    .map(|n| n.as_str())
+                    .unwrap_or(self.transport.node_id().as_str());
+                let node = all_nodes.into_iter().find(|n| n.id.as_str() == exec_node_id);
+                if attempt.node_id.is_some() && node.is_none() {
+                    return Err(EngineError::NotFound {
+                        entity: "node",
+                        id: exec_node_id.to_string(),
+                    });
+                }
+                let mut resolved = resolve_target_harness_for_stage(
+                    stage_harness_override.as_deref(),
+                    project.default_harness_id.as_deref(),
+                    persona,
+                    node.as_ref(),
+                    &profiles,
+                )?;
+                if resolved.agent_dir_mode == HarnessAgentDirMode::FactoryManaged {
+                    let config_root = self.effective_config_dir();
+                    let resolved_dir =
+                        factory_harness::resolve_profile_agent_dir(&resolved, &config_root);
+                    resolved.managed_agent_dir = Some(resolved_dir.to_string_lossy().into_owned());
+                }
+                let type_cfg = s.get_harness_type(resolved.kind)?;
+                Ok((resolved, type_cfg))
+            })?;
+
             let (all_docs, fts_hits) = with_store(store, |s| {
             let all_docs = s.list_memory_docs()?;
             let combined_query_text = format!("{} {}", requirement.title, requirement.description);
@@ -1298,63 +1354,6 @@ impl FactoryEngine {
                 write_verified_artifact_inputs(self.transport.as_ref(), &stage_dir, &ordered_pairs)
                     .await?;
         }
-
-        let stage_harness_override: Option<String> = if !is_legacy_v1_yaml(&run.workflow_yaml)
-            && let Ok(wf_v2) = parse_and_validate_workflow_v2(&run.workflow_yaml)
-        {
-            let in_loop = attempt.change_id.is_some()
-                && stage_is_inside_change_loop(&wf_v2, &attempt.stage_id);
-            find_stage_v2(&wf_v2, &attempt.stage_id, in_loop)
-                .ok()
-                .and_then(|st| st.harness.clone())
-        } else {
-            None
-        };
-
-        let (resolved_harness_profile, resolved_harness_type_cfg) = with_store(store, |s| {
-            // Run-to-Node Pinning Invariant: verify an explicitly pinned attempt matches the
-            // executing transport and that its pinned Node record exists before any worker work!
-            if let Some(ref pinned) = attempt.node_id
-                && pinned != self.transport.node_id()
-            {
-                return Err(EngineError::InvalidState(format!(
-                    "attempt `{}` is pinned to node `{}` but executing transport is `{}` (all stages in one Run stay on the same Node)",
-                    attempt.id,
-                    pinned.as_str(),
-                    self.transport.node_id().as_str()
-                )));
-            }
-            let profiles = s.list_harness_profiles()?;
-            let all_nodes = s.list_nodes()?;
-            let exec_node_id = attempt
-                .node_id
-                .as_ref()
-                .map(|n| n.as_str())
-                .unwrap_or(self.transport.node_id().as_str());
-            let node = all_nodes.into_iter().find(|n| n.id.as_str() == exec_node_id);
-            if attempt.node_id.is_some() && node.is_none() && !s.list_nodes()?.is_empty() {
-                return Err(EngineError::NotFound {
-                    entity: "node",
-                    id: exec_node_id.to_string(),
-                });
-            }
-            let mut resolved = resolve_target_harness_for_stage(
-                stage_harness_override.as_deref(),
-                project.default_harness_id.as_deref(),
-                persona,
-                node.as_ref(),
-                &profiles,
-            )?;
-            // Resolve managed agent dir using the shared canonical policy (same config_dir as daemon).
-            if resolved.agent_dir_mode == HarnessAgentDirMode::FactoryManaged {
-                let config_root = self.effective_config_dir();
-                let resolved_dir =
-                    factory_harness::resolve_profile_agent_dir(&resolved, &config_root);
-                resolved.managed_agent_dir = Some(resolved_dir.to_string_lossy().into_owned());
-            }
-            let type_cfg = s.get_harness_type(resolved.kind)?;
-            Ok((resolved, type_cfg))
-        })?;
 
         let mut effective_persona = persona.clone();
         effective_persona.models = resolved_harness_profile
