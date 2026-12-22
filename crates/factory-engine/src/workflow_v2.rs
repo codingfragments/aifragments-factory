@@ -718,6 +718,8 @@ stages:
     board_column: implement
     source: plan.yaml#changes
     execution: dependency_dag
+    max_concurrent_changes: 3
+    concurrency_policy: block_on_overlap
     transitions:
       all_merged: compound_docs
       plan_invalidated: plan_waves
@@ -1394,6 +1396,8 @@ stages:
     board_column: implement
     source: plan.yaml#changes
     execution: dependency_dag
+    max_concurrent_changes: 4
+    concurrency_policy: block_on_overlap
     transitions:
       all_merged: compound_docs
       plan_invalidated: plan
@@ -1648,6 +1652,8 @@ stages:
     board_column: implement
     source: plan.yaml#changes
     execution: sequential
+    max_concurrent_changes: 1
+    concurrency_policy: block_on_overlap
     transitions:
       all_merged: retro_docs
       plan_invalidated: shard_stories

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildRunTaskDag } from './dag';
+import { buildRunTaskDag, nextBulkLaneCollapseState } from './dag';
 import { createStaticDemoSnapshot } from './demo-snapshot';
 
 describe('Interactive Task-History DAG engine (M1b PR 1)', () => {
@@ -277,6 +277,55 @@ describe('Interactive Task-History DAG engine (M1b PR 1)', () => {
 		const reviewNode = dag.nodes.find((n) => n.id === 'att:att-atlas-rev-1');
 		expect(reviewNode?.artifactCount).toBe(2);
 		expect(reviewNode?.hasPendingGate).toBe(true);
+	});
+
+	it('supports collapsing Plan swimlanes (hiding child Changes) and Change swimlanes (hiding StageAttempts)', () => {
+		const snapshot = createStaticDemoSnapshot();
+		const full = buildRunTaskDag(snapshot, 'run-atlas-stacked-v2')!;
+		const collapsedPlan = buildRunTaskDag(snapshot, 'run-atlas-stacked-v2', {
+			collapsedPlanIds: new Set(['plan-atlas-gw-v2'])
+		})!;
+		expect(collapsedPlan.lanes.length).toBeLessThan(full.lanes.length);
+		const planLane = collapsedPlan.lanes.find((l) => l.entityId === 'plan-atlas-gw-v2');
+		expect(planLane?.collapsible).toBe(true);
+		expect(planLane?.collapsed).toBe(true);
+		expect(
+			collapsedPlan.nodes.filter((n) => n.kind === 'change' && n.change?.plan_id === 'plan-atlas-gw-v2')
+		).toHaveLength(0);
+
+		const changeWithAttempts = snapshot.changes.find(
+			(c) =>
+				c.plan_id === 'plan-atlas-gw-v2' &&
+				snapshot.stage_attempts.some((a) => a.change_id === c.id)
+		)!;
+		const collapsedChange = buildRunTaskDag(snapshot, 'run-atlas-stacked-v2', {
+			collapsedChangeIds: new Set([changeWithAttempts.id])
+		})!;
+		const chLane = collapsedChange.lanes.find((l) => l.entityId === changeWithAttempts.id);
+		expect(chLane?.collapsible).toBe(true);
+		expect(chLane?.collapsed).toBe(true);
+		expect(collapsedChange.nodes.some((n) => n.id === `change:${changeWithAttempts.id}`)).toBe(true);
+		expect(
+			collapsedChange.nodes.filter(
+				(n) => n.kind === 'attempt' && n.attempt?.change_id === changeWithAttempts.id
+			)
+		).toHaveLength(0);
+
+		// Pass 5 P1 #1: Bulk "Expand all lanes" MUST expand collapsed Plans even when 0 Change lanes are visible
+		// AND when mixed Plans (one collapsed, one expanded) exist!
+		const onlyCollapsedPlan = nextBulkLaneCollapseState([], ['plan-atlas-gw-v2'], []);
+		expect(onlyCollapsedPlan.shouldExpandAll).toBe(true);
+		expect(onlyCollapsedPlan.nextCollapsedPlanIds).toEqual([]);
+		expect(onlyCollapsedPlan.nextCollapsedChangeIds).toEqual([]);
+
+		const mixedCollapsedPlan = nextBulkLaneCollapseState(
+			['ch-visible-1'],
+			['plan-atlas-gw-v1'],
+			[]
+		);
+		expect(mixedCollapsedPlan.shouldExpandAll).toBe(true);
+		expect(mixedCollapsedPlan.nextCollapsedPlanIds).toEqual([]);
+		expect(mixedCollapsedPlan.nextCollapsedChangeIds).toEqual([]);
 	});
 
 	it('returns null for an unknown runId', () => {

@@ -88,6 +88,11 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                         "items": { "type": "string" },
                         "description": "Optional target repository slugs or IDs."
                     },
+                    "work_kind": {
+                        "type": "string",
+                        "enum": ["story", "feature", "improvement", "bug", "refactor", "spike", "docs"],
+                        "description": "Optional work type (inferred from labels when omitted)."
+                    },
                     "priority": { "type": "string", "enum": ["urgent", "high", "normal", "low"] },
                     "labels": { "type": "array", "items": { "type": "string" } },
                     "preferred_workflow": { "type": "string", "description": "Optional workflow playbook ID hint." },
@@ -305,6 +310,8 @@ async fn execute_mcp_tool(
                 #[serde(default)]
                 repos: Vec<String>,
                 #[serde(default)]
+                work_kind: Option<RequirementWorkKind>,
+                #[serde(default)]
                 priority: RequirementPriority,
                 #[serde(default)]
                 labels: Vec<String>,
@@ -345,6 +352,7 @@ async fn execute_mcp_tool(
                     title: parsed.title,
                     description: parsed.description,
                     target_repo_ids: parsed.repos,
+                    work_kind: parsed.work_kind,
                     priority: parsed.priority,
                     labels: parsed.labels,
                     preferred_workflow_id: parsed.preferred_workflow,
@@ -688,6 +696,7 @@ mod tests {
                 &PromoteFeedbackRequest {
                     project_id: None,
                     target_repo_ids: vec![],
+                    work_kind: Default::default(),
                     priority: RequirementPriority::High,
                     labels: vec!["ops".into()],
                     preferred_workflow_id: None,

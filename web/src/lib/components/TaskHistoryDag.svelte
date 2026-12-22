@@ -1,6 +1,13 @@
 <script lang="ts">
 	import { formatRunStatus, formatStageKind, stageKindBadgeClasses } from '$lib/board';
-	import { buildRunTaskDag, type DagEdge, type DagNode } from '$lib/dag';
+	import DagViewport from '$lib/components/DagViewport.svelte';
+	import {
+		buildRunTaskDag,
+		nextBulkLaneCollapseState,
+		type DagEdge,
+		type DagLane,
+		type DagNode
+	} from '$lib/dag';
 	import type { ArchCheckReport, FactorySnapshot, RunStatus } from '$lib/generated';
 	import { missionStore } from '$lib/store.svelte';
 
@@ -11,11 +18,73 @@
 
 	let { snapshot, runId }: Props = $props();
 
+	const instanceUid = $props.id();
 	let showSupersededPlans = $state(true);
+	let collapsedPlanIds = $state<string[]>([]);
+	let collapsedChangeIds = $state<string[]>([]);
 	let selectedNodeId = $state<string | null>(null);
 	let activeArtifactId = $state<string | null>(null);
 
-	const dag = $derived(buildRunTaskDag(snapshot, runId, { showSupersededPlans }));
+	const collapsedPlansSet = $derived(new Set(collapsedPlanIds));
+	const collapsedChangesSet = $derived(new Set(collapsedChangeIds));
+
+	const dag = $derived(
+		buildRunTaskDag(snapshot, runId, {
+			showSupersededPlans,
+			collapsedPlanIds: collapsedPlansSet,
+			collapsedChangeIds: collapsedChangesSet
+		})
+	);
+
+	$effect(() => {
+		const _rid = runId;
+		collapsedPlanIds = [];
+		collapsedChangeIds = [];
+		selectedNodeId = null;
+	});
+
+	const collapsibleChangeIds = $derived(
+		(dag?.lanes ?? [])
+			.filter((l) => l.entityKind === 'change' && l.collapsible && l.entityId)
+			.map((l) => l.entityId!)
+	);
+	const bulkLaneAction = $derived(
+		nextBulkLaneCollapseState(collapsibleChangeIds, collapsedPlanIds, collapsedChangeIds)
+	);
+
+	function toggleLaneCollapse(lane: DagLane) {
+		if (!lane.collapsible || !lane.entityId || !lane.entityKind) return;
+		if (lane.entityKind === 'plan') {
+			if (collapsedPlansSet.has(lane.entityId)) {
+				collapsedPlanIds = collapsedPlanIds.filter((id) => id !== lane.entityId);
+			} else {
+				collapsedPlanIds = [...collapsedPlanIds, lane.entityId];
+			}
+		} else {
+			if (collapsedChangesSet.has(lane.entityId)) {
+				collapsedChangeIds = collapsedChangeIds.filter((id) => id !== lane.entityId);
+			} else {
+				collapsedChangeIds = [...collapsedChangeIds, lane.entityId];
+			}
+		}
+	}
+
+	function toggleAllChangesCollapse() {
+		const next = nextBulkLaneCollapseState(
+			collapsibleChangeIds,
+			collapsedPlanIds,
+			collapsedChangeIds
+		);
+		collapsedPlanIds = next.nextCollapsedPlanIds;
+		collapsedChangeIds = next.nextCollapsedChangeIds;
+	}
+
+	function handleLaneToggleKeydown(e: KeyboardEvent, lane: DagLane) {
+		if (e.key === 'Enter' || e.key === ' ') {
+			e.preventDefault();
+			toggleLaneCollapse(lane);
+		}
+	}
 
 	const selectedNode = $derived.by((): DagNode | null => {
 		if (!dag || dag.nodes.length === 0) return null;
@@ -91,9 +160,9 @@
 		if (node.kind === 'change') {
 			return node.change?.branch_strategy === 'stacked' ? 'STACKED' : 'CHANGE';
 		}
-		if (node.stageKind === 'human') return 'HUMAN';
-		if (node.stageKind === 'wait') return 'WAIT';
-		return 'HARNESS';
+		if (node.stageKind === 'human') return 'HUMAN GATE';
+		if (node.stageKind === 'wait') return 'EXTERNAL WAIT';
+		return 'AI AGENT';
 	}
 
 	function edgeStroke(edge: DagEdge): string {
@@ -105,7 +174,7 @@
 			case 'stack_dep':
 				return 'var(--ctp-teal)';
 			case 'depends_on':
-				return 'var(--ctp-sky)';
+				return 'var(--ctp-status-blue)';
 			case 'contains':
 				return 'var(--ctp-overlay1)';
 			default:
@@ -204,7 +273,7 @@
 						<span class="h-2 w-2 rounded-full bg-ctp-teal"></span> Stacked PR (Git)
 					</span>
 					<span class="inline-flex items-center gap-1">
-						<span class="h-2 w-2 rounded-full bg-ctp-sky"></span> Logical Depends On
+						<span class="h-2 w-2 rounded-full bg-ctp-status-blue"></span> Logical Depends On
 					</span>
 					<span class="inline-flex items-center gap-1">
 						<span class="h-2 w-2 rounded-full bg-ctp-yellow"></span> Human Gate
@@ -215,31 +284,50 @@
 				</div>
 			</div>
 
-			{#if dag.stats.supersededPlanCount > 0}
-				<label class="inline-flex items-center gap-2 text-xs text-ctp-subtext1 cursor-pointer select-none">
-					<input
-						type="checkbox"
-						bind:checked={showSupersededPlans}
-						class="accent-ctp-lavender cursor-pointer"
-					/>
-					Show superseded plans ({dag.stats.supersededPlanCount})
-				</label>
-			{/if}
+			<div class="flex flex-wrap items-center gap-3">
+				{#if collapsibleChangeIds.length > 0 || collapsedPlanIds.length > 0}
+					<button
+						type="button"
+						onclick={toggleAllChangesCollapse}
+						class="rounded border border-ctp-teal/45 bg-ctp-teal/10 hover:bg-ctp-teal/18 px-2 py-0.5 font-mono text-[10px] text-ctp-teal transition cursor-pointer"
+					>
+						{bulkLaneAction.shouldExpandAll
+							? '▸ Expand all lanes'
+							: '▾ Collapse change attempts'}
+					</button>
+				{/if}
+
+				{#if dag.stats.supersededPlanCount > 0}
+					<label class="inline-flex items-center gap-2 text-xs text-ctp-subtext1 cursor-pointer select-none">
+						<input
+							type="checkbox"
+							bind:checked={showSupersededPlans}
+							class="accent-ctp-lavender cursor-pointer"
+						/>
+						Show superseded plans ({dag.stats.supersededPlanCount})
+					</label>
+				{/if}
+			</div>
 		</div>
 
-		<!-- Interactive Scrollable SVG Canvas -->
-		<div class="overflow-x-auto bg-ctp-crust/55 p-2">
-			<svg
-				width={dag.width}
-				height={dag.height}
-				viewBox="0 0 {dag.width} {dag.height}"
-				role="group"
-				aria-label="Interactive Task-History DAG for run {runId}"
-				class="block"
+		<!-- Unified Zoomable, Drag-Pannable SVG Canvas (shared with WorkflowStepsDag) -->
+		<div class="p-3">
+			<DagViewport
+				resetKey={runId}
+				contentWidth={dag.width}
+				contentHeight={dag.height}
+				svgRole="group"
+				ariaLabel="Interactive Task-History DAG for run {runId}"
 			>
-				<defs>
+				{#snippet toolbarLeft()}
+					<span class="font-mono text-[10px] text-ctp-subtext0">
+						Click any node to inspect · Collapse Plan/Change swimlanes to focus
+					</span>
+				{/snippet}
+
+				{#snippet defs()}
 					<marker
-						id="dag-arrow-forward"
+						id="dag-arrow-forward-{instanceUid}"
 						viewBox="0 0 10 10"
 						refX="9"
 						refY="5"
@@ -250,7 +338,7 @@
 						<path d="M 0 1 L 10 5 L 0 9 z" fill="var(--ctp-blue)" />
 					</marker>
 					<marker
-						id="dag-arrow-backtrack"
+						id="dag-arrow-backtrack-{instanceUid}"
 						viewBox="0 0 10 10"
 						refX="9"
 						refY="5"
@@ -261,7 +349,7 @@
 						<path d="M 0 1 L 10 5 L 0 9 z" fill="var(--ctp-peach)" />
 					</marker>
 					<marker
-						id="dag-arrow-replan"
+						id="dag-arrow-replan-{instanceUid}"
 						viewBox="0 0 10 10"
 						refX="9"
 						refY="5"
@@ -272,7 +360,7 @@
 						<path d="M 0 1 L 10 5 L 0 9 z" fill="var(--ctp-lavender)" />
 					</marker>
 					<marker
-						id="dag-arrow-stack_dep"
+						id="dag-arrow-stack_dep-{instanceUid}"
 						viewBox="0 0 10 10"
 						refX="9"
 						refY="5"
@@ -283,7 +371,7 @@
 						<path d="M 0 1 L 10 5 L 0 9 z" fill="var(--ctp-teal)" />
 					</marker>
 					<marker
-						id="dag-arrow-depends_on"
+						id="dag-arrow-depends_on-{instanceUid}"
 						viewBox="0 0 10 10"
 						refX="9"
 						refY="5"
@@ -291,10 +379,10 @@
 						markerHeight="6"
 						orient="auto-start-reverse"
 					>
-						<path d="M 0 1 L 10 5 L 0 9 z" fill="var(--ctp-sky)" />
+						<path d="M 0 1 L 10 5 L 0 9 z" fill="var(--ctp-status-blue)" />
 					</marker>
 					<marker
-						id="dag-arrow-contains"
+						id="dag-arrow-contains-{instanceUid}"
 						viewBox="0 0 10 10"
 						refX="9"
 						refY="5"
@@ -304,9 +392,9 @@
 					>
 						<path d="M 0 1 L 10 5 L 0 9 z" fill="var(--ctp-overlay1)" />
 					</marker>
-				</defs>
+				{/snippet}
 
-				<!-- Swimlane bands -->
+				<!-- Swimlane bands with inline Collapse/Expand controls -->
 				{#each dag.lanes as lane (lane.id)}
 					<g opacity={lane.superseded ? 0.62 : 1}>
 						<rect
@@ -319,9 +407,51 @@
 							stroke="var(--ctp-surface0)"
 							stroke-width="1"
 						/>
+						{#if lane.collapsible}
+							{@const noun = lane.entityKind === 'plan' ? 'changes' : 'attempts'}
+							{@const toggleLabel = lane.collapsed
+								? `▸ Expand ${lane.childCount ?? ''} ${noun}`
+								: `▾ Collapse`}
+							<g
+								data-dag-interactive
+								role="button"
+								tabindex="0"
+								aria-expanded={!lane.collapsed}
+								aria-label="{lane.collapsed ? 'Expand' : 'Collapse'} {lane.title}"
+								class="cursor-pointer"
+								onclick={(e) => {
+									e.stopPropagation();
+									toggleLaneCollapse(lane);
+								}}
+								onkeydown={(e) => handleLaneToggleKeydown(e, lane)}
+							>
+								<rect
+									x="18"
+									y={lane.y + 4}
+									width={lane.collapsed ? 132 : 80}
+									height="17"
+									rx="4"
+									fill="var(--ctp-base)"
+									stroke="var(--ctp-teal)"
+									stroke-opacity="0.7"
+									stroke-width="0.9"
+								/>
+								<text
+									x={lane.collapsed ? 84 : 58}
+									y={lane.y + 15.5}
+									text-anchor="middle"
+									fill="var(--ctp-teal)"
+									font-size="8.8"
+									font-weight="700"
+									font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+								>
+									{toggleLabel}
+								</text>
+							</g>
+						{/if}
 						<text
-							x="22"
-							y={lane.y + 17}
+							x={lane.collapsible ? (lane.collapsed ? 160 : 108) : 22}
+							y={lane.y + 16.5}
 							fill="var(--ctp-subtext0)"
 							font-size="10.5"
 							font-weight="600"
@@ -331,7 +461,7 @@
 						</text>
 						<text
 							x={dag.width - 22}
-							y={lane.y + 17}
+							y={lane.y + 16.5}
 							text-anchor="end"
 							fill="var(--ctp-overlay1)"
 							font-size="10"
@@ -351,7 +481,7 @@
 							stroke={edgeStroke(edge)}
 							stroke-width={edge.kind === 'backtrack' || edge.kind === 'replan' ? 2 : 1.5}
 							stroke-dasharray={edgeDash(edge)}
-							marker-end="url(#dag-arrow-{edge.kind})"
+							marker-end="url(#dag-arrow-{edge.kind}-{instanceUid})"
 							opacity={edge.kind === 'contains' ? 0.7 : 0.92}
 						/>
 						{#if edge.label}
@@ -374,6 +504,7 @@
 					{@const isSelected = selectedNode?.id === node.id}
 					{@const stroke = nodeAccentStroke(node)}
 					<g
+						data-dag-interactive
 						role="button"
 						tabindex="0"
 						aria-label="{node.kind}: {node.label} ({node.status})"
@@ -467,7 +598,7 @@
 						</text>
 					</g>
 				{/each}
-			</svg>
+			</DagViewport>
 		</div>
 
 		<!-- Synchronized Node Inspector & Inline Artifact Viewer -->

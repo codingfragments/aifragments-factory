@@ -847,6 +847,7 @@ mod tests {
             workflow_family: "feature-sdlc".into(),
             status: RequirementStatus::Active,
             external_ref: None,
+            work_kind: Default::default(),
             priority: RequirementPriority::Normal,
             labels: vec![],
             preferred_workflow_id: None,
@@ -3235,6 +3236,7 @@ mod tests {
                                 title: "RFC-004 Production V2 Run".into(),
                                 description: "Verify zero-harness enqueue -> discover -> discuss -> re_discover restart".into(),
                                 target_repo_ids: vec![created.repositories[0].id.clone()],
+                                work_kind: None,
                                 workflow_yaml: Some(factory_engine::FEATURE_SDLC_V2_YAML.into()),
                             })
                             .unwrap(),
@@ -4321,6 +4323,7 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                             title: "Full E2E V2 Lifecycle".into(),
                             description: "Prove plan_signoff -> Change -> push_pr -> sensor -> merge -> complete".into(),
                             target_repo_ids: vec![repo_id.clone()],
+                            work_kind: None,
                             workflow_yaml: Some(factory_engine::FEATURE_SDLC_V2_YAML.into()),
                         })
                         .unwrap(),
@@ -4965,6 +4968,7 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                             title: "Refactor authentication token middleware and session cache across API".into(),
                             description: "Two stacked changes in one repo".into(),
                             target_repo_ids: vec![repo_id.clone()],
+                            work_kind: None,
                             workflow_yaml: Some(factory_engine::REFACTOR_STACKED_V2_YAML.into()),
                         })
                         .unwrap(),
@@ -5505,6 +5509,7 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                             title: "Urgent bugfix".into(),
                             description: "Verify singleton merge cannot complete without verified PR integration".into(),
                             target_repo_ids: vec![repo_id.clone()],
+                            work_kind: None,
                             workflow_yaml: Some(factory_engine::BUGFIX_FAST_V2_YAML.into()),
                         })
                         .unwrap(),
@@ -5789,6 +5794,7 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                                     title: "Reg8 Stacked Replan & Conflict".into(),
                                     description: "Verify all 8 regression scenarios".into(),
                                     target_repo_ids: vec![repo_a_id.clone(), repo_b_id.clone()],
+                                    work_kind: None,
                                     workflow_yaml: Some(
                                         factory_engine::REFACTOR_STACKED_V2_YAML.into(),
                                     ),
@@ -6370,6 +6376,7 @@ stages:
                                     description: "Human $completed must verify PR integration"
                                         .into(),
                                     target_repo_ids: vec![repo_a_id.clone()],
+                                    work_kind: None,
                                     workflow_yaml: Some(human_wf_yaml.into()),
                                 })
                                 .unwrap(),
@@ -6797,6 +6804,7 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                                     title: "True 3-Deep Stack & Conflict Pipeline".into(),
                                     description: "Exercise full conflict-to-merge & restart".into(),
                                     target_repo_ids: vec![repo_a_id.clone()],
+                                    work_kind: None,
                                     workflow_yaml: Some(
                                         factory_engine::REFACTOR_STACKED_V2_YAML.into(),
                                     ),
@@ -7395,6 +7403,7 @@ stages:
                                     description: "Real crash after Repo A merge before Repo B"
                                         .into(),
                                     target_repo_ids: vec![repo_a_id.clone(), repo_b_id.clone()],
+                                    work_kind: None,
                                     workflow_yaml: Some(two_repo_human_wf.into()),
                                 })
                                 .unwrap(),
@@ -7821,6 +7830,7 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                                         "Verify P0 #1 and P0 #2 serialized dual-repo conflict"
                                             .into(),
                                     target_repo_ids: vec![repo_a_id.clone(), repo_b_id.clone()],
+                                    work_kind: None,
                                     workflow_yaml: Some(
                                         factory_engine::REFACTOR_STACKED_V2_YAML.into(),
                                     ),
@@ -9065,6 +9075,7 @@ stages:
                                     title: "HumanGate Conflict Policy".into(),
                                     description: "Verify P1 #2 and P1 #4".into(),
                                     target_repo_ids: vec![repo_a_id.clone()],
+                                    work_kind: None,
                                     workflow_yaml: Some(hg_wf.into()),
                                 })
                                 .unwrap(),
@@ -9400,6 +9411,7 @@ if (req.method === 'pr.poll') {{
                                     title: "Poll Interval & Remote Node".into(),
                                     description: "Verify 45s throttling & remote node_id".into(),
                                     target_repo_ids: vec![repo_id.clone()],
+                                    work_kind: None,
                                     workflow_yaml: Some(wf_45s),
                                 })
                                 .unwrap(),
@@ -9751,6 +9763,7 @@ if (req.method === 'pr.poll') {{
                                     description: "Verify closed_without_merge consumes wait once"
                                         .into(),
                                     target_repo_ids: vec![repo_id.clone()],
+                                    work_kind: None,
                                     workflow_yaml: Some(
                                         factory_engine::FEATURE_SDLC_V2_YAML.into(),
                                     ),
@@ -10390,6 +10403,7 @@ if (req.method === 'pr.poll') {{
                 workflow_family: "feature-sdlc".into(),
                 status: RequirementStatus::Active,
                 external_ref: None,
+                work_kind: Default::default(),
                 priority: RequirementPriority::Normal,
                 labels: vec![],
                 preferred_workflow_id: None,

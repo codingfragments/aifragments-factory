@@ -1522,6 +1522,7 @@ mod tests {
                     workflow_family: "feature-sdlc".into(),
                     status: RequirementStatus::Active,
                     external_ref: None,
+                    work_kind: Default::default(),
                     priority: RequirementPriority::Normal,
                     labels: vec![],
                     preferred_workflow_id: None,

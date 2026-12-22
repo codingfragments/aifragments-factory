@@ -269,7 +269,7 @@
 		<a href="/" class="text-xs text-ctp-blue hover:underline">← Back to Swimlane Board</a>
 	</div>
 {:else}
-	<div class="space-y-5 max-w-6xl mx-auto">
+	<div class="space-y-5 w-full">
 		<div class="flex flex-wrap items-start justify-between gap-4">
 			<div class="space-y-1">
 				<a href="/" class="text-xs text-ctp-subtext0 hover:text-ctp-text">← Swimlane Board</a>

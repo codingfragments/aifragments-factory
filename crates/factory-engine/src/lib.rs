@@ -642,6 +642,7 @@ stages:
                     description: "Walk discover, plan, implement, test, review, and pr_deploy"
                         .into(),
                     target_repo_ids: vec!["repo-factory".into()],
+                    work_kind: None,
                     workflow_yaml: None,
                 },
             )
@@ -890,6 +891,7 @@ stages:
                     title: "Spawn failure test".into(),
                     description: "Verify launch failure recorded cleanly".into(),
                     target_repo_ids: vec!["repo-factory".into()],
+                    work_kind: None,
                     workflow_yaml: None,
                 },
             )
@@ -920,6 +922,7 @@ stages:
                         title: "Bad topo".into(),
                         description: "Must fail loudly".into(),
                         target_repo_ids: vec!["repo-factory".into()],
+                        work_kind: None,
                         workflow_yaml: None,
                     },
                 )

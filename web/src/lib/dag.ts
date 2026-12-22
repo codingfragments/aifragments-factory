@@ -67,6 +67,11 @@ export interface DagLane {
 	y: number;
 	height: number;
 	superseded: boolean;
+	collapsible?: boolean;
+	collapsed?: boolean;
+	entityKind?: 'plan' | 'change';
+	entityId?: string;
+	childCount?: number;
 }
 
 export interface RunTaskDag {
@@ -87,8 +92,42 @@ export interface RunTaskDag {
 	};
 }
 
+/**
+ * Shared bulk collapse/expand transition for TaskHistoryDag toolbar button (Pass 5 P1 #1):
+ * guarantees button label and click handler always use the exact same predicate so collapsed Plans
+ * always expand cleanly even when 0 Change lanes are currently visible!
+ */
+export function nextBulkLaneCollapseState(
+	collapsibleChangeIds: readonly string[],
+	collapsedPlanIds: readonly string[],
+	collapsedChangeIds: readonly string[]
+): {
+	shouldExpandAll: boolean;
+	nextCollapsedPlanIds: string[];
+	nextCollapsedChangeIds: string[];
+} {
+	const changeSet = new Set(collapsedChangeIds);
+	const allVisibleChangesCollapsed =
+		collapsibleChangeIds.length > 0 && collapsibleChangeIds.every((id) => changeSet.has(id));
+	const shouldExpandAll = allVisibleChangesCollapsed || collapsedPlanIds.length > 0;
+	if (shouldExpandAll) {
+		return {
+			shouldExpandAll: true,
+			nextCollapsedPlanIds: [],
+			nextCollapsedChangeIds: []
+		};
+	}
+	return {
+		shouldExpandAll: false,
+		nextCollapsedPlanIds: [...collapsedPlanIds],
+		nextCollapsedChangeIds: [...collapsibleChangeIds]
+	};
+}
+
 export interface BuildDagOptions {
 	showSupersededPlans?: boolean;
+	collapsedPlanIds?: ReadonlySet<string>;
+	collapsedChangeIds?: ReadonlySet<string>;
 }
 
 const NODE_W = 196;
@@ -198,6 +237,8 @@ export function buildRunTaskDag(
 	options: BuildDagOptions = {}
 ): RunTaskDag | null {
 	const showSuperseded = options.showSupersededPlans ?? true;
+	const collapsedPlanIds = options.collapsedPlanIds ?? new Set<string>();
+	const collapsedChangeIds = options.collapsedChangeIds ?? new Set<string>();
 	const run = snapshot.runs.find((r) => r.id === runId);
 	if (!run) return null;
 
@@ -414,6 +455,7 @@ export function buildRunTaskDag(
 		const planLaneId = `lane:plan:${plan.id}`;
 		const planLaneY = nextLaneY;
 		const planChanges = allChanges.filter((c) => c.plan_id === plan.id);
+		const planCollapsed = planChanges.length > 0 && collapsedPlanIds.has(plan.id);
 		lanes.push({
 			id: planLaneId,
 			title: `Plan v${plan.version} (${plan.status})`,
@@ -421,7 +463,12 @@ export function buildRunTaskDag(
 			kind: isSuperseded ? 'plan_superseded' : 'outer',
 			y: planLaneY,
 			height: LANE_H,
-			superseded: isSuperseded
+			superseded: isSuperseded,
+			collapsible: planChanges.length > 0,
+			collapsed: planCollapsed,
+			entityKind: 'plan',
+			entityId: plan.id,
+			childCount: planChanges.length
 		});
 		nextLaneY += LANE_H + LANE_GAP;
 
@@ -471,6 +518,16 @@ export function buildRunTaskDag(
 		}
 		prevPlanNodeId = planNodeId;
 
+		if (planCollapsed) {
+			if (!isSuperseded) {
+				activeChangeLastNodeIds.push(planNodeId);
+			}
+			if (planCol + 1 > maxChangeRightCol) {
+				maxChangeRightCol = planCol + 1;
+			}
+			continue;
+		}
+
 		// P1 #3: Pass 1 — materialize ALL Change nodes & their attempts first so forward/reversed
 		// declaration order NEVER drops a valid dependency edge!
 		const changeNodeBySlug = new Map<string, string>();
@@ -481,6 +538,8 @@ export function buildRunTaskDag(
 			const chPrs = allPrs.filter((p) => p.change_id === ch.id);
 			const chConflict = chPrs.some((p) => p.restack_state === 'conflict');
 			const chSuperseded = isSuperseded || ch.status === 'superseded';
+			const chAttempts = allAttempts.filter((a) => a.change_id === ch.id);
+			const chCollapsed = chAttempts.length > 0 && collapsedChangeIds.has(ch.id);
 			lanes.push({
 				id: chLaneId,
 				title: `${ch.slug} · ${ch.title}`,
@@ -488,7 +547,12 @@ export function buildRunTaskDag(
 				kind: 'change',
 				y: chLaneY,
 				height: LANE_H,
-				superseded: chSuperseded
+				superseded: chSuperseded,
+				collapsible: chAttempts.length > 0,
+				collapsed: chCollapsed,
+				entityKind: 'change',
+				entityId: ch.id,
+				childCount: chAttempts.length
 			});
 			nextLaneY += LANE_H + LANE_GAP;
 
@@ -521,55 +585,56 @@ export function buildRunTaskDag(
 			changeNodeById.set(ch.id, chNodeId);
 			pushEdge(planNodeId, chNodeId, 'contains', null);
 
-			// Change-scoped StageAttempts laid out left-to-right inside this Change's swimlane
-			const chAttempts = allAttempts.filter((a) => a.change_id === ch.id);
+			// Change-scoped StageAttempts laid out left-to-right inside this Change's swimlane (unless collapsed)
 			let attCol = chCol + 1;
 			let prevChNodeId = chNodeId;
-			for (const att of chAttempts) {
-				const nid = `att:${att.id}`;
-				const attGates = gatesByAttempt.get(att.id) ?? [];
-				const attWaits = waitsByAttempt.get(att.id) ?? [];
-				const attArts = artifactsByAttempt.get(att.id) ?? [];
-				const parent = att.parent_attempt_id ? attemptById.get(att.parent_attempt_id) : undefined;
-				const bt = isBacktrackAttempt(att, parent);
+			if (!chCollapsed) {
+				for (const att of chAttempts) {
+					const nid = `att:${att.id}`;
+					const attGates = gatesByAttempt.get(att.id) ?? [];
+					const attWaits = waitsByAttempt.get(att.id) ?? [];
+					const attArts = artifactsByAttempt.get(att.id) ?? [];
+					const parent = att.parent_attempt_id ? attemptById.get(att.parent_attempt_id) : undefined;
+					const bt = isBacktrackAttempt(att, parent);
 
-				pushNode({
-					id: nid,
-					kind: 'attempt',
-					label: att.stage_label ?? att.stage_id,
-					sublabel: `${att.stage_id} #${att.attempt_no} · ${att.persona_id ?? att.stage_kind}`,
-					status: att.status,
-					laneId: chLaneId,
-					x: PAD_LEFT + attCol * COL_STEP,
-					y: chLaneY + LANE_HEADER_OFFSET,
-					width: NODE_W,
-					height: NODE_H,
-					superseded: chSuperseded,
-					stageKind: att.stage_kind,
-					boardColumn: att.board_column,
-					attemptNo: att.attempt_no,
-					hasPendingGate: attGates.some((g) => g.status === 'pending'),
-					hasPendingWait: attWaits.some((w) => w.status === 'pending'),
-					hasConflict:
-						chConflict &&
-						(att.stage_id === 'conflict_resolve' || att.stage_id === 'merge_verify'),
-					artifactCount: attArts.length,
-					attempt: att,
-					change: ch,
-					prs: chPrs,
-					artifacts: attArts,
-					gates: attGates,
-					waits: attWaits
-				});
+					pushNode({
+						id: nid,
+						kind: 'attempt',
+						label: att.stage_label ?? att.stage_id,
+						sublabel: `${att.stage_id} #${att.attempt_no} · ${att.persona_id ?? att.stage_kind}`,
+						status: att.status,
+						laneId: chLaneId,
+						x: PAD_LEFT + attCol * COL_STEP,
+						y: chLaneY + LANE_HEADER_OFFSET,
+						width: NODE_W,
+						height: NODE_H,
+						superseded: chSuperseded,
+						stageKind: att.stage_kind,
+						boardColumn: att.board_column,
+						attemptNo: att.attempt_no,
+						hasPendingGate: attGates.some((g) => g.status === 'pending'),
+						hasPendingWait: attWaits.some((w) => w.status === 'pending'),
+						hasConflict:
+							chConflict &&
+							(att.stage_id === 'conflict_resolve' || att.stage_id === 'merge_verify'),
+						artifactCount: attArts.length,
+						attempt: att,
+						change: ch,
+						prs: chPrs,
+						artifacts: attArts,
+						gates: attGates,
+						waits: attWaits
+					});
 
-				const sourceId =
-					att.parent_attempt_id && nodeById.has(`att:${att.parent_attempt_id}`)
-						? `att:${att.parent_attempt_id}`
-						: prevChNodeId;
-				const edgeLabel = att.transition_reason ?? parent?.outcome_transition ?? null;
-				pushEdge(sourceId, nid, bt ? 'backtrack' : 'forward', edgeLabel);
-				prevChNodeId = nid;
-				attCol += 1;
+					const sourceId =
+						att.parent_attempt_id && nodeById.has(`att:${att.parent_attempt_id}`)
+							? `att:${att.parent_attempt_id}`
+							: prevChNodeId;
+					const edgeLabel = att.transition_reason ?? parent?.outcome_transition ?? null;
+					pushEdge(sourceId, nid, bt ? 'backtrack' : 'forward', edgeLabel);
+					prevChNodeId = nid;
+					attCol += 1;
+				}
 			}
 			if (attCol > maxChangeRightCol) {
 				maxChangeRightCol = attCol;

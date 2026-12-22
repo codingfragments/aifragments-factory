@@ -232,6 +232,7 @@ fn failed_bind_does_not_mutate_existing_queued_launch_intent_in_live_db() {
             workflow_family: "feature-sdlc".into(),
             status: RequirementStatus::Active,
             external_ref: None,
+            work_kind: RequirementWorkKind::default(),
             priority: RequirementPriority::Normal,
             labels: vec![],
             preferred_workflow_id: None,

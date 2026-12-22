@@ -50,6 +50,7 @@ pub struct StartRequirementInput {
     pub title: String,
     pub description: String,
     pub target_repo_ids: Vec<String>,
+    pub work_kind: Option<RequirementWorkKind>,
     pub workflow_yaml: Option<String>,
 }
 
@@ -258,6 +259,7 @@ impl FactoryEngine {
             workflow_family: "feature-sdlc".into(),
             status: RequirementStatus::Active,
             external_ref: None,
+            work_kind: input.work_kind.unwrap_or_default(),
             priority: RequirementPriority::Normal,
             labels: Vec::new(),
             preferred_workflow_id: None,
@@ -1525,6 +1527,7 @@ impl FactoryEngine {
             title: existing_req.title.clone(),
             description: existing_req.description.clone(),
             target_repo_ids: chosen_repo_ids,
+            work_kind: Some(existing_req.work_kind),
             workflow_yaml: Some(effective_workflow_yaml.clone()),
         };
 
@@ -1660,6 +1663,7 @@ impl FactoryEngine {
                 workflow_family: workflow.workflow_family.clone(),
                 status: RequirementStatus::Active,
                 external_ref: None,
+                work_kind: input.work_kind.unwrap_or_default(),
                 priority: RequirementPriority::Normal,
                 labels: Vec::new(),
                 preferred_workflow_id: None,

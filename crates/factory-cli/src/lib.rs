@@ -400,6 +400,10 @@ pub struct RunStartArgs {
     #[arg(long = "repo")]
     pub repos: Vec<String>,
 
+    /// Optional Work Type (`story|feature|improvement|bug|refactor|spike|docs`).
+    #[arg(long, value_enum)]
+    pub kind: Option<CliRequirementWorkKind>,
+
     /// Workflow v2 playbook ID (`feature-sdlc-v2`, `bugfix-fast-v2`, `refactor-stacked-v2`, `research-spike-v2`, `doc-sync-v2`, `gsd-waves-v2`, `superpowers-tdd-v2`, `openspec-brownfield-v2`, `ralph-oracle-v2`, `bmad-agile-v2`), `default-sdlc-v1`, or path to a custom `.yaml` file.
     #[arg(long, default_value = "feature-sdlc-v2")]
     pub workflow: String,
@@ -576,6 +580,31 @@ impl From<CliFeedbackKind> for FeedbackKind {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliRequirementWorkKind {
+    Story,
+    Feature,
+    Improvement,
+    Bug,
+    Refactor,
+    Spike,
+    Docs,
+}
+
+impl From<CliRequirementWorkKind> for RequirementWorkKind {
+    fn from(v: CliRequirementWorkKind) -> Self {
+        match v {
+            CliRequirementWorkKind::Story => RequirementWorkKind::Story,
+            CliRequirementWorkKind::Feature => RequirementWorkKind::Feature,
+            CliRequirementWorkKind::Improvement => RequirementWorkKind::Improvement,
+            CliRequirementWorkKind::Bug => RequirementWorkKind::Bug,
+            CliRequirementWorkKind::Refactor => RequirementWorkKind::Refactor,
+            CliRequirementWorkKind::Spike => RequirementWorkKind::Spike,
+            CliRequirementWorkKind::Docs => RequirementWorkKind::Docs,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum CliRequirementPriority {
     Urgent,
     High,
@@ -631,6 +660,10 @@ pub struct ReqAddArgs {
     /// Optional target repository slug(s) or ID(s) (repeatable).
     #[arg(long = "repo")]
     pub repos: Vec<String>,
+
+    /// Optional Work Type (`story|feature|improvement|bug|refactor|spike|docs`; inferred from labels if omitted).
+    #[arg(long, value_enum)]
+    pub kind: Option<CliRequirementWorkKind>,
 
     /// Priority (`urgent|high|normal|low`).
     #[arg(long, value_enum, default_value_t = CliRequirementPriority::Normal)]
@@ -847,6 +880,9 @@ pub enum FeedbackCommand {
         /// Optional target repository slug(s) or ID(s).
         #[arg(long = "repo")]
         repos: Vec<String>,
+        /// Optional Work Type (`story|feature|improvement|bug|refactor|spike|docs`; inferred from feedback kind if omitted).
+        #[arg(long, value_enum)]
+        kind: Option<CliRequirementWorkKind>,
         /// Priority (`urgent|high|normal|low`).
         #[arg(long, value_enum, default_value_t = CliRequirementPriority::Normal)]
         priority: CliRequirementPriority,
@@ -2194,6 +2230,7 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                             title: args.title,
                             description,
                             target_repo_ids,
+                            work_kind: args.kind.map(Into::into),
                             workflow_yaml,
                         })
                         .await?;
@@ -2841,6 +2878,7 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                             title: args.title,
                             description,
                             target_repo_ids: args.repos,
+                            work_kind: args.kind.map(Into::into),
                             priority: args.priority.into(),
                             labels: args.labels,
                             preferred_workflow_id: args.workflow,
@@ -2861,8 +2899,9 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                             "queued"
                         };
                         println!(
-                            "Requirement {} ({tag})  status={:?}  priority={:?}  title={}",
+                            "Requirement {} ({tag})  kind={}  status={:?}  priority={:?}  title={}",
                             resp.requirement.id,
+                            resp.requirement.work_kind.as_str(),
                             resp.requirement.status,
                             resp.requirement.priority,
                             resp.requirement.title
@@ -2895,8 +2934,9 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                                 })
                                 .unwrap_or_else(|| "-".into());
                             println!(
-                                "{:<38} {:<10} {:<8} {:<16} {}",
+                                "{:<38} {:<11} {:<10} {:<8} {:<16} {}",
                                 r.id,
+                                r.work_kind.as_str(),
                                 format!("{:?}", r.status).to_lowercase(),
                                 format!("{:?}", r.priority).to_lowercase(),
                                 ext,
@@ -3469,6 +3509,7 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                     id,
                     project,
                     repos,
+                    kind,
                     priority,
                     labels,
                     workflow,
@@ -3479,6 +3520,7 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                             &PromoteFeedbackRequest {
                                 project_id: project,
                                 target_repo_ids: repos,
+                                work_kind: kind.map(Into::into),
                                 priority: priority.into(),
                                 labels,
                                 preferred_workflow_id: workflow,

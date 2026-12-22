@@ -11,7 +11,7 @@ use crate::persona::ResolvedPersona;
 use crate::workflow::{ArtifactRecord, DeliveryConfig, WorkflowSpecV2};
 use crate::workspace::{
     ExternalRequirementRef, NodeHealth, Project, Repository, Requirement, RequirementPriority,
-    RequirementWorkspace,
+    RequirementWorkKind, RequirementWorkspace,
 };
 
 /// Normalized SSE event pushed over `GET /api/events`.
@@ -211,6 +211,9 @@ pub struct StartRequirementRequest {
     pub title: String,
     pub description: String,
     pub target_repo_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub work_kind: Option<RequirementWorkKind>,
     #[serde(default)]
     pub workflow_yaml: Option<String>,
 }
@@ -238,6 +241,9 @@ pub struct CreateRequirementRequest {
     /// Optional target repository IDs or slugs; may be left empty while `Queued` and confirmed at Run start.
     #[serde(default)]
     pub target_repo_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub work_kind: Option<RequirementWorkKind>,
     #[serde(default)]
     pub priority: RequirementPriority,
     #[serde(default)]
@@ -304,6 +310,9 @@ pub struct PatchRequirementRequest {
     pub target_repo_ids: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
+    pub work_kind: Option<RequirementWorkKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub priority: Option<RequirementPriority>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -344,6 +353,9 @@ pub struct PromoteFeedbackRequest {
     pub project_id: Option<String>,
     #[serde(default)]
     pub target_repo_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub work_kind: Option<RequirementWorkKind>,
     #[serde(default)]
     pub priority: RequirementPriority,
     #[serde(default)]
