@@ -374,6 +374,9 @@ pub struct CloseRunResponse {
     pub aborted_attempts: i64,
     /// True when the Run was transitioned to `cancelled` by this call.
     pub run_cancelled: bool,
+    /// Live harness panes whose `Abort` dispatch failed (surfaced, never silently dropped).
+    #[serde(default)]
+    pub dispatch_failures: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]

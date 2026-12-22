@@ -296,8 +296,9 @@
 		if (!body || !runId) return;
 		savingComment = true;
 		try {
+			// Stage identity is derived server-side from the bound attempt (never guessed here).
 			const saved = await missionStore.addRunComment(runId, body, {
-				stageId: run?.current_stage ?? null,
+				stageId: null,
 				attemptId: latestAttempt?.id ?? null
 			});
 			if (saved) commentDraft = '';
@@ -367,7 +368,7 @@
 						Hand Back to Factory
 					</button>
 				{/if}
-				{#if latestAttempt && !isTerminal && latestAttempt.stage_kind !== 'human'}
+				{#if latestAttempt?.mux_handle && !isTerminal}
 					<button
 						type="button"
 						onclick={() =>
@@ -553,7 +554,12 @@
 				></textarea>
 				<div class="flex items-center justify-between gap-2">
 					<span class="text-[10px] text-ctp-overlay1">
-						Attached to stage <span class="font-mono">{run.current_stage}</span>
+						{#if latestAttempt}
+							Attached to stage
+							<span class="font-mono">{latestAttempt.stage_id}</span>
+						{:else}
+							Attached to the run
+						{/if}
 					</span>
 					<button
 						type="button"

@@ -11979,6 +11979,26 @@ if (req.method === 'pr.poll') {{
         .unwrap();
         assert_eq!(listed.comments.len(), 1);
 
+        // Explicit `stage_id` that contradicts the bound attempt is rejected (provenance safety).
+        let r_stage_mismatch = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/runs/{}/comments", started.run_id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "body": "wrong stage",
+                            "attempt_id": enqueue_gate.attempt_id,
+                            "stage_id": "implement"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_stage_mismatch.status(), StatusCode::BAD_REQUEST);
+
         // Empty comment bodies are rejected.
         let r_empty = app
             .clone()
@@ -12049,6 +12069,67 @@ if (req.method === 'pr.poll') {{
         .unwrap();
         assert_eq!(closed.requirement_status, RequirementStatus::Archived);
         assert_eq!(closed.cancelled_gates, 0);
+
+        // Retried abort/archive never duplicate the recorded reason comment.
+        let comments_after_first_abort = state
+            .store
+            .lock()
+            .unwrap()
+            .list_run_comments(Some(&started.run_id))
+            .unwrap()
+            .len();
+        for _ in 0..2 {
+            let r_repeat = app
+                .clone()
+                .oneshot(
+                    Request::post(format!("/api/runs/{}/abort", started.run_id))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({ "reason": "scratch that" }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_repeat.status(), StatusCode::OK);
+        }
+        assert_eq!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .list_run_comments(Some(&started.run_id))
+                .unwrap()
+                .len(),
+            comments_after_first_abort,
+            "idempotent abort retries must not duplicate the reason comment"
+        );
+
+        // 3b. A closed Run is skipped by automated recovery (external waits / restacks / control
+        //     actions), so no late sensor event can spawn a successor attempt.
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .upsert_external_wait(&ExternalWait {
+                    id: "wait-after-abort".into(),
+                    run_id: started.run_id.clone(),
+                    attempt_id: enqueue_gate.attempt_id.clone(),
+                    plugin_id: "stub-pr".into(),
+                    status: ExternalWaitStatus::Pending,
+                    sensor_config_json: "{}".into(),
+                    created_at_ms: 10,
+                    resolved_at_ms: None,
+                    consumed_at_ms: None,
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            watcher::reconcile_external_waits_and_restacks(&state)
+                .await
+                .unwrap(),
+            0,
+            "closed Run must not resume automated recovery work"
+        );
 
         // 4. Archiving a completed Requirement keeps the completed Run terminal.
         let completed_req = Requirement {

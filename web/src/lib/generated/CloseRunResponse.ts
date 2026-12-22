@@ -16,4 +16,8 @@ aborted_attempts: number,
 /**
  * True when the Run was transitioned to `cancelled` by this call.
  */
-run_cancelled: boolean, };
+run_cancelled: boolean, 
+/**
+ * Live harness panes whose `Abort` dispatch failed (surfaced, never silently dropped).
+ */
+dispatch_failures: Array<string>, };

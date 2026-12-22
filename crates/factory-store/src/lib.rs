@@ -56,12 +56,14 @@ pub enum HarnessAdmissionOutcome {
 pub struct RunClosureOutcome {
     /// Run touched by this call (if the Requirement had one).
     pub run_id: Option<String>,
-    /// Pending gates cancelled by this call.
+    /// Pending gates cancelled (plus resolved-but-unconsumed coordinator gates retired) by this call.
     pub cancelled_gates: i64,
     /// Non-terminal stage attempts aborted by this call.
     pub aborted_attempts: i64,
     /// True when the Run was transitioned to `cancelled` by this call.
     pub run_cancelled: bool,
+    /// True when this call archived a not-yet-archived Requirement (idempotent retries are `false`).
+    pub first_closure: bool,
 }
 
 /// Result of attempting to delete a persona atomically.
@@ -2278,7 +2280,19 @@ impl FactoryStore {
                 )?;
             }
 
-            if let Some(tr) = transition {
+            // Durable closure guard: once a Run is `cancelled` (or otherwise terminal for lifecycle
+            // purposes) NO late/stale worker projection may mutate attempt/run/change lifecycle. The
+            // telemetry & artifact rows above are still persisted for the audit trail.
+            let run_terminal_for_lifecycle: bool = tx
+                .query_row(
+                    "SELECT 1 FROM runs WHERE id = ?1 AND status IN ('cancelled', 'failed')",
+                    params![run_id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+                .is_some();
+
+            if let Some(tr) = transition.filter(|_| !run_terminal_for_lifecycle) {
                 // P0 #2 & P1 #13: Scope current-attempt eligibility to `(run_id, change_id)` so
                 // concurrent Changes NEVER drop each other's completion outcomes while late events
                 // on stale/consumed attempts still cannot overwrite an already-advanced lifecycle!
@@ -2430,6 +2444,20 @@ impl FactoryStore {
         now_ms: i64,
     ) -> StoreResult<(GateRecord, bool)> {
         self.with_write_tx(|tx| {
+            // Durable closure guard: a closed (`cancelled`) Run never accepts a NEW gate request,
+            // so a late worker gate can not resurrect a human step after abort/archive.
+            let run_cancelled: bool = tx
+                .query_row(
+                    "SELECT 1 FROM runs WHERE id = ?1 AND status = 'cancelled'",
+                    params![gate.run_id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+                .is_some();
+            if run_cancelled {
+                return Ok((gate.clone(), false));
+            }
+
             let existed: Option<String> = tx
                 .query_row(
                     "SELECT id FROM gates WHERE id = ?1",
@@ -2604,6 +2632,9 @@ impl FactoryStore {
         let mut stmt = self.conn.prepare(
             "SELECT run_id, id FROM gates
              WHERE gate_type = 'stage_approval' AND status = 'resolved' AND consumed_at_ms IS NULL
+               AND EXISTS (SELECT 1 FROM runs r
+                           WHERE r.id = gates.run_id
+                             AND r.status NOT IN ('cancelled', 'failed'))
              ORDER BY resolved_at_ms ASC, id ASC",
         )?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -4528,6 +4559,30 @@ impl FactoryStore {
         Ok(())
     }
 
+    /// True when the Run exists and is still allowed to advance automated work
+    /// (i.e. not `cancelled`, `failed`, `completed` or missing).
+    ///
+    /// Used by sensor polling, restack recovery and control-action reconciliation as a single
+    /// fail-closed gate so a closed (aborted/archived) Run never resumes automated work.
+    pub fn is_run_advanceable(&self, run_id: &str) -> StoreResult<bool> {
+        let status_s: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT status FROM runs WHERE id = ?1",
+                params![run_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(status_s) = status_s else {
+            return Ok(false);
+        };
+        let status: RunStatus = decode_enum("runs.status", &status_s)?;
+        Ok(!matches!(
+            status,
+            RunStatus::Cancelled | RunStatus::Failed | RunStatus::Completed
+        ))
+    }
+
     /// List operator comments in chronological order, optionally scoped to one Run.
     pub fn list_run_comments(&self, run_id: Option<&str>) -> StoreResult<Vec<RunComment>> {
         let mut out = Vec::new();
@@ -4572,7 +4627,12 @@ impl FactoryStore {
     /// `BEGIN IMMEDIATE` transaction (feedback `fb-6fa47fc4` & `fb-5d70e3ee`):
     ///
     /// - Every pending gate of the Run becomes `cancelled` (never resurrecting a human step).
-    /// - Every non-terminal stage attempt becomes `aborted` with `ended_at_ms` stamped.
+    /// - Every resolved-but-unconsumed coordinator gate is retired (`consumed_at_ms`) so post-restart
+    ///   reconciliation can never resume an archived Run.
+    /// - EVERY non-terminal stage attempt becomes `aborted` (including `waiting_for_external` and
+    ///   `needs_intervention`) with `ended_at_ms` stamped.
+    /// - Pending `external_waits` and non-terminal `changes` are cancelled so no external sensor
+    ///   event or restack recovery can spawn a successor attempt.
     /// - A non-terminal Run becomes `cancelled`; an already terminal Run (e.g. a stable final
     ///   `completed` Run) keeps its terminal status so history stays truthful.
     /// - The Requirement becomes `archived`.
@@ -4586,19 +4646,21 @@ impl FactoryStore {
     ) -> StoreResult<RunClosureOutcome> {
         let req_status_s = encode_enum(&RequirementStatus::Archived)?;
         self.with_write_tx(|tx| {
-            let exists: Option<i64> = tx
+            let previous_req_status_s: Option<String> = tx
                 .query_row(
-                    "SELECT 1 FROM requirements WHERE id = ?1",
+                    "SELECT status FROM requirements WHERE id = ?1",
                     params![requirement_id],
                     |row| row.get(0),
                 )
                 .optional()?;
-            if exists.is_none() {
+            let Some(previous_req_status_s) = previous_req_status_s else {
                 return Err(StoreError::NotFound {
                     entity: "requirement",
                     id: requirement_id.to_string(),
                 });
-            }
+            };
+            let previous_req_status: RequirementStatus =
+                decode_enum("requirements.status", &previous_req_status_s)?;
 
             let target_run: Option<String> = match run_id {
                 Some(id) => {
@@ -4642,24 +4704,52 @@ impl FactoryStore {
                 let cancelled_gates = tx.execute(
                     "UPDATE gates SET status = ?1, resolved_at_ms = ?2
                      WHERE run_id = ?3 AND status = 'pending'",
-                    params![
-                        encode_enum(&GateStatus::Cancelled)?,
-                        now_ms,
-                        run
-                    ],
+                    params![encode_enum(&GateStatus::Cancelled)?, now_ms, run],
                 )?;
                 outcome.cancelled_gates = cancelled_gates as i64;
 
-                let aborted_attempts = tx.execute(
-                    "UPDATE stage_attempts SET status = ?1, ended_at_ms = COALESCE(ended_at_ms, ?2)
-                     WHERE run_id = ?3 AND status IN ('queued', 'running', 'waiting_for_human', 'paused_for_takeover')",
+                // Retire durably-resolved coordinator gates that were never consumed (crash window)
+                // so `reconcile_unconsumed_*` can never resume an archived Run after a restart.
+                let retired_gates = tx.execute(
+                    "UPDATE gates SET consumed_at_ms = ?1
+                     WHERE run_id = ?2 AND status = 'resolved' AND consumed_at_ms IS NULL
+                       AND gate_type IN (?3, ?4)",
                     params![
-                        encode_enum(&StageAttemptStatus::Aborted)?,
                         now_ms,
-                        run
+                        run,
+                        encode_enum(&GateType::StageApproval)?,
+                        encode_enum(&GateType::HumanStageDecision)?
                     ],
                 )?;
+                outcome.cancelled_gates += retired_gates as i64;
+
+                // Abort EVERY non-terminal attempt (external waits & intervention included).
+                let aborted_attempts = tx.execute(
+                    "UPDATE stage_attempts SET status = ?1, ended_at_ms = COALESCE(ended_at_ms, ?2)
+                     WHERE run_id = ?3 AND status IN ('queued', 'running', 'waiting_for_human',
+                       'waiting_for_external', 'paused_for_takeover', 'needs_intervention')",
+                    params![encode_enum(&StageAttemptStatus::Aborted)?, now_ms, run],
+                )?;
                 outcome.aborted_attempts = aborted_attempts as i64;
+
+                // Neutralize asynchronous work: no pending sensor wait and no non-terminal Change
+                // may survive closure (otherwise a later PR event could spawn a successor).
+                tx.execute(
+                    "UPDATE external_waits SET status = ?1, resolved_at_ms = COALESCE(resolved_at_ms, ?2)
+                     WHERE run_id = ?3 AND status = ?4",
+                    params![
+                        encode_enum(&ExternalWaitStatus::Cancelled)?,
+                        now_ms,
+                        run,
+                        encode_enum(&ExternalWaitStatus::Pending)?
+                    ],
+                )?;
+                tx.execute(
+                    "UPDATE changes SET status = ?1, updated_at_ms = ?2
+                     WHERE run_id = ?3 AND status IN ('queued', 'running', 'waiting_for_human',
+                       'waiting_for_external', 'paused_for_takeover', 'needs_intervention')",
+                    params![encode_enum(&ChangeStatus::Cancelled)?, now_ms, run],
+                )?;
 
                 let cancelled_run = tx.execute(
                     "UPDATE runs SET status = ?1, updated_at_ms = ?2
@@ -4673,6 +4763,8 @@ impl FactoryStore {
                 "UPDATE requirements SET status = ?1 WHERE id = ?2",
                 params![req_status_s, requirement_id],
             )?;
+            // True only for the first closure: callers use it to record the reason comment once.
+            outcome.first_closure = previous_req_status != RequirementStatus::Archived;
             Ok(outcome)
         })
     }
@@ -5159,13 +5251,101 @@ mod tests {
             })
             .unwrap();
 
+        // Additional non-terminal asynchronous work that closure must neutralize:
+        // a pending external wait, an active Change, and a durably-resolved-but-unconsumed gate.
+        let plan = Plan {
+            id: "plan-close-1".into(),
+            run_id: run.id.clone(),
+            version: 1,
+            implicit: true,
+            status: PlanStatus::Active,
+            summary: "close".into(),
+            plan_yaml: String::new(),
+            delivery_override_json: None,
+            created_at_ms: 1,
+            approved_at_ms: Some(1),
+        };
+        store.upsert_plan(&plan).unwrap();
+        store
+            .upsert_change(&Change {
+                id: "ch-close-1".into(),
+                run_id: run.id.clone(),
+                plan_id: plan.id.clone(),
+                slug: "close-change".into(),
+                title: "Close change".into(),
+                target_repos: vec!["repo-x".into()],
+                depends_on: vec![],
+                acceptance_criteria: vec![],
+                workspace: run.workspace.clone(),
+                branch_strategy: BranchStrategy::RebaseOnMain,
+                status: ChangeStatus::Running,
+                current_stage: Some("push_pr".into()),
+                review_cycle_count: 0,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                merged_at_ms: None,
+            })
+            .unwrap();
+        store
+            .upsert_external_wait(&ExternalWait {
+                id: "wait-close-1".into(),
+                run_id: run.id.clone(),
+                attempt_id: attempt.id.clone(),
+                plugin_id: "stub-pr".into(),
+                status: ExternalWaitStatus::Pending,
+                sensor_config_json: "{}".into(),
+                created_at_ms: 1,
+                resolved_at_ms: None,
+                consumed_at_ms: None,
+            })
+            .unwrap();
+        store
+            .resolve_gate("gate-close-1", &serde_json::json!({"approved": true}), 50)
+            .unwrap();
+        store
+            .register_gate_request(&GateRecord {
+                id: "gate-pending-1".into(),
+                run_id: run.id.clone(),
+                attempt_id: attempt.id.clone(),
+                gate_type: GateType::Ask,
+                status: GateStatus::Pending,
+                request: GatePayload::Ask {
+                    questions: vec![AskQuestion {
+                        id: "q1".into(),
+                        question: "Proceed?".into(),
+                        context: None,
+                        multi_select: false,
+                        options: vec![
+                            AskOption {
+                                label: "Yes".into(),
+                                description: None,
+                                recommended: true,
+                                tradeoffs: vec![],
+                            },
+                            AskOption {
+                                label: "No".into(),
+                                description: None,
+                                recommended: false,
+                                tradeoffs: vec![],
+                            },
+                        ],
+                    }],
+                },
+                response: None,
+                created_at_ms: 60,
+                resolved_at_ms: None,
+            })
+            .unwrap();
+
+        assert!(store.is_run_advanceable(&run.id).unwrap());
         let outcome = store
             .close_run_and_archive_requirement_atomic(&requirement.id, Some(&run.id), 500)
             .unwrap();
         assert_eq!(outcome.run_id.as_deref(), Some("run-close-1"));
-        assert_eq!(outcome.cancelled_gates, 1);
+        assert_eq!(outcome.cancelled_gates, 2);
         assert_eq!(outcome.aborted_attempts, 1);
         assert!(outcome.run_cancelled);
+        assert!(outcome.first_closure);
 
         let run_after = store
             .list_runs()
@@ -5182,13 +5362,23 @@ mod tests {
             .unwrap();
         assert_eq!(attempt_after.status, StageAttemptStatus::Aborted);
         assert_eq!(attempt_after.ended_at_ms, Some(500));
-        let gate_after = store
-            .list_gates(false)
-            .unwrap()
-            .into_iter()
-            .find(|g| g.id == "gate-close-1")
+        let gates_after = store.list_gates(false).unwrap();
+        let retired = gates_after.iter().find(|g| g.id == "gate-close-1").unwrap();
+        assert_eq!(retired.status, GateStatus::Resolved);
+        assert!(
+            store
+                .is_human_stage_decision_consumed_with_response(
+                    "gate-close-1",
+                    &serde_json::json!({"approved": true})
+                )
+                .unwrap(),
+            "resolved-but-unconsumed coordinator gate must be retired on closure"
+        );
+        let cancelled = gates_after
+            .iter()
+            .find(|g| g.id == "gate-pending-1")
             .unwrap();
-        assert_eq!(gate_after.status, GateStatus::Cancelled);
+        assert_eq!(cancelled.status, GateStatus::Cancelled);
         assert_eq!(
             store
                 .get_requirement(&requirement.id)
@@ -5198,6 +5388,111 @@ mod tests {
             RequirementStatus::Archived
         );
 
+        // Pending external wait / active Change neutralized; resolved-unconsumed gate retired.
+        assert_eq!(
+            store
+                .list_external_waits(Some("run-close-1"), false)
+                .unwrap()[0]
+                .status,
+            ExternalWaitStatus::Cancelled
+        );
+        assert_eq!(
+            store
+                .list_changes(Some("run-close-1"), None)
+                .unwrap()
+                .into_iter()
+                .find(|c| c.id == "ch-close-1")
+                .unwrap()
+                .status,
+            ChangeStatus::Cancelled
+        );
+        assert!(
+            store
+                .list_unconsumed_resolved_stage_approvals()
+                .unwrap()
+                .is_empty(),
+            "closure must retire durably-resolved-but-unconsumed coordinator gates"
+        );
+        assert!(!store.is_run_advanceable("run-close-1").unwrap());
+
+        // A late worker gate request and a stale lifecycle projection can no longer resurrect it.
+        let (late_gate, newly_inserted) = store
+            .register_gate_and_transition(
+                &GateRecord {
+                    id: "gate-late-worker".into(),
+                    run_id: run.id.clone(),
+                    attempt_id: attempt.id.clone(),
+                    gate_type: GateType::Ask,
+                    status: GateStatus::Pending,
+                    request: GatePayload::Ask { questions: vec![] },
+                    response: None,
+                    created_at_ms: 900,
+                    resolved_at_ms: None,
+                },
+                900,
+            )
+            .unwrap();
+        assert!(!newly_inserted);
+        assert_eq!(late_gate.status, GateStatus::Pending);
+        assert!(
+            store
+                .list_gates(false)
+                .unwrap()
+                .iter()
+                .all(|g| g.id != "gate-late-worker"),
+            "cancelled Run must reject late gate registration"
+        );
+
+        // A stale in-flight worker projection (computed BEFORE closure) must not rewrite lifecycle.
+        let stale_events = vec![HarnessEvent::TurnEnded {
+            turn_index: 1,
+            model: "anthropic/claude-sonnet-4-6".into(),
+            input_tokens: 1,
+            output_tokens: 1,
+            cache_read_tokens: 0,
+            cost_usd: Some(0.0),
+            ts_ms: 950,
+        }];
+        store
+            .ingest_stage_events_with_transition_and_artifacts(
+                "run-close-1",
+                "att-close-1",
+                0,
+                u64::try_from(serde_json::to_string(&stale_events).unwrap().len() + 1).unwrap(),
+                &stale_events,
+                Some(EventLifecycleTransition {
+                    attempt_status: StageAttemptStatus::Running,
+                    verdict: None,
+                    outcome_transition: None,
+                    ended_at_ms: None,
+                    run_status: RunStatus::Running,
+                    updated_at_ms: 950,
+                }),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .list_stage_attempts(Some("run-close-1"))
+                .unwrap()
+                .into_iter()
+                .find(|a| a.id == "att-close-1")
+                .unwrap()
+                .status,
+            StageAttemptStatus::Aborted,
+            "late worker lifecycle projection must never resurrect a closed Run"
+        );
+        assert_eq!(
+            store
+                .list_runs()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == "run-close-1")
+                .unwrap()
+                .status,
+            RunStatus::Cancelled
+        );
+
         // Idempotent re-archive reports zero further mutations.
         let again = store
             .close_run_and_archive_requirement_atomic(&requirement.id, Some(&run.id), 600)
@@ -5205,6 +5500,7 @@ mod tests {
         assert_eq!(again.cancelled_gates, 0);
         assert_eq!(again.aborted_attempts, 0);
         assert!(!again.run_cancelled);
+        assert!(!again.first_closure);
 
         // Archiving a COMPLETED run keeps its terminal status (stable final archive).
         store

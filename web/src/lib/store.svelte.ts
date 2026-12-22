@@ -34,6 +34,53 @@ export interface ToastNotice {
 	copyText?: string;
 }
 
+
+const LIVE_ATTEMPT_STATUSES = [
+	'queued',
+	'running',
+	'waiting_for_human',
+	'waiting_for_external',
+	'paused_for_takeover',
+	'needs_intervention'
+];
+
+/**
+ * Static Demo Mode mirror of `FactoryStore::close_run_and_archive_requirement_atomic`:
+ * cancels pending gates, aborts every non-terminal attempt, neutralizes pending external waits,
+ * cancels only non-terminal Runs and archives the Requirement.
+ */
+function closeRunInSnapshot(snapshot: FactorySnapshot, runId: string, cancelRun: boolean): void {
+	const run = snapshot.runs.find((r) => r.id === runId);
+	if (!run) return;
+	for (const gate of snapshot.gates) {
+		if (gate.run_id === runId && gate.status === 'pending') gate.status = 'cancelled';
+	}
+	for (const att of snapshot.stage_attempts) {
+		if (att.run_id === runId && LIVE_ATTEMPT_STATUSES.includes(att.status)) {
+			att.status = 'aborted';
+			att.ended_at_ms = att.ended_at_ms ?? Date.now();
+		}
+	}
+	for (const wait of snapshot.external_waits) {
+		if (wait.run_id === runId && wait.status === 'pending') wait.status = 'cancelled';
+	}
+	for (const change of snapshot.changes) {
+		if (
+			change.run_id === runId &&
+			['queued', 'running', 'waiting_for_human', 'waiting_for_external', 'paused_for_takeover', 'needs_intervention'].includes(
+				change.status
+			)
+		) {
+			change.status = 'cancelled';
+		}
+	}
+	if (cancelRun && !['completed', 'failed', 'cancelled'].includes(run.status)) {
+		run.status = 'cancelled';
+	}
+	const requirement = snapshot.requirements.find((r) => r.id === run.requirement_id);
+	if (requirement) requirement.status = 'archived';
+}
+
 export class FactoryMissionStore {
 	snapshot = $state<FactorySnapshot>(createStaticDemoSnapshot());
 	workflows = $state<WorkflowSpecV2[]>(STATIC_DEMO_WORKFLOWS);
@@ -384,21 +431,8 @@ export class FactoryMissionStore {
 	/** Abort a Run from ANY step (including a human gate with no live Pi pane). */
 	async abortRun(runId: string, reason?: string): Promise<boolean> {
 		if (this.staticMode) {
-			const run = this.snapshot.runs.find((r) => r.id === runId);
-			if (run) run.status = 'cancelled';
-			for (const att of this.snapshot.stage_attempts.filter((a) => a.run_id === runId)) {
-				if (['queued', 'running', 'waiting_for_human', 'paused_for_takeover'].includes(att.status)) {
-					att.status = 'aborted';
-				}
-			}
-			for (const gate of this.snapshot.gates) {
-				if (gate.run_id === runId && gate.status === 'pending') gate.status = 'cancelled';
-			}
-			const requirement = this.snapshot.requirements.find(
-				(r) => r.id === run?.requirement_id
-			);
-			if (requirement) requirement.status = 'archived';
-			this.showNotice('success', 'Run aborted (Demo)', reason);
+			closeRunInSnapshot(this.snapshot, runId, true);
+			this.showNotice('success', 'Run aborted and task archived (Demo)', reason);
 			return true;
 		}
 		const gen = this.modeGeneration;
@@ -424,6 +458,8 @@ export class FactoryMissionStore {
 	/** Archive a task on any human step or once it reached a stable final state. */
 	async archiveRequirement(requirementId: string, reason?: string): Promise<boolean> {
 		if (this.staticMode) {
+			const run = this.snapshot.runs.find((r) => r.requirement_id === requirementId);
+			if (run) closeRunInSnapshot(this.snapshot, run.id, false);
 			const requirement = this.snapshot.requirements.find((r) => r.id === requirementId);
 			if (requirement) requirement.status = 'archived';
 			this.showNotice('success', 'Task archived (Demo)', reason);
