@@ -2485,18 +2485,26 @@ async fn abort_live_harnesses(
     if state.demo_mode {
         return (0, Vec::new());
     }
-    let (live, uncontactable): (Vec<(String, MuxHandle)>, Vec<String>) = match state.store.lock() {
+    let (live, uncontactable, enumeration_errors): (
+        Vec<(String, MuxHandle)>,
+        Vec<String>,
+        Vec<String>,
+    ) = match state.store.lock() {
         Ok(store) => match store.list_stage_attempts(Some(run_id)) {
             Ok(attempts) => {
                 // A non-terminal attempt whose spawn was started (or admitted) but which never
                 // persisted a mux handle may still hold a live process — report it explicitly
                 // instead of silently dropping it from the abort fan-out.
-                let uncontactable = match store.list_started_spawn_attempt_ids(run_id) {
-                    Ok(spawned) => spawned,
-                    Err(e) => vec![format!(
-                        "cannot enumerate ambiguous spawns for `{run_id}`: {e}"
-                    )],
-                };
+                let (uncontactable, enumeration_errors) =
+                    match store.list_started_spawn_attempt_ids(run_id) {
+                        Ok(spawned) => (spawned, Vec::new()),
+                        Err(e) => (
+                            Vec::new(),
+                            vec![format!(
+                                "cannot enumerate ambiguous spawns for `{run_id}`: {e}"
+                            )],
+                        ),
+                    };
                 let live = attempts
                     .into_iter()
                     .filter(|a| {
@@ -2510,7 +2518,7 @@ async fn abort_live_harnesses(
                     })
                     .filter_map(|a| a.mux_handle.map(|h| (a.id, h)))
                     .collect();
-                (live, uncontactable)
+                (live, uncontactable, enumeration_errors)
             }
             Err(e) => {
                 let msg = format!("cannot enumerate live attempts for `{run_id}`: {e}");
@@ -2526,14 +2534,12 @@ async fn abort_live_harnesses(
         }
     };
     let mut dispatched = 0usize;
-    let mut failures: Vec<String> = uncontactable
-        .into_iter()
-        .map(|attempt_id| {
-            format!(
-                "attempt `{attempt_id}` had its spawn started but has no mux handle; it may still be running and could not be stopped"
-            )
-        })
-        .collect();
+    let mut failures: Vec<String> = enumeration_errors;
+    failures.extend(uncontactable.into_iter().map(|attempt_id| {
+        format!(
+            "attempt `{attempt_id}` had its spawn started but has no mux handle; it may still be running and could not be stopped"
+        )
+    }));
     for (attempt_id, handle) in live {
         match state
             .dispatch_inbox_command(
