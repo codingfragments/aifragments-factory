@@ -36,6 +36,8 @@ interface InboxEnvelope {
   model_id?: string;
   reason?: string;
   note?: string | null;
+  /** `true` = permanent Run closure; `false`/absent = cancel the current turn only. */
+  close_run?: boolean;
 }
 
 interface PendingCompletion {
@@ -650,10 +652,13 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
         break;
       }
       case "abort": {
-        // Durable Run closure: latch BEFORE aborting so a replayed inbox (or a later automated
-        // prompt) can never restart work the coordinator already cancelled.
-        state.aborted = true;
-        persistCursor();
+        // `close_run` distinguishes PERMANENT Run closure from a transient turn cancellation:
+        // only closure latches durably (survives restarts and replays); a turn abort must leave
+        // later steering/follow-up commands fully functional.
+        if (cmd.close_run === true && !state.aborted) {
+          state.aborted = true;
+          persistCursor();
+        }
         ctx.abort();
         break;
       }
@@ -1188,6 +1193,7 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
     // 1-Strike Silent-Settlement Guard (suppressed under takeover, completion, budget cap, or exhausted failover)
     if (
       !aborted &&
+      !state.aborted &&
       !state.takeoverActive &&
       !state.stageCompleted &&
       !state.budgetExhausted &&

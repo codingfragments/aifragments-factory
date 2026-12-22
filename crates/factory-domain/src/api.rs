@@ -117,6 +117,9 @@ pub struct CommandAck {
     pub ok: bool,
     #[ts(type = "number")]
     pub seq: u64,
+    /// Live harness panes this command could not reach (surfaced, never silently dropped).
+    #[serde(default)]
+    pub dispatch_failures: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

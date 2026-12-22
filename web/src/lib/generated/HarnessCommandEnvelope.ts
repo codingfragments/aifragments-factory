@@ -3,4 +3,9 @@
 /**
  * Command appended to `<stage_dir>/inbox.jsonl` with monotonic `seq` and unique `cmd_id`.
  */
-export type HarnessCommandEnvelope = { seq: number, cmd_id: string, } & ({ "type": "steer", message: string, } | { "type": "follow_up", message: string, } | { "type": "set_model", provider: string, model_id: string, reason: string, } | { "type": "abort", reason: string, } | { "type": "resume_takeover", note: string | null, } | { "type": "shutdown" });
+export type HarnessCommandEnvelope = { seq: number, cmd_id: string, } & ({ "type": "steer", message: string, } | { "type": "follow_up", message: string, } | { "type": "set_model", provider: string, model_id: string, reason: string, } | { "type": "abort", reason: string, 
+/**
+ * `true` = permanent Run closure (the harness must stay closed and never send another
+ * automated prompt, surviving restarts). `false` = cancel the current turn only.
+ */
+close_run: boolean, } | { "type": "resume_takeover", note: string | null, } | { "type": "shutdown" });

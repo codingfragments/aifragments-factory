@@ -49,9 +49,15 @@ const LIVE_ATTEMPT_STATUSES = [
  * cancels pending gates, aborts every non-terminal attempt, neutralizes pending external waits,
  * cancels only non-terminal Runs and archives the Requirement.
  */
-function closeRunInSnapshot(snapshot: FactorySnapshot, runId: string, cancelRun: boolean): void {
+function closeRunInSnapshot(
+	snapshot: FactorySnapshot,
+	runId: string,
+	cancelRun: boolean,
+	closureReason?: { label: string; reason?: string }
+): void {
 	const run = snapshot.runs.find((r) => r.id === runId);
 	if (!run) return;
+	const wasArchived = snapshot.requirements.find((r) => r.id === run.requirement_id)?.status === 'archived';
 	for (const gate of snapshot.gates) {
 		if (gate.run_id === runId && gate.status === 'pending') gate.status = 'cancelled';
 	}
@@ -79,6 +85,21 @@ function closeRunInSnapshot(snapshot: FactorySnapshot, runId: string, cancelRun:
 	}
 	const requirement = snapshot.requirements.find((r) => r.id === run.requirement_id);
 	if (requirement) requirement.status = 'archived';
+	// Mirrors the live store: the operator's closure reason is persisted once (first closure).
+	if (!wasArchived && closureReason?.reason?.trim()) {
+		snapshot.run_comments = [
+			...snapshot.run_comments,
+			{
+				id: `rc-demo-close-${snapshot.run_comments.length + 1}`,
+				run_id: runId,
+				requirement_id: run.requirement_id,
+				stage_id: null,
+				attempt_id: null,
+				body: `${closureReason.label}: ${closureReason.reason.trim()}`,
+				created_at_ms: Date.now()
+			}
+		];
+	}
 }
 
 export class FactoryMissionStore {
@@ -370,7 +391,11 @@ export class FactoryMissionStore {
 		try {
 			const res = await factoryApi.steerStage(attemptId, mode, message, DEFAULT_API_BASE, signal);
 			if (gen !== this.modeGeneration) return;
-			this.showNotice('success', `Sent ${mode} (seq ${res.seq})`, message);
+			if (res.dispatch_failures.length > 0) {
+				this.showNotice('warn', `Sent ${mode} with unreachable panes`, res.dispatch_failures.join('; '));
+			} else {
+				this.showNotice('success', `Sent ${mode} (seq ${res.seq})`, message);
+			}
 		} catch (err) {
 			if (gen !== this.modeGeneration) return;
 			this.showNotice('error', `Failed to send ${mode}`, String(err));
@@ -434,7 +459,7 @@ export class FactoryMissionStore {
 	/** Abort a Run from ANY step (including a human gate with no live Pi pane). */
 	async abortRun(runId: string, reason?: string): Promise<boolean> {
 		if (this.staticMode) {
-			closeRunInSnapshot(this.snapshot, runId, true);
+			closeRunInSnapshot(this.snapshot, runId, true, { label: 'aborted', reason });
 			this.showNotice('success', 'Run aborted and task archived (Demo)', reason);
 			return true;
 		}
@@ -468,7 +493,7 @@ export class FactoryMissionStore {
 	async archiveRequirement(requirementId: string, reason?: string): Promise<boolean> {
 		if (this.staticMode) {
 			const run = this.snapshot.runs.find((r) => r.requirement_id === requirementId);
-			if (run) closeRunInSnapshot(this.snapshot, run.id, true);
+			if (run) closeRunInSnapshot(this.snapshot, run.id, true, { label: 'archived', reason });
 			const requirement = this.snapshot.requirements.find((r) => r.id === requirementId);
 			if (requirement) requirement.status = 'archived';
 			this.showNotice('success', 'Task archived (Demo)', reason);

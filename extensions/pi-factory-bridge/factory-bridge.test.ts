@@ -758,7 +758,13 @@ describe("factory-bridge runtime invariants", () => {
     // Abort arrives BEFORE the bridge ever sends its initial prompt (operator aborted on spawn).
     fs.writeFileSync(
       path.join(stageDir, "inbox.jsonl"),
-      JSON.stringify({ seq: 1, cmd_id: "c1", type: "abort", reason: "operator_abort" }) + "\n"
+      JSON.stringify({
+        seq: 1,
+        cmd_id: "c1",
+        type: "abort",
+        reason: "operator_abort",
+        close_run: true,
+      }) + "\n"
     );
 
     process.env.FACTORY_STAGE_DIR = stageDir;
@@ -786,6 +792,33 @@ describe("factory-bridge runtime invariants", () => {
       )
     ).toBe(true);
     await h2.fire("session_shutdown", {});
+  });
+
+  test("fb-5d70e3ee: a transient Abort Turn keeps the stage steerable", async () => {
+    const stageDir = createStageDir({
+      stage_run_id: "st-turn-abort",
+      models: [{ provider: "anthropic", id: "claude-sonnet-4-6", thinking: "high" }],
+      max_transient_errors_before_failover: 2,
+      stage_budget_cap_usd: null,
+    });
+    fs.writeFileSync(
+      path.join(stageDir, "inbox.jsonl"),
+      [
+        JSON.stringify({ seq: 1, cmd_id: "c1", type: "abort", reason: "turn_only", close_run: false }),
+        JSON.stringify({ seq: 2, cmd_id: "c2", type: "steer", message: "still steerable" }),
+      ].join("\n") + "\n"
+    );
+
+    process.env.FACTORY_STAGE_DIR = stageDir;
+    const h = new MockPiHarness();
+    factoryBridgeExtension(h.api() as never);
+    await h.fire("session_start", {});
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(h.abortedCount).toBe(1);
+    // A turn abort must NOT latch permanent closure: later steering still reaches the agent.
+    expect(h.sentUserMessages.map((m) => m.content)).toContain("still steerable");
+    await h.fire("session_shutdown", {});
   });
 
   test("RFC-004 P1-4: factory_complete_stage emits named transition and preserves it across reload", async () => {

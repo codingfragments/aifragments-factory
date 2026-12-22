@@ -642,8 +642,26 @@ describe('Operator comments, run abort & task archiving (fb-37dc8f1d / fb-6fa47f
 		expect(
 			store.snapshot.stage_attempts
 				.filter((a) => a.run_id === 'run-m2-herder')
-				.every((a) => !['queued', 'running', 'waiting_for_human', 'paused_for_takeover'].includes(a.status))
+				.every(
+					(a) =>
+						![
+							'queued',
+							'running',
+							'waiting_for_human',
+							'waiting_for_external',
+							'paused_for_takeover',
+							'needs_intervention'
+						].includes(a.status)
+				)
 		).toBe(true);
+		// Mirrors the live store: the closure reason is recorded once (idempotent retries).
+		const reasonComments = () =>
+			store.snapshot.run_comments.filter(
+				(c) => c.run_id === 'run-m2-herder' && c.body === 'aborted: operator_abort'
+			).length;
+		expect(reasonComments()).toBe(1);
+		await store.abortRun('run-m2-herder', 'operator_abort');
+		expect(reasonComments()).toBe(1);
 	});
 
 	it('static demo: archiveRequirement archives the task and closes a non-terminal run', async () => {

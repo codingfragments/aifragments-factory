@@ -750,6 +750,8 @@ async fn post_steer_stage(
                 .message
                 .filter(|m| !m.trim().is_empty())
                 .unwrap_or_else(|| "operator_abort".into()),
+            // Abort Turn cancels the CURRENT TURN only; permanent closure uses the Run abort path.
+            close_run: false,
         },
     };
 
@@ -758,7 +760,11 @@ async fn post_steer_stage(
             reason: "demo_steer".into(),
             ts_ms: chrono::Utc::now().timestamp_millis(),
         });
-        return Ok(Json(CommandAck { ok: true, seq: 1 }));
+        return Ok(Json(CommandAck {
+            ok: true,
+            seq: 1,
+            dispatch_failures: Vec::new(),
+        }));
     }
 
     // Feedback fb-5d70e3ee: a human stage attempt NEVER has a live mux handle, so an `abort`
@@ -774,8 +780,10 @@ async fn post_steer_stage(
                 )));
             }
             let reason = match &command {
-                HarnessCommand::Abort { reason } => validate_close_reason(Some(reason), "aborted")?
-                    .unwrap_or_else(|| "operator_abort".to_string()),
+                HarnessCommand::Abort { reason, .. } => {
+                    validate_close_reason(Some(reason), "aborted")?
+                        .unwrap_or_else(|| "operator_abort".to_string())
+                }
                 _ => "operator_abort".to_string(),
             };
             let run_lock = state.run_lock(&attempt.run_id)?;
@@ -793,7 +801,8 @@ async fn post_steer_stage(
                     .ok_or_else(|| ApiError::NotFound(format!("run `{}`", attempt.run_id)))?
             };
             // Stop ANY other live harness of this Run (concurrent Change fan-out), then close.
-            let _ = abort_live_harnesses(&state, &attempt.run_id, &reason).await;
+            let (_, sibling_dispatch_failures) =
+                abort_live_harnesses(&state, &attempt.run_id, &reason, false).await;
             let now_ms = chrono::Utc::now().timestamp_millis();
             let _outcome = {
                 let store = state
@@ -815,7 +824,11 @@ async fn post_steer_stage(
                 "aborted run `{}` from non-live attempt `{attempt_id}` ({reason})",
                 attempt.run_id
             );
-            return Ok(Json(CommandAck { ok: true, seq: 1 }));
+            return Ok(Json(CommandAck {
+                ok: true,
+                seq: 1,
+                dispatch_failures: sibling_dispatch_failures,
+            }));
         }
         return Err(ApiError::BadRequest(
             "stage attempt has no active mux handle".into(),
@@ -826,7 +839,11 @@ async fn post_steer_stage(
         .dispatch_inbox_command(&attempt_id, &handle, command)
         .await?;
 
-    Ok(Json(CommandAck { ok: true, seq }))
+    Ok(Json(CommandAck {
+        ok: true,
+        seq,
+        dispatch_failures: Vec::new(),
+    }))
 }
 
 async fn post_handback_stage(
@@ -872,7 +889,11 @@ async fn post_handback_stage(
             reason: "demo_handback".into(),
             ts_ms: now_ms,
         });
-        return Ok(Json(CommandAck { ok: true, seq: 1 }));
+        return Ok(Json(CommandAck {
+            ok: true,
+            seq: 1,
+            dispatch_failures: Vec::new(),
+        }));
     }
 
     let handle = attempt
@@ -888,7 +909,11 @@ async fn post_handback_stage(
         )
         .await?;
 
-    Ok(Json(CommandAck { ok: true, seq }))
+    Ok(Json(CommandAck {
+        ok: true,
+        seq,
+        dispatch_failures: Vec::new(),
+    }))
 }
 
 async fn post_focus_rex(
@@ -2455,17 +2480,35 @@ async fn abort_live_harnesses(
     state: &AppState,
     run_id: &str,
     reason: &str,
+    include_already_aborted: bool,
 ) -> (usize, Vec<String>) {
     if state.demo_mode {
         return (0, Vec::new());
     }
+    let mut uncontactable: Vec<String> = Vec::new();
     let live: Vec<(String, MuxHandle)> = match state.store.lock() {
         Ok(store) => match store.list_stage_attempts(Some(run_id)) {
-            Ok(attempts) => attempts
-                .into_iter()
-                .filter(|a| !is_attempt_completed_or_terminal(a))
-                .filter_map(|a| a.mux_handle.map(|h| (a.id, h)))
-                .collect(),
+            Ok(attempts) => {
+                // A non-terminal attempt whose spawn was started (or admitted) but which never
+                // persisted a mux handle may still hold a live process — report it explicitly
+                // instead of silently dropping it from the abort fan-out.
+                if let Ok(spawned) = store.list_started_spawn_attempt_ids(run_id) {
+                    uncontactable = spawned;
+                }
+                attempts
+                    .into_iter()
+                    .filter(|a| {
+                        // Post-commit sweeps must also re-reach attempts the closure just aborted
+                        // (their pane may have finalized its handle after the first sweep).
+                        if is_attempt_completed_or_terminal(a) {
+                            include_already_aborted && a.status == StageAttemptStatus::Aborted
+                        } else {
+                            true
+                        }
+                    })
+                    .filter_map(|a| a.mux_handle.map(|h| (a.id, h)))
+                    .collect()
+            }
             Err(e) => {
                 let msg = format!("cannot enumerate live attempts for `{run_id}`: {e}");
                 tracing::warn!("{msg}");
@@ -2480,7 +2523,14 @@ async fn abort_live_harnesses(
         }
     };
     let mut dispatched = 0usize;
-    let mut failures = Vec::new();
+    let mut failures: Vec<String> = uncontactable
+        .into_iter()
+        .map(|attempt_id| {
+            format!(
+                "attempt `{attempt_id}` had its spawn started but has no mux handle; it may still be running and could not be stopped"
+            )
+        })
+        .collect();
     for (attempt_id, handle) in live {
         match state
             .dispatch_inbox_command(
@@ -2488,6 +2538,7 @@ async fn abort_live_harnesses(
                 &handle,
                 HarnessCommand::Abort {
                     reason: reason.to_string(),
+                    close_run: true,
                 },
             )
             .await
@@ -2573,6 +2624,7 @@ async fn post_archive_requirement(
                 &state,
                 run_id,
                 reason.as_deref().unwrap_or("operator_archive"),
+                false,
             )
             .await
         }
@@ -2593,6 +2645,24 @@ async fn post_archive_requirement(
             now_ms,
         )?
     };
+    // Post-commit sweep for harnesses that finalized their mux handle during closure.
+    let mut archive_dispatch_failures = archive_dispatch_failures;
+    if let Some(run_id) = outcome.run_id.as_deref() {
+        let (late_dispatched, mut late_failures) = abort_live_harnesses(
+            &state,
+            run_id,
+            reason.as_deref().unwrap_or("operator_archive"),
+            true,
+        )
+        .await;
+        if late_dispatched > 0 {
+            tracing::info!(
+                "post-archive sweep aborted {late_dispatched} late-finalized harness(es) for `{run_id}`"
+            );
+        }
+        archive_dispatch_failures.append(&mut late_failures);
+    }
+
     state.broadcast(DaemonSseEvent::StateUpdated {
         reason: "requirement_archived".into(),
         ts_ms: now_ms,
@@ -2644,7 +2714,8 @@ async fn post_abort_run(
             .requirement_id
     };
 
-    let (dispatched, dispatch_failures) = abort_live_harnesses(&state, &run_id, &reason).await;
+    let (dispatched, dispatch_failures) =
+        abort_live_harnesses(&state, &run_id, &reason, false).await;
 
     let now_ms = chrono::Utc::now().timestamp_millis();
     let outcome = {
@@ -2660,6 +2731,18 @@ async fn post_abort_run(
         )?
     };
 
+    // Second sweep AFTER the closure transaction commits: any harness that finalized its mux
+    // handle while the first sweep ran is now discoverable and gets told to stop. Together with
+    // the engine's post-spawn closure re-check this closes the spawn/closure race — whichever of
+    // the two observes the other's commit first, the agent is stopped.
+    let (late_dispatched, mut late_failures) =
+        abort_live_harnesses(&state, &run_id, &reason, true).await;
+    if late_dispatched > 0 {
+        tracing::info!(
+            "post-closure sweep aborted {late_dispatched} late-finalized harness(es) for `{run_id}`"
+        );
+    }
+
     state.broadcast(DaemonSseEvent::StateUpdated {
         reason: "run_aborted".into(),
         ts_ms: now_ms,
@@ -2673,7 +2756,11 @@ async fn post_abort_run(
         cancelled_gates: outcome.cancelled_gates,
         aborted_attempts: outcome.aborted_attempts,
         run_cancelled: outcome.run_cancelled,
-        dispatch_failures,
+        dispatch_failures: {
+            let mut all = dispatch_failures;
+            all.append(&mut late_failures);
+            all
+        },
     }))
 }
 

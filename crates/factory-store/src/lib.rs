@@ -4543,6 +4543,23 @@ impl FactoryStore {
         Ok(())
     }
 
+    /// Non-terminal attempts of a Run whose harness spawn was STARTED (or whose admission slot was
+    /// reserved) but which never persisted a mux handle. These may still hold a live process and
+    /// therefore must be reported as uncontactable during an abort fan-out.
+    pub fn list_started_spawn_attempt_ids(&self, run_id: &str) -> StoreResult<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM stage_attempts
+             WHERE run_id = ?1
+               AND status IN ('queued', 'running', 'waiting_for_human',
+                 'waiting_for_external', 'paused_for_takeover', 'needs_intervention')
+               AND mux_handle_json IS NULL
+               AND (spawn_started_at_ms IS NOT NULL OR admitted_at_ms IS NOT NULL)
+             ORDER BY started_at_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![run_id], |r| r.get::<_, String>(0))?;
+        collect_rows(rows)
+    }
+
     /// True when the Run exists and is still allowed to advance automated work
     /// (i.e. not `cancelled`, `failed`, `completed` or missing).
     ///

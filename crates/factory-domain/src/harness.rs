@@ -273,6 +273,10 @@ pub enum HarnessCommand {
     },
     Abort {
         reason: String,
+        /// `true` = permanent Run closure (the harness must stay closed and never send another
+        /// automated prompt, surviving restarts). `false` = cancel the current turn only.
+        #[serde(default)]
+        close_run: bool,
     },
     ResumeTakeover {
         note: Option<String>,
