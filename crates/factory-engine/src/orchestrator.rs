@@ -131,6 +131,18 @@ impl FactoryEngine {
         }
     }
 
+    fn assert_run_pinned_to_transport(&self, run: &Run) -> EngineResult<()> {
+        if &run.node_id != self.transport.node_id() {
+            return Err(EngineError::InvalidState(format!(
+                "run `{}` is pinned to node `{}` but executing transport is `{}` (all stages in one Run stay on the same Node)",
+                run.id,
+                run.node_id.as_str(),
+                self.transport.node_id().as_str()
+            )));
+        }
+        Ok(())
+    }
+
     pub fn set_config_dir(&self, dir: PathBuf) {
         if let Ok(mut g) = self.config_dir.lock() {
             *g = Some(dir);
@@ -678,7 +690,7 @@ impl FactoryEngine {
                         attempt_no: *next_attempt_no,
                         parent_attempt_id: Some(gated_attempt.id.clone()),
                         transition_reason: Some(reason.clone()),
-                        node_id: Some(self.transport.node_id().clone()),
+                        node_id: Some(run.node_id.clone()),
                         harness_id: None,
                         persona_id: Some(persona.id.clone()),
                         mux_handle: None,
@@ -857,7 +869,7 @@ impl FactoryEngine {
                         attempt_no: *next_attempt_no,
                         parent_attempt_id: Some(parent_attempt.id.clone()),
                         transition_reason: Some(reason.clone()),
-                        node_id: Some(self.transport.node_id().clone()),
+                        node_id: Some(run.node_id.clone()),
                         harness_id: None,
                         persona_id: Some(persona.id.clone()),
                         mux_handle: None,
@@ -1044,6 +1056,18 @@ impl FactoryEngine {
                 None
             };
             let (resolved_harness_profile, resolved_harness_type_cfg) = with_store(store, |s| {
+                self.assert_run_pinned_to_transport(run)?;
+                if let Some(ref pinned) = attempt.node_id
+                    && pinned != &run.node_id
+                {
+                    return Err(EngineError::InvalidState(format!(
+                        "attempt `{}` is pinned to node `{}` which disagrees with run `{}` node `{}` (all stages in one Run stay on the same Node)",
+                        attempt.id,
+                        pinned.as_str(),
+                        run.id,
+                        run.node_id.as_str()
+                    )));
+                }
                 if let Some(ref pinned) = attempt.node_id
                     && pinned != self.transport.node_id()
                 {
@@ -1056,13 +1080,9 @@ impl FactoryEngine {
                 }
                 let profiles = s.list_harness_profiles()?;
                 let all_nodes = s.list_nodes()?;
-                let exec_node_id = attempt
-                    .node_id
-                    .as_ref()
-                    .map(|n| n.as_str())
-                    .unwrap_or(self.transport.node_id().as_str());
+                let exec_node_id = run.node_id.as_str();
                 let node = all_nodes.into_iter().find(|n| n.id.as_str() == exec_node_id);
-                if attempt.node_id.is_some() && node.is_none() {
+                if node.is_none() && (attempt.node_id.is_some() || run.node_id != NodeId::local()) {
                     return Err(EngineError::NotFound {
                         entity: "node",
                         id: exec_node_id.to_string(),
@@ -1797,6 +1817,19 @@ impl FactoryEngine {
                     exec_node.as_ref(),
                     &profiles,
                 )?;
+                if first_stage.kind == StageKind::Harness
+                    && let Some(ref stage_h) = first_stage.harness
+                {
+                    let _ = resolve_target_harness_for_stage(
+                        None,
+                        Some(stage_h.as_str()),
+                        Some(run_harness.id.as_str()),
+                        project.default_harness_id.as_deref(),
+                        &global_default,
+                        exec_node.as_ref(),
+                        &profiles,
+                    )?;
+                }
                 Ok((project, target_repos, first_persona_opt, run_harness.id))
             })?;
 
@@ -3015,7 +3048,7 @@ impl FactoryEngine {
                 attempt_no: next_no,
                 parent_attempt_id: Some(gated_attempt.id.clone()),
                 transition_reason: Some(format!("restack_conflict:{repo_id}")),
-                node_id: Some(self.transport.node_id().clone()),
+                node_id: Some(run.node_id.clone()),
                 harness_id: None,
                 persona_id: push_stage.persona.clone(),
                 mux_handle: None,
@@ -3458,6 +3491,7 @@ impl FactoryEngine {
                         )?;
                         (planned, false)
                     } else {
+                        self.assert_run_pinned_to_transport(&run)?;
                         let topology = load_optional_topology(&project)?;
                         let (node_rec, proj_roots, repo_overrides) =
                             self.resolve_executing_node_and_mappings(store, now_ms)?;
@@ -3556,7 +3590,7 @@ impl FactoryEngine {
                                 attempt_no: next_no,
                                 parent_attempt_id: Some(gated_attempt.id.clone()),
                                 transition_reason: Some(format!("human:{chosen_transition}")),
-                                node_id: Some(self.transport.node_id().clone()),
+                                node_id: Some(run.node_id.clone()),
                                 harness_id: None,
                                 persona_id: Some(persona.id.clone()),
                                 mux_handle: None,
@@ -4227,25 +4261,33 @@ impl FactoryEngine {
         let pending_waits = with_store(store, |s| Ok(s.list_external_waits(Some(run_id), true)?))?;
         let mut triggered = 0usize;
         for w in pending_waits {
-            let (declared_transitions, poll_interval_ms) = with_store(store, |s| {
-                let run = s.list_runs()?.into_iter().find(|r| r.id == w.run_id);
-                let att = s
-                    .list_stage_attempts(Some(&w.run_id))?
-                    .into_iter()
-                    .find(|a| a.id == w.attempt_id);
-                if let (Some(r), Some(a)) = (run, att)
-                    && let Ok(wf) = parse_and_validate_workflow_v2(&r.workflow_yaml)
-                    && let Ok(st) = find_stage_v2(&wf, &a.stage_id, a.change_id.is_some())
-                {
-                    let interval_ms = st
-                        .sensor
+            let (declared_transitions, poll_interval_ms, run_pinned_node) =
+                with_store(store, |s| {
+                    let run = s.list_runs()?.into_iter().find(|r| r.id == w.run_id);
+                    let run_node = run
                         .as_ref()
-                        .map(|sc| (sc.poll_interval_secs as i64).saturating_mul(1000))
-                        .unwrap_or(90_000);
-                    return Ok((Some(st.transitions.clone()), interval_ms));
-                }
-                Ok((None, 90_000))
-            })?;
+                        .map(|r| r.node_id.clone())
+                        .unwrap_or_else(|| self.transport.node_id().clone());
+                    let att = s
+                        .list_stage_attempts(Some(&w.run_id))?
+                        .into_iter()
+                        .find(|a| a.id == w.attempt_id);
+                    if let (Some(r), Some(a)) = (run, att)
+                        && let Ok(wf) = parse_and_validate_workflow_v2(&r.workflow_yaml)
+                        && let Ok(st) = find_stage_v2(&wf, &a.stage_id, a.change_id.is_some())
+                    {
+                        let interval_ms = st
+                            .sensor
+                            .as_ref()
+                            .map(|sc| (sc.poll_interval_secs as i64).saturating_mul(1000))
+                            .unwrap_or(90_000);
+                        return Ok((Some(st.transitions.clone()), interval_ms, run_node));
+                    }
+                    Ok((None, 90_000, run_node))
+                })?;
+            if &run_pinned_node != self.transport.node_id() {
+                continue;
+            }
 
             // P1 #1: Enforce the pinned stage's `poll_interval_secs` BEFORE invoking the external
             // plugin (recording `now_ms` before the call so unsuccessful polls also back off cleanly!).
@@ -4271,7 +4313,7 @@ impl FactoryEngine {
                     &w.run_id,
                     &w.id,
                     declared_transitions.as_ref(),
-                    self.transport.node_id(),
+                    &run_pinned_node,
                     now_ms,
                 )
                 .await
@@ -4533,6 +4575,12 @@ impl FactoryEngine {
                         && let Ok(plan_stage) = resolve_replan_stage_v2(&workflow)
                     {
                         let maybe_aid = with_store(store, |s| {
+                            let pinned_node = s
+                                .list_runs()?
+                                .into_iter()
+                                .find(|r| r.id == run_id)
+                                .map(|r| r.node_id)
+                                .unwrap_or_else(|| self.transport.node_id().clone());
                             let prior = s.list_stage_attempts(Some(run_id))?;
                             let next_no = prior
                                 .iter()
@@ -4556,7 +4604,7 @@ impl FactoryEngine {
                                 attempt_no: next_no,
                                 parent_attempt_id: None,
                                 transition_reason: Some("sensor:auto_replan_v2".into()),
-                                node_id: Some(self.transport.node_id().clone()),
+                                node_id: Some(pinned_node),
                                 harness_id: None,
                                 persona_id: plan_stage.persona.clone(),
                                 mux_handle: None,
@@ -5042,7 +5090,7 @@ impl FactoryEngine {
                         attempt_no: next_no,
                         parent_attempt_id: Some(parent_attempt.id.clone()),
                         transition_reason: Some(reason.to_string()),
-                        node_id: Some(self.transport.node_id().clone()),
+                        node_id: Some(run.node_id.clone()),
                         harness_id: None,
                         persona_id: Some(persona.id.clone()),
                         mux_handle: None,
@@ -5640,7 +5688,7 @@ impl FactoryEngine {
                     attempt_no: 1,
                     parent_attempt_id: None,
                     transition_reason: Some("change_loop_start".into()),
-                    node_id: Some(self.transport.node_id().clone()),
+                    node_id: Some(run.node_id.clone()),
                     harness_id: None,
                     persona_id: Some(first_persona.id.clone()),
                     mux_handle: None,
@@ -6151,6 +6199,12 @@ impl FactoryEngine {
             // P0 #3: Route EVERY `all_merged` outer target (e.g. `doc`) consistently!
             if let Ok(outer_stage) = find_stage_v2(workflow, loop_target, false) {
                 let maybe_att_id = with_store(store, |s| {
+                    let pinned_node = s
+                        .list_runs()?
+                        .into_iter()
+                        .find(|r| r.id == run_id)
+                        .map(|r| r.node_id)
+                        .unwrap_or_else(|| self.transport.node_id().clone());
                     let prior = s.list_stage_attempts(Some(run_id))?;
                     if let Some(existing) = prior.iter().find(|a| {
                         a.stage_id == outer_stage.id
@@ -6188,7 +6242,7 @@ impl FactoryEngine {
                                 attempt_no: next_no,
                                 parent_attempt_id: None,
                                 transition_reason: Some("all_changes_merged".into()),
-                                node_id: Some(self.transport.node_id().clone()),
+                                node_id: Some(pinned_node),
                                 harness_id: None,
                                 persona_id: outer_stage.persona.clone(),
                                 mux_handle: None,
@@ -6355,7 +6409,7 @@ impl FactoryEngine {
                             attempt_no: next_no,
                             parent_attempt_id: Some(gated_attempt.id.clone()),
                             transition_reason: Some("all_changes_merged".into()),
-                            node_id: Some(self.transport.node_id().clone()),
+                            node_id: Some(run.node_id.clone()),
                             harness_id: None,
                             persona_id: outer_stage.persona.clone(),
                             mux_handle: None,
@@ -7907,6 +7961,13 @@ pub fn resolve_target_harness_for_stage(
         id: selected.to_string(),
     })?;
 
+    if profile.kind != HarnessKind::Pi {
+        return Err(EngineError::InvalidState(format!(
+            "harness profile `{}` uses kind `{:?}` which is not yet executable by workflow runs (Pi profiles only; non-Pi profiles remain testable interactively via Test in Rex)",
+            profile.id, profile.kind
+        )));
+    }
+
     if !node_allows(&profile.id) {
         let node_label = pinned_node.map(|n| n.id.as_str()).unwrap_or("unknown");
         let provided = pinned_node
@@ -8446,6 +8507,18 @@ mod operator_comment_prompt_tests {
         );
 
         // 1c. Exact precedence: attempt > stage > run > project > global default!
+        let attempt_override = resolve_target_harness_for_stage(
+            Some("pi-gw"),
+            Some("pi-plain"),
+            Some("pi-plain"),
+            Some("pi-plain"),
+            "pi-plain",
+            Some(&node_both),
+            &profiles,
+        )
+        .unwrap();
+        assert_eq!(attempt_override.id, "pi-gw");
+
         let stage_override = resolve_target_harness_for_stage(
             None,
             Some("pi-plain"),

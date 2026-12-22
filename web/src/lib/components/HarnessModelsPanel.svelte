@@ -759,9 +759,12 @@
 						{#if !isSelectedGlobalDefault}
 							<button
 								type="button"
-								disabled={profileMutationBusy}
+								disabled={profileMutationBusy || selectedProfile.kind !== 'pi'}
+								title={selectedProfile.kind !== 'pi'
+									? 'Workflow execution currently supports Pi profiles only (non-Pi profiles can be tested interactively via Test in Rex)'
+									: 'Make this the Global Factory Default harness'}
 								onclick={() => void missionStore.setGlobalDefaultHarness(selectedProfile.id)}
-								class="rounded border border-ctp-yellow/55 bg-ctp-yellow/15 hover:bg-ctp-yellow/25 px-2.5 py-1 text-[11px] font-semibold text-ctp-yellow cursor-pointer disabled:opacity-50"
+								class="rounded border border-ctp-yellow/55 bg-ctp-yellow/15 hover:bg-ctp-yellow/25 px-2.5 py-1 text-[11px] font-semibold text-ctp-yellow cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
 							>
 								★ Set as Factory Default
 							</button>

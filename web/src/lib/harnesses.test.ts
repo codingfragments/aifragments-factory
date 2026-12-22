@@ -9,9 +9,11 @@ import {
 	formatContextWindow,
 	harnessesForNode,
 	harnessTestStatusBadge,
+	isWorkflowExecutableHarness,
 	nodeProvidesHarness,
 	nodesForHarness,
 	resolveModelsForPersonaOnHarness,
+	resolveQueuedStartHarnessId,
 	splitQualifiedModelId
 } from './harnesses';
 
@@ -153,5 +155,15 @@ describe('harnesses helpers & harness-owned persona model alignment', () => {
 		expect(cwdAllowsProjectTrust('/ws/trusted', projects, repos)).toBe(true);
 		expect(cwdAllowsProjectTrust('/ws/trusted/subdir', projects, repos)).toBe(true);
 		expect(cwdAllowsProjectTrust('/ws/trusted-other', projects, repos)).toBe(false);
+
+		// Queued start harness resolution distinguishes "switch to Default" from "keep stored preference"
+		expect(resolveQueuedStartHarnessId('', null, 'pi-plain')).toBeUndefined();
+		expect(resolveQueuedStartHarnessId('pi-alt', null, 'pi-plain')).toBe('pi-alt');
+		expect(resolveQueuedStartHarnessId('', 'pi-alt', 'pi-plain')).toBe('pi-plain');
+		expect(resolveQueuedStartHarnessId('pi-gw', 'pi-alt', 'pi-plain')).toBe('pi-gw');
+
+		const piProf = snap.harness_profiles.find((h) => h.kind === 'pi')!;
+		expect(isWorkflowExecutableHarness(piProf)).toBe(true);
+		expect(isWorkflowExecutableHarness({ ...piProf, kind: 'codex' })).toBe(false);
 	});
 });

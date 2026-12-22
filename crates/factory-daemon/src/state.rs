@@ -1575,7 +1575,11 @@ impl AppState {
                 && let Some(ref def_hid) = manifest.default_harness_id
                 && !def_hid.trim().is_empty()
             {
-                let _ = store.set_global_default_harness(def_hid);
+                store.set_global_default_harness(def_hid).map_err(|err| {
+                    ApiError::Internal(format!(
+                        "invalid `default_harness_id` `{def_hid}` in config.yaml: {err}"
+                    ))
+                })?;
             }
         }
 

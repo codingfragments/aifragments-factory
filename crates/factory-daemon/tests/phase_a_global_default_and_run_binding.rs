@@ -407,5 +407,272 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
         .unwrap();
     assert_eq!(r_del_active.status(), StatusCode::CONFLICT);
 
+    // 7. Global Default `pi-gw` cannot be deleted (409 Conflict).
+    let r_del_global = app
+        .clone()
+        .oneshot(
+            Request::delete("/api/harnesses/pi-gw")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_del_global.status(), StatusCode::CONFLICT);
+
+    // 8. Stage-level override harness on an active Run bound to `pi-plain` ALSO blocks deletion (409)!
+    {
+        let store = state.store.lock().unwrap();
+        let stage_prof = sample_profile("pi-stage-only", "Pi Stage Only");
+        store.upsert_harness_profile(&stage_prof).unwrap();
+        config_dir::write_harness_profile_yaml(&cfg_dir, &stage_prof).unwrap();
+        let att2 = store.list_stage_attempts(Some(&started2.run_id)).unwrap()[0].clone();
+        store
+            .update_stage_attempt_harness(&att2.id, "pi-stage-only")
+            .unwrap();
+    }
+    let r_del_stage_override = app
+        .clone()
+        .oneshot(
+            Request::delete("/api/harnesses/pi-stage-only")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_del_stage_override.status(), StatusCode::CONFLICT);
+
+    // 9. Non-Pi profile (Codex) is rejected for Global Default AND workflow start (zero leaked runs!).
+    {
+        let store = state.store.lock().unwrap();
+        let mut codex = sample_profile("codex-pty", "Codex PTY");
+        codex.kind = HarnessKind::Codex;
+        codex.binary = "codex".into();
+        store.upsert_harness_profile(&codex).unwrap();
+    }
+    let r_codex_default = app
+        .clone()
+        .oneshot(
+            Request::put("/api/settings/default-harness")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"default_harness_id":"codex-pty"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_codex_default.status(), StatusCode::BAD_REQUEST);
+
+    let runs_before_codex = state.store.lock().unwrap().list_runs().unwrap().len();
+    let r_codex_start = app
+        .clone()
+        .oneshot(
+            Request::post("/api/requirements/start")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&StartRequirementRequest {
+                        project_id: project_id.clone(),
+                        title: "Reject Non-Pi Workflow".into(),
+                        description: "Must fail before persisting run".into(),
+                        target_repo_ids: vec![repo_id.clone()],
+                        work_kind: Some(RequirementWorkKind::Bug),
+                        workflow_yaml: Some(factory_engine::BUGFIX_FAST_V2_YAML.into()),
+                        harness_id: Some("codex-pty".into()),
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_codex_start.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        state.store.lock().unwrap().list_runs().unwrap().len(),
+        runs_before_codex,
+        "rejected non-Pi workflow start must persist zero runs"
+    );
+
+    // 10. Transactional run-creation guard rejects a concurrently-deleted custom harness!
+    {
+        let store = state.store.lock().unwrap();
+        let req_ghost = Requirement {
+            id: "req-ghost".into(),
+            project_id: project_id.clone(),
+            slug: "req-ghost".into(),
+            title: "Ghost".into(),
+            description: "Ghost".into(),
+            target_repo_ids: vec![repo_id.clone()],
+            workflow_family: "bugfix-fast".into(),
+            status: RequirementStatus::Active,
+            external_ref: None,
+            work_kind: RequirementWorkKind::Bug,
+            priority: RequirementPriority::Normal,
+            labels: vec![],
+            preferred_workflow_id: None,
+            preferred_harness_id: Some("deleted-harness".into()),
+            external_metadata_json: None,
+            created_at_ms: 1,
+        };
+        let ws = RequirementWorkspace::new(
+            tmp.join("ghost-ws").to_string_lossy(),
+            vec![RepoWorktree {
+                repo_id: repo_id.clone(),
+                slug: "repo-alpha".into(),
+                path: repo_dir.to_string_lossy().into_owned(),
+                branch: "main".into(),
+                base_ref: "main".into(),
+            }],
+        )
+        .unwrap();
+        let run_ghost = Run {
+            id: "run-ghost".into(),
+            requirement_id: "req-ghost".into(),
+            workflow_id: "bugfix-fast-v2".into(),
+            workflow_yaml: factory_engine::BUGFIX_FAST_V2_YAML.into(),
+            harness_id: "deleted-harness".into(),
+            node_id: NodeId::local(),
+            status: RunStatus::Queued,
+            current_stage: "fix".into(),
+            workspace: ws,
+            workspace_materialized: true,
+            pr_set: vec![],
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let att_ghost = StageAttempt {
+            id: "att-ghost".into(),
+            run_id: "run-ghost".into(),
+            change_id: None,
+            stage_id: "fix".into(),
+            stage_kind: StageKind::Harness,
+            board_column: SemanticBoardColumn::Implement,
+            stage_label: Some("Fix".into()),
+            attempt_no: 1,
+            parent_attempt_id: None,
+            transition_reason: None,
+            node_id: Some(NodeId::local()),
+            harness_id: Some("deleted-harness".into()),
+            persona_id: Some("careful-implementer".into()),
+            mux_handle: None,
+            last_event_offset: 0,
+            status: StageAttemptStatus::Queued,
+            verdict: None,
+            outcome_transition: None,
+            started_at_ms: 1,
+            ended_at_ms: None,
+        };
+        let err = store
+            .persist_requirement_start_v2_atomic(
+                &req_ghost, &run_ghost, None, &att_ghost, None, None, 1,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            factory_store::StoreError::TransitionConflict(_)
+        ));
+    }
+
+    // 11. Run-to-node pinning: an engine on `node-b` refuses to launch a Queued attempt whose Run is pinned to `local`!
+    {
+        let queued_att_id = "att-node-pin-check";
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .upsert_node(&Node {
+                    id: NodeId("node-b".into()),
+                    label: "Node B".into(),
+                    transport_kind: TransportKind::Ssh,
+                    mux_kind: MuxKind::Rex,
+                    ssh_host: Some("node-b.example.test".into()),
+                    work_root: work_root.to_string_lossy().into_owned(),
+                    projects_root: None,
+                    max_concurrent_stages: None,
+                    provided_harnesses: vec![],
+                    health: NodeHealth {
+                        status: NodeStatus::Online,
+                        message: None,
+                        git_available: true,
+                        mux_available: true,
+                        harness_available: true,
+                        checked_at_ms: 1,
+                    },
+                })
+                .unwrap();
+            store
+                .upsert_stage_attempt(&StageAttempt {
+                    id: queued_att_id.into(),
+                    run_id: started1.run_id.clone(),
+                    change_id: None,
+                    stage_id: "fix".into(),
+                    stage_kind: StageKind::Harness,
+                    board_column: SemanticBoardColumn::Implement,
+                    stage_label: Some("Fix".into()),
+                    attempt_no: 2,
+                    parent_attempt_id: Some(started1.attempt_id.clone()),
+                    transition_reason: Some("node_pin_check".into()),
+                    node_id: Some(NodeId("node-b".into())), // even if attempt had node-b, run.node_id == local MUST win!
+                    harness_id: Some("pi-gw".into()),
+                    persona_id: Some("careful-implementer".into()),
+                    mux_handle: None,
+                    last_event_offset: 0,
+                    status: StageAttemptStatus::Queued,
+                    verdict: None,
+                    outcome_transition: None,
+                    started_at_ms: 999,
+                    ended_at_ms: None,
+                })
+                .unwrap();
+        }
+        let engine_b = factory_engine::FactoryEngine::new(
+            Arc::new(LocalTransport::new(NodeId("node-b".into()))),
+            Arc::new(StubMux),
+            Arc::new(PiHarnessAdapter::new()),
+            work_root.clone(),
+            None,
+        );
+        let err = engine_b
+            .launch_queued_v2_attempt(&state.store, &started1.run_id, queued_att_id)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("pinned to node"),
+            "expected run-level node pinning error, got: {err}"
+        );
+    }
+
+    // 12. Restart reload: valid `config.yaml#default_harness_id` loads cleanly; missing profile fails loudly!
+    {
+        let fresh_store = FactoryStore::open(&db_path).unwrap();
+        let state_reloaded = AppState::new_with_pr_plugin(
+            fresh_store,
+            Arc::new(LocalTransport::new(NodeId::local())),
+            Arc::new(StubMux),
+            Arc::new(PiHarnessAdapter::new()),
+            work_root.clone(),
+            false,
+            None,
+        );
+        state_reloaded
+            .configure_local_config_dir(cfg_dir.clone())
+            .unwrap();
+        state_reloaded.ensure_live_defaults().unwrap();
+        assert_eq!(
+            state_reloaded
+                .store
+                .lock()
+                .unwrap()
+                .get_global_default_harness()
+                .unwrap(),
+            "pi-gw"
+        );
+
+        // Now corrupt manifest `default_harness_id` to a missing profile -> startup MUST error!
+        config_dir::write_manifest_default_harness(&cfg_dir, "does-not-exist").unwrap();
+        let bad_err = state_reloaded.ensure_live_defaults().unwrap_err();
+        assert!(
+            format!("{bad_err:?}").contains("does-not-exist"),
+            "expected loud startup error on missing default_harness_id, got: {bad_err:?}"
+        );
+    }
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

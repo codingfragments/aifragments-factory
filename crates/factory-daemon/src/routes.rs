@@ -4112,26 +4112,34 @@ async fn put_default_harness(
         .map_err(|_| ApiError::Internal("harness_crud_lock mutex poisoned".into()))?;
     let cfg_dir = state.active_config_dir();
 
-    let (previous, updated) = {
+    // Hold the store mutex across SQLite update + config.yaml write-through + compensation so no
+    // concurrent snapshot or run start can ever observe a transient default from a failing PUT!
+    let updated = {
         let store = state
             .store
             .lock()
             .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-        let prev = store.get_global_default_harness()?;
-        let next = store.set_global_default_harness(clean)?;
-        (prev, next)
-    };
-
-    if let Some(ref dir) = cfg_dir
-        && let Err(err) = crate::config_dir::write_manifest_default_harness(dir, &updated)
-    {
-        if let Ok(store) = state.store.lock() {
-            let _ = store.set_global_default_harness(&previous);
+        let previous = store.get_global_default_harness()?;
+        let next = store
+            .set_global_default_harness(clean)
+            .map_err(|err| match err {
+                factory_store::StoreError::CorruptRecord(msg) => ApiError::BadRequest(msg),
+                other => other.into(),
+            })?;
+        if let Some(ref dir) = cfg_dir
+            && let Err(err) = crate::config_dir::write_manifest_default_harness(dir, &next)
+        {
+            if let Err(rb_err) = store.set_global_default_harness(&previous) {
+                return Err(ApiError::Internal(format!(
+                    "failed to persist default_harness_id to config.yaml ({err}) AND failed to roll back SQLite to `{previous}` ({rb_err})"
+                )));
+            }
+            return Err(ApiError::Internal(format!(
+                "failed to persist default_harness_id to config.yaml: {err}"
+            )));
         }
-        return Err(ApiError::Internal(format!(
-            "failed to persist default_harness_id to config.yaml: {err}"
-        )));
-    }
+        next
+    };
 
     state.broadcast(DaemonSseEvent::StateUpdated {
         reason: "default_harness_updated".into(),

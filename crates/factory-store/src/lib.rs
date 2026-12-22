@@ -904,10 +904,16 @@ impl FactoryStore {
 
         let active_runs: Vec<String> = {
             let mut stmt = tx.prepare(
-                "SELECT id FROM runs
-                 WHERE harness_id = ?1
-                   AND status NOT IN ('completed', 'failed', 'cancelled')
-                 ORDER BY id ASC",
+                "SELECT DISTINCT r.id FROM runs r
+                 WHERE r.status NOT IN ('completed', 'failed', 'cancelled')
+                   AND (
+                     r.harness_id = ?1
+                     OR EXISTS (
+                       SELECT 1 FROM stage_attempts a
+                       WHERE a.run_id = r.id AND a.harness_id = ?1
+                     )
+                   )
+                 ORDER BY r.id ASC",
             )?;
             let mut rows = stmt.query(params![id])?;
             let mut out = Vec::new();
@@ -975,24 +981,31 @@ impl FactoryStore {
     }
 
     /// Atomically update the Global Factory Default Harness Profile ID after verifying the target
-    /// profile exists (or equals `pi-plain`).
+    /// profile exists (or equals `pi-plain`) and is executable by the workflow engine (`HarnessKind::Pi`).
     pub fn set_global_default_harness(&self, harness_id: &str) -> StoreResult<String> {
         let clean = harness_id.trim();
         validate_safe_domain_id(clean, "default_harness_id").map_err(StoreError::CorruptRecord)?;
         let tx = self.begin_tx(TransactionBehavior::Immediate)?;
         if clean != DEFAULT_HARNESS_ID {
-            let exists: Option<String> = tx
+            let raw: Option<String> = tx
                 .query_row(
-                    "SELECT id FROM harness_profiles WHERE id = ?1",
+                    "SELECT profile_json FROM harness_profiles WHERE id = ?1",
                     params![clean],
                     |row| row.get(0),
                 )
                 .optional()?;
-            if exists.is_none() {
+            let Some(raw) = raw else {
                 return Err(StoreError::NotFound {
                     entity: "harness_profile",
                     id: clean.to_string(),
                 });
+            };
+            let profile: HarnessProfile = serde_json::from_str(&raw)?;
+            if profile.kind != HarnessKind::Pi {
+                return Err(StoreError::CorruptRecord(format!(
+                    "harness profile `{clean}` uses kind `{:?}` which is not yet executable by the workflow engine (Pi profiles only; non-Pi profiles remain testable via Test in Rex)",
+                    profile.kind
+                )));
             }
         }
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -1006,6 +1019,37 @@ impl FactoryStore {
         )?;
         tx.commit()?;
         Ok(clean.to_string())
+    }
+
+    /// Revalidate inside an active write transaction that `harness_id` still exists and is
+    /// workflow-executable (`HarnessKind::Pi`), preventing concurrent DELETE from leaving dangling
+    /// Run/Attempt bindings.
+    pub(crate) fn verify_workflow_harness_exists(&self, harness_id: &str) -> StoreResult<()> {
+        let clean = harness_id.trim();
+        if clean == DEFAULT_HARNESS_ID {
+            return Ok(());
+        }
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT profile_json FROM harness_profiles WHERE id = ?1",
+                params![clean],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else {
+            return Err(StoreError::TransitionConflict(format!(
+                "harness profile `{clean}` was deleted concurrently before run creation; retry with an existing harness"
+            )));
+        };
+        let profile: HarnessProfile = serde_json::from_str(&raw)?;
+        if profile.kind != HarnessKind::Pi {
+            return Err(StoreError::TransitionConflict(format!(
+                "harness profile `{clean}` uses kind `{:?}` which is not executable by workflow runs",
+                profile.kind
+            )));
+        }
+        Ok(())
     }
 
     /// Count active or admitted `kind: harness` stage attempts currently occupying execution slots
@@ -3414,6 +3458,10 @@ impl FactoryStore {
             .transpose()?;
 
         self.with_write_tx(|tx| {
+            self.verify_workflow_harness_exists(&run.harness_id)?;
+            if let Some(ref att_h) = initial_attempt.harness_id {
+                self.verify_workflow_harness_exists(att_h)?;
+            }
             tx.execute(
                 "INSERT INTO requirements (id, project_id, slug, title, description, target_repos_json, status, preferred_harness_id, created_at_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -7500,5 +7548,93 @@ mod tests {
             .find(|g| g.id == "gate-ask-1")
             .unwrap();
         assert_eq!(ask_resolved.status, GateStatus::Resolved);
+    }
+
+    #[test]
+    fn migration_0012_backfills_project_default_harness_and_attempt_node_id() {
+        let tmp = std::env::temp_dir().join(format!(
+            "factory-store-mig12-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("state.db");
+
+        // Build a real schema-v11 database (migrations 1..=11) populated with a non-default
+        // project harness (`pi-gw`) and a non-local historical attempt (`ssh-worker-1`).
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    applied_at_ms INTEGER NOT NULL
+                );",
+            )
+            .unwrap();
+            for spec in MIGRATIONS.iter().filter(|m| m.version <= 11) {
+                conn.execute_batch(spec.sql).unwrap();
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, 1)",
+                    params![spec.version],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO projects (id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, default_harness_id, created_at_ms)
+                 VALUES ('proj-1', 'proj-1', 'Proj 1', 'feature-sdlc-v2', '/tmp/mem', 0, 0, 0, 'pi-gw', 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO requirements (id, project_id, slug, title, description, target_repos_json, status, created_at_ms)
+                 VALUES ('req-1', 'proj-1', 'req-1', 'Legacy Req', 'desc', '[]', 'active', 1)",
+                [],
+            )
+            .unwrap();
+            let ws_json = serde_json::to_string(
+                &RequirementWorkspace::new(
+                    "/tmp/ws",
+                    vec![RepoWorktree {
+                        repo_id: "r1".into(),
+                        slug: "app".into(),
+                        path: "/tmp/ws/app".into(),
+                        branch: "main".into(),
+                        base_ref: "main".into(),
+                    }],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO runs (id, requirement_id, workflow_id, workflow_yaml, status, current_stage, workspace_json, pr_set_json, created_at_ms, updated_at_ms)
+                 VALUES ('run-legacy', 'req-1', 'feature-sdlc-v2', 'id: feature-sdlc-v2', 'running', 'implement', ?1, '[]', 1, 2)",
+                params![ws_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO nodes (id, label, transport_kind, mux_kind, work_root, health_json)
+                 VALUES ('ssh-worker-1', 'Worker 1', 'ssh', 'rex', '/srv/work', '{}')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO stage_attempts (id, run_id, stage_id, attempt_no, node_id, persona_id, last_event_offset, status, started_at_ms)
+                 VALUES ('att-legacy-1', 'run-legacy', 'implement', 1, 'ssh-worker-1', 'careful-implementer', 0, 'running', 10)",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Open with FactoryStore -> runs migration 12 and backfills harness_id & node_id!
+        let store = FactoryStore::open(&db_path).unwrap();
+        let run = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == "run-legacy")
+            .unwrap();
+        assert_eq!(run.harness_id, "pi-gw");
+        assert_eq!(run.node_id, NodeId("ssh-worker-1".into()));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

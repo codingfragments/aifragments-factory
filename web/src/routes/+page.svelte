@@ -10,6 +10,7 @@
 		statusBadgeClasses
 	} from '$lib/board';
 	import WorkflowStepsDag from '$lib/components/WorkflowStepsDag.svelte';
+	import { isWorkflowExecutableHarness, resolveQueuedStartHarnessId } from '$lib/harnesses';
 	import type { Requirement, RequirementWorkKind } from '$lib/generated';
 	import {
 		getWorkflowDisplayMeta,
@@ -189,7 +190,11 @@
 				workflow_yaml: useDaemonStoredPref ? null : JSON.stringify(queuedWorkflowSpec),
 				delivery_override: null,
 				skip_enqueue: false,
-				harness_id: queuedHarnessOverrideId || undefined
+				harness_id: resolveQueuedStartHarnessId(
+					queuedHarnessOverrideId,
+					startQueuedReq.preferred_harness_id,
+					queuedEffectiveDefaultHarness
+				)
 			});
 			startQueuedReq = null;
 			await missionStore.refreshState();
@@ -420,9 +425,31 @@
 			<div
 				class="px-4 py-2.5 border-b border-ctp-surface0 bg-ctp-base/70 flex items-center justify-between"
 			>
-				<div class="flex items-center gap-3">
+				<div class="flex flex-wrap items-center gap-3">
 					<h2 class="text-sm font-semibold text-ctp-text">{lane.project.name}</h2>
 					<span class="text-[11px] font-mono text-ctp-overlay1">{lane.project.workflow_id}</span>
+					<label class="inline-flex items-center gap-1.5 text-[11px] text-ctp-subtext0">
+						<span>Harness:</span>
+						<select
+							aria-label={`Default harness for ${lane.project.name}`}
+							disabled={!missionStore.canMutate}
+							value={lane.project.default_harness_id ?? ''}
+							onchange={(ev) => {
+								const val = (ev.currentTarget as HTMLSelectElement).value;
+								void missionStore.updateProjectHarness(lane.project.id, val || null);
+							}}
+							class="rounded border border-ctp-surface1 bg-ctp-base px-2 py-0.5 font-mono text-[11px] text-ctp-text disabled:opacity-50"
+						>
+							<option value="">
+								Inherit ({missionStore.snapshot.default_harness_id || 'pi-plain'})
+							</option>
+							{#each missionStore.snapshot.harness_profiles ?? [] as hp (hp.id)}
+								<option value={hp.id} disabled={!isWorkflowExecutableHarness(hp)}>
+									{hp.id}{isWorkflowExecutableHarness(hp) ? '' : ' (Rex test only)'}
+								</option>
+							{/each}
+						</select>
+					</label>
 				</div>
 				<div class="flex items-center gap-2 text-xs">
 					<span class="text-ctp-subtext0">{lane.totalRuns} runs</span>
@@ -775,8 +802,8 @@
 							Default ({newReqEffectiveDefaultHarness}{newReqProjectDefaultHarness ? ' — project default' : ' — factory default'})
 						</option>
 						{#each missionStore.snapshot.harness_profiles ?? [] as hp (hp.id)}
-							<option value={hp.id}>
-								{hp.name} ({hp.id} · {hp.kind})
+							<option value={hp.id} disabled={!isWorkflowExecutableHarness(hp)}>
+								{hp.name} ({hp.id} · {hp.kind}){isWorkflowExecutableHarness(hp) ? '' : ' — Rex test only'}
 							</option>
 						{/each}
 					</select>
@@ -1106,8 +1133,8 @@
 							Default ({queuedEffectiveDefaultHarness}{queuedProjectDefaultHarness ? ' — project default' : ' — factory default'})
 						</option>
 						{#each missionStore.snapshot.harness_profiles ?? [] as hp (hp.id)}
-							<option value={hp.id}>
-								{hp.name} ({hp.id} · {hp.kind})
+							<option value={hp.id} disabled={!isWorkflowExecutableHarness(hp)}>
+								{hp.name} ({hp.id} · {hp.kind}){isWorkflowExecutableHarness(hp) ? '' : ' — Rex test only'}
 							</option>
 						{/each}
 					</select>

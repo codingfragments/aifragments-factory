@@ -318,6 +318,30 @@ export function harnessTestStatusBadge(
 	}
 }
 
+export function isWorkflowExecutableHarness(profile: HarnessProfile): boolean {
+	return profile.kind === 'pi';
+}
+
+/**
+ * Compute the exact `harness_id` payload for `POST /api/requirements/{id}/start`:
+ * - Explicit override selected -> send that override.
+ * - "Default" (`''`) selected while the queued requirement had a stored `preferred_harness_id` ->
+ *   explicitly send `effectiveDefault` so the daemon does NOT silently reuse `preferred_harness_id`!
+ * - "Default" (`''`) selected with no stored preference -> omit (`undefined`) so daemon resolves default.
+ */
+export function resolveQueuedStartHarnessId(
+	selectedOverride: string,
+	storedPreferred: string | null | undefined,
+	effectiveDefault: string
+): string | undefined {
+	const trimmed = selectedOverride.trim();
+	if (trimmed) return trimmed;
+	if (storedPreferred && storedPreferred.trim()) {
+		return effectiveDefault;
+	}
+	return undefined;
+}
+
 /**
  * Check whether a target working directory belongs to a registered repository whose owning
  * Project explicitly enables `trust_project_pi`. Matches daemon policy enforcement.
