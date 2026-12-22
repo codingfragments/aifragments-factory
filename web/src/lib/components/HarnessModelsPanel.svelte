@@ -357,7 +357,11 @@
 	let harnessSaveError = $state<string | null>(null);
 	let savingHarness = $state(false);
 	const profileMutationBusy = $derived(
-		updatingCapability || savingHarness || chainSaving || bulkBusy
+		updatingCapability ||
+			savingHarness ||
+			chainSaving ||
+			bulkBusy ||
+			missionStore.isHarnessMutating(selectedProfile?.id)
 	);
 
 	function openCreateHarnessModal(seed?: HarnessProfile) {

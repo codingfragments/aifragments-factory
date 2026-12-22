@@ -119,8 +119,13 @@ export class FactoryMissionStore {
 	harnessCatalogs = $state<Record<string, HarnessCatalogSnapshot>>(
 		deepClonePlain(STATIC_DEMO_HARNESS_CATALOGS)
 	);
+	mutatingHarnessIds = $state<Record<string, boolean>>({});
 	private harnessCatalogReadSeq = new Map<string, number>();
 	private harnessCatalogMutationSeq = new Map<string, number>();
+
+	isHarnessMutating(harnessId: string | undefined | null): boolean {
+		return Boolean(harnessId && this.mutatingHarnessIds[harnessId]);
+	}
 	staticMode = $state<boolean>(false);
 	connected = $state<boolean>(false);
 	loading = $state<boolean>(false);
@@ -201,6 +206,7 @@ export class FactoryMissionStore {
 		this.harnessCatalogs = deepClonePlain(STATIC_DEMO_HARNESS_CATALOGS);
 		this.harnessCatalogReadSeq.clear();
 		this.harnessCatalogMutationSeq.clear();
+		this.mutatingHarnessIds = {};
 		this.artifactContents = {};
 		this.snapshotGeneration += 1;
 		this.showNotice(
@@ -222,6 +228,7 @@ export class FactoryMissionStore {
 		this.harnessCatalogs = {};
 		this.harnessCatalogReadSeq.clear();
 		this.harnessCatalogMutationSeq.clear();
+		this.mutatingHarnessIds = {};
 		this.artifactContents = {};
 		this.workflows = [];
 		this.workflowsLoaded = false;
@@ -255,6 +262,7 @@ export class FactoryMissionStore {
 			this.harnessCatalogs = deepClonePlain(STATIC_DEMO_HARNESS_CATALOGS);
 			this.harnessCatalogReadSeq.clear();
 			this.harnessCatalogMutationSeq.clear();
+			this.mutatingHarnessIds = {};
 			this.lastError = String(err);
 			this.snapshotGeneration += 1;
 			this.showNotice(
@@ -1200,6 +1208,12 @@ export class FactoryMissionStore {
 		if (!this.canMutate) {
 			return { ok: false, error: 'Wait for daemon connection before updating harness profiles.' };
 		}
+		if (this.mutatingHarnessIds[harnessId]) {
+			return {
+				ok: false,
+				error: `Another update for harness \`${harnessId}\` is already in progress.`
+			};
+		}
 		if (this.staticMode) {
 			const list = [...(this.snapshot.harness_profiles ?? [])];
 			const idx = list.findIndex((h) => h.id === harnessId);
@@ -1215,6 +1229,7 @@ export class FactoryMissionStore {
 		}
 		const gen = this.modeGeneration;
 		const signal = this.modeAbortController?.signal;
+		this.mutatingHarnessIds = { ...this.mutatingHarnessIds, [harnessId]: true };
 		try {
 			await factoryApi.updateHarness(harnessId, profile, DEFAULT_API_BASE, signal);
 			if (gen !== this.modeGeneration) return { ok: false };
@@ -1228,6 +1243,12 @@ export class FactoryMissionStore {
 			const error = err instanceof Error ? err.message : String(err);
 			this.showNotice('error', 'Failed to update harness', error);
 			return { ok: false, error };
+		} finally {
+			if (gen === this.modeGeneration) {
+				const next = { ...this.mutatingHarnessIds };
+				delete next[harnessId];
+				this.mutatingHarnessIds = next;
+			}
 		}
 	}
 

@@ -1093,4 +1093,84 @@ describe('Harness profiles & model catalog mode isolation (P0 #4 / P0 #5)', () =
 		await refreshPromise;
 		expect(store.harnessCatalogs['codex-cli']?.models[0].qualified_id).toBe('new/after-refresh');
 	});
+
+	it('P1 #5: persistent store mutation guard survives component remounts and blocks concurrent PUTs', async () => {
+		const liveSnap = createStaticDemoSnapshot();
+		liveSnap.demo_mode = false;
+		let resolvePut!: (resp: Response) => void;
+		let putCount = 0;
+
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((input: string, init?: RequestInit) => {
+				if (input.endsWith('/api/state')) {
+					return Promise.resolve(
+						new Response(JSON.stringify(liveSnap), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				if (input.endsWith('/api/workflows')) {
+					return Promise.resolve(
+						new Response(JSON.stringify({ workflows: [] }), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				if (input.includes('/models')) {
+					return Promise.resolve(
+						new Response(
+							JSON.stringify({
+								harness_id: 'pi-plain',
+								agent_dir: '/live',
+								models_json_exists: true,
+								models_store_exists: false,
+								last_modified_ms: 1,
+								models: [],
+								warnings: []
+							}),
+							{ status: 200, headers: { 'content-type': 'application/json' } }
+						)
+					);
+				}
+				if (input.endsWith('/api/harnesses/pi-plain') && init?.method === 'PUT') {
+					putCount += 1;
+					return new Promise<Response>((resolve) => {
+						resolvePut = resolve;
+					});
+				}
+				return Promise.resolve(new Response('not found', { status: 404 }));
+			})
+		);
+		vi.stubGlobal('EventSource', FakeEventSource);
+
+		const store = new FactoryMissionStore();
+		await store.connectLive();
+		const plain = store.snapshot.harness_profiles.find((h) => h.id === 'pi-plain')!;
+
+		const firstPut = store.updateHarness('pi-plain', {
+			...plain,
+			declined_extensions: ['/opt/ext-a.ts']
+		});
+		// Store-level guard stays active (surviving any Hub tab switch/remount!)
+		expect(store.isHarnessMutating('pi-plain')).toBe(true);
+		const overlapping = await store.updateHarness('pi-plain', {
+			...plain,
+			name: 'Stale Draft'
+		});
+		expect(overlapping.ok).toBe(false);
+		expect(putCount).toBe(1);
+
+		resolvePut(
+			new Response(JSON.stringify({ ok: true, harness: plain }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			})
+		);
+		const firstRes = await firstPut;
+		expect(firstRes.ok).toBe(true);
+		expect(store.isHarnessMutating('pi-plain')).toBe(false);
+	});
 });
