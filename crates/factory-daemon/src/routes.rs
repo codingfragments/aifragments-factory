@@ -4922,6 +4922,17 @@ fn resolve_project_trust_policy_for_cwd(store: &FactoryStore, cwd: &StdPath) -> 
         .all(|pid| projects.get(pid).is_some_and(|p| p.trust_project_pi)))
 }
 
+fn structured_takeover_blocks_teardown(tier: HarnessTier, stage_dir: &StdPath) -> Option<String> {
+    if tier != HarnessTier::Structured {
+        return None;
+    }
+    match read_pi_bridge_takeover_state(stage_dir) {
+        Ok(false) => None,
+        Ok(true) => Some("human takeover is active in Rex".into()),
+        Err(err) => Some(format!("bridge takeover cursor unreadable/corrupt: {err}")),
+    }
+}
+
 async fn post_start_harness_test(
     State(state): State<Arc<AppState>>,
     payload: Result<Json<StartHarnessTestRequest>, JsonRejection>,
@@ -5136,6 +5147,7 @@ async fn post_start_harness_test(
         OrphanedSession {
             rex_session_id: String,
             tier: HarnessTier,
+            takeover_active: bool,
             err: ApiError,
         },
     }
@@ -5182,10 +5194,23 @@ async fn post_start_harness_test(
         let mux_handle = match state.mux.spawn_block(&rex_session_id, spawn_spec).await {
             Ok(h) => h,
             Err(spawn_err) => {
+                // Human Agency Always Wins: before rolling back a Rex session after a post-launch
+                // spawn error (e.g. response decode failure), verify takeover is NOT active/unverifiable.
+                if let Some(reason) = structured_takeover_blocks_teardown(tier, &stage_dir) {
+                    return Err(SpawnFailure::OrphanedSession {
+                        rex_session_id,
+                        tier,
+                        takeover_active: true,
+                        err: ApiError::Conflict(format!(
+                            "spawn returned an error ({spawn_err}), but rollback was halted because {reason}; preserved recoverable session and stage files"
+                        )),
+                    });
+                }
                 if let Err(kill_err) = state.mux.kill_session(&rex_session_id).await {
                     return Err(SpawnFailure::OrphanedSession {
                         rex_session_id,
                         tier,
+                        takeover_active: false,
                         err: ApiError::Internal(format!(
                             "failed to spawn Rex block ({spawn_err}) and failed to roll back Rex session ({kill_err}); preserved recoverable test record for Stop retry"
                         )),
@@ -5250,6 +5275,7 @@ async fn post_start_harness_test(
         Err(SpawnFailure::OrphanedSession {
             rex_session_id,
             tier,
+            takeover_active,
             err,
         }) => {
             let orphan_handle = MuxHandle {
@@ -5283,7 +5309,7 @@ async fn post_start_harness_test(
                 skills: Vec::new(),
                 status: HarnessTestStatus::Missing,
                 exit_code: None,
-                takeover_active: false,
+                takeover_active,
                 started_at_ms: now_ms,
                 ended_at_ms: Some(now_ms),
             };
@@ -5349,8 +5375,14 @@ async fn post_start_harness_test(
     };
 
     // Durably register & persist ownership IMMEDIATELY after spawn_block succeeds.
-    // If persistence fails, roll back the spawned Rex session rather than returning ordinary success!
+    // If persistence fails, roll back the spawned Rex session ONLY when human takeover is not active!
     if let Err(reg_err) = state.insert_harness_test(session.clone()) {
+        if let Some(reason) = structured_takeover_blocks_teardown(tier, &stage_dir) {
+            return Err(ApiError::Conflict(format!(
+                "failed to durably persist harness test `{test_id}` ({reg_err}), and rollback was halted because {reason} (rex session `{}` preserved)",
+                mux_handle.session_id
+            )));
+        }
         let block_killed = state.mux.kill_block(&mux_handle).await.is_ok();
         let session_killed = state.mux.kill_session(&mux_handle.session_id).await.is_ok();
         if session_killed && test_root.starts_with(state.harness_tests_root()) && test_root.exists()
@@ -5447,13 +5479,19 @@ async fn post_handback_harness_test(
             "harness test `{test_id}` uses PTY fallback without a structured Pi bridge takeover lease"
         )));
     }
+    let stage_dir_path = StdPath::new(&session.stage_dir);
+    if !stage_dir_path.is_dir() {
+        return Err(ApiError::Conflict(format!(
+            "stage directory for harness test `{test_id}` no longer exists; refusing to recreate cleaned-up mailbox"
+        )));
+    }
 
     let note = body.and_then(|Json(r)| r.note);
     let now_ms = chrono::Utc::now().timestamp_millis();
     let seq = state
         .dispatch_harness_test_inbox_command(
             &test_id,
-            StdPath::new(&session.stage_dir),
+            stage_dir_path,
             &session.mux_handle,
             HarnessCommand::ResumeTakeover { note },
         )

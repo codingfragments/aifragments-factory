@@ -24,6 +24,7 @@ struct MockMuxState {
     killed_sessions: Vec<String>,
     block_statuses: BTreeMap<String, BlockStatus>,
     fail_spawn_block: bool,
+    write_takeover_on_spawn: bool,
     fail_send_input: bool,
     fail_kill_block: bool,
     fail_kill_session: bool,
@@ -61,6 +62,10 @@ impl MockMux {
         let mut g = self.inner.lock().unwrap();
         g.fail_spawn_block = fail_spawn;
         g.fail_send_input = fail_input;
+    }
+
+    fn set_write_takeover_on_spawn(&self, enable: bool) {
+        self.inner.lock().unwrap().write_takeover_on_spawn = enable;
     }
 
     fn pause_next_status_probe(
@@ -101,6 +106,12 @@ impl MultiplexerAdapter for MockMux {
 
     async fn spawn_block(&self, session_id: &str, spec: SpawnSpec) -> MuxResult<MuxHandle> {
         let mut guard = self.inner.lock().unwrap();
+        if guard.write_takeover_on_spawn
+            && let Some(stage_dir) = spec.env.get("FACTORY_STAGE_DIR")
+        {
+            let cursor_path = std::path::Path::new(stage_dir).join("bridge-cursor.json");
+            std::fs::write(cursor_path, valid_bridge_cursor_json(true)).unwrap();
+        }
         if guard.fail_spawn_block {
             return Err(MuxError::InvalidJson {
                 command: "rex window new --json".into(),
@@ -1610,6 +1621,7 @@ async fn registry_persistence_failure_rolls_back_launch_and_propagates_on_reconc
         BlockStatus::Exited { exit_code: Some(1) },
     );
     let get_err = app2
+        .clone()
         .oneshot(
             Request::builder()
                 .method("GET")
@@ -1621,6 +1633,125 @@ async fn registry_persistence_failure_rolls_back_launch_and_propagates_on_reconc
         .unwrap();
     assert_eq!(get_err.status(), StatusCode::INTERNAL_SERVER_ERROR);
 
+    // Part C: If Stop removes `test_root` and then fails persisting `Stopped`, a subsequent
+    // Handback MUST return 409 Conflict and NEVER recreate the deleted stage directory!
+    let test_root2 = state2.harness_test_dir(&started.session.id).unwrap();
+    let stop_persist_fail = app2
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/harness-tests/{}/stop", started.session.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        stop_persist_fail.status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert!(!test_root2.exists());
+
+    let hb_after_delete = app2
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/harness-tests/{}/handback",
+                    started.session.id
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hb_after_delete.status(), StatusCode::CONFLICT);
+    assert!(
+        !test_root2.exists(),
+        "handback after failed Stop persistence must NEVER recreate deleted stage directory"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp2);
+}
+
+#[tokio::test]
+async fn spawn_or_registration_rollback_halts_when_takeover_is_active() {
+    // 1. Spawn error after window/bridge wrote an active takeover cursor MUST halt rollback!
+    let (state, mux, tmp) = setup_test_app("rollback-takeover-spawn", false);
+    mux.set_write_takeover_on_spawn(true);
+    mux.set_spawn_and_input_failures(true, false);
+
+    let app = build_app(state.clone());
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/harness-tests")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&StartHarnessTestRequest {
+                        harness_id: DEFAULT_HARNESS_ID.into(),
+                        node_id: "local".into(),
+                        persona_id: "staff-explorer".into(),
+                        cwd: None,
+                        prompt: None,
+                        trust_project_pi: None,
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    {
+        let guard = mux.inner.lock().unwrap();
+        assert!(
+            guard.killed_sessions.is_empty(),
+            "active takeover must halt failed-spawn rollback"
+        );
+    }
+    let sessions = state.list_harness_tests().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert!(sessions[0].takeover_active);
+    assert!(std::path::Path::new(&sessions[0].stage_dir).exists());
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // 2. Registry persistence error after spawn when takeover is active MUST ALSO halt rollback!
+    let (state2, mux2, tmp2) = setup_test_app("rollback-takeover-reg", false);
+    std::fs::create_dir_all(state2.harness_tests_registry_path().join("blocker")).unwrap();
+    mux2.set_write_takeover_on_spawn(true);
+
+    let app2 = build_app(state2.clone());
+    let resp2 = app2
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/harness-tests")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&StartHarnessTestRequest {
+                        harness_id: DEFAULT_HARNESS_ID.into(),
+                        node_id: "local".into(),
+                        persona_id: "staff-explorer".into(),
+                        cwd: None,
+                        prompt: None,
+                        trust_project_pi: None,
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::CONFLICT);
+    {
+        let guard = mux2.inner.lock().unwrap();
+        assert!(guard.killed_blocks.is_empty());
+        assert!(guard.killed_sessions.is_empty());
+    }
     let _ = std::fs::remove_dir_all(&tmp2);
 }
 
