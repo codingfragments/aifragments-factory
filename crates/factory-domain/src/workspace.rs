@@ -51,6 +51,26 @@ pub fn is_valid_git_ref_name(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/' | b'.'))
 }
 
+/// Normalize and validate a repository `default_branch` strictly as a short local branch name.
+/// Accepts an optional `refs/heads/` prefix (normalizing it to its short branch name) and rejects
+/// non-branch namespaces (`refs/tags/...`, `refs/remotes/...`, etc.) as well as invalid git refs.
+pub fn normalize_default_branch_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("default_branch must not be empty".into());
+    }
+    let short = trimmed.strip_prefix("refs/heads/").unwrap_or(trimmed);
+    if short.starts_with("refs/") {
+        return Err(format!(
+            "default_branch `{trimmed}` must be a local branch name (qualified refs like `refs/tags/...` or `refs/remotes/...` are not allowed)"
+        ));
+    }
+    if !is_valid_git_ref_name(short) {
+        return Err(format!("default_branch `{trimmed}` is not a valid git ref"));
+    }
+    Ok(short.to_string())
+}
+
 /// Pure validator for `Repository.rel_path` (RFC-006 §3.4):
 /// must be non-empty, relative (no leading `/` or `\`, no Windows drive prefix like `C:`),
 /// no `..` traversal components, no NUL/control bytes.

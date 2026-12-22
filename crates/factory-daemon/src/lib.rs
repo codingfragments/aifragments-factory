@@ -11554,6 +11554,50 @@ if (req.method === 'pr.poll') {{
             "malformed bare repo MUST return bare-repo validation error, got: {bad_bare_body}"
         );
 
+        // 8b. P1 regression: malformed bare repo nested INSIDE a valid Git checkout MUST NOT
+        //     silently discover the ancestor checkout and bypass validation!
+        let nested_bad_bare = master_dir.join("nested-broken-bare.git");
+        std::fs::create_dir_all(nested_bad_bare.join("objects")).unwrap();
+        std::fs::write(nested_bad_bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(nested_bad_bare.join("config"), "[core\n\tbroken = true\n").unwrap();
+        let r_nested_bad_bare = app
+            .clone()
+            .oneshot(
+                Request::post("/api/projects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "slug": "nested-bad-bare",
+                            "name": "Nested Bad Bare",
+                            "memory_root": mem_root.to_string_lossy(),
+                            "trust_project_pi": false,
+                            "strict_arch_blocking": false,
+                            "repositories": [{
+                                "slug": "nested-bare",
+                                "local_path": nested_bad_bare.to_string_lossy(),
+                                "default_branch": "main",
+                                "arch_role": "service"
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_nested_bad_bare.status(), StatusCode::BAD_REQUEST);
+        let nested_bad_bare_body = String::from_utf8(
+            axum::body::to_bytes(r_nested_bad_bare.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            nested_bad_bare_body.contains("bare git repository"),
+            "malformed bare repo nested inside a checkout MUST still fail validation, got: {nested_bad_bare_body}"
+        );
+
         // 9. P1 regression: a tag named `main` on a feature-only repo with `origin/HEAD -> origin/main`
         //    MUST NOT masquerade as local branch `main` on POST /api/projects!
         let bare_origin = tmp.join("tag-origin.git");
@@ -11705,6 +11749,50 @@ if (req.method === 'pr.poll') {{
                 && tag_masq_body.contains("no local branch `main`"),
             "same-named tag `main` MUST NOT bypass missing local branch validation, got: {tag_masq_body}"
         );
+
+        // 9b. P1 regression: qualified tag & remote refs MUST be rejected on POST /api/projects!
+        for (idx, qualified) in ["refs/tags/main", "refs/remotes/origin/main"]
+            .into_iter()
+            .enumerate()
+        {
+            let r_qual = app
+                .clone()
+                .oneshot(
+                    Request::post("/api/projects")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "slug": format!("qual-ref-{idx}"),
+                                "name": "Qual Ref",
+                                "memory_root": mem_root.to_string_lossy(),
+                                "trust_project_pi": false,
+                                "strict_arch_blocking": false,
+                                "repositories": [{
+                                    "slug": "svc",
+                                    "local_path": tag_clone.to_string_lossy(),
+                                    "default_branch": qualified,
+                                    "arch_role": "service"
+                                }]
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_qual.status(), StatusCode::BAD_REQUEST);
+            let qual_body = String::from_utf8(
+                axum::body::to_bytes(r_qual.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(
+                qual_body.contains("must be a local branch name"),
+                "qualified ref `{qualified}` MUST be rejected, got: {qual_body}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

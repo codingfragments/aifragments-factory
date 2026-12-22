@@ -485,6 +485,39 @@ impl WorktreeManager {
 
                     let add_out = transport.exec(&add_cmd, None, GIT_TIMEOUT).await?;
                     if add_out.exit_code != 0 {
+                        // Git can exit non-zero AFTER already creating the worktree and/or branch
+                        // (e.g. a failing `post-checkout` hook). Record any resource newly created
+                        // by this attempt so rollback cleans it up completely (or flags rollback
+                        // failure so the caller never reopens the gate over surviving state).
+                        if transport
+                            .path_exists(&wt_path.join(".git"))
+                            .await
+                            .unwrap_or(false)
+                        {
+                            created_for_rollback.push((repo.local_path.clone(), wt_path.clone()));
+                        }
+                        if branch_check.exit_code != 0 {
+                            let created_branch_exists = transport
+                                .exec(
+                                    &[
+                                        "git".into(),
+                                        "-C".into(),
+                                        repo.local_path.clone(),
+                                        "show-ref".into(),
+                                        "--verify".into(),
+                                        "--quiet".into(),
+                                        format!("refs/heads/{branch}"),
+                                    ],
+                                    None,
+                                    GIT_TIMEOUT,
+                                )
+                                .await
+                                .is_ok_and(|o| o.exit_code == 0);
+                            if created_branch_exists {
+                                created_branches_for_rollback
+                                    .push((repo.local_path.clone(), branch.clone()));
+                            }
+                        }
                         let raw_err = add_out.stderr.trim().to_string();
                         let message = if branch_check.exit_code != 0 {
                             diagnose_worktree_base_ref_error(
@@ -1277,6 +1310,64 @@ mod tests {
             !branch_leftover.status.success(),
             "newly created branch in repo A MUST be deleted during worktree rollback"
         );
+
+        // P1 regression: a failing `post-checkout` hook makes `git worktree add -b` exit non-zero
+        // AFTER creating the worktree and branch; rollback MUST clean up BOTH!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let hook_path = valid_a_dir.join(".git/hooks/post-checkout");
+            std::fs::write(&hook_path, "#!/bin/sh\necho 'hook boom' >&2\nexit 1\n").unwrap();
+            let mut perms = std::fs::metadata(&hook_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&hook_path, perms).unwrap();
+
+            let hook_repo = Repository {
+                id: "repo-hook".into(),
+                project_id: "proj-1".into(),
+                slug: "hooked".into(),
+                git_url: None,
+                rel_path: None,
+                local_path: valid_a_dir.to_string_lossy().into_owned(),
+                default_branch: "main".into(),
+                arch_role: "service".into(),
+                in_repo_memory_paths: vec![],
+            };
+            let hook_err = mgr
+                .prepare_workspace(
+                    &transport,
+                    "proj",
+                    "req-hook-fail",
+                    "hook-fail-test",
+                    &[hook_repo],
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                !hook_err.to_string().contains("rollback failed"),
+                "expected clean rollback after post-checkout failure, got: {hook_err}"
+            );
+            let wt_leftover = tmp.join("work/worktrees/proj/req-hook-fail/repos/hooked");
+            assert!(
+                !wt_leftover.exists(),
+                "worktree left behind by failed post-checkout hook MUST be removed"
+            );
+            let hook_branch_leftover = Command::new("git")
+                .args([
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    "refs/heads/factory/hook-fail-test",
+                ])
+                .current_dir(&valid_a_dir)
+                .output()
+                .unwrap();
+            assert!(
+                !hook_branch_leftover.status.success(),
+                "branch left behind by failed post-checkout hook MUST be removed"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

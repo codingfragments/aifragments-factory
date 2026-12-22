@@ -1116,7 +1116,7 @@ pub fn build_project_add_request(args: &ProjectAddArgs) -> CliResult<CreateProje
                 ))
             })?
         };
-        verify_git_branch_has_commit(git_root, &repo_slug, &default_branch)?;
+        let default_branch = verify_git_branch_has_commit(git_root, &repo_slug, &default_branch)?;
 
         let in_repo_memory_paths = if !args.in_repo_memory.is_empty() {
             args.in_repo_memory.clone()
@@ -1275,25 +1275,18 @@ fn detect_git_default_branch(repo_dir: &Path) -> Option<String> {
     }
 }
 
-/// Verify that `default_branch` satisfies the engine's Git-ref grammar and resolves to an existing
-/// local commit in `repo_dir` so empty (`git init` with unborn HEAD) repos, missing local tracking
-/// branches for `origin/<default_branch>`, and mismatched `--default-branch` flags fail up front
-/// with an actionable hint instead of breaking later during `git worktree add`.
+/// Normalize `default_branch` as a local branch name and verify that `refs/heads/<branch>`
+/// resolves to an existing local commit in `repo_dir` — rejecting qualified tag/remote refs,
+/// empty (`git init` with unborn HEAD) repos, missing local tracking branches for
+/// `origin/<branch>`, and mismatched `--default-branch` flags up front with an actionable hint.
 fn verify_git_branch_has_commit(
     repo_dir: &Path,
     repo_slug: &str,
     default_branch: &str,
-) -> CliResult<()> {
-    if !factory_domain::is_valid_git_ref_name(default_branch) {
-        return Err(CliError::Message(format!(
-            "repository `{repo_slug}` default branch `{default_branch}` is not a valid git ref"
-        )));
-    }
-    let branch_commit_spec = if default_branch.starts_with("refs/") {
-        format!("{default_branch}^{{commit}}")
-    } else {
-        format!("refs/heads/{default_branch}^{{commit}}")
-    };
+) -> CliResult<String> {
+    let branch = factory_domain::normalize_default_branch_name(default_branch)
+        .map_err(|reason| CliError::Message(format!("repository `{repo_slug}` {reason}")))?;
+    let branch_commit_spec = format!("refs/heads/{branch}^{{commit}}");
     if let Ok(out) = Command::new("git")
         .args([
             "rev-parse",
@@ -1306,10 +1299,10 @@ fn verify_git_branch_has_commit(
         .output()
         && out.status.success()
     {
-        return Ok(());
+        return Ok(branch);
     }
 
-    let remote_spec = format!("refs/remotes/origin/{default_branch}^{{commit}}");
+    let remote_spec = format!("refs/remotes/origin/{branch}^{{commit}}");
     if let Ok(out) = Command::new("git")
         .args([
             "rev-parse",
@@ -1323,7 +1316,7 @@ fn verify_git_branch_has_commit(
         && out.status.success()
     {
         return Err(CliError::Message(format!(
-            "repository `{repo_slug}` at `{}` has remote default branch `origin/{default_branch}` but no local branch `{default_branch}`; create it first (e.g. git -C '{}' branch {default_branch} origin/{default_branch})",
+            "repository `{repo_slug}` at `{}` has remote default branch `origin/{branch}` but no local branch `{branch}`; create it first (e.g. git -C '{}' branch {branch} origin/{branch})",
             repo_dir.display(),
             repo_dir.display()
         )));
@@ -1343,19 +1336,19 @@ fn verify_git_branch_has_commit(
 
     if !head_has_commit {
         return Err(CliError::Message(format!(
-            "repository `{repo_slug}` at `{}` has no commits yet (unborn branch `{default_branch}`); create an initial commit first (e.g. git -C '{}' commit --allow-empty -m \"chore: initial commit\")",
+            "repository `{repo_slug}` at `{}` has no commits yet (unborn branch `{branch}`); create an initial commit first (e.g. git -C '{}' commit --allow-empty -m \"chore: initial commit\")",
             repo_dir.display(),
             repo_dir.display()
         )));
     }
 
     match detect_git_default_branch(repo_dir) {
-        Some(detected) if detected != default_branch => Err(CliError::Message(format!(
-            "repository `{repo_slug}` at `{}` does not have branch or commit `{default_branch}` (detected default branch: `{detected}`)",
+        Some(detected) if detected != branch => Err(CliError::Message(format!(
+            "repository `{repo_slug}` at `{}` does not have branch or commit `{branch}` (detected default branch: `{detected}`)",
             repo_dir.display()
         ))),
         _ => Err(CliError::Message(format!(
-            "repository `{repo_slug}` at `{}` does not have branch or commit `{default_branch}`",
+            "repository `{repo_slug}` at `{}` does not have branch or commit `{branch}`",
             repo_dir.display()
         ))),
     }
@@ -4683,7 +4676,7 @@ mcp_allowlist:
                 .success()
         );
         let tag_masquerade_err = build_project_add_request(&ProjectAddArgs {
-            paths: vec![clone_dir],
+            paths: vec![clone_dir.clone()],
             name: None,
             slug: None,
             memory_root: None,
@@ -4700,6 +4693,27 @@ mcp_allowlist:
                 && tag_masquerade_err.contains("no local branch `main`"),
             "same-named tag `main` MUST NOT satisfy missing local branch `main`, got: {tag_masquerade_err}"
         );
+
+        // P1 regression: qualified tag & remote refs MUST be rejected!
+        for qualified in ["refs/tags/main", "refs/remotes/origin/main"] {
+            let q_err = build_project_add_request(&ProjectAddArgs {
+                paths: vec![clone_dir.clone()],
+                name: None,
+                slug: None,
+                memory_root: None,
+                in_repo_memory: vec![],
+                arch_role: "service".into(),
+                default_branch: Some(qualified.into()),
+                trust_pi: false,
+                strict_arch: false,
+            })
+            .unwrap_err()
+            .to_string();
+            assert!(
+                q_err.contains("must be a local branch name"),
+                "expected qualified ref `{qualified}` rejection, got: {q_err}"
+            );
+        }
 
         // 4. P1 #3 regression: valid Git branch outside engine ref grammar (`topic+experiment`) rejected!
         let plus_repo = tmp.join("plus-branch");
