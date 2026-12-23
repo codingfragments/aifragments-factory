@@ -1853,8 +1853,207 @@ function parseYamlFlowValue(src: string, start: number): { value: unknown; next:
   return errors.length > 0 ? formatPlanSchemaError(errors) : null;
 }
 
-function readContainedRegularPlanYaml(
-  artifactsDir: string
+const MAX_JSON_ARTIFACT_BYTES = 256 * 1024;
+const ARCH_CHECK_VERDICTS = new Set(["pass", "warn", "fail"]);
+const ARCH_SEVERITIES = new Set(["hard_blocker", "advisory"]);
+const ARCH_ORIGINS = new Set(["declared_rule", "llm_inferred"]);
+const DURABLE_MEMORY_LAYERS = new Set([
+  "global",
+  "project",
+  "repository",
+  "repo",
+  "workflow_type",
+  "persona",
+]);
+
+function validateArchCheckJsonStructure(raw: string): string | null {
+  if (Buffer.byteLength(raw, "utf8") > MAX_JSON_ARTIFACT_BYTES) {
+    return `arch-check.json exceeds maximum allowed size (${MAX_JSON_ARTIFACT_BYTES} bytes)`;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    return `arch-check.json is not valid JSON: ${String(err)}`;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return `arch-check.json must be a JSON object: {"verdict": "pass"|"warn"|"fail", "violations": [...]}`;
+  }
+  const obj = parsed as Record<string, unknown>;
+  const errors: string[] = [];
+  if (typeof obj.verdict !== "string" || !ARCH_CHECK_VERDICTS.has(obj.verdict)) {
+    const hint =
+      typeof obj.status === "string" ? ` (found "status": ${JSON.stringify(obj.status)} — use "verdict" instead)` : "";
+    errors.push(`missing or invalid "verdict" (expected "pass", "warn", or "fail")${hint}`);
+  }
+  if (!Array.isArray(obj.violations)) {
+    errors.push(`missing or invalid "violations" (expected JSON array, e.g. [])`);
+  } else {
+    obj.violations.forEach((entry, idx) => {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        errors.push(`violations[${idx}] must be a JSON object`);
+        return;
+      }
+      const v = entry as Record<string, unknown>;
+      if (typeof v.severity !== "string" || !ARCH_SEVERITIES.has(v.severity)) {
+        errors.push(`violations[${idx}].severity must be "hard_blocker" or "advisory"`);
+      }
+      if (typeof v.origin !== "string" || !ARCH_ORIGINS.has(v.origin)) {
+        errors.push(`violations[${idx}].origin must be "declared_rule" or "llm_inferred"`);
+      }
+      for (const field of ["rule_ref", "repo", "file", "summary", "suggested_fix"]) {
+        if (typeof v[field] !== "string") {
+          errors.push(`violations[${idx}].${field} must be a string`);
+        }
+      }
+    });
+  }
+  if (errors.length === 0) return null;
+  return (
+    `Invalid arch-check.json schema: ${errors.join("; ")}. ` +
+    `Expected exact ArchCheckReport JSON: {"verdict":"pass","violations":[]} ` +
+    `(each violation requires string fields severity, origin, rule_ref, repo, file, summary, suggested_fix).`
+  );
+}
+
+function validatePrResultJsonStructure(raw: string): string | null {
+  if (Buffer.byteLength(raw, "utf8") > MAX_JSON_ARTIFACT_BYTES) {
+    return `pr-result.json exceeds maximum allowed size (${MAX_JSON_ARTIFACT_BYTES} bytes)`;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    return `pr-result.json is not valid JSON: ${String(err)}`;
+  }
+  let entries: unknown[];
+  if (Array.isArray(parsed)) {
+    entries = parsed;
+  } else if (
+    parsed &&
+    typeof parsed === "object" &&
+    Array.isArray((parsed as Record<string, unknown>).prs)
+  ) {
+    entries = (parsed as Record<string, unknown>).prs as unknown[];
+  } else {
+    return `pr-result.json must be a JSON array (or {"prs": [...]}) of PR entries`;
+  }
+  const errors: string[] = [];
+  entries.forEach((entry, idx) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      errors.push(`entries[${idx}] must be a JSON object`);
+      return;
+    }
+    const e = entry as Record<string, unknown>;
+    for (const field of ["repo_id", "branch", "base_branch", "head_sha"]) {
+      if (typeof e[field] !== "string" || (e[field] as string).trim().length === 0) {
+        errors.push(`entries[${idx}].${field} must be a non-empty string`);
+      }
+    }
+    if (
+      typeof e.pr_number !== "number" ||
+      !Number.isInteger(e.pr_number) ||
+      e.pr_number < 0 ||
+      e.pr_number > 0xffffffff
+    ) {
+      errors.push(`entries[${idx}].pr_number must be an unsigned 32-bit integer`);
+    }
+    if (e.pr_url !== undefined && e.pr_url !== null && typeof e.pr_url !== "string") {
+      errors.push(`entries[${idx}].pr_url must be a string or null when provided`);
+    }
+    if (
+      e.merge_order !== undefined &&
+      (typeof e.merge_order !== "number" ||
+        !Number.isInteger(e.merge_order) ||
+        e.merge_order < 0 ||
+        e.merge_order > 0xffffffff)
+    ) {
+      errors.push(`entries[${idx}].merge_order must be an unsigned 32-bit integer when provided`);
+    }
+  });
+  if (errors.length === 0) return null;
+  return (
+    `Invalid pr-result.json schema: ${errors.join("; ")}. ` +
+    `Expected JSON array (or {"prs":[...]}) with required fields: repo_id, branch, base_branch, pr_number, head_sha (and optional pr_url).`
+  );
+}
+
+function validateMemoryProposalsJsonStructure(raw: string): string | null {
+  if (Buffer.byteLength(raw, "utf8") > MAX_JSON_ARTIFACT_BYTES) {
+    return `memory-proposals.json exceeds maximum allowed size (${MAX_JSON_ARTIFACT_BYTES} bytes)`;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    return `memory-proposals.json is not valid JSON: ${String(err)}`;
+  }
+  if (!Array.isArray(parsed)) {
+    return `memory-proposals.json must be a JSON array (use [] when no durable memory updates are needed)`;
+  }
+  const errors: string[] = [];
+  parsed.forEach((entry, idx) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      errors.push(`proposals[${idx}] must be a JSON object`);
+      return;
+    }
+    const p = entry as Record<string, unknown>;
+    if (typeof p.target_layer !== "string" || !DURABLE_MEMORY_LAYERS.has(p.target_layer)) {
+      errors.push(
+        `proposals[${idx}].target_layer must be one of global|project|repository|workflow_type|persona`
+      );
+    }
+    if (typeof p.scope_id !== "string") {
+      errors.push(`proposals[${idx}].scope_id must be a string`);
+    }
+    if (typeof p.rationale !== "string") {
+      errors.push(`proposals[${idx}].rationale must be a string`);
+    }
+    for (const field of ["target_path", "diff_markdown"]) {
+      if (typeof p[field] !== "string" || (p[field] as string).trim().length === 0) {
+        errors.push(`proposals[${idx}].${field} must be a non-empty string`);
+      }
+    }
+  });
+  if (errors.length === 0) return null;
+  return (
+    `Invalid memory-proposals.json schema: ${errors.join("; ")}. ` +
+    `Expected JSON array of {target_layer, scope_id, target_path, rationale, diff_markdown}.`
+  );
+}
+
+const VALIDATED_STAGE_ARTIFACTS: ReadonlyArray<{
+  filename: string;
+  maxBytes: number;
+  validate: (raw: string) => string | null;
+}> = [
+  { filename: "plan.yaml", maxBytes: MAX_PLAN_YAML_BYTES, validate: validatePlanYamlStructure },
+  {
+    filename: "arch-check.json",
+    maxBytes: MAX_JSON_ARTIFACT_BYTES,
+    validate: validateArchCheckJsonStructure,
+  },
+  {
+    filename: "pr-result.json",
+    maxBytes: MAX_JSON_ARTIFACT_BYTES,
+    validate: validatePrResultJsonStructure,
+  },
+  {
+    filename: "memory-proposals.json",
+    maxBytes: MAX_JSON_ARTIFACT_BYTES,
+    validate: validateMemoryProposalsJsonStructure,
+  },
+];
+
+function validateKnownArtifactByBasename(basename: string, raw: string): string | null {
+  const entry = VALIDATED_STAGE_ARTIFACTS.find((a) => a.filename === basename);
+  return entry ? entry.validate(raw) : null;
+}
+
+function readContainedRegularArtifact(
+  artifactsDir: string,
+  filename: string,
+  maxBytes: number
 ): { present: boolean; content?: string; error?: string } {
   // Reject symlinked artifacts root BEFORE resolving or opening any file inside it!
   let dirStat: fs.Stats;
@@ -1870,54 +2069,54 @@ function readContainedRegularPlanYaml(
     return { present: true, error: "stage artifacts directory must be a real non-symlink directory" };
   }
 
-  const planYamlPath = path.join(artifactsDir, "plan.yaml");
+  const targetPath = path.join(artifactsDir, filename);
   let lstat: fs.Stats;
   try {
-    lstat = fs.lstatSync(planYamlPath);
+    lstat = fs.lstatSync(targetPath);
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
       return { present: false };
     }
-    return { present: true, error: `Failed inspecting artifacts/plan.yaml: ${String(err)}` };
+    return { present: true, error: `Failed inspecting artifacts/${filename}: ${String(err)}` };
   }
   if (lstat.isSymbolicLink() || !lstat.isFile()) {
-    return { present: true, error: "artifacts/plan.yaml must be a regular non-symlink file" };
+    return { present: true, error: `artifacts/${filename} must be a regular non-symlink file` };
   }
 
   const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
   let fd: number;
   try {
-    fd = fs.openSync(planYamlPath, flags);
+    fd = fs.openSync(targetPath, flags);
   } catch (err) {
-    return { present: true, error: `Failed opening artifacts/plan.yaml safely: ${String(err)}` };
+    return { present: true, error: `Failed opening artifacts/${filename} safely: ${String(err)}` };
   }
   try {
     const fstat = fs.fstatSync(fd);
     if (!fstat.isFile()) {
-      return { present: true, error: "artifacts/plan.yaml is not a regular file" };
+      return { present: true, error: `artifacts/${filename} is not a regular file` };
     }
-    if (fstat.size > MAX_PLAN_YAML_BYTES) {
+    if (fstat.size > maxBytes) {
       return {
         present: true,
-        error: `artifacts/plan.yaml exceeds maximum size (${MAX_PLAN_YAML_BYTES} bytes)`,
+        error: `artifacts/${filename} exceeds maximum size (${maxBytes} bytes)`,
       };
     }
-    const buf = Buffer.allocUnsafe(MAX_PLAN_YAML_BYTES + 1);
+    const buf = Buffer.allocUnsafe(maxBytes + 1);
     let total = 0;
     while (total < buf.length) {
       const n = fs.readSync(fd, buf, total, buf.length - total, total);
       if (n === 0) break;
       total += n;
     }
-    if (total > MAX_PLAN_YAML_BYTES) {
+    if (total > maxBytes) {
       return {
         present: true,
-        error: `artifacts/plan.yaml exceeded maximum size (${MAX_PLAN_YAML_BYTES} bytes) while reading`,
+        error: `artifacts/${filename} exceeded maximum size (${maxBytes} bytes) while reading`,
       };
     }
     return { present: true, content: buf.subarray(0, total).toString("utf8") };
   } catch (err) {
-    return { present: true, error: `Failed reading artifacts/plan.yaml: ${String(err)}` };
+    return { present: true, error: `Failed reading artifacts/${filename}: ${String(err)}` };
   } finally {
     try {
       fs.closeSync(fd);
@@ -1943,15 +2142,13 @@ function readContainedRegularPlanYaml(
     async execute(_callId, rawParams) {
       const params = rawParams as { name: string; content: string };
       const absTarget = safeRelativeArtifactPath(state.artifactsDir, params.name);
-      if (path.basename(absTarget) === "plan.yaml") {
-        const schemaErr = validatePlanYamlStructure(params.content);
-        if (schemaErr) {
-          return {
-            content: [{ type: "text", text: `Artifact rejected: ${schemaErr}` }],
-            isError: true,
-            details: { validation_error: schemaErr },
-          };
-        }
+      const schemaErr = validateKnownArtifactByBasename(path.basename(absTarget), params.content);
+      if (schemaErr) {
+        return {
+          content: [{ type: "text", text: `Artifact rejected: ${schemaErr}` }],
+          isError: true,
+          details: { validation_error: schemaErr },
+        };
       }
       writeFileAtomic(absTarget, params.content);
       const sha256 = createHash("sha256").update(params.content, "utf8").digest("hex");
@@ -2035,23 +2232,30 @@ function readContainedRegularPlanYaml(
           `Stage already completed with verdict=${state.completedVerdict}; duplicate completion rejected.`
         );
       }
-      // PR 0 (P1 #13): Strictly validate `artifacts/plan.yaml` if present on disk (bounded,
-      // non-symlink regular file, explicit error reporting) before accepting verdict="pass"!
+      // PR 0 / artifact schema guard: Strictly validate any known structured stage artifact
+      // (`plan.yaml`, `arch-check.json`, `pr-result.json`, `memory-proposals.json`) present on
+      // disk (bounded, non-symlink regular file) BEFORE accepting verdict="pass"!
       if (params.verdict === "pass") {
-        const inspected = readContainedRegularPlanYaml(state.artifactsDir);
-        if (inspected.present) {
-          const schemaErr = inspected.error ?? validatePlanYamlStructure(inspected.content ?? "");
-          if (schemaErr) {
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: `Cannot complete stage with verdict=pass: ${schemaErr}\nFix artifacts/plan.yaml (prefer factory_emit_artifact) and call factory_complete_stage again.`,
-                },
-              ],
-              isError: true,
-              details: { validation_error: schemaErr },
-            };
+        for (const spec of VALIDATED_STAGE_ARTIFACTS) {
+          const inspected = readContainedRegularArtifact(
+            state.artifactsDir,
+            spec.filename,
+            spec.maxBytes
+          );
+          if (inspected.present) {
+            const schemaErr = inspected.error ?? spec.validate(inspected.content ?? "");
+            if (schemaErr) {
+              return {
+                content: [
+                  {
+                    type: "text",
+                    text: `Cannot complete stage with verdict=pass: ${schemaErr}\nFix artifacts/${spec.filename} (prefer factory_emit_artifact) and call factory_complete_stage again.`,
+                  },
+                ],
+                isError: true,
+                details: { validation_error: schemaErr },
+              };
+            }
           }
         }
       }

@@ -922,4 +922,134 @@ describe("factory-bridge runtime invariants", () => {
     ).toBe(true);
     await hRec.fire("session_shutdown", {});
   });
+
+  test("in-turn artifact schema validation catches malformed arch-check.json, pr-result.json, and memory-proposals.json", async () => {
+    const stageDir = createStageDir({
+      stage_run_id: "st-artifact-schema-guards",
+      models: [{ provider: "anthropic", id: "claude-sonnet-4-6", thinking: "high" }],
+      max_transient_errors_before_failover: 1,
+      stage_budget_cap_usd: null,
+    });
+    process.env.FACTORY_STAGE_DIR = stageDir;
+    const h = new MockPiHarness();
+    factoryBridgeExtension(h.api() as never);
+    await h.fire("session_start", {});
+
+    const emitTool = h.tools.get("factory_emit_artifact")!;
+    const completeTool = h.tools.get("factory_complete_stage")!;
+
+    // 1. Malformed arch-check.json (exact `{ "status": "pass" }` shape hit on todoapp!) is rejected in-turn!
+    const badArch = (await emitTool.execute(
+      "c1",
+      {
+        name: "arch-check.json",
+        content: JSON.stringify({ status: "pass", violations: [] }),
+      },
+      undefined,
+      undefined,
+      h.ctx
+    )) as { isError?: boolean; content: Array<{ text: string }> };
+    expect(badArch.isError).toBe(true);
+    expect(badArch.content[0].text).toContain('use "verdict" instead');
+
+    // Valid arch-check.json is accepted!
+    const goodArch = (await emitTool.execute(
+      "c2",
+      {
+        name: "arch-check.json",
+        content: JSON.stringify({ verdict: "pass", violations: [] }),
+      },
+      undefined,
+      undefined,
+      h.ctx
+    )) as { isError?: boolean };
+    expect(goodArch.isError).toBeUndefined();
+
+    // 2. Malformed pr-result.json (missing head_sha / non-integer pr_number) is rejected in-turn!
+    const badPr = (await emitTool.execute(
+      "c3",
+      {
+        name: "pr-result.json",
+        content: JSON.stringify([{ repo_id: "repo-1", branch: "b", base_branch: "main", pr_number: "1" }]),
+      },
+      undefined,
+      undefined,
+      h.ctx
+    )) as { isError?: boolean; content: Array<{ text: string }> };
+    expect(badPr.isError).toBe(true);
+    expect(badPr.content[0].text).toContain("pr-result.json");
+
+    // Valid pr-result.json is accepted!
+    const goodPr = (await emitTool.execute(
+      "c4",
+      {
+        name: "pr-result.json",
+        content: JSON.stringify([
+          {
+            repo_id: "repo-1",
+            branch: "factory/ch-1",
+            base_branch: "main",
+            pr_number: 1,
+            pr_url: "https://github.com/org/repo/pull/1",
+            head_sha: "0123456789abcdef",
+          },
+        ]),
+      },
+      undefined,
+      undefined,
+      h.ctx
+    )) as { isError?: boolean };
+    expect(goodPr.isError).toBeUndefined();
+
+    // 3. Malformed memory-proposals.json (ephemeral target_layer="task") is rejected!
+    const badMem = (await emitTool.execute(
+      "c5",
+      {
+        name: "memory-proposals.json",
+        content: JSON.stringify([
+          {
+            target_layer: "task",
+            scope_id: "r1",
+            target_path: "a.md",
+            rationale: "bad",
+            diff_markdown: "x",
+          },
+        ]),
+      },
+      undefined,
+      undefined,
+      h.ctx
+    )) as { isError?: boolean };
+    expect(badMem.isError).toBe(true);
+
+    // 4. Direct disk write of malformed arch-check.json STILL blocks factory_complete_stage(verdict="pass")!
+    fs.writeFileSync(
+      path.join(stageDir, "artifacts", "arch-check.json"),
+      JSON.stringify({ status: "pass", violations: [] })
+    );
+    const blockedComplete = (await completeTool.execute(
+      "c6",
+      { verdict: "pass", summary: "done" },
+      undefined,
+      undefined,
+      h.ctx
+    )) as { isError?: boolean; content: Array<{ text: string }> };
+    expect(blockedComplete.isError).toBe(true);
+    expect(blockedComplete.content[0].text).toContain("arch-check.json");
+
+    // Once repaired to valid ArchCheckReport JSON, factory_complete_stage succeeds!
+    fs.writeFileSync(
+      path.join(stageDir, "artifacts", "arch-check.json"),
+      JSON.stringify({ verdict: "pass", violations: [] })
+    );
+    const okComplete = (await completeTool.execute(
+      "c7",
+      { verdict: "pass", summary: "clean arch check" },
+      undefined,
+      undefined,
+      h.ctx
+    )) as { isError?: boolean };
+    expect(okComplete.isError).toBeUndefined();
+    await h.fire("session_shutdown", {});
+  });
 });
