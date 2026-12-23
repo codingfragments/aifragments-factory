@@ -70,6 +70,10 @@ Available across every page (`/`, `/runs/[id]`, `/hub`):
     - **Forward transitions** (`blue`/`lavender`), **Backtrack / Conflict arcs** (`peach` dashed curve), **Git Stacked PR lineage** (`teal`, from `change_repo_prs.parent_change_id`), **Logical `depends on`** (`sky`, from `change.depends_on`), **Human Gate** (`yellow` border), **External Wait / Replan** (`lavender` dashed curve).
     - **Show superseded plans** checkbox toggles historical Plans (`Plan v1`) without shifting chronological attribution.
   - **Synchronized Node Inspector & Inline Artifact Viewer:** Clicking any Run, Plan, Change, or StageAttempt node updates the inspector panel directly beneath the graph — displaying status, persona, node, verdict/transition, per-repo PR table (branch, base, PR #, restack state), inline Markdown artifacts (`merge-verify.md`, `review.md`, `docs-diff.md`), and structured **Cross-Architecture Report cards** (`arch-check.json` with `HardBlocker` vs. `Advisory` badges).
+- **Session History & Colored ANSI Live Terminal (`GET /api/stages/{id}/session`, `GET /api/stages/{id}/terminal`, `POST /api/stages/{id}/input`):**
+  - Switch across any current or historical stage attempt in **Split View**, **Chat Only**, or **Terminal Only** modes.
+  - **Chat Session Viewer:** Parses Pi session `.jsonl` files merged with `inbox.jsonl` steering and loaded `--skill` entries (falling back to normalized `HarnessEvent`s for non-Pi PTY harnesses), with toggleable filter pills for **Output**, **Thinking**, **Tools**, **Skills**, **Input**, and **Steering** plus live text search.
+  - **Colored ANSI Terminal Tail:** Renders live Rex VT/ANSI scrollback (or archived `<stage_dir>/terminal.ansi` after stage completion) with Catppuccin colors, **Copy plain** and **Copy ANSI** buttons, auto-tail, and a dual-mode composer offering **Steer (Safe)** (`inbox.jsonl`, zero takeover) or **Send raw input** (PTY `send_input`/`send_key` with explicit Pi takeover notice). Raw JSON `HarnessEvent` rows are tucked inside a collapsible **Technical Debug** panel.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/web-dag-dark.png">

@@ -645,6 +645,13 @@ mod tests {
         InterveneAction::export_all_to(&out_dir).expect("export InterveneAction");
         InterveneRunRequest::export_all_to(&out_dir).expect("export InterveneRunRequest");
         InterveneRunResponse::export_all_to(&out_dir).expect("export InterveneRunResponse");
+        SessionEntryKind::export_all_to(&out_dir).expect("export SessionEntryKind");
+        SessionTranscriptEntry::export_all_to(&out_dir).expect("export SessionTranscriptEntry");
+        StageSessionTranscriptResponse::export_all_to(&out_dir)
+            .expect("export StageSessionTranscriptResponse");
+        StageTerminalResponse::export_all_to(&out_dir).expect("export StageTerminalResponse");
+        StageSendInputRequest::export_all_to(&out_dir).expect("export StageSendInputRequest");
+        StageSendInputResponse::export_all_to(&out_dir).expect("export StageSendInputResponse");
 
         let mut stems = vec![
             "ArchCheckReport",
@@ -839,6 +846,12 @@ mod tests {
             "InterveneAction",
             "InterveneRunRequest",
             "InterveneRunResponse",
+            "SessionEntryKind",
+            "SessionTranscriptEntry",
+            "StageSessionTranscriptResponse",
+            "StageTerminalResponse",
+            "StageSendInputRequest",
+            "StageSendInputResponse",
             "WorkflowCatalogResponse",
             "PatchRequirementRequest",
             "PersonaActionResponse",

@@ -167,6 +167,12 @@ pub fn api_router(state: Arc<AppState>) -> Router {
             post(post_handback_stage),
         )
         .route("/api/stages/{attempt_id}/focus-rex", post(post_focus_rex))
+        .route(
+            "/api/stages/{attempt_id}/session",
+            get(get_stage_session_transcript),
+        )
+        .route("/api/stages/{attempt_id}/terminal", get(get_stage_terminal))
+        .route("/api/stages/{attempt_id}/input", post(post_stage_input))
         .route("/api/gates/{gate_id}/resolve", post(post_resolve_gate))
         .route("/api/feedback", get(get_feedback).post(post_feedback))
         .route("/api/feedback/export.md", get(get_feedback_markdown))
@@ -1058,6 +1064,272 @@ async fn post_focus_rex(
         .focus_client(client_id.as_deref(), &handle)
         .await?;
     Ok(Json(outcome))
+}
+
+async fn get_stage_session_transcript(
+    State(state): State<Arc<AppState>>,
+    Path(attempt_id): Path<String>,
+) -> ApiResult<Json<StageSessionTranscriptResponse>> {
+    validate_safe_id(&attempt_id, "attempt_id")?;
+    let (attempt, configured_skills, telemetry_events) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let attempt = store
+            .list_stage_attempts(None)?
+            .into_iter()
+            .find(|a| a.id == attempt_id)
+            .ok_or_else(|| ApiError::NotFound(format!("stage_attempt `{attempt_id}`")))?;
+        let mut skills = Vec::new();
+        if let Some(ref pid) = attempt.persona_id
+            && let Ok(Some(persona)) = store.get_persona(pid)
+        {
+            skills.extend(persona.skills);
+        }
+        if let Some(ref hid) = attempt.harness_id
+            && let Ok(Some(profile)) = store.get_harness_profile(hid)
+        {
+            for s in profile.extra_skills {
+                if !profile.declined_skills.contains(&s) && !skills.contains(&s) {
+                    skills.push(s);
+                }
+            }
+        }
+        let events = store.list_attempt_telemetry_events(&attempt.id)?;
+        (attempt, skills, events)
+    };
+
+    let stage_dir = state.stage_dir(&attempt.id)?;
+    let resp = crate::session_parser::load_stage_session_transcript(
+        state.transport.as_ref(),
+        &stage_dir,
+        &attempt,
+        configured_skills,
+        &telemetry_events,
+    )
+    .await;
+    Ok(Json(resp))
+}
+
+async fn get_stage_terminal(
+    State(state): State<Arc<AppState>>,
+    Path(attempt_id): Path<String>,
+) -> ApiResult<Json<StageTerminalResponse>> {
+    const MAX_TERMINAL_READ_BYTES: usize = 512 * 1024;
+    validate_safe_id(&attempt_id, "attempt_id")?;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    let (attempt, harness_kind, exited_in_db) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let attempt = store
+            .list_stage_attempts(None)?
+            .into_iter()
+            .find(|a| a.id == attempt_id)
+            .ok_or_else(|| ApiError::NotFound(format!("stage_attempt `{attempt_id}`")))?;
+        let hk = attempt
+            .harness_id
+            .as_deref()
+            .and_then(|hid| store.get_harness_profile(hid).ok().flatten())
+            .map(|p| p.kind)
+            .unwrap_or(HarnessKind::Pi);
+        let exited = store.is_attempt_process_exited(&attempt.id)?;
+        (attempt, hk, exited)
+    };
+
+    if state.demo_mode {
+        return Ok(Json(StageTerminalResponse {
+            attempt_id: attempt.id,
+            live: false,
+            ansi: format!(
+                "\x1b[36m[demo]\x1b[0m Stage `{}` ({:?}) — colored ANSI terminal tail preview.\n",
+                attempt.stage_id, attempt.status
+            ),
+            captured_at_ms: now_ms,
+            takeover_active: attempt.status == StageAttemptStatus::PausedForTakeover,
+            harness_kind,
+        }));
+    }
+
+    let is_terminal = matches!(
+        attempt.status,
+        StageAttemptStatus::Succeeded | StageAttemptStatus::Failed | StageAttemptStatus::Aborted
+    );
+    let takeover_active = attempt.status == StageAttemptStatus::PausedForTakeover;
+
+    // Try live colored VT capture when handle exists and pane has not yet been cleaned up.
+    if let Some(ref handle) = attempt.mux_handle
+        && !exited_in_db
+        && !is_terminal
+        && let Ok(ansi) = state.mux.capture(handle, CaptureFormat::Vt, false).await
+    {
+        return Ok(Json(StageTerminalResponse {
+            attempt_id: attempt.id,
+            live: true,
+            ansi,
+            captured_at_ms: now_ms,
+            takeover_active,
+            harness_kind,
+        }));
+    }
+
+    // Fallback to archived `<stage_dir>/terminal.ansi` via contained NodeTransport read.
+    let stage_dir = state.stage_dir(&attempt.id)?;
+    if let Ok(Some((bytes, _))) = state
+        .transport
+        .read_bounded_contained_file(&stage_dir, "terminal.ansi", MAX_TERMINAL_READ_BYTES)
+        .await
+    {
+        return Ok(Json(StageTerminalResponse {
+            attempt_id: attempt.id,
+            live: false,
+            ansi: String::from_utf8_lossy(&bytes).into_owned(),
+            captured_at_ms: now_ms,
+            takeover_active,
+            harness_kind,
+        }));
+    }
+
+    // Final best-effort capture if a terminal/needs_intervention handle is still alive in Rex.
+    if let Some(ref handle) = attempt.mux_handle
+        && let Ok(ansi) = state.mux.capture(handle, CaptureFormat::Vt, false).await
+    {
+        return Ok(Json(StageTerminalResponse {
+            attempt_id: attempt.id,
+            live: !is_terminal && !exited_in_db,
+            ansi,
+            captured_at_ms: now_ms,
+            takeover_active,
+            harness_kind,
+        }));
+    }
+
+    Ok(Json(StageTerminalResponse {
+        attempt_id: attempt.id,
+        live: false,
+        ansi: String::new(),
+        captured_at_ms: now_ms,
+        takeover_active,
+        harness_kind,
+    }))
+}
+
+const ALLOWED_TERMINAL_KEYS: &[&str] = &[
+    "Enter",
+    "Escape",
+    "Tab",
+    "Backspace",
+    "Space",
+    "Up",
+    "Down",
+    "Left",
+    "Right",
+    "Ctrl+C",
+    "Ctrl+D",
+    "y",
+    "n",
+];
+
+async fn post_stage_input(
+    State(state): State<Arc<AppState>>,
+    Path(attempt_id): Path<String>,
+    payload: Result<Json<StageSendInputRequest>, JsonRejection>,
+) -> ApiResult<Json<StageSendInputResponse>> {
+    validate_safe_id(&attempt_id, "attempt_id")?;
+    let Json(req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+    if state.demo_mode {
+        return Err(ApiError::BadRequest(
+            "Sending raw terminal input is disabled in --demo mode.".into(),
+        ));
+    }
+
+    let key_opt = req
+        .key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if key_opt.is_none() && req.text.is_empty() {
+        return Err(ApiError::BadRequest(
+            "specify non-empty `text` or an allowlisted `key`".into(),
+        ));
+    }
+    if req.text.len() > 8192 || req.text.contains('\0') {
+        return Err(ApiError::BadRequest(
+            "terminal input `text` must be <= 8192 bytes without NUL bytes".into(),
+        ));
+    }
+    if let Some(ref k) = key_opt
+        && !ALLOWED_TERMINAL_KEYS.contains(&k.as_str())
+    {
+        return Err(ApiError::BadRequest(format!(
+            "unsupported terminal key `{k}` (allowed: {})",
+            ALLOWED_TERMINAL_KEYS.join(", ")
+        )));
+    }
+
+    let (attempt, harness_kind, exited_in_db) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let attempt = store
+            .list_stage_attempts(None)?
+            .into_iter()
+            .find(|a| a.id == attempt_id)
+            .ok_or_else(|| ApiError::NotFound(format!("stage_attempt `{attempt_id}`")))?;
+        let hk = attempt
+            .harness_id
+            .as_deref()
+            .and_then(|hid| store.get_harness_profile(hid).ok().flatten())
+            .map(|p| p.kind)
+            .unwrap_or(HarnessKind::Pi);
+        let exited = store.is_attempt_process_exited(&attempt.id)?;
+        (attempt, hk, exited)
+    };
+
+    if exited_in_db
+        || matches!(
+            attempt.status,
+            StageAttemptStatus::Succeeded
+                | StageAttemptStatus::Failed
+                | StageAttemptStatus::Aborted
+        )
+    {
+        return Err(ApiError::Conflict(format!(
+            "stage attempt `{attempt_id}` is already closed (`{:?}`) and cannot receive terminal input",
+            attempt.status
+        )));
+    }
+    let handle = attempt.mux_handle.ok_or_else(|| {
+        ApiError::Conflict(format!(
+            "stage attempt `{attempt_id}` has no live Rex terminal pane"
+        ))
+    })?;
+
+    if let Some(ref key) = key_opt {
+        state.mux.send_key(&handle, key).await?;
+    } else {
+        state.mux.send_input(&handle, &req.text, req.submit).await?;
+    }
+
+    let takeover_notice = if harness_kind == HarnessKind::Pi {
+        Some(
+            "Raw terminal input sent to live Pi pane — Human Takeover will activate until you click Hand Back (or run /factory-resume)."
+                .into(),
+        )
+    } else {
+        None
+    };
+
+    Ok(Json(StageSendInputResponse {
+        ok: true,
+        attempt_id,
+        takeover_notice,
+    }))
 }
 
 async fn post_resolve_gate(

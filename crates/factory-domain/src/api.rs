@@ -937,3 +937,85 @@ pub struct InterveneRunResponse {
     pub gate_id: Option<String>,
     pub message: String,
 }
+
+// ---- PR 2: Chat Session Transcript Viewer & Live Colored ANSI Terminal Tail (`fb-5451490a`) ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum SessionEntryKind {
+    Thinking,
+    Tool,
+    Skill,
+    Output,
+    Input,
+    Steering,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SessionTranscriptEntry {
+    pub id: String,
+    pub kind: SessionEntryKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub ts_ms: Option<i64>,
+    pub title: String,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub meta: Option<String>,
+    #[serde(default)]
+    pub is_error: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct StageSessionTranscriptResponse {
+    pub attempt_id: String,
+    pub stage_id: String,
+    /// `"pi_session_jsonl"` or `"harness_events"` (fallback for non-Pi PTY harnesses).
+    pub source: String,
+    pub loaded_skills: Vec<String>,
+    pub entries: Vec<SessionTranscriptEntry>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct StageTerminalResponse {
+    pub attempt_id: String,
+    /// `true` when captured live from an active Rex pane; `false` when loaded from archived `terminal.ansi`.
+    pub live: bool,
+    pub ansi: String,
+    #[ts(type = "number")]
+    pub captured_at_ms: i64,
+    pub takeover_active: bool,
+    pub harness_kind: HarnessKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct StageSendInputRequest {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default = "default_submit_true")]
+    pub submit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub key: Option<String>,
+}
+
+fn default_submit_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct StageSendInputResponse {
+    pub ok: bool,
+    pub attempt_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub takeover_notice: Option<String>,
+}
