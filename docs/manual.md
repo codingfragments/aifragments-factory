@@ -359,6 +359,17 @@ Custom Workflow v2 YAML (`version: 2`) exposes three primary configuration level
   - `plan.yaml` concurrency metadata: `changes[].touched_paths` (repo-prefixed paths/globs, e.g. `api:migrations/*.sql`), `changes[].shared_resources` (logical mutexes like `db:users-schema`), and `delivery_override` (`branch_strategy`, `execution`, `max_concurrent_changes`).
   - Daemon inspection endpoints: `GET /api/runs/{run_id}/concurrency-report` returns the untruncated `PlanConcurrencyReport` (findings sorted `Blocker` → `Warning` → `Advisory`), and `POST /api/runs/{run_id}/analyze-plan` runs live concurrency analysis against an edited `plan.yaml` draft before signoff.
 
+### 3.6 Finished Tasks: DONE-Column Archive, Resubmit & Run Lineage (`#28`)
+- **Archive & Restore (`POST /api/runs/{run_id}/archive`, loopback-only):**
+  - Finished (`completed`, `failed`, or `cancelled`) Runs can be archived off the Swimlane Board's `DONE` column without deleting audit history (`runs.archived_at_ms`). Active Runs return `409 Conflict`.
+  - Toggle **Show archived (N)** on the Board header to inspect archived Runs and click **Restore** (`unarchive: true`) to bring any Run back to `DONE`.
+  - CLI: `factory run archive <run_id>` and `factory run archive <run_id> --unarchive`.
+- **Immutable Resubmit & Lineage (`StartRequirementRequest.parent_run_id`):**
+  - Clicking **Resubmit** on a finished `DONE` card, in the **Task Side Drawer**, or on `/runs/{id}` opens a prefilled form with the original title, description, work type, target repos, workflow, and harness, plus an optional **Follow-up Notes** field.
+  - Submitting creates a new immutable `Requirement` + `Run` linked to the finished predecessor via `Run.parent_run_id` (validated against the same Project and terminal status; cross-project or non-terminal parents are rejected).
+  - Predecessor (`← Resubmitted from ...`) and follow-up (`→ Follow-up: ...`) links appear on Board cards, the Task Side Drawer, `/runs/{id}`, and the DAG header.
+  - CLI: `factory run resubmit <run_id> [--title ...] [--notes ...] [--workflow ...] [--harness ...]`.
+
 ---
 
 ## 4. Regenerating Documentation Screenshots (Contributors)

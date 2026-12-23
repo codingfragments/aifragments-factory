@@ -12,7 +12,7 @@ use crate::memory::{
     MemoryProposalStatus,
 };
 use crate::persona::ResolvedPersona;
-use crate::workflow::{ArtifactRecord, DeliveryConfig, WorkflowSpecV2};
+use crate::workflow::{ArtifactRecord, DeliveryConfig, Run, WorkflowSpecV2};
 use crate::workspace::{
     ExternalRequirementRef, Node, NodeGroup, NodeHealth, Project, Repository, Requirement,
     RequirementPriority, RequirementStatus, RequirementWorkKind, RequirementWorkspace, RunComment,
@@ -243,6 +243,11 @@ pub struct StartRequirementRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub node_group_id: Option<String>,
+    /// Optional predecessor Run ID when creating a follow-up / Resubmit Run (PR 3 / #28).
+    /// Must reference an existing Run in the same Project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub parent_run_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -384,6 +389,24 @@ pub struct CreateRunCommentRequest {
 #[ts(export)]
 pub struct ListRunCommentsResponse {
     pub comments: Vec<RunComment>,
+}
+
+/// Body for `POST /api/runs/{run_id}/archive` (PR 3 / #28).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ArchiveRunRequest {
+    /// When `false` (default), archives a terminal Run from the Board DONE column.
+    /// When `true`, restores an archived Run back onto the Board DONE column.
+    #[serde(default)]
+    pub unarchive: bool,
+}
+
+/// Response for `POST /api/runs/{run_id}/archive` (PR 3 / #28).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ArchiveRunResponse {
+    pub ok: bool,
+    pub run: Run,
 }
 
 /// Body for `POST /api/runs/{run_id}/abort` and `POST /api/requirements/{id}/archive`.

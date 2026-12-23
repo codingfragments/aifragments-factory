@@ -580,6 +580,56 @@ export class FactoryMissionStore {
 		}
 	}
 
+	/** Archive or restore a finished (terminal) Run in the Board DONE column (PR 3 / #28). */
+	async archiveRun(runId: string, unarchive = false): Promise<boolean> {
+		if (this.staticMode) {
+			const run = this.snapshot.runs.find((r) => r.id === runId);
+			if (!run) return false;
+			if (run.status !== 'completed' && run.status !== 'failed' && run.status !== 'cancelled') {
+				this.showNotice(
+					'error',
+					`Cannot ${unarchive ? 'restore' : 'archive'} active run (Demo)`,
+					`Run status is ${run.status}`
+				);
+				return false;
+			}
+			run.archived_at_ms = unarchive ? undefined : Date.now();
+			run.updated_at_ms = Date.now();
+			if (unarchive) {
+				const req = this.snapshot.requirements.find((r) => r.id === run.requirement_id);
+				if (req && req.status === 'archived') {
+					req.status = 'completed';
+				}
+			}
+			this.showNotice(
+				'success',
+				unarchive ? 'Run restored to DONE column (Demo)' : 'Run archived from DONE column (Demo)'
+			);
+			return true;
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			await factoryApi.archiveRun(runId, unarchive, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return false;
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return false;
+			this.showNotice(
+				'success',
+				unarchive ? 'Run restored to DONE column' : 'Run archived from DONE column'
+			);
+			return true;
+		} catch (err) {
+			if (gen !== this.modeGeneration) return false;
+			this.showNotice(
+				'error',
+				unarchive ? 'Failed to restore run' : 'Failed to archive run',
+				String(err)
+			);
+			return false;
+		}
+	}
+
 	/** Archive a task on any human step or once it reached a stable final state. */
 	async archiveRequirement(requirementId: string, reason?: string): Promise<boolean> {
 		if (this.staticMode) {

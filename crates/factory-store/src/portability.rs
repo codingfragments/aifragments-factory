@@ -1023,6 +1023,9 @@ impl FactoryStore {
         let mut referenced_attempt_ids: BTreeSet<String> = BTreeSet::new();
         for r in &bundle.data.runs {
             referenced_run_ids.insert(r.id.clone());
+            if let Some(ref pid) = r.parent_run_id {
+                referenced_run_ids.insert(pid.clone());
+            }
         }
         for p in &bundle.data.plans {
             referenced_run_ids.insert(p.run_id.clone());
@@ -1166,6 +1169,93 @@ impl FactoryStore {
                 }
             }
         }
+        let mut all_run_to_proj = dest_run_to_proj.clone();
+        for run in &bundle.data.runs {
+            if let Some(owner_pid) = req_to_proj.get(&run.requirement_id) {
+                all_run_to_proj
+                    .entry(run.id.clone())
+                    .or_insert_with(|| owner_pid.clone());
+            }
+        }
+        // PR 3 P0 & P1: Enforce `parent_run_id` invariants in preflight (rollback & dry-run parity!):
+        //   - No self-links or blank parent IDs
+        //   - Same-project ownership (after remapping) whenever the parent exists in bundle or DB
+        //   - Immutability: Merge mode cannot overwrite an already-established distinct `parent_run_id`
+        //   - Acyclicity: resulting destination + incoming lineage graph has zero cycles
+        let mut resulting_parents: BTreeMap<String, String> = BTreeMap::new();
+        for run in existing_runs.values() {
+            if let Some(ref pid) = run.parent_run_id {
+                resulting_parents.insert(run.id.clone(), pid.clone());
+            }
+        }
+        let mut incoming_run_ids_set: BTreeSet<String> = BTreeSet::new();
+        for run in &bundle.data.runs {
+            incoming_run_ids_set.insert(run.id.clone());
+        }
+        for run in &bundle.data.runs {
+            let Some(ref raw_pid) = run.parent_run_id else {
+                continue;
+            };
+            let pid = raw_pid.trim();
+            if pid.is_empty() || raw_pid != pid {
+                return Err(StoreError::TransitionConflict(format!(
+                    "run `{}` has blank or noncanonical whitespace-padded `parent_run_id` `{raw_pid}`",
+                    run.id
+                )));
+            }
+            if pid == run.id {
+                return Err(StoreError::TransitionConflict(format!(
+                    "run `{}` cannot reference itself as `parent_run_id`",
+                    run.id
+                )));
+            }
+            if let Some(existing) = existing_runs.get(&run.id)
+                && opts.mode == ImportMode::Merge
+                && let Some(ref existing_pid) = existing.parent_run_id
+                && existing_pid != pid
+            {
+                return Err(StoreError::TransitionConflict(format!(
+                    "run `{}` already has immutable `parent_run_id` `{existing_pid}` (cannot overwrite with `{pid}`)",
+                    run.id
+                )));
+            }
+            let parent_exists =
+                existing_runs.contains_key(pid) || incoming_run_ids_set.contains(pid);
+            if parent_exists {
+                if let (Some(child_proj), Some(parent_proj)) =
+                    (all_run_to_proj.get(&run.id), all_run_to_proj.get(pid))
+                    && child_proj != parent_proj
+                {
+                    return Err(StoreError::TransitionConflict(format!(
+                        "run `{}` (project `{child_proj}`) cannot reference `parent_run_id` `{pid}` belonging to foreign project `{parent_proj}`",
+                        run.id
+                    )));
+                }
+                let will_write_link = match existing_runs.get(&run.id) {
+                    Some(existing) => {
+                        opts.mode == ImportMode::Merge && existing.parent_run_id.is_none()
+                    }
+                    None => true,
+                };
+                if will_write_link {
+                    resulting_parents.insert(run.id.clone(), pid.to_string());
+                }
+            }
+        }
+        // Acyclicity check across the complete combined lineage graph!
+        for start in resulting_parents.keys() {
+            let mut visited: BTreeSet<&str> = BTreeSet::new();
+            let mut cur = start.as_str();
+            while let Some(next) = resulting_parents.get(cur) {
+                if !visited.insert(cur) {
+                    return Err(StoreError::TransitionConflict(format!(
+                        "import would introduce a cycle in `runs.parent_run_id` involving `{cur}`"
+                    )));
+                }
+                cur = next.as_str();
+            }
+        }
+
         if let Some(ref target_pid) = replace_target_pid {
             let mut run_to_proj = dest_run_to_proj;
             for run in &bundle.data.runs {
@@ -1452,7 +1542,12 @@ impl FactoryStore {
                 .unwrap_or_else(|| id.to_string())
         };
 
-        // Runs (strictly inert historical audit records; P1 #8: remap nested workspace & pr_set repo_ids!)
+        // Runs (strictly inert historical audit records; P1 #8: remap nested workspace & pr_set repo_ids!
+        // PR 3: Two-pass `parent_run_id` restoration so child runs exported before their parent
+        // never violate the `runs.parent_run_id` FK and dangling external parent refs clear safely.)
+        let mut deferred_parent_links: Vec<(String, String)> = Vec::new();
+        let mut imported_or_existing_run_ids: BTreeSet<String> =
+            existing_runs.keys().cloned().collect();
         for run in &bundle.data.runs {
             let mut r = run.clone();
             r.requirement_id = map_req_id(&r.requirement_id);
@@ -1467,6 +1562,7 @@ impl FactoryStore {
                 r.status = RunStatus::Cancelled;
                 r.intervention_reason = None;
             }
+            let saved_parent = r.parent_run_id.take();
             if existing_runs.contains_key(&r.id) {
                 if opts.mode == ImportMode::SkipExisting || opts.mode == ImportMode::ReplaceProject
                 {
@@ -1474,10 +1570,25 @@ impl FactoryStore {
                 } else {
                     self.upsert_run(&r)?;
                     report.runs.updated += 1;
+                    if let Some(pid) = saved_parent {
+                        deferred_parent_links.push((r.id.clone(), pid));
+                    }
                 }
             } else {
                 self.upsert_run(&r)?;
+                imported_or_existing_run_ids.insert(r.id.clone());
                 report.runs.added += 1;
+                if let Some(pid) = saved_parent {
+                    deferred_parent_links.push((r.id.clone(), pid));
+                }
+            }
+        }
+        for (child_id, parent_id) in deferred_parent_links {
+            if child_id != parent_id && imported_or_existing_run_ids.contains(&parent_id) {
+                self.conn.execute(
+                    "UPDATE runs SET parent_run_id = ?1 WHERE id = ?2 AND parent_run_id IS NULL",
+                    params![parent_id, child_id],
+                )?;
             }
         }
 

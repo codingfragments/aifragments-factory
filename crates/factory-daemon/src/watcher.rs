@@ -1817,6 +1817,8 @@ mod tests {
                     workspace: ws.clone(),
                     workspace_materialized: true,
                     pr_set: vec![],
+                    archived_at_ms: None,
+                    parent_run_id: None,
                     created_at_ms: 1,
                     updated_at_ms: 1,
                 })

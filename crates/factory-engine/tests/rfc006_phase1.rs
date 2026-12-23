@@ -684,6 +684,8 @@ stages:
             workspace: pre_ws.clone(),
             workspace_materialized: false,
             pr_set: vec![],
+            archived_at_ms: None,
+            parent_run_id: None,
             created_at_ms: 71,
             updated_at_ms: 71,
         };

@@ -593,6 +593,8 @@ fn seed_requirements_and_runs(store: &FactoryStore) -> StoreResult<()> {
                 merge_order: 3,
             },
         ],
+        archived_at_ms: None,
+        parent_run_id: None,
         created_at_ms: BASE_TS + 2_100,
         updated_at_ms: BASE_TS + 48_000,
     })?;
@@ -1263,6 +1265,8 @@ stages:
         workspace: ws,
         workspace_materialized: true,
         pr_set: vec![],
+        archived_at_ms: None,
+        parent_run_id: None,
         created_at_ms: BASE_TS + 30_100,
         updated_at_ms: BASE_TS + 62_000,
     })?;
@@ -1899,6 +1903,8 @@ fn seed_simple_run(
         workspace: ws,
         workspace_materialized: true,
         pr_set: vec![],
+        archived_at_ms: None,
+        parent_run_id: None,
         created_at_ms,
         updated_at_ms: created_at_ms + 5_000,
     })?;

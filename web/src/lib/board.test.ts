@@ -37,9 +37,11 @@ describe('Unified Semantic Swimlane Kanban view-model (RFC-004 §3.2)', () => {
 		expect(stackedCard.mergedChangeCount).toBe(1);
 		expect(stackedCard.pendingGates[0].gate_type).toBe('human_stage_decision');
 
-		// Completed run lands in Done column
+		// Completed, failed, and cancelled terminal runs all land in Done column (PR 3)
 		const completedRun = snapshot.runs.find((r) => r.id === 'run-m0-domain')!;
 		expect(resolveRunColumn(completedRun)).toBe('done');
+		expect(resolveRunColumn({ ...completedRun, status: 'failed' })).toBe('done');
+		expect(resolveRunColumn({ ...completedRun, status: 'cancelled' })).toBe('done');
 		expect(factoryLane.byColumn.done).toHaveLength(1);
 
 		// All 7 canonical semantic columns exist on every swimlane

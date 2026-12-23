@@ -655,6 +655,7 @@ stages:
                     harness_id: None,
                     node_id: None,
                     node_group_id: None,
+                    parent_run_id: None,
                 },
             )
             .await
@@ -907,6 +908,7 @@ stages:
                     harness_id: None,
                     node_id: None,
                     node_group_id: None,
+                    parent_run_id: None,
                 },
             )
             .await;
@@ -941,6 +943,7 @@ stages:
                         harness_id: None,
                         node_id: None,
                         node_group_id: None,
+                        parent_run_id: None,
                     },
                 )
                 .await,

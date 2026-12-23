@@ -27,16 +27,42 @@
 	interface Props {
 		runId: string | null;
 		onClose: () => void;
+		onSelectRun?: (runId: string) => void;
+		onResubmit?: (runId: string) => void;
 	}
-	let { runId, onClose }: Props = $props();
+	let { runId, onClose, onSelectRun, onResubmit }: Props = $props();
 
 	let dialogEl: HTMLDialogElement | undefined = $state();
+	let archivingRun = $state(false);
 
 	const run = $derived(
 		runId ? missionStore.snapshot.runs.find((r) => r.id === runId) ?? null : null
 	);
+	const isTerminalRun = $derived(
+		run != null && (run.status === 'completed' || run.status === 'failed' || run.status === 'cancelled')
+	);
+	const parentRun = $derived(
+		run?.parent_run_id
+			? missionStore.snapshot.runs.find((r) => r.id === run.parent_run_id) ?? null
+			: null
+	);
+	const parentRequirement = $derived(
+		parentRun
+			? missionStore.snapshot.requirements.find((req) => req.id === parentRun.requirement_id) ?? null
+			: null
+	);
+	const childRuns = $derived(
+		run
+			? missionStore.snapshot.runs
+					.filter((r) => r.parent_run_id === run.id)
+					.sort((a, b) => b.created_at_ms - a.created_at_ms)
+			: []
+	);
 	const requirement = $derived(
 		run ? missionStore.snapshot.requirements.find((req) => req.id === run.requirement_id) : undefined
+	);
+	const isArchivedRun = $derived(
+		run != null && (run.archived_at_ms != null || requirement?.status === 'archived')
 	);
 	const project = $derived(
 		requirement
@@ -385,6 +411,18 @@
 		}
 	}
 
+	async function handleArchiveToggle() {
+		if (!run || archivingRun) return;
+		const targetId = run.id;
+		const shouldUnarchive = isArchivedRun;
+		archivingRun = true;
+		try {
+			await missionStore.archiveRun(targetId, shouldUnarchive);
+		} finally {
+			archivingRun = false;
+		}
+	}
+
 	function changeStatusBadge(status: string): string {
 		if (status === 'merged') return 'border-ctp-green/45 bg-ctp-green/15 text-ctp-status-green';
 		if (status === 'needs_intervention') return 'border-ctp-red/50 bg-ctp-red/15 text-ctp-status-red';
@@ -427,6 +465,13 @@
 						>
 							{formatRunStatus(run.status)}
 						</span>
+						{#if isArchivedRun}
+							<span
+								class="inline-flex items-center rounded border border-ctp-surface2 bg-ctp-surface0 px-1.5 py-0.2 text-[9.5px] font-medium text-ctp-subtext0"
+							>
+								Archived
+							</span>
+						{/if}
 					</div>
 					<h2 class="text-sm font-semibold text-ctp-text leading-snug">
 						{requirement?.title ?? run.id}
@@ -468,6 +513,25 @@
 						Focus in Rex
 					</button>
 				{/if}
+				{#if isTerminalRun && missionStore.canMutate}
+					<button
+						type="button"
+						disabled={archivingRun}
+						onclick={() => void handleArchiveToggle()}
+						class="rounded-md border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2.5 py-1 text-ctp-subtext1 hover:text-ctp-text disabled:opacity-50 cursor-pointer"
+					>
+						{isArchivedRun ? 'Restore to DONE' : 'Archive'}
+					</button>
+					{#if onResubmit}
+						<button
+							type="button"
+							onclick={() => onResubmit(run.id)}
+							class="rounded-md border border-ctp-lavender/50 bg-ctp-lavender/15 hover:bg-ctp-lavender/25 px-2.5 py-1 font-medium text-ctp-lavender cursor-pointer"
+						>
+							Resubmit ↻
+						</button>
+					{/if}
+				{/if}
 			</div>
 		</header>
 
@@ -491,6 +555,68 @@
 					></div>
 				</div>
 			</div>
+
+			{#if run.parent_run_id || childRuns.length > 0}
+				<div class="rounded-lg border border-ctp-surface0 bg-ctp-base p-3 space-y-2">
+					<div class="text-[10px] font-semibold uppercase tracking-wider text-ctp-subtext0">
+						Run Lineage
+					</div>
+					{#if run.parent_run_id}
+						<div class="flex items-center justify-between gap-2">
+							<span class="text-[11px] text-ctp-subtext0">Resubmitted from</span>
+							{#if parentRun && onSelectRun}
+								<button
+									type="button"
+									onclick={() => onSelectRun(parentRun.id)}
+									class="truncate text-[11px] font-medium text-ctp-lavender hover:underline cursor-pointer"
+								>
+									← {parentRequirement?.title ?? parentRun.id}
+								</button>
+							{:else}
+								<a
+									href="/runs/{run.parent_run_id}"
+									class="truncate text-[11px] font-medium text-ctp-lavender hover:underline"
+								>
+									← {parentRequirement?.title ?? run.parent_run_id}
+								</a>
+							{/if}
+						</div>
+					{/if}
+					{#if childRuns.length > 0}
+						<div class="space-y-1">
+							<div class="text-[11px] text-ctp-subtext0">
+								Follow-up run{childRuns.length === 1 ? '' : 's'} ({childRuns.length})
+							</div>
+							<div class="flex flex-wrap gap-1.5">
+								{#each childRuns as child (child.id)}
+									{@const childReq = missionStore.snapshot.requirements.find(
+										(r) => r.id === child.requirement_id
+									)}
+									{#if onSelectRun}
+										<button
+											type="button"
+											onclick={() => onSelectRun(child.id)}
+											class="inline-flex items-center gap-1 rounded border border-ctp-lavender/40 bg-ctp-lavender/10 hover:bg-ctp-lavender/20 px-2 py-0.5 text-[10.5px] text-ctp-lavender cursor-pointer"
+										>
+											→ {childReq?.title ?? child.id}
+											<span class="font-mono text-[9.5px] opacity-80">
+												({formatRunStatus(child.status)})
+											</span>
+										</button>
+									{:else}
+										<a
+											href="/runs/{child.id}"
+											class="inline-flex items-center gap-1 rounded border border-ctp-lavender/40 bg-ctp-lavender/10 hover:bg-ctp-lavender/20 px-2 py-0.5 text-[10.5px] text-ctp-lavender"
+										>
+											→ {childReq?.title ?? child.id}
+										</a>
+									{/if}
+								{/each}
+							</div>
+						</div>
+					{/if}
+				</div>
+			{/if}
 
 			<!-- Human Takeover Banner (targets the actual paused attempt(s), never a running sibling!) -->
 			{#if pausedAttempts.length > 0 || run.status === 'paused_for_takeover'}

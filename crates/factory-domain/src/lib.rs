@@ -652,6 +652,8 @@ mod tests {
         StageSessionTranscriptResponse::export_all_to(&out_dir)
             .expect("export StageSessionTranscriptResponse");
         StageTerminalResponse::export_all_to(&out_dir).expect("export StageTerminalResponse");
+        ArchiveRunRequest::export_all_to(&out_dir).expect("export ArchiveRunRequest");
+        ArchiveRunResponse::export_all_to(&out_dir).expect("export ArchiveRunResponse");
         StageSendInputRequest::export_all_to(&out_dir).expect("export StageSendInputRequest");
         StageSendInputResponse::export_all_to(&out_dir).expect("export StageSendInputResponse");
 
@@ -662,6 +664,8 @@ mod tests {
             "ArchViolationOrigin",
             "ArchViolationSeverity",
             "ArtifactContentResponse",
+            "ArchiveRunRequest",
+            "ArchiveRunResponse",
             "ArtifactRecord",
             "AskOption",
             "AskQuestion",

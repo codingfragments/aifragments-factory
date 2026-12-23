@@ -300,6 +300,7 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
                         harness_id: None,
                         node_id: None,
                         node_group_id: None,
+                        parent_run_id: None,
                     })
                     .unwrap(),
                 ))
@@ -359,6 +360,7 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
                         harness_id: None,
                         node_id: None,
                         node_group_id: None,
+                        parent_run_id: None,
                     })
                     .unwrap(),
                 ))
@@ -386,6 +388,7 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
                         harness_id: Some("pi-alt".into()),
                         node_id: None,
                         node_group_id: None,
+                        parent_run_id: None,
                     })
                     .unwrap(),
                 ))
@@ -484,6 +487,7 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
                         harness_id: Some("pi-plain".into()),
                         node_id: None,
                         node_group_id: None,
+                        parent_run_id: None,
                     })
                     .unwrap(),
                 ))
@@ -557,6 +561,7 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
                         harness_id: Some("codex-pty".into()),
                         node_id: None,
                         node_group_id: None,
+                        parent_run_id: None,
                     })
                     .unwrap(),
                 ))
@@ -595,6 +600,7 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
                         harness_id: None,
                         node_id: None,
                         node_group_id: None,
+                        parent_run_id: None,
                     })
                     .unwrap(),
                 ))
@@ -707,6 +713,8 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
             workspace: ws,
             workspace_materialized: true,
             pr_set: vec![],
+            archived_at_ms: None,
+            parent_run_id: None,
             created_at_ms: 1,
             updated_at_ms: 1,
         };

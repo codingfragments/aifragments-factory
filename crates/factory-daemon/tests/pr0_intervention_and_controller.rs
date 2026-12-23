@@ -232,6 +232,7 @@ async fn pr0_plan_schema_prompt_auto_controller_reingest_and_operator_intervene(
                         harness_id: None,
                         node_id: None,
                         node_group_id: None,
+                        parent_run_id: None,
                     })
                     .unwrap(),
                 ))
@@ -401,6 +402,7 @@ async fn pr0_plan_schema_prompt_auto_controller_reingest_and_operator_intervene(
                         harness_id: None,
                         node_id: None,
                         node_group_id: None,
+                        parent_run_id: None,
                     })
                     .unwrap(),
                 ))
@@ -642,6 +644,7 @@ async fn pr0_regression_bounds_abort_parity_schema_roundtrip_and_guards() {
                         harness_id: None,
                         node_id: None,
                         node_group_id: None,
+                        parent_run_id: None,
                     })
                     .unwrap(),
                 ))
@@ -780,6 +783,7 @@ async fn pr0_regression_bounds_abort_parity_schema_roundtrip_and_guards() {
                         harness_id: None,
                         node_id: None,
                         node_group_id: None,
+                        parent_run_id: None,
                     })
                     .unwrap(),
                 ))
@@ -864,6 +868,7 @@ async fn pr0_regression_bounds_abort_parity_schema_roundtrip_and_guards() {
                         harness_id: None,
                         node_id: None,
                         node_group_id: None,
+                        parent_run_id: None,
                     })
                     .unwrap(),
                 ))
@@ -955,6 +960,7 @@ async fn pr0_regression_bounds_abort_parity_schema_roundtrip_and_guards() {
                         harness_id: None,
                         node_id: None,
                         node_group_id: None,
+                        parent_run_id: None,
                     })
                     .unwrap(),
                 ))

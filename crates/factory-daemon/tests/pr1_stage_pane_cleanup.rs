@@ -234,6 +234,7 @@ async fn pr1_completed_stage_archives_ansi_scrollback_kills_rex_block_and_respec
                         harness_id: None,
                         node_id: None,
                         node_group_id: None,
+                        parent_run_id: None,
                     })
                     .unwrap(),
                 ))
@@ -530,6 +531,7 @@ async fn pr1_cleanup_negative_paths_mid_capture_takeover_retained_exited_and_con
                         harness_id: None,
                         node_id: None,
                         node_group_id: None,
+                        parent_run_id: None,
                     })
                     .unwrap(),
                 ))

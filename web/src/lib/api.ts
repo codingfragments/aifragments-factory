@@ -1,4 +1,6 @@
 import type {
+	ArchiveRunRequest,
+	ArchiveRunResponse,
 	ArtifactContentResponse,
 	CloseRunRequest,
 	CloseRunResponse,
@@ -268,6 +270,23 @@ export const factoryApi = {
 		const body: CloseRunRequest = { reason: reason ?? null };
 		return fetchJson<CloseRunResponse>(
 			`${base}/api/runs/${encodeURIComponent(runId)}/abort`,
+			{
+				method: 'POST',
+				body: JSON.stringify(body),
+				signal
+			}
+		);
+	},
+
+	async archiveRun(
+		runId: string,
+		unarchive = false,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<ArchiveRunResponse> {
+		const body: ArchiveRunRequest = { unarchive };
+		return fetchJson<ArchiveRunResponse>(
+			`${base}/api/runs/${encodeURIComponent(runId)}/archive`,
 			{
 				method: 'POST',
 				body: JSON.stringify(body),

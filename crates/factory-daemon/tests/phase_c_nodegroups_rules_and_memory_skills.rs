@@ -378,6 +378,7 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
                         harness_id: Some("pi-alt".into()),
                         node_id: Some("local".into()),
                         node_group_id: Some("local-pool".into()),
+                        parent_run_id: None,
                     })
                     .unwrap(),
                 ))
@@ -405,6 +406,7 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
                         harness_id: Some("pi-gw".into()),
                         node_id: None,
                         node_group_id: Some("local-pool".into()),
+                        parent_run_id: None,
                     })
                     .unwrap(),
                 ))
@@ -432,6 +434,7 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
                         harness_id: Some("pi-alt".into()),
                         node_id: None,
                         node_group_id: Some("local-pool".into()),
+                        parent_run_id: None,
                     })
                     .unwrap(),
                 ))
@@ -560,6 +563,7 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
                         harness_id: Some("pi-gw".into()),
                         node_id: None,
                         node_group_id: None,
+                        parent_run_id: None,
                     })
                     .unwrap(),
                 ))
@@ -621,6 +625,7 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
                         harness_id: Some("pi-gw".into()),
                         node_id: None,
                         node_group_id: None,
+                        parent_run_id: None,
                     })
                     .unwrap(),
                 ))
@@ -698,6 +703,7 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
                         harness_id: Some("pi-gw".into()),
                         node_id: None,
                         node_group_id: Some("strict-gw-group".into()),
+                        parent_run_id: None,
                     })
                     .unwrap(),
                 ))
@@ -772,6 +778,7 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
                             harness_id: Some("pi-plain".into()),
                             node_id: None,
                             node_group_id: Some("local-pool".into()),
+                            parent_run_id: None,
                         })
                         .unwrap(),
                     ))
@@ -797,6 +804,7 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
                             harness_id: Some("pi-plain".into()),
                             node_id: Some("local".into()),
                             node_group_id: None,
+                            parent_run_id: None,
                         })
                         .unwrap(),
                     ))
@@ -857,6 +865,8 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
             workspace: ws_g,
             workspace_materialized: true,
             pr_set: vec![],
+            archived_at_ms: None,
+            parent_run_id: None,
             created_at_ms: 9000,
             updated_at_ms: 9000,
         };
@@ -934,6 +944,7 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
                         harness_id: Some("pi-plain".into()),
                         node_id: None,
                         node_group_id: None,
+                        parent_run_id: None,
                     })
                     .unwrap(),
                 ))

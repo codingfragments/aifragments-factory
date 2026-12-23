@@ -28,4 +28,12 @@ intervention_reason?: string, workspace: RequirementWorkspace,
  * True once the outer git worktrees in `workspace` have been materialized on disk;
  * `false` while parked at an initial `kind: human` stage (`enqueue`) before any harness starts (RFC-006 §2.1).
  */
-workspace_materialized: boolean, pr_set: Array<PrSetEntry>, created_at_ms: number, updated_at_ms: number, };
+workspace_materialized: boolean, pr_set: Array<PrSetEntry>, 
+/**
+ * Timestamp when an operator archived this terminal Run from the Board DONE column (PR 3 / #28).
+ */
+archived_at_ms?: number | undefined, 
+/**
+ * Optional predecessor Run ID when this Run was created by Resubmitting a prior task (PR 3 / #28).
+ */
+parent_run_id?: string, created_at_ms: number, updated_at_ms: number, };

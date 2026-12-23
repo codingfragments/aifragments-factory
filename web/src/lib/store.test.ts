@@ -681,6 +681,37 @@ describe('Operator comments, run abort & task archiving (fb-37dc8f1d / fb-6fa47f
 			store.snapshot.gates.filter((g) => g.run_id === runBefore.id && g.status === 'pending')
 		).toHaveLength(0);
 	});
+
+	it('static demo: archiveRun archives and restores finished DONE runs (including aborted/archived requirements) while refusing active runs in both directions (PR 3)', async () => {
+		const store = new FactoryMissionStore();
+		store.enableStaticDemoMode();
+
+		const activeRun = store.snapshot.runs.find((r) => r.status !== 'completed' && r.status !== 'failed' && r.status !== 'cancelled')!;
+		const prevUpdated = activeRun.updated_at_ms;
+		expect(await store.archiveRun(activeRun.id, false)).toBe(false);
+		expect(await store.archiveRun(activeRun.id, true)).toBe(false);
+		expect(activeRun.archived_at_ms).toBeUndefined();
+		expect(activeRun.updated_at_ms).toBe(prevUpdated);
+
+		// Aborted run has requirement.status === 'archived': restoring MUST restore requirement visibility!
+		await store.abortRun('run-m2-herder', 'operator_abort');
+		const abortedRun = store.snapshot.runs.find((r) => r.id === 'run-m2-herder')!;
+		expect(abortedRun.status).toBe('cancelled');
+		expect(
+			store.snapshot.requirements.find((r) => r.id === abortedRun.requirement_id)!.status
+		).toBe('archived');
+		expect(await store.archiveRun('run-m2-herder', true)).toBe(true);
+		expect(abortedRun.archived_at_ms).toBeUndefined();
+		expect(
+			store.snapshot.requirements.find((r) => r.id === abortedRun.requirement_id)!.status
+		).toBe('completed');
+
+		// Archive + restore completed run cleanly
+		expect(await store.archiveRun('run-m2-herder', false)).toBe(true);
+		expect(typeof abortedRun.archived_at_ms).toBe('number');
+		expect(await store.archiveRun('run-m2-herder', true)).toBe(true);
+		expect(abortedRun.archived_at_ms).toBeUndefined();
+	});
 });
 
 describe('Harness profiles & model catalog mode isolation (P0 #4 / P0 #5)', () => {
