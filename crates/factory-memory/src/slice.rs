@@ -505,13 +505,10 @@ fn memory_skill_layer_priority(layer: MemoryLayer) -> u8 {
     }
 }
 
-/// Identify the path tail beneath a recognized Memory-Injected Skill directory (`skills/...`).
-///
-/// Matches qualified `repos/<project>/<repo>/skills/...` BEFORE legacy `repos/<repo>/skills/...`
-/// so a repository legitimately named `skills` (`repos/<project>/skills/skills/review.md`) resolves
-/// cleanly. Used by BOTH `is_memory_skill_doc` (excluding ALL skill-location files from ordinary
-/// memory slices regardless of slug length/validity!) and `extract_skill_slug_from_rel_path`.
-fn skill_path_tail<'a>(segments: &'a [&'a str]) -> Option<&'a [&'a str]> {
+fn skill_path_tail_with_project<'a>(
+    segments: &'a [&'a str],
+    project_slug: Option<&str>,
+) -> Option<&'a [&'a str]> {
     if segments.is_empty()
         || segments
             .iter()
@@ -523,9 +520,16 @@ fn skill_path_tail<'a>(segments: &'a [&'a str]) -> Option<&'a [&'a str]> {
         ["skills", rest @ ..] if !rest.is_empty() => Some(rest),
         ["global", "skills", rest @ ..] if !rest.is_empty() => Some(rest),
         ["projects", _, "skills", rest @ ..] if !rest.is_empty() => Some(rest),
-        // Match qualified `repos/<proj>/<repo>/skills/...` FIRST to disambiguate a repo named `skills`.
+        // Qualified `repos/<project_slug>/<repo_slug>/skills/...` always takes precedence:
         ["repos", _, _, "skills", rest @ ..] if !rest.is_empty() => Some(rest),
-        ["repos", _, "skills", rest @ ..] if !rest.is_empty() => Some(rest),
+        // Legacy `repos/<repo_slug>/skills/...` ONLY when `segments[1]` is NOT the known qualified
+        // `project_slug` (otherwise `repos/<project>/skills/README.md` is ordinary memory inside a
+        // repository legitimately named `skills`!).
+        ["repos", first, "skills", rest @ ..]
+            if !rest.is_empty() && project_slug.is_none_or(|ps| ps != *first) =>
+        {
+            Some(rest)
+        }
         ["workflows", _, "skills", rest @ ..] if !rest.is_empty() => Some(rest),
         ["personas", _, "skills", rest @ ..] if !rest.is_empty() => Some(rest),
         _ => None,
@@ -541,10 +545,17 @@ fn skill_path_tail<'a>(segments: &'a [&'a str]) -> Option<&'a [&'a str]> {
 /// - `personas/<persona>/skills/<slug>.md` (and `.../SKILL.md`)
 /// - bare/in-repo `skills/<slug>.md` or `skills/<slug>/SKILL.md`
 pub fn extract_skill_slug_from_rel_path(rel_path: &str) -> Option<String> {
+    extract_skill_slug_for_project(rel_path, None)
+}
+
+pub fn extract_skill_slug_for_project(
+    rel_path: &str,
+    project_slug: Option<&str>,
+) -> Option<String> {
     let norm = rel_path.replace('\\', "/");
     let trimmed = norm.trim_start_matches("./").trim_start_matches('/');
     let segments: Vec<&str> = trimmed.split('/').collect();
-    let tail = skill_path_tail(&segments)?;
+    let tail = skill_path_tail_with_project(&segments, project_slug)?;
 
     let raw_slug = match tail {
         [file] => file.strip_suffix(".md")?,
@@ -574,10 +585,17 @@ pub fn extract_skill_slug_from_rel_path(rel_path: &str) -> Option<String> {
 /// independent of slug validity or secret checks — guaranteeing rejected/overlong/malformed skill
 /// files NEVER fall back into ordinary `memory-slice.md` or `persona-memory.md`!
 pub fn is_memory_skill_doc(doc: &MemoryDoc) -> bool {
+    is_memory_skill_doc_for_project(doc, None)
+}
+
+/// Project-aware variant of `is_memory_skill_doc` that accurately distinguishes ordinary memory
+/// inside a qualified repository named `skills` (`repos/<project_slug>/skills/README.md`) from a
+/// genuine skill (`repos/<project_slug>/skills/skills/review.md`).
+pub fn is_memory_skill_doc_for_project(doc: &MemoryDoc, project_slug: Option<&str>) -> bool {
     let norm = doc.rel_path.replace('\\', "/");
     let trimmed = norm.trim_start_matches("./").trim_start_matches('/');
     let segments: Vec<&str> = trimmed.split('/').collect();
-    skill_path_tail(&segments).is_some()
+    skill_path_tail_with_project(&segments, project_slug).is_some()
 }
 
 fn content_contains_secret_literal(content: &str) -> bool {
@@ -611,7 +629,8 @@ pub fn extract_memory_injected_skills(
         if !doc_matches_v2_rule(doc, doc.layer, ctx) {
             continue;
         }
-        let Some(slug) = extract_skill_slug_from_rel_path(&doc.rel_path) else {
+        let Some(slug) = extract_skill_slug_for_project(&doc.rel_path, Some(&ctx.project.slug))
+        else {
             continue;
         };
         let trimmed = doc.body.trim();
@@ -777,9 +796,38 @@ mod tests {
         assert!(is_memory_skill_doc(&overlong));
         assert!(extract_skill_slug_from_rel_path(&overlong.rel_path).is_none());
 
-        // Qualified repository named `skills` disambiguates cleanly (`repos/alpha/skills/skills/review.md`)!
+        // Qualified repository named `skills`: ordinary memory (`repos/alpha/skills/README.md`)
+        // MUST stay ordinary memory, while genuine skill (`repos/alpha/skills/skills/review.md`)
+        // MUST be recognized as a skill!
+        let ordinary_in_skills_repo = mk(
+            "d-ord-skills-repo",
+            MemoryLayer::Repository,
+            "repo-id-skills",
+            "repos/alpha/skills/README.md",
+            "# Ordinary repo README",
+        );
+        let genuine_in_skills_repo = mk(
+            "d-skill-in-skills-repo",
+            MemoryLayer::Repository,
+            "repo-id-skills",
+            "repos/alpha/skills/skills/review.md",
+            "# Genuine skill in skills repo",
+        );
+        assert!(!is_memory_skill_doc_for_project(
+            &ordinary_in_skills_repo,
+            Some("alpha")
+        ));
+        assert!(is_memory_skill_doc_for_project(
+            &genuine_in_skills_repo,
+            Some("alpha")
+        ));
         assert_eq!(
-            extract_skill_slug_from_rel_path("repos/alpha/skills/skills/review.md").as_deref(),
+            extract_skill_slug_for_project(&ordinary_in_skills_repo.rel_path, Some("alpha")),
+            None
+        );
+        assert_eq!(
+            extract_skill_slug_for_project(&genuine_in_skills_repo.rel_path, Some("alpha"))
+                .as_deref(),
             Some("review")
         );
     }

@@ -1393,10 +1393,12 @@ impl FactoryEngine {
         // overridden skills NEVER leak into Execution Bundles or system prompts!
         let (skill_docs, ordinary_docs): (Vec<MemoryDoc>, Vec<MemoryDoc>) = all_docs
             .into_iter()
-            .partition(factory_memory::is_memory_skill_doc);
+            .partition(|d| {
+                factory_memory::is_memory_skill_doc_for_project(d, Some(&project.slug))
+            });
         let ordinary_fts_hits: Vec<MemoryDoc> = fts_hits
             .into_iter()
-            .filter(|d| !factory_memory::is_memory_skill_doc(d))
+            .filter(|d| !factory_memory::is_memory_skill_doc_for_project(d, Some(&project.slug)))
             .collect();
 
         let v2_mem_target = if is_v2_workflow

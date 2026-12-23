@@ -467,19 +467,23 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
             && !persona_mem.contains("sk-live-overlong-never-leak"),
         "rejected secret-bearing skills (incl. overlong slugs) MUST NEVER leak into stage persona-memory.md"
     );
+    let bundle_dir_name = &started_group.bundle_hash[..16.min(started_group.bundle_hash.len())];
     let bundle_slice = state
         .work_root
         .join("bundles")
-        .join(&started_group.bundle_hash)
+        .join(bundle_dir_name)
         .join("memory-slice.md");
-    if bundle_slice.is_file() {
-        let slice_text = std::fs::read_to_string(&bundle_slice).unwrap();
-        assert!(
-            !slice_text.contains("sk-live-do-not-inject")
-                && !slice_text.contains("sk-live-overlong-never-leak"),
-            "rejected secret-bearing skills (incl. overlong slugs) MUST NEVER leak into immutable Execution Bundle memory-slice.md"
-        );
-    }
+    assert!(
+        bundle_slice.is_file(),
+        "expected published bundle memory-slice.md at {}",
+        bundle_slice.display()
+    );
+    let slice_text = std::fs::read_to_string(&bundle_slice).unwrap();
+    assert!(
+        !slice_text.contains("sk-live-do-not-inject")
+            && !slice_text.contains("sk-live-overlong-never-leak"),
+        "rejected secret-bearing skills (incl. overlong slugs) MUST NEVER leak into immutable Execution Bundle memory-slice.md"
+    );
     {
         let spawned = mux.spawned.lock().unwrap();
         assert_eq!(spawned.len(), 1);
