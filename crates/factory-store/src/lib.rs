@@ -726,19 +726,8 @@ impl FactoryStore {
                 })?;
 
             if let Some(ref raw_branch) = req.default_branch {
-                let branch = raw_branch.trim();
-                if branch.is_empty()
-                    || branch.len() > 160
-                    || branch.chars().any(|c| c.is_whitespace() || c.is_control())
-                    || branch.contains("..")
-                    || branch.starts_with('-')
-                    || branch.starts_with('/')
-                    || branch.ends_with('/')
-                {
-                    return Err(StoreError::CorruptRecord(format!(
-                        "invalid repository default_branch `{branch}`"
-                    )));
-                }
+                let branch = normalize_default_branch_name(raw_branch)
+                    .map_err(StoreError::CorruptRecord)?;
                 if branch != repo.default_branch {
                     let active_runs: Vec<String> = self
                         .list_runs()?

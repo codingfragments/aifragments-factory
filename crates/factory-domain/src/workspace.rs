@@ -41,14 +41,28 @@ pub enum WorkspaceError {
 /// Keeps one canonical allowlist across all layers so a registered repository can never be
 /// rejected later by workspace preparation.
 pub fn is_valid_git_ref_name(value: &str) -> bool {
-    !value.is_empty()
-        && !value.starts_with('-')
-        && !value.contains("..")
-        && !value.contains('\0')
-        && value == value.trim()
-        && value
+    if value.is_empty()
+        || value.len() > 160
+        || value.starts_with('-')
+        || value.starts_with('/')
+        || value.ends_with('/')
+        || value.starts_with('.')
+        || value.ends_with('.')
+        || value == "@"
+        || value.contains("..")
+        || value.contains("//")
+        || value.contains("@{")
+        || value.contains('\0')
+        || value != value.trim()
+        || !value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/' | b'.'))
+    {
+        return false;
+    }
+    value
+        .split('/')
+        .all(|seg| !seg.is_empty() && !seg.starts_with('.') && !seg.ends_with(".lock"))
 }
 
 /// Normalize and validate a repository `default_branch` strictly as a short local branch name.

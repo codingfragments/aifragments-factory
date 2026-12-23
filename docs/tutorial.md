@@ -174,8 +174,8 @@ factory run start \
   --desc "Validate UUIDv7 Idempotency-Key header on POST /v1/checkout with unit tests." \
   --workflow feature-sdlc-v2
 ```
-Built-in playbooks you can pass to `--workflow`:
-- `feature-sdlc-v2` *(default)* — Multi-Change feature SDLC (`rebase_on_main`)
+Built-in playbooks you can pass to `--workflow` (omit `--workflow` to inherit the Project's configured default workflow, which starts as `default-sdlc-v1` on newly registered projects until changed in Project Settings):
+- `feature-sdlc-v2` — Multi-Change feature SDLC (`rebase_on_main`)
 - `refactor-stacked-v2` — Opt-in squash-safe stacked PRs + `auto_replan_v2` + `merge-verifier`
 - `bugfix-fast-v2` — Fast singleton bugfix (`reproduce -> implement -> test_review -> push_pr -> pr_review_wait -> merge`)
 - `research-spike-v2` — Zero-PR discovery, briefing/grill, and ADR distillation

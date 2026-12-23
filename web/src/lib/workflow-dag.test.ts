@@ -172,6 +172,57 @@ describe('workflow-dag glossary, grouping, selection & collision-free compound S
 		expect(keptPref.unresolvedPreferredId).toBeNull();
 		expect(keptPref.effectiveId).toBe('refactor-stacked-v2');
 		expect(keptPref.usingStoredPreferredWithoutOverride).toBe(true);
+
+		// 5. Phase D P1: Missing non-legacy project default MUST surface unresolvedProjectDefaultId
+		// and refuse silent substitution on both immediate and queued starts until explicitly overridden!
+		const missingProjImmediate = resolveWorkflowSelection({
+			explicitOverrideId: null,
+			workKind: 'story',
+			storedPreferredId: null,
+			projectDefaultId: 'removed-custom-project-wf',
+			availableWorkflows: BUILTIN_WORKFLOWS,
+			catalogReady: true,
+			allowLegacyV1: true
+		});
+		expect(missingProjImmediate.unresolvedProjectDefaultId).toBe('removed-custom-project-wf');
+		expect(missingProjImmediate.effectiveId).toBe('');
+
+		const missingProjQueued = resolveWorkflowSelection({
+			explicitOverrideId: null,
+			workKind: 'bug',
+			storedPreferredId: null,
+			projectDefaultId: 'removed-custom-project-wf',
+			availableWorkflows: BUILTIN_WORKFLOWS,
+			catalogReady: true,
+			allowLegacyV1: false
+		});
+		expect(missingProjQueued.unresolvedProjectDefaultId).toBe('removed-custom-project-wf');
+		expect(missingProjQueued.effectiveId).toBe('');
+
+		const missingProjOverridden = resolveWorkflowSelection({
+			explicitOverrideId: 'bugfix-fast-v2',
+			workKind: 'bug',
+			storedPreferredId: null,
+			projectDefaultId: 'removed-custom-project-wf',
+			availableWorkflows: BUILTIN_WORKFLOWS,
+			catalogReady: true,
+			allowLegacyV1: false
+		});
+		expect(missingProjOverridden.unresolvedProjectDefaultId).toBe('removed-custom-project-wf');
+		expect(missingProjOverridden.effectiveId).toBe('bugfix-fast-v2');
+
+		// Legacy `default-sdlc-v1` as project default is NOT treated as missing from the v2 catalog.
+		const legacyProjDefault = resolveWorkflowSelection({
+			explicitOverrideId: null,
+			workKind: 'story',
+			storedPreferredId: null,
+			projectDefaultId: 'default-sdlc-v1',
+			availableWorkflows: BUILTIN_WORKFLOWS,
+			catalogReady: true,
+			allowLegacyV1: true
+		});
+		expect(legacyProjDefault.unresolvedProjectDefaultId).toBeNull();
+		expect(legacyProjDefault.effectiveId).toBe('feature-sdlc-v2');
 	});
 
 	test('formats plain-English stage executor kinds consistently', () => {

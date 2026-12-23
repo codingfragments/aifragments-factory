@@ -1723,5 +1723,80 @@ async fn phase_d_missing_git_ref_custom_root_nesting_registration_overlap_and_ro
         "failed branch deletion during rollback_newly_created must surface explicit compensation error"
     );
 
+    // 5. P2 #1 (r7): URL-only repositories (empty local_path) MUST still reject invalid Git ref
+    // names such as `feature//broken` and `release.lock` with 400 and leave persistence unchanged!
+    let url_only_mem = tmp.join("url-only-mem");
+    std::fs::create_dir_all(&url_only_mem).unwrap();
+    let r_url_proj = app
+        .clone()
+        .oneshot(
+            Request::post("/api/projects")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&CreateProjectRequest {
+                        slug: "url-only".into(),
+                        name: "URL Only".into(),
+                        memory_root: Some(url_only_mem.to_string_lossy().into_owned()),
+                        trust_project_pi: false,
+                        strict_arch_blocking: false,
+                        default_harness_id: None,
+                        repositories: vec![CreateRepositoryInput {
+                            slug: "remote-svc".into(),
+                            local_path: String::new(),
+                            git_url: Some("https://github.com/example/remote-svc.git".into()),
+                            rel_path: None,
+                            default_branch: "main".into(),
+                            arch_role: "service".into(),
+                            in_repo_memory_paths: vec![],
+                        }],
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_url_proj.status(), StatusCode::OK);
+    let url_created: CreateProjectResponse = json_body(r_url_proj).await;
+    let url_proj_id = url_created.project.id;
+    let url_repo_id = url_created.repositories[0].id.clone();
+
+    for bad_branch in [
+        "feature//broken",
+        "release.lock",
+        ".hidden",
+        "bad/seg.lock/x",
+    ] {
+        let r_bad = app
+            .clone()
+            .oneshot(
+                Request::put(format!(
+                    "/api/projects/{url_proj_id}/repositories/{url_repo_id}"
+                ))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "default_branch": bad_branch }).to_string(),
+                ))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            r_bad.status(),
+            StatusCode::BAD_REQUEST,
+            "invalid git ref `{bad_branch}` must be rejected even on URL-only repos"
+        );
+    }
+    {
+        let store = state.store.lock().unwrap();
+        let persisted = store
+            .list_repositories()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == url_repo_id)
+            .unwrap();
+        assert_eq!(persisted.default_branch, "main");
+    }
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

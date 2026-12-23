@@ -370,23 +370,27 @@ export interface ResolvedWorkflowSelection {
 	recommendedSpec: WorkflowSpecV2 | null;
 	effectiveSpec: WorkflowSpecV2 | null;
 	unresolvedPreferredId: string | null;
+	unresolvedProjectDefaultId: string | null;
 	groupedWithoutRecommended: WorkflowGroupSection[];
 	usingStoredPreferredWithoutOverride: boolean;
 }
 
 /**
- * Pure, reactive workflow selection resolver (Pass 1 P1 #3 & #4):
+ * Pure, reactive workflow selection resolver (Pass 1 P1 #3 & #4; Phase D P1):
  * - Derives effective selection from nullable explicit user override + live catalog recommendation.
- * - Preserves an unavailable stored `preferred_workflow_id` (`unresolvedPreferredId`) instead of
- *   silently substituting another workflow when starting a queued requirement.
+ * - Preserves an unavailable stored `preferred_workflow_id` (`unresolvedPreferredId`) OR an
+ *   unavailable non-legacy `project.workflow_id` (`unresolvedProjectDefaultId`) instead of
+ *   silently substituting another workflow when starting a requirement.
  * - Removes `recommendedId` from `Core`/`Methodology`/`Custom` optgroups so `<select>` never
  *   renders duplicate `<option value>` elements.
  */
 export function resolveWorkflowSelection(input: WorkflowSelectionInput): ResolvedWorkflowSelection {
 	const byId = new Map(input.availableWorkflows.map((w) => [w.id, w]));
 	const storedPref = input.storedPreferredId?.trim() || null;
+	const projectDefault = input.projectDefaultId?.trim() || null;
 
 	let unresolvedPreferredId: string | null = null;
+	let unresolvedProjectDefaultId: string | null = null;
 	let recommendedId: string | null = null;
 
 	if (storedPref) {
@@ -403,12 +407,22 @@ export function resolveWorkflowSelection(input: WorkflowSelectionInput): Resolve
 			// Still loading catalog — keep stored preference pending without flashing a substitute
 			recommendedId = null;
 		}
-	} else if (input.availableWorkflows.length > 0) {
-		recommendedId = recommendWorkflowIdForWorkKind(
-			input.workKind,
-			input.availableWorkflows,
-			input.projectDefaultId
-		);
+	} else {
+		if (
+			projectDefault &&
+			projectDefault !== 'default-sdlc-v1' &&
+			input.catalogReady &&
+			!byId.has(projectDefault)
+		) {
+			unresolvedProjectDefaultId = projectDefault;
+		}
+		if (input.availableWorkflows.length > 0) {
+			recommendedId = recommendWorkflowIdForWorkKind(
+				input.workKind,
+				input.availableWorkflows,
+				input.projectDefaultId
+			);
+		}
 	}
 
 	const recommendedSpec = recommendedId ? (byId.get(recommendedId) ?? null) : null;
@@ -421,8 +435,8 @@ export function resolveWorkflowSelection(input: WorkflowSelectionInput): Resolve
 			input.explicitOverrideId === 'default-sdlc-v1' && !input.allowLegacyV1
 				? ''
 				: input.explicitOverrideId;
-	} else if (unresolvedPreferredId) {
-		// Require explicit user replacement when stored preference vanished from catalog
+	} else if (unresolvedPreferredId || unresolvedProjectDefaultId) {
+		// Require explicit user replacement when stored preference or non-legacy project default vanished
 		effectiveId = '';
 	} else if (storedPref && byId.has(storedPref)) {
 		effectiveId = storedPref;
@@ -451,6 +465,7 @@ export function resolveWorkflowSelection(input: WorkflowSelectionInput): Resolve
 		recommendedSpec,
 		effectiveSpec,
 		unresolvedPreferredId,
+		unresolvedProjectDefaultId,
 		groupedWithoutRecommended,
 		usingStoredPreferredWithoutOverride
 	};

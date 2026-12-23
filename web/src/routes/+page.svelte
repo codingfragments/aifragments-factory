@@ -171,6 +171,10 @@
 			startQueuedError = `Preferred workflow "${queuedSelection.unresolvedPreferredId}" is not in the catalog. Select an explicit replacement workflow before starting.`;
 			return;
 		}
+		if (queuedSelection.unresolvedProjectDefaultId && !queuedWorkflowOverrideId) {
+			startQueuedError = `Project default workflow "${queuedSelection.unresolvedProjectDefaultId}" is not in the catalog. Select an explicit replacement workflow before starting.`;
+			return;
+		}
 		if (queuedRepoIds.length === 0) {
 			startQueuedError = 'Select at least one target repository before starting.';
 			return;
@@ -319,6 +323,10 @@
 	async function handleStartRequirement(e: SubmitEvent) {
 		e.preventDefault();
 		if (!selectedProjectId || selectedRepoIds.length === 0) return;
+		if (newSelection.unresolvedProjectDefaultId && !newWorkflowOverrideId) {
+			newReqError = `Project default workflow "${newSelection.unresolvedProjectDefaultId}" is not in the catalog. Select an explicit replacement workflow before starting.`;
+			return;
+		}
 		if (!selectedWorkflowReady) {
 			newReqError =
 				missionStore.workflowsError ??
@@ -727,6 +735,12 @@
 				</div>
 
 				<div class="space-y-2">
+					{#if newSelection.unresolvedProjectDefaultId && !newWorkflowOverrideId}
+						<div class="rounded-md border border-ctp-yellow/55 bg-ctp-yellow/15 px-3 py-2 text-xs text-ctp-status-yellow">
+							Project default workflow <code class="font-mono font-semibold">{newSelection.unresolvedProjectDefaultId}</code>
+							is no longer available in the loaded catalog. Choose an explicit replacement workflow below before starting.
+						</div>
+					{/if}
 					<label class="space-y-1 block">
 						<span class="text-ctp-subtext0">Workflow</span>
 						<select
@@ -739,9 +753,13 @@
 						>
 							{#if !selectedWorkflowId}
 								<option value="">
-									{missionStore.workflowsError
-										? '— Workflow catalog unavailable (retry below) —'
-										: '— Loading workflows… —'}
+									{#if newSelection.unresolvedProjectDefaultId && !newWorkflowOverrideId}
+										— Select replacement for unavailable project default "{newSelection.unresolvedProjectDefaultId}" —
+									{:else if missionStore.workflowsError}
+										— Workflow catalog unavailable (retry below) —
+									{:else}
+										— Loading workflows… —
+									{/if}
 								</option>
 							{/if}
 							{#if newSelection.recommendedSpec}
@@ -1053,7 +1071,8 @@
 		catalogReady &&
 		queuedRepoIds.length > 0 &&
 		Boolean(queuedWorkflowSpec) &&
-		!(queuedSelection.unresolvedPreferredId && !queuedWorkflowOverrideId)}
+		!(queuedSelection.unresolvedPreferredId && !queuedWorkflowOverrideId) &&
+		!(queuedSelection.unresolvedProjectDefaultId && !queuedWorkflowOverrideId)}
 	<div class="fixed inset-0 z-50 flex items-center justify-center bg-ctp-crust/80 backdrop-blur-xs p-4">
 		<div class="w-full max-w-2xl max-h-[92vh] overflow-y-auto rounded-xl border border-ctp-surface1 bg-ctp-mantle shadow-2xl">
 			<div class="px-5 py-4 border-b border-ctp-surface0 flex items-center justify-between">
@@ -1106,6 +1125,11 @@
 						Stored preferred workflow <code class="font-mono font-semibold">{queuedSelection.unresolvedPreferredId}</code>
 						is no longer available in the loaded catalog. Choose an explicit replacement workflow below before starting.
 					</div>
+				{:else if queuedSelection.unresolvedProjectDefaultId && !queuedWorkflowOverrideId}
+					<div class="rounded-md border border-ctp-yellow/55 bg-ctp-yellow/15 px-3 py-2 text-xs text-ctp-status-yellow">
+						Project default workflow <code class="font-mono font-semibold">{queuedSelection.unresolvedProjectDefaultId}</code>
+						is no longer available in the loaded catalog. Choose an explicit replacement workflow below before starting.
+					</div>
 				{/if}
 
 				{#if startQueuedReq.description}
@@ -1128,6 +1152,10 @@
 							{#if queuedSelection.unresolvedPreferredId && !queuedWorkflowOverrideId}
 								<option value="">
 									— Select replacement for unavailable "{queuedSelection.unresolvedPreferredId}" —
+								</option>
+							{:else if queuedSelection.unresolvedProjectDefaultId && !queuedWorkflowOverrideId}
+								<option value="">
+									— Select replacement for unavailable project default "{queuedSelection.unresolvedProjectDefaultId}" —
 								</option>
 							{/if}
 							{#if queuedSelection.recommendedSpec}
