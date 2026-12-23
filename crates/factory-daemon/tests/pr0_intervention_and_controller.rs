@@ -1795,8 +1795,13 @@ async fn artifact_schema_prompt_roundtrip_and_typed_auto_controller_vs_tamper_gu
             run.intervention_reason
                 .as_deref()
                 .unwrap_or("")
-                .contains("SHA-256 digest mismatch"),
-            "tampered pr-result.json reason must mention SHA-256 mismatch: {:?}",
+                .contains("does not match recorded")
+                || run
+                    .intervention_reason
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("SHA-256 digest mismatch"),
+            "tampered pr-result.json reason must mention digest mismatch: {:?}",
             run.intervention_reason
         );
         let atts = store
@@ -2006,6 +2011,154 @@ async fn artifact_schema_prompt_roundtrip_and_typed_auto_controller_vs_tamper_gu
             atts.iter()
                 .any(|a| a.stage_id == CONTROLLER_RECOVER_STAGE_ID),
             "valid-digest malformed V2 memory-proposals.json MUST auto-spawn factory-controller"
+        );
+    }
+    // P1 r2: A no-op controller `reingest` (without repairing malformed V2 `memory-proposals.json`)
+    // MUST remain strictly blocked and NEVER advance the parent V2 stage!
+    {
+        let ctrl_mem_id = {
+            let store = state.store.lock().unwrap();
+            store
+                .list_stage_attempts(Some(&s_mem_bad.run_id))
+                .unwrap()
+                .into_iter()
+                .find(|a| a.stage_id == CONTROLLER_RECOVER_STAGE_ID)
+                .unwrap()
+                .id
+        };
+        let ctrl_dir = work_root.join("stages").join(&ctrl_mem_id);
+        let ctrl_ev = format!(
+            "{}\n",
+            serde_json::to_string(&HarnessEvent::StageCompleted {
+                verdict: StageVerdict::Pass,
+                transition: Some("reingest".into()),
+                summary: "noop reingest without repair".into(),
+                ts_ms: now_ms + 50,
+            })
+            .unwrap()
+        );
+        std::fs::write(ctrl_dir.join("events.jsonl"), ctrl_ev).unwrap();
+        let _ = watcher::reconcile_stage_dir(&state, &ctrl_mem_id, false).await;
+        let store = state.store.lock().unwrap();
+        let run = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == s_mem_bad.run_id)
+            .unwrap();
+        assert_eq!(
+            run.status,
+            RunStatus::NeedsIntervention,
+            "no-op controller reingest without repairing malformed V2 memory-proposals.json MUST stay blocked in NeedsIntervention"
+        );
+        assert!(
+            run.intervention_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("memory-proposals.json"),
+            "no-op controller reingest must persist memory-proposals.json error: {:?}",
+            run.intervention_reason
+        );
+        let atts_after = store.list_stage_attempts(Some(&s_mem_bad.run_id)).unwrap();
+        assert!(
+            !atts_after.iter().any(|a| a.stage_id == "push_pr"),
+            "parent V2 stage MUST NOT advance to push_pr while memory-proposals.json remains malformed"
+        );
+    }
+
+    // 2g-bis. P0 r2: Mixed-error publication stage (`push_pr` with valid-digest malformed
+    //         `arch-check.json` + tampered-digest `pr-result.json`) MUST fail on integrity and
+    //         NEVER auto-spawn `factory-controller`!
+    let s_mixed_pr: StartRequirementResponse = json_body(
+        app.clone()
+            .oneshot(
+                Request::post("/api/requirements/start")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&StartRequirementRequest {
+                            project_id: proj.project.id.clone(),
+                            title: "Mixed push_pr tamper guard".into(),
+                            description:
+                                "Verify tampered pr-result.json overrides malformed arch-check.json"
+                                    .into(),
+                            target_repo_ids: vec![proj.repositories[0].id.clone()],
+                            work_kind: Some(RequirementWorkKind::Story),
+                            workflow_yaml: Some(PUSH_PR_FIRST_V2_YAML.to_string()),
+                            workflow_id: None,
+                            harness_id: None,
+                            node_id: None,
+                            node_group_id: None,
+                            parent_run_id: None,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let stage_dir_i = work_root.join("stages").join(&s_mixed_pr.attempt_id);
+    std::fs::create_dir_all(stage_dir_i.join("artifacts")).unwrap();
+    std::fs::write(
+        stage_dir_i.join("artifacts/arch-check.json"),
+        bad_arch_bytes,
+    )
+    .unwrap();
+    std::fs::write(stage_dir_i.join("artifacts/pr-result.json"), bad_pr_bytes).unwrap();
+    let evs_i = format!(
+        "{}\n{}\n{}\n",
+        serde_json::to_string(&HarnessEvent::ArtifactEmitted {
+            name: "arch-check.json".into(),
+            rel_path: "artifacts/arch-check.json".into(),
+            sha256: bad_sha.clone(),
+            ts_ms: now_ms,
+        })
+        .unwrap(),
+        serde_json::to_string(&HarnessEvent::ArtifactEmitted {
+            name: "pr-result.json".into(),
+            rel_path: "artifacts/pr-result.json".into(),
+            sha256: "d".repeat(64),
+            ts_ms: now_ms,
+        })
+        .unwrap(),
+        serde_json::to_string(&HarnessEvent::StageCompleted {
+            verdict: StageVerdict::Pass,
+            transition: Some("pass".into()),
+            summary: "done".into(),
+            ts_ms: now_ms + 1,
+        })
+        .unwrap()
+    );
+    std::fs::write(stage_dir_i.join("events.jsonl"), evs_i).unwrap();
+    let _ = watcher::reconcile_stage_dir(&state, &s_mixed_pr.attempt_id, false).await;
+    {
+        let store = state.store.lock().unwrap();
+        let run = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == s_mixed_pr.run_id)
+            .unwrap();
+        assert_eq!(run.status, RunStatus::NeedsIntervention);
+        let reason_low = run
+            .intervention_reason
+            .as_deref()
+            .unwrap_or("")
+            .to_lowercase();
+        assert!(
+            reason_low.contains("sha")
+                || reason_low.contains("digest")
+                || reason_low.contains("mismatch"),
+            "mixed push_pr failure must record integrity intervention reason: {:?}",
+            run.intervention_reason
+        );
+        let atts = store.list_stage_attempts(Some(&s_mixed_pr.run_id)).unwrap();
+        assert!(
+            !atts
+                .iter()
+                .any(|a| a.stage_id == CONTROLLER_RECOVER_STAGE_ID),
+            "tampered pr-result.json sibling MUST block auto-controller even when arch-check.json is malformed"
         );
     }
 

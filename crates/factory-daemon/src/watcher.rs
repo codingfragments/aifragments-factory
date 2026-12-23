@@ -700,9 +700,21 @@ pub(crate) async fn read_verified_completion_artifacts(
         }
     }
 
-    // P0 #2 & P0 #3: Complete bounded + SHA-256 integrity verification across ALL completion files
-    // FIRST so any sibling tampering/containment/size error ALWAYS takes precedence over a schema
-    // error, and preserve `verified_digest` provenance so unregistered files NEVER auto-spawn!
+    // P0 #2 & P0 #3: Complete bounded + SHA-256 integrity verification across ALL registered
+    // completion artifacts (`arch-check.json`, `docs-diff.md`, `memory-proposals.json`, AND
+    // preflight of registered `pr-result.json` / `plan.yaml`) FIRST so ANY sibling tampering,
+    // containment, or size error ALWAYS takes precedence over a recoverable schema error!
+    for preflight_rel in ["artifacts/pr-result.json", "artifacts/plan.yaml"] {
+        if let Some(rec) = attempt_artifacts
+            .iter()
+            .find(|a| a.rel_path == preflight_rel)
+        {
+            state
+                .read_verified_artifact(rec, MAX_CHECK_ARTIFACT_BYTES, true)
+                .await
+                .map_err(|e| CompletionArtifactError::IntegrityOrIo(e.to_string()))?;
+        }
+    }
     let arch_raw = read_completion_file(
         state,
         &attempt_artifacts,

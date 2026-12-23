@@ -9742,9 +9742,15 @@ impl FactoryEngine {
         )
         .await?
         {
-            Some(bytes) => Some(String::from_utf8(bytes).map_err(|e| {
-                EngineError::InvalidState(format!("non-UTF-8 memory-proposals.json: {e}"))
-            })?),
+            Some(bytes) => {
+                let text = String::from_utf8(bytes).map_err(|e| {
+                    EngineError::InvalidState(format!("non-UTF-8 memory-proposals.json: {e}"))
+                })?;
+                // P1: Validate `memory-proposals.json` schema in post-repair controller reingest
+                // too so a no-op controller `reingest` can never bypass V2 memory schema validation!
+                parse_memory_proposals(&text, "validate", attempt_id, 0)?;
+                Some(text)
+            }
             None => None,
         };
         Ok((llm_arch, docs_diff, mem_props))
