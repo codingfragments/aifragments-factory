@@ -1,14 +1,9 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
+	import { page } from '$app/state';
 	import { factoryApi } from '$lib/api';
-	import {
-		buildProjectSwimlanes,
-		formatRunStatus,
-		formatStageKind,
-		KANBAN_COLUMNS,
-		stageKindBadgeClasses,
-		statusBadgeClasses
-	} from '$lib/board';
+	import { buildProjectSwimlanes, KANBAN_COLUMNS } from '$lib/board';
+	import TaskSideDrawer from '$lib/components/TaskSideDrawer.svelte';
 	import WorkflowStepsDag from '$lib/components/WorkflowStepsDag.svelte';
 	import { isWorkflowExecutableHarness, resolveQueuedStartHarnessId } from '$lib/harnesses';
 	import type { Requirement, RequirementWorkKind } from '$lib/generated';
@@ -18,6 +13,7 @@
 		summarizeWorkflowStages
 	} from '$lib/hub';
 	import { missionStore } from '$lib/store.svelte';
+	import { buildTaskDisplaySummary } from '$lib/task-display';
 	import {
 		getWorkKindMeta,
 		REQUIREMENT_WORK_KINDS,
@@ -25,6 +21,41 @@
 	} from '$lib/workflow-dag';
 
 	const swimlanes = $derived(buildProjectSwimlanes(boardSnapshot()));
+
+	// PR 1 (#29 / fb-2b6ad630): Derive active drawer Run strictly from current `?run=` URL param
+	// and live snapshot so navigating to an unknown `?run=` clears stale selection cleanly!
+	const requestedDrawerRunId = $derived(page.url.searchParams.get('run')?.trim() || null);
+	const activeDrawerRunId = $derived(
+		requestedDrawerRunId && missionStore.snapshot.runs.some((r) => r.id === requestedDrawerRunId)
+			? requestedDrawerRunId
+			: null
+	);
+
+	function openTaskDrawer(runId: string) {
+		const url = new URL(page.url);
+		url.searchParams.set('run', runId);
+		void goto(url.pathname + url.search, {
+			replaceState: true,
+			noScroll: true,
+			keepFocus: true
+		});
+	}
+
+	function closeTaskDrawer() {
+		const url = new URL(page.url);
+		url.searchParams.delete('run');
+		void goto(url.pathname + url.search, {
+			replaceState: true,
+			noScroll: true,
+			keepFocus: true
+		});
+	}
+
+	function attentionBadgeClasses(tone: 'red' | 'yellow' | 'mauve'): string {
+		if (tone === 'red') return 'border-ctp-red/50 bg-ctp-red/18 text-ctp-status-red';
+		if (tone === 'mauve') return 'border-ctp-mauve/50 bg-ctp-mauve/18 text-ctp-mauve';
+		return 'border-ctp-yellow/55 bg-ctp-yellow/18 text-ctp-status-yellow';
+	}
 
 	// Feedback fb-6fa47fc4: archived tasks leave the board by default (and can be shown on demand).
 	let showArchived = $state(false);
@@ -563,106 +594,113 @@
 
 						{#each cards as card (card.run.id)}
 							{@const cKind = card.requirement ? getWorkKindMeta(card.requirement.work_kind) : null}
+							{@const runAttempts = missionStore.snapshot.stage_attempts
+								.filter((a) => a.run_id === card.run.id)
+								.sort((a, b) => a.started_at_ms - b.started_at_ms)}
+							{@const summary = buildTaskDisplaySummary({
+								run: card.run,
+								requirement: card.requirement,
+								activePlan: card.activePlan,
+								changes: card.changes,
+								attempts: runAttempts,
+								pendingGates: card.pendingGates,
+								personas: missionStore.snapshot.personas,
+								hasConflict: card.hasConflict
+							})}
+							{@const isSelected = activeDrawerRunId === card.run.id}
 							<div
-								class="rounded-lg border p-2.5 space-y-2 transition {card.needsAttention
-									? 'border-ctp-yellow/60 bg-ctp-base shadow-sm'
-									: 'border-ctp-surface0 bg-ctp-base/70 hover:border-ctp-surface1'}"
+								class="rounded-lg border p-2.5 space-y-2 transition {isSelected
+									? 'border-ctp-lavender bg-ctp-base ring-1 ring-ctp-lavender/40 shadow-sm'
+									: card.needsAttention
+										? 'border-ctp-yellow/60 bg-ctp-base shadow-sm'
+										: 'border-ctp-surface0 bg-ctp-base/75 hover:border-ctp-surface1'}"
 							>
-								<div class="flex items-start justify-between gap-1.5">
-									<a
-										href="/runs/{card.run.id}"
-										class="text-xs font-medium text-ctp-text hover:text-ctp-lavender leading-snug line-clamp-2"
-									>
-										{card.requirement?.title ?? card.run.id}
-									</a>
-									{#if cKind}
-										<span
-											class="shrink-0 rounded border px-1.5 py-0.2 font-mono text-[9px] uppercase {cKind.badgeClass}"
-										>
-											{cKind.label}
+								<button
+									type="button"
+									onclick={() => openTaskDrawer(card.run.id)}
+									class="w-full text-left space-y-2 cursor-pointer"
+								>
+									<div class="flex items-start justify-between gap-1.5">
+										<span class="text-xs font-semibold text-ctp-text leading-snug line-clamp-2">
+											{card.requirement?.title ?? card.run.id}
 										</span>
+										{#if cKind}
+											<span
+												class="shrink-0 rounded border px-1.5 py-0.2 font-mono text-[9px] uppercase {cKind.badgeClass}"
+											>
+												{cKind.label}
+											</span>
+										{/if}
+									</div>
+
+									<!-- Human-first plain-English status line -->
+									<p class="text-[11px] text-ctp-subtext1 leading-snug line-clamp-2">
+										{summary.headline}
+									</p>
+
+									<!-- Compact progress bar + friendly stage label -->
+									<div class="space-y-1">
+										<div class="flex items-center justify-between gap-1 text-[10px]">
+											<span class="text-ctp-subtext0 truncate">{summary.stageDisplay}</span>
+											<span class="shrink-0 text-[9.5px] text-ctp-overlay1">
+												{summary.progress.percent}%
+											</span>
+										</div>
+										<div class="h-1 w-full overflow-hidden rounded-full bg-ctp-surface0">
+											<div
+												class="h-full rounded-full transition-all {card.run.status ===
+													'needs_intervention' || card.run.status === 'failed'
+													? 'bg-ctp-red'
+													: card.run.status === 'completed'
+														? 'bg-ctp-green'
+														: 'bg-ctp-lavender'}"
+												style="width: {summary.progress.percent}%"
+											></div>
+										</div>
+									</div>
+
+									{#if summary.attentionBadge}
+										<div>
+											<span
+												class="inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-semibold {attentionBadgeClasses(
+													summary.attentionBadge.tone
+												)}"
+											>
+												{summary.attentionBadge.label}
+											</span>
+										</div>
 									{/if}
-								</div>
-
-								<!-- RFC-004 §3.2: Private per-card stage label + semantic column badge + semantic kind -->
-								<div class="flex flex-wrap items-center gap-1 text-[10px]">
-									<span class="font-mono text-ctp-subtext1 font-medium truncate max-w-[130px]">
-										{card.stageLabel}
-									</span>
-									<span
-										class="rounded border border-ctp-surface1 bg-ctp-mantle px-1 py-0.2 font-mono text-[9px] uppercase text-ctp-overlay1"
-									>
-										{card.columnId}
-									</span>
-									{#if card.stageKind && card.stageKind !== 'harness'}
-										<span
-											class="rounded border px-1 py-0.2 font-medium {stageKindBadgeClasses(
-												card.stageKind
-											)}"
-										>
-											{formatStageKind(card.stageKind)}
-										</span>
-									{/if}
-								</div>
-
-								<div class="flex flex-wrap items-center gap-1.5">
-									<span
-										class="inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-medium {statusBadgeClasses(
-											card.run.status
-										)}"
-									>
-										{formatRunStatus(card.run.status)}
-									</span>
-
-									{#if card.activePlan && card.changes.length > 0}
-										<span
-											class="rounded bg-ctp-teal/15 border border-ctp-teal/40 px-1.5 py-0.5 text-[10px] font-mono text-ctp-teal"
-										>
-											Plan v{card.activePlan.version} · {card.mergedChangeCount}/{card.changes.length}
-										</span>
-									{:else if card.run.workspace.repos.length > 1}
-										<span
-											class="rounded bg-ctp-surface0 px-1.5 py-0.5 text-[10px] font-mono text-ctp-subtext1"
-										>
-											{card.run.workspace.repos.length} repos
-										</span>
-									{/if}
-
-									{#if card.hasConflict}
-										<span
-											class="rounded bg-ctp-red/18 border border-ctp-red/50 px-1.5 py-0.5 text-[10px] font-semibold text-ctp-status-red"
-										>
-											CONFLICT
-										</span>
-									{/if}
-
-									{#each card.pendingGates as gate (gate.id)}
-										<a
-											href="/runs/{card.run.id}"
-											class="rounded bg-ctp-yellow/18 border border-ctp-yellow/50 px-1.5 py-0.5 text-[10px] uppercase font-semibold text-ctp-status-yellow hover:bg-ctp-yellow/28"
-										>
-											{gate.gate_type === 'human_stage_decision' ? 'signoff' : gate.gate_type}
-										</a>
-									{/each}
-								</div>
+								</button>
 
 								<div class="flex items-center justify-between gap-1 pt-1 border-t border-ctp-surface0">
-									<a
-										href="/runs/{card.run.id}"
-										class="text-[11px] text-ctp-blue hover:underline font-medium"
+									<button
+										type="button"
+										onclick={() => openTaskDrawer(card.run.id)}
+										class="text-[11px] text-ctp-lavender hover:underline font-medium cursor-pointer"
 									>
-										Inspect →
-									</a>
-									{#if card.latestAttempt?.mux_handle}
-										<button
-											type="button"
-											onclick={() => void missionStore.focusRex(card.latestAttempt!.id)}
-											class="rounded border border-ctp-surface1 bg-ctp-mantle hover:bg-ctp-surface0 px-1.5 py-0.5 text-[10px] font-mono text-ctp-subtext1 hover:text-ctp-text cursor-pointer"
-											title="Switch connected Rex client directly to this agent pane"
+										Details →
+									</button>
+									<div class="flex items-center gap-1.5">
+										<a
+											href="/runs/{card.run.id}"
+											target="_blank"
+											rel="noopener noreferrer"
+											class="text-[10px] text-ctp-subtext0 hover:text-ctp-text hover:underline"
+											title="Open full task view in a new browser tab"
 										>
-											Switch Rex ↗
-										</button>
-									{/if}
+											Full ↗
+										</a>
+										{#if card.latestAttempt?.mux_handle}
+											<button
+												type="button"
+												onclick={() => void missionStore.focusRex(card.latestAttempt!.id)}
+												class="rounded border border-ctp-surface1 bg-ctp-mantle hover:bg-ctp-surface0 px-1.5 py-0.5 text-[10px] font-mono text-ctp-subtext1 hover:text-ctp-text cursor-pointer"
+												title="Switch connected Rex client directly to this agent pane"
+											>
+												Rex ↗
+											</button>
+										{/if}
+									</div>
 								</div>
 							</div>
 						{/each}
@@ -672,6 +710,8 @@
 		</section>
 	{/each}
 </div>
+
+<TaskSideDrawer runId={activeDrawerRunId} onClose={closeTaskDrawer} />
 
 {#if newReqOpen}
 	<div class="fixed inset-0 z-50 flex items-center justify-center bg-ctp-crust/80 backdrop-blur-xs p-4">

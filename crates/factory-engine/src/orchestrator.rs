@@ -8225,12 +8225,282 @@ impl FactoryEngine {
             .count()
     }
 
-    /// Fail-closed pre-teardown guard for a stuck attempt (PR 0 P0 #4):
-    /// 1. Verifies zero Human Takeover across Run, all attempts, all Changes, and `bridge-cursor.json`.
-    /// 2. If `mux_handle` is present, terminates the pane AND verifies exit (`kill_block` succeeded
-    ///    OR `mux.block_status` confirms `Exited`/`Missing`) BEFORE marking `process_exited_at_ms`.
-    /// 3. If `mux_handle` is `None` (ambiguous pre-handle spawn quarantine), NEVER releases its
-    ///    reservation unconditionally!
+    /// Strict fail-closed `bridge-cursor.json` check mirroring `factory-bridge.ts` field-for-field
+    /// (`takeoverActive`, `MAX_SAFE_JS_INT`, nested `pendingCompletion`, ECMAScript BOM whitespace).
+    async fn assert_bridge_cursor_not_takeover(&self, attempt_id: &str) -> EngineResult<()> {
+        let stage_dir = self.work_root.join("stages").join(attempt_id);
+        let cursor_path = stage_dir.join("bridge-cursor.json");
+        let cursor_exists = self
+            .transport
+            .path_exists(&cursor_path)
+            .await
+            .map_err(|e| {
+                EngineError::InvalidState(format!(
+                    "refusing teardown of `{attempt_id}`: failed probing bridge-cursor.json ({e})"
+                ))
+            })?;
+        if !cursor_exists {
+            return Ok(());
+        }
+        let cursor_bytes = self
+            .transport
+            .read_bounded_contained_file(&stage_dir, "bridge-cursor.json", 64 * 1024)
+            .await
+            .map_err(|e| {
+                EngineError::InvalidState(format!(
+                    "refusing teardown of `{attempt_id}`: unreadable bridge-cursor.json ({e})"
+                ))
+            })?
+            .ok_or_else(|| {
+                EngineError::InvalidState(format!(
+                    "refusing teardown of `{attempt_id}`: bridge-cursor.json is not a regular contained file"
+                ))
+            })?;
+        if cursor_bytes.1 {
+            return Err(EngineError::InvalidState(format!(
+                "refusing teardown of `{attempt_id}`: bridge-cursor.json exceeded size limit"
+            )));
+        }
+        let val: serde_json::Value = serde_json::from_slice(&cursor_bytes.0).map_err(|e| {
+            EngineError::InvalidState(format!(
+                "refusing teardown of `{attempt_id}`: corrupt bridge-cursor.json ({e})"
+            ))
+        })?;
+        let obj = val.as_object().ok_or_else(|| {
+            EngineError::InvalidState(format!(
+                "refusing teardown of `{attempt_id}`: bridge-cursor.json must be a JSON object"
+            ))
+        })?;
+        const MAX_SAFE_JS_INT: u64 = 9_007_199_254_740_991;
+        let is_non_neg_int = |k: &str| {
+            obj.get(k)
+                .and_then(|v| v.as_u64())
+                .is_some_and(|n| n <= MAX_SAFE_JS_INT)
+        };
+        let is_bool = |k: &str| obj.get(k).and_then(|v| v.as_bool()).is_some();
+        let is_non_neg_num = |k: &str| {
+            obj.get(k)
+                .and_then(|v| v.as_f64())
+                .is_some_and(|n| n.is_finite() && n >= 0.0)
+        };
+        let completed_verdict_ok = matches!(
+            obj.get("completedVerdict"),
+            Some(serde_json::Value::Null) | Some(serde_json::Value::String(_))
+        );
+        let pending_completion_ok = match obj.get("pendingCompletion") {
+            Some(serde_json::Value::Null) => true,
+            Some(serde_json::Value::Object(p)) => {
+                let transition_ok = match p.get("transition") {
+                    None => true,
+                    Some(serde_json::Value::String(s)) => !s
+                        .trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}')
+                        .is_empty(),
+                    _ => false,
+                };
+                p.get("verdict").and_then(|v| v.as_str()).is_some()
+                    && transition_ok
+                    && p.get("summary").and_then(|v| v.as_str()).is_some()
+                    && p.get("ts_ms")
+                        .and_then(|v| v.as_f64())
+                        .is_some_and(|n| n.is_finite())
+            }
+            _ => false,
+        };
+        let aborted_ok = match obj.get("aborted") {
+            None => true,
+            Some(v) => v.is_boolean(),
+        };
+        if !is_non_neg_int("inboxOffset")
+            || !is_non_neg_int("lastProcessedSeq")
+            || !is_bool("initialPromptSent")
+            || !is_bool("takeoverActive")
+            || !is_bool("stageCompleted")
+            || !completed_verdict_ok
+            || !pending_completion_ok
+            || !is_non_neg_num("cumulativeCostUsd")
+            || !is_bool("budgetExhausted")
+            || !aborted_ok
+            || !is_non_neg_int("modelIndex")
+            || !is_bool("failoverExhausted")
+        {
+            return Err(EngineError::InvalidState(format!(
+                "refusing teardown of `{attempt_id}`: bridge-cursor.json failed strict schema validation"
+            )));
+        }
+        if obj["takeoverActive"].as_bool() == Some(true) {
+            return Err(EngineError::InvalidState(format!(
+                "refusing teardown of `{attempt_id}`: Human Takeover is active (`takeoverActive: true`) in bridge-cursor.json"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Shared fail-closed eligibility guard for completed-stage Rex cleanup (PR 1 P0 #1):
+    /// checks SQLite terminal/consumed/unexited state, Run/Attempt/Change Human Takeover state,
+    /// optional expected handle identity, AND strict `bridge-cursor.json` takeover state!
+    async fn check_completed_pane_cleanup_eligible(
+        &self,
+        store: &Mutex<FactoryStore>,
+        attempt_id: &str,
+        expected_handle: Option<&MuxHandle>,
+    ) -> EngineResult<Option<(StageAttempt, MuxHandle)>> {
+        let maybe_target: Option<(StageAttempt, MuxHandle)> = with_store(store, |s| {
+            let Some(att) = s
+                .list_stage_attempts(None)?
+                .into_iter()
+                .find(|a| a.id == attempt_id)
+            else {
+                return Ok(None);
+            };
+            if !matches!(
+                att.status,
+                StageAttemptStatus::Succeeded
+                    | StageAttemptStatus::Failed
+                    | StageAttemptStatus::Aborted
+            ) {
+                return Ok(None);
+            }
+            if !s.is_attempt_consumed(&att.id)? || s.is_attempt_process_exited(&att.id)? {
+                return Ok(None);
+            }
+            let Some(handle) = att.mux_handle.clone() else {
+                return Ok(None);
+            };
+            if let Some(exp_h) = expected_handle
+                && &handle != exp_h
+            {
+                return Ok(None);
+            }
+            let run_paused = s
+                .list_runs()?
+                .into_iter()
+                .find(|r| r.id == att.run_id)
+                .is_some_and(|r| r.status == RunStatus::PausedForTakeover);
+            let any_att_paused = s
+                .list_stage_attempts(Some(&att.run_id))?
+                .iter()
+                .any(|a| a.status == StageAttemptStatus::PausedForTakeover);
+            let any_ch_paused = s
+                .list_changes(Some(&att.run_id), None)?
+                .iter()
+                .any(|c| c.status == ChangeStatus::PausedForTakeover);
+            if run_paused || any_att_paused || any_ch_paused {
+                return Ok(None);
+            }
+            Ok(Some((att, handle)))
+        })?;
+
+        let Some((att, handle)) = maybe_target else {
+            return Ok(None);
+        };
+        if self
+            .assert_bridge_cursor_not_takeover(&att.id)
+            .await
+            .is_err()
+        {
+            return Ok(None);
+        }
+        Ok(Some((att, handle)))
+    }
+
+    /// Archive final colored ANSI scrollback to `<stage_dir>/terminal.ansi` over `NodeTransport`
+    /// and cleanly close the Rex mux block for a terminal, already-consumed stage attempt
+    /// (PR 1 / feedback `fb-eb83bad6`).
+    ///
+    /// Invariants:
+    /// - Revalidates BOTH SQLite takeover (Run/all attempts/all Changes) AND `bridge-cursor.json`
+    ///   immediately BEFORE capture AND immediately BEFORE `kill_block` (P0 #1).
+    /// - Propagates capture/write archival errors instead of destroying scrollback silently; only
+    ///   skips archival when the Rex block is already confirmed `Missing` (P1 #2).
+    /// - Only marks cleanup done when `kill_block` succeeds OR `block_status` confirms `Missing`
+    ///   (never retiring retained `--keep-open` `Exited` panes on failed `kill_block` — P1 #3).
+    pub async fn cleanup_completed_stage_pane(
+        &self,
+        store: &Mutex<FactoryStore>,
+        attempt_id: &str,
+    ) -> EngineResult<bool> {
+        const MAX_TERMINAL_ARCHIVE_BYTES: usize = 512 * 1024;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+
+        let Some((att, handle)) = self
+            .check_completed_pane_cleanup_eligible(store, attempt_id, None)
+            .await?
+        else {
+            return Ok(false);
+        };
+
+        let stage_dir = self.work_root.join("stages").join(&att.id);
+        let archive_path = stage_dir.join("terminal.ansi");
+        match self.mux.capture(&handle, CaptureFormat::Vt, false).await {
+            Ok(ansi) => {
+                if !ansi.is_empty() {
+                    let slice = if ansi.len() > MAX_TERMINAL_ARCHIVE_BYTES {
+                        let mut start = ansi.len() - MAX_TERMINAL_ARCHIVE_BYTES;
+                        while start < ansi.len() && !ansi.is_char_boundary(start) {
+                            start += 1;
+                        }
+                        &ansi[start..]
+                    } else {
+                        ansi.as_str()
+                    };
+                    self.transport.ensure_dir(&stage_dir).await?;
+                    self.transport
+                        .write_file_atomic(&archive_path, slice.as_bytes())
+                        .await?;
+                }
+            }
+            Err(capture_err) => match self.mux.block_status(&handle).await {
+                Ok(factory_mux::BlockStatus::Missing) => {
+                    // Revalidate full handle identity & takeover before marking exited on Missing!
+                    if self
+                        .check_completed_pane_cleanup_eligible(store, &att.id, Some(&handle))
+                        .await?
+                        .is_none()
+                    {
+                        return Ok(false);
+                    }
+                    with_store(store, |s| {
+                        s.mark_attempt_process_exited_only(&att.id, now_ms)?;
+                        Ok(())
+                    })?;
+                    return Ok(true);
+                }
+                _ => return Err(EngineError::Mux(capture_err)),
+            },
+        }
+
+        // P0 #1: Revalidate SQLite takeover (Run/all attempts/all Changes) + complete MuxHandle
+        // identity (`PartialEq`) + `bridge-cursor.json` IMMEDIATELY BEFORE `kill_block`!
+        if self
+            .check_completed_pane_cleanup_eligible(store, &att.id, Some(&handle))
+            .await?
+            .is_none()
+        {
+            return Ok(false);
+        }
+
+        // P1 #3: Only accept `kill_block` success OR confirmed `BlockStatus::Missing` as complete
+        // pane cleanup (retaining `--keep-open` `Exited` panes for retry if `kill_block` failed!).
+        let kill_ok = self.mux.kill_block(&handle).await.is_ok();
+        let confirmed_closed = if kill_ok {
+            true
+        } else {
+            matches!(
+                self.mux.block_status(&handle).await,
+                Ok(factory_mux::BlockStatus::Missing)
+            )
+        };
+        if !confirmed_closed {
+            return Ok(false);
+        }
+
+        with_store(store, |s| {
+            s.mark_attempt_process_exited_only(&att.id, now_ms)?;
+            Ok(())
+        })?;
+        Ok(true)
+    }
+
     async fn teardown_stuck_attempt_pane_safe(
         &self,
         store: &Mutex<FactoryStore>,
@@ -8271,121 +8541,8 @@ impl FactoryEngine {
             Ok(())
         })?;
 
-        // P0 #1: Strict `bridge-cursor.json` validation mirroring `factory-bridge.ts` (`takeoverActive`,
-        // propagating transport errors fail-closed instead of `.unwrap_or(false)`!).
-        let stage_dir = self.work_root.join("stages").join(&stuck_attempt.id);
-        let cursor_path = stage_dir.join("bridge-cursor.json");
-        let cursor_exists = self
-            .transport
-            .path_exists(&cursor_path)
-            .await
-            .map_err(|e| {
-                EngineError::InvalidState(format!(
-                    "refusing teardown of `{}`: failed probing bridge-cursor.json ({e})",
-                    stuck_attempt.id
-                ))
-            })?;
-        if cursor_exists {
-            let cursor_bytes = self
-                .transport
-                .read_bounded_contained_file(&stage_dir, "bridge-cursor.json", 64 * 1024)
-                .await
-                .map_err(|e| {
-                    EngineError::InvalidState(format!(
-                        "refusing teardown of `{}`: unreadable bridge-cursor.json ({e})",
-                        stuck_attempt.id
-                    ))
-                })?
-                .ok_or_else(|| {
-                    EngineError::InvalidState(format!(
-                        "refusing teardown of `{}`: bridge-cursor.json is not a regular contained file",
-                        stuck_attempt.id
-                    ))
-                })?;
-            if cursor_bytes.1 {
-                return Err(EngineError::InvalidState(format!(
-                    "refusing teardown of `{}`: bridge-cursor.json exceeded size limit",
-                    stuck_attempt.id
-                )));
-            }
-            let val: serde_json::Value = serde_json::from_slice(&cursor_bytes.0).map_err(|e| {
-                EngineError::InvalidState(format!(
-                    "refusing teardown of `{}`: corrupt bridge-cursor.json ({e})",
-                    stuck_attempt.id
-                ))
-            })?;
-            let obj = val.as_object().ok_or_else(|| {
-                EngineError::InvalidState(format!(
-                    "refusing teardown of `{}`: bridge-cursor.json must be a JSON object",
-                    stuck_attempt.id
-                ))
-            })?;
-            const MAX_SAFE_JS_INT: u64 = 9_007_199_254_740_991;
-            let is_non_neg_int = |k: &str| {
-                obj.get(k)
-                    .and_then(|v| v.as_u64())
-                    .is_some_and(|n| n <= MAX_SAFE_JS_INT)
-            };
-            let is_bool = |k: &str| obj.get(k).and_then(|v| v.as_bool()).is_some();
-            let is_non_neg_num = |k: &str| {
-                obj.get(k)
-                    .and_then(|v| v.as_f64())
-                    .is_some_and(|n| n.is_finite() && n >= 0.0)
-            };
-            let completed_verdict_ok = matches!(
-                obj.get("completedVerdict"),
-                Some(serde_json::Value::Null) | Some(serde_json::Value::String(_))
-            );
-            let pending_completion_ok = match obj.get("pendingCompletion") {
-                Some(serde_json::Value::Null) => true,
-                Some(serde_json::Value::Object(p)) => {
-                    let transition_ok = match p.get("transition") {
-                        None => true,
-                        // Mirror ECMAScript `String.prototype.trim()` (which strips U+FEFF BOM in
-                        // addition to Unicode whitespace, matching `factory-bridge.ts:288`!).
-                        Some(serde_json::Value::String(s)) => !s
-                            .trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}')
-                            .is_empty(),
-                        _ => false,
-                    };
-                    p.get("verdict").and_then(|v| v.as_str()).is_some()
-                        && transition_ok
-                        && p.get("summary").and_then(|v| v.as_str()).is_some()
-                        && p.get("ts_ms")
-                            .and_then(|v| v.as_f64())
-                            .is_some_and(|n| n.is_finite())
-                }
-                _ => false,
-            };
-            let aborted_ok = match obj.get("aborted") {
-                None => true,
-                Some(v) => v.is_boolean(),
-            };
-            if !is_non_neg_int("inboxOffset")
-                || !is_non_neg_int("lastProcessedSeq")
-                || !is_bool("initialPromptSent")
-                || !is_bool("takeoverActive")
-                || !is_bool("stageCompleted")
-                || !completed_verdict_ok
-                || !pending_completion_ok
-                || !is_non_neg_num("cumulativeCostUsd")
-                || !is_bool("budgetExhausted")
-                || !aborted_ok
-                || !is_non_neg_int("modelIndex")
-                || !is_bool("failoverExhausted")
-            {
-                return Err(EngineError::InvalidState(format!(
-                    "refusing teardown of `{}`: bridge-cursor.json failed strict schema validation",
-                    stuck_attempt.id
-                )));
-            }
-            if obj["takeoverActive"].as_bool() == Some(true) {
-                return Err(EngineError::InvalidState(format!(
-                    "refusing teardown of `{}`: Human Takeover is active (`takeoverActive: true`) in bridge-cursor.json",
-                    stuck_attempt.id
-                )));
-            }
-        }
+        self.assert_bridge_cursor_not_takeover(&stuck_attempt.id)
+            .await?;
 
         if let Some(ref handle) = stuck_attempt.mux_handle {
             let kill_ok = self.mux.kill_block(handle).await.is_ok();

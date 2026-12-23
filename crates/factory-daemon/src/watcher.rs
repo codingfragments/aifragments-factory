@@ -50,6 +50,7 @@ pub async fn run_startup_reconciliation(state: &AppState) {
     let _ = reconcile_unconsumed_completions(state).await;
     let _ = reconcile_unconsumed_stage_approvals(state).await;
     let _ = reconcile_unconsumed_human_stage_decisions(state).await;
+    let _ = reconcile_completed_stage_panes(state).await;
     let _ = reconcile_external_waits_and_restacks(state).await;
     let _ = reconcile_queued_v2_harness_attempts(state).await;
     if let Err(err) = state.reconcile_pending_awareness_events().await {
@@ -114,6 +115,7 @@ pub fn spawn_stage_watcher(state: Arc<AppState>) -> Option<JoinHandle<()>> {
                     let _ = reconcile_unconsumed_completions(&state).await;
                     let _ = reconcile_unconsumed_stage_approvals(&state).await;
                     let _ = reconcile_unconsumed_human_stage_decisions(&state).await;
+                    let _ = reconcile_completed_stage_panes(&state).await;
                     let _ = reconcile_external_waits_and_restacks(&state).await;
                     let _ = reconcile_queued_v2_harness_attempts(&state).await;
                 }
@@ -298,6 +300,44 @@ pub async fn reconcile_unconsumed_stage_approvals(state: &AppState) -> Result<us
         }
     }
     Ok(advanced)
+}
+
+/// Archive final colored ANSI scrollback to `<stage_dir>/terminal.ansi` and close lingering Rex
+/// panes for terminal, already-consumed stage attempts (PR 1 / feedback `fb-eb83bad6`), strictly
+/// skipping any Run or pane under active Human Takeover.
+pub async fn reconcile_completed_stage_panes(state: &AppState) -> Result<usize, String> {
+    if state.demo_mode {
+        return Ok(0);
+    }
+    let candidates = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| "store mutex poisoned".to_string())?;
+        store
+            .list_consumed_completed_attempts_with_live_mux()
+            .map_err(|e| e.to_string())?
+    };
+    let mut cleaned = 0usize;
+    for att in candidates {
+        let Ok(run_lock) = state.run_lock(&att.run_id) else {
+            continue;
+        };
+        let _guard = run_lock.lock().await;
+        match state
+            .engine
+            .cleanup_completed_stage_pane(&state.store, &att.id)
+            .await
+        {
+            Ok(true) => cleaned += 1,
+            Ok(false) => {}
+            Err(err) => warn!(
+                "completed-stage pane cleanup skipped for {}/{}: {err}",
+                att.run_id, att.id
+            ),
+        }
+    }
+    Ok(cleaned)
 }
 
 /// Reconcile any coordinator-only `HumanStageDecision` gates that were resolved before a crash
@@ -832,6 +872,17 @@ async fn advance_dag_attempt_serialized(
                 reason: "dag_stage_advanced".into(),
                 ts_ms: chrono::Utc::now().timestamp_millis(),
             });
+            // PR 1 (`fb-eb83bad6`): Archive final ANSI scrollback and close the just-completed
+            // stage's Rex pane (strictly fail-closed if Human Takeover is active!).
+            if let Err(err) = state
+                .engine
+                .cleanup_completed_stage_pane(&state.store, attempt_id)
+                .await
+            {
+                warn!(
+                    "post-advance completed-stage pane cleanup skipped for {run_id}/{attempt_id}: {err}"
+                );
+            }
             // P1 #1: Typed escalation strictly for unrecognized workflow transition keys
             // (never for intentional `$needs_intervention`, exhausted cycle caps, or controllers!).
             if !is_controller_attempt

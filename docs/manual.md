@@ -29,11 +29,11 @@ Available across every page (`/`, `/runs/[id]`, `/hub`):
 ### 1.2 Seven-Column Semantic Swimlane Kanban (`/`)
 - **Project Swimlanes:** One horizontal swimlane per registered Project, grouped into the 7 canonical RFC-004 columns:
   `INTAKE` · `DISCOVER` · `PLAN` · `IMPLEMENT` · `VERIFY` · `PR & MERGE` · `DONE`.
-- **Card Anatomy:**
-  - Requirement title & private workflow stage label (e.g., `Pre-PR Sign-Off`, `Architecture Plan`, `implement`).
-  - Semantic column tag + status pill (`Running`, `Waiting for Human`, `Awaiting External`, `Human Takeover`, `Completed`, `Needs Intervention`, `Failed`).
-  - Stage-kind badge when applicable (`Human Gate`, `External Wait`), gate-type badge (`ASK`, `BRIEF`, `GRILL`, `STAGE_APPROVAL`, `SIGNOFF`), multi-repo count (`3 repos`), and Plan/Change progress (`Plan v2 · 1/3`).
-  - Quick actions: **`Inspect →`** (opens `/runs/[id]`) and **`Switch Rex ↗`** (focuses the live Rex pane when the active attempt carries a mux handle).
+- **Human-First Card Anatomy & Right-Hand Task Side Drawer (`#29`):**
+  - Cards show Requirement title + Work Type pill, a plain-English status headline (e.g., *"Staff Architect is working on Multi-Change Planning"*, *"Waiting for your sign-off on Plan Sign-Off"*), a compact stage/Change progress bar, and a clear attention badge when blocked.
+  - Clicking any card opens the actionable right-hand **Task Side Drawer** (`?run=<id>`, `Esc` to close) without leaving the Board — providing inline gate resolution (`Ask`, `Brief`, `Grill`, `HumanStageDecision`, `HarnessSelection`, `StageApproval`), Human Takeover handback, Needs Intervention recovery, Plan/Change PR checklist, quick agent steering, collapsible Technical Details & Telemetry, **`Focus in Rex`**, and **`Open full view ↗`** (new browser tab to `/runs/[id]`).
+- **Automatic Completed-Stage Rex Cleanup:**
+  - When a stage completes and advances durably (and Human Takeover is not active), the coordinator archives its final colored ANSI scrollback to `<stage_dir>/terminal.ansi` and closes the completed Rex pane automatically so idle `Operation aborted` panes do not accumulate.
 - **Launching Work From the Board:**
   - **`+ New Requirement (6-Stage DAG)`:** Opens the full pipeline launcher — select Project, target repositories, title/description, and a **Workflow v2 Playbook** from the live `GET /api/workflows` catalog (or legacy `default-sdlc-v1`), then click **`Start Pipeline`**.
   - **`Quick Single Stage`:** Launches a standalone interactive `pi` + `factory-bridge.ts` stage directly on a local repository path (disabled in `--demo` mode).
