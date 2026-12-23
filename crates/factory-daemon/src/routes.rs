@@ -3128,14 +3128,14 @@ async fn post_start_queued_requirement(
             let pref = req_row
                 .as_ref()
                 .and_then(|r| r.preferred_workflow_id.clone());
-            let pwf = req_row.and_then(|r| {
-                store
-                    .list_projects()
-                    .ok()?
+            let pwf = match req_row {
+                Some(ref r) => store
+                    .list_projects()?
                     .into_iter()
                     .find(|p| p.id == r.project_id)
-                    .map(|p| p.workflow_id)
-            });
+                    .map(|p| p.workflow_id),
+                None => None,
+            };
             (pref, pwf)
         };
         if let Some(ref wf_id) = pref {
@@ -4092,21 +4092,65 @@ async fn run_local_git_explicit_dir(
     }
 }
 
+async fn run_local_git_no_ancestor(
+    canonical_repo_dir: &StdPath,
+    args: &[&str],
+) -> Result<std::process::Output, String> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args(args)
+        .current_dir(canonical_repo_dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .kill_on_drop(true);
+    if let Some(parent) = canonical_repo_dir.parent() {
+        cmd.env("GIT_CEILING_DIRECTORIES", parent);
+    }
+    match tokio::time::timeout(LOCAL_GIT_PROBE_TIMEOUT, cmd.output()).await {
+        Ok(Ok(out)) => Ok(out),
+        Ok(Err(err)) => Err(format!(
+            "failed to run local git probe in `{}`: {err}",
+            canonical_repo_dir.display()
+        )),
+        Err(_) => Err(format!(
+            "local git probe timed out after {}s in `{}`",
+            LOCAL_GIT_PROBE_TIMEOUT.as_secs(),
+            canonical_repo_dir.display()
+        )),
+    }
+}
+
 /// Returns `Ok(true)` only when `repo_dir` itself is a Git repository root (normal checkout,
-/// worktree, or bare repo) — avoiding ancestor `.git` discovery while propagating probe failures
-/// on existing checkouts and malformed bare repositories instead of silently bypassing validation.
+/// worktree, or bare repo) — strictly blocking ancestor `.git` discovery (including nested
+/// directories containing an empty `.git/` inside an enclosing checkout!) while propagating probe
+/// failures on existing checkouts and malformed bare repositories.
 async fn is_local_git_repo_root(repo_dir: &StdPath) -> ApiResult<bool> {
     if !repo_dir.is_dir() {
         return Ok(false);
     }
-    if repo_dir.join(".git").exists() {
-        let out = run_local_git(repo_dir, &["rev-parse", "--git-dir"])
+    let canonical_repo = std::fs::canonicalize(repo_dir).map_err(|e| {
+        ApiError::BadRequest(format!(
+            "repository path `{}` could not be canonicalized: {e}",
+            repo_dir.display()
+        ))
+    })?;
+    if canonical_repo.join(".git").exists() {
+        let out = run_local_git_no_ancestor(&canonical_repo, &["rev-parse", "--show-toplevel"])
             .await
             .map_err(ApiError::Internal)?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             return Err(ApiError::BadRequest(format!(
                 "repository path `{}` has a `.git` entry that is not a valid git repository: {stderr}",
+                repo_dir.display()
+            )));
+        }
+        let toplevel = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let matches_root = !toplevel.is_empty()
+            && std::fs::canonicalize(&toplevel)
+                .map(|p| p == canonical_repo)
+                .unwrap_or(false);
+        if !matches_root {
+            return Err(ApiError::BadRequest(format!(
+                "repository path `{}` has a `.git` entry that does not belong to a git repository rooted at that directory",
                 repo_dir.display()
             )));
         }

@@ -1602,8 +1602,24 @@ async fn phase_d_missing_git_ref_custom_root_nesting_registration_overlap_and_ro
         );
     }
 
-    // P2 #2 (r5): Changing `default_branch` on Repo B (which has NO `in_repo_memory_paths`) must
-    // ALSO reject a non-Git local directory with 400!
+    // P1 + P2 (r6): Restore Repo A to a completely healthy Git checkout FIRST so Repo B's
+    // branch-only rejections are tested in complete isolation!
+    let restored_repo_a = tmp.join("repo-a-restored");
+    init_git_repo_with_develop(&restored_repo_a);
+    {
+        let store = state.store.lock().unwrap();
+        let mut ra = store
+            .list_repositories()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.slug == "repo-a")
+            .unwrap();
+        ra.local_path = restored_repo_a.to_string_lossy().into_owned();
+        store.upsert_repository(&ra).unwrap();
+    }
+
+    // Case A: Repo B (no `in_repo_memory_paths`) replaced with a plain non-Git directory -> 400
+    // naming Repo B, with Repo B's persisted default_branch unchanged!
     std::fs::remove_dir_all(&repo_b_dir).unwrap();
     std::fs::create_dir_all(&repo_b_dir).unwrap();
     let r_repo_b_non_git = app
@@ -1618,11 +1634,73 @@ async fn phase_d_missing_git_ref_custom_root_nesting_registration_overlap_and_ro
         )
         .await
         .unwrap();
-    assert_eq!(
-        r_repo_b_non_git.status(),
-        StatusCode::BAD_REQUEST,
-        "default_branch PUT against a non-Git local checkout must return 400 even without memory paths"
+    assert_eq!(r_repo_b_non_git.status(), StatusCode::BAD_REQUEST);
+    let non_git_body = String::from_utf8_lossy(
+        &axum::body::to_bytes(r_repo_b_non_git.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .to_string();
+    assert!(
+        non_git_body.contains("repo-b"),
+        "expected error to specifically identify repo-b, got: {non_git_body}"
     );
+
+    // Case B: Repo B pointed at a nested directory with an EMPTY `.git/` inside `enclosing_git`
+    // (which DOES have a valid `develop` branch!) -> MUST STILL return 400 and leave Repo B on `main`!
+    let fake_dot_git_nested = enclosing_git.join("nested-with-empty-dot-git");
+    std::fs::create_dir_all(fake_dot_git_nested.join(".git")).unwrap();
+    {
+        let store = state.store.lock().unwrap();
+        let mut rb = store
+            .list_repositories()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == repo_b_id)
+            .unwrap();
+        rb.local_path = fake_dot_git_nested.to_string_lossy().into_owned();
+        store.upsert_repository(&rb).unwrap();
+    }
+    let r_fake_dot_git = app
+        .clone()
+        .oneshot(
+            Request::put(format!(
+                "/api/projects/{project_id}/repositories/{repo_b_id}"
+            ))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"default_branch":"develop"}"#))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r_fake_dot_git.status(),
+        StatusCode::BAD_REQUEST,
+        "nested directory with an empty .git dir inside an enclosing checkout must be rejected"
+    );
+    let fake_body = String::from_utf8_lossy(
+        &axum::body::to_bytes(r_fake_dot_git.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .to_string();
+    assert!(
+        fake_body.contains("nested-with-empty-dot-git"),
+        "expected error to identify the invalid repo-b path, got: {fake_body}"
+    );
+    {
+        let store = state.store.lock().unwrap();
+        let rb = store
+            .list_repositories()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == repo_b_id)
+            .unwrap();
+        assert_eq!(
+            rb.default_branch, "main",
+            "rejected branch-only updates must leave repo-b default_branch unchanged"
+        );
+    }
 
     // 4. P1 #4: Compensation failure during `rollback_newly_created` (e.g. failed branch delete)
     // is explicitly returned so orchestrator persistence rollbacks fail closed instead of ignoring it!
