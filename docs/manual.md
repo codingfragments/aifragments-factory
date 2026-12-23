@@ -91,8 +91,11 @@ Available across every page (`/`, `/runs/[id]`, `/hub`):
   - **Operator Comments** (`GET/POST /api/runs/{run_id}/comments`) can be added from any human step or from the Run view at any time. Every later harness stage of that Run receives them as an authoritative `## Operator Comments` section in its stage prompt, so mid-Run human guidance reaches the agents without editing the Requirement.
   - **`Abort Run`** (`POST /api/runs/{run_id}/abort`) stops a Run from ANY step — including a human gate where no live Pi pane exists — cancelling pending gates, aborting non-terminal attempts and archiving the task. **`Archive Task`** (`POST /api/requirements/{id}/archive`) archives a task at any human step or once it reached a stable final state; archived tasks leave the board and stay reachable through the **Show archived** toggle.
 
-### 1.4 The 6-Pillar Factory Hub (`/hub`)
-Deep-link directly to any pillar via `/hub?tab=personas|harnesses|workflows|skills|memory|nodes|telemetry` (`?tab=models` aliases to `harnesses`):
+### 1.4 The Factory Hub (`/hub`)
+Deep-link directly to any pillar via `/hub?tab=projects|personas|harnesses|workflows|skills|memory|nodes|telemetry` (`?tab=models` aliases to `harnesses`):
+
+0. **Projects (`/hub?tab=projects`):**
+   - Centralized **Project Settings** screen (`PUT /api/projects/{id}` and `PUT /api/projects/{id}/repositories/{repo_id}`) for editing each Project's Display Name, Default Workflow Playbook, optional **Default Harness** (*Inherit Factory Default* or explicit workflow-executable Pi profile), Security & Governance toggles (**Trust project `.pi` (`--approve`)**, **Trust in-repo workflows**, **Strict cross-arch blocking**), and per-repository settings (**Default Branch** verified against local git, **Architecture Role**, and read-only **In-Repo Memory Paths**).
 
 1. **Personas (`/hub?tab=personas`):**
    - Cards for all 8 built-in personas + custom personas showing read-only resolved models on the active **Global Factory Default** harness, skills/extensions chips, Persona MCP badge, and USD budget cap. Personas are harness-agnostic.

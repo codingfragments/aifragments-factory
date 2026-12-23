@@ -535,6 +535,9 @@ impl FactoryStore {
         default_harness_id: Option<&str>,
     ) -> StoreResult<Project> {
         self.with_write_tx(|tx| {
+            if let Some(hid) = default_harness_id {
+                self.verify_workflow_harness_exists(hid)?;
+            }
             let affected = tx.execute(
                 "UPDATE projects SET default_harness_id = ?2 WHERE id = ?1",
                 params![project_id, default_harness_id],
@@ -552,6 +555,171 @@ impl FactoryStore {
                     entity: "project",
                     id: project_id.to_string(),
                 })
+        })
+    }
+
+    /// Atomically update a Project's settings (`name`, `workflow_id`, trust/arch flags, and
+    /// optional `default_harness_id`), enforcing workflow-executable Pi validation on any
+    /// explicit `default_harness_id` inside the write transaction (Phase D).
+    pub fn update_project_settings(
+        &self,
+        project_id: &str,
+        req: &UpdateProjectRequest,
+    ) -> StoreResult<Project> {
+        self.with_write_tx(|tx| {
+            let mut project = self
+                .list_projects()?
+                .into_iter()
+                .find(|p| p.id == project_id)
+                .ok_or_else(|| StoreError::NotFound {
+                    entity: "project",
+                    id: project_id.to_string(),
+                })?;
+
+            if let Some(ref raw_name) = req.name {
+                let name = raw_name.trim();
+                if name.is_empty() || name.len() > 120 || name.chars().any(|c| c.is_control()) {
+                    return Err(StoreError::CorruptRecord(
+                        "project.name must be 1..=120 printable characters".into(),
+                    ));
+                }
+                project.name = name.to_string();
+            }
+            if let Some(ref raw_wf) = req.workflow_id {
+                let wf = raw_wf.trim();
+                validate_safe_domain_id(wf, "project.workflow_id")
+                    .map_err(StoreError::CorruptRecord)?;
+                project.workflow_id = wf.to_string();
+            }
+            if let Some(v) = req.trust_project_pi {
+                project.trust_project_pi = v;
+            }
+            if let Some(v) = req.trust_project_workflows {
+                project.trust_project_workflows = v;
+            }
+            if let Some(v) = req.strict_arch_blocking {
+                project.strict_arch_blocking = v;
+            }
+            if let Some(ref opt_hid) = req.default_harness_id {
+                let normalized = opt_hid
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                if let Some(ref hid) = normalized {
+                    validate_safe_domain_id(hid, "project.default_harness_id")
+                        .map_err(StoreError::CorruptRecord)?;
+                    self.verify_workflow_harness_exists(hid)?;
+                }
+                project.default_harness_id = normalized;
+            }
+
+            tx.execute(
+                "UPDATE projects
+                 SET name = ?2,
+                     workflow_id = ?3,
+                     trust_project_pi = ?4,
+                     trust_project_workflows = ?5,
+                     strict_arch_blocking = ?6,
+                     default_harness_id = ?7
+                 WHERE id = ?1",
+                params![
+                    project.id,
+                    project.name,
+                    project.workflow_id,
+                    i64::from(project.trust_project_pi),
+                    i64::from(project.trust_project_workflows),
+                    i64::from(project.strict_arch_blocking),
+                    project.default_harness_id,
+                ],
+            )?;
+            Ok(project)
+        })
+    }
+
+    /// Atomically update a Repository's settings (`default_branch`, `arch_role`, and
+    /// `in_repo_memory_paths`) scoped strictly to `project_id` (Phase D).
+    pub fn update_repository_settings(
+        &self,
+        project_id: &str,
+        repo_id: &str,
+        req: &UpdateRepositorySettingsRequest,
+    ) -> StoreResult<Repository> {
+        self.with_write_tx(|tx| {
+            let mut repo = self
+                .list_repositories()?
+                .into_iter()
+                .find(|r| r.id == repo_id && r.project_id == project_id)
+                .ok_or_else(|| StoreError::NotFound {
+                    entity: "repository",
+                    id: repo_id.to_string(),
+                })?;
+
+            if let Some(ref raw_branch) = req.default_branch {
+                let branch = raw_branch.trim();
+                if branch.is_empty()
+                    || branch.len() > 160
+                    || branch.chars().any(|c| c.is_whitespace() || c.is_control())
+                    || branch.contains("..")
+                    || branch.starts_with('-')
+                    || branch.starts_with('/')
+                    || branch.ends_with('/')
+                {
+                    return Err(StoreError::CorruptRecord(format!(
+                        "invalid repository default_branch `{branch}`"
+                    )));
+                }
+                repo.default_branch = branch.to_string();
+            }
+            if let Some(ref raw_role) = req.arch_role {
+                let role = raw_role.trim();
+                if role.is_empty() || role.len() > 64 || role.chars().any(|c| c.is_control()) {
+                    return Err(StoreError::CorruptRecord(
+                        "repository.arch_role must be 1..=64 printable characters".into(),
+                    ));
+                }
+                repo.arch_role = role.to_string();
+            }
+            if let Some(ref raw_paths) = req.in_repo_memory_paths {
+                let mut deduped = Vec::with_capacity(raw_paths.len());
+                for p in raw_paths {
+                    let s = p.trim();
+                    if s.is_empty() {
+                        continue;
+                    }
+                    if s.len() > 300
+                        || s.starts_with('/')
+                        || s.starts_with('\\')
+                        || s.chars().any(|c| c.is_control())
+                        || s.split(['/', '\\']).any(|seg| seg == ".." || seg.is_empty())
+                    {
+                        return Err(StoreError::CorruptRecord(format!(
+                            "in_repo_memory_paths entry `{s}` must be a clean relative path without `..`"
+                        )));
+                    }
+                    if !deduped.iter().any(|e| e == s) {
+                        deduped.push(s.to_string());
+                    }
+                }
+                repo.in_repo_memory_paths = deduped;
+            }
+
+            let in_repo_json = serde_json::to_string(&repo.in_repo_memory_paths)?;
+            tx.execute(
+                "UPDATE repositories
+                 SET default_branch = ?3,
+                     arch_role = ?4,
+                     in_repo_memory_paths_json = ?5
+                 WHERE id = ?1 AND project_id = ?2",
+                params![
+                    repo.id,
+                    repo.project_id,
+                    repo.default_branch,
+                    repo.arch_role,
+                    in_repo_json,
+                ],
+            )?;
+            Ok(repo)
         })
     }
 

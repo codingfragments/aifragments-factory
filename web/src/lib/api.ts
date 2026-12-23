@@ -73,6 +73,10 @@ import type {
 	UpdateNodeHarnessesResponse,
 	UpdateProjectHarnessRequest,
 	UpdateProjectHarnessResponse,
+	UpdateProjectRequest,
+	UpdateProjectResponse,
+	UpdateRepositorySettingsRequest,
+	UpdateRepositorySettingsResponse,
 	WorkflowCatalogResponse
 } from './generated';
 
@@ -750,6 +754,39 @@ export const factoryApi = {
 			{
 				method: 'PUT',
 				body: JSON.stringify(body),
+				signal
+			}
+		);
+	},
+
+	async updateProjectSettings(
+		projectId: string,
+		payload: UpdateProjectRequest,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<UpdateProjectResponse> {
+		return fetchJson<UpdateProjectResponse>(
+			`${base}/api/projects/${encodeURIComponent(projectId)}`,
+			{
+				method: 'PUT',
+				body: JSON.stringify(payload),
+				signal
+			}
+		);
+	},
+
+	async updateRepositorySettings(
+		projectId: string,
+		repoId: string,
+		payload: UpdateRepositorySettingsRequest,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<UpdateRepositorySettingsResponse> {
+		return fetchJson<UpdateRepositorySettingsResponse>(
+			`${base}/api/projects/${encodeURIComponent(projectId)}/repositories/${encodeURIComponent(repoId)}`,
+			{
+				method: 'PUT',
+				body: JSON.stringify(payload),
 				signal
 			}
 		);

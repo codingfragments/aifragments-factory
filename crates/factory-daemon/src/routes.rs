@@ -84,6 +84,11 @@ pub fn api_router(state: Arc<AppState>) -> Router {
             put(put_update_harness_rule).delete(delete_harness_rule),
         )
         .route("/api/projects/{id}/harness", put(put_project_harness))
+        .route("/api/projects/{id}", put(put_update_project))
+        .route(
+            "/api/projects/{project_id}/repositories/{repo_id}",
+            put(put_update_repository_settings),
+        )
         .route(
             "/api/harness-tests",
             get(get_harness_tests).post(post_start_harness_test),
@@ -5364,7 +5369,13 @@ async fn put_project_harness(
                 "unknown harness profile `{hid}`"
             )));
         }
-        store.update_project_default_harness(&project_id, normalized.as_deref())?
+        store
+            .update_project_default_harness(&project_id, normalized.as_deref())
+            .map_err(|err| match err {
+                factory_store::StoreError::CorruptRecord(msg)
+                | factory_store::StoreError::TransitionConflict(msg) => ApiError::BadRequest(msg),
+                other => other.into(),
+            })?
     };
 
     state.broadcast(DaemonSseEvent::StateUpdated {
@@ -5374,6 +5385,111 @@ async fn put_project_harness(
     Ok(Json(UpdateProjectHarnessResponse {
         ok: true,
         project: updated,
+    }))
+}
+
+async fn put_update_project(
+    State(state): State<Arc<AppState>>,
+    Path(project_id): Path<String>,
+    payload: Result<Json<UpdateProjectRequest>, JsonRejection>,
+) -> ApiResult<Json<UpdateProjectResponse>> {
+    validate_safe_id(&project_id, "project_id")?;
+    let Json(req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+
+    if let Some(ref raw_wf) = req.workflow_id {
+        let wf = raw_wf.trim();
+        validate_safe_id(wf, "workflow_id")?;
+        let known_wf = wf == "default-sdlc-v1" || state.resolve_workflow_yaml_by_id(wf).is_some();
+        if !known_wf {
+            return Err(ApiError::BadRequest(format!("unknown workflow_id `{wf}`")));
+        }
+    }
+
+    let updated = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store
+            .update_project_settings(&project_id, &req)
+            .map_err(|err| match err {
+                factory_store::StoreError::CorruptRecord(msg)
+                | factory_store::StoreError::TransitionConflict(msg) => ApiError::BadRequest(msg),
+                other => other.into(),
+            })?
+    };
+
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "project_settings_updated".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    Ok(Json(UpdateProjectResponse {
+        ok: true,
+        project: updated,
+    }))
+}
+
+async fn put_update_repository_settings(
+    State(state): State<Arc<AppState>>,
+    Path((project_id, repo_id)): Path<(String, String)>,
+    payload: Result<Json<UpdateRepositorySettingsRequest>, JsonRejection>,
+) -> ApiResult<Json<UpdateRepositorySettingsResponse>> {
+    validate_safe_id(&project_id, "project_id")?;
+    validate_safe_id(&repo_id, "repo_id")?;
+    let Json(mut req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+
+    // Look up existing repo BEFORE validating local git default_branch so invalid branch names
+    // or non-existent branches in a real local git checkout are caught cleanly!
+    let existing = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store
+            .list_repositories()?
+            .into_iter()
+            .find(|r| r.id == repo_id && r.project_id == project_id)
+            .ok_or_else(|| {
+                ApiError::NotFound(format!("repository `{repo_id}` in project `{project_id}`"))
+            })?
+    };
+
+    if let Some(ref raw_branch) = req.default_branch {
+        let validated_branch = validate_local_git_default_branch(
+            &existing.slug,
+            StdPath::new(&existing.local_path),
+            raw_branch,
+        )
+        .await?;
+        req.default_branch = Some(validated_branch);
+    }
+
+    let memory_paths_changed = req.in_repo_memory_paths.is_some();
+    let updated = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store
+            .update_repository_settings(&project_id, &repo_id, &req)
+            .map_err(|err| match err {
+                factory_store::StoreError::CorruptRecord(msg)
+                | factory_store::StoreError::TransitionConflict(msg) => ApiError::BadRequest(msg),
+                other => other.into(),
+            })?
+    };
+
+    if memory_paths_changed && !state.demo_mode {
+        let _ = state.sync_all_memory_roots();
+    }
+
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "repository_settings_updated".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    Ok(Json(UpdateRepositorySettingsResponse {
+        ok: true,
+        repository: updated,
     }))
 }
 

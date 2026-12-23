@@ -460,6 +460,12 @@
 							{/each}
 						</select>
 					</label>
+					<a
+						href="/hub?tab=projects"
+						class="text-[11px] text-ctp-lavender hover:underline"
+					>
+						Settings →
+					</a>
 				</div>
 				<div class="flex items-center gap-2 text-xs">
 					<span class="text-ctp-subtext0">{lane.totalRuns} runs</span>

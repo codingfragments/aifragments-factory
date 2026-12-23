@@ -36,6 +36,8 @@ import type {
 	StartHarnessTestRequest,
 	StartRequirementRequest,
 	SteerMode,
+	UpdateProjectRequest,
+	UpdateRepositorySettingsRequest,
 	WorkflowSpecV2
 } from './generated';
 
@@ -1726,6 +1728,103 @@ export class FactoryMissionStore {
 			if (gen !== this.modeGeneration) return { ok: false };
 			const error = err instanceof Error ? err.message : String(err);
 			this.showNotice('error', 'Failed to update project harness', error);
+			return { ok: false, error };
+		}
+	}
+
+	async updateProjectSettings(
+		projectId: string,
+		payload: UpdateProjectRequest
+	): Promise<{ ok: boolean; error?: string }> {
+		if (!this.canMutate) {
+			return { ok: false, error: 'Wait for daemon connection before updating project settings.' };
+		}
+		if (this.staticMode) {
+			const list = [...this.snapshot.projects];
+			const idx = list.findIndex((p) => p.id === projectId);
+			if (idx === -1) return { ok: false, error: `project \`${projectId}\` not found` };
+			const cur = { ...list[idx] };
+			if (payload.name !== undefined) cur.name = payload.name.trim();
+			if (payload.workflow_id !== undefined) cur.workflow_id = payload.workflow_id.trim();
+			if (payload.trust_project_pi !== undefined) cur.trust_project_pi = payload.trust_project_pi;
+			if (payload.trust_project_workflows !== undefined) {
+				cur.trust_project_workflows = payload.trust_project_workflows;
+			}
+			if (payload.strict_arch_blocking !== undefined) {
+				cur.strict_arch_blocking = payload.strict_arch_blocking;
+			}
+			if (payload.default_harness_id !== undefined) {
+				cur.default_harness_id = payload.default_harness_id;
+			}
+			list[idx] = cur;
+			this.snapshot.projects = list;
+			this.showNotice('success', `Saved settings for ${cur.name} (Demo)`);
+			return { ok: true };
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			const res = await factoryApi.updateProjectSettings(
+				projectId,
+				payload,
+				DEFAULT_API_BASE,
+				signal
+			);
+			if (gen !== this.modeGeneration) return { ok: false };
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return { ok: false };
+			this.showNotice('success', `Saved settings for ${res.project.name}`);
+			return { ok: true };
+		} catch (err) {
+			if (gen !== this.modeGeneration) return { ok: false };
+			const error = err instanceof Error ? err.message : String(err);
+			this.showNotice('error', 'Failed to update project settings', error);
+			return { ok: false, error };
+		}
+	}
+
+	async updateRepositorySettings(
+		projectId: string,
+		repoId: string,
+		payload: UpdateRepositorySettingsRequest
+	): Promise<{ ok: boolean; error?: string }> {
+		if (!this.canMutate) {
+			return { ok: false, error: 'Wait for daemon connection before updating repository settings.' };
+		}
+		if (this.staticMode) {
+			const list = [...this.snapshot.repositories];
+			const idx = list.findIndex((r) => r.id === repoId && r.project_id === projectId);
+			if (idx === -1) return { ok: false, error: `repository \`${repoId}\` not found` };
+			const cur = { ...list[idx] };
+			if (payload.default_branch !== undefined) cur.default_branch = payload.default_branch.trim();
+			if (payload.arch_role !== undefined) cur.arch_role = payload.arch_role.trim();
+			if (payload.in_repo_memory_paths !== undefined) {
+				cur.in_repo_memory_paths = [...payload.in_repo_memory_paths];
+			}
+			list[idx] = cur;
+			this.snapshot.repositories = list;
+			this.showNotice('success', `Saved repository ${cur.slug} (Demo)`);
+			return { ok: true };
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			const res = await factoryApi.updateRepositorySettings(
+				projectId,
+				repoId,
+				payload,
+				DEFAULT_API_BASE,
+				signal
+			);
+			if (gen !== this.modeGeneration) return { ok: false };
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return { ok: false };
+			this.showNotice('success', `Saved repository ${res.repository.slug}`);
+			return { ok: true };
+		} catch (err) {
+			if (gen !== this.modeGeneration) return { ok: false };
+			const error = err instanceof Error ? err.message : String(err);
+			this.showNotice('error', 'Failed to update repository settings', error);
 			return { ok: false, error };
 		}
 	}
