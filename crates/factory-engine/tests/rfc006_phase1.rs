@@ -680,6 +680,7 @@ stages:
             node_group_id: None,
             status: RunStatus::WaitingForHuman,
             current_stage: "enqueue".into(),
+            intervention_reason: None,
             workspace: pre_ws.clone(),
             workspace_materialized: false,
             pr_set: vec![],
@@ -705,6 +706,7 @@ stages:
             status: StageAttemptStatus::WaitingForHuman,
             verdict: None,
             outcome_transition: None,
+            intervention_reason: None,
             started_at_ms: 71,
             ended_at_ms: None,
         };

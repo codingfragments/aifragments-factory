@@ -25,6 +25,8 @@ import type {
 	HarnessProfile,
 	HarnessTestSession,
 	HarnessTypeConfig,
+	InterveneAction,
+	InterveneRunResponse,
 	JsonValue,
 	LaunchStageRequest,
 	MemoryDoc,
@@ -1844,6 +1846,39 @@ export class FactoryMissionStore {
 			if (gen !== this.modeGeneration) return { ok: false };
 			const error = err instanceof Error ? err.message : String(err);
 			this.showNotice('error', 'Failed to update repository settings', error);
+			return { ok: false, error };
+		}
+	}
+
+	async interveneRun(
+		runId: string,
+		action: InterveneAction,
+		note?: string
+	): Promise<{ ok: boolean; response?: InterveneRunResponse; error?: string }> {
+		if (!this.canMutate) {
+			return { ok: false, error: 'Wait for daemon connection before intervening on a Run.' };
+		}
+		if (this.staticMode) {
+			return { ok: false, error: 'Operator intervention is disabled in Static Demo Mode.' };
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			const res = await factoryApi.interveneRun(
+				runId,
+				{ action, note: note?.trim() ? note.trim() : undefined },
+				DEFAULT_API_BASE,
+				signal
+			);
+			if (gen !== this.modeGeneration) return { ok: false };
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return { ok: false };
+			this.showNotice('success', res.message);
+			return { ok: true, response: res };
+		} catch (err) {
+			if (gen !== this.modeGeneration) return { ok: false };
+			const error = err instanceof Error ? err.message : String(err);
+			this.showNotice('error', 'Intervention action failed', error);
 			return { ok: false, error };
 		}
 	}

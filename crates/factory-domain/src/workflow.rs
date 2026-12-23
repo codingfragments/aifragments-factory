@@ -488,6 +488,11 @@ fn default_run_harness_id() -> String {
     crate::harness::DEFAULT_HARNESS_ID.to_string()
 }
 
+/// Canonical synthetic stage ID for offside `factory-controller` recovery/autofix attempts (PR 0).
+/// Never hardcoded into workflow YAMLs; dynamically injected when a Run enters `NeedsIntervention`.
+/// Uses safe `[a-z0-9-]` characters so it passes all identifier, filesystem, and Rex label validators.
+pub const CONTROLLER_RECOVER_STAGE_ID: &str = "factory-controller-recover";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct Run {
@@ -508,6 +513,11 @@ pub struct Run {
     pub node_group_id: Option<String>,
     pub status: RunStatus,
     pub current_stage: String,
+    /// Durable plain-English explanation persisted whenever the Run enters `NeedsIntervention`
+    /// (cleared automatically when the Run resumes or completes — PR 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub intervention_reason: Option<String>,
     pub workspace: RequirementWorkspace,
     /// True once the outer git worktrees in `workspace` have been materialized on disk;
     /// `false` while parked at an initial `kind: human` stage (`enqueue`) before any harness starts (RFC-006 §2.1).
@@ -553,6 +563,11 @@ pub struct StageAttempt {
     /// Durable resolved v2 transition key persisted atomically on StageCompleted (RFC-004 §4.1).
     #[serde(default)]
     pub outcome_transition: Option<String>,
+    /// Durable plain-English error/escalation reason persisted when this attempt entered
+    /// `NeedsIntervention` (kept as historical audit trail even after recovery — PR 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub intervention_reason: Option<String>,
     #[ts(type = "number")]
     pub started_at_ms: i64,
     #[ts(type = "number | null")]

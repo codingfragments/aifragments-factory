@@ -21,6 +21,9 @@ pub struct EventLifecycleTransition {
     pub verdict: Option<StageVerdict>,
     /// Durable v2 transition key persisted atomically on StageCompleted (RFC-004 §4.1).
     pub outcome_transition: Option<String>,
+    /// Optional durable plain-English `intervention_reason` persisted atomically alongside
+    /// `NeedsIntervention` transitions (and cleared automatically on non-intervention states — PR 0).
+    pub intervention_reason: Option<String>,
     pub ended_at_ms: Option<i64>,
     pub run_status: RunStatus,
     pub updated_at_ms: i64,
@@ -158,6 +161,11 @@ const MIGRATIONS: &[MigrationSpec] = &[
     MigrationSpec {
         version: 13,
         sql: include_str!("../migrations/0013_node_groups_and_fallback_rules.sql"),
+        requires_fk_rebuild: false,
+    },
+    MigrationSpec {
+        version: 14,
+        sql: include_str!("../migrations/0014_intervention_reason_and_controller.sql"),
         requires_fk_rebuild: false,
     },
 ];
@@ -1742,7 +1750,8 @@ impl FactoryStore {
                AND a.mux_handle_json IS NULL
                AND a.admitted_at_ms IS NULL
                AND COALESCE(a.transition_reason, '') != 'manual_m0_launch'
-               AND r.status NOT IN ('completed', 'failed', 'cancelled', 'needs_intervention', 'paused_for_takeover')
+               AND r.status NOT IN ('completed', 'failed', 'cancelled', 'paused_for_takeover')
+               AND (a.change_id IS NOT NULL OR r.status != 'needs_intervention')
                AND (a.change_id IS NULL OR (
                  c.status NOT IN ('merged', 'superseded', 'cancelled', 'paused_for_takeover', 'needs_intervention')
                  AND p.status = 'active'
@@ -1846,8 +1855,9 @@ impl FactoryStore {
 
             if matches!(
                 run_status.as_deref(),
-                None | Some("completed" | "failed" | "cancelled" | "needs_intervention")
-            ) {
+                None | Some("completed" | "failed" | "cancelled")
+            ) || (run_status.as_deref() == Some("needs_intervention") && change_id.is_none())
+            {
                 // P1 #1: Release demonstrably pre-spawn reservation so ineligible Runs never leak capacity!
                 tx.execute(
                     "UPDATE stage_attempts
@@ -2032,10 +2042,9 @@ impl FactoryStore {
             if rs == "paused_for_takeover" {
                 return Ok(HarnessAdmissionOutcome::DeferredForTakeover);
             }
-            if matches!(
-                rs.as_str(),
-                "completed" | "failed" | "cancelled" | "needs_intervention"
-            ) {
+            if matches!(rs.as_str(), "completed" | "failed" | "cancelled")
+                || (rs == "needs_intervention" && change_id.is_none())
+            {
                 return Ok(HarnessAdmissionOutcome::AlreadyNotQueued);
             }
 
@@ -2150,7 +2159,10 @@ impl FactoryStore {
                        AND a.admitted_at_ms IS NULL
                        AND a.mux_handle_json IS NULL
                        AND COALESCE(a.transition_reason, '') != 'manual_m0_launch'
-                       AND r.status IN ('queued', 'running', 'waiting_for_external', 'waiting_for_human')
+                       AND (
+                         r.status IN ('queued', 'running', 'waiting_for_external', 'waiting_for_human')
+                         OR (r.status = 'needs_intervention' AND a.change_id IS NOT NULL)
+                       )
                        AND (
                          a.change_id IS NULL
                          OR (
@@ -2253,12 +2265,15 @@ impl FactoryStore {
             // Durable closure guard: a Run closed while `spawn_block` was in flight keeps its
             // aborted attempt truthfully instead of being overwritten with `NeedsIntervention`.
             let run_closed = run_is_durably_closed(tx, run_id)?;
+            let reason = "Post-spawn DB finalization failed after starting harness; quarantined until operator confirms pane state.";
             tx.execute(
                 "UPDATE stage_attempts
-                 SET status = ?1, ended_at_ms = COALESCE(ended_at_ms, ?2)
+                 SET status = ?1,
+                     intervention_reason = COALESCE(intervention_reason, ?6),
+                     ended_at_ms = COALESCE(ended_at_ms, ?2)
                  WHERE id = ?3 AND run_id = ?4
                    AND NOT ?5",
-                params![att_ni, now_ms, attempt_id, run_id, run_closed],
+                params![att_ni, now_ms, attempt_id, run_id, run_closed, reason],
             )?;
             // P1 #2: Preserve sibling `paused_for_takeover` and terminal Run states while marking
             // the owning Change `NeedsIntervention` so post-handback aggregation exposes it!
@@ -2273,17 +2288,23 @@ impl FactoryStore {
                 let agg = aggregate_run_status_from_changes(&all_chs);
                 let agg_s = encode_enum(&agg)?;
                 tx.execute(
-                    "UPDATE runs SET status = ?1, updated_at_ms = ?2
+                    "UPDATE runs
+                     SET status = ?1,
+                         intervention_reason = CASE WHEN ?1 = 'needs_intervention' THEN COALESCE(intervention_reason, ?4) ELSE NULL END,
+                         updated_at_ms = ?2
                      WHERE id = ?3
                        AND status NOT IN ('paused_for_takeover', 'completed', 'failed', 'cancelled')",
-                    params![agg_s, now_ms, run_id],
+                    params![agg_s, now_ms, run_id, reason],
                 )?;
             } else {
                 tx.execute(
-                    "UPDATE runs SET status = ?1, updated_at_ms = ?2
+                    "UPDATE runs
+                     SET status = ?1,
+                         intervention_reason = COALESCE(intervention_reason, ?4),
+                         updated_at_ms = ?2
                      WHERE id = ?3
                        AND status NOT IN ('paused_for_takeover', 'completed', 'failed', 'cancelled')",
-                    params![run_ni, now_ms, run_id],
+                    params![run_ni, now_ms, run_id, reason],
                 )?;
             }
             Ok(())
@@ -2322,13 +2343,17 @@ impl FactoryStore {
                 )
                 .optional()?
                 .flatten();
+            let exit_reason = format!(
+                "Stage harness process for attempt `{attempt_id}` exited unexpectedly before calling `factory_complete_stage`."
+            );
             tx.execute(
                 "UPDATE stage_attempts
                  SET status = ?1,
+                     intervention_reason = COALESCE(intervention_reason, ?5),
                      ended_at_ms = COALESCE(ended_at_ms, ?2),
                      process_exited_at_ms = ?2
                  WHERE id = ?3 AND run_id = ?4",
-                params![att_ni, exited_at_ms, attempt_id, run_id],
+                params![att_ni, exited_at_ms, attempt_id, run_id, exit_reason],
             )?;
             if let Some(ref cid) = change_id {
                 tx.execute(
@@ -2342,17 +2367,23 @@ impl FactoryStore {
                 let agg = aggregate_run_status_from_changes(&all_chs);
                 let agg_s = encode_enum(&agg)?;
                 tx.execute(
-                    "UPDATE runs SET status = ?1, updated_at_ms = ?2
+                    "UPDATE runs
+                     SET status = ?1,
+                         intervention_reason = CASE WHEN ?1 = 'needs_intervention' THEN COALESCE(intervention_reason, ?4) ELSE NULL END,
+                         updated_at_ms = ?2
                      WHERE id = ?3
                        AND status NOT IN ('paused_for_takeover', 'completed', 'failed', 'cancelled')",
-                    params![agg_s, exited_at_ms, run_id],
+                    params![agg_s, exited_at_ms, run_id, exit_reason],
                 )?;
             } else {
                 tx.execute(
-                    "UPDATE runs SET status = ?1, updated_at_ms = ?2
+                    "UPDATE runs
+                     SET status = ?1,
+                         intervention_reason = COALESCE(intervention_reason, ?4),
+                         updated_at_ms = ?2
                      WHERE id = ?3
                        AND status NOT IN ('paused_for_takeover', 'completed', 'failed', 'cancelled')",
-                    params![run_ni, exited_at_ms, run_id],
+                    params![run_ni, exited_at_ms, run_id, exit_reason],
                 )?;
             }
             Ok(())
@@ -2370,6 +2401,22 @@ impl FactoryStore {
             )
             .optional()?;
         Ok(exited.flatten().is_some())
+    }
+
+    /// Record `process_exited_at_ms` on an attempt after its non-takeover Rex block has been
+    /// terminated (freeing its node concurrency slot without altering its historical status — PR 0).
+    pub fn mark_attempt_process_exited_only(
+        &self,
+        attempt_id: &str,
+        exited_at_ms: i64,
+    ) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE stage_attempts
+             SET process_exited_at_ms = COALESCE(process_exited_at_ms, ?1)
+             WHERE id = ?2",
+            params![exited_at_ms, attempt_id],
+        )?;
+        Ok(())
     }
 
     /// Atomically clean up a rejected or failed manual M0 launch across Attempt, Run, AND
@@ -2958,9 +3005,9 @@ impl FactoryStore {
         self.conn.execute(
             "INSERT INTO runs (
                 id, requirement_id, workflow_id, workflow_yaml, harness_id, node_id, node_group_id, status, current_stage,
-                workspace_json, workspace_materialized, pr_set_json, created_at_ms, updated_at_ms
+                intervention_reason, workspace_json, workspace_materialized, pr_set_json, created_at_ms, updated_at_ms
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(id) DO UPDATE SET
                workflow_id = excluded.workflow_id,
                workflow_yaml = excluded.workflow_yaml,
@@ -2969,6 +3016,7 @@ impl FactoryStore {
                node_group_id = excluded.node_group_id,
                status = excluded.status,
                current_stage = excluded.current_stage,
+               intervention_reason = excluded.intervention_reason,
                workspace_json = excluded.workspace_json,
                workspace_materialized = excluded.workspace_materialized,
                pr_set_json = excluded.pr_set_json,
@@ -2983,6 +3031,7 @@ impl FactoryStore {
                 run.node_group_id,
                 status,
                 run.current_stage,
+                run.intervention_reason,
                 workspace_json,
                 i64::from(run.workspace_materialized),
                 pr_set_json,
@@ -3084,15 +3133,54 @@ impl FactoryStore {
         current_stage: Option<&str>,
         updated_at_ms: i64,
     ) -> StoreResult<()> {
+        self.update_run_status_with_reason(run_id, status, current_stage, None, updated_at_ms)
+    }
+
+    /// Update a Run's status and optional `current_stage`, setting `intervention_reason` when
+    /// `status == RunStatus::NeedsIntervention` and clearing it automatically on non-intervention
+    /// transitions (PR 0).
+    pub fn update_run_status_with_reason(
+        &self,
+        run_id: &str,
+        status: RunStatus,
+        current_stage: Option<&str>,
+        intervention_reason: Option<&str>,
+        updated_at_ms: i64,
+    ) -> StoreResult<()> {
         let status_s = encode_enum(&status)?;
-        let affected = if let Some(stage) = current_stage {
+        let clean_reason = intervention_reason.map(str::trim).filter(|s| !s.is_empty());
+        let affected = if status == RunStatus::NeedsIntervention {
+            if let Some(stage) = current_stage {
+                self.conn.execute(
+                    "UPDATE runs
+                     SET status = ?1, current_stage = ?2,
+                         intervention_reason = COALESCE(?3, intervention_reason),
+                         updated_at_ms = ?4
+                     WHERE id = ?5",
+                    params![status_s, stage, clean_reason, updated_at_ms, run_id],
+                )?
+            } else {
+                self.conn.execute(
+                    "UPDATE runs
+                     SET status = ?1,
+                         intervention_reason = COALESCE(?2, intervention_reason),
+                         updated_at_ms = ?3
+                     WHERE id = ?4",
+                    params![status_s, clean_reason, updated_at_ms, run_id],
+                )?
+            }
+        } else if let Some(stage) = current_stage {
             self.conn.execute(
-                "UPDATE runs SET status = ?1, current_stage = ?2, updated_at_ms = ?3 WHERE id = ?4",
+                "UPDATE runs
+                 SET status = ?1, current_stage = ?2, intervention_reason = NULL, updated_at_ms = ?3
+                 WHERE id = ?4",
                 params![status_s, stage, updated_at_ms, run_id],
             )?
         } else {
             self.conn.execute(
-                "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                "UPDATE runs
+                 SET status = ?1, intervention_reason = NULL, updated_at_ms = ?2
+                 WHERE id = ?3",
                 params![status_s, updated_at_ms, run_id],
             )?
         };
@@ -3105,10 +3193,866 @@ impl FactoryStore {
         Ok(())
     }
 
+    /// Persist a durable plain-English `intervention_reason` on `runs` and optionally a specific
+    /// `stage_attempts` row (PR 0).
+    pub fn record_intervention_reason(
+        &self,
+        run_id: &str,
+        attempt_id: Option<&str>,
+        reason: &str,
+        updated_at_ms: i64,
+    ) -> StoreResult<()> {
+        let trimmed = reason.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        self.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE runs SET intervention_reason = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                params![trimmed, updated_at_ms, run_id],
+            )?;
+            if let Some(att_id) = attempt_id {
+                tx.execute(
+                    "UPDATE stage_attempts SET intervention_reason = ?1 WHERE id = ?2 AND run_id = ?3",
+                    params![trimmed, att_id, run_id],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Reset a stuck `NeedsIntervention` stage attempt back to unconsumed `Succeeded` ONLY when
+    /// it holds an authentic recorded completion verdict (`verdict IS NOT NULL`, never synthesizing
+    /// a passing verdict for crashed/incomplete attempts — PR 0 P0 #3) and is still the current
+    /// latest workflow attempt in its `(run_id, change_id)` scope!
+    pub fn prepare_stuck_attempt_for_reingest(
+        &self,
+        run_id: &str,
+        attempt_id: &str,
+        updated_at_ms: i64,
+    ) -> StoreResult<()> {
+        self.with_write_tx(|tx| {
+            Self::assert_no_run_takeover_tx(tx, run_id)?;
+            struct ReingestAttemptMeta {
+                change_id: Option<String>,
+                status: String,
+                verdict: Option<String>,
+                consumed_at_ms: Option<i64>,
+            }
+            let meta: Option<ReingestAttemptMeta> = tx
+                .query_row(
+                    "SELECT change_id, status, verdict, consumed_at_ms
+                     FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
+                    params![attempt_id, run_id],
+                    |r| {
+                        Ok(ReingestAttemptMeta {
+                            change_id: r.get(0)?,
+                            status: r.get(1)?,
+                            verdict: r.get(2)?,
+                            consumed_at_ms: r.get(3)?,
+                        })
+                    },
+                )
+                .optional()?;
+            let Some(ReingestAttemptMeta {
+                change_id,
+                status: status_s,
+                verdict: verdict_s,
+                consumed_at_ms: consumed_at,
+            }) = meta
+            else {
+                return Err(StoreError::NotFound {
+                    entity: "stage_attempt",
+                    id: attempt_id.to_string(),
+                });
+            };
+            let run_status: String = tx.query_row(
+                "SELECT status FROM runs WHERE id = ?1",
+                params![run_id],
+                |r| r.get(0),
+            )?;
+            if run_status != "needs_intervention" && status_s != "needs_intervention" {
+                return Err(StoreError::TransitionConflict(format!(
+                    "run `{run_id}` (`{run_status}`) / attempt `{attempt_id}` (`{status_s}`) is not in `needs_intervention`"
+                )));
+            }
+            if consumed_at.is_some() {
+                return Err(StoreError::TransitionConflict(format!(
+                    "attempt `{attempt_id}` was already consumed and cannot be re-ingested; use Retry Stage instead"
+                )));
+            }
+            let Some(authentic_verdict) = verdict_s else {
+                return Err(StoreError::TransitionConflict(format!(
+                    "attempt `{attempt_id}` exited without an authentic completion verdict and cannot be re-ingested; use Retry Stage instead"
+                )));
+            };
+            if let Some(cid) = change_id.as_deref() {
+                Self::assert_change_recoverable_tx(tx, run_id, cid)?;
+                Self::retire_dead_controller_if_blocking_tx(tx, run_id, Some(cid), updated_at_ms)?;
+            } else {
+                Self::retire_dead_controller_if_blocking_tx(tx, run_id, None, updated_at_ms)?;
+            }
+            let latest = Self::latest_workflow_attempt_id_tx(tx, run_id, change_id.as_deref())?;
+            if latest.as_deref() != Some(attempt_id) {
+                return Err(StoreError::TransitionConflict(format!(
+                    "attempt `{attempt_id}` is no longer the latest attempt for run `{run_id}`"
+                )));
+            }
+            let restored_status = if authentic_verdict == "pass" {
+                "succeeded"
+            } else if authentic_verdict == "backtrack_implement"
+                || authentic_verdict == "backtrack_plan"
+            {
+                "failed"
+            } else {
+                return Err(StoreError::TransitionConflict(format!(
+                    "attempt `{attempt_id}` verdict `{authentic_verdict}` is not eligible for artifact re-ingestion; use Retry Stage instead"
+                )));
+            };
+            if let Some(cid) = change_id.as_deref() {
+                tx.execute(
+                    "UPDATE changes SET status = 'running', updated_at_ms = ?1
+                     WHERE id = ?2 AND run_id = ?3 AND status = 'needs_intervention'",
+                    params![updated_at_ms, cid, run_id],
+                )?;
+            }
+            tx.execute(
+                "UPDATE stage_attempts
+                 SET status = ?1,
+                     ended_at_ms = COALESCE(ended_at_ms, ?2)
+                 WHERE id = ?3 AND run_id = ?4",
+                params![restored_status, updated_at_ms, attempt_id, run_id],
+            )?;
+            if change_id.is_some() {
+                self.recompute_run_status_and_reason_for_changes_tx(tx, run_id, None, updated_at_ms)?;
+            } else {
+                tx.execute(
+                    "UPDATE runs SET status = 'running', intervention_reason = NULL, updated_at_ms = ?1
+                     WHERE id = ?2",
+                    params![updated_at_ms, run_id],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// If the latest attempt in `(run_id, change_id)` is a crashed/exited unconsumed
+    /// `factory-controller-recover` attempt (`status == 'needs_intervention'` AND
+    /// `process_exited_at_ms IS NOT NULL`), retire it atomically (`consumed_at_ms = now_ms`) so the
+    /// operator can recover its parent stuck workflow stage without being permanently blocked
+    /// (PR 0 P1 #3). Refuses to retire a live or ambiguous (non-exited) controller attempt!
+    fn retire_dead_controller_if_blocking_tx(
+        tx: &Connection,
+        run_id: &str,
+        change_id: Option<&str>,
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        struct TopAttempt {
+            id: String,
+            stage_id: String,
+            status: String,
+            consumed_at_ms: Option<i64>,
+            process_exited_at_ms: Option<i64>,
+        }
+        let top: Option<TopAttempt> = match change_id {
+            None => tx
+                .query_row(
+                    "SELECT id, stage_id, status, consumed_at_ms, process_exited_at_ms
+                     FROM stage_attempts
+                     WHERE run_id = ?1 AND change_id IS NULL
+                       AND NOT (stage_id = 'factory-controller-recover' AND consumed_at_ms IS NOT NULL)
+                     ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
+                    params![run_id],
+                    |r| {
+                        Ok(TopAttempt {
+                            id: r.get(0)?,
+                            stage_id: r.get(1)?,
+                            status: r.get(2)?,
+                            consumed_at_ms: r.get(3)?,
+                            process_exited_at_ms: r.get(4)?,
+                        })
+                    },
+                )
+                .optional()?,
+            Some(cid) => tx
+                .query_row(
+                    "SELECT id, stage_id, status, consumed_at_ms, process_exited_at_ms
+                     FROM stage_attempts
+                     WHERE run_id = ?1 AND change_id = ?2
+                       AND NOT (stage_id = 'factory-controller-recover' AND consumed_at_ms IS NOT NULL)
+                     ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
+                    params![run_id, cid],
+                    |r| {
+                        Ok(TopAttempt {
+                            id: r.get(0)?,
+                            stage_id: r.get(1)?,
+                            status: r.get(2)?,
+                            consumed_at_ms: r.get(3)?,
+                            process_exited_at_ms: r.get(4)?,
+                        })
+                    },
+                )
+                .optional()?,
+        };
+        if let Some(t) = top
+            && t.stage_id == CONTROLLER_RECOVER_STAGE_ID
+            && t.consumed_at_ms.is_none()
+        {
+            if t.status == "needs_intervention" && t.process_exited_at_ms.is_some() {
+                tx.execute(
+                    "UPDATE stage_attempts
+                     SET consumed_at_ms = ?1
+                     WHERE id = ?2 AND run_id = ?3 AND consumed_at_ms IS NULL",
+                    params![now_ms, t.id, run_id],
+                )?;
+            } else {
+                return Err(StoreError::TransitionConflict(format!(
+                    "controller attempt `{}` is still active or unconfirmed (`status={}`, `exited={:?}`); wait for exit or terminate it before recovering its parent",
+                    t.id, t.status, t.process_exited_at_ms
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Recompute aggregate `runs.status` and remaining `runs.intervention_reason` across ALL
+    /// Changes of `run_id` inside an active write transaction so recovering one Change NEVER hides
+    /// a sibling Change still in `NeedsIntervention` (PR 0 P1 #4)!
+    fn recompute_run_status_and_reason_for_changes_tx(
+        &self,
+        tx: &Connection,
+        run_id: &str,
+        current_stage: Option<&str>,
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        let changes = self.list_changes(Some(run_id), None)?;
+        let agg = aggregate_run_status_from_changes(&changes);
+        let agg_s = encode_enum(&agg)?;
+        let remaining_reason: Option<String> = if agg == RunStatus::NeedsIntervention {
+            tx.query_row(
+                "SELECT a.intervention_reason
+                 FROM stage_attempts a
+                 JOIN changes c ON c.id = a.change_id
+                 WHERE a.run_id = ?1
+                   AND c.status = 'needs_intervention'
+                   AND a.intervention_reason IS NOT NULL
+                 ORDER BY a.started_at_ms DESC, a.rowid DESC LIMIT 1",
+                params![run_id],
+                |r| r.get(0),
+            )
+            .optional()?
+        } else {
+            None
+        };
+        if let Some(st) = current_stage {
+            tx.execute(
+                "UPDATE runs
+                 SET status = ?1,
+                     current_stage = ?2,
+                     intervention_reason = ?3,
+                     updated_at_ms = ?4
+                 WHERE id = ?5",
+                params![agg_s, st, remaining_reason, now_ms, run_id],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE runs
+                 SET status = ?1,
+                     intervention_reason = ?2,
+                     updated_at_ms = ?3
+                 WHERE id = ?4",
+                params![agg_s, remaining_reason, now_ms, run_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Atomically escalate a completed workflow stage attempt into `NeedsIntervention` (keeping
+    /// `stage_attempts.status = 'needs_intervention'` and recording `intervention_reason` on BOTH
+    /// attempt and Run so both automatic `factory-controller` and manual operator recovery have a
+    /// valid recoverable target — PR 0 P1 #1).
+    pub fn transition_completed_attempt_to_intervention(
+        &self,
+        run_id: &str,
+        attempt_id: &str,
+        change_id: Option<&str>,
+        reason: &str,
+        mark_consumed: bool,
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        let trimmed = reason.trim();
+        self.with_write_tx(|tx| {
+            verify_consumable_parent_attempt(tx, run_id, attempt_id)?;
+            if mark_consumed {
+                tx.execute(
+                    "UPDATE stage_attempts
+                     SET status = 'needs_intervention',
+                         intervention_reason = ?1,
+                         consumed_at_ms = ?2
+                     WHERE id = ?3 AND run_id = ?4",
+                    params![trimmed, now_ms, attempt_id, run_id],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE stage_attempts
+                     SET status = 'needs_intervention',
+                         intervention_reason = ?1
+                     WHERE id = ?2 AND run_id = ?3",
+                    params![trimmed, attempt_id, run_id],
+                )?;
+            }
+            if let Some(cid) = change_id {
+                tx.execute(
+                    "UPDATE changes SET status = 'needs_intervention', updated_at_ms = ?1
+                     WHERE id = ?2 AND run_id = ?3
+                       AND status NOT IN ('merged', 'superseded', 'cancelled', 'paused_for_takeover')",
+                    params![now_ms, cid, run_id],
+                )?;
+            }
+            tx.execute(
+                "UPDATE runs
+                 SET status = 'needs_intervention',
+                     intervention_reason = ?1,
+                     updated_at_ms = ?2
+                 WHERE id = ?3",
+                params![trimmed, now_ms, run_id],
+            )?;
+            tx.execute(
+                "UPDATE requirements SET status = 'waiting_for_human'
+                 WHERE id = (SELECT requirement_id FROM runs WHERE id = ?1)",
+                params![run_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    fn assert_no_run_takeover_tx(tx: &Connection, run_id: &str) -> StoreResult<()> {
+        let run_status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM runs WHERE id = ?1",
+                params![run_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match run_status.as_deref() {
+            None => {
+                return Err(StoreError::NotFound {
+                    entity: "run",
+                    id: run_id.to_string(),
+                });
+            }
+            Some("paused_for_takeover") => {
+                return Err(StoreError::TransitionConflict(format!(
+                    "run `{run_id}` is paused for Human Takeover; release takeover first"
+                )));
+            }
+            Some("completed" | "failed" | "cancelled") => {
+                return Err(StoreError::TransitionConflict(format!(
+                    "run `{run_id}` is already terminal"
+                )));
+            }
+            _ => {}
+        }
+        let att_paused: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM stage_attempts WHERE run_id = ?1 AND status = 'paused_for_takeover'",
+            params![run_id],
+            |r| r.get(0),
+        )?;
+        let ch_paused: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM changes WHERE run_id = ?1 AND status = 'paused_for_takeover'",
+            params![run_id],
+            |r| r.get(0),
+        )?;
+        if att_paused > 0 || ch_paused > 0 {
+            return Err(StoreError::TransitionConflict(format!(
+                "run `{run_id}` has an active Human Takeover lease; release takeover first"
+            )));
+        }
+        Ok(())
+    }
+
+    fn assert_change_recoverable_tx(
+        tx: &Connection,
+        run_id: &str,
+        change_id: &str,
+    ) -> StoreResult<()> {
+        let row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT plan_id, status FROM changes WHERE id = ?1 AND run_id = ?2",
+                params![change_id, run_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((plan_id, ch_status)) = row else {
+            return Err(StoreError::NotFound {
+                entity: "change",
+                id: change_id.to_string(),
+            });
+        };
+        if matches!(
+            ch_status.as_str(),
+            "merged" | "superseded" | "cancelled" | "paused_for_takeover"
+        ) {
+            return Err(StoreError::TransitionConflict(format!(
+                "change `{change_id}` is `{ch_status}` and cannot be recovered"
+            )));
+        }
+        let active_plan: Option<String> = tx
+            .query_row(
+                "SELECT id FROM plans WHERE run_id = ?1 AND status = 'active'",
+                params![run_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if active_plan.as_deref() != Some(plan_id.as_str()) {
+            return Err(StoreError::TransitionConflict(format!(
+                "change `{change_id}` belongs to non-active plan `{plan_id}`"
+            )));
+        }
+        Ok(())
+    }
+
+    fn latest_workflow_attempt_id_tx(
+        tx: &Connection,
+        run_id: &str,
+        change_id: Option<&str>,
+    ) -> StoreResult<Option<String>> {
+        match change_id {
+            None => Ok(tx
+                .query_row(
+                    "SELECT id FROM stage_attempts
+                     WHERE run_id = ?1
+                       AND change_id IS NULL
+                       AND NOT (stage_id = 'factory-controller-recover' AND consumed_at_ms IS NOT NULL)
+                     ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
+                    params![run_id],
+                    |r| r.get(0),
+                )
+                .optional()?),
+            Some(cid) => Ok(tx
+                .query_row(
+                    "SELECT id FROM stage_attempts
+                     WHERE run_id = ?1
+                       AND change_id = ?2
+                       AND NOT (stage_id = 'factory-controller-recover' AND consumed_at_ms IS NOT NULL)
+                     ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
+                    params![run_id, cid],
+                    |r| r.get(0),
+                )
+                .optional()?),
+        }
+    }
+
+    /// Persist a custom recovery prompt (controller/retry prompt + operator notes) on an attempt
+    /// so deferred FIFO launches & daemon restarts reconstruct it faithfully (PR 0 P1 #10).
+    pub fn get_attempt_recovery_prompt(&self, attempt_id: &str) -> StoreResult<Option<String>> {
+        let raw: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT recovery_context_json FROM stage_attempts WHERE id = ?1",
+                params![attempt_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(Some(json_str)) = raw else {
+            return Ok(None);
+        };
+        let v: serde_json::Value = serde_json::from_str(&json_str)?;
+        Ok(v.get("prompt")
+            .and_then(|p| p.as_str())
+            .map(ToOwned::to_owned))
+    }
+
+    /// Atomically create a `factory-controller-recover` attempt for a currently stuck `NeedsIntervention`
+    /// attempt, restoring Change (if Change-scoped and on the active Plan) and Run to `Running`
+    /// inside ONE `BEGIN IMMEDIATE` transaction (PR 0 P0 #2 & P0 #4 & P1 #10).
+    pub fn create_controller_recovery_attempt_atomic(
+        &self,
+        run_id: &str,
+        stuck_attempt_id: &str,
+        controller_attempt: &StageAttempt,
+        recovery_prompt: &str,
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        let recovery_json = serde_json::json!({ "prompt": recovery_prompt }).to_string();
+        self.with_write_tx(|tx| {
+            Self::assert_no_run_takeover_tx(tx, run_id)?;
+            let meta: Option<(Option<String>, String, Option<i64>)> = tx
+                .query_row(
+                    "SELECT change_id, status, consumed_at_ms
+                     FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
+                    params![stuck_attempt_id, run_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((change_id, att_status, _consumed)) = meta else {
+                return Err(StoreError::NotFound {
+                    entity: "stage_attempt",
+                    id: stuck_attempt_id.to_string(),
+                });
+            };
+            let run_status: String = tx.query_row(
+                "SELECT status FROM runs WHERE id = ?1",
+                params![run_id],
+                |r| r.get(0),
+            )?;
+            if run_status != "needs_intervention" && att_status != "needs_intervention" {
+                return Err(StoreError::TransitionConflict(format!(
+                    "run `{run_id}` / attempt `{stuck_attempt_id}` is not in `needs_intervention`"
+                )));
+            }
+            Self::retire_dead_controller_if_blocking_tx(tx, run_id, change_id.as_deref(), now_ms)?;
+            let latest = Self::latest_workflow_attempt_id_tx(tx, run_id, change_id.as_deref())?;
+            if latest.as_deref() != Some(stuck_attempt_id) {
+                return Err(StoreError::TransitionConflict(format!(
+                    "attempt `{stuck_attempt_id}` is no longer the latest attempt for run `{run_id}`"
+                )));
+            }
+            if let Some(cid) = change_id.as_deref() {
+                Self::assert_change_recoverable_tx(tx, run_id, cid)?;
+                tx.execute(
+                    "UPDATE changes SET status = 'running', updated_at_ms = ?1
+                     WHERE id = ?2 AND run_id = ?3",
+                    params![now_ms, cid, run_id],
+                )?;
+            }
+            self.upsert_stage_attempt(controller_attempt)?;
+            tx.execute(
+                "UPDATE stage_attempts SET recovery_context_json = ?1 WHERE id = ?2",
+                params![recovery_json, controller_attempt.id],
+            )?;
+            if change_id.is_some() {
+                self.recompute_run_status_and_reason_for_changes_tx(
+                    tx,
+                    run_id,
+                    Some(&controller_attempt.stage_id),
+                    now_ms,
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE runs
+                     SET status = 'running',
+                         current_stage = ?1,
+                         intervention_reason = NULL,
+                         updated_at_ms = ?2
+                     WHERE id = ?3",
+                    params![controller_attempt.stage_id, now_ms, run_id],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Atomically consume a completed `factory-controller-recover` attempt (`reingest`), update
+    /// repaired artifact SHA-256 digests on `stuck_attempt_id`, and reset `stuck_attempt_id` for
+    /// re-ingestion in ONE `BEGIN IMMEDIATE` transaction (PR 0 P0 #3, P0 #5, P0 #6).
+    pub fn commit_controller_reingest_atomic(
+        &self,
+        run_id: &str,
+        controller_attempt_id: &str,
+        stuck_attempt_id: &str,
+        repaired_artifacts: &[ArtifactRecord],
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        self.with_write_tx(|tx| {
+            Self::assert_no_run_takeover_tx(tx, run_id)?;
+            verify_consumable_parent_attempt(tx, run_id, controller_attempt_id)?;
+
+            let meta: Option<(Option<String>, Option<String>, Option<i64>)> = tx
+                .query_row(
+                    "SELECT change_id, verdict, consumed_at_ms
+                     FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
+                    params![stuck_attempt_id, run_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((change_id, verdict_s, consumed_at)) = meta else {
+                return Err(StoreError::NotFound {
+                    entity: "stage_attempt",
+                    id: stuck_attempt_id.to_string(),
+                });
+            };
+            if consumed_at.is_some() {
+                return Err(StoreError::TransitionConflict(format!(
+                    "stuck attempt `{stuck_attempt_id}` was already consumed and cannot be re-ingested"
+                )));
+            }
+            let Some(authentic_verdict) = verdict_s else {
+                return Err(StoreError::TransitionConflict(format!(
+                    "stuck attempt `{stuck_attempt_id}` has no authentic completion verdict; retry_stage is required"
+                )));
+            };
+            let restored_status = match authentic_verdict.as_str() {
+                "pass" => "succeeded",
+                "backtrack_implement" | "backtrack_plan" => "failed",
+                other => {
+                    return Err(StoreError::TransitionConflict(format!(
+                        "stuck attempt `{stuck_attempt_id}` verdict `{other}` cannot be re-ingested"
+                    )));
+                }
+            };
+            if let Some(cid) = change_id.as_deref() {
+                Self::assert_change_recoverable_tx(tx, run_id, cid)?;
+                tx.execute(
+                    "UPDATE changes SET status = 'running', updated_at_ms = ?1
+                     WHERE id = ?2 AND run_id = ?3",
+                    params![now_ms, cid, run_id],
+                )?;
+            }
+            // Finalize controller attempt as terminal & consumed (freeing node capacity!).
+            tx.execute(
+                "UPDATE stage_attempts
+                 SET status = 'succeeded',
+                     consumed_at_ms = ?1,
+                     ended_at_ms = COALESCE(ended_at_ms, ?1),
+                     process_exited_at_ms = COALESCE(process_exited_at_ms, ?1)
+                 WHERE id = ?2 AND run_id = ?3",
+                params![now_ms, controller_attempt_id, run_id],
+            )?;
+            // Update repaired artifact records with exact verified digests!
+            for art in repaired_artifacts {
+                if !art.has_valid_sha256() {
+                    return Err(StoreError::InvalidArtifactDigest {
+                        artifact_id: art.id.clone(),
+                        sha256: art.sha256.clone(),
+                    });
+                }
+                tx.execute(
+                    "DELETE FROM artifacts WHERE attempt_id = ?1 AND rel_path = ?2 AND id != ?3",
+                    params![art.attempt_id, art.rel_path, art.id],
+                )?;
+                self.upsert_artifact(art)?;
+            }
+            tx.execute(
+                "UPDATE stage_attempts
+                 SET status = ?1,
+                     ended_at_ms = COALESCE(ended_at_ms, ?2)
+                 WHERE id = ?3 AND run_id = ?4",
+                params![restored_status, now_ms, stuck_attempt_id, run_id],
+            )?;
+            if change_id.is_some() {
+                self.recompute_run_status_and_reason_for_changes_tx(tx, run_id, None, now_ms)?;
+            } else {
+                tx.execute(
+                    "UPDATE runs
+                     SET status = 'running',
+                         intervention_reason = NULL,
+                         updated_at_ms = ?1
+                     WHERE id = ?2",
+                    params![now_ms, run_id],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Atomically consume a completed `factory-controller-recover` attempt (`retry_stage`),
+    /// retire `stuck_attempt_id`, and insert the new `retry_attempt` with its persisted recovery
+    /// prompt in ONE `BEGIN IMMEDIATE` transaction (PR 0 P0 #6 & P1 #10).
+    pub fn commit_controller_retry_atomic(
+        &self,
+        run_id: &str,
+        controller_attempt_id: &str,
+        stuck_attempt_id: &str,
+        retry_attempt: &StageAttempt,
+        retry_prompt: &str,
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        let recovery_json = serde_json::json!({ "prompt": retry_prompt }).to_string();
+        self.with_write_tx(|tx| {
+            Self::assert_no_run_takeover_tx(tx, run_id)?;
+            verify_consumable_parent_attempt(tx, run_id, controller_attempt_id)?;
+            if let Some(cid) = retry_attempt.change_id.as_deref() {
+                Self::assert_change_recoverable_tx(tx, run_id, cid)?;
+                tx.execute(
+                    "UPDATE changes SET status = 'running', updated_at_ms = ?1
+                     WHERE id = ?2 AND run_id = ?3",
+                    params![now_ms, cid, run_id],
+                )?;
+            }
+            tx.execute(
+                "UPDATE stage_attempts
+                 SET status = 'succeeded',
+                     consumed_at_ms = ?1,
+                     ended_at_ms = COALESCE(ended_at_ms, ?1),
+                     process_exited_at_ms = COALESCE(process_exited_at_ms, ?1)
+                 WHERE id = ?2 AND run_id = ?3",
+                params![now_ms, controller_attempt_id, run_id],
+            )?;
+            tx.execute(
+                "UPDATE stage_attempts
+                 SET consumed_at_ms = COALESCE(consumed_at_ms, ?1)
+                 WHERE id = ?2 AND run_id = ?3",
+                params![now_ms, stuck_attempt_id, run_id],
+            )?;
+            self.upsert_stage_attempt(retry_attempt)?;
+            tx.execute(
+                "UPDATE stage_attempts SET recovery_context_json = ?1 WHERE id = ?2",
+                params![recovery_json, retry_attempt.id],
+            )?;
+            if retry_attempt.change_id.is_some() {
+                self.recompute_run_status_and_reason_for_changes_tx(
+                    tx,
+                    run_id,
+                    Some(&retry_attempt.stage_id),
+                    now_ms,
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE runs
+                     SET status = 'running',
+                         current_stage = ?1,
+                         intervention_reason = NULL,
+                         updated_at_ms = ?2
+                     WHERE id = ?3",
+                    params![retry_attempt.stage_id, now_ms, run_id],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Atomically finalize a `factory-controller-recover` attempt that escalated `needs_human`
+    /// as terminal & consumed (freeing node capacity and preventing unexpected-exit overwrites — PR 0 P1 #9),
+    /// recording the controller's plain-English diagnosis on Run and attempt!
+    pub fn commit_controller_diagnosis_atomic(
+        &self,
+        run_id: &str,
+        controller_attempt_id: &str,
+        stuck_stage_id: &str,
+        change_id: Option<&str>,
+        reason: &str,
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        let trimmed = reason.trim();
+        self.with_write_tx(|tx| {
+            Self::assert_no_run_takeover_tx(tx, run_id)?;
+            verify_consumable_parent_attempt(tx, run_id, controller_attempt_id)?;
+            tx.execute(
+                "UPDATE stage_attempts
+                 SET status = 'succeeded',
+                     intervention_reason = ?1,
+                     consumed_at_ms = ?2,
+                     ended_at_ms = COALESCE(ended_at_ms, ?2),
+                     process_exited_at_ms = COALESCE(process_exited_at_ms, ?2)
+                 WHERE id = ?3 AND run_id = ?4",
+                params![trimmed, now_ms, controller_attempt_id, run_id],
+            )?;
+            if let Some(cid) = change_id {
+                tx.execute(
+                    "UPDATE changes SET status = 'needs_intervention', updated_at_ms = ?1
+                     WHERE id = ?2 AND run_id = ?3
+                       AND status NOT IN ('merged', 'superseded', 'cancelled', 'paused_for_takeover')",
+                    params![now_ms, cid, run_id],
+                )?;
+            }
+            tx.execute(
+                "UPDATE runs
+                 SET status = 'needs_intervention',
+                     current_stage = ?1,
+                     intervention_reason = ?2,
+                     updated_at_ms = ?3
+                 WHERE id = ?4",
+                params![stuck_stage_id, trimmed, now_ms, run_id],
+            )?;
+            tx.execute(
+                "UPDATE requirements SET status = 'waiting_for_human'
+                 WHERE id = (SELECT requirement_id FROM runs WHERE id = ?1)",
+                params![run_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Atomically launch an operator-authorized retry attempt for a currently stuck
+    /// `NeedsIntervention` stage attempt, retiring the stuck attempt and persisting the recovery
+    /// prompt in ONE `BEGIN IMMEDIATE` transaction (PR 0 P0 #3 & P1 #10).
+    pub fn create_operator_retry_attempt_atomic(
+        &self,
+        run_id: &str,
+        stuck_attempt_id: &str,
+        retry_attempt: &StageAttempt,
+        retry_prompt: &str,
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        let recovery_json = serde_json::json!({ "prompt": retry_prompt }).to_string();
+        self.with_write_tx(|tx| {
+            Self::assert_no_run_takeover_tx(tx, run_id)?;
+            let meta: Option<(Option<String>, String)> = tx
+                .query_row(
+                    "SELECT change_id, status FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
+                    params![stuck_attempt_id, run_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((change_id, att_status)) = meta else {
+                return Err(StoreError::NotFound {
+                    entity: "stage_attempt",
+                    id: stuck_attempt_id.to_string(),
+                });
+            };
+            let run_status: String = tx.query_row(
+                "SELECT status FROM runs WHERE id = ?1",
+                params![run_id],
+                |r| r.get(0),
+            )?;
+            if run_status != "needs_intervention" && att_status != "needs_intervention" {
+                return Err(StoreError::TransitionConflict(format!(
+                    "run `{run_id}` / attempt `{stuck_attempt_id}` is not in `needs_intervention`"
+                )));
+            }
+            Self::retire_dead_controller_if_blocking_tx(tx, run_id, change_id.as_deref(), now_ms)?;
+            let latest = Self::latest_workflow_attempt_id_tx(tx, run_id, change_id.as_deref())?;
+            if latest.as_deref() != Some(stuck_attempt_id) {
+                return Err(StoreError::TransitionConflict(format!(
+                    "attempt `{stuck_attempt_id}` is no longer the latest attempt for run `{run_id}`"
+                )));
+            }
+            if let Some(cid) = change_id.as_deref() {
+                Self::assert_change_recoverable_tx(tx, run_id, cid)?;
+                tx.execute(
+                    "UPDATE changes SET status = 'running', updated_at_ms = ?1
+                     WHERE id = ?2 AND run_id = ?3",
+                    params![now_ms, cid, run_id],
+                )?;
+            }
+            tx.execute(
+                "UPDATE stage_attempts
+                 SET consumed_at_ms = COALESCE(consumed_at_ms, ?1)
+                 WHERE id = ?2 AND run_id = ?3",
+                params![now_ms, stuck_attempt_id, run_id],
+            )?;
+            self.upsert_stage_attempt(retry_attempt)?;
+            tx.execute(
+                "UPDATE stage_attempts SET recovery_context_json = ?1 WHERE id = ?2",
+                params![recovery_json, retry_attempt.id],
+            )?;
+            if change_id.is_some() {
+                self.recompute_run_status_and_reason_for_changes_tx(
+                    tx,
+                    run_id,
+                    Some(&retry_attempt.stage_id),
+                    now_ms,
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE runs
+                     SET status = 'running',
+                         current_stage = ?1,
+                         intervention_reason = NULL,
+                         updated_at_ms = ?2
+                     WHERE id = ?3",
+                    params![retry_attempt.stage_id, now_ms, run_id],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn list_runs(&self) -> StoreResult<Vec<Run>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, requirement_id, workflow_id, workflow_yaml, harness_id, node_id, node_group_id, status, current_stage,
-                    workspace_json, workspace_materialized, pr_set_json, created_at_ms, updated_at_ms
+                    intervention_reason, workspace_json, workspace_materialized, pr_set_json, created_at_ms, updated_at_ms
              FROM runs ORDER BY updated_at_ms DESC, id ASC",
         )?;
         let mut rows = stmt.query([])?;
@@ -3117,9 +4061,10 @@ impl FactoryStore {
             let node_s: String = row.get(5)?;
             let node_group_id: Option<String> = row.get(6)?;
             let status_s: String = row.get(7)?;
-            let workspace_s: String = row.get(9)?;
-            let materialized_i: i64 = row.get(10)?;
-            let pr_set_s: String = row.get(11)?;
+            let intervention_reason: Option<String> = row.get(9)?;
+            let workspace_s: String = row.get(10)?;
+            let materialized_i: i64 = row.get(11)?;
+            let pr_set_s: String = row.get(12)?;
             out.push(Run {
                 id: row.get(0)?,
                 requirement_id: row.get(1)?,
@@ -3130,11 +4075,12 @@ impl FactoryStore {
                 node_group_id,
                 status: decode_enum("runs.status", &status_s)?,
                 current_stage: row.get(8)?,
+                intervention_reason,
                 workspace: serde_json::from_str(&workspace_s)?,
                 workspace_materialized: materialized_i != 0,
                 pr_set: serde_json::from_str(&pr_set_s)?,
-                created_at_ms: row.get(12)?,
-                updated_at_ms: row.get(13)?,
+                created_at_ms: row.get(13)?,
+                updated_at_ms: row.get(14)?,
             });
         }
         Ok(out)
@@ -3166,14 +4112,15 @@ impl FactoryStore {
                     id, run_id, change_id, stage_id, stage_kind, board_column, stage_label,
                     attempt_no, parent_attempt_id, transition_reason,
                     node_id, harness_id, persona_id, mux_handle_json, last_event_offset, status, verdict,
-                    outcome_transition, started_at_ms, ended_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+                    outcome_transition, intervention_reason, started_at_ms, ended_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
                  ON CONFLICT(id) DO UPDATE SET
                    harness_id = COALESCE(excluded.harness_id, stage_attempts.harness_id),
                    mux_handle_json = excluded.mux_handle_json,
                    status = excluded.status,
                    verdict = excluded.verdict,
                    outcome_transition = COALESCE(excluded.outcome_transition, stage_attempts.outcome_transition),
+                   intervention_reason = COALESCE(excluded.intervention_reason, stage_attempts.intervention_reason),
                    ended_at_ms = excluded.ended_at_ms",
                 params![
                     attempt.id,
@@ -3194,6 +4141,7 @@ impl FactoryStore {
                     status,
                     verdict,
                     attempt.outcome_transition,
+                    attempt.intervention_reason,
                     attempt.started_at_ms,
                     attempt.ended_at_ms,
                 ],
@@ -3366,41 +4314,32 @@ impl FactoryStore {
                         params![attempt_id, run_id],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )?;
-                let latest_attempt_id: Option<String> = match attempt_change_id.as_deref() {
-                    None => tx
-                        .query_row(
-                            "SELECT id FROM stage_attempts WHERE run_id = ?1 AND change_id IS NULL
-                             ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
-                            params![run_id],
-                            |r| r.get(0),
-                        )
-                        .optional()?,
-                    Some(cid) => tx
-                        .query_row(
-                            "SELECT id FROM stage_attempts WHERE run_id = ?1 AND change_id = ?2
-                             ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
-                            params![run_id, cid],
-                            |r| r.get(0),
-                        )
-                        .optional()?,
-                };
+                let latest_attempt_id =
+                    Self::latest_workflow_attempt_id_tx(tx, run_id, attempt_change_id.as_deref())?;
                 let is_current_unconsumed =
                     latest_attempt_id.as_deref() == Some(attempt_id) && consumed_at_ms.is_none();
 
                 if is_current_unconsumed {
                     let att_status_s = encode_enum(&tr.attempt_status)?;
                     let verdict_s = tr.verdict.as_ref().map(encode_enum).transpose()?;
+                    let clean_reason = tr
+                        .intervention_reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
                     tx.execute(
                         "UPDATE stage_attempts
                          SET status = ?1,
                              verdict = COALESCE(?2, verdict),
                              outcome_transition = COALESCE(?3, outcome_transition),
-                             ended_at_ms = COALESCE(?4, ended_at_ms)
-                         WHERE id = ?5 AND run_id = ?6",
+                             intervention_reason = COALESCE(?4, intervention_reason),
+                             ended_at_ms = COALESCE(?5, ended_at_ms)
+                         WHERE id = ?6 AND run_id = ?7",
                         params![
                             att_status_s,
                             verdict_s,
                             tr.outcome_transition,
+                            clean_reason,
                             tr.ended_at_ms,
                             attempt_id,
                             run_id
@@ -3448,8 +4387,15 @@ impl FactoryStore {
                         let agg_status = aggregate_run_status_from_changes(&changes);
                         let run_status_s = encode_enum(&agg_status)?;
                         tx.execute(
-                            "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
-                            params![run_status_s, tr.updated_at_ms, run_id],
+                            "UPDATE runs
+                             SET status = ?1,
+                                 intervention_reason = CASE
+                                     WHEN ?1 = 'needs_intervention' THEN COALESCE(?3, intervention_reason)
+                                     ELSE NULL
+                                 END,
+                                 updated_at_ms = ?2
+                             WHERE id = ?4",
+                            params![run_status_s, tr.updated_at_ms, clean_reason, run_id],
                         )?;
                     } else {
                         let effective_run_status = if tr.run_status == RunStatus::Running {
@@ -3468,8 +4414,15 @@ impl FactoryStore {
                         };
                         let run_status_s = encode_enum(&effective_run_status)?;
                         tx.execute(
-                            "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
-                            params![run_status_s, tr.updated_at_ms, run_id],
+                            "UPDATE runs
+                             SET status = ?1,
+                                 intervention_reason = CASE
+                                     WHEN ?1 = 'needs_intervention' THEN COALESCE(?3, intervention_reason)
+                                     ELSE NULL
+                                 END,
+                                 updated_at_ms = ?2
+                             WHERE id = ?4",
+                            params![run_status_s, tr.updated_at_ms, clean_reason, run_id],
                         )?;
                     }
                 }
@@ -3730,15 +4683,21 @@ impl FactoryStore {
             "SELECT a.run_id, a.id
              FROM stage_attempts a
              JOIN runs r ON r.id = a.run_id
+             LEFT JOIN changes c ON c.id = a.change_id
              WHERE a.verdict IS NOT NULL
                AND a.consumed_at_ms IS NULL
                AND COALESCE(a.transition_reason, '') != 'manual_m0_launch'
                AND a.status NOT IN ('paused_for_takeover', 'needs_intervention')
-               AND r.status NOT IN ('paused_for_takeover', 'needs_intervention', 'cancelled')
+               AND r.status NOT IN ('paused_for_takeover', 'cancelled')
+               AND (
+                 (a.change_id IS NULL AND r.status != 'needs_intervention')
+                 OR (a.change_id IS NOT NULL AND c.status NOT IN ('paused_for_takeover', 'needs_intervention', 'merged', 'superseded', 'cancelled'))
+               )
                AND a.id = (
                    SELECT a2.id FROM stage_attempts a2
                    WHERE a2.run_id = a.run_id
                      AND ((a.change_id IS NULL AND a2.change_id IS NULL) OR a2.change_id = a.change_id)
+                     AND NOT (a2.stage_id = 'factory-controller-recover' AND a2.consumed_at_ms IS NOT NULL)
                    ORDER BY a2.started_at_ms DESC, a2.rowid DESC LIMIT 1
                )
              ORDER BY a.started_at_ms ASC, a.rowid ASC",
@@ -3765,37 +4724,21 @@ impl FactoryStore {
         let Some((change_id, None)) = meta else {
             return Ok(false);
         };
-        let latest: Option<String> = match change_id.as_deref() {
-            None => self
-                .conn
-                .query_row(
-                    "SELECT id FROM stage_attempts WHERE run_id = ?1 AND change_id IS NULL
-                     ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
-                    params![run_id],
-                    |r| r.get(0),
-                )
-                .optional()?,
-            Some(cid) => self
-                .conn
-                .query_row(
-                    "SELECT id FROM stage_attempts WHERE run_id = ?1 AND change_id = ?2
-                     ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
-                    params![run_id, cid],
-                    |r| r.get(0),
-                )
-                .optional()?,
-        };
+        let latest = Self::latest_workflow_attempt_id_tx(&self.conn, run_id, change_id.as_deref())?;
         Ok(latest.as_deref() == Some(attempt_id))
     }
 
     /// Atomically escalate `runs.status = 'needs_intervention'` ONLY if `attempt_id` is STILL
-    /// the latest attempt within its `(run_id, change_id)` scope AND unconsumed (P1 & P1 #13).
+    /// the latest attempt within its `(run_id, change_id)` scope AND unconsumed (P1 & P1 #13),
+    /// persisting `reason` on BOTH the stuck `stage_attempts` row and `runs` row (PR 0).
     pub fn escalate_run_if_attempt_current_unconsumed(
         &self,
         run_id: &str,
         attempt_id: &str,
+        reason: Option<&str>,
         updated_at_ms: i64,
     ) -> StoreResult<bool> {
+        let clean_reason = reason.map(str::trim).filter(|s| !s.is_empty());
         self.with_write_tx(|tx| {
             let meta: Option<(Option<String>, Option<i64>)> = tx
                 .query_row(
@@ -3807,24 +4750,7 @@ impl FactoryStore {
             let Some((change_id, None)) = meta else {
                 return Ok(false);
             };
-            let latest: Option<String> = match change_id.as_deref() {
-                None => tx
-                    .query_row(
-                        "SELECT id FROM stage_attempts WHERE run_id = ?1 AND change_id IS NULL
-                         ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
-                        params![run_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?,
-                Some(cid) => tx
-                    .query_row(
-                        "SELECT id FROM stage_attempts WHERE run_id = ?1 AND change_id = ?2
-                         ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
-                        params![run_id, cid],
-                        |r| r.get(0),
-                    )
-                    .optional()?,
-            };
+            let latest = Self::latest_workflow_attempt_id_tx(tx, run_id, change_id.as_deref())?;
             if latest.as_deref() != Some(attempt_id) {
                 return Ok(false);
             }
@@ -3836,14 +4762,19 @@ impl FactoryStore {
                 )?;
             }
             tx.execute(
-                "UPDATE stage_attempts SET status = 'needs_intervention'
+                "UPDATE stage_attempts
+                 SET status = 'needs_intervention',
+                     intervention_reason = COALESCE(?3, intervention_reason)
                  WHERE id = ?1 AND run_id = ?2 AND status != 'paused_for_takeover'",
-                params![attempt_id, run_id],
+                params![attempt_id, run_id, clean_reason],
             )?;
             tx.execute(
-                "UPDATE runs SET status = 'needs_intervention', updated_at_ms = ?1
+                "UPDATE runs
+                 SET status = 'needs_intervention',
+                     intervention_reason = COALESCE(?3, intervention_reason),
+                     updated_at_ms = ?1
                  WHERE id = ?2 AND status != 'paused_for_takeover'",
-                params![updated_at_ms, run_id],
+                params![updated_at_ms, run_id, clean_reason],
             )?;
             Ok(true)
         })
@@ -4438,12 +5369,21 @@ impl FactoryStore {
             )?;
             if let Some(ref pj) = pr_json {
                 tx.execute(
-                    "UPDATE runs SET status = ?1, pr_set_json = ?2, updated_at_ms = ?3 WHERE id = ?4",
+                    "UPDATE runs
+                     SET status = ?1,
+                         pr_set_json = ?2,
+                         intervention_reason = CASE WHEN ?1 = 'needs_intervention' THEN intervention_reason ELSE NULL END,
+                         updated_at_ms = ?3
+                     WHERE id = ?4",
                     params![run_status_s, pj, now_ms, run_id],
                 )?;
             } else {
                 tx.execute(
-                    "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                    "UPDATE runs
+                     SET status = ?1,
+                         intervention_reason = CASE WHEN ?1 = 'needs_intervention' THEN intervention_reason ELSE NULL END,
+                         updated_at_ms = ?2
+                     WHERE id = ?3",
                     params![run_status_s, now_ms, run_id],
                 )?;
             }
@@ -4614,12 +5554,13 @@ impl FactoryStore {
                 )));
             }
 
-            // Ensure the gated attempt is still the latest attempt AND succeeded/passed/consumed (P0).
-            let latest_att_id: String = tx.query_row(
-                "SELECT id FROM stage_attempts WHERE run_id = ?1 ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
-                params![run_id],
-                |r| r.get(0),
-            )?;
+            // Ensure the gated attempt is still the latest workflow attempt (ignoring already-consumed
+            // offside `factory-controller-recover` rows — PR 0 P1 #7) AND succeeded/passed/consumed (P0).
+            let latest_att_id = Self::latest_workflow_attempt_id_tx(tx, run_id, None)?
+                .ok_or_else(|| StoreError::NotFound {
+                    entity: "stage_attempt",
+                    id: g_att.clone(),
+                })?;
             if latest_att_id != g_att {
                 return Err(StoreError::TransitionConflict(format!(
                     "gate `{gate_id}` belongs to stale attempt `{g_att}` (latest is `{latest_att_id}`)"
@@ -4895,13 +5836,13 @@ impl FactoryStore {
             "SELECT id, run_id, change_id, stage_id, stage_kind, board_column, stage_label,
                     attempt_no, parent_attempt_id, transition_reason,
                     node_id, harness_id, persona_id, mux_handle_json, last_event_offset, status, verdict,
-                    outcome_transition, started_at_ms, ended_at_ms
+                    outcome_transition, intervention_reason, started_at_ms, ended_at_ms
              FROM stage_attempts WHERE run_id = ?1 ORDER BY started_at_ms ASC, rowid ASC"
         } else {
             "SELECT id, run_id, change_id, stage_id, stage_kind, board_column, stage_label,
                     attempt_no, parent_attempt_id, transition_reason,
                     node_id, harness_id, persona_id, mux_handle_json, last_event_offset, status, verdict,
-                    outcome_transition, started_at_ms, ended_at_ms
+                    outcome_transition, intervention_reason, started_at_ms, ended_at_ms
              FROM stage_attempts ORDER BY started_at_ms ASC, rowid ASC"
         };
         let mut stmt = self.conn.prepare(sql)?;
@@ -4941,8 +5882,9 @@ impl FactoryStore {
                     .map(|s| decode_enum("stage_attempts.verdict", &s))
                     .transpose()?,
                 outcome_transition: row.get(17)?,
-                started_at_ms: row.get(18)?,
-                ended_at_ms: row.get(19)?,
+                intervention_reason: row.get(18)?,
+                started_at_ms: row.get(19)?,
+                ended_at_ms: row.get(20)?,
             });
         }
         Ok(out)
@@ -5896,7 +6838,7 @@ impl FactoryStore {
                 )?;
 
                 let cancelled_run = tx.execute(
-                    "UPDATE runs SET status = ?1, updated_at_ms = ?2
+                    "UPDATE runs SET status = ?1, intervention_reason = NULL, updated_at_ms = ?2
                      WHERE id = ?3 AND status NOT IN ('completed', 'failed', 'cancelled')",
                     params![encode_enum(&RunStatus::Cancelled)?, now_ms, run],
                 )?;
@@ -6156,12 +7098,16 @@ pub(crate) fn verify_consumable_parent_attempt(
         }
     }
 
-    // P1 #13: Scope latest-attempt eligibility strictly to `(run_id, change_id)` so concurrent
-    // Changes independently pass consumption validation!
+    // P1 #13 + PR 0: Scope latest-attempt eligibility strictly to `(run_id, change_id)` so
+    // concurrent Changes independently pass consumption validation, and ignore already-consumed
+    // offside `factory-controller-recover` attempts so a repaired stuck attempt can cleanly reingest!
     let latest_att_id: Option<String> = match change_id.as_deref() {
         None => tx
             .query_row(
-                "SELECT id FROM stage_attempts WHERE run_id = ?1 AND change_id IS NULL
+                "SELECT id FROM stage_attempts
+                 WHERE run_id = ?1
+                   AND change_id IS NULL
+                   AND NOT (stage_id = 'factory-controller-recover' AND consumed_at_ms IS NOT NULL)
                  ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
                 params![run_id],
                 |r| r.get(0),
@@ -6169,7 +7115,10 @@ pub(crate) fn verify_consumable_parent_attempt(
             .optional()?,
         Some(cid) => tx
             .query_row(
-                "SELECT id FROM stage_attempts WHERE run_id = ?1 AND change_id = ?2
+                "SELECT id FROM stage_attempts
+                 WHERE run_id = ?1
+                   AND change_id = ?2
+                   AND NOT (stage_id = 'factory-controller-recover' AND consumed_at_ms IS NOT NULL)
                  ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
                 params![run_id, cid],
                 |r| r.get(0),
@@ -6421,6 +7370,7 @@ mod tests {
             node_group_id: None,
             status: RunStatus::WaitingForHuman,
             current_stage: "plan_signoff".into(),
+            intervention_reason: None,
             workspace: RequirementWorkspace::new(
                 "/tmp/ws-close-1".to_string(),
                 vec![RepoWorktree {
@@ -6457,6 +7407,7 @@ mod tests {
             status: StageAttemptStatus::WaitingForHuman,
             verdict: None,
             outcome_transition: None,
+            intervention_reason: None,
             started_at_ms: 1,
             ended_at_ms: None,
         };
@@ -6696,6 +7647,7 @@ mod tests {
                     attempt_status: StageAttemptStatus::Running,
                     verdict: None,
                     outcome_transition: None,
+                    intervention_reason: None,
                     ended_at_ms: None,
                     run_status: RunStatus::Running,
                     updated_at_ms: 950,
@@ -7063,6 +8015,7 @@ mod tests {
             status: StageAttemptStatus::Queued,
             verdict: None,
             outcome_transition: None,
+            intervention_reason: None,
             started_at_ms: 100,
             ended_at_ms: None,
         };
@@ -7091,6 +8044,7 @@ mod tests {
             status: StageAttemptStatus::Queued,
             verdict: None,
             outcome_transition: None,
+            intervention_reason: None,
             started_at_ms: 100,
             ended_at_ms: None,
         };
@@ -7110,6 +8064,7 @@ mod tests {
             node_group_id: None,
             status: RunStatus::Queued,
             current_stage: "discover".into(),
+            intervention_reason: None,
             workspace: RequirementWorkspace {
                 root: "/work/a".into(),
                 repos: vec![],
@@ -7437,6 +8392,7 @@ mod tests {
             status: StageAttemptStatus::Queued,
             verdict: None,
             outcome_transition: None,
+            intervention_reason: None,
             started_at_ms: 31,
             ended_at_ms: None,
         };
@@ -7559,6 +8515,7 @@ mod tests {
             status: StageAttemptStatus::Running,
             verdict: None,
             outcome_transition: None,
+            intervention_reason: None,
             started_at_ms: 120,
             ended_at_ms: None,
         };
@@ -7595,6 +8552,7 @@ mod tests {
             status: StageAttemptStatus::WaitingForHuman,
             verdict: None,
             outcome_transition: None,
+            intervention_reason: None,
             started_at_ms: 125,
             ended_at_ms: None,
         };
@@ -7719,6 +8677,7 @@ mod tests {
                     attempt_status: StageAttemptStatus::Succeeded,
                     verdict: Some(StageVerdict::Pass),
                     outcome_transition: Some("custom_review".into()),
+                    intervention_reason: None,
                     ended_at_ms: Some(250),
                     run_status: RunStatus::Running,
                     updated_at_ms: 250,
@@ -7755,6 +8714,7 @@ mod tests {
                     attempt_status: StageAttemptStatus::Succeeded,
                     verdict: Some(StageVerdict::Pass),
                     outcome_transition: Some("pass".into()),
+                    intervention_reason: None,
                     ended_at_ms: Some(252),
                     run_status: RunStatus::Running,
                     updated_at_ms: 252,
@@ -7986,6 +8946,7 @@ mod tests {
             node_group_id: None,
             status: RunStatus::Running,
             current_stage: "implement".into(),
+            intervention_reason: None,
             workspace: RequirementWorkspace::new(
                 "/tmp/ws-ambig-1".to_string(),
                 vec![RepoWorktree {
@@ -8031,6 +8992,7 @@ mod tests {
                 status: StageAttemptStatus::Running,
                 verdict: None,
                 outcome_transition: None,
+                intervention_reason: None,
                 started_at_ms: 1,
                 ended_at_ms: None,
             })

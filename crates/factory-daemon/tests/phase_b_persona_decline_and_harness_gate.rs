@@ -843,6 +843,7 @@ async fn phase_b_declined_persona_and_missing_models_inject_harness_selection_ga
             node_group_id: None,
             status: RunStatus::Running,
             current_stage: "execute_changes".into(),
+            intervention_reason: None,
             workspace: ws.clone(),
             workspace_materialized: true,
             pr_set: vec![],

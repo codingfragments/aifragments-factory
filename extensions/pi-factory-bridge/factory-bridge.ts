@@ -1466,11 +1466,470 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
     },
   });
 
+const MAX_PLAN_YAML_BYTES = 256 * 1024;
+
+function stripYamlScalarQuotes(v: string): string {
+  const t = v.trim();
+  if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))) {
+    return t.slice(1, -1).trim();
+  }
+  return t;
+}
+
+function parseFlowStringList(raw: string): string[] | null {
+  const t = raw.trim();
+  if (!t.startsWith("[") || !t.endsWith("]")) return null;
+  const inner = t.slice(1, -1).trim();
+  if (!inner) return [];
+  return inner
+    .split(",")
+    .map((item) => stripYamlScalarQuotes(item))
+    .filter((s) => s.length > 0);
+}
+
+function validateParsedPlanObject(obj: unknown): string | null {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+    return "plan.yaml root must be a YAML mapping";
+  }
+  const rec = obj as Record<string, unknown>;
+  const errs: string[] = [];
+  if (typeof rec.plan_version !== "number" || !Number.isInteger(rec.plan_version) || rec.plan_version < 1) {
+    errs.push("top-level `plan_version` must be an integer >= 1");
+  }
+  if (typeof rec.summary !== "string" || rec.summary.trim().length === 0) {
+    errs.push("top-level `summary` must be a non-empty string");
+  }
+  if (!Array.isArray(rec.changes) || rec.changes.length === 0) {
+    errs.push("top-level `changes` must be a non-empty list");
+  } else {
+    rec.changes.forEach((entry, idx) => {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        errs.push(`changes[${idx}] must be a mapping`);
+        return;
+      }
+      const ch = entry as Record<string, unknown>;
+      if (typeof ch.id !== "string" || ch.id.trim().length === 0) {
+        errs.push(`changes[${idx}].id must be a non-empty string`);
+      }
+      if (typeof ch.title !== "string" || ch.title.trim().length === 0) {
+        errs.push(`changes[${idx}].title must be a non-empty string`);
+      }
+      if (
+        !Array.isArray(ch.target_repos) ||
+        ch.target_repos.length === 0 ||
+        !ch.target_repos.every((r) => typeof r === "string" && r.trim().length > 0)
+      ) {
+        errs.push(`changes[${idx}].target_repos must be a non-empty list of repo slugs`);
+      }
+    });
+  }
+  return errs.length > 0 ? formatPlanSchemaError(errs) : null;
+}
+
+function formatPlanSchemaError(errors: string[]): string {
+  return (
+    `Invalid plan.yaml schema: ${errors.join("; ")}.\n` +
+    `Required structure:\n` +
+    `plan_version: 1\n` +
+    `summary: "Concise plan summary"\n` +
+    `changes:\n` +
+    `  - id: change-1\n` +
+    `    title: "Change title"\n` +
+    `    target_repos: ["<repo-slug>"]\n` +
+    `    depends_on: []\n` +
+    `    acceptance_criteria:\n` +
+    `      - "Concrete criterion"`
+  );
+}
+
+/**
+ * Per-Change structural validator for `plan.yaml` artifacts (PR 0 P1 #13).
+ * Supports JSON/flow-style YAML and standard block-style YAML (regardless of key ordering such as
+ * `- title:` before `id:`), validates EVERY Change entry individually, and rejects empty
+ * `target_repos: []` or missing required fields so the agent self-corrects in-turn.
+ */
+function validatePlanYamlStructure(raw: string): string | null {
+  if (Buffer.byteLength(raw, "utf8") > MAX_PLAN_YAML_BYTES) {
+    return `plan.yaml exceeds maximum allowed size (${MAX_PLAN_YAML_BYTES} bytes)`;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return "plan.yaml is empty";
+  }
+  // 1. JSON OR unquoted flow-style YAML root object (`{ plan_version: 1, ... }`)
+  if (trimmed.startsWith("{")) {
+    try {
+      return validateParsedPlanObject(JSON.parse(trimmed));
+    } catch {
+      const flowRoot = parseYamlFlowValue(trimmed, 0);
+      if (!flowRoot || trimmed.slice(flowRoot.next).trim().length > 0) {
+        return formatPlanSchemaError(["flow-style root YAML mapping could not be parsed completely"]);
+      }
+      return validateParsedPlanObject(flowRoot.value);
+    }
+  }
+
+  const lines = raw.replace(/\r\n/g, "\n").split("\n");
+  const errors: string[] = [];
+
+  // Parse top-level `plan_version`, `summary`, and locate `changes:` block.
+  let planVersion: number | null = null;
+  let hasSummary = false;
+  let summaryNonEmpty = false;
+  let changesLineIdx = -1;
+  let changesInlineValue = "";
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^\s*(#.*)?$/.test(line) || line === "---" || line === "...") continue;
+    // Only inspect top-level (0-indent) keys
+    if (/^\s/.test(line)) continue;
+    const m = line.match(/^([A-Za-z0-9_-]+)\s*:\s*(.*)$/);
+    if (!m) continue;
+    const key = m[1];
+    const val = m[2].replace(/\s+#.*$/, "").trim();
+    if (key === "plan_version") {
+      if (/^\d+$/.test(val)) {
+        planVersion = Number.parseInt(val, 10);
+      } else {
+        planVersion = 0;
+      }
+    } else if (key === "summary") {
+      hasSummary = true;
+      if (val.startsWith("|") || val.startsWith(">")) {
+        for (let k = i + 1; k < lines.length; k++) {
+          const next = lines[k];
+          if (/^\s*$/.test(next)) continue;
+          if (!/^\s+/.test(next)) break;
+          if (next.trim().length > 0) {
+            summaryNonEmpty = true;
+            break;
+          }
+        }
+      } else if (stripYamlScalarQuotes(val).length > 0) {
+        summaryNonEmpty = true;
+      }
+    } else if (key === "changes") {
+      changesLineIdx = i;
+      changesInlineValue = val;
+    }
+  }
+
+  if (planVersion === null || planVersion < 1) {
+    errors.push("top-level `plan_version` must be an integer >= 1");
+  }
+  if (!hasSummary || !summaryNonEmpty) {
+    errors.push("top-level `summary` must be a non-empty string");
+  }
+function parseYamlFlowValue(src: string, start: number): { value: unknown; next: number } | null {
+  let i = start;
+  const skipWs = () => {
+    while (i < src.length && /\s/.test(src[i])) i++;
+  };
+  skipWs();
+  if (i >= src.length) return null;
+  const ch = src[i];
+  if (ch === "[") {
+    i++;
+    const arr: unknown[] = [];
+    skipWs();
+    if (src[i] === "]") return { value: arr, next: i + 1 };
+    while (i < src.length) {
+      const item = parseYamlFlowValue(src, i);
+      if (!item) return null;
+      arr.push(item.value);
+      i = item.next;
+      skipWs();
+      if (src[i] === ",") {
+        i++;
+        skipWs();
+        if (src[i] === "]") return { value: arr, next: i + 1 };
+      } else if (src[i] === "]") {
+        return { value: arr, next: i + 1 };
+      } else {
+        return null;
+      }
+    }
+    return null;
+  }
+  if (ch === "{") {
+    i++;
+    const obj: Record<string, unknown> = {};
+    skipWs();
+    if (src[i] === "}") return { value: obj, next: i + 1 };
+    while (i < src.length) {
+      skipWs();
+      const keyRes = parseYamlFlowValue(src, i);
+      if (!keyRes || typeof keyRes.value !== "string") return null;
+      i = keyRes.next;
+      skipWs();
+      if (src[i] !== ":") return null;
+      i++;
+      const valRes = parseYamlFlowValue(src, i);
+      if (!valRes) return null;
+      obj[keyRes.value] = valRes.value;
+      i = valRes.next;
+      skipWs();
+      if (src[i] === ",") {
+        i++;
+        skipWs();
+        if (src[i] === "}") return { value: obj, next: i + 1 };
+      } else if (src[i] === "}") {
+        return { value: obj, next: i + 1 };
+      } else {
+        return null;
+      }
+    }
+    return null;
+  }
+  if (ch === '"' || ch === "'") {
+    const quote = ch;
+    i++;
+    let out = "";
+    while (i < src.length) {
+      if (quote === '"' && src[i] === "\\" && i + 1 < src.length) {
+        out += src[i + 1];
+        i += 2;
+        continue;
+      }
+      if (src[i] === quote) {
+        return { value: out, next: i + 1 };
+      }
+      out += src[i++];
+    }
+    return null;
+  }
+  // Unquoted scalar up to flow delimiter `,`, `]`, `}`, or `:`
+  let raw = "";
+  while (i < src.length && ![",", "]", "}", ":"].includes(src[i])) {
+    raw += src[i++];
+  }
+  const t = raw.trim();
+  if (!t) return null;
+  if (/^-?\d+$/.test(t)) return { value: Number.parseInt(t, 10), next: i };
+  if (t === "true") return { value: true, next: i };
+  if (t === "false") return { value: false, next: i };
+  if (t === "null" || t === "~") return { value: null, next: i };
+  return { value: t, next: i };
+}
+
+  if (changesLineIdx === -1) {
+    errors.push("top-level `changes:` list is required");
+    return formatPlanSchemaError(errors);
+  }
+
+  // Handle inline flow `changes: [...]` (supporting both strict JSON and unquoted YAML flow syntax!)
+  if (changesInlineValue.startsWith("[")) {
+    const parsedFlow = parseYamlFlowValue(changesInlineValue, 0);
+    if (!parsedFlow || !Array.isArray(parsedFlow.value)) {
+      errors.push("top-level `changes` flow list could not be parsed");
+      return formatPlanSchemaError(errors);
+    }
+    return validateParsedPlanObject({
+      plan_version: planVersion ?? 0,
+      summary: summaryNonEmpty ? "ok" : "",
+      changes: parsedFlow.value,
+    });
+  }
+
+  // Split block `changes:` into individual Change item line slices based on the first `- ` indent
+  // (supporting both indented `  - id:` and indentless `- id:` YAML sequences!).
+  const changeBlocks: string[][] = [];
+  let itemIndent: number | null = null;
+  let currentBlock: string[] | null = null;
+
+  for (let i = changesLineIdx + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^\s*(#.*)?$/.test(line)) continue;
+    if (!/^\s/.test(line) && !line.startsWith("-")) {
+      // Next top-level key ends `changes:`
+      break;
+    }
+    const dashMatch = line.match(/^(\s*)-\s*(.*)$/);
+    if (dashMatch) {
+      const indent = dashMatch[1].length;
+      if (itemIndent === null) {
+        itemIndent = indent;
+      }
+      if (indent === itemIndent) {
+        if (currentBlock) changeBlocks.push(currentBlock);
+        currentBlock = [line];
+        continue;
+      }
+    }
+    if (currentBlock) {
+      currentBlock.push(line);
+    }
+  }
+  if (currentBlock) changeBlocks.push(currentBlock);
+
+  if (changeBlocks.length === 0) {
+    errors.push("top-level `changes` must declare at least one Change entry");
+    return formatPlanSchemaError(errors);
+  }
+
+  // Validate EVERY individual Change block strictly at its direct-property indentation (so nested
+  // sub-object fields NEVER masquerade as Change `id`/`title`/`target_repos`!).
+  changeBlocks.forEach((block, idx) => {
+    const firstDash = block[0].match(/^(\s*)-\s*(.*)$/);
+    // Handle flow-mapping Change entry `- {id: c1, title: T, target_repos: [r]}`
+    if (firstDash && firstDash[2].trim().startsWith("{")) {
+      const flowRes = parseYamlFlowValue(firstDash[2].trim(), 0);
+      const subErr = validateParsedPlanObject({
+        plan_version: 1,
+        summary: "ok",
+        changes: flowRes ? [flowRes.value] : [],
+      });
+      if (subErr) {
+        errors.push(`changes[${idx}] invalid flow mapping`);
+      }
+      return;
+    }
+
+    let hasId = false;
+    let hasTitle = false;
+    let targetRepos: string[] | null = null;
+    let entryPropIndent: number | null = null;
+
+    for (let li = 0; li < block.length; li++) {
+      let line = block[li];
+      if (li === 0) {
+        const dm = line.match(/^(\s*-\s+)(.*)$/);
+        if (dm && dm[2].trim().length > 0) {
+          line = `${" ".repeat(dm[1].length)}${dm[2]}`;
+        } else {
+          continue;
+        }
+      }
+      const keyMatch = line.match(/^(\s+)([A-Za-z0-9_-]+)\s*:\s*(.*)$/);
+      if (!keyMatch) continue;
+      const keyIndent = keyMatch[1].length;
+      if (entryPropIndent === null) {
+        entryPropIndent = keyIndent;
+      }
+      // Strictly match ONLY direct properties of THIS Change mapping (ignore deeper nested objects!)
+      if (keyIndent !== entryPropIndent) continue;
+      const k = keyMatch[2];
+      const v = keyMatch[3].replace(/\s+#.*$/, "").trim();
+      if (k === "id" && stripYamlScalarQuotes(v).length > 0) {
+        hasId = true;
+      } else if (k === "title") {
+        if (v.startsWith("|") || v.startsWith(">") || stripYamlScalarQuotes(v).length > 0) {
+          hasTitle = true;
+        }
+      } else if (k === "target_repos") {
+        const flow = parseFlowStringList(v);
+        if (flow !== null) {
+          targetRepos = flow;
+        } else {
+          const collected: string[] = [];
+          for (let j = li + 1; j < block.length; j++) {
+            const sub = block[j];
+            if (/^\s*(#.*)?$/.test(sub)) continue;
+            const subIndent = sub.match(/^(\s*)/)?.[1].length ?? 0;
+            const itemMatch = sub.match(/^(\s*)-\s+(.+)$/);
+            // Support both indented (`    - repo`) AND indentless (`  - repo`) sequences under `target_repos:`!
+            if (itemMatch && subIndent >= keyIndent) {
+              const cleaned = stripYamlScalarQuotes(itemMatch[2].replace(/\s+#.*$/, ""));
+              if (cleaned.length > 0) collected.push(cleaned);
+            } else if (subIndent <= keyIndent) {
+              break;
+            }
+          }
+          targetRepos = collected;
+        }
+      }
+    }
+
+    if (!hasId) errors.push(`changes[${idx}].id is required`);
+    if (!hasTitle) errors.push(`changes[${idx}].title is required`);
+    if (!targetRepos || targetRepos.length === 0) {
+      errors.push(`changes[${idx}].target_repos must be a non-empty list of repo slugs`);
+    }
+  });
+
+  return errors.length > 0 ? formatPlanSchemaError(errors) : null;
+}
+
+function readContainedRegularPlanYaml(
+  artifactsDir: string
+): { present: boolean; content?: string; error?: string } {
+  // Reject symlinked artifacts root BEFORE resolving or opening any file inside it!
+  let dirStat: fs.Stats;
+  try {
+    dirStat = fs.lstatSync(artifactsDir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return { present: false };
+    }
+    return { present: true, error: `Failed inspecting artifacts directory: ${String(err)}` };
+  }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    return { present: true, error: "stage artifacts directory must be a real non-symlink directory" };
+  }
+
+  const planYamlPath = path.join(artifactsDir, "plan.yaml");
+  let lstat: fs.Stats;
+  try {
+    lstat = fs.lstatSync(planYamlPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return { present: false };
+    }
+    return { present: true, error: `Failed inspecting artifacts/plan.yaml: ${String(err)}` };
+  }
+  if (lstat.isSymbolicLink() || !lstat.isFile()) {
+    return { present: true, error: "artifacts/plan.yaml must be a regular non-symlink file" };
+  }
+
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+  let fd: number;
+  try {
+    fd = fs.openSync(planYamlPath, flags);
+  } catch (err) {
+    return { present: true, error: `Failed opening artifacts/plan.yaml safely: ${String(err)}` };
+  }
+  try {
+    const fstat = fs.fstatSync(fd);
+    if (!fstat.isFile()) {
+      return { present: true, error: "artifacts/plan.yaml is not a regular file" };
+    }
+    if (fstat.size > MAX_PLAN_YAML_BYTES) {
+      return {
+        present: true,
+        error: `artifacts/plan.yaml exceeds maximum size (${MAX_PLAN_YAML_BYTES} bytes)`,
+      };
+    }
+    const buf = Buffer.allocUnsafe(MAX_PLAN_YAML_BYTES + 1);
+    let total = 0;
+    while (total < buf.length) {
+      const n = fs.readSync(fd, buf, total, buf.length - total, total);
+      if (n === 0) break;
+      total += n;
+    }
+    if (total > MAX_PLAN_YAML_BYTES) {
+      return {
+        present: true,
+        error: `artifacts/plan.yaml exceeded maximum size (${MAX_PLAN_YAML_BYTES} bytes) while reading`,
+      };
+    }
+    return { present: true, content: buf.subarray(0, total).toString("utf8") };
+  } catch (err) {
+    return { present: true, error: `Failed reading artifacts/plan.yaml: ${String(err)}` };
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // ignore close error
+    }
+  }
+}
+
   pi.registerTool({
     name: "factory_emit_artifact",
     label: "Factory Emit Artifact",
     description:
-      "Write and register a structured stage artifact (e.g. discovery.md, plan.md, arch-check.json, docs-diff.md).",
+      "Write and register a structured stage artifact (e.g. discovery.md, plan.md, plan.yaml, arch-check.json, docs-diff.md).",
     parameters: {
       type: "object",
       properties: {
@@ -1482,6 +1941,16 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
     async execute(_callId, rawParams) {
       const params = rawParams as { name: string; content: string };
       const absTarget = safeRelativeArtifactPath(state.artifactsDir, params.name);
+      if (path.basename(absTarget) === "plan.yaml") {
+        const schemaErr = validatePlanYamlStructure(params.content);
+        if (schemaErr) {
+          return {
+            content: [{ type: "text", text: `Artifact rejected: ${schemaErr}` }],
+            isError: true,
+            details: { validation_error: schemaErr },
+          };
+        }
+      }
       writeFileAtomic(absTarget, params.content);
       const sha256 = createHash("sha256").update(params.content, "utf8").digest("hex");
       // Derive rel_path against canonicalized artifacts root (never mixing /tmp vs /private/tmp).
@@ -1563,6 +2032,26 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
         throw new Error(
           `Stage already completed with verdict=${state.completedVerdict}; duplicate completion rejected.`
         );
+      }
+      // PR 0 (P1 #13): Strictly validate `artifacts/plan.yaml` if present on disk (bounded,
+      // non-symlink regular file, explicit error reporting) before accepting verdict="pass"!
+      if (params.verdict === "pass") {
+        const inspected = readContainedRegularPlanYaml(state.artifactsDir);
+        if (inspected.present) {
+          const schemaErr = inspected.error ?? validatePlanYamlStructure(inspected.content ?? "");
+          if (schemaErr) {
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: `Cannot complete stage with verdict=pass: ${schemaErr}\nFix artifacts/plan.yaml (prefer factory_emit_artifact) and call factory_complete_stage again.`,
+                },
+              ],
+              isError: true,
+              details: { validation_error: schemaErr },
+            };
+          }
+        }
       }
       const ts = nowMs();
       state.pendingCompletion = {

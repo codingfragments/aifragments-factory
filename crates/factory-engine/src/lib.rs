@@ -24,7 +24,9 @@ pub use dag::{
 };
 pub use error::{EngineError, EngineResult};
 pub use orchestrator::{
-    FactoryEngine, GateAdvanceFailure, StageAdvanceOutcome, StartRequirementInput, StartedRun,
+    FactoryEngine, GateAdvanceFailure, PrResultEntryJson, StageAdvanceOutcome,
+    StartRequirementInput, StartedRun, parse_pr_result_json, render_canonical_plan_yaml_example,
+    render_canonical_pr_result_example,
 };
 pub use plan_v2::{
     PlanChangeSpecYaml, PlanDeliveryOverrideYaml, PlanSpecYaml, ReplanOutcome,
@@ -532,6 +534,7 @@ stages:
             status: StageAttemptStatus::Succeeded,
             verdict: Some(StageVerdict::Pass),
             outcome_transition: None,
+            intervention_reason: None,
             started_at_ms: 1,
             ended_at_ms: Some(2),
         };
@@ -557,6 +560,7 @@ stages:
             )
             .unwrap(),
             DagDecision::EscalateUnroutableBlocker { .. }
+                | DagDecision::EscalateRecoverableTransition { .. }
         ));
 
         // P2: Bare `no_docs_impact` or negated statement MUST NOT justify skipping docs!

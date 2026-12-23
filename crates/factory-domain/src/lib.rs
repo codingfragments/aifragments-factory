@@ -642,6 +642,9 @@ mod tests {
             .expect("export UpdateRepositorySettingsRequest");
         UpdateRepositorySettingsResponse::export_all_to(&out_dir)
             .expect("export UpdateRepositorySettingsResponse");
+        InterveneAction::export_all_to(&out_dir).expect("export InterveneAction");
+        InterveneRunRequest::export_all_to(&out_dir).expect("export InterveneRunRequest");
+        InterveneRunResponse::export_all_to(&out_dir).expect("export InterveneRunResponse");
 
         let mut stems = vec![
             "ArchCheckReport",
@@ -833,6 +836,9 @@ mod tests {
             "UpdateProjectResponse",
             "UpdateRepositorySettingsRequest",
             "UpdateRepositorySettingsResponse",
+            "InterveneAction",
+            "InterveneRunRequest",
+            "InterveneRunResponse",
             "WorkflowCatalogResponse",
             "PatchRequirementRequest",
             "PersonaActionResponse",

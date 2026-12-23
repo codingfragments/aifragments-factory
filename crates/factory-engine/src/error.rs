@@ -61,6 +61,9 @@ pub enum EngineError {
     #[error("not found: {entity} `{id}`")]
     NotFound { entity: &'static str, id: String },
 
+    #[error("invalid plan.yaml: {0}")]
+    InvalidPlanYaml(String),
+
     #[error("invalid engine state: {0}")]
     InvalidState(String),
 }

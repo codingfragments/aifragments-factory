@@ -1123,6 +1123,7 @@ changes:
         transition_reason: Some("restack_conflict:repo-api".into()),
         verdict: None,
         outcome_transition: None,
+        intervention_reason: None,
         mux_handle: None,
         last_event_offset: 0,
         started_at_ms: conflict_ts,

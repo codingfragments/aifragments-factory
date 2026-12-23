@@ -18,7 +18,13 @@ pub enum V2TransitionTarget {
     Cancelled,
     ChangeDone,
     Replan,
-    NeedsIntervention { reason: String },
+    NeedsIntervention {
+        reason: String,
+        /// `true` strictly for unrecognized transition keys emitted by a harness stage (eligible
+        /// for bounded automatic `factory-controller` recovery); `false` for intentional
+        /// `$needs_intervention` or exhausted workflow caps.
+        auto_recoverable: bool,
+    },
 }
 
 /// Atomically open a zero-harness `kind: human` stage attempt (`node_id: None`, `persona_id: None`)
@@ -125,6 +131,7 @@ pub fn build_human_stage_and_gate(
         status: StageAttemptStatus::WaitingForHuman,
         verdict: None,
         outcome_transition: None,
+        intervention_reason: None,
         started_at_ms: now_ms,
         ended_at_ms: None,
     };
@@ -189,6 +196,7 @@ pub fn build_wait_stage_and_external_wait(
         status: StageAttemptStatus::WaitingForExternal,
         verdict: None,
         outcome_transition: None,
+        intervention_reason: None,
         started_at_ms: now_ms,
         ended_at_ms: None,
     };
@@ -273,6 +281,7 @@ pub fn resolve_transition_target_from_key(
     if transition_key == "$needs_intervention" {
         return Ok(V2TransitionTarget::NeedsIntervention {
             reason: "stage requested human intervention".into(),
+            auto_recoverable: false,
         });
     }
 
@@ -282,6 +291,7 @@ pub fn resolve_transition_target_from_key(
                 "stage `{}` emitted unrecognized transition key `{transition_key}`",
                 stage.id
             ),
+            auto_recoverable: true,
         });
     };
 
@@ -292,6 +302,7 @@ pub fn resolve_transition_target_from_key(
         "$replan" => Ok(V2TransitionTarget::Replan),
         "$needs_intervention" => Ok(V2TransitionTarget::NeedsIntervention {
             reason: format!("stage `{}` transitioned to `$needs_intervention`", stage.id),
+            auto_recoverable: false,
         }),
         next_stage_id => {
             let next_stage = find_stage_v2(workflow, next_stage_id, change_id.is_some())?;
@@ -311,6 +322,7 @@ pub fn resolve_transition_target_from_key(
                     reason: format!(
                         "stage `{next_stage_id}` reached its cap ({max_allowed}) in scope {change_id:?}"
                     ),
+                    auto_recoverable: false,
                 });
             }
             Ok(V2TransitionTarget::Stage(next_stage_id.to_string()))

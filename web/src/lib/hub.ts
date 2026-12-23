@@ -28,7 +28,8 @@ export const BUILTIN_PERSONA_IDS: readonly string[] = [
 	'test-verifier',
 	'release-operator',
 	'merge-verifier',
-	'docs-curator'
+	'docs-curator',
+	'factory-controller'
 ];
 
 export function isBuiltinPersonaId(id: string): boolean {

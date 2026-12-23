@@ -34,6 +34,8 @@ import type {
 	ImportHarnessProfileRequest,
 	ImportRequirementsRequest,
 	ImportRequirementsResponse,
+	InterveneRunRequest,
+	InterveneRunResponse,
 	JsonValue,
 	LaunchStageRequest,
 	LaunchStageResponse,
@@ -956,6 +958,22 @@ export const factoryApi = {
 			`${base}/api/harness-tests/${encodeURIComponent(testId)}/stop`,
 			{
 				method: 'POST',
+				signal
+			}
+		);
+	},
+
+	async interveneRun(
+		runId: string,
+		payload: InterveneRunRequest,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<InterveneRunResponse> {
+		return fetchJson<InterveneRunResponse>(
+			`${base}/api/runs/${encodeURIComponent(runId)}/intervene`,
+			{
+				method: 'POST',
+				body: JSON.stringify(payload),
 				signal
 			}
 		);

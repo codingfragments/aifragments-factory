@@ -2286,6 +2286,14 @@ fn validate_stage_scope(
                 reason: "stage id must not be empty".into(),
             });
         }
+        if stage.id == CONTROLLER_RECOVER_STAGE_ID {
+            return Err(EngineError::InvalidWorkflow {
+                workflow_id: workflow_id.into(),
+                reason: format!(
+                    "stage id `{CONTROLLER_RECOVER_STAGE_ID}` is reserved for offside factory-controller recovery"
+                ),
+            });
+        }
         if !stage_ids.insert(stage.id.as_str()) {
             return Err(EngineError::InvalidWorkflow {
                 workflow_id: workflow_id.into(),

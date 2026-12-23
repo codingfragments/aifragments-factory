@@ -54,28 +54,28 @@ pub struct PlanSpecYaml {
 /// Parse and strictly validate structured `plan.yaml` (unique slugs, non-empty target_repos,
 /// valid references, and Kahn-verified acyclic `depends_on` DAG — RFC-004 §5.1).
 pub fn parse_and_validate_plan_yaml(raw_yaml: &str) -> EngineResult<PlanSpecYaml> {
-    let spec: PlanSpecYaml = serde_yaml::from_str(raw_yaml)
-        .map_err(|e| EngineError::InvalidState(format!("invalid plan.yaml: {e}")))?;
+    let spec: PlanSpecYaml =
+        serde_yaml::from_str(raw_yaml).map_err(|e| EngineError::InvalidPlanYaml(format!("{e}")))?;
 
     if spec.plan_version == 0 {
-        return Err(EngineError::InvalidState(
+        return Err(EngineError::InvalidPlanYaml(
             "plan_version must be >= 1".into(),
         ));
     }
     if let Some(ref ov) = spec.delivery_override
         && ov.max_concurrent_changes == Some(0)
     {
-        return Err(EngineError::InvalidState(
+        return Err(EngineError::InvalidPlanYaml(
             "delivery_override.max_concurrent_changes must be >= 1 when specified".into(),
         ));
     }
     if spec.summary.trim().is_empty() {
-        return Err(EngineError::InvalidState(
+        return Err(EngineError::InvalidPlanYaml(
             "plan summary must not be empty".into(),
         ));
     }
     if spec.changes.is_empty() {
-        return Err(EngineError::InvalidState(
+        return Err(EngineError::InvalidPlanYaml(
             "plan.yaml must declare at least one Change".into(),
         ));
     }
@@ -83,18 +83,18 @@ pub fn parse_and_validate_plan_yaml(raw_yaml: &str) -> EngineResult<PlanSpecYaml
     let mut slugs = BTreeSet::new();
     for ch in &spec.changes {
         if ch.id.trim().is_empty() || ch.title.trim().is_empty() {
-            return Err(EngineError::InvalidState(
+            return Err(EngineError::InvalidPlanYaml(
                 "every Change must have non-empty id and title".into(),
             ));
         }
         if !slugs.insert(ch.id.as_str()) {
-            return Err(EngineError::InvalidState(format!(
+            return Err(EngineError::InvalidPlanYaml(format!(
                 "duplicate Change id `{}` in plan.yaml",
                 ch.id
             )));
         }
         if ch.target_repos.is_empty() {
-            return Err(EngineError::InvalidState(format!(
+            return Err(EngineError::InvalidPlanYaml(format!(
                 "Change `{}` must declare at least one target repository",
                 ch.id
             )));
@@ -107,13 +107,13 @@ pub fn parse_and_validate_plan_yaml(raw_yaml: &str) -> EngineResult<PlanSpecYaml
         let mut seen_deps = BTreeSet::new();
         for dep in &ch.depends_on {
             if !slugs.contains(dep.as_str()) {
-                return Err(EngineError::InvalidState(format!(
+                return Err(EngineError::InvalidPlanYaml(format!(
                     "Change `{}` depends_on unknown Change `{dep}`",
                     ch.id
                 )));
             }
             if dep == &ch.id {
-                return Err(EngineError::InvalidState(format!(
+                return Err(EngineError::InvalidPlanYaml(format!(
                     "Change `{}` cannot depend on itself",
                     ch.id
                 )));
@@ -141,7 +141,7 @@ pub fn parse_and_validate_plan_yaml(raw_yaml: &str) -> EngineResult<PlanSpecYaml
         }
     }
     if visited != spec.changes.len() {
-        return Err(EngineError::InvalidState(
+        return Err(EngineError::InvalidPlanYaml(
             "cycle detected in plan.yaml Change `depends_on` graph".into(),
         ));
     }

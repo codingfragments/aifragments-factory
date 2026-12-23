@@ -14,6 +14,7 @@
 		AskQuestion,
 		GateRecord,
 		HarnessSelectionReason,
+		InterveneAction,
 		JsonValue,
 		PlanConcurrencyReport,
 		StageAttemptStatus,
@@ -23,6 +24,25 @@
 
 	let harnessSelectionChoice = $state<Record<string, string>>({});
 	let harnessSelectionApplyToRun = $state<Record<string, boolean>>({});
+	let interveneNote = $state('');
+	let intervening = $state<InterveneAction | null>(null);
+	let interveneError = $state<string | null>(null);
+
+	async function triggerIntervention(action: InterveneAction) {
+		if (!run || intervening) return;
+		intervening = action;
+		interveneError = null;
+		try {
+			const res = await missionStore.interveneRun(run.id, action, interveneNote);
+			if (!res.ok) {
+				interveneError = res.error ?? 'Intervention failed.';
+			} else {
+				interveneNote = '';
+			}
+		} finally {
+			intervening = null;
+		}
+	}
 
 	function formatHarnessSelectionReason(reason: HarnessSelectionReason): string {
 		switch (reason) {
@@ -658,6 +678,91 @@
 					</div>
 				</div>
 			</div>
+		{/if}
+
+		{#if run.status === 'needs_intervention'}
+			{@const reasonText =
+				run.intervention_reason ??
+				latestAttempt?.intervention_reason ??
+				'This stage stopped without a clean next transition. Choose a recovery action below.'}
+			<section
+				class="rounded-xl border border-ctp-red/55 bg-ctp-red/10 p-4 space-y-3"
+				aria-label="Needs Your Intervention"
+			>
+				<div class="flex flex-wrap items-start justify-between gap-2">
+					<div class="space-y-1">
+						<div class="flex items-center gap-2">
+							<span
+								class="rounded bg-ctp-red/20 px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide text-ctp-status-red"
+							>
+								Needs Your Intervention
+							</span>
+							<span class="font-mono text-[11px] text-ctp-subtext0">
+								stage={run.current_stage === 'factory-controller-recover' ? 'Controller Recovery' : run.current_stage}
+							</span>
+						</div>
+						<p class="text-xs text-ctp-text whitespace-pre-wrap leading-relaxed">{reasonText}</p>
+					</div>
+				</div>
+
+				{#if interveneError}
+					<div class="rounded border border-ctp-red/45 bg-ctp-mantle px-3 py-2 text-xs text-ctp-status-red">
+						{interveneError}
+					</div>
+				{/if}
+
+				<div class="space-y-2">
+					<textarea
+						rows="2"
+						bind:value={interveneNote}
+						placeholder="Optional corrective instructions or notes for the retried stage or Factory Controller…"
+						class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-xs text-ctp-text placeholder:text-ctp-overlay0 resize-y"
+					></textarea>
+					<div class="flex flex-wrap items-center gap-2 text-xs">
+						<button
+							type="button"
+							disabled={!missionStore.canMutate || intervening !== null}
+							onclick={() => void triggerIntervention('spawn_controller')}
+							class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3 py-1.5 font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-45"
+						>
+							{intervening === 'spawn_controller' ? 'Starting Controller…' : 'Ask Controller to Diagnose & Fix'}
+						</button>
+						<button
+							type="button"
+							disabled={!missionStore.canMutate || intervening !== null}
+							onclick={() => void triggerIntervention('retry_stage')}
+							class="rounded-md border border-ctp-lavender/60 bg-ctp-lavender/15 hover:bg-ctp-lavender/25 px-3 py-1.5 font-medium text-ctp-lavender cursor-pointer disabled:opacity-45"
+						>
+							{intervening === 'retry_stage' ? 'Retrying…' : 'Retry Stage'}
+						</button>
+						<button
+							type="button"
+							disabled={!missionStore.canMutate || intervening !== null}
+							onclick={() => void triggerIntervention('reingest_and_advance')}
+							class="rounded-md border border-ctp-teal/60 bg-ctp-teal/15 hover:bg-ctp-teal/25 px-3 py-1.5 font-medium text-ctp-teal cursor-pointer disabled:opacity-45"
+						>
+							{intervening === 'reingest_and_advance' ? 'Re-ingesting…' : 'Re-ingest Artifacts & Advance'}
+						</button>
+						{#if latestAttempt?.mux_handle}
+							<button
+								type="button"
+								onclick={() => void missionStore.focusRex(latestAttempt.id)}
+								class="rounded-md border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-3 py-1.5 text-ctp-text cursor-pointer"
+							>
+								Focus in Rex
+							</button>
+						{/if}
+						<button
+							type="button"
+							disabled={!missionStore.canMutate || intervening !== null}
+							onclick={() => void triggerIntervention('abort')}
+							class="ml-auto rounded-md border border-ctp-red/50 bg-ctp-base hover:bg-ctp-red/15 px-3 py-1.5 text-ctp-status-red cursor-pointer disabled:opacity-45"
+						>
+							{intervening === 'abort' ? 'Aborting…' : 'Abort Run'}
+						</button>
+					</div>
+				</div>
+			</section>
 		{/if}
 
 		{#if pendingGates.length > 0}

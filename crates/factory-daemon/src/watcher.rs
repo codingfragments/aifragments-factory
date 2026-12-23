@@ -177,13 +177,21 @@ pub fn reconcile_stranded_launch_intents(state: &AppState) -> Result<usize, Stri
                 continue;
             }
             if att.status == StageAttemptStatus::Queued && att.mux_handle.is_none() {
+                let reason = "Stranded manual launch attempt recovered on daemon startup without an active Rex pane.";
                 att.status = StageAttemptStatus::NeedsIntervention;
+                att.intervention_reason = Some(reason.into());
                 att.ended_at_ms = Some(now_ms);
                 store
                     .upsert_stage_attempt(&att)
                     .map_err(|e| e.to_string())?;
                 store
-                    .update_run_status(&att.run_id, RunStatus::NeedsIntervention, None, now_ms)
+                    .update_run_status_with_reason(
+                        &att.run_id,
+                        RunStatus::NeedsIntervention,
+                        None,
+                        Some(reason),
+                        now_ms,
+                    )
                     .map_err(|e| e.to_string())?;
                 stranded += 1;
             }
@@ -542,9 +550,11 @@ pub async fn reconcile_queued_v2_harness_attempts(state: &AppState) -> Result<us
                         )
                 ) {
                     let now_ms = chrono::Utc::now().timestamp_millis();
+                    let err_msg = format!("Stage launch failed: {err}");
                     if let Ok(store) = state.store.lock() {
                         let mut failed_att = att.clone();
                         failed_att.status = StageAttemptStatus::NeedsIntervention;
+                        failed_att.intervention_reason = Some(err_msg.clone());
                         failed_att.ended_at_ms = Some(now_ms);
                         let _ = store.upsert_stage_attempt(&failed_att);
                         if let Some(ref cid) = failed_att.change_id
@@ -555,10 +565,11 @@ pub async fn reconcile_queued_v2_harness_attempts(state: &AppState) -> Result<us
                             ch.updated_at_ms = now_ms;
                             let _ = store.upsert_change(&ch);
                         }
-                        let _ = store.update_run_status(
+                        let _ = store.update_run_status_with_reason(
                             &att.run_id,
                             RunStatus::NeedsIntervention,
                             None,
+                            Some(&err_msg),
                             now_ms,
                         );
                     }
@@ -573,82 +584,28 @@ pub async fn reconcile_queued_v2_harness_attempts(state: &AppState) -> Result<us
     Ok(launched)
 }
 
-async fn advance_dag_attempt_serialized(
+/// Read and SHA-256 verify the standard completion artifacts (`arch-check.json`, `docs-diff.md`,
+/// `memory-proposals.json`) for `attempt_id` (shared between watcher DAG advancement and
+/// operator/controller `ReingestAndAdvance` — PR 0 P0 #5).
+pub(crate) async fn read_verified_completion_artifacts(
     state: &AppState,
-    run_id: &str,
     attempt_id: &str,
-) -> Result<bool, String> {
+) -> Result<(Option<ArchCheckReport>, Option<String>, Option<String>), String> {
     const MAX_CHECK_ARTIFACT_BYTES: usize = 256 * 1024;
-    let run_lock = state.run_lock(run_id).map_err(|e| e.to_string())?;
-    let _guard = run_lock.lock().await;
-
-    let (eligible, attempt_artifacts) = {
+    let attempt_artifacts: Vec<ArtifactRecord> = {
         let store = state
             .store
             .lock()
             .map_err(|_| "store mutex poisoned".to_string())?;
-        // P1: Check durable current/latest/unconsumed eligibility BEFORE reading ANY completion
-        // artifacts so a stale/consumed attempt can NEVER overwrite the current run!
-        if !store
-            .is_attempt_current_and_unconsumed(run_id, attempt_id)
-            .map_err(|e| e.to_string())?
-        {
-            return Ok(false);
-        }
-        let att = store
-            .list_stage_attempts(Some(run_id))
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .find(|a| a.id == attempt_id);
-        let run = store
-            .list_runs()
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .find(|r| r.id == run_id);
-        let arts: Vec<ArtifactRecord> = store
+        store
             .list_artifacts()
             .map_err(|e| e.to_string())?
             .into_iter()
             .filter(|a| a.attempt_id == attempt_id)
-            .collect();
-        let prior_events = store
-            .list_attempt_telemetry_events(attempt_id)
-            .map_err(|e| e.to_string())?;
-        let has_invalid_artifact_event = prior_events.iter().any(|ev| {
-            matches!(
-                ev,
-                HarnessEvent::ArtifactEmitted { rel_path, sha256, .. }
-                    if !is_valid_artifact_metadata(rel_path, sha256)
-            )
-        });
-        match (att, run) {
-            (Some(a), Some(r)) => {
-                let is_manual_m0 = a.transition_reason.as_deref() == Some("manual_m0_launch");
-                let is_blocked = has_invalid_artifact_event
-                    || a.status == StageAttemptStatus::PausedForTakeover
-                    || a.status == StageAttemptStatus::NeedsIntervention
-                    || r.status == RunStatus::PausedForTakeover
-                    || r.status == RunStatus::NeedsIntervention
-                    || r.status == RunStatus::Cancelled;
-                (!is_manual_m0 && !is_blocked && a.verdict.is_some(), arts)
-            }
-            _ => return Ok(false),
-        }
+            .collect()
     };
-    if !eligible {
-        return Ok(false);
-    }
-
     let artifacts_dir = state.stages_root().join(attempt_id).join("artifacts");
 
-    struct StageCompletionArtifacts {
-        llm_arch: Option<ArchCheckReport>,
-        docs_diff: Option<String>,
-        mem_props: Option<String>,
-    }
-
-    // P0 #3: Use shared SHA-256 verified artifact read whenever an ArtifactRecord exists for
-    // `artifacts/<filename>`, and reject truncated completion inputs for ALL three artifacts!
     async fn read_completion_file(
         state: &AppState,
         attempt_artifacts: &[ArtifactRecord],
@@ -679,85 +636,174 @@ async fn advance_dag_attempt_serialized(
         }
     }
 
-    let read_res: Result<StageCompletionArtifacts, String> = async {
-        let llm_arch = match read_completion_file(
-            state,
-            &attempt_artifacts,
-            &artifacts_dir,
-            "arch-check.json",
-            MAX_CHECK_ARTIFACT_BYTES,
-        )
-        .await?
+    let llm_arch = match read_completion_file(
+        state,
+        &attempt_artifacts,
+        &artifacts_dir,
+        "arch-check.json",
+        MAX_CHECK_ARTIFACT_BYTES,
+    )
+    .await?
+    {
+        Some(bytes) => {
+            let parsed: ArchCheckReport = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("malformed arch-check.json: {e}"))?;
+            Some(parsed)
+        }
+        None => None,
+    };
+
+    let docs_diff = read_completion_file(
+        state,
+        &attempt_artifacts,
+        &artifacts_dir,
+        "docs-diff.md",
+        MAX_CHECK_ARTIFACT_BYTES,
+    )
+    .await?
+    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+
+    let mem_props = match read_completion_file(
+        state,
+        &attempt_artifacts,
+        &artifacts_dir,
+        "memory-proposals.json",
+        MAX_CHECK_ARTIFACT_BYTES,
+    )
+    .await?
+    {
+        Some(bytes) => {
+            let text = String::from_utf8(bytes)
+                .map_err(|e| format!("non-UTF-8 memory-proposals.json: {e}"))?;
+            Some(text)
+        }
+        None => None,
+    };
+
+    Ok((llm_arch, docs_diff, mem_props))
+}
+
+async fn advance_dag_attempt_serialized(
+    state: &AppState,
+    run_id: &str,
+    attempt_id: &str,
+) -> Result<bool, String> {
+    let run_lock = state.run_lock(run_id).map_err(|e| e.to_string())?;
+    let _guard = run_lock.lock().await;
+
+    let (eligible, verification_attempt_id, is_controller_attempt) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| "store mutex poisoned".to_string())?;
+        // P1: Check durable current/latest/unconsumed eligibility BEFORE reading ANY completion
+        // artifacts so a stale/consumed attempt can NEVER overwrite the current run!
+        if !store
+            .is_attempt_current_and_unconsumed(run_id, attempt_id)
+            .map_err(|e| e.to_string())?
         {
-            Some(bytes) => {
-                let parsed: ArchCheckReport = serde_json::from_slice(&bytes)
-                    .map_err(|e| format!("malformed arch-check.json: {e}"))?;
-                Some(parsed)
+            return Ok(false);
+        }
+        let att = store
+            .list_stage_attempts(Some(run_id))
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|a| a.id == attempt_id);
+        let run = store
+            .list_runs()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|r| r.id == run_id);
+        let prior_events = store
+            .list_attempt_telemetry_events(attempt_id)
+            .map_err(|e| e.to_string())?;
+        let has_invalid_artifact_event = prior_events.iter().any(|ev| {
+            matches!(
+                ev,
+                HarnessEvent::ArtifactEmitted { rel_path, sha256, .. }
+                    if !is_valid_artifact_metadata(rel_path, sha256)
+            )
+        });
+        match (att, run) {
+            (Some(a), Some(r)) => {
+                let is_manual_m0 = a.transition_reason.as_deref() == Some("manual_m0_launch");
+                let change_blocked = match a.change_id.as_deref() {
+                    Some(cid) => store
+                        .list_changes(Some(run_id), None)
+                        .map_err(|e| e.to_string())?
+                        .into_iter()
+                        .find(|c| c.id == cid)
+                        .is_some_and(|c| {
+                            matches!(
+                                c.status,
+                                ChangeStatus::PausedForTakeover
+                                    | ChangeStatus::NeedsIntervention
+                                    | ChangeStatus::Merged
+                                    | ChangeStatus::Superseded
+                                    | ChangeStatus::Cancelled
+                            )
+                        }),
+                    None => r.status == RunStatus::NeedsIntervention,
+                };
+                let is_blocked = has_invalid_artifact_event
+                    || change_blocked
+                    || a.status == StageAttemptStatus::PausedForTakeover
+                    || a.status == StageAttemptStatus::NeedsIntervention
+                    || r.status == RunStatus::PausedForTakeover
+                    || r.status == RunStatus::Cancelled;
+                let is_ctrl = a.stage_id == CONTROLLER_RECOVER_STAGE_ID;
+                let verify_id = if is_ctrl {
+                    a.parent_attempt_id
+                        .clone()
+                        .unwrap_or_else(|| attempt_id.to_string())
+                } else {
+                    attempt_id.to_string()
+                };
+                (
+                    !is_manual_m0 && !is_blocked && a.verdict.is_some(),
+                    verify_id,
+                    is_ctrl,
+                )
             }
-            None => None,
-        };
-
-        let docs_diff = read_completion_file(
-            state,
-            &attempt_artifacts,
-            &artifacts_dir,
-            "docs-diff.md",
-            MAX_CHECK_ARTIFACT_BYTES,
-        )
-        .await?
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
-
-        let mem_props = match read_completion_file(
-            state,
-            &attempt_artifacts,
-            &artifacts_dir,
-            "memory-proposals.json",
-            MAX_CHECK_ARTIFACT_BYTES,
-        )
-        .await?
-        {
-            Some(bytes) => {
-                let text = String::from_utf8(bytes)
-                    .map_err(|e| format!("non-UTF-8 memory-proposals.json: {e}"))?;
-                Some(text)
-            }
-            None => None,
-        };
-
-        Ok(StageCompletionArtifacts {
-            llm_arch,
-            docs_diff,
-            mem_props,
-        })
+            _ => return Ok(false),
+        }
+    };
+    if !eligible {
+        return Ok(false);
     }
-    .await;
 
-    let StageCompletionArtifacts {
-        llm_arch,
-        docs_diff,
-        mem_props,
-    } = match read_res {
-        Ok(vals) => vals,
-        Err(reason) => {
-            warn!("DAG completion artifact read/parse error for {run_id}/{attempt_id}: {reason}");
-            let escalated = if let Ok(store) = state.store.lock() {
-                store
-                    .escalate_run_if_attempt_current_unconsumed(
-                        run_id,
-                        attempt_id,
-                        chrono::Utc::now().timestamp_millis(),
-                    )
-                    .unwrap_or(false)
-            } else {
-                false
-            };
-            if escalated {
-                state.broadcast(DaemonSseEvent::StateUpdated {
-                    reason: "dag_advance_artifact_error".into(),
-                    ts_ms: chrono::Utc::now().timestamp_millis(),
-                });
+    // P0 #4: When a `factory-controller-recover` attempt completes, DO NOT read broken parent
+    // completion artifacts beforehand! Controller `retry_stage` and `needs_human` must succeed
+    // regardless of parent artifact corruption, and `reingest` verifies POST-REPAIR artifacts!
+    let (llm_arch, docs_diff, mem_props) = if is_controller_attempt {
+        (None, None, None)
+    } else {
+        match read_verified_completion_artifacts(state, &verification_attempt_id).await {
+            Ok(vals) => vals,
+            Err(reason) => {
+                warn!(
+                    "DAG completion artifact read/parse error for {run_id}/{attempt_id}: {reason}"
+                );
+                let escalated = if let Ok(store) = state.store.lock() {
+                    store
+                        .escalate_run_if_attempt_current_unconsumed(
+                            run_id,
+                            attempt_id,
+                            Some(&reason),
+                            chrono::Utc::now().timestamp_millis(),
+                        )
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+                if escalated {
+                    state.broadcast(DaemonSseEvent::StateUpdated {
+                        reason: "dag_advance_artifact_error".into(),
+                        ts_ms: chrono::Utc::now().timestamp_millis(),
+                    });
+                }
+                return Err(reason);
             }
-            return Err(reason);
         }
     };
 
@@ -786,16 +832,46 @@ async fn advance_dag_attempt_serialized(
                 reason: "dag_stage_advanced".into(),
                 ts_ms: chrono::Utc::now().timestamp_millis(),
             });
+            // P1 #1: Typed escalation strictly for unrecognized workflow transition keys
+            // (never for intentional `$needs_intervention`, exhausted cycle caps, or controllers!).
+            if !is_controller_attempt
+                && matches!(
+                    outcome.decision,
+                    factory_engine::DagDecision::EscalateRecoverableTransition { .. }
+                )
+                && let Ok(Some(_)) = state
+                    .engine
+                    .spawn_controller_recovery_for_stuck_attempt(
+                        &state.store,
+                        run_id,
+                        attempt_id,
+                        None,
+                        false,
+                    )
+                    .await
+            {
+                state.broadcast(DaemonSseEvent::StateUpdated {
+                    reason: "controller_recovery_spawned".into(),
+                    ts_ms: chrono::Utc::now().timestamp_millis(),
+                });
+            }
             Ok(true)
         }
         Err(factory_engine::EngineError::Store(StoreError::TransitionConflict(_))) => Ok(false),
         Err(err) => {
-            warn!("DAG auto-advance failed for {run_id}/{attempt_id}: {err}");
+            // P1 #8: Explicit allowlist — auto-spawn bounded `factory-controller` STRICTLY on
+            // classified recoverable schema failures (`InvalidPlanYaml`), NEVER on security,
+            // integrity, digest tampering, PR lineage, or arbitrary unknown engine errors!
+            let auto_recoverable = !is_controller_attempt
+                && matches!(err, factory_engine::EngineError::InvalidPlanYaml(_));
+            let err_msg = err.to_string();
+            warn!("DAG auto-advance failed for {run_id}/{attempt_id}: {err_msg}");
             let escalated = if let Ok(store) = state.store.lock() {
                 store
                     .escalate_run_if_attempt_current_unconsumed(
                         run_id,
                         attempt_id,
+                        Some(&err_msg),
                         chrono::Utc::now().timestamp_millis(),
                     )
                     .unwrap_or(false)
@@ -807,8 +883,25 @@ async fn advance_dag_attempt_serialized(
                     reason: "dag_advance_failed".into(),
                     ts_ms: chrono::Utc::now().timestamp_millis(),
                 });
+                if auto_recoverable
+                    && let Ok(Some(_)) = state
+                        .engine
+                        .spawn_controller_recovery_for_stuck_attempt(
+                            &state.store,
+                            run_id,
+                            attempt_id,
+                            None,
+                            false,
+                        )
+                        .await
+                {
+                    state.broadcast(DaemonSseEvent::StateUpdated {
+                        reason: "controller_recovery_spawned".into(),
+                        ts_ms: chrono::Utc::now().timestamp_millis(),
+                    });
+                }
             }
-            Err(err.to_string())
+            Err(err_msg)
         }
     }
 }
@@ -1013,6 +1106,7 @@ pub async fn reconcile_stage_dir(
             attempt_status: p.attempt_status,
             verdict: p.verdict,
             outcome_transition: p.outcome_transition.clone(),
+            intervention_reason: p.intervention_reason.clone(),
             ended_at_ms: p.ended_at_ms,
             run_status: p.run_status,
             updated_at_ms: now_ms,
@@ -1041,6 +1135,9 @@ pub async fn reconcile_stage_dir(
                         }
                         if p.ended_at_ms.is_some() {
                             attempt.ended_at_ms = p.ended_at_ms;
+                        }
+                        if let Some(ref reason) = p.intervention_reason {
+                            attempt.intervention_reason = Some(reason.clone());
                         }
                     }
                     true
@@ -1237,6 +1334,11 @@ fn mark_unexpected_exit(state: &AppState, attempt: &mut StageAttempt) -> Result<
             .store
             .lock()
             .map_err(|_| "store mutex poisoned".to_string())?;
+        // P1 #9: Never overwrite a completed/consumed controller diagnosis with unexpected-exit!
+        if attempt.stage_id == CONTROLLER_RECOVER_STAGE_ID && attempt.verdict.is_some() {
+            let _ = store.mark_attempt_process_exited_only(&attempt.id, now_ms);
+            return Ok(());
+        }
         attempt.status = StageAttemptStatus::NeedsIntervention;
         attempt.ended_at_ms = Some(now_ms);
         store
@@ -1257,6 +1359,7 @@ pub struct ProjectedLifecycle {
     pub outcome_transition: Option<String>,
     pub ended_at_ms: Option<i64>,
     pub run_status: RunStatus,
+    pub intervention_reason: Option<String>,
 }
 
 /// Pure, deterministic lifecycle reducer (P1-3, P1-5 & P2-15):
@@ -1294,6 +1397,7 @@ pub fn project_lifecycle_with_intervention(
     let mut verdict = attempt.verdict;
     let mut outcome_transition = attempt.outcome_transition.clone();
     let mut ended_at_ms = attempt.ended_at_ms;
+    let mut intervention_reason = attempt.intervention_reason.clone();
     let mut outstanding_gates = initial_outstanding_gate_ids.clone();
     let mut open_prompts = initial_open_prompts;
     let mut changed = false;
@@ -1307,6 +1411,9 @@ pub fn project_lifecycle_with_intervention(
             && !is_valid_artifact_metadata(rel_path, sha256)
         {
             intervention_latched = true;
+            intervention_reason = Some(format!(
+                "Invalid artifact metadata emitted (`{rel_path}`, sha256=`{sha256}`)."
+            ));
             if status != StageAttemptStatus::PausedForTakeover {
                 status = StageAttemptStatus::NeedsIntervention;
                 changed = true;
@@ -1429,10 +1536,13 @@ pub fn project_lifecycle_with_intervention(
                         };
                         changed = true;
                     }
-                    Err(_) => {
+                    Err(err_msg) => {
                         // Explicit blank transition key escalates fail-closed to NeedsIntervention (P2).
                         ended_at_ms = Some(*ts_ms);
                         status = StageAttemptStatus::NeedsIntervention;
+                        intervention_reason = Some(format!(
+                            "Invalid stage completion transition key: {err_msg}"
+                        ));
                         changed = true;
                     }
                 }
@@ -1443,13 +1553,23 @@ pub fn project_lifecycle_with_intervention(
                 {
                     status = StageAttemptStatus::NeedsIntervention;
                     ended_at_ms = Some(*ts_ms);
+                    intervention_reason = Some(format!(
+                        "Harness session for stage `{}` ended before calling `factory_complete_stage`.",
+                        attempt.stage_id
+                    ));
                     changed = true;
                 }
             }
             HarnessEvent::Error {
-                retryable: false, ..
+                message,
+                retryable: false,
+                ..
             } if status != StageAttemptStatus::PausedForTakeover => {
                 status = StageAttemptStatus::NeedsIntervention;
+                intervention_reason = Some(format!(
+                    "Fatal harness error in stage `{}`: {message}",
+                    attempt.stage_id
+                ));
                 changed = true;
             }
             _ => {}
@@ -1497,6 +1617,7 @@ pub fn project_lifecycle_with_intervention(
         outcome_transition,
         ended_at_ms,
         run_status,
+        intervention_reason,
     })
 }
 
@@ -1630,6 +1751,7 @@ mod tests {
                     node_group_id: None,
                     status: RunStatus::Queued,
                     current_stage: "implement".into(),
+                    intervention_reason: None,
                     workspace: ws.clone(),
                     workspace_materialized: true,
                     pr_set: vec![],
@@ -1657,6 +1779,7 @@ mod tests {
                     status: StageAttemptStatus::Queued,
                     verdict: None,
                     outcome_transition: None,
+                    intervention_reason: None,
                     started_at_ms: 1,
                     ended_at_ms: None,
                 })

@@ -853,6 +853,7 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
             node_group_id: Some("group-vanished-concurrently".into()),
             status: RunStatus::Queued,
             current_stage: "reproduce".into(),
+            intervention_reason: None,
             workspace: ws_g,
             workspace_materialized: true,
             pr_set: vec![],
@@ -878,6 +879,7 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
             status: StageAttemptStatus::Queued,
             verdict: None,
             outcome_transition: None,
+            intervention_reason: None,
             started_at_ms: 9000,
             ended_at_ms: None,
         };

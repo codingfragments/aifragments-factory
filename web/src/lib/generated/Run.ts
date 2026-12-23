@@ -18,7 +18,12 @@ node_id: NodeId,
  * `provided_harnesses` allowlist remains enforced alongside `node_id`'s allowlist for the
  * entire lifetime of the Run (Phase C).
  */
-node_group_id: string | null, status: RunStatus, current_stage: string, workspace: RequirementWorkspace, 
+node_group_id: string | null, status: RunStatus, current_stage: string, 
+/**
+ * Durable plain-English explanation persisted whenever the Run enters `NeedsIntervention`
+ * (cleared automatically when the Run resumes or completes — PR 0).
+ */
+intervention_reason?: string, workspace: RequirementWorkspace, 
 /**
  * True once the outer git worktrees in `workspace` have been materialized on disk;
  * `false` while parked at an initial `kind: human` stage (`enqueue`) before any harness starts (RFC-006 §2.1).

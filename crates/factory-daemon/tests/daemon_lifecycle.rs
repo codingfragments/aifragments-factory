@@ -252,6 +252,7 @@ fn failed_bind_does_not_mutate_existing_queued_launch_intent_in_live_db() {
             node_group_id: None,
             status: RunStatus::Queued,
             current_stage: "discover".into(),
+            intervention_reason: None,
             workspace: ws,
             workspace_materialized: true,
             pr_set: vec![],
@@ -277,6 +278,7 @@ fn failed_bind_does_not_mutate_existing_queued_launch_intent_in_live_db() {
             status: StageAttemptStatus::Queued,
             verdict: None,
             outcome_transition: None,
+            intervention_reason: None,
             started_at_ms: 1,
             ended_at_ms: None,
         };
