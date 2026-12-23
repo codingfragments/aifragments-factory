@@ -760,6 +760,7 @@ mod tests {
         let bad_env = HarnessCommandEnvelope {
             seq: 0,
             cmd_id: "c0".into(),
+            ts_ms: None,
             command: HarnessCommand::Shutdown,
         };
         assert!(matches!(
@@ -777,6 +778,7 @@ mod tests {
         let good_env = HarnessCommandEnvelope {
             seq: 1,
             cmd_id: "c1".into(),
+            ts_ms: Some(1_700_000_000_000),
             command: HarnessCommand::Steer {
                 message: "Focus on tests.".into(),
             },

@@ -284,7 +284,9 @@ pub fn parse_pi_session_jsonl(
         if val.get("type").and_then(|v| v.as_str()) != Some("message") {
             continue;
         }
-        let ts_ms = parse_iso_ts_ms(val.get("timestamp").and_then(|v| v.as_str()));
+        let ts_ms = val
+            .get("timestamp")
+            .and_then(|v| v.as_i64().or_else(|| parse_iso_ts_ms(v.as_str())));
         let rec_id = truncate_inline(val.get("id").and_then(|v| v.as_str()).unwrap_or("msg"), 48);
         let Some(msg) = val.get("message") else {
             continue;
@@ -593,7 +595,11 @@ where
 
         let mut merged: Vec<SessionTranscriptEntry> = parsed_entries;
         merged.extend(unmatched_steers);
-        merged.sort_by_key(|e| e.ts_ms.unwrap_or(i64::MAX));
+        // Legacy timestamp-less inbox envelopes (`ts_ms: None`) sort at `attempt.started_at_ms`
+        // (BEFORE newer timestamped session entries) so they NEVER displace genuinely newer live
+        // activity when trimming to `MAX_ENTRIES`!
+        let fallback_ts = attempt.started_at_ms;
+        merged.sort_by_key(|e| e.ts_ms.unwrap_or(fallback_ts));
         if merged.len() > MAX_ENTRIES {
             let drop_count = merged.len() - MAX_ENTRIES;
             merged.drain(..drop_count);
@@ -768,7 +774,8 @@ where
         }
     }
 
-    merged.sort_by_key(|e| e.ts_ms.unwrap_or(i64::MAX));
+    let fallback_ts = attempt.started_at_ms;
+    merged.sort_by_key(|e| e.ts_ms.unwrap_or(fallback_ts));
     if merged.len() > MAX_ENTRIES {
         let drop_count = merged.len() - MAX_ENTRIES;
         merged.drain(..drop_count);

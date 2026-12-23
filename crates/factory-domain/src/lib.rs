@@ -527,12 +527,14 @@ mod tests {
         let ok_cmd = HarnessCommandEnvelope {
             seq: MAX_SAFE_JS_INT,
             cmd_id: "c1".into(),
+            ts_ms: Some(1_700_000_000_000),
             command: HarnessCommand::Shutdown,
         };
         assert!(ok_cmd.has_valid_seq());
         let bad_cmd = HarnessCommandEnvelope {
             seq: MAX_SAFE_JS_INT + 1,
             cmd_id: "c2".into(),
+            ts_ms: None,
             command: HarnessCommand::Shutdown,
         };
         assert!(!bad_cmd.has_valid_seq());

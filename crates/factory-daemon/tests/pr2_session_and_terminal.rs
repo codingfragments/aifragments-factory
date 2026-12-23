@@ -589,6 +589,33 @@ async fn pr2_raw_key_takeover_survives_stale_watcher_projection_and_resumes_defe
     let started: StartRequirementResponse = json_body(r_start).await;
     let att_id = started.attempt_id.clone();
 
+    // 0. Production `POST /api/stages/{attempt_id}/steer` writes `ts_ms` on `inbox.jsonl` envelopes!
+    let r_steer = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/stages/{att_id}/steer"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "mode": "steer",
+                        "message": "Production steer with ts_ms",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_steer.status(), StatusCode::OK);
+    let inbox_path = work_root.join("stages").join(&att_id).join("inbox.jsonl");
+    let inbox_raw = std::fs::read_to_string(&inbox_path).unwrap();
+    let parsed_env: serde_json::Value =
+        serde_json::from_str(inbox_raw.lines().next().unwrap()).unwrap();
+    assert!(
+        parsed_env.get("ts_ms").and_then(|v| v.as_i64()).is_some(),
+        "production steer envelope MUST persist ts_ms: {parsed_env}"
+    );
+
     // 1. Key-only raw input (`Ctrl+C`) on a fresh Running Pi attempt establishes durable takeover!
     let r_key = app
         .clone()
@@ -663,22 +690,114 @@ async fn pr2_raw_key_takeover_survives_stale_watcher_projection_and_resumes_defe
             .unwrap();
         assert_eq!(run.status, RunStatus::PausedForTakeover);
 
-        // 3. Simulate P1 #1: `HumanTakeoverReleased` arrives on Hand Back -> `project_lifecycle`
-        //    restores `StageAttemptStatus::Succeeded` from the preserved `verdict = Some(Pass)`!
-        let released = factory_domain::HarnessEvent::HumanTakeoverReleased {
-            note: None,
-            ts_ms: 2000,
-        };
-        let projected = factory_daemon::watcher::project_lifecycle(
-            &att,
-            &[released],
-            &std::collections::BTreeSet::new(),
-            0,
-        )
-        .expect("handback must project transition");
-        assert_eq!(projected.attempt_status, StageAttemptStatus::Succeeded);
-        assert_eq!(projected.verdict, Some(StageVerdict::Pass));
+        // 3. Direct reducer regression (PR 2 P1 #1 / P2): starting from `PausedForTakeover`,
+        //    projecting `StageCompleted` MUST keep `PausedForTakeover` while preserving
+        //    `verdict`, `outcome_transition`, and `ended_at_ms`; subsequent `HumanTakeoverReleased`
+        //    MUST restore the verdict-derived status across all verdict classes!
+        let mut paused_att = att.clone();
+        paused_att.verdict = None;
+        paused_att.outcome_transition = None;
+        paused_att.ended_at_ms = None;
+        for (v, tr_key, expected_post_handback) in [
+            (StageVerdict::Pass, "pass", StageAttemptStatus::Succeeded),
+            (
+                StageVerdict::BacktrackImplement,
+                "backtrack_implement",
+                StageAttemptStatus::Failed,
+            ),
+            (
+                StageVerdict::NeedsHuman,
+                "needs_human",
+                StageAttemptStatus::WaitingForHuman,
+            ),
+        ] {
+            let sc = factory_domain::HarnessEvent::StageCompleted {
+                verdict: v,
+                transition: Some(tr_key.into()),
+                summary: format!("completed {tr_key}"),
+                ts_ms: 1500,
+            };
+            let deferred = factory_daemon::watcher::project_lifecycle(
+                &paused_att,
+                &[sc],
+                &std::collections::BTreeSet::new(),
+                0,
+            )
+            .expect("StageCompleted while paused must record deferred completion");
+            assert_eq!(
+                deferred.attempt_status,
+                StageAttemptStatus::PausedForTakeover
+            );
+            assert_eq!(deferred.verdict, Some(v));
+            assert_eq!(deferred.outcome_transition.as_deref(), Some(tr_key));
+            assert_eq!(deferred.ended_at_ms, Some(1500));
+
+            let mut after_sc = paused_att.clone();
+            after_sc.verdict = deferred.verdict;
+            after_sc.outcome_transition = deferred.outcome_transition;
+            after_sc.ended_at_ms = deferred.ended_at_ms;
+            let released = factory_domain::HarnessEvent::HumanTakeoverReleased {
+                note: None,
+                ts_ms: 2000,
+            };
+            let projected = factory_daemon::watcher::project_lifecycle(
+                &after_sc,
+                &[released],
+                &std::collections::BTreeSet::new(),
+                0,
+            )
+            .expect("handback must project transition");
+            assert_eq!(projected.attempt_status, expected_post_handback);
+            assert_eq!(projected.verdict, Some(v));
+        }
     }
+
+    // 4. Legacy timestamp-less inbox records sort BEFORE newer session/telemetry records so
+    //    they NEVER displace newer activity at `MAX_ENTRIES`!
+    let legacy_line =
+        r#"{"seq":1,"cmd_id":"legacy","type":"steer","message":"ancient legacy steer"}"#;
+    std::fs::write(&inbox_path, format!("{legacy_line}\n{inbox_raw}")).unwrap();
+    let sess_dir = work_root.join("stages").join(&att_id).join("session");
+    std::fs::create_dir_all(&sess_dir).unwrap();
+    let mut jsonl = String::new();
+    let base_ts = chrono::Utc::now().timestamp_millis() + 10_000;
+    for i in 0..1505 {
+        jsonl.push_str(&format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "message",
+                "id": format!("m{i}"),
+                "timestamp": base_ts + i as i64,
+                "message": {"role": "assistant", "content": [{"type": "text", "text": format!("msg-{i}")}]}
+            })
+        ));
+    }
+    std::fs::write(sess_dir.join("001.jsonl"), jsonl).unwrap();
+    let r_sess = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/stages/{att_id}/session"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_sess.status(), StatusCode::OK);
+    let sess: StageSessionTranscriptResponse = json_body(r_sess).await;
+    assert!(sess.truncated);
+    assert_eq!(sess.entries.len(), 1500);
+    assert_eq!(
+        sess.entries.last().map(|e| e.body.as_str()),
+        Some("msg-1504"),
+        "newest session message MUST be retained when evicting at MAX_ENTRIES"
+    );
+    assert!(
+        !sess
+            .entries
+            .iter()
+            .any(|e| e.body.contains("ancient legacy steer")),
+        "legacy timestamp-less steer MUST NOT displace newer session entries"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
