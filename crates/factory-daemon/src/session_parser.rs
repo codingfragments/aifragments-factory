@@ -137,26 +137,41 @@ async fn read_contained_jsonl_tail(
         if let Ok(meta) = std::fs::symlink_metadata(&file_path)
             && !meta.file_type().is_symlink()
             && meta.is_file()
+            && let Ok(mut f) = std::fs::File::open(&file_path)
         {
-            let file_len = meta.len() as usize;
-            if let Ok(mut f) = std::fs::File::open(&file_path) {
-                if file_len <= max_bytes {
-                    let mut buf = Vec::with_capacity(file_len);
-                    if f.read_to_end(&mut buf).is_ok() {
-                        return Some((buf, false));
-                    }
+            // Bounded read using `take(max_bytes + 1)` so concurrent appends can NEVER cause
+            // unbounded memory growth (PR 2 P1 #3/#4)!
+            let mut buf = Vec::new();
+            let mut limited = f.by_ref().take((max_bytes as u64).saturating_add(1));
+            if limited.read_to_end(&mut buf).is_ok() {
+                if buf.len() <= max_bytes {
+                    return Some((buf, false));
+                }
+                // File exceeded `max_bytes`: re-seek to the exact current EOF tail `len - max_bytes`
+                // (reading 1 preceding byte when `start_off > 0` so we drop the first line ONLY
+                // if `start_off` landed mid-record, never discarding a complete record!).
+                let cur_len = f.seek(SeekFrom::End(0)).ok()?;
+                let tail_start = cur_len.saturating_sub(max_bytes as u64);
+                let (seek_to, check_prev_byte) = if tail_start > 0 {
+                    (tail_start - 1, true)
                 } else {
-                    let start_off = (file_len - max_bytes) as u64;
-                    if f.seek(SeekFrom::Start(start_off)).is_ok() {
-                        let mut buf = vec![0u8; max_bytes];
-                        if let Ok(n) = f.read(&mut buf) {
-                            buf.truncate(n);
-                            // Align to the first complete `\n` line boundary so we never parse a split record!
-                            if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
-                                buf.drain(..=nl);
+                    (0, false)
+                };
+                if f.seek(SeekFrom::Start(seek_to)).is_ok() {
+                    let want = max_bytes + usize::from(check_prev_byte);
+                    let mut tail = Vec::with_capacity(want);
+                    if f.take(want as u64).read_to_end(&mut tail).is_ok() {
+                        if check_prev_byte && !tail.is_empty() {
+                            let prev_byte = tail.remove(0);
+                            if prev_byte != b'\n' {
+                                if let Some(nl) = tail.iter().position(|&b| b == b'\n') {
+                                    tail.drain(..=nl);
+                                } else {
+                                    tail.clear();
+                                }
                             }
-                            return Some((buf, true));
                         }
+                        return Some((tail, true));
                     }
                 }
             }
@@ -185,9 +200,9 @@ async fn read_inbox_steering(
     transport: &dyn NodeTransport,
     stages_root: &Path,
     attempt_id: &str,
-) -> Vec<InboxSteerEntry> {
+) -> (Vec<InboxSteerEntry>, bool) {
     let mut out = Vec::new();
-    let Some((bytes, _)) = read_contained_jsonl_tail(
+    let Some((bytes, inbox_truncated)) = read_contained_jsonl_tail(
         transport,
         stages_root,
         &[attempt_id, "inbox.jsonl"],
@@ -195,7 +210,7 @@ async fn read_inbox_steering(
     )
     .await
     else {
-        return out;
+        return (out, false);
     };
     let text = String::from_utf8_lossy(&bytes);
     for line in text.lines() {
@@ -225,7 +240,7 @@ async fn read_inbox_steering(
             ts_ms: val.get("ts_ms").and_then(|v| v.as_i64()),
         });
     }
-    out
+    (out, inbox_truncated)
 }
 
 /// Push into a bounded rolling `VecDeque` keeping the most recent `MAX_ENTRIES` items.
@@ -510,7 +525,8 @@ where
         }
     }
 
-    let inbox_steers = read_inbox_steering(transport, stages_root, &attempt.id).await;
+    let (inbox_steers, inbox_truncated) =
+        read_inbox_steering(transport, stages_root, &attempt.id).await;
     let mut remaining_steer_counts: BTreeMap<String, usize> = BTreeMap::new();
     for st in &inbox_steers {
         *remaining_steer_counts
@@ -542,51 +558,67 @@ where
         .await
     {
         let raw = String::from_utf8_lossy(&bytes);
+        let total_steer_counts = remaining_steer_counts.clone();
         let (parsed_entries, discovered_skills, mut truncated) =
             parse_pi_session_jsonl(&raw, &mut remaining_steer_counts);
-        truncated |= file_truncated;
+        truncated |= file_truncated || inbox_truncated;
         loaded_skills_set.extend(discovered_skills);
 
-        let mut entries: VecDeque<SessionTranscriptEntry> = parsed_entries.into();
-
-        // Append ONLY the remaining unmatched inbox steering occurrences (preserving repeated messages 1-to-1!).
-        for st in inbox_steers.iter().rev() {
-            if let Some(cnt) = remaining_steer_counts.get_mut(&st.message)
-                && *cnt > 0
-            {
-                *cnt -= 1;
-                push_bounded(
-                    &mut entries,
-                    SessionTranscriptEntry {
-                        id: format!("inbox-steer-{}", st.seq),
-                        kind: SessionEntryKind::Steering,
-                        ts_ms: st.ts_ms,
-                        title: format!("Steering ({})", st.mode),
-                        body: truncate_chars(&st.message, MAX_ENTRY_BODY_CHARS),
-                        meta: Some(format!("seq={}", st.seq)),
-                        is_error: false,
-                    },
-                    &mut truncated,
-                );
+        // Select unmatched inbox steering commands in CHRONOLOGICAL order (skipping the first
+        // `matched = total - remaining` occurrences so newest commands are always retained!).
+        let mut skipped_so_far: BTreeMap<String, usize> = BTreeMap::new();
+        let mut unmatched_steers: Vec<SessionTranscriptEntry> = Vec::new();
+        for st in &inbox_steers {
+            let total = total_steer_counts.get(&st.message).copied().unwrap_or(0);
+            let rem = remaining_steer_counts
+                .get(&st.message)
+                .copied()
+                .unwrap_or(0);
+            let already_matched = total.saturating_sub(rem);
+            let seen = skipped_so_far.entry(st.message.clone()).or_insert(0);
+            if *seen < already_matched {
+                *seen += 1;
+                continue;
             }
-        }
-
-        let has_skill_entry = entries.iter().any(|e| e.kind == SessionEntryKind::Skill);
-        if !loaded_skills_set.is_empty() && !has_skill_entry {
-            let list: Vec<String> = loaded_skills_set.iter().cloned().collect();
-            if entries.len() >= MAX_ENTRIES {
-                entries.pop_front();
-                truncated = true;
-            }
-            entries.push_front(SessionTranscriptEntry {
-                id: "loaded-skills-0".into(),
-                kind: SessionEntryKind::Skill,
-                ts_ms: Some(attempt.started_at_ms),
-                title: format!("Configured Skills ({})", list.len()),
-                body: list.join(", "),
-                meta: Some("stage_profile".into()),
+            unmatched_steers.push(SessionTranscriptEntry {
+                id: format!("inbox-steer-{}", st.seq),
+                kind: SessionEntryKind::Steering,
+                ts_ms: st.ts_ms,
+                title: format!("Steering ({})", st.mode),
+                body: truncate_chars(&st.message, MAX_ENTRY_BODY_CHARS),
+                meta: Some(format!("seq={}", st.seq)),
                 is_error: false,
             });
+        }
+
+        let mut merged: Vec<SessionTranscriptEntry> = parsed_entries;
+        merged.extend(unmatched_steers);
+        merged.sort_by_key(|e| e.ts_ms.unwrap_or(i64::MAX));
+        if merged.len() > MAX_ENTRIES {
+            let drop_count = merged.len() - MAX_ENTRIES;
+            merged.drain(..drop_count);
+            truncated = true;
+        }
+
+        let has_skill_entry = merged.iter().any(|e| e.kind == SessionEntryKind::Skill);
+        if !loaded_skills_set.is_empty() && !has_skill_entry {
+            let list: Vec<String> = loaded_skills_set.iter().cloned().collect();
+            if merged.len() >= MAX_ENTRIES {
+                merged.remove(0);
+                truncated = true;
+            }
+            merged.insert(
+                0,
+                SessionTranscriptEntry {
+                    id: "loaded-skills-0".into(),
+                    kind: SessionEntryKind::Skill,
+                    ts_ms: Some(attempt.started_at_ms),
+                    title: format!("Configured Skills ({})", list.len()),
+                    body: list.join(", "),
+                    meta: Some("stage_profile".into()),
+                    is_error: false,
+                },
+            );
         }
 
         return StageSessionTranscriptResponse {
@@ -594,30 +626,29 @@ where
             stage_id: attempt.stage_id.clone(),
             source: "pi_session_jsonl".into(),
             loaded_skills: loaded_skills_set.into_iter().collect(),
-            entries: entries.into_iter().collect(),
+            entries: merged,
             truncated,
         };
     }
 
-    // Fallback: lazily load bounded telemetry events + `stage-prompt.md` OR `pty-prompt.md` + `inbox.jsonl`!
-    let (telemetry_events, mut truncated) = load_fallback_events(MAX_ENTRIES);
-    let mut entries: VecDeque<SessionTranscriptEntry> = VecDeque::with_capacity(64);
+    // Fallback: lazily load bounded telemetry events + `stage-prompt.md` OR `pty-prompt.md` + `inbox.jsonl`,
+    // then merge chronologically before applying the final `MAX_ENTRIES` tail cap so newest steering
+    // commands are NEVER evicted by older telemetry (PR 2 P1 #3/#4/#10)!
+    let (telemetry_events, tel_truncated) = load_fallback_events(MAX_ENTRIES);
+    let mut truncated = tel_truncated || inbox_truncated;
+    let mut merged: Vec<SessionTranscriptEntry> = Vec::with_capacity(64);
 
     if !loaded_skills_set.is_empty() {
         let list: Vec<String> = loaded_skills_set.iter().cloned().collect();
-        push_bounded(
-            &mut entries,
-            SessionTranscriptEntry {
-                id: "loaded-skills-0".into(),
-                kind: SessionEntryKind::Skill,
-                ts_ms: Some(attempt.started_at_ms),
-                title: format!("Configured Skills ({})", list.len()),
-                body: list.join(", "),
-                meta: Some("stage_profile".into()),
-                is_error: false,
-            },
-            &mut truncated,
-        );
+        merged.push(SessionTranscriptEntry {
+            id: "loaded-skills-0".into(),
+            kind: SessionEntryKind::Skill,
+            ts_ms: Some(attempt.started_at_ms),
+            title: format!("Configured Skills ({})", list.len()),
+            body: list.join(", "),
+            meta: Some("stage_profile".into()),
+            is_error: false,
+        });
     }
 
     for prompt_file in ["stage-prompt.md", "pty-prompt.md"] {
@@ -632,38 +663,30 @@ where
             truncated |= prompt_trunc;
             let prompt_text = String::from_utf8_lossy(&bytes).trim().to_string();
             if !prompt_text.is_empty() {
-                push_bounded(
-                    &mut entries,
-                    SessionTranscriptEntry {
-                        id: format!("prompt-{prompt_file}"),
-                        kind: SessionEntryKind::Input,
-                        ts_ms: Some(attempt.started_at_ms),
-                        title: "Initial Stage Prompt".into(),
-                        body: truncate_chars(&prompt_text, MAX_ENTRY_BODY_CHARS),
-                        meta: Some(prompt_file.into()),
-                        is_error: false,
-                    },
-                    &mut truncated,
-                );
+                merged.push(SessionTranscriptEntry {
+                    id: format!("prompt-{prompt_file}"),
+                    kind: SessionEntryKind::Input,
+                    ts_ms: Some(attempt.started_at_ms),
+                    title: "Initial Stage Prompt".into(),
+                    body: truncate_chars(&prompt_text, MAX_ENTRY_BODY_CHARS),
+                    meta: Some(prompt_file.into()),
+                    is_error: false,
+                });
                 break;
             }
         }
     }
 
     for st in &inbox_steers {
-        push_bounded(
-            &mut entries,
-            SessionTranscriptEntry {
-                id: format!("inbox-steer-{}", st.seq),
-                kind: SessionEntryKind::Steering,
-                ts_ms: st.ts_ms,
-                title: format!("Steering ({})", st.mode),
-                body: truncate_chars(&st.message, MAX_ENTRY_BODY_CHARS),
-                meta: Some(format!("seq={}", st.seq)),
-                is_error: false,
-            },
-            &mut truncated,
-        );
+        merged.push(SessionTranscriptEntry {
+            id: format!("inbox-steer-{}", st.seq),
+            kind: SessionEntryKind::Steering,
+            ts_ms: st.ts_ms,
+            title: format!("Steering ({})", st.mode),
+            body: truncate_chars(&st.message, MAX_ENTRY_BODY_CHARS),
+            meta: Some(format!("seq={}", st.seq)),
+            is_error: false,
+        });
     }
 
     for (idx, ev) in telemetry_events.iter().enumerate() {
@@ -674,19 +697,15 @@ where
                 ts_ms,
                 ..
             } => {
-                push_bounded(
-                    &mut entries,
-                    SessionTranscriptEntry {
-                        id: format!("ev-tool-start-{idx}"),
-                        kind: SessionEntryKind::Tool,
-                        ts_ms: Some(*ts_ms),
-                        title: format!("Tool · {}", truncate_inline(tool_name, 80)),
-                        body: truncate_chars(summary, MAX_ENTRY_BODY_CHARS),
-                        meta: Some("started".into()),
-                        is_error: false,
-                    },
-                    &mut truncated,
-                );
+                merged.push(SessionTranscriptEntry {
+                    id: format!("ev-tool-start-{idx}"),
+                    kind: SessionEntryKind::Tool,
+                    ts_ms: Some(*ts_ms),
+                    title: format!("Tool · {}", truncate_inline(tool_name, 80)),
+                    body: truncate_chars(summary, MAX_ENTRY_BODY_CHARS),
+                    meta: Some("started".into()),
+                    is_error: false,
+                });
             }
             HarnessEvent::ToolEnded {
                 tool_name,
@@ -695,23 +714,19 @@ where
                 ts_ms,
                 ..
             } => {
-                push_bounded(
-                    &mut entries,
-                    SessionTranscriptEntry {
-                        id: format!("ev-tool-end-{idx}"),
-                        kind: SessionEntryKind::Tool,
-                        ts_ms: Some(*ts_ms),
-                        title: format!("Result · {}", truncate_inline(tool_name, 80)),
-                        body: format!("Completed in {duration_ms}ms"),
-                        meta: Some(if *is_error {
-                            "error".into()
-                        } else {
-                            "ok".into()
-                        }),
-                        is_error: *is_error,
-                    },
-                    &mut truncated,
-                );
+                merged.push(SessionTranscriptEntry {
+                    id: format!("ev-tool-end-{idx}"),
+                    kind: SessionEntryKind::Tool,
+                    ts_ms: Some(*ts_ms),
+                    title: format!("Result · {}", truncate_inline(tool_name, 80)),
+                    body: format!("Completed in {duration_ms}ms"),
+                    meta: Some(if *is_error {
+                        "error".into()
+                    } else {
+                        "ok".into()
+                    }),
+                    is_error: *is_error,
+                });
             }
             HarnessEvent::StageCompleted {
                 verdict,
@@ -719,19 +734,15 @@ where
                 ts_ms,
                 ..
             } => {
-                push_bounded(
-                    &mut entries,
-                    SessionTranscriptEntry {
-                        id: format!("ev-complete-{idx}"),
-                        kind: SessionEntryKind::Output,
-                        ts_ms: Some(*ts_ms),
-                        title: format!("Stage Completed ({verdict:?})"),
-                        body: truncate_chars(summary, MAX_ENTRY_BODY_CHARS),
-                        meta: None,
-                        is_error: false,
-                    },
-                    &mut truncated,
-                );
+                merged.push(SessionTranscriptEntry {
+                    id: format!("ev-complete-{idx}"),
+                    kind: SessionEntryKind::Output,
+                    ts_ms: Some(*ts_ms),
+                    title: format!("Stage Completed ({verdict:?})"),
+                    body: truncate_chars(summary, MAX_ENTRY_BODY_CHARS),
+                    meta: None,
+                    is_error: false,
+                });
             }
             HarnessEvent::Error {
                 message,
@@ -739,26 +750,29 @@ where
                 ts_ms,
                 ..
             } => {
-                push_bounded(
-                    &mut entries,
-                    SessionTranscriptEntry {
-                        id: format!("ev-err-{idx}"),
-                        kind: SessionEntryKind::Output,
-                        ts_ms: Some(*ts_ms),
-                        title: if *retryable {
-                            "Transient Error".into()
-                        } else {
-                            "Fatal Error".into()
-                        },
-                        body: truncate_chars(message, MAX_ENTRY_BODY_CHARS),
-                        meta: None,
-                        is_error: true,
+                merged.push(SessionTranscriptEntry {
+                    id: format!("ev-err-{idx}"),
+                    kind: SessionEntryKind::Output,
+                    ts_ms: Some(*ts_ms),
+                    title: if *retryable {
+                        "Transient Error".into()
+                    } else {
+                        "Fatal Error".into()
                     },
-                    &mut truncated,
-                );
+                    body: truncate_chars(message, MAX_ENTRY_BODY_CHARS),
+                    meta: None,
+                    is_error: true,
+                });
             }
             _ => {}
         }
+    }
+
+    merged.sort_by_key(|e| e.ts_ms.unwrap_or(i64::MAX));
+    if merged.len() > MAX_ENTRIES {
+        let drop_count = merged.len() - MAX_ENTRIES;
+        merged.drain(..drop_count);
+        truncated = true;
     }
 
     StageSessionTranscriptResponse {
@@ -766,7 +780,7 @@ where
         stage_id: attempt.stage_id.clone(),
         source: "harness_events".into(),
         loaded_skills: loaded_skills_set.into_iter().collect(),
-        entries: entries.into_iter().collect(),
+        entries: merged,
         truncated,
     }
 }

@@ -495,3 +495,190 @@ async fn pr2_session_transcript_terminal_tail_and_raw_input_guards() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn pr2_raw_key_takeover_survives_stale_watcher_projection_and_resumes_deferred_completion() {
+    let tmp = std::env::temp_dir().join(format!(
+        "factory-pr2-takeover-race-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let repo_dir = tmp.join("repo");
+    let cfg_dir = tmp.join("cfg");
+    init_git_repo(&repo_dir);
+    config_dir::init_config_dir(&cfg_dir, &config_dir::ConfigInitOptions { empty: false }).unwrap();
+
+    let sent_keys = Arc::new(Mutex::new(Vec::new()));
+    let mux = Arc::new(TermRecordingMux {
+        sent_inputs: Arc::new(Mutex::new(Vec::new())),
+        sent_keys: sent_keys.clone(),
+        status: Arc::new(Mutex::new(BlockStatus::Running)),
+        ansi_output: "running\n".into(),
+    });
+
+    let work_root = cfg_dir.join("work");
+    let store = FactoryStore::open(cfg_dir.join("state.db")).unwrap();
+    let state = AppState::new_with_pr_plugin(
+        store,
+        Arc::new(LocalTransport::new(NodeId::local())),
+        mux,
+        Arc::new(PiHarnessAdapter::new()),
+        work_root.clone(),
+        false,
+        None,
+    );
+    state.configure_local_config_dir(cfg_dir.clone()).unwrap();
+    state.ensure_live_defaults().unwrap();
+    let app = build_app(state.clone());
+
+    let r_proj = app
+        .clone()
+        .oneshot(
+            Request::post("/api/projects")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&CreateProjectRequest {
+                        slug: "race".into(),
+                        name: "Race".into(),
+                        memory_root: None,
+                        trust_project_pi: false,
+                        strict_arch_blocking: false,
+                        default_harness_id: None,
+                        repositories: vec![CreateRepositoryInput {
+                            slug: "app".into(),
+                            local_path: repo_dir.to_string_lossy().into_owned(),
+                            git_url: None,
+                            rel_path: None,
+                            default_branch: "main".into(),
+                            arch_role: "web".into(),
+                            in_repo_memory_paths: vec![],
+                        }],
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let created: CreateProjectResponse = json_body(r_proj).await;
+
+    let r_start = app
+        .clone()
+        .oneshot(
+            Request::post("/api/requirements/start")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&StartRequirementRequest {
+                        project_id: created.project.id.clone(),
+                        title: "Takeover race check".into(),
+                        description: "Ensure raw Ctrl+C pauses atomically and survives stale watcher projection".into(),
+                        target_repo_ids: vec![created.repositories[0].id.clone()],
+                        work_kind: Some(RequirementWorkKind::Feature),
+                        workflow_yaml: None,
+                        workflow_id: Some("default-sdlc-v1".into()),
+                        harness_id: None,
+                        node_id: None,
+                        node_group_id: None,
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_start.status(), StatusCode::OK);
+    let started: StartRequirementResponse = json_body(r_start).await;
+    let att_id = started.attempt_id.clone();
+
+    // 1. Key-only raw input (`Ctrl+C`) on a fresh Running Pi attempt establishes durable takeover!
+    let r_key = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/stages/{att_id}/input"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"text":"","key":"Ctrl+C"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_key.status(), StatusCode::OK);
+    assert_eq!(
+        sent_keys.lock().unwrap().as_slice(),
+        &["Ctrl+C".to_string()]
+    );
+
+    // 2. Simulate P0 #1 stale watcher projection: watcher snapshotted `Running` BEFORE raw input,
+    //    then calls `ingest_stage_events_with_transition_and_artifacts` with a `StageCompleted`
+    //    event projecting `Succeeded`. Transaction MUST preserve `PausedForTakeover` while
+    //    durably recording `verdict = Some(Pass)` and `outcome_transition = Some("pass")`!
+    let completed_ev = factory_domain::HarnessEvent::StageCompleted {
+        verdict: StageVerdict::Pass,
+        transition: Some("pass".into()),
+        summary: "done".into(),
+        ts_ms: 1000,
+    };
+    {
+        let store = state.store.lock().unwrap();
+        let applied = store
+            .ingest_stage_events_with_transition_and_artifacts(
+                &started.run_id,
+                &att_id,
+                0,
+                128,
+                &[completed_ev],
+                Some(factory_store::EventLifecycleTransition {
+                    attempt_status: StageAttemptStatus::Succeeded,
+                    verdict: Some(StageVerdict::Pass),
+                    outcome_transition: Some("pass".into()),
+                    ended_at_ms: Some(1000),
+                    run_status: RunStatus::Running,
+                    intervention_reason: None,
+                    updated_at_ms: 1000,
+                }),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(applied, 128);
+
+        let att = store
+            .list_stage_attempts(Some(&started.run_id))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == att_id)
+            .unwrap();
+        assert_eq!(
+            att.status,
+            StageAttemptStatus::PausedForTakeover,
+            "stale watcher projection MUST NOT overwrite live PausedForTakeover"
+        );
+        assert_eq!(
+            att.verdict,
+            Some(StageVerdict::Pass),
+            "deferred StageCompleted verdict MUST be preserved for post-handback"
+        );
+        let run = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == started.run_id)
+            .unwrap();
+        assert_eq!(run.status, RunStatus::PausedForTakeover);
+
+        // 3. Simulate P1 #1: `HumanTakeoverReleased` arrives on Hand Back -> `project_lifecycle`
+        //    restores `StageAttemptStatus::Succeeded` from the preserved `verdict = Some(Pass)`!
+        let released = factory_domain::HarnessEvent::HumanTakeoverReleased {
+            note: None,
+            ts_ms: 2000,
+        };
+        let projected = factory_daemon::watcher::project_lifecycle(
+            &att,
+            &[released],
+            &std::collections::BTreeSet::new(),
+            0,
+        )
+        .expect("handback must project transition");
+        assert_eq!(projected.attempt_status, StageAttemptStatus::Succeeded);
+        assert_eq!(projected.verdict, Some(StageVerdict::Pass));
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

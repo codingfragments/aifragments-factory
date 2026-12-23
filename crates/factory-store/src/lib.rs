@@ -4346,19 +4346,41 @@ impl FactoryStore {
                 // P0 #2 & P1 #13: Scope current-attempt eligibility to `(run_id, change_id)` so
                 // concurrent Changes NEVER drop each other's completion outcomes while late events
                 // on stale/consumed attempts still cannot overwrite an already-advanced lifecycle!
-                let (attempt_change_id, consumed_at_ms): (Option<String>, Option<i64>) = tx
-                    .query_row(
-                        "SELECT change_id, consumed_at_ms FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
-                        params![attempt_id, run_id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )?;
+                let (attempt_change_id, consumed_at_ms, live_att_status_s): (
+                    Option<String>,
+                    Option<i64>,
+                    String,
+                ) = tx.query_row(
+                    "SELECT change_id, consumed_at_ms, status FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
+                    params![attempt_id, run_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
                 let latest_attempt_id =
                     Self::latest_workflow_attempt_id_tx(tx, run_id, attempt_change_id.as_deref())?;
                 let is_current_unconsumed =
                     latest_attempt_id.as_deref() == Some(attempt_id) && consumed_at_ms.is_none();
 
                 if is_current_unconsumed {
-                    let att_status_s = encode_enum(&tr.attempt_status)?;
+                    // PR 2 P0 #1: If a concurrent Web raw-input takeover transitioned this attempt
+                    // to `paused_for_takeover` AFTER the watcher snapshotted `Running`, NEVER let
+                    // a stale non-handback projection overwrite `paused_for_takeover` (while still
+                    // durably recording any `verdict`/`outcome_transition` for post-handback)!
+                    let batch_releases_takeover = events
+                        .iter()
+                        .any(|e| matches!(e, HarnessEvent::HumanTakeoverReleased { .. }));
+                    let preserve_live_takeover = live_att_status_s == "paused_for_takeover"
+                        && !batch_releases_takeover;
+                    let eff_att_status = if preserve_live_takeover {
+                        StageAttemptStatus::PausedForTakeover
+                    } else {
+                        tr.attempt_status
+                    };
+                    let eff_tr_run_status = if preserve_live_takeover {
+                        RunStatus::PausedForTakeover
+                    } else {
+                        tr.run_status
+                    };
+                    let att_status_s = encode_enum(&eff_att_status)?;
                     let verdict_s = tr.verdict.as_ref().map(encode_enum).transpose()?;
                     let clean_reason = tr
                         .intervention_reason
@@ -4386,7 +4408,7 @@ impl FactoryStore {
 
                     if let Some(cid) = attempt_change_id.as_deref() {
                         // Update Change status and aggregate RunStatus cleanly across active Changes!
-                        let ch_status = match tr.attempt_status {
+                        let ch_status = match eff_att_status {
                             StageAttemptStatus::Queued => ChangeStatus::Queued,
                             StageAttemptStatus::Running | StageAttemptStatus::Succeeded => {
                                 ChangeStatus::Running
@@ -4436,7 +4458,7 @@ impl FactoryStore {
                             params![run_status_s, tr.updated_at_ms, clean_reason, run_id],
                         )?;
                     } else {
-                        let effective_run_status = if tr.run_status == RunStatus::Running {
+                        let effective_run_status = if eff_tr_run_status == RunStatus::Running {
                             let has_pending_gate: i64 = tx.query_row(
                                 "SELECT COUNT(*) FROM gates WHERE run_id = ?1 AND status = 'pending'",
                                 params![run_id],
@@ -4445,10 +4467,10 @@ impl FactoryStore {
                             if has_pending_gate > 0 {
                                 RunStatus::WaitingForHuman
                             } else {
-                                tr.run_status
+                                eff_tr_run_status
                             }
                         } else {
-                            tr.run_status
+                            eff_tr_run_status
                         };
                         let run_status_s = encode_enum(&effective_run_status)?;
                         tx.execute(

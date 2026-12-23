@@ -54,53 +54,65 @@
 			errorMsg = null;
 			return;
 		}
+		if (activeInFlight && activeInFlight.id === targetId) {
+			return activeInFlight.promise;
+		}
 		const mySeq = ++reqSeq;
 		if (!silent) loading = true;
 		errorMsg = null;
-		try {
-			const res = await factoryApi.getStageTerminal(targetId);
-			if (mySeq !== reqSeq || attemptId !== targetId) return;
-			termResp = res;
-			if (autoTail) {
-				queueMicrotask(() => {
-					if (preEl) preEl.scrollTop = preEl.scrollHeight;
-				});
+		const promise = (async () => {
+			try {
+				const res = await factoryApi.getStageTerminal(targetId);
+				if (mySeq !== reqSeq || attemptId !== targetId) return;
+				termResp = res;
+				if (autoTail) {
+					queueMicrotask(() => {
+						if (preEl) preEl.scrollTop = preEl.scrollHeight;
+					});
+				}
+			} catch (err) {
+				if (mySeq !== reqSeq || attemptId !== targetId) return;
+				errorMsg = err instanceof Error ? err.message : String(err);
+			} finally {
+				if (mySeq === reqSeq) {
+					loading = false;
+					if (activeInFlight?.id === targetId) activeInFlight = null;
+				}
 			}
-		} catch (err) {
-			if (mySeq !== reqSeq || attemptId !== targetId) return;
-			errorMsg = err instanceof Error ? err.message : String(err);
-		} finally {
-			if (mySeq === reqSeq) loading = false;
-		}
+		})();
+		activeInFlight = { id: targetId, promise };
+		return promise;
 	}
+
+	let activeInFlight: { id: string; promise: Promise<void> } | null = null;
 
 	// Depend ONLY on stable `attemptId` so SSE snapshot updates NEVER erase operator drafts (P1 #7)!
 	$effect(() => {
-		const id = attemptId;
+		const _id = attemptId;
 		termResp = null;
 		errorMsg = null;
 		sendFeedback = null;
 		inputText = '';
 		composerMode = 'steer';
 		sending = false;
-		if (!id) return;
-		void loadTerminal(id, false);
+		activeInFlight = null;
 	});
 
-	// Single-flight sequential polling: schedule next capture AFTER previous settles (P1 #7).
+	// Truly single-flight initial + sequential polling: initial fetch settles BEFORE the first poll
+	// timer is scheduled, and manual/post-send refreshes coalesce onto `activeInFlight` (P1 #7).
 	$effect(() => {
 		const id = attemptId;
-		if (!id || !isLiveCandidate || !autoTail || missionStore.staticMode) return;
+		const shouldPoll = isLiveCandidate && autoTail && !missionStore.staticMode;
+		if (!id) return;
 		let cancelled = false;
 		let timer: ReturnType<typeof setTimeout> | null = null;
-		const tick = async () => {
+		const run = async (initial: boolean) => {
 			if (cancelled) return;
-			await loadTerminal(id, true);
-			if (!cancelled) {
-				timer = setTimeout(() => void tick(), 2000);
-			}
+			await loadTerminal(id, !initial);
+			if (cancelled || !shouldPoll) return;
+			timer = setTimeout(() => void run(false), 2000);
 		};
-		timer = setTimeout(() => void tick(), 2000);
+		void run(true);
 		return () => {
 			cancelled = true;
 			if (timer) clearTimeout(timer);

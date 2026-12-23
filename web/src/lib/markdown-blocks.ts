@@ -1,95 +1,127 @@
-export type InlineSegment =
-	| { kind: 'text'; text: string }
-	| { kind: 'code'; text: string }
-	| { kind: 'bold'; text: string };
+/**
+ * Lightweight, strictly XSS-safe structured Markdown parser for assistant chat bubbles.
+ * Produces plain typed AST nodes rendered via Svelte text nodes — ZERO `{@html}`!
+ * Guarantees strict forward progress on EVERY input line (never loops on unusual fences/syntax).
+ */
+
+export type InlineRun =
+  | { kind: 'text'; text: string }
+  | { kind: 'code'; text: string }
+  | { kind: 'bold'; text: string };
 
 export type MarkdownBlock =
-	| { kind: 'heading'; level: 1 | 2 | 3; inlines: InlineSegment[] }
-	| { kind: 'code'; language: string; code: string }
-	| { kind: 'list'; items: InlineSegment[][] }
-	| { kind: 'paragraph'; inlines: InlineSegment[] };
+  | { kind: 'heading'; level: number; inlines: InlineRun[] }
+  | { kind: 'code'; lang: string; code: string }
+  | { kind: 'list'; items: InlineRun[][] }
+  | { kind: 'paragraph'; inlines: InlineRun[] };
 
-const INLINE_RE = /`([^`\n]+)`|\*\*([^*\n]+)\*\*/g;
+const FENCE_OPEN_RE = /^(`{3,})(.*)$/;
+const HEADING_RE = /^(#{1,4})\s+(.+)$/;
+const LIST_ITEM_RE = /^\s*[-*]\s+(.+)$/;
 
-export function parseInlineMarkdown(line: string): InlineSegment[] {
-	const out: InlineSegment[] = [];
-	let lastIdx = 0;
-	INLINE_RE.lastIndex = 0;
-	let m: RegExpExecArray | null;
-	while ((m = INLINE_RE.exec(line)) !== null) {
-		if (m.index > lastIdx) {
-			out.push({ kind: 'text', text: line.slice(lastIdx, m.index) });
-		}
-		if (m[1] !== undefined) {
-			out.push({ kind: 'code', text: m[1] });
-		} else if (m[2] !== undefined) {
-			out.push({ kind: 'bold', text: m[2] });
-		}
-		lastIdx = INLINE_RE.lastIndex;
-	}
-	if (lastIdx < line.length) {
-		out.push({ kind: 'text', text: line.slice(lastIdx) });
-	}
-	return out.length > 0 ? out : [{ kind: 'text', text: line }];
+function isBlockStarter(line: string): boolean {
+  const t = line.trim();
+  return (
+    t.length === 0 ||
+    FENCE_OPEN_RE.test(t) ||
+    HEADING_RE.test(t) ||
+    LIST_ITEM_RE.test(line)
+  );
 }
 
-/**
- * Safe zero-`{@html}` structured Markdown block parser for assistant session output (PR 2 P2 #13).
- * Renders headings, fenced code blocks, bullet lists, paragraphs, inline code, and bold strictly
- * via Svelte text nodes — zero raw HTML injection surface.
- */
-export function parseSafeMarkdownBlocks(raw: string): MarkdownBlock[] {
-	const lines = raw.replace(/\r\n/g, '\n').split('\n');
-	const blocks: MarkdownBlock[] = [];
-	let i = 0;
+export function parseInlineRuns(text: string): InlineRun[] {
+  const runs: InlineRun[] = [];
+  const tokenRe = /(`[^`\n]+`|\*\*[^*\n]+\*\*)/g;
+  let last = 0;
+  for (const m of text.matchAll(tokenRe)) {
+    const idx = m.index ?? 0;
+    if (idx > last) {
+      runs.push({ kind: 'text', text: text.slice(last, idx) });
+    }
+    const raw = m[0];
+    if (raw.startsWith('`') && raw.endsWith('`')) {
+      runs.push({ kind: 'code', text: raw.slice(1, -1) });
+    } else if (raw.startsWith('**') && raw.endsWith('**')) {
+      runs.push({ kind: 'bold', text: raw.slice(2, -2) });
+    } else {
+      runs.push({ kind: 'text', text: raw });
+    }
+    last = idx + raw.length;
+  }
+  if (last < text.length) {
+    runs.push({ kind: 'text', text: text.slice(last) });
+  }
+  return runs.length > 0 ? runs : [{ kind: 'text', text }];
+}
 
-	while (i < lines.length) {
-		const line = lines[i];
-		if (line.trim() === '') {
-			i++;
-			continue;
-		}
-		const fence = line.match(/^```([A-Za-z0-9_+-]*)\s*$/);
-		if (fence) {
-			const lang = fence[1] ?? '';
-			const codeLines: string[] = [];
-			i++;
-			while (i < lines.length && !/^```\s*$/.test(lines[i])) {
-				codeLines.push(lines[i]);
-				i++;
-			}
-			if (i < lines.length) i++;
-			blocks.push({ kind: 'code', language: lang, code: codeLines.join('\n') });
-			continue;
-		}
-		const heading = line.match(/^(#{1,3})\s+(.+)$/);
-		if (heading) {
-			const level = Math.min(3, heading[1].length) as 1 | 2 | 3;
-			blocks.push({ kind: 'heading', level, inlines: parseInlineMarkdown(heading[2].trim()) });
-			i++;
-			continue;
-		}
-		if (/^\s*[-*]\s+/.test(line)) {
-			const items: InlineSegment[][] = [];
-			while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
-				items.push(parseInlineMarkdown(lines[i].replace(/^\s*[-*]\s+/, '').trim()));
-				i++;
-			}
-			blocks.push({ kind: 'list', items });
-			continue;
-		}
-		const paraLines: string[] = [];
-		while (
-			i < lines.length &&
-			lines[i].trim() !== '' &&
-			!/^```/.test(lines[i]) &&
-			!/^#{1,3}\s+/.test(lines[i]) &&
-			!/^\s*[-*]\s+/.test(lines[i])
-		) {
-			paraLines.push(lines[i]);
-			i++;
-		}
-		blocks.push({ kind: 'paragraph', inlines: parseInlineMarkdown(paraLines.join('\n')) });
-	}
-	return blocks;
+export function parseSafeMarkdownBlocks(input: string): MarkdownBlock[] {
+  const lines = input.replace(/\r\n/g, '\n').split('\n');
+  const blocks: MarkdownBlock[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!trimmed) {
+      i += 1;
+      continue;
+    }
+
+    // Fenced code block — accepts 3+ backticks and arbitrary info strings (e.g. ```rust title="foo")
+    const fenceMatch = trimmed.match(FENCE_OPEN_RE);
+    if (fenceMatch) {
+      const fenceLen = fenceMatch[1].length;
+      const info = fenceMatch[2].trim();
+      const lang = info.split(/\s+/)[0] ?? '';
+      i += 1;
+      const codeLines: string[] = [];
+      const closeRe = new RegExp(`^\`{${fenceLen},}\\s*$`);
+      while (i < lines.length && !closeRe.test(lines[i].trim())) {
+        codeLines.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      blocks.push({ kind: 'code', lang, code: codeLines.join('\n') });
+      continue;
+    }
+
+    // Heading (# .. #### followed by space)
+    const headingMatch = trimmed.match(HEADING_RE);
+    if (headingMatch) {
+      blocks.push({
+        kind: 'heading',
+        level: headingMatch[1].length,
+        inlines: parseInlineRuns(headingMatch[2].trim()),
+      });
+      i += 1;
+      continue;
+    }
+
+    // Bullet list
+    if (LIST_ITEM_RE.test(line)) {
+      const items: InlineRun[][] = [];
+      while (i < lines.length) {
+        const m = lines[i].match(LIST_ITEM_RE);
+        if (!m) break;
+        items.push(parseInlineRuns(m[1]));
+        i += 1;
+      }
+      blocks.push({ kind: 'list', items });
+      continue;
+    }
+
+    // Paragraph — guaranteed to advance `i` by at least 1 even for unusual lines!
+    const paraLines: string[] = [lines[i]];
+    i += 1;
+    while (i < lines.length && !isBlockStarter(lines[i])) {
+      paraLines.push(lines[i]);
+      i += 1;
+    }
+    blocks.push({
+      kind: 'paragraph',
+      inlines: parseInlineRuns(paraLines.join('\n')),
+    });
+  }
+
+  return blocks;
 }

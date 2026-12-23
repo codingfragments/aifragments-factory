@@ -64,44 +64,56 @@
 			errorMsg = null;
 			return;
 		}
+		if (activeInFlight && activeInFlight.id === targetId) {
+			return activeInFlight.promise;
+		}
 		const mySeq = ++reqSeq;
 		if (!silent) loading = true;
 		errorMsg = null;
-		try {
-			const res = await factoryApi.getStageSessionTranscript(targetId);
-			if (mySeq !== reqSeq || attemptId !== targetId) return;
-			transcript = res;
-		} catch (err) {
-			if (mySeq !== reqSeq || attemptId !== targetId) return;
-			errorMsg = err instanceof Error ? err.message : String(err);
-		} finally {
-			if (mySeq === reqSeq) loading = false;
-		}
+		const promise = (async () => {
+			try {
+				const res = await factoryApi.getStageSessionTranscript(targetId);
+				if (mySeq !== reqSeq || attemptId !== targetId) return;
+				transcript = res;
+			} catch (err) {
+				if (mySeq !== reqSeq || attemptId !== targetId) return;
+				errorMsg = err instanceof Error ? err.message : String(err);
+			} finally {
+				if (mySeq === reqSeq) {
+					loading = false;
+					if (activeInFlight?.id === targetId) activeInFlight = null;
+				}
+			}
+		})();
+		activeInFlight = { id: targetId, promise };
+		return promise;
 	}
+
+	let activeInFlight: { id: string; promise: Promise<void> } | null = null;
 
 	// Depend ONLY on stable `attemptId` so same-ID SSE snapshot refreshes never reset or flicker state!
 	$effect(() => {
-		const id = attemptId;
+		const _id = attemptId;
 		transcript = null;
 		errorMsg = null;
-		if (!id) return;
-		void loadTranscript(id, false);
+		activeInFlight = null;
 	});
 
-	// Single-flight sequential polling: schedule next fetch ONLY after the prior fetch settles (P1 #7).
+	// Truly single-flight initial + sequential polling: initial fetch settles BEFORE the first poll
+	// timer is scheduled, and manual refreshes coalesce onto `activeInFlight` (P1 #7).
 	$effect(() => {
 		const id = attemptId;
-		if (!id || !isLiveAttempt || !autoRefresh || missionStore.staticMode) return;
+		const shouldPoll = isLiveAttempt && autoRefresh && !missionStore.staticMode;
+		if (!id) return;
 		let cancelled = false;
 		let timer: ReturnType<typeof setTimeout> | null = null;
-		const tick = async () => {
+		const run = async (initial: boolean) => {
 			if (cancelled) return;
-			await loadTranscript(id, true);
-			if (!cancelled) {
-				timer = setTimeout(() => void tick(), 3000);
-			}
+			await loadTranscript(id, !initial);
+			if (cancelled || !shouldPoll) return;
+			timer = setTimeout(() => void run(false), 3000);
 		};
-		timer = setTimeout(() => void tick(), 3000);
+		void run(true);
 		return () => {
 			cancelled = true;
 			if (timer) clearTimeout(timer);
