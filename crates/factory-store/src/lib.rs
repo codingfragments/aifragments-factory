@@ -91,6 +91,14 @@ pub enum PersonaDeleteOutcome {
     InUse { attempt_count: usize },
 }
 
+/// Result of atomically archiving or unarchiving a terminal Run from the DONE column (PR 3 / #28).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunArchiveOutcome {
+    Updated(Box<Run>),
+    NotFound,
+    NotTerminal { status: RunStatus },
+}
+
 struct MigrationSpec {
     version: i64,
     sql: &'static str,
@@ -166,6 +174,11 @@ const MIGRATIONS: &[MigrationSpec] = &[
     MigrationSpec {
         version: 14,
         sql: include_str!("../migrations/0014_intervention_reason_and_controller.sql"),
+        requires_fk_rebuild: false,
+    },
+    MigrationSpec {
+        version: 15,
+        sql: include_str!("../migrations/0015_run_archive_and_lineage.sql"),
         requires_fk_rebuild: false,
     },
 ];
@@ -3044,9 +3057,10 @@ impl FactoryStore {
         self.conn.execute(
             "INSERT INTO runs (
                 id, requirement_id, workflow_id, workflow_yaml, harness_id, node_id, node_group_id, status, current_stage,
-                intervention_reason, workspace_json, workspace_materialized, pr_set_json, created_at_ms, updated_at_ms
+                intervention_reason, workspace_json, workspace_materialized, pr_set_json, archived_at_ms, parent_run_id,
+                created_at_ms, updated_at_ms
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(id) DO UPDATE SET
                workflow_id = excluded.workflow_id,
                workflow_yaml = excluded.workflow_yaml,
@@ -3059,6 +3073,8 @@ impl FactoryStore {
                workspace_json = excluded.workspace_json,
                workspace_materialized = excluded.workspace_materialized,
                pr_set_json = excluded.pr_set_json,
+               archived_at_ms = excluded.archived_at_ms,
+               parent_run_id = COALESCE(excluded.parent_run_id, runs.parent_run_id),
                updated_at_ms = excluded.updated_at_ms",
             params![
                 run.id,
@@ -3074,11 +3090,105 @@ impl FactoryStore {
                 workspace_json,
                 i64::from(run.workspace_materialized),
                 pr_set_json,
+                run.archived_at_ms,
+                run.parent_run_id,
                 run.created_at_ms,
                 run.updated_at_ms,
             ],
         )?;
         Ok(())
+    }
+
+    /// Atomically archive or unarchive a Run inside a `BEGIN IMMEDIATE` transaction (PR 3 / #28).
+    /// Archiving (`archived_at_ms.is_some()`) is strictly permitted ONLY for terminal Runs
+    /// (`Completed`, `Failed`, `Cancelled`); active Runs return `RunArchiveOutcome::NotTerminal`.
+    pub fn set_run_archived_at_atomic(
+        &self,
+        run_id: &str,
+        archived_at_ms: Option<i64>,
+        updated_at_ms: i64,
+    ) -> StoreResult<RunArchiveOutcome> {
+        self.with_write_tx(|tx| {
+            let status_opt: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM runs WHERE id = ?1",
+                    params![run_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(status_s) = status_opt else {
+                return Ok(RunArchiveOutcome::NotFound);
+            };
+            let status: RunStatus = decode_enum("runs.status", &status_s)?;
+            if archived_at_ms.is_some()
+                && !matches!(
+                    status,
+                    RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
+                )
+            {
+                return Ok(RunArchiveOutcome::NotTerminal { status });
+            }
+            tx.execute(
+                "UPDATE runs SET archived_at_ms = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                params![archived_at_ms, updated_at_ms, run_id],
+            )?;
+            let run = tx.query_row(
+                "SELECT id, requirement_id, workflow_id, workflow_yaml, harness_id, node_id, node_group_id, status, current_stage,
+                        intervention_reason, workspace_json, workspace_materialized, pr_set_json, archived_at_ms, parent_run_id,
+                        created_at_ms, updated_at_ms
+                 FROM runs WHERE id = ?1",
+                params![run_id],
+                |row| {
+                    let node_s: String = row.get(5)?;
+                    let node_group_id: Option<String> = row.get(6)?;
+                    let status_s: String = row.get(7)?;
+                    let intervention_reason: Option<String> = row.get(9)?;
+                    let workspace_s: String = row.get(10)?;
+                    let materialized_i: i64 = row.get(11)?;
+                    let pr_set_s: String = row.get(12)?;
+                    let archived_at_ms: Option<i64> = row.get(13)?;
+                    let parent_run_id: Option<String> = row.get(14)?;
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        node_s,
+                        node_group_id,
+                        status_s,
+                        row.get::<_, String>(8)?,
+                        intervention_reason,
+                        workspace_s,
+                        materialized_i,
+                        pr_set_s,
+                        archived_at_ms,
+                        parent_run_id,
+                        row.get::<_, i64>(15)?,
+                        row.get::<_, i64>(16)?,
+                    ))
+                },
+            )?;
+            Ok(RunArchiveOutcome::Updated(Box::new(Run {
+                id: run.0,
+                requirement_id: run.1,
+                workflow_id: run.2,
+                workflow_yaml: run.3,
+                harness_id: run.4,
+                node_id: NodeId(run.5),
+                node_group_id: run.6,
+                status: decode_enum("runs.status", &run.7)?,
+                current_stage: run.8,
+                intervention_reason: run.9,
+                workspace: serde_json::from_str(&run.10)?,
+                workspace_materialized: run.11 != 0,
+                pr_set: serde_json::from_str(&run.12)?,
+                archived_at_ms: run.13,
+                parent_run_id: run.14,
+                created_at_ms: run.15,
+                updated_at_ms: run.16,
+            })))
+        })
     }
 
     pub fn update_run_harness(
@@ -4090,7 +4200,8 @@ impl FactoryStore {
     pub fn list_runs(&self) -> StoreResult<Vec<Run>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, requirement_id, workflow_id, workflow_yaml, harness_id, node_id, node_group_id, status, current_stage,
-                    intervention_reason, workspace_json, workspace_materialized, pr_set_json, created_at_ms, updated_at_ms
+                    intervention_reason, workspace_json, workspace_materialized, pr_set_json, archived_at_ms, parent_run_id,
+                    created_at_ms, updated_at_ms
              FROM runs ORDER BY updated_at_ms DESC, id ASC",
         )?;
         let mut rows = stmt.query([])?;
@@ -4103,6 +4214,8 @@ impl FactoryStore {
             let workspace_s: String = row.get(10)?;
             let materialized_i: i64 = row.get(11)?;
             let pr_set_s: String = row.get(12)?;
+            let archived_at_ms: Option<i64> = row.get(13)?;
+            let parent_run_id: Option<String> = row.get(14)?;
             out.push(Run {
                 id: row.get(0)?,
                 requirement_id: row.get(1)?,
@@ -4117,8 +4230,10 @@ impl FactoryStore {
                 workspace: serde_json::from_str(&workspace_s)?,
                 workspace_materialized: materialized_i != 0,
                 pr_set: serde_json::from_str(&pr_set_s)?,
-                created_at_ms: row.get(13)?,
-                updated_at_ms: row.get(14)?,
+                archived_at_ms,
+                parent_run_id,
+                created_at_ms: row.get(15)?,
+                updated_at_ms: row.get(16)?,
             });
         }
         Ok(out)
@@ -5106,8 +5221,8 @@ impl FactoryStore {
                 ],
             )?;
             tx.execute(
-                "INSERT INTO runs (id, requirement_id, workflow_id, workflow_yaml, harness_id, node_id, node_group_id, status, current_stage, workspace_json, pr_set_json, created_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                "INSERT INTO runs (id, requirement_id, workflow_id, workflow_yaml, harness_id, node_id, node_group_id, status, current_stage, workspace_json, pr_set_json, archived_at_ms, parent_run_id, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     run.id,
                     run.requirement_id,
@@ -5120,6 +5235,8 @@ impl FactoryStore {
                     run.current_stage,
                     ws_json,
                     pr_set_json,
+                    run.archived_at_ms,
+                    run.parent_run_id,
                     run.created_at_ms,
                     run.updated_at_ms,
                 ],
@@ -7560,6 +7677,8 @@ mod tests {
             .unwrap(),
             workspace_materialized: true,
             pr_set: vec![],
+            archived_at_ms: None,
+            parent_run_id: None,
             created_at_ms: 1,
             updated_at_ms: 1,
         };
@@ -8248,6 +8367,8 @@ mod tests {
             },
             workspace_materialized: true,
             pr_set: vec![],
+            archived_at_ms: None,
+            parent_run_id: None,
             created_at_ms: 1,
             updated_at_ms: 1,
         };
@@ -9136,6 +9257,8 @@ mod tests {
             .unwrap(),
             workspace_materialized: true,
             pr_set: vec![],
+            archived_at_ms: None,
+            parent_run_id: None,
             created_at_ms: 1,
             updated_at_ms: 1,
         };

@@ -414,6 +414,31 @@ pub enum RunCommand {
         #[arg(long)]
         client: Option<String>,
     },
+    /// Archive (or `--unarchive` restore) a finished Run from the Board DONE column (PR 3 / #28).
+    Archive {
+        /// Terminal Run ID.
+        run_id: String,
+        /// Restore a previously archived Run back onto the Board DONE column.
+        #[arg(long, default_value_t = false)]
+        unarchive: bool,
+    },
+    /// Resubmit a finished Run as a new linked Requirement + Run (`parent_run_id`, PR 3 / #28).
+    Resubmit {
+        /// Predecessor terminal Run ID.
+        run_id: String,
+        /// Optional override title (defaults to the predecessor Requirement's title).
+        #[arg(long)]
+        title: Option<String>,
+        /// Optional follow-up notes appended to the original Requirement description.
+        #[arg(long)]
+        notes: Option<String>,
+        /// Optional workflow playbook ID or YAML path override.
+        #[arg(long)]
+        workflow: Option<String>,
+        /// Optional target harness profile override.
+        #[arg(long)]
+        harness: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Args)]
@@ -2369,6 +2394,7 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                             harness_id: args.harness,
                             node_id: None,
                             node_group_id: None,
+                            parent_run_id: None,
                         })
                         .await?;
                     if json {
@@ -2596,6 +2622,92 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                                 println!("{cli_command}");
                             }
                         }
+                    }
+                }
+                RunCommand::Archive { run_id, unarchive } => {
+                    let resp = client.archive_run(&run_id, unarchive).await?;
+                    if json {
+                        print_json(&resp)?;
+                    } else if unarchive {
+                        println!("Restored run `{}` onto the Board DONE column", resp.run.id);
+                    } else {
+                        println!("Archived run `{}` from the Board DONE column", resp.run.id);
+                    }
+                }
+                RunCommand::Resubmit {
+                    run_id,
+                    title,
+                    notes,
+                    workflow,
+                    harness,
+                } => {
+                    let snap = client.state().await?;
+                    let parent_run =
+                        snap.runs.iter().find(|r| r.id == run_id).ok_or_else(|| {
+                            CliError::Message(format!("run `{run_id}` not found"))
+                        })?;
+                    let parent_req = snap
+                        .requirements
+                        .iter()
+                        .find(|r| r.id == parent_run.requirement_id)
+                        .ok_or_else(|| {
+                            CliError::Message(format!(
+                                "requirement `{}` for run `{run_id}` not found",
+                                parent_run.requirement_id
+                            ))
+                        })?;
+                    let description =
+                        match notes.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            Some(extra) => format!(
+                                "{}\n\n## Follow-up Notes (from {run_id})\n{extra}",
+                                parent_req.description.trim_end()
+                            ),
+                            None => parent_req.description.clone(),
+                        };
+                    let resolved_cfg_dir =
+                        lifecycle::resolve_data_root(global_config_dir.as_deref());
+                    let (workflow_id, workflow_yaml) = match workflow.as_deref() {
+                        None => (Some(parent_run.workflow_id.clone()), None),
+                        Some(raw) if raw.trim() == "default-sdlc-v1" => {
+                            (Some("default-sdlc-v1".to_string()), None)
+                        }
+                        Some(raw) => (
+                            None,
+                            resolve_workflow_yaml_arg_in_config_dir(raw, Some(&resolved_cfg_dir))?,
+                        ),
+                    };
+                    let target_repo_ids = if !parent_req.target_repo_ids.is_empty() {
+                        parent_req.target_repo_ids.clone()
+                    } else {
+                        parent_run
+                            .workspace
+                            .repos
+                            .iter()
+                            .map(|r| r.repo_id.clone())
+                            .collect()
+                    };
+                    let resp = client
+                        .start_requirement(&StartRequirementRequest {
+                            project_id: parent_req.project_id.clone(),
+                            title: title.unwrap_or_else(|| parent_req.title.clone()),
+                            description,
+                            target_repo_ids,
+                            work_kind: Some(parent_req.work_kind),
+                            workflow_yaml,
+                            workflow_id,
+                            harness_id: harness.or_else(|| Some(parent_run.harness_id.clone())),
+                            node_id: None,
+                            node_group_id: None,
+                            parent_run_id: Some(parent_run.id.clone()),
+                        })
+                        .await?;
+                    if json {
+                        print_json(&resp)?;
+                    } else {
+                        println!(
+                            "Resubmitted run={}  parent_run={}  requirement={}  initial_attempt={}",
+                            resp.run_id, parent_run.id, resp.requirement_id, resp.attempt_id
+                        );
                     }
                 }
             }

@@ -877,6 +877,8 @@ mod tests {
             workspace: ws,
             workspace_materialized: true,
             pr_set: vec![],
+            archived_at_ms: None,
+            parent_run_id: None,
             created_at_ms: 2,
             updated_at_ms: 2,
         };
@@ -3261,6 +3263,7 @@ mod tests {
                                 harness_id: None,
                                 node_id: None,
                                 node_group_id: None,
+                                parent_run_id: None,
                             })
                             .unwrap(),
                         ))
@@ -4355,6 +4358,7 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                             harness_id: None,
                             node_id: None,
                             node_group_id: None,
+                            parent_run_id: None,
                         })
                         .unwrap(),
                     ))
@@ -5005,6 +5009,7 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                             harness_id: None,
                             node_id: None,
                             node_group_id: None,
+                            parent_run_id: None,
                         })
                         .unwrap(),
                     ))
@@ -5551,6 +5556,7 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                             harness_id: None,
                             node_id: None,
                             node_group_id: None,
+                            parent_run_id: None,
                         })
                         .unwrap(),
                     ))
@@ -5844,6 +5850,7 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                                     harness_id: None,
                                     node_id: None,
                                     node_group_id: None,
+                                    parent_run_id: None,
                                 })
                                 .unwrap(),
                             ))
@@ -6434,6 +6441,7 @@ stages:
                                     harness_id: None,
                                     node_id: None,
                                     node_group_id: None,
+                                    parent_run_id: None,
                                 })
                                 .unwrap(),
                             ))
@@ -6872,6 +6880,7 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                                     harness_id: None,
                                     node_id: None,
                                     node_group_id: None,
+                                    parent_run_id: None,
                                 })
                                 .unwrap(),
                             ))
@@ -7474,6 +7483,7 @@ stages:
                                     harness_id: None,
                                     node_id: None,
                                     node_group_id: None,
+                                    parent_run_id: None,
                                 })
                                 .unwrap(),
                             ))
@@ -7909,6 +7919,7 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                                     harness_id: None,
                                     node_id: None,
                                     node_group_id: None,
+                                    parent_run_id: None,
                                 })
                                 .unwrap(),
                             ))
@@ -9165,6 +9176,7 @@ stages:
                                     harness_id: None,
                                     node_id: None,
                                     node_group_id: None,
+                                    parent_run_id: None,
                                 })
                                 .unwrap(),
                             ))
@@ -9505,6 +9517,7 @@ if (req.method === 'pr.poll') {{
                                     harness_id: None,
                                     node_id: None,
                                     node_group_id: None,
+                                    parent_run_id: None,
                                 })
                                 .unwrap(),
                             ))
@@ -9870,6 +9883,7 @@ if (req.method === 'pr.poll') {{
                                     harness_id: None,
                                     node_id: None,
                                     node_group_id: None,
+                                    parent_run_id: None,
                                 })
                                 .unwrap(),
                             ))
@@ -10531,6 +10545,8 @@ if (req.method === 'pr.poll') {{
                 workspace: race_ws,
                 workspace_materialized: true,
                 pr_set: vec![],
+                archived_at_ms: None,
+                parent_run_id: None,
                 created_at_ms: 1,
                 updated_at_ms: 1,
             };
@@ -11463,6 +11479,7 @@ if (req.method === 'pr.poll') {{
                             harness_id: None,
                             node_id: None,
                             node_group_id: None,
+                            parent_run_id: None,
                         })
                         .unwrap(),
                     ))
@@ -12027,6 +12044,7 @@ if (req.method === 'pr.poll') {{
                             harness_id: None,
                             node_id: None,
                             node_group_id: None,
+                            parent_run_id: None,
                         })
                         .unwrap(),
                     ))
@@ -12564,6 +12582,7 @@ stages:
                             harness_id: None,
                             node_id: None,
                             node_group_id: None,
+                            parent_run_id: None,
                         })
                         .unwrap(),
                     ))
@@ -12741,6 +12760,8 @@ stages:
                     workspace: ws.clone(),
                     workspace_materialized: true,
                     pr_set: vec![],
+                    archived_at_ms: None,
+                    parent_run_id: None,
                     created_at_ms: 100,
                     updated_at_ms: 100,
                 })

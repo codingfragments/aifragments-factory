@@ -273,6 +273,7 @@ async fn phase_b_declined_persona_and_missing_models_inject_harness_selection_ga
                         harness_id: Some("pi-gw".into()),
                         node_id: None,
                         node_group_id: None,
+                        parent_run_id: None,
                     })
                     .unwrap(),
                 ))
@@ -517,6 +518,7 @@ async fn phase_b_declined_persona_and_missing_models_inject_harness_selection_ga
                         harness_id: Some("pi-gw".into()),
                         node_id: None,
                         node_group_id: None,
+                        parent_run_id: None,
                     })
                     .unwrap(),
                 ))
@@ -589,6 +591,7 @@ async fn phase_b_declined_persona_and_missing_models_inject_harness_selection_ga
                         harness_id: Some("pi-nomodels".into()),
                         node_id: None,
                         node_group_id: None,
+                        parent_run_id: None,
                     })
                     .unwrap(),
                 ))
@@ -699,6 +702,7 @@ async fn phase_b_declined_persona_and_missing_models_inject_harness_selection_ga
                         harness_id: Some("pi-plain".into()),
                         node_id: None,
                         node_group_id: None,
+                        parent_run_id: None,
                     })
                     .unwrap(),
                 ))
@@ -751,6 +755,7 @@ async fn phase_b_declined_persona_and_missing_models_inject_harness_selection_ga
                         harness_id: Some("pi-plain".into()),
                         node_id: None,
                         node_group_id: None,
+                        parent_run_id: None,
                     })
                     .unwrap(),
                 ))
@@ -847,6 +852,8 @@ async fn phase_b_declined_persona_and_missing_models_inject_harness_selection_ga
             workspace: ws.clone(),
             workspace_materialized: true,
             pr_set: vec![],
+            archived_at_ms: None,
+            parent_run_id: None,
             created_at_ms: 5100,
             updated_at_ms: 5100,
         };

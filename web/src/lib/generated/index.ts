@@ -5,6 +5,8 @@ export type * from './ArchCheckVerdict';
 export type * from './ArchViolation';
 export type * from './ArchViolationOrigin';
 export type * from './ArchViolationSeverity';
+export type * from './ArchiveRunRequest';
+export type * from './ArchiveRunResponse';
 export type * from './ArtifactContentResponse';
 export type * from './ArtifactRecord';
 export type * from './AskOption';

@@ -361,6 +361,8 @@ stages:
             workspace: ws.clone(),
             workspace_materialized: true,
             pr_set: vec![],
+            archived_at_ms: None,
+            parent_run_id: None,
             created_at_ms: 1,
             updated_at_ms: 1,
         })
@@ -555,6 +557,8 @@ changes:
             workspace: ws.clone(),
             workspace_materialized: true,
             pr_set: vec![],
+            archived_at_ms: None,
+            parent_run_id: None,
             created_at_ms: 40,
             updated_at_ms: 40,
         })
@@ -1333,6 +1337,8 @@ stages:
             workspace: ws.clone(),
             workspace_materialized: true,
             pr_set: vec![],
+            archived_at_ms: None,
+            parent_run_id: None,
             created_at_ms: 1,
             updated_at_ms: 1,
         })
@@ -1454,6 +1460,8 @@ stages:
             workspace: ws.clone(),
             workspace_materialized: true,
             pr_set: vec![],
+            archived_at_ms: None,
+            parent_run_id: None,
             created_at_ms: 5,
             updated_at_ms: 5,
         })
@@ -1731,6 +1739,8 @@ stages:
                 workspace: ws.clone(),
                 workspace_materialized: true,
                 pr_set: vec![],
+                archived_at_ms: None,
+                parent_run_id: None,
                 created_at_ms: started,
                 updated_at_ms: started,
             })
@@ -2164,6 +2174,8 @@ stages:
                 workspace: ws.clone(),
                 workspace_materialized: true,
                 pr_set: vec![],
+                archived_at_ms: None,
+                parent_run_id: None,
                 created_at_ms: 10,
                 updated_at_ms: 10,
             })
@@ -2387,6 +2399,8 @@ stages:
                 workspace: ws.clone(),
                 workspace_materialized: true,
                 pr_set: vec![],
+                archived_at_ms: None,
+                parent_run_id: None,
                 created_at_ms: 100,
                 updated_at_ms: 100,
             })
@@ -2740,6 +2754,8 @@ stages:
             workspace: ws.clone(),
             workspace_materialized: true,
             pr_set: vec![],
+            archived_at_ms: None,
+            parent_run_id: None,
             created_at_ms: 1,
             updated_at_ms: 1,
         })
@@ -3080,6 +3096,8 @@ stages:
                 workspace: ws.clone(),
                 workspace_materialized: true,
                 pr_set: vec![],
+                archived_at_ms: None,
+                parent_run_id: None,
                 created_at_ms: started,
                 updated_at_ms: started,
             })
@@ -3356,6 +3374,8 @@ stages:
             workspace: ws.clone(),
             workspace_materialized: true,
             pr_set: vec![],
+            archived_at_ms: None,
+            parent_run_id: None,
             created_at_ms: 1,
             updated_at_ms: 1,
         })
@@ -3977,6 +3997,8 @@ stages:
             workspace: ws.clone(),
             workspace_materialized: true,
             pr_set: vec![],
+            archived_at_ms: None,
+            parent_run_id: None,
             created_at_ms: 100,
             updated_at_ms: 100,
         })
@@ -4144,6 +4166,8 @@ changes:
             workspace: ws.clone(),
             workspace_materialized: true,
             pr_set: vec![],
+            archived_at_ms: None,
+            parent_run_id: None,
             created_at_ms: 200,
             updated_at_ms: 200,
         })
@@ -4384,6 +4408,8 @@ stages:
             workspace: ws.clone(),
             workspace_materialized: true,
             pr_set: vec![],
+            archived_at_ms: None,
+            parent_run_id: None,
             created_at_ms: 300,
             updated_at_ms: 300,
         })

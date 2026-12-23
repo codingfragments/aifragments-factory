@@ -213,6 +213,7 @@ async fn pr2_session_transcript_terminal_tail_and_raw_input_guards() {
                         harness_id: None,
                         node_id: None,
                         node_group_id: None,
+                        parent_run_id: None,
                     })
                     .unwrap(),
                 ))
@@ -578,6 +579,7 @@ async fn pr2_raw_key_takeover_survives_stale_watcher_projection_and_resumes_defe
                         harness_id: None,
                         node_id: None,
                         node_group_id: None,
+                        parent_run_id: None,
                     })
                     .unwrap(),
                 ))

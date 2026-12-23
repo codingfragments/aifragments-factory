@@ -141,6 +141,7 @@ pub fn api_router(state: Arc<AppState>) -> Router {
             get(get_run_comments).post(post_run_comment),
         )
         .route("/api/runs/{run_id}/abort", post(post_abort_run))
+        .route("/api/runs/{run_id}/archive", post(post_archive_run))
         .route("/api/runs/{run_id}/intervene", post(post_intervene_run))
         .route("/api/artifacts/{id}/content", get(get_artifact_content))
         .route("/api/memory/search", get(get_memory_search))
@@ -602,6 +603,8 @@ async fn post_launch_stage(
         workspace: workspace.clone(),
         workspace_materialized: true,
         pr_set: vec![],
+        archived_at_ms: None,
+        parent_run_id: None,
         created_at_ms: now_ms,
         updated_at_ms: now_ms,
     };
@@ -1985,6 +1988,50 @@ async fn post_start_requirement(
         ));
     }
 
+    let req_parent_run_id = req
+        .parent_run_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(ref pid) = req_parent_run_id {
+        validate_safe_id(pid, "parent_run_id")?;
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let parent_run = store
+            .list_runs()?
+            .into_iter()
+            .find(|r| r.id == *pid)
+            .ok_or_else(|| ApiError::NotFound(format!("parent run `{pid}` not found")))?;
+        let parent_req = store
+            .list_requirements()?
+            .into_iter()
+            .find(|r| r.id == parent_run.requirement_id)
+            .ok_or_else(|| {
+                ApiError::NotFound(format!(
+                    "parent run `{pid}` requirement `{}` not found",
+                    parent_run.requirement_id
+                ))
+            })?;
+        if parent_req.project_id != req.project_id {
+            return Err(ApiError::BadRequest(format!(
+                "parent_run_id `{pid}` belongs to project `{}`, not `{}`",
+                parent_req.project_id, req.project_id
+            )));
+        }
+        if !matches!(
+            parent_run.status,
+            RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
+        ) {
+            return Err(ApiError::Conflict(format!(
+                "parent_run_id `{pid}` is still active (status={:?}); wait for it to finish or abort before resubmitting",
+                parent_run.status
+            )));
+        }
+    }
+
     // Unified workflow precedence:
     //   1. Explicit `workflow_yaml`
     //   2. Explicit `workflow_id` (`default-sdlc-v1` explicitly selects legacy v1; unknown IDs -> 400)
@@ -2044,6 +2091,7 @@ async fn post_start_requirement(
                 harness_id: req_harness_id,
                 node_id: req_node_id,
                 node_group_id: req_node_group_id,
+                parent_run_id: req_parent_run_id,
             },
         )
         .await?;
@@ -3358,6 +3406,56 @@ async fn post_archive_requirement(
 /// Abort a Run from ANY step — including a human gate where no live Pi/mux handle exists
 /// (feedback `fb-5d70e3ee`). Stops every live harness, then atomically cancels the Run and
 /// archives its Requirement.
+/// Archive or restore a finished (terminal) Run in the Board DONE column (`POST /api/runs/{run_id}/archive`, PR 3 / #28).
+/// Loopback-only (scoped tokens receive `403 Forbidden`).
+async fn post_archive_run(
+    State(state): State<Arc<AppState>>,
+    Path(run_id): Path<String>,
+    body: Option<Json<ArchiveRunRequest>>,
+) -> ApiResult<Json<ArchiveRunResponse>> {
+    validate_safe_id(&run_id, "run_id")?;
+    let unarchive = body.map(|Json(b)| b.unarchive).unwrap_or(false);
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    let run_lock = state.run_lock(&run_id)?;
+    let _guard = run_lock.lock().await;
+
+    let outcome = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store.set_run_archived_at_atomic(
+            &run_id,
+            if unarchive { None } else { Some(now_ms) },
+            now_ms,
+        )?
+    };
+
+    let run = match outcome {
+        factory_store::RunArchiveOutcome::Updated(run) => *run,
+        factory_store::RunArchiveOutcome::NotFound => {
+            return Err(ApiError::NotFound(format!("run `{run_id}` not found")));
+        }
+        factory_store::RunArchiveOutcome::NotTerminal { status } => {
+            return Err(ApiError::Conflict(format!(
+                "run `{run_id}` cannot be archived while active (status={status:?}); complete or abort it first"
+            )));
+        }
+    };
+
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: if unarchive {
+            "run_unarchived".into()
+        } else {
+            "run_archived".into()
+        },
+        ts_ms: now_ms,
+    });
+
+    Ok(Json(ArchiveRunResponse { ok: true, run }))
+}
+
 /// Shared per-run-locked abort helper used by BOTH `POST /api/runs/{id}/abort` and
 /// `POST /api/runs/{id}/intervene` (`InterveneAction::Abort`) so both paths guarantee identical
 /// cleanup (cancelling gates, retiring attempts, cancelling Changes/waits, archiving Requirement,

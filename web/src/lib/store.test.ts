@@ -681,6 +681,23 @@ describe('Operator comments, run abort & task archiving (fb-37dc8f1d / fb-6fa47f
 			store.snapshot.gates.filter((g) => g.run_id === runBefore.id && g.status === 'pending')
 		).toHaveLength(0);
 	});
+
+	it('static demo: archiveRun archives and restores finished DONE runs while refusing active runs (PR 3)', async () => {
+		const store = new FactoryMissionStore();
+		store.enableStaticDemoMode();
+
+		const activeRun = store.snapshot.runs.find((r) => r.status !== 'completed' && r.status !== 'failed' && r.status !== 'cancelled')!;
+		expect(await store.archiveRun(activeRun.id, false)).toBe(false);
+		expect(activeRun.archived_at_ms).toBeUndefined();
+
+		const doneRun = store.snapshot.runs.find((r) => r.status === 'completed') ?? activeRun;
+		doneRun.status = 'completed';
+		expect(await store.archiveRun(doneRun.id, false)).toBe(true);
+		expect(typeof doneRun.archived_at_ms).toBe('number');
+
+		expect(await store.archiveRun(doneRun.id, true)).toBe(true);
+		expect(doneRun.archived_at_ms).toBeUndefined();
+	});
 });
 
 describe('Harness profiles & model catalog mode isolation (P0 #4 / P0 #5)', () => {

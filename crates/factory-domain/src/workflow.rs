@@ -525,6 +525,14 @@ pub struct Run {
     pub workspace_materialized: bool,
     #[serde(default)]
     pub pr_set: Vec<PrSetEntry>,
+    /// Timestamp when an operator archived this terminal Run from the Board DONE column (PR 3 / #28).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number | undefined", optional)]
+    pub archived_at_ms: Option<i64>,
+    /// Optional predecessor Run ID when this Run was created by Resubmitting a prior task (PR 3 / #28).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub parent_run_id: Option<String>,
     #[ts(type = "number")]
     pub created_at_ms: i64,
     #[ts(type = "number")]

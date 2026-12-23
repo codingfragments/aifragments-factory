@@ -1452,7 +1452,12 @@ impl FactoryStore {
                 .unwrap_or_else(|| id.to_string())
         };
 
-        // Runs (strictly inert historical audit records; P1 #8: remap nested workspace & pr_set repo_ids!)
+        // Runs (strictly inert historical audit records; P1 #8: remap nested workspace & pr_set repo_ids!
+        // PR 3: Two-pass `parent_run_id` restoration so child runs exported before their parent
+        // never violate the `runs.parent_run_id` FK and dangling external parent refs clear safely.)
+        let mut deferred_parent_links: Vec<(String, String)> = Vec::new();
+        let mut imported_or_existing_run_ids: BTreeSet<String> =
+            existing_runs.keys().cloned().collect();
         for run in &bundle.data.runs {
             let mut r = run.clone();
             r.requirement_id = map_req_id(&r.requirement_id);
@@ -1467,6 +1472,7 @@ impl FactoryStore {
                 r.status = RunStatus::Cancelled;
                 r.intervention_reason = None;
             }
+            let saved_parent = r.parent_run_id.take();
             if existing_runs.contains_key(&r.id) {
                 if opts.mode == ImportMode::SkipExisting || opts.mode == ImportMode::ReplaceProject
                 {
@@ -1474,10 +1480,25 @@ impl FactoryStore {
                 } else {
                     self.upsert_run(&r)?;
                     report.runs.updated += 1;
+                    if let Some(pid) = saved_parent {
+                        deferred_parent_links.push((r.id.clone(), pid));
+                    }
                 }
             } else {
                 self.upsert_run(&r)?;
+                imported_or_existing_run_ids.insert(r.id.clone());
                 report.runs.added += 1;
+                if let Some(pid) = saved_parent {
+                    deferred_parent_links.push((r.id.clone(), pid));
+                }
+            }
+        }
+        for (child_id, parent_id) in deferred_parent_links {
+            if child_id != parent_id && imported_or_existing_run_ids.contains(&parent_id) {
+                self.conn.execute(
+                    "UPDATE runs SET parent_run_id = ?1 WHERE id = ?2",
+                    params![parent_id, child_id],
+                )?;
             }
         }
 

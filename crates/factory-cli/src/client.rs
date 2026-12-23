@@ -194,6 +194,21 @@ impl FactoryClient {
         Self::decode_json(resp).await
     }
 
+    pub async fn archive_run(
+        &self,
+        run_id: &str,
+        unarchive: bool,
+    ) -> CliResult<ArchiveRunResponse> {
+        Self::check_id(run_id)?;
+        let resp = self
+            .http
+            .post(self.endpoint(&["api", "runs", run_id, "archive"])?)
+            .json(&ArchiveRunRequest { unarchive })
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
     pub async fn steer_stage(
         &self,
         attempt_id: &str,

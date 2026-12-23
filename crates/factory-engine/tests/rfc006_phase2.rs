@@ -596,6 +596,8 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
             state: PrState::Merged,
             merge_order: 1,
         }],
+        archived_at_ms: None,
+        parent_run_id: None,
         created_at_ms: 101,
         updated_at_ms: 102,
     })
@@ -1101,6 +1103,8 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         workspace: ws.clone(),
         workspace_materialized: false,
         pr_set: vec![],
+        archived_at_ms: None,
+        parent_run_id: None,
         created_at_ms: 706,
         updated_at_ms: 706,
     })
@@ -1152,6 +1156,8 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         workspace: ws.clone(),
         workspace_materialized: false,
         pr_set: vec![],
+        archived_at_ms: None,
+        parent_run_id: None,
         created_at_ms: 708,
         updated_at_ms: 708,
     });
@@ -1179,6 +1185,8 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         workspace: ws.clone(),
         workspace_materialized: false,
         pr_set: vec![],
+        archived_at_ms: None,
+        parent_run_id: None,
         created_at_ms: 709,
         updated_at_ms: 709,
     });
@@ -1230,6 +1238,8 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         workspace: ws.clone(),
         workspace_materialized: false,
         pr_set: vec![],
+        archived_at_ms: None,
+        parent_run_id: None,
         created_at_ms: 710,
         updated_at_ms: 710,
     });

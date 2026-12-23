@@ -55,6 +55,7 @@ pub struct StartRequirementInput {
     pub harness_id: Option<String>,
     pub node_id: Option<String>,
     pub node_group_id: Option<String>,
+    pub parent_run_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -493,6 +494,13 @@ impl FactoryEngine {
             workspace: workspace.clone(),
             workspace_materialized: true,
             pr_set: Vec::new(),
+            archived_at_ms: None,
+            parent_run_id: input
+                .parent_run_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         };
@@ -2027,6 +2035,7 @@ impl FactoryEngine {
                 .or_else(|| existing_req.preferred_harness_id.clone()),
             node_id: req_opts.node_id.clone(),
             node_group_id: req_opts.node_group_id.clone(),
+            parent_run_id: None,
         };
 
         self.start_requirement_v2_inner(
@@ -2274,6 +2283,13 @@ impl FactoryEngine {
             workspace: workspace.clone(),
             workspace_materialized,
             pr_set: Vec::new(),
+            archived_at_ms: None,
+            parent_run_id: input
+                .parent_run_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         };

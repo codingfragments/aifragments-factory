@@ -761,6 +761,7 @@ async fn phase_d_memory_root_safety_workflow_precedence_and_branch_concurrency()
                         harness_id: None,
                         node_id: None,
                         node_group_id: None,
+                        parent_run_id: None,
                     })
                     .unwrap(),
                 ))
@@ -798,6 +799,7 @@ async fn phase_d_memory_root_safety_workflow_precedence_and_branch_concurrency()
                         harness_id: None,
                         node_id: None,
                         node_group_id: None,
+                        parent_run_id: None,
                     })
                     .unwrap(),
                 ))
@@ -916,6 +918,7 @@ async fn phase_d_memory_root_safety_workflow_precedence_and_branch_concurrency()
                         harness_id: None,
                         node_id: None,
                         node_group_id: None,
+                        parent_run_id: None,
                     })
                     .unwrap(),
                 ))

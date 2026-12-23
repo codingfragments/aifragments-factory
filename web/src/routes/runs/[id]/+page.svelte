@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { factoryApi } from '$lib/api';
 	import { formatRunStatus, statusBadgeClasses } from '$lib/board';
@@ -383,6 +384,97 @@
 		}
 	}
 
+	// PR 3 (#28): Run-level Archive/Restore & Linked Resubmit (`parent_run_id`)
+	const parentRun = $derived(
+		run?.parent_run_id
+			? missionStore.snapshot.runs.find((r) => r.id === run.parent_run_id) ?? null
+			: null
+	);
+	const parentRequirement = $derived(
+		parentRun
+			? missionStore.snapshot.requirements.find((req) => req.id === parentRun.requirement_id) ?? null
+			: null
+	);
+	const childRuns = $derived(
+		run
+			? missionStore.snapshot.runs
+					.filter((r) => r.parent_run_id === run.id)
+					.sort((a, b) => b.created_at_ms - a.created_at_ms)
+			: []
+	);
+	let archivingRun = $state(false);
+	let resubmitOpen = $state(false);
+	let resubmitTitle = $state('');
+	let resubmitDesc = $state('');
+	let resubmitNotes = $state('');
+	let resubmitWorkflowId = $state('');
+	let resubmitSubmitting = $state(false);
+	let resubmitError = $state<string | null>(null);
+
+	function openResubmitDialog() {
+		if (!run) return;
+		resubmitTitle = requirement?.title ?? run.id;
+		resubmitDesc = requirement?.description ?? '';
+		resubmitNotes = '';
+		resubmitWorkflowId = run.workflow_id;
+		resubmitError = null;
+		resubmitOpen = true;
+	}
+
+	async function handleArchiveRunToggle() {
+		if (!run || archivingRun) return;
+		archivingRun = true;
+		try {
+			await missionStore.archiveRun(run.id, run.archived_at_ms != null);
+		} finally {
+			archivingRun = false;
+		}
+	}
+
+	async function handleSubmitResubmit(ev: SubmitEvent) {
+		ev.preventDefault();
+		if (!run || !requirement || resubmitSubmitting) return;
+		resubmitSubmitting = true;
+		resubmitError = null;
+		try {
+			const projRepoIds = missionStore.snapshot.repositories
+				.filter((r) => r.project_id === requirement.project_id)
+				.map((r) => r.id);
+			const targetRepos =
+				requirement.target_repo_ids.length > 0
+					? requirement.target_repo_ids.filter((id) => projRepoIds.includes(id))
+					: run.workspace.repos
+							.map((w) => w.repo_id)
+							.filter((id) => projRepoIds.includes(id));
+			const finalDescription = resubmitNotes.trim()
+				? `${resubmitDesc.trimEnd()}\n\n## Follow-up Notes (from ${run.id})\n${resubmitNotes.trim()}`
+				: resubmitDesc;
+			const chosenWf = resubmitWorkflowId.trim() || run.workflow_id;
+			const newRunId = await missionStore.startRequirement({
+				project_id: requirement.project_id,
+				title: resubmitTitle.trim() || requirement.title,
+				description: finalDescription,
+				target_repo_ids: targetRepos.length > 0 ? targetRepos : projRepoIds,
+				work_kind: requirement.work_kind,
+				workflow_yaml: null,
+				workflow_id: chosenWf,
+				harness_id: run.harness_id || undefined,
+				parent_run_id: run.id
+			});
+			if (newRunId) {
+				resubmitOpen = false;
+				await goto(`/runs/${newRunId}`);
+			} else {
+				resubmitError =
+					missionStore.notice?.detail ??
+					missionStore.notice?.title ??
+					'Failed to resubmit run.';
+			}
+		} finally {
+			resubmitSubmitting = false;
+		}
+	}
+
 	async function handleAbortRun() {
 		if (!runId) return;
 		closingRun = true;
@@ -419,6 +511,30 @@
 					<span class="rounded border px-2 py-0.5 font-medium {statusBadgeClasses(run.status)}">
 						{formatRunStatus(run.status)}
 					</span>
+					{#if run.archived_at_ms != null}
+						<span class="rounded border border-ctp-surface2 bg-ctp-surface0 px-2 py-0.5 text-[11px] font-medium text-ctp-subtext0">
+							Archived
+						</span>
+					{/if}
+					{#if run.parent_run_id}
+						<a
+							href="/runs/{run.parent_run_id}"
+							class="inline-flex items-center gap-1 rounded border border-ctp-lavender/40 bg-ctp-lavender/12 hover:bg-ctp-lavender/20 px-2 py-0.5 text-[11px] font-medium text-ctp-lavender"
+						>
+							← Resubmitted from {parentRequirement?.title ?? run.parent_run_id}
+						</a>
+					{/if}
+					{#each childRuns as child (child.id)}
+						{@const childReq = missionStore.snapshot.requirements.find(
+							(r) => r.id === child.requirement_id
+						)}
+						<a
+							href="/runs/{child.id}"
+							class="inline-flex items-center gap-1 rounded border border-ctp-sapphire/40 bg-ctp-sapphire/12 hover:bg-ctp-sapphire/20 px-2 py-0.5 text-[11px] font-medium text-ctp-sapphire"
+						>
+							→ Follow-up: {childReq?.title ?? child.id} ({formatRunStatus(child.status)})
+						</a>
+					{/each}
 					<span class="font-mono text-ctp-subtext1">stage: {run.current_stage}</span>
 					<span class="font-mono text-ctp-overlay1">cwd: {run.workspace.active_cwd}</span>
 				</div>
@@ -454,7 +570,24 @@
 						Abort Turn
 					</button>
 				{/if}
-				{#if canArchiveTask}
+				{#if runIsFinal && missionStore.canMutate}
+					<button
+						type="button"
+						disabled={archivingRun}
+						onclick={() => void handleArchiveRunToggle()}
+						class="rounded-md border border-ctp-surface1 bg-ctp-surface0 hover:bg-ctp-surface1 px-3 py-1.5 text-xs font-medium text-ctp-text cursor-pointer disabled:opacity-50"
+					>
+						{run.archived_at_ms != null ? 'Restore to DONE' : 'Archive Run'}
+					</button>
+					<button
+						type="button"
+						onclick={openResubmitDialog}
+						class="rounded-md border border-ctp-lavender/50 bg-ctp-lavender/15 hover:bg-ctp-lavender/25 px-3 py-1.5 text-xs font-semibold text-ctp-lavender cursor-pointer"
+					>
+						Resubmit ↻
+					</button>
+				{/if}
+				{#if canArchiveTask && !runIsFinal}
 					<button
 						type="button"
 						disabled={closingRun}
@@ -1501,27 +1634,44 @@
 
 		<!-- M1b PR 1: Interactive Branching Task-History DAG Graph & Synchronized Node/Artifact Inspector -->
 		<div class="space-y-3">
-			<div class="flex items-center justify-end gap-1.5 text-xs">
-				<button
-					type="button"
-					onclick={() => (historyView = 'dag')}
-					class="rounded-md border px-2.5 py-1 font-medium cursor-pointer transition {historyView ===
-					'dag'
-						? 'border-ctp-lavender bg-ctp-lavender/20 text-ctp-lavender'
-						: 'border-ctp-surface1 bg-ctp-mantle text-ctp-subtext1 hover:text-ctp-text'}"
-				>
-					DAG Graph View
-				</button>
-				<button
-					type="button"
-					onclick={() => (historyView = 'list')}
-					class="rounded-md border px-2.5 py-1 font-medium cursor-pointer transition {historyView ===
-					'list'
-						? 'border-ctp-lavender bg-ctp-lavender/20 text-ctp-lavender'
-						: 'border-ctp-surface1 bg-ctp-mantle text-ctp-subtext1 hover:text-ctp-text'}"
-				>
-					Compact List ({attempts.length})
-				</button>
+			<div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+				<div class="flex flex-wrap items-center gap-1.5">
+					{#if run.parent_run_id}
+						<a
+							href="/runs/{run.parent_run_id}"
+							class="inline-flex items-center gap-1 rounded border border-ctp-lavender/40 bg-ctp-lavender/10 hover:bg-ctp-lavender/20 px-2 py-0.5 text-[11px] text-ctp-lavender"
+						>
+							← Predecessor: {parentRequirement?.title ?? run.parent_run_id}
+						</a>
+					{/if}
+					{#if childRuns.length > 0}
+						<span class="text-[11px] text-ctp-subtext0">
+							{childRuns.length} linked follow-up{childRuns.length === 1 ? '' : 's'}
+						</span>
+					{/if}
+				</div>
+				<div class="flex items-center gap-1.5">
+					<button
+						type="button"
+						onclick={() => (historyView = 'dag')}
+						class="rounded-md border px-2.5 py-1 font-medium cursor-pointer transition {historyView ===
+						'dag'
+							? 'border-ctp-lavender bg-ctp-lavender/20 text-ctp-lavender'
+							: 'border-ctp-surface1 bg-ctp-mantle text-ctp-subtext1 hover:text-ctp-text'}"
+					>
+						DAG Graph View
+					</button>
+					<button
+						type="button"
+						onclick={() => (historyView = 'list')}
+						class="rounded-md border px-2.5 py-1 font-medium cursor-pointer transition {historyView ===
+						'list'
+							? 'border-ctp-lavender bg-ctp-lavender/20 text-ctp-lavender'
+							: 'border-ctp-surface1 bg-ctp-mantle text-ctp-subtext1 hover:text-ctp-text'}"
+					>
+						Compact List ({attempts.length})
+					</button>
+				</div>
 			</div>
 
 			{#if historyView === 'dag'}
@@ -1696,4 +1846,102 @@
 			</details>
 		</div>
 	</div>
+
+	{#if resubmitOpen}
+		<div
+			class="fixed inset-0 z-50 flex items-center justify-center bg-ctp-crust/80 backdrop-blur-xs p-4"
+		>
+			<div
+				class="w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-xl border border-ctp-surface1 bg-ctp-mantle shadow-2xl"
+			>
+				<div class="px-5 py-4 border-b border-ctp-surface0 flex items-center justify-between">
+					<div>
+						<h2 class="text-sm font-semibold text-ctp-text">
+							Resubmit Run as Linked Follow-up
+						</h2>
+						<p class="text-xs text-ctp-subtext0">
+							Creates a new immutable Requirement + Run linked to
+							<code class="font-mono text-ctp-lavender">{run.id}</code>.
+						</p>
+					</div>
+					<button
+						type="button"
+						onclick={() => (resubmitOpen = false)}
+						class="text-ctp-subtext0 hover:text-ctp-text cursor-pointer"
+					>
+						✕
+					</button>
+				</div>
+				<form onsubmit={handleSubmitResubmit} class="p-5 space-y-3 text-xs">
+					{#if resubmitError}
+						<div
+							class="rounded-md border border-ctp-red/50 bg-ctp-red/15 px-3 py-2 text-ctp-status-red"
+						>
+							{resubmitError}
+						</div>
+					{/if}
+					<label class="space-y-1 block">
+						<span class="text-ctp-subtext0">Title</span>
+						<input
+							type="text"
+							bind:value={resubmitTitle}
+							required
+							class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-ctp-text"
+						/>
+					</label>
+					<label class="space-y-1 block">
+						<span class="text-ctp-subtext0">Workflow Playbook ID</span>
+						<select
+							bind:value={resubmitWorkflowId}
+							class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 font-mono text-ctp-text"
+						>
+							{#if !missionStore.workflows.some((w) => w.id === run.workflow_id)}
+								<option value={run.workflow_id}>{run.workflow_id}</option>
+							{/if}
+							{#each missionStore.workflows as wf (wf.id)}
+								<option value={wf.id}>{wf.id} ({wf.workflow_family})</option>
+							{/each}
+							<option value="default-sdlc-v1">default-sdlc-v1 (Legacy 6-stage)</option>
+						</select>
+					</label>
+					<label class="space-y-1 block">
+						<span class="text-ctp-subtext0">Requirement Description</span>
+						<textarea
+							bind:value={resubmitDesc}
+							rows="4"
+							required
+							class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-ctp-text"
+						></textarea>
+					</label>
+					<label class="space-y-1 block">
+						<span class="text-ctp-lavender font-medium">
+							Follow-up Notes (optional — appended to description)
+						</span>
+						<textarea
+							bind:value={resubmitNotes}
+							rows="2"
+							placeholder="What should change or build on top of the previous run?"
+							class="w-full rounded-md border border-ctp-lavender/40 bg-ctp-base px-3 py-2 text-ctp-text"
+						></textarea>
+					</label>
+					<div class="flex justify-end gap-2 pt-2">
+						<button
+							type="button"
+							onclick={() => (resubmitOpen = false)}
+							class="rounded-md border border-ctp-surface1 px-3 py-1.5 text-ctp-subtext1 hover:bg-ctp-surface0 cursor-pointer"
+						>
+							Cancel
+						</button>
+						<button
+							type="submit"
+							disabled={resubmitSubmitting}
+							class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover disabled:opacity-40 px-4 py-1.5 font-semibold text-ctp-action-primary-text cursor-pointer"
+						>
+							{resubmitSubmitting ? 'Starting Follow-up...' : 'Resubmit & Start Pipeline'}
+						</button>
+					</div>
+				</form>
+			</div>
+		</div>
+	{/if}
 {/if}

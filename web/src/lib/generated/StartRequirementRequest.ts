@@ -19,4 +19,9 @@ node_id?: string,
 /**
  * Optional NodeGroup ID from which to select and pin one compatible concrete Node for this Run.
  */
-node_group_id?: string, };
+node_group_id?: string, 
+/**
+ * Optional predecessor Run ID when creating a follow-up / Resubmit Run (PR 3 / #28).
+ * Must reference an existing Run in the same Project.
+ */
+parent_run_id?: string, };

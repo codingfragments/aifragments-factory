@@ -366,6 +366,7 @@ async fn superpowers_tdd_delivers_stage_prompt_outputs_and_task_memory_handoffs(
                 harness_id: None,
                 node_id: None,
                 node_group_id: None,
+                parent_run_id: None,
             },
         )
         .await
@@ -496,6 +497,7 @@ async fn gsd_waves_parallel_change_task_memory_isolation_and_budget_cap() {
                 harness_id: None,
                 node_id: None,
                 node_group_id: None,
+                parent_run_id: None,
             },
         )
         .await
@@ -710,6 +712,7 @@ async fn ralph_oracle_delivers_prompt_and_auto_replans_without_replacement_draft
                 harness_id: None,
                 node_id: None,
                 node_group_id: None,
+                parent_run_id: None,
             },
         )
         .await
@@ -926,6 +929,7 @@ changes:
                 harness_id: None,
                 node_id: None,
                 node_group_id: None,
+                parent_run_id: None,
             },
         )
         .await
@@ -999,6 +1003,7 @@ async fn methodology_workflow_conflict_recovery_through_revision_reverify_and_pu
                 harness_id: None,
                 node_id: None,
                 node_group_id: None,
+                parent_run_id: None,
             },
         )
         .await
@@ -1370,6 +1375,7 @@ async fn task_memory_validation_replay_idempotency_and_truncation_rejection() {
                 harness_id: None,
                 node_id: None,
                 node_group_id: None,
+                parent_run_id: None,
             },
         )
         .await
@@ -1548,6 +1554,7 @@ stages:
                 harness_id: None,
                 node_id: None,
                 node_group_id: None,
+                parent_run_id: None,
             },
         )
         .await
@@ -1678,6 +1685,7 @@ stages:
                 harness_id: None,
                 node_id: None,
                 node_group_id: None,
+                parent_run_id: None,
             },
         )
         .await
