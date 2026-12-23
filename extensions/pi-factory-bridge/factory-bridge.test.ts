@@ -1037,6 +1037,46 @@ describe("factory-bridge runtime invariants", () => {
     expect(blockedComplete.isError).toBe(true);
     expect(blockedComplete.content[0].text).toContain("arch-check.json");
 
+    // 2b. Malformed optional typed fields `parent_change_id` / `branch_point_sha` rejected!
+    const badPrOptional = (await emitTool.execute(
+      "c3b",
+      {
+        name: "pr-result.json",
+        content: JSON.stringify([
+          {
+            repo_id: "repo-1",
+            branch: "factory/ch-1",
+            base_branch: "main",
+            pr_number: 1,
+            head_sha: "0123456789abcdef",
+            parent_change_id: 12345,
+            branch_point_sha: { bad: true },
+          },
+        ]),
+      },
+      undefined,
+      undefined,
+      h.ctx
+    )) as { isError?: boolean; content: Array<{ text: string }> };
+    expect(badPrOptional.isError).toBe(true);
+    expect(badPrOptional.content[0].text).toContain("parent_change_id");
+    expect(badPrOptional.content[0].text).toContain("branch_point_sha");
+
+    // 4b. Direct disk write with invalid UTF-8 bytes is rejected by fatal UTF-8 decoder!
+    fs.writeFileSync(
+      path.join(stageDir, "artifacts", "arch-check.json"),
+      Buffer.from([0x7b, 0x22, 0xff, 0xfe, 0x22, 0x7d])
+    );
+    const badUtf8Complete = (await completeTool.execute(
+      "c6b",
+      { verdict: "pass", summary: "bad utf8" },
+      undefined,
+      undefined,
+      h.ctx
+    )) as { isError?: boolean; content: Array<{ text: string }> };
+    expect(badUtf8Complete.isError).toBe(true);
+    expect(badUtf8Complete.content[0].text).toContain("invalid UTF-8");
+
     // Once repaired to valid ArchCheckReport JSON, factory_complete_stage succeeds!
     fs.writeFileSync(
       path.join(stageDir, "artifacts", "arch-check.json"),

@@ -93,6 +93,8 @@ impl IntoResponse for ApiError {
                 | EngineError::InvalidIdentifier { .. }
                 | EngineError::InvalidBundleResource { .. }
                 | EngineError::Workspace(_)
+                | EngineError::InvalidPlanYaml(_)
+                | EngineError::InvalidArtifactSchema { .. }
                 | EngineError::InvalidState(_),
             ) => (StatusCode::BAD_REQUEST, "invalid_engine_input"),
             Self::Engine(_) => (StatusCode::INTERNAL_SERVER_ERROR, "engine_error"),

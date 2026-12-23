@@ -7738,7 +7738,40 @@ impl FactoryEngine {
                     "pr-result.json exceeded maximum size (256 KiB)".into(),
                 ));
             }
-            let entries = parse_pr_result_json(&bytes)?;
+            // P0 #1: Verify recorded SHA-256 digest of `artifacts/pr-result.json` BEFORE parsing so
+            // tampered or unregistered files NEVER classify as auto-recoverable `InvalidArtifactSchema`!
+            let recorded_sha: Option<String> = with_store(store, |s| {
+                Ok(s.list_artifacts()?
+                    .into_iter()
+                    .find(|a| {
+                        a.attempt_id == completed_attempt.id
+                            && a.rel_path == "artifacts/pr-result.json"
+                    })
+                    .map(|a| a.sha256))
+            })?;
+            let actual_sha = factory_memory::sha256_hex(&bytes);
+            let verified_digest = match recorded_sha.as_deref() {
+                Some(expected) => {
+                    if expected != actual_sha {
+                        return Err(EngineError::InvalidState(format!(
+                            "pr-result.json SHA-256 digest mismatch (expected {expected}, got {actual_sha})"
+                        )));
+                    }
+                    true
+                }
+                None => false,
+            };
+            let entries = match parse_pr_result_json(&bytes) {
+                Ok(v) => v,
+                Err(EngineError::InvalidArtifactSchema { artifact, reason })
+                    if !verified_digest =>
+                {
+                    return Err(EngineError::InvalidState(format!(
+                        "malformed unregistered {artifact}: {reason}"
+                    )));
+                }
+                Err(e) => return Err(e),
+            };
             let topology = load_optional_topology(project)?;
             with_store(store, |s| {
                 let change = s
@@ -10727,13 +10760,14 @@ pub fn render_canonical_arch_check_example(repo_slug: &str) -> String {
     .unwrap_or_else(|_| "{\"verdict\":\"pass\",\"violations\":[]}".into())
 }
 
-/// Render a canonical, parser-verified `memory-proposals.json` example matching `parse_memory_proposals`.
+/// Render a canonical, parser- and promotion-verified `memory-proposals.json` example matching
+/// `parse_memory_proposals` and `factory-memory` promotion path rules (`repos/<repo_slug>/...`).
 pub fn render_canonical_memory_proposals_example(repo_slug: &str) -> String {
     serde_json::to_string_pretty(&serde_json::json!([
         {
             "target_layer": "repository",
             "scope_id": repo_slug,
-            "target_path": "conventions.md",
+            "target_path": format!("repos/{repo_slug}/conventions.md"),
             "rationale": "Capture durable repo convention learned during this run (or emit `[]` when none).",
             "diff_markdown": "## Notes\n- Keep shared types in canonical module."
         }
@@ -10815,7 +10849,7 @@ fn append_expected_artifact_schemas(
             "\n\n## Required `pr-result.json` Schema (strictly validated by coordinator)\n",
         );
         out.push_str(
-            "Emit `pr-result.json` via `factory_emit_artifact(name=\"pr-result.json\", content=...)` as a JSON array (or `{\"prs\": [...]}`) with required fields `repo_id`, `branch`, `base_branch`, `pr_number` (integer), `pr_url`, and `head_sha`:\n```json\n",
+            "Emit `pr-result.json` via `factory_emit_artifact(name=\"pr-result.json\", content=...)` as a JSON array (or `{\"prs\": [...]}`) with required fields `repo_id`, `branch`, `base_branch`, `pr_number` (integer), `head_sha`, and optional `pr_url`:\n```json\n",
         );
         out.push_str(&example);
         out.push_str("\n```");

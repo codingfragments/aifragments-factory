@@ -1962,6 +1962,20 @@ function validatePrResultJsonStructure(raw: string): string | null {
       errors.push(`entries[${idx}].pr_url must be a string or null when provided`);
     }
     if (
+      e.parent_change_id !== undefined &&
+      e.parent_change_id !== null &&
+      typeof e.parent_change_id !== "string"
+    ) {
+      errors.push(`entries[${idx}].parent_change_id must be a string or null when provided`);
+    }
+    if (
+      e.branch_point_sha !== undefined &&
+      e.branch_point_sha !== null &&
+      typeof e.branch_point_sha !== "string"
+    ) {
+      errors.push(`entries[${idx}].branch_point_sha must be a string or null when provided`);
+    }
+    if (
       e.merge_order !== undefined &&
       (typeof e.merge_order !== "number" ||
         !Number.isInteger(e.merge_order) ||
@@ -2114,7 +2128,17 @@ function readContainedRegularArtifact(
         error: `artifacts/${filename} exceeded maximum size (${maxBytes} bytes) while reading`,
       };
     }
-    return { present: true, content: buf.subarray(0, total).toString("utf8") };
+    // Fatal UTF-8 decoding (P2): reject malformed byte sequences instead of silently replacing!
+    let content: string;
+    try {
+      content = new TextDecoder("utf-8", { fatal: true }).decode(buf.subarray(0, total));
+    } catch (err) {
+      return {
+        present: true,
+        error: `artifacts/${filename} contains invalid UTF-8 bytes: ${String(err)}`,
+      };
+    }
+    return { present: true, content };
   } catch (err) {
     return { present: true, error: `Failed reading artifacts/${filename}: ${String(err)}` };
   } finally {

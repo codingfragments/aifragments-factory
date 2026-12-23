@@ -669,7 +669,7 @@ pub(crate) async fn read_verified_completion_artifacts(
         artifacts_dir: &std::path::Path,
         filename: &str,
         max_bytes: usize,
-    ) -> Result<Option<Vec<u8>>, CompletionArtifactError> {
+    ) -> Result<Option<(Vec<u8>, bool)>, CompletionArtifactError> {
         let expected_rel = format!("artifacts/{filename}");
         if let Some(rec) = attempt_artifacts
             .iter()
@@ -679,7 +679,11 @@ pub(crate) async fn read_verified_completion_artifacts(
                 .read_verified_artifact(rec, max_bytes, true)
                 .await
                 .map_err(|e| CompletionArtifactError::IntegrityOrIo(e.to_string()))?;
-            return Ok(if bytes.is_empty() { None } else { Some(bytes) });
+            return Ok(if bytes.is_empty() {
+                None
+            } else {
+                Some((bytes, true))
+            });
         }
         match state
             .transport
@@ -688,7 +692,7 @@ pub(crate) async fn read_verified_completion_artifacts(
             .map_err(|e| {
                 CompletionArtifactError::IntegrityOrIo(format!("failed reading {filename}: {e}"))
             })? {
-            Some((bytes, false)) if !bytes.is_empty() => Ok(Some(bytes)),
+            Some((bytes, false)) if !bytes.is_empty() => Ok(Some((bytes, false))),
             Some((_, true)) => Err(CompletionArtifactError::IntegrityOrIo(format!(
                 "{filename} exceeded {max_bytes}-byte bound"
             ))),
@@ -696,49 +700,65 @@ pub(crate) async fn read_verified_completion_artifacts(
         }
     }
 
-    let llm_arch = match read_completion_file(
+    // P0 #2 & P0 #3: Complete bounded + SHA-256 integrity verification across ALL completion files
+    // FIRST so any sibling tampering/containment/size error ALWAYS takes precedence over a schema
+    // error, and preserve `verified_digest` provenance so unregistered files NEVER auto-spawn!
+    let arch_raw = read_completion_file(
         state,
         &attempt_artifacts,
         &artifacts_dir,
         "arch-check.json",
         MAX_CHECK_ARTIFACT_BYTES,
     )
-    .await?
-    {
-        Some(bytes) => {
-            let parsed: ArchCheckReport = serde_json::from_slice(&bytes).map_err(|e| {
-                CompletionArtifactError::SchemaMalformed(format!("malformed arch-check.json: {e}"))
-            })?;
-            Some(parsed)
-        }
-        None => None,
-    };
-
-    let docs_diff = read_completion_file(
+    .await?;
+    let docs_raw = read_completion_file(
         state,
         &attempt_artifacts,
         &artifacts_dir,
         "docs-diff.md",
         MAX_CHECK_ARTIFACT_BYTES,
     )
-    .await?
-    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
-
-    let mem_props = match read_completion_file(
+    .await?;
+    let mem_raw = read_completion_file(
         state,
         &attempt_artifacts,
         &artifacts_dir,
         "memory-proposals.json",
         MAX_CHECK_ARTIFACT_BYTES,
     )
-    .await?
-    {
-        Some(bytes) => {
-            let text = String::from_utf8(bytes).map_err(|e| {
-                CompletionArtifactError::SchemaMalformed(format!(
-                    "non-UTF-8 memory-proposals.json: {e}"
-                ))
+    .await?;
+
+    let classify_schema_err = |verified_digest: bool, msg: String| {
+        if verified_digest {
+            CompletionArtifactError::SchemaMalformed(msg)
+        } else {
+            CompletionArtifactError::IntegrityOrIo(msg)
+        }
+    };
+
+    let llm_arch = match arch_raw {
+        Some((bytes, verified_digest)) => {
+            let parsed: ArchCheckReport = serde_json::from_slice(&bytes).map_err(|e| {
+                classify_schema_err(verified_digest, format!("malformed arch-check.json: {e}"))
             })?;
+            Some(parsed)
+        }
+        None => None,
+    };
+
+    let docs_diff = docs_raw.map(|(bytes, _)| String::from_utf8_lossy(&bytes).into_owned());
+
+    // P1 #4: Validate `memory-proposals.json` schema for BOTH V1 and V2 stages (not just UTF-8!).
+    let mem_props = match mem_raw {
+        Some((bytes, verified_digest)) => {
+            let text = String::from_utf8(bytes).map_err(|e| {
+                classify_schema_err(
+                    verified_digest,
+                    format!("non-UTF-8 memory-proposals.json: {e}"),
+                )
+            })?;
+            factory_engine::parse_memory_proposals(&text, "validate", attempt_id, 0)
+                .map_err(|e| classify_schema_err(verified_digest, e.to_string()))?;
             Some(text)
         }
         None => None,
