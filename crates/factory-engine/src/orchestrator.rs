@@ -182,6 +182,12 @@ impl FactoryEngine {
                     entity: "node",
                     id: nid.to_string(),
                 })?;
+            if node.health.status != NodeStatus::Online {
+                return Err(EngineError::InvalidState(format!(
+                    "node `{nid}` is `{:?}` (must be `online` to admit a new Run)",
+                    node.health.status
+                )));
+            }
             if !node_allows(&node, &profile.id) {
                 return Err(EngineError::InvalidState(format!(
                     "node `{nid}` does not provide required harness `{}` (node provides: {:?})",
@@ -217,31 +223,28 @@ impl FactoryEngine {
                     "node group `{gid}` has no member nodes configured"
                 )));
             }
-            let mut candidates: Vec<(bool, usize, NodeId)> = Vec::new();
+            // Only admit genuinely Online, compatible, reachable member nodes; propagate load query errors!
+            let mut candidates: Vec<(usize, NodeId)> = Vec::new();
             for member_id in &group.node_ids {
                 let Some(node) = all_nodes.iter().find(|n| &n.id == member_id) else {
                     continue;
                 };
+                if node.health.status != NodeStatus::Online {
+                    continue;
+                }
                 if !node_allows(node, &profile.id) {
                     continue;
                 }
                 if &node.id != self.transport.node_id() {
                     continue;
                 }
-                let load = store
-                    .count_active_harness_attempts_on_node(node.id.as_str(), None)
-                    .unwrap_or(0);
-                let is_online = node.health.status == NodeStatus::Online;
-                candidates.push((!is_online, load, node.id.clone()));
+                let load = store.count_active_harness_attempts_on_node(node.id.as_str(), None)?;
+                candidates.push((load, node.id.clone()));
             }
-            candidates.sort_by(|a, b| {
-                a.0.cmp(&b.0)
-                    .then_with(|| a.1.cmp(&b.1))
-                    .then_with(|| a.2.0.cmp(&b.2.0))
-            });
-            let (_, _, picked_node) = candidates.into_iter().next().ok_or_else(|| {
+            candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.0.cmp(&b.1.0)));
+            let (_, picked_node) = candidates.into_iter().next().ok_or_else(|| {
                 EngineError::InvalidState(format!(
-                    "node group `{gid}` has no reachable compatible member node providing harness `{}` on this daemon (active transport: `{}`)",
+                    "node group `{gid}` has no online, reachable compatible member node providing harness `{}` on this daemon (active transport: `{}`)",
                     profile.id,
                     self.transport.node_id().as_str()
                 ))
@@ -367,7 +370,7 @@ impl FactoryEngine {
         let workflow = parse_and_validate_workflow(&workflow_yaml)?;
         let first_stage = workflow.stages[0].clone();
 
-        let (project, target_repos, first_persona, resolved_run_harness_id) =
+        let (project, target_repos, first_persona, selected_node_id, resolved_run_harness_id) =
             with_store(store, |s| {
                 let project = s
                     .list_projects()?
@@ -400,19 +403,26 @@ impl FactoryEngine {
                     let _ = resolve_persona_strict(s, &stage.persona)?;
                 }
                 let first_persona = resolve_persona_strict(s, &first_stage.persona)?;
-                let (_selected_node, run_harness) = self.select_run_node_and_harness(
+                let (selected_node, run_harness) = self.select_run_node_and_harness(
                     s,
                     input.harness_id.as_deref(),
                     project.default_harness_id.as_deref(),
                     input.node_id.as_deref(),
                     input.node_group_id.as_deref(),
                 )?;
-                Ok((project, target_repos, first_persona, run_harness.id))
+                Ok((
+                    project,
+                    target_repos,
+                    first_persona,
+                    selected_node,
+                    run_harness.id,
+                ))
             })?;
-        let (project, target_repos, first_persona, resolved_run_harness_id) = (
+        let (project, target_repos, first_persona, selected_node_id, resolved_run_harness_id) = (
             project,
             target_repos,
             first_persona,
+            selected_node_id,
             resolved_run_harness_id,
         );
 
@@ -470,7 +480,13 @@ impl FactoryEngine {
             workflow_id: workflow.id.clone(),
             workflow_yaml,
             harness_id: resolved_run_harness_id.clone(),
-            node_id: self.transport.node_id().clone(),
+            node_id: selected_node_id.clone(),
+            node_group_id: input
+                .node_group_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
             status: RunStatus::Queued,
             current_stage: first_stage.id.clone(),
             workspace: workspace.clone(),
@@ -491,7 +507,7 @@ impl FactoryEngine {
             attempt_no: 1,
             parent_attempt_id: None,
             transition_reason: Some("initial".into()),
-            node_id: Some(self.transport.node_id().clone()),
+            node_id: Some(selected_node_id),
             harness_id: Some(resolved_run_harness_id),
             persona_id: Some(first_persona.id.clone()),
             mux_handle: None,
@@ -1218,6 +1234,10 @@ impl FactoryEngine {
             }
             let global_default = s.get_global_default_harness()?;
             let fallback_rules = s.list_harness_fallback_rules()?;
+            let node_group = match run.node_group_id.as_deref() {
+                Some(gid) => s.get_node_group(gid)?,
+                None => None,
+            };
             match evaluate_stage_harness_compatibility(
                 attempt.harness_id.as_deref(),
                 stage_harness_override.as_deref(),
@@ -1226,6 +1246,7 @@ impl FactoryEngine {
                 &global_default,
                 persona,
                 node.as_ref(),
+                node_group.as_ref(),
                 &profiles,
                 &fallback_rules,
             )? {
@@ -1361,6 +1382,18 @@ impl FactoryEngine {
             .collect();
         let project_scope = ScopeRef::new(&project.id, &project.slug);
         let is_v2_workflow = !is_legacy_v1_yaml(&run.workflow_yaml);
+
+        // Partition Memory-Injected Skill docs OUT of ordinary memory slices & FTS hits BEFORE
+        // compiling `memory-slice.md` / `persona-memory.md` so rejected secret-bearing skills and
+        // overridden skills NEVER leak into Execution Bundles or system prompts!
+        let (skill_docs, ordinary_docs): (Vec<MemoryDoc>, Vec<MemoryDoc>) = all_docs
+            .into_iter()
+            .partition(factory_memory::is_memory_skill_doc);
+        let ordinary_fts_hits: Vec<MemoryDoc> = fts_hits
+            .into_iter()
+            .filter(|d| !factory_memory::is_memory_skill_doc(d))
+            .collect();
+
         let v2_mem_target = if is_v2_workflow
             && let Ok(wf_v2) = parse_and_validate_workflow_v2(&run.workflow_yaml)
         {
@@ -1374,6 +1407,25 @@ impl FactoryEngine {
         } else {
             None
         };
+        let allowed_skill_layers: Option<Vec<MemoryLayer>> = v2_mem_target
+            .as_ref()
+            .map(|(_, _, mem_cfg)| mem_cfg.read.iter().map(|r| r.scope).collect());
+        let skill_ctx = MemorySliceContextV2 {
+            run_id: run.id.clone(),
+            change_id: attempt.change_id.clone(),
+            project: project_scope.clone(),
+            repos: repo_scopes.clone(),
+            workflow_family: requirement.workflow_family.clone(),
+            persona_id: Some(persona.id.clone()),
+        };
+        let memory_skills = factory_memory::extract_memory_injected_skills(
+            &skill_docs,
+            &skill_ctx,
+            allowed_skill_layers.as_deref(),
+            factory_memory::DEFAULT_MAX_MEMORY_SKILLS,
+            factory_memory::DEFAULT_MAX_MEMORY_SKILL_BYTES,
+        );
+
         let (mem_slice_markdown, mem_provenance_json) =
             if let Some((wf_v2, in_loop, mem_cfg)) = v2_mem_target {
                 let effective_change_id = if in_loop {
@@ -1433,7 +1485,7 @@ impl FactoryEngine {
                     persona_id: Some(persona.id.clone()),
                 };
                 let compiled = compile_memory_slice_v2(
-                    &all_docs,
+                    &ordinary_docs,
                     &task_entries,
                     &ctx,
                     &mem_cfg.read,
@@ -1448,17 +1500,17 @@ impl FactoryEngine {
                 (compiled.markdown, prov_json)
             } else {
                 let compiled = compile_memory_slice(
-                    &all_docs,
+                    &ordinary_docs,
                     &project_scope,
                     &repo_scopes,
-                    &fts_hits,
+                    &ordinary_fts_hits,
                     DEFAULT_MEMORY_SLICE_MAX_CHARS,
                 );
                 let prov_json = if is_v2_workflow {
                     let doc_prov: Vec<SlicedDocProvenance> = compiled
                         .included_doc_ids
                         .iter()
-                        .filter_map(|id| all_docs.iter().find(|d| &d.id == id))
+                        .filter_map(|id| ordinary_docs.iter().find(|d| &d.id == id))
                         .map(|d| SlicedDocProvenance {
                             doc_id: d.id.clone(),
                             layer: d.layer,
@@ -1608,21 +1660,6 @@ impl FactoryEngine {
         effective_persona.models = resolved_harness_profile
             .effective_models_for_persona(persona)
             .to_vec();
-
-        let repo_scopes_for_skills: Vec<String> = active_workspace
-            .repos
-            .iter()
-            .flat_map(|r| [r.repo_id.clone(), r.slug.clone()])
-            .collect();
-        let memory_skills = factory_memory::extract_memory_injected_skills(
-            &all_docs,
-            &[project.id.as_str(), project.slug.as_str()],
-            &repo_scopes_for_skills,
-            &requirement.workflow_family,
-            &persona.id,
-            factory_memory::DEFAULT_MAX_MEMORY_SKILLS,
-            factory_memory::DEFAULT_MAX_MEMORY_SKILL_BYTES,
-        );
 
         let launch_cfg = StageLaunchConfig {
             stage_run_id: attempt.id.clone(),
@@ -1968,7 +2005,7 @@ impl FactoryEngine {
             workflow.stages[0].clone()
         };
 
-        let (project, target_repos, first_persona_opt, resolved_run_harness_id) =
+        let (project, target_repos, first_persona_opt, selected_node_id, resolved_run_harness_id) =
             with_store(store, |s| {
                 let project = s
                     .list_projects()?
@@ -2017,7 +2054,7 @@ impl FactoryEngine {
                     None
                 };
                 let profiles = s.list_harness_profiles()?;
-                let (_selected_node, run_harness) = self.select_run_node_and_harness(
+                let (selected_node, run_harness) = self.select_run_node_and_harness(
                     s,
                     input.harness_id.as_deref(),
                     project.default_harness_id.as_deref(),
@@ -2042,7 +2079,13 @@ impl FactoryEngine {
                         }
                     }
                 }
-                Ok((project, target_repos, first_persona_opt, run_harness.id))
+                Ok((
+                    project,
+                    target_repos,
+                    first_persona_opt,
+                    selected_node,
+                    run_harness.id,
+                ))
             })?;
 
         let topology = load_optional_topology(&project)?;
@@ -2143,7 +2186,13 @@ impl FactoryEngine {
             workflow_id: workflow.id.clone(),
             workflow_yaml,
             harness_id: resolved_run_harness_id.clone(),
-            node_id: self.transport.node_id().clone(),
+            node_id: selected_node_id.clone(),
+            node_group_id: input
+                .node_group_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
             status: initial_run_status,
             current_stage: first_stage.id.clone(),
             workspace: workspace.clone(),
@@ -2200,7 +2249,7 @@ impl FactoryEngine {
                     attempt_no: 1,
                     parent_attempt_id: None,
                     transition_reason: Some("initial_v2".into()),
-                    node_id: Some(self.transport.node_id().clone()),
+                    node_id: Some(selected_node_id),
                     harness_id: first_stage
                         .harness
                         .clone()
@@ -8234,15 +8283,12 @@ pub fn evaluate_stage_harness_compatibility(
     global_default_harness: &str,
     persona: &ResolvedPersona,
     pinned_node: Option<&Node>,
+    pinned_node_group: Option<&NodeGroup>,
     profiles: &[HarnessProfile],
     fallback_rules: &[HarnessFallbackRule],
 ) -> EngineResult<StageHarnessCheck> {
-    let node_allows = |hid: &str| match pinned_node {
-        Some(n) if !n.provided_harnesses.is_empty() => {
-            n.provided_harnesses.iter().any(|p| p == hid)
-        }
-        _ => true,
-    };
+    let effective_allowlist = EffectiveHarnessAllowlist::compute(pinned_node, pinned_node_group);
+    let node_allows = |hid: &str| effective_allowlist.allows(hid);
 
     let mut all_profiles: Vec<HarnessProfile> = profiles.to_vec();
     if !all_profiles.iter().any(|p| p.id == DEFAULT_HARNESS_ID) {

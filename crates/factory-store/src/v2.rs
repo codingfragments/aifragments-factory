@@ -1569,13 +1569,17 @@ impl FactoryStore {
                 .list_nodes()?
                 .into_iter()
                 .find(|n| n.id == run.node_id);
-            if let Some(ref n) = node
-                && !n.provided_harnesses.is_empty()
-                && !n.provided_harnesses.iter().any(|h| h == &profile.id)
-            {
+            let node_group = match run.node_group_id.as_deref() {
+                Some(gid) => self.get_node_group(gid)?,
+                None => None,
+            };
+            let effective_allowlist =
+                EffectiveHarnessAllowlist::compute(node.as_ref(), node_group.as_ref());
+            if !effective_allowlist.allows(&profile.id) {
                 return Err(StoreError::TransitionConflict(format!(
-                    "pinned node `{}` does not provide harness `{}`",
-                    n.id.as_str(),
+                    "pinned node `{}` (group={:?}) does not allow harness `{}`",
+                    run.node_id.as_str(),
+                    run.node_group_id,
                     profile.id
                 )));
             }

@@ -21,7 +21,7 @@ pub use slice::{
     CompiledMemorySlice, CompiledMemorySliceV2, DEFAULT_MAX_MEMORY_SKILL_BYTES,
     DEFAULT_MAX_MEMORY_SKILLS, DEFAULT_MEMORY_SLICE_MAX_CHARS, MemorySliceContextV2, ScopeRef,
     SlicedDocProvenance, SlicedTaskProvenance, compile_memory_slice, compile_memory_slice_v2,
-    extract_memory_injected_skills,
+    extract_memory_injected_skills, extract_skill_slug_from_rel_path, is_memory_skill_doc,
 };
 pub use topology::{
     ChangedFileContent, ForbiddenImportRule, TopologyConfig, TopologyRepoEntry,

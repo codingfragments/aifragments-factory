@@ -122,10 +122,11 @@
 		}
 		ruleSaving = true;
 		try {
+			const parsedPriority = Number(rulePriority);
 			const res = await missionStore.saveHarnessRule(
 				{
 					id: ruleId.trim(),
-					priority: Number(rulePriority) || 100,
+					priority: Number.isFinite(parsedPriority) ? Math.trunc(parsedPriority) : 100,
 					persona_id: rulePersonaId.trim() || '*',
 					from_harness_id: ruleFromHarnessId.trim() || null,
 					target_harness_ids: [...ruleTargets],

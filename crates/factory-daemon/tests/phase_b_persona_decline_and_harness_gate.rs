@@ -835,6 +835,7 @@ async fn phase_b_declined_persona_and_missing_models_inject_harness_selection_ga
             workflow_yaml: dag_wf_yaml,
             harness_id: "pi-decline-impl".into(),
             node_id: NodeId::local(),
+            node_group_id: None,
             status: RunStatus::Running,
             current_stage: "execute_changes".into(),
             workspace: ws.clone(),

@@ -1046,9 +1046,21 @@ impl FactoryStore {
     }
 
     pub fn delete_node_group(&self, id: &str) -> StoreResult<bool> {
-        let rows = self
-            .conn
-            .execute("DELETE FROM node_groups WHERE id = ?1", params![id])?;
+        let tx = self.begin_tx(TransactionBehavior::Immediate)?;
+        let active_runs: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM runs
+             WHERE node_group_id = ?1
+               AND status NOT IN ('completed', 'failed', 'cancelled')",
+            params![id],
+            |r| r.get(0),
+        )?;
+        if active_runs > 0 {
+            return Err(StoreError::TransitionConflict(format!(
+                "cannot delete node group `{id}` while {active_runs} active run(s) remain bound to it"
+            )));
+        }
+        let rows = tx.execute("DELETE FROM node_groups WHERE id = ?1", params![id])?;
+        tx.commit()?;
         Ok(rows > 0)
     }
 
@@ -2302,6 +2314,15 @@ impl FactoryStore {
             });
         }
         tx.execute("DELETE FROM personas WHERE id = ?1", params![id])?;
+        // Prune persona-specific HarnessFallbackRules (strictly preserving `"*"` wildcard rules).
+        for rule in self.list_harness_fallback_rules()? {
+            if rule.persona_id == id {
+                tx.execute(
+                    "DELETE FROM harness_fallback_rules WHERE id = ?1",
+                    params![rule.id],
+                )?;
+            }
+        }
         tx.commit()?;
         Ok(PersonaDeleteOutcome::Deleted)
     }
@@ -2645,15 +2666,16 @@ impl FactoryStore {
         let pr_set_json = serde_json::to_string(&run.pr_set)?;
         self.conn.execute(
             "INSERT INTO runs (
-                id, requirement_id, workflow_id, workflow_yaml, harness_id, node_id, status, current_stage,
+                id, requirement_id, workflow_id, workflow_yaml, harness_id, node_id, node_group_id, status, current_stage,
                 workspace_json, workspace_materialized, pr_set_json, created_at_ms, updated_at_ms
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(id) DO UPDATE SET
                workflow_id = excluded.workflow_id,
                workflow_yaml = excluded.workflow_yaml,
                harness_id = excluded.harness_id,
                node_id = excluded.node_id,
+               node_group_id = excluded.node_group_id,
                status = excluded.status,
                current_stage = excluded.current_stage,
                workspace_json = excluded.workspace_json,
@@ -2667,6 +2689,7 @@ impl FactoryStore {
                 run.workflow_yaml,
                 run.harness_id,
                 run.node_id.as_str(),
+                run.node_group_id,
                 status,
                 run.current_stage,
                 workspace_json,
@@ -2793,7 +2816,7 @@ impl FactoryStore {
 
     pub fn list_runs(&self) -> StoreResult<Vec<Run>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, requirement_id, workflow_id, workflow_yaml, harness_id, node_id, status, current_stage,
+            "SELECT id, requirement_id, workflow_id, workflow_yaml, harness_id, node_id, node_group_id, status, current_stage,
                     workspace_json, workspace_materialized, pr_set_json, created_at_ms, updated_at_ms
              FROM runs ORDER BY updated_at_ms DESC, id ASC",
         )?;
@@ -2801,10 +2824,11 @@ impl FactoryStore {
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
             let node_s: String = row.get(5)?;
-            let status_s: String = row.get(6)?;
-            let workspace_s: String = row.get(8)?;
-            let materialized_i: i64 = row.get(9)?;
-            let pr_set_s: String = row.get(10)?;
+            let node_group_id: Option<String> = row.get(6)?;
+            let status_s: String = row.get(7)?;
+            let workspace_s: String = row.get(9)?;
+            let materialized_i: i64 = row.get(10)?;
+            let pr_set_s: String = row.get(11)?;
             out.push(Run {
                 id: row.get(0)?,
                 requirement_id: row.get(1)?,
@@ -2812,13 +2836,14 @@ impl FactoryStore {
                 workflow_yaml: row.get(3)?,
                 harness_id: row.get(4)?,
                 node_id: NodeId(node_s),
+                node_group_id,
                 status: decode_enum("runs.status", &status_s)?,
-                current_stage: row.get(7)?,
+                current_stage: row.get(8)?,
                 workspace: serde_json::from_str(&workspace_s)?,
                 workspace_materialized: materialized_i != 0,
                 pr_set: serde_json::from_str(&pr_set_s)?,
-                created_at_ms: row.get(11)?,
-                updated_at_ms: row.get(12)?,
+                created_at_ms: row.get(12)?,
+                updated_at_ms: row.get(13)?,
             });
         }
         Ok(out)
@@ -3751,8 +3776,8 @@ impl FactoryStore {
                 ],
             )?;
             tx.execute(
-                "INSERT INTO runs (id, requirement_id, workflow_id, workflow_yaml, harness_id, node_id, status, current_stage, workspace_json, pr_set_json, created_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                "INSERT INTO runs (id, requirement_id, workflow_id, workflow_yaml, harness_id, node_id, node_group_id, status, current_stage, workspace_json, pr_set_json, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     run.id,
                     run.requirement_id,
@@ -3760,6 +3785,7 @@ impl FactoryStore {
                     run.workflow_yaml,
                     run.harness_id,
                     run.node_id.as_str(),
+                    run.node_group_id,
                     run_status,
                     run.current_stage,
                     ws_json,
@@ -6053,6 +6079,7 @@ mod tests {
             workflow_yaml: "id: wf\nversion: 2\nworkflow_family: test\nstages: []\n".into(),
             harness_id: DEFAULT_HARNESS_ID.into(),
             node_id: NodeId::local(),
+            node_group_id: None,
             status: RunStatus::WaitingForHuman,
             current_stage: "plan_signoff".into(),
             workspace: RequirementWorkspace::new(
@@ -6741,6 +6768,7 @@ mod tests {
             workflow_yaml: DEFAULT_WORKFLOW_YAML.into(),
             harness_id: DEFAULT_HARNESS_ID.into(),
             node_id: NodeId::local(),
+            node_group_id: None,
             status: RunStatus::Queued,
             current_stage: "discover".into(),
             workspace: RequirementWorkspace {
@@ -7616,6 +7644,7 @@ mod tests {
             workflow_yaml: "id: wf\nversion: 2\nworkflow_family: test\nstages: []\n".into(),
             harness_id: DEFAULT_HARNESS_ID.into(),
             node_id: NodeId::local(),
+            node_group_id: None,
             status: RunStatus::Running,
             current_stage: "implement".into(),
             workspace: RequirementWorkspace::new(

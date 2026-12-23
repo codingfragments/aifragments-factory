@@ -264,6 +264,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				workflow_yaml: 'id: default-sdlc-v1\n',
 				harness_id: 'pi-plain',
 				node_id: 'local',
+				node_group_id: null,
 				status: 'waiting_for_human',
 				current_stage: 'review',
 				workspace: {
@@ -333,6 +334,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				workflow_yaml: 'id: default-sdlc-v1\n',
 				harness_id: 'pi-plain',
 				node_id: 'local',
+				node_group_id: null,
 				status: 'waiting_for_human',
 				current_stage: 'plan',
 				workspace: {
@@ -360,6 +362,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				workflow_yaml: 'id: default-sdlc-v1\n',
 				harness_id: 'pi-plain',
 				node_id: 'local',
+				node_group_id: null,
 				status: 'waiting_for_human',
 				current_stage: 'discover',
 				workspace: {
@@ -387,6 +390,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				workflow_yaml: 'id: default-sdlc-v1\n',
 				harness_id: 'pi-plain',
 				node_id: 'local',
+				node_group_id: null,
 				status: 'waiting_for_human',
 				current_stage: 'plan',
 				workspace: {
@@ -414,6 +418,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				workflow_yaml: 'id: default-sdlc-v1\n',
 				harness_id: 'pi-plain',
 				node_id: 'local',
+				node_group_id: null,
 				status: 'paused_for_takeover',
 				current_stage: 'implement',
 				workspace: {
@@ -441,6 +446,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				workflow_yaml: 'id: default-sdlc-v1\n',
 				harness_id: 'pi-plain',
 				node_id: 'local',
+				node_group_id: null,
 				status: 'completed',
 				current_stage: 'pr_deploy',
 				workspace: {
@@ -468,6 +474,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				workflow_yaml: 'id: refactor-stacked-v2\nversion: 2\nworkflow_family: refactor-stacked\n',
 				harness_id: 'pi-plain',
 				node_id: 'local',
+				node_group_id: null,
 				status: 'waiting_for_human',
 				current_stage: 'pr_signoff',
 				workspace: {

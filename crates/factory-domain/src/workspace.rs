@@ -354,6 +354,48 @@ pub fn validate_and_normalize_node_group(mut group: NodeGroup) -> Result<NodeGro
     Ok(group)
 }
 
+/// Effective harness allowlist resulting from intersecting an optional `NodeGroup` allowlist
+/// with a concrete `Node` allowlist (`All` = unrestricted; `Only(vec)` = strict subset, where
+/// `Only([])` represents a disjoint empty intersection permitting ZERO harnesses!).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffectiveHarnessAllowlist {
+    All,
+    Only(Vec<String>),
+}
+
+impl EffectiveHarnessAllowlist {
+    pub fn compute(node: Option<&Node>, group: Option<&NodeGroup>) -> Self {
+        let node_list = node
+            .map(|n| n.provided_harnesses.as_slice())
+            .filter(|l| !l.is_empty());
+        let group_list = group
+            .map(|g| g.provided_harnesses.as_slice())
+            .filter(|l| !l.is_empty());
+        match (node_list, group_list) {
+            (None, None) => Self::All,
+            (Some(n), None) => Self::Only(n.to_vec()),
+            (None, Some(g)) => Self::Only(g.to_vec()),
+            (Some(n), Some(g)) => {
+                let mut inter: Vec<String> = n
+                    .iter()
+                    .filter(|h| g.iter().any(|gh| gh == *h))
+                    .cloned()
+                    .collect();
+                inter.sort();
+                inter.dedup();
+                Self::Only(inter)
+            }
+        }
+    }
+
+    pub fn allows(&self, harness_id: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(list) => list.iter().any(|h| h == harness_id),
+        }
+    }
+}
+
 /// Explicit per-(Node, Project) root directory mapping (RFC-006 §3.2, Tier 2 resolution).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]

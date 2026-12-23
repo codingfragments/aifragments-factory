@@ -677,6 +677,7 @@ stages:
             workflow_yaml: ENQUEUE_WORKFLOW_YAML.into(),
             harness_id: DEFAULT_HARNESS_ID.into(),
             node_id: NodeId::local(),
+            node_group_id: None,
             status: RunStatus::WaitingForHuman,
             current_stage: "enqueue".into(),
             workspace: pre_ws.clone(),

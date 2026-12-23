@@ -240,37 +240,62 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
         .await
         .unwrap();
     let created_proj: CreateProjectResponse = json_body(r_proj).await;
-    let project_id = created_proj.project.id;
+    let project_id = created_proj.project.id.clone();
+    let project_memory_root = std::path::PathBuf::from(&created_proj.project.memory_root);
     let repo_id = created_proj.repositories[0].id.clone();
 
+    // P0 #1 & P0 #2: Write genuine files into a REAL Git-backed Factory Memory repository and
+    // scan them through production `MemoryRepository::scan_all` (zero synthetic paths!).
+    {
+        std::fs::create_dir_all(&project_memory_root).unwrap();
+        let proj_skills_dir = project_memory_root
+            .join("projects")
+            .join("gamma")
+            .join("skills");
+        std::fs::create_dir_all(&proj_skills_dir).unwrap();
+        std::fs::write(
+            proj_skills_dir.join("rust-safety.md"),
+            "# Rust Safety Playbook\nAlways run clippy with -D warnings.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj_skills_dir.join("bad-secret.md"),
+            "# Leaked Secret\napi_key=sk-live-do-not-inject\n",
+        )
+        .unwrap();
+        let mem_repo = factory_memory::MemoryRepository::open(&project_memory_root).unwrap();
+        let scanned = mem_repo
+            .scan_all_with_owners(&[factory_memory::RepoOwnerHint {
+                project_id: project_id.clone(),
+                project_slug: "gamma".into(),
+                repo_id: repo_id.clone(),
+                repo_slug: "repo".into(),
+            }])
+            .unwrap();
+        assert!(
+            scanned
+                .iter()
+                .any(|d| d.rel_path == "projects/gamma/skills/rust-safety.md"),
+            "production scanner must discover projects/gamma/skills/rust-safety.md; got {:?}",
+            scanned.iter().map(|d| &d.rel_path).collect::<Vec<_>>()
+        );
+        let store = state.store.lock().unwrap();
+        for doc in scanned {
+            store.upsert_memory_doc(&doc).unwrap();
+        }
+    }
+
+    // Mark `local` node Online so online-only admission succeeds cleanly.
     {
         let store = state.store.lock().unwrap();
-        store
-            .upsert_memory_doc(&MemoryDoc {
-                id: "mem-skill-safe".into(),
-                layer: MemoryLayer::Project,
-                source_kind: MemorySourceKind::FactoryRepo,
-                scope_id: "gamma".into(),
-                rel_path: "skills/rust-safety.md".into(),
-                title: "Rust Safety".into(),
-                body: "# Rust Safety Playbook\nAlways run clippy with -D warnings.".into(),
-                content_sha256: "1".repeat(64),
-                updated_at_ms: 10,
-            })
+        let mut local_n = store
+            .list_nodes()
+            .unwrap()
+            .into_iter()
+            .find(|n| n.id == NodeId::local())
             .unwrap();
-        store
-            .upsert_memory_doc(&MemoryDoc {
-                id: "mem-skill-secret".into(),
-                layer: MemoryLayer::Project,
-                source_kind: MemorySourceKind::FactoryRepo,
-                scope_id: "gamma".into(),
-                rel_path: "skills/bad-secret.md".into(),
-                title: "Leaked".into(),
-                body: "api_key=sk-live-do-not-inject".into(),
-                content_sha256: "2".repeat(64),
-                updated_at_ms: 11,
-            })
-            .unwrap();
+        local_n.health.status = NodeStatus::Online;
+        store.upsert_node(&local_n).unwrap();
     }
 
     // 1. NodeGroup CRUD + sole-harness delete protection + `(NodeGroup, Harness)` admission.
@@ -408,11 +433,12 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
     let started_group: StartRequirementResponse = json_body(r_ok_group).await;
 
     // Verify Memory-Injected Skill `rust-safety` was materialized & passed via `--skill`,
-    // and `bad-secret` was rejected!
-    let safe_skill_path = state
+    // and `bad-secret` was rejected across ALL generated artifacts (skill dir, system prompt, AND immutable bundle)!
+    let stage_dir_group = state
         .work_root
         .join("stages")
-        .join(&started_group.attempt_id)
+        .join(&started_group.attempt_id);
+    let safe_skill_path = stage_dir_group
         .join("memory-skills")
         .join("rust-safety")
         .join("SKILL.md");
@@ -423,14 +449,28 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
             .contains("# Rust Safety Playbook")
     );
     assert!(
-        !state
-            .work_root
-            .join("stages")
-            .join(&started_group.attempt_id)
+        !stage_dir_group
             .join("memory-skills")
             .join("bad-secret")
             .exists()
     );
+    let persona_mem = std::fs::read_to_string(stage_dir_group.join("persona-memory.md")).unwrap();
+    assert!(
+        !persona_mem.contains("sk-live-do-not-inject"),
+        "rejected secret-bearing skill MUST NEVER leak into stage persona-memory.md"
+    );
+    let bundle_slice = state
+        .work_root
+        .join("bundles")
+        .join(&started_group.bundle_hash)
+        .join("memory-slice.md");
+    if bundle_slice.is_file() {
+        let slice_text = std::fs::read_to_string(&bundle_slice).unwrap();
+        assert!(
+            !slice_text.contains("sk-live-do-not-inject"),
+            "rejected secret-bearing skill MUST NEVER leak into immutable Execution Bundle memory-slice.md"
+        );
+    }
     {
         let spawned = mux.spawned.lock().unwrap();
         assert_eq!(spawned.len(), 1);
@@ -583,6 +623,191 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
             .collect();
         assert_eq!(gates.len(), 1);
         assert_eq!(gates[0].gate_type, GateType::HarnessSelection);
+    }
+
+    // 3. P1 #4: Automatic fallback MUST NEVER escape the Run's selected NodeGroup allowlist!
+    //    `strict-gw-group` permits ONLY `["pi-gw"]` while `local` permits all harnesses.
+    //    With `explorer-gw-to-alt` re-enabled, starting on `strict-gw-group` with `pi-gw` MUST NOT
+    //    fall back to `pi-alt` — it injects `HarnessSelection` with `compatible_harness_ids == []`!
+    let r_re_enable = app
+        .clone()
+        .oneshot(
+            Request::put("/api/harness-rules/explorer-gw-to-alt")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&rule).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_re_enable.status(), StatusCode::OK);
+
+    let r_strict_ng = app
+        .clone()
+        .oneshot(
+            Request::post("/api/node-groups")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&NodeGroup {
+                        id: "strict-gw-group".into(),
+                        name: "Strict GW Group".into(),
+                        description: "Only allows pi-gw".into(),
+                        node_ids: vec![NodeId::local()],
+                        provided_harnesses: vec!["pi-gw".into()],
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_strict_ng.status(), StatusCode::OK);
+
+    let spawns_before_strict = mux.spawned.lock().unwrap().len();
+    let r_strict_run = app
+        .clone()
+        .oneshot(
+            Request::post("/api/requirements/start")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&StartRequirementRequest {
+                        project_id: project_id.clone(),
+                        title: "Group Enforces Allowlist On Fallback".into(),
+                        description: "Fallback rule must not escape strict-gw-group".into(),
+                        target_repo_ids: vec![repo_id.clone()],
+                        work_kind: Some(RequirementWorkKind::Bug),
+                        workflow_yaml: Some(factory_engine::BUGFIX_FAST_V2_YAML.into()),
+                        harness_id: Some("pi-gw".into()),
+                        node_id: None,
+                        node_group_id: Some("strict-gw-group".into()),
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_strict_run.status(), StatusCode::OK);
+    let started_strict: StartRequirementResponse = json_body(r_strict_run).await;
+    assert_eq!(
+        mux.spawned.lock().unwrap().len(),
+        spawns_before_strict,
+        "fallback rule MUST NOT escape strict-gw-group to spawn pi-alt"
+    );
+    {
+        let store = state.store.lock().unwrap();
+        let g = store
+            .list_gates(true)
+            .unwrap()
+            .into_iter()
+            .find(|g| g.run_id == started_strict.run_id)
+            .unwrap();
+        assert!(matches!(
+            g.request,
+            GatePayload::HarnessSelection {
+                ref compatible_harness_ids,
+                ..
+            } if compatible_harness_ids.is_empty()
+        ));
+    }
+    // Active Run bound to `strict-gw-group` blocks DELETE /api/node-groups/strict-gw-group (409)!
+    let r_del_active_ng = app
+        .clone()
+        .oneshot(
+            Request::delete("/api/node-groups/strict-gw-group")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_del_active_ng.status(), StatusCode::CONFLICT);
+
+    // 4. P1 #3: Offline / Reconnecting nodes MUST be rejected cleanly by group & explicit admission
+    //    with ZERO persisted runs!
+    for bad_status in [NodeStatus::Offline, NodeStatus::Reconnecting] {
+        {
+            let store = state.store.lock().unwrap();
+            let mut local_n = store
+                .list_nodes()
+                .unwrap()
+                .into_iter()
+                .find(|n| n.id == NodeId::local())
+                .unwrap();
+            local_n.health.status = bad_status;
+            store.upsert_node(&local_n).unwrap();
+        }
+        let runs_before = state.store.lock().unwrap().list_runs().unwrap().len();
+        let r_off_group = app
+            .clone()
+            .oneshot(
+                Request::post("/api/requirements/start")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&StartRequirementRequest {
+                            project_id: project_id.clone(),
+                            title: "Offline Group Admission".into(),
+                            description: "Must fail cleanly".into(),
+                            target_repo_ids: vec![repo_id.clone()],
+                            work_kind: Some(RequirementWorkKind::Bug),
+                            workflow_yaml: Some(factory_engine::BUGFIX_FAST_V2_YAML.into()),
+                            harness_id: Some("pi-plain".into()),
+                            node_id: None,
+                            node_group_id: Some("local-pool".into()),
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_off_group.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            state.store.lock().unwrap().list_runs().unwrap().len(),
+            runs_before
+        );
+    }
+
+    // 5. P2 #8: Deleting a custom persona prunes its persona-specific fallback rules while keeping `"*"` wildcard rules!
+    {
+        let store = state.store.lock().unwrap();
+        store
+            .upsert_persona(&ResolvedPersona {
+                id: "temp-custom".into(),
+                name: "Temp Custom".into(),
+                role: "Temp".into(),
+                system_instructions: "Temp".into(),
+                models: vec![],
+                max_transient_errors_before_failover: 1,
+                stage_budget_cap_usd: None,
+                skills: vec![],
+                extensions: vec![],
+                mcp_allowlist: McpAllowlist::default(),
+            })
+            .unwrap();
+        store
+            .upsert_harness_fallback_rule(&HarnessFallbackRule {
+                id: "rule-temp-custom".into(),
+                priority: 0,
+                persona_id: "temp-custom".into(),
+                from_harness_id: None,
+                target_harness_ids: vec!["pi-plain".into()],
+                enabled: true,
+            })
+            .unwrap();
+        store
+            .upsert_harness_fallback_rule(&HarnessFallbackRule {
+                id: "rule-wildcard".into(),
+                priority: 50,
+                persona_id: "*".into(),
+                from_harness_id: None,
+                target_harness_ids: vec!["pi-plain".into()],
+                enabled: true,
+            })
+            .unwrap();
+        let outcome = store.delete_persona_if_unreferenced("temp-custom").unwrap();
+        assert_eq!(outcome, factory_store::PersonaDeleteOutcome::Deleted);
+        let rules_after = store.list_harness_fallback_rules().unwrap();
+        assert!(!rules_after.iter().any(|r| r.id == "rule-temp-custom"));
+        assert!(rules_after.iter().any(|r| r.id == "rule-wildcard"));
     }
 
     let _ = std::fs::remove_dir_all(&tmp);

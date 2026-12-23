@@ -583,6 +583,7 @@ async fn post_launch_stage(
         workflow_yaml: DEFAULT_WORKFLOW_YAML.into(),
         harness_id: resolved_harness_profile.id.clone(),
         node_id: NodeId::local(),
+        node_group_id: None,
         status: RunStatus::Queued,
         current_stage: stage_id.clone(),
         workspace: workspace.clone(),
@@ -5110,7 +5111,12 @@ async fn delete_node_group(
             .store
             .lock()
             .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-        store.delete_node_group(&group_id)?
+        store
+            .delete_node_group(&group_id)
+            .map_err(|err| match err {
+                factory_store::StoreError::TransitionConflict(msg) => ApiError::Conflict(msg),
+                other => other.into(),
+            })?
     };
     if !deleted {
         return Err(ApiError::NotFound(format!("node group `{group_id}`")));

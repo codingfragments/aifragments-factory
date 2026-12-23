@@ -1627,6 +1627,7 @@ mod tests {
                     workflow_yaml: "id: default-sdlc-v1\nstages: []\n".into(),
                     harness_id: DEFAULT_HARNESS_ID.into(),
                     node_id: NodeId::local(),
+                    node_group_id: None,
                     status: RunStatus::Queued,
                     current_stage: "implement".into(),
                     workspace: ws.clone(),
