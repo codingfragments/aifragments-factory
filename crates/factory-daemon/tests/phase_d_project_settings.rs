@@ -1300,3 +1300,247 @@ async fn phase_d_nested_roots_cross_repo_preflight_and_queued_branch_rollback_re
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn phase_d_missing_git_ref_custom_root_nesting_registration_overlap_and_rollback_errors() {
+    let tmp = std::env::temp_dir().join(format!(
+        "factoryd-phase-d-r4-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let cfg_dir = tmp.join("cfg");
+    let custom_mem = tmp.join("custom-mem");
+    let repo_a_dir = tmp.join("repo-a");
+    let repo_b_dir = tmp.join("repo-b");
+    std::fs::create_dir_all(&custom_mem).unwrap();
+    init_git_repo_with_develop(&repo_a_dir);
+    init_git_repo_with_develop(&repo_b_dir);
+
+    config_dir::init_config_dir(&cfg_dir, &config_dir::ConfigInitOptions { empty: false }).unwrap();
+
+    let db_path = cfg_dir.join("state.db");
+    let work_root = cfg_dir.join("work");
+    let store = FactoryStore::open(&db_path).unwrap();
+    let state = AppState::new_with_pr_plugin(
+        store,
+        Arc::new(LocalTransport::new(NodeId::local())),
+        Arc::new(NoopMux),
+        Arc::new(PiHarnessAdapter::new()),
+        work_root.clone(),
+        false,
+        None,
+    );
+    state.configure_local_config_dir(cfg_dir.clone()).unwrap();
+    state.ensure_live_defaults().unwrap();
+
+    let app = build_app(state.clone());
+
+    // 1. P1 #3: Project registration MUST reject a nested `memory_root` inside `<work_root>/memory`
+    // BEFORE creating any directory on disk!
+    let nested_reg = work_root.join("memory/custom-nested");
+    assert!(!nested_reg.exists());
+    let r_bad_reg = app
+        .clone()
+        .oneshot(
+            Request::post("/api/projects")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&CreateProjectRequest {
+                        slug: "bad-nested".into(),
+                        name: "Bad Nested".into(),
+                        memory_root: Some(nested_reg.to_string_lossy().into_owned()),
+                        trust_project_pi: false,
+                        strict_arch_blocking: false,
+                        default_harness_id: None,
+                        repositories: vec![CreateRepositoryInput {
+                            slug: "a".into(),
+                            local_path: repo_a_dir.to_string_lossy().into_owned(),
+                            git_url: None,
+                            rel_path: None,
+                            default_branch: "main".into(),
+                            arch_role: "service".into(),
+                            in_repo_memory_paths: vec![],
+                        }],
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_bad_reg.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        !nested_reg.exists(),
+        "rejected overlapping registration must not create nested directory inside canonical memory root"
+    );
+
+    // Register sole project with a valid disjoint custom memory root and Repo A (indexed AGENTS.md) + Repo B.
+    let r_proj = app
+        .clone()
+        .oneshot(
+            Request::post("/api/projects")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&CreateProjectRequest {
+                        slug: "sigma".into(),
+                        name: "Sigma".into(),
+                        memory_root: Some(custom_mem.to_string_lossy().into_owned()),
+                        trust_project_pi: false,
+                        strict_arch_blocking: false,
+                        default_harness_id: None,
+                        repositories: vec![
+                            CreateRepositoryInput {
+                                slug: "repo-a".into(),
+                                local_path: repo_a_dir.to_string_lossy().into_owned(),
+                                git_url: None,
+                                rel_path: None,
+                                default_branch: "main".into(),
+                                arch_role: "service".into(),
+                                in_repo_memory_paths: vec!["AGENTS.md".into()],
+                            },
+                            CreateRepositoryInput {
+                                slug: "repo-b".into(),
+                                local_path: repo_b_dir.to_string_lossy().into_owned(),
+                                git_url: None,
+                                rel_path: None,
+                                default_branch: "main".into(),
+                                arch_role: "service".into(),
+                                in_repo_memory_paths: vec![],
+                            },
+                        ],
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_proj.status(), StatusCode::OK);
+    let created: CreateProjectResponse = json_body(r_proj).await;
+    let project_id = created.project.id.clone();
+    let repo_b_id = created
+        .repositories
+        .iter()
+        .find(|r| r.slug == "repo-b")
+        .unwrap()
+        .id
+        .clone();
+
+    // 2. P1 #2: Sole project attempting to move into a subdirectory of its own current custom root
+    // (even alongside an invalid `name: ""`) must be rejected BEFORE creating any directory on disk!
+    let nested_inside_custom = custom_mem.join("projects/unowned");
+    assert!(!nested_inside_custom.exists());
+    let r_self_nested = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/api/projects/{project_id}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "memory_root": nested_inside_custom.to_string_lossy().to_string(),
+                        "name": ""
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_self_nested.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        !nested_inside_custom.exists(),
+        "rejected self-nested custom memory_root update must not create unowned directory inside prior custom root"
+    );
+    state
+        .sync_all_memory_roots_locked()
+        .await
+        .expect("prior custom memory root must stay healthy after self-nested rejection");
+
+    // 3. P1 #1: Delete Repo A's `main` branch ref while keeping the directory intact.
+    // Changing Repo B's default_branch MUST fail with 400 and preserve Repo A's indexed doc in FTS5!
+    assert!(
+        Command::new("git")
+            .args(["checkout", "develop"])
+            .current_dir(&repo_a_dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["branch", "-D", "main"])
+            .current_dir(&repo_a_dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let r_missing_ref = app
+        .clone()
+        .oneshot(
+            Request::put(format!(
+                "/api/projects/{project_id}/repositories/{repo_b_id}"
+            ))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"default_branch":"develop"}"#))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r_missing_ref.status(),
+        StatusCode::BAD_REQUEST,
+        "missing git ref on an indexed repo must fail strict preflight instead of erasing indexed docs"
+    );
+    {
+        let store = state.store.lock().unwrap();
+        let docs = store.list_memory_docs().unwrap();
+        assert!(
+            docs.iter().any(|d| d.body.contains("MAIN_ONLY_MARKER")),
+            "existing indexed doc for repo-a must remain intact after rejected update"
+        );
+    }
+
+    // Replace Repo A with a plain non-Git directory -> must ALSO fail strict preflight with 400!
+    std::fs::remove_dir_all(&repo_a_dir).unwrap();
+    std::fs::create_dir_all(&repo_a_dir).unwrap();
+    let r_non_git = app
+        .clone()
+        .oneshot(
+            Request::put(format!(
+                "/api/projects/{project_id}/repositories/{repo_b_id}"
+            ))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"default_branch":"develop"}"#))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r_non_git.status(),
+        StatusCode::BAD_REQUEST,
+        "existing non-Git directory on an indexed repo must fail strict preflight"
+    );
+
+    // 4. P1 #4: Compensation failure during `rollback_newly_created` (e.g. failed branch delete)
+    // is explicitly returned so orchestrator persistence rollbacks fail closed instead of ignoring it!
+    let wt_mgr = factory_engine::WorktreeManager::new(work_root.clone());
+    let transport = LocalTransport::new(NodeId::local());
+    let rollback_errs = wt_mgr
+        .rollback_newly_created(
+            &transport,
+            &factory_engine::NewlyCreatedWorkspaceResources {
+                worktrees: vec![],
+                branches: vec![(
+                    repo_b_dir.to_string_lossy().into_owned(),
+                    "factory/nonexistent-branch-for-failure-test".into(),
+                )],
+            },
+        )
+        .await;
+    assert!(
+        !rollback_errs.is_empty(),
+        "failed branch deletion during rollback_newly_created must surface explicit compensation error"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -151,6 +151,42 @@ pub fn scan_in_repo_memory_paths_at_default_branch(
     default_branch: &str,
     rel_paths: &[String],
 ) -> MemoryResult<Vec<MemoryDoc>> {
+    scan_in_repo_memory_paths_at_default_branch_impl(
+        repo_root,
+        repository_id,
+        default_branch,
+        rel_paths,
+        false,
+    )
+}
+
+/// Strict variant of [`scan_in_repo_memory_paths_at_default_branch`] used by daemon preflight and
+/// full memory reconciliation: requires `repo_root` to be a valid Git checkout with a resolvable
+/// `refs/heads/<default_branch>` or `refs/remotes/origin/<default_branch>` ref so a missing Git ref
+/// or non-Git directory never silently erases previously indexed repository memory docs.
+/// A valid Git tree containing no matching files at `rel_paths` still returns `Ok(Vec::new())`.
+pub fn scan_in_repo_memory_paths_at_default_branch_strict(
+    repo_root: &Path,
+    repository_id: &str,
+    default_branch: &str,
+    rel_paths: &[String],
+) -> MemoryResult<Vec<MemoryDoc>> {
+    scan_in_repo_memory_paths_at_default_branch_impl(
+        repo_root,
+        repository_id,
+        default_branch,
+        rel_paths,
+        true,
+    )
+}
+
+fn scan_in_repo_memory_paths_at_default_branch_impl(
+    repo_root: &Path,
+    repository_id: &str,
+    default_branch: &str,
+    rel_paths: &[String],
+    require_resolvable_ref: bool,
+) -> MemoryResult<Vec<MemoryDoc>> {
     if rel_paths.is_empty() {
         return Ok(Vec::new());
     }
@@ -164,6 +200,12 @@ pub fn scan_in_repo_memory_paths_at_default_branch(
 
     let target_ref = resolve_default_branch_ref(&canonical_root, default_branch)?;
     let Some(git_ref) = target_ref else {
+        if require_resolvable_ref {
+            return Err(MemoryError::InvalidMemoryRoot(format!(
+                "repository `{}` is not a valid git checkout or has no resolvable ref for default_branch `{default_branch}`",
+                repo_root.display()
+            )));
+        }
         return Ok(Vec::new());
     };
 

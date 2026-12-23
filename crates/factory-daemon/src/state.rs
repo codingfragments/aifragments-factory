@@ -10,7 +10,7 @@ use factory_harness::{HarnessAdapter, PiHarnessAdapter};
 use factory_memory::{
     MemoryRepository, RepoOwnerHint, RevertOutcome, execute_awareness_write_and_commit,
     execute_or_recover_awareness_revert, prepare_awareness_promotion, prepare_awareness_revert,
-    scan_in_repo_memory_paths_at_default_branch,
+    scan_in_repo_memory_paths_at_default_branch_strict,
 };
 use factory_mux::MultiplexerAdapter;
 use factory_plugins::{
@@ -488,17 +488,14 @@ impl AppState {
         }
     }
 
-    /// Scan and strictly validate the COMPLETE prospective memory state (`work_root/memory`, every
-    /// project's configured `memory_root`, AND every repository's `in_repo_memory_paths`) BEFORE
-    /// committing settings or updating FTS5.
-    ///
-    /// Rejects nested/overlapping configured memory roots BEFORE creating any directory on disk so
-    /// a rejected settings update can never pollute a canonical/shared root with `projects/<unowned>`.
-    pub fn scan_prospective_memory_docs(
+    /// Verify that ALL distinct indexed memory roots (`work_root/memory`, every project's
+    /// configured `memory_root`, plus any `extra_roots` such as a project's prior unshared custom
+    /// root) are pairwise disjoint directories BEFORE opening or creating any directory on disk!
+    pub fn validate_memory_roots_disjoint(
         &self,
         projects: &[Project],
-        repositories: &[Repository],
-    ) -> ApiResult<Vec<MemoryDoc>> {
+        extra_roots: &[PathBuf],
+    ) -> ApiResult<()> {
         let mut roots = std::collections::BTreeSet::new();
         roots.insert(self.work_root.join("memory"));
         for proj in projects {
@@ -507,8 +504,12 @@ impl AppState {
                 roots.insert(p);
             }
         }
+        for extra in extra_roots {
+            if extra.is_absolute() {
+                roots.insert(extra.clone());
+            }
+        }
 
-        // Enforce strict disjointness across ALL distinct indexed memory roots BEFORE touching disk!
         let normalized_roots: Vec<(PathBuf, PathBuf)> = roots
             .iter()
             .map(|r| (r.clone(), Self::normalize_path_for_overlap_check(r)))
@@ -524,6 +525,38 @@ impl AppState {
                         raw_b.display()
                     )));
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Scan and strictly validate the COMPLETE prospective memory state (`work_root/memory`, every
+    /// project's configured `memory_root`, AND every repository's `in_repo_memory_paths`) BEFORE
+    /// committing settings or updating FTS5.
+    pub fn scan_prospective_memory_docs(
+        &self,
+        projects: &[Project],
+        repositories: &[Repository],
+    ) -> ApiResult<Vec<MemoryDoc>> {
+        self.scan_prospective_memory_docs_with_extra_disjoint(projects, repositories, &[])
+    }
+
+    /// Same as [`Self::scan_prospective_memory_docs`], additionally checking disjointness against
+    /// `extra_disjoint_roots` (such as a sole project's previous custom root) BEFORE touching disk.
+    pub fn scan_prospective_memory_docs_with_extra_disjoint(
+        &self,
+        projects: &[Project],
+        repositories: &[Repository],
+        extra_disjoint_roots: &[PathBuf],
+    ) -> ApiResult<Vec<MemoryDoc>> {
+        self.validate_memory_roots_disjoint(projects, extra_disjoint_roots)?;
+
+        let mut roots = std::collections::BTreeSet::new();
+        roots.insert(self.work_root.join("memory"));
+        for proj in projects {
+            let p = PathBuf::from(&proj.memory_root);
+            if p.is_absolute() {
+                roots.insert(p);
             }
         }
 
@@ -542,6 +575,8 @@ impl AppState {
 
         // Index optional `in_repo_memory_paths` strictly from each repository's configured
         // `default_branch` Git tree (never reading unmerged feature-branch edits — P1 #12).
+        // Uses strict ref resolution so a missing branch ref or non-Git directory fails preflight
+        // instead of silently erasing previously indexed repository docs!
         for repo in repositories {
             if repo.in_repo_memory_paths.is_empty() || repo.local_path.trim().is_empty() {
                 continue;
@@ -553,7 +588,7 @@ impl AppState {
                     repo.slug, repo.local_path
                 )));
             }
-            for doc in scan_in_repo_memory_paths_at_default_branch(
+            for doc in scan_in_repo_memory_paths_at_default_branch_strict(
                 repo_path,
                 &repo.id,
                 &repo.default_branch,

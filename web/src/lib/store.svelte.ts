@@ -28,6 +28,8 @@ import type {
 	JsonValue,
 	LaunchStageRequest,
 	MemoryDoc,
+	Project,
+	Repository,
 	NodeGroup,
 	RefreshHarnessCatalogRequest,
 	RefreshHarnessCatalogResponse,
@@ -1735,7 +1737,7 @@ export class FactoryMissionStore {
 	async updateProjectSettings(
 		projectId: string,
 		payload: UpdateProjectRequest
-	): Promise<{ ok: boolean; error?: string }> {
+	): Promise<{ ok: boolean; project?: Project; error?: string }> {
 		if (!this.canMutate) {
 			return { ok: false, error: 'Wait for daemon connection before updating project settings.' };
 		}
@@ -1760,7 +1762,7 @@ export class FactoryMissionStore {
 			list[idx] = cur;
 			this.snapshot.projects = list;
 			this.showNotice('success', `Saved settings for ${cur.name} (Demo)`);
-			return { ok: true };
+			return { ok: true, project: cur };
 		}
 		const gen = this.modeGeneration;
 		const signal = this.modeAbortController?.signal;
@@ -1772,10 +1774,18 @@ export class FactoryMissionStore {
 				signal
 			);
 			if (gen !== this.modeGeneration) return { ok: false };
+			// Install the authoritative PUT response immediately so callers never reload stale
+			// snapshot values if `refreshState()` is superseded or transiently fails!
+			const list = [...this.snapshot.projects];
+			const idx = list.findIndex((p) => p.id === res.project.id);
+			if (idx !== -1) {
+				list[idx] = res.project;
+				this.snapshot.projects = list;
+			}
 			await this.refreshState();
 			if (gen !== this.modeGeneration) return { ok: false };
 			this.showNotice('success', `Saved settings for ${res.project.name}`);
-			return { ok: true };
+			return { ok: true, project: res.project };
 		} catch (err) {
 			if (gen !== this.modeGeneration) return { ok: false };
 			const error = err instanceof Error ? err.message : String(err);
@@ -1788,7 +1798,7 @@ export class FactoryMissionStore {
 		projectId: string,
 		repoId: string,
 		payload: UpdateRepositorySettingsRequest
-	): Promise<{ ok: boolean; error?: string }> {
+	): Promise<{ ok: boolean; repository?: Repository; error?: string }> {
 		if (!this.canMutate) {
 			return { ok: false, error: 'Wait for daemon connection before updating repository settings.' };
 		}
@@ -1805,7 +1815,7 @@ export class FactoryMissionStore {
 			list[idx] = cur;
 			this.snapshot.repositories = list;
 			this.showNotice('success', `Saved repository ${cur.slug} (Demo)`);
-			return { ok: true };
+			return { ok: true, repository: cur };
 		}
 		const gen = this.modeGeneration;
 		const signal = this.modeAbortController?.signal;
@@ -1818,10 +1828,18 @@ export class FactoryMissionStore {
 				signal
 			);
 			if (gen !== this.modeGeneration) return { ok: false };
+			const list = [...this.snapshot.repositories];
+			const idx = list.findIndex(
+				(r) => r.id === res.repository.id && r.project_id === res.repository.project_id
+			);
+			if (idx !== -1) {
+				list[idx] = res.repository;
+				this.snapshot.repositories = list;
+			}
 			await this.refreshState();
 			if (gen !== this.modeGeneration) return { ok: false };
 			this.showNotice('success', `Saved repository ${res.repository.slug}`);
-			return { ok: true };
+			return { ok: true, repository: res.repository };
 		} catch (err) {
 			if (gen !== this.modeGeneration) return { ok: false };
 			const error = err instanceof Error ? err.message : String(err);

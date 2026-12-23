@@ -531,11 +531,18 @@ impl FactoryEngine {
                 &expected_repo_branches,
             )?)
         }) {
-            // P1 #6: Roll back ONLY newly-created worktrees using their exact resolved git dirs!
+            // P1 #6 / Phase D P1 #4: Roll back ONLY newly-created worktrees & branches and surface
+            // any compensation failure fail-closed alongside the persistence error!
             if !newly_created_worktrees.is_empty() {
-                let _ = wt_mgr
+                let rollback_errs = wt_mgr
                     .rollback_newly_created(self.transport.as_ref(), &newly_created_worktrees)
                     .await;
+                if !rollback_errs.is_empty() {
+                    return Err(EngineError::InvalidState(format!(
+                        "{err}; additionally rollback failed: {}",
+                        rollback_errs.join("; ")
+                    )));
+                }
             }
             return Err(err);
         }
@@ -2398,12 +2405,18 @@ impl FactoryEngine {
         let requirement = match persist_result {
             Ok(req) => req,
             Err(err) => {
-                // P1 #2: Compensate ONLY worktrees newly created by THIS call — NEVER delete
-                // pre-existing reused worktrees!
+                // P1 #2 / Phase D P1 #4: Compensate ONLY worktrees & branches newly created by THIS
+                // call, and surface any compensation failure fail-closed alongside the error!
                 if !newly_created_worktrees.is_empty() {
-                    let _ = wt_mgr
+                    let rollback_errs = wt_mgr
                         .rollback_newly_created(self.transport.as_ref(), &newly_created_worktrees)
                         .await;
+                    if !rollback_errs.is_empty() {
+                        return Err(EngineError::InvalidState(format!(
+                            "{err}; additionally rollback failed: {}",
+                            rollback_errs.join("; ")
+                        )));
+                    }
                 }
                 return Err(err);
             }

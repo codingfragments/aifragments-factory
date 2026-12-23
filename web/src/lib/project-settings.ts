@@ -80,6 +80,39 @@ export function filterActiveConflicts(
 }
 
 /**
+ * Update local ownership (`locallyTouched`) and stored `conflictedFields` after a local edit.
+ *
+ * When a field is edited back to match `baseline` OUTSIDE an in-flight save, it drops both local
+ * ownership and any prior conflict marker so editing it again later cannot resurrect a stale
+ * conflict warning or misclassify a future remote update. During an in-flight save, ownership is
+ * retained so a toggle-back still beats an incoming SSE acknowledgement.
+ */
+export function applyLocalFieldEdit(
+	field: ProjectDraftField,
+	baseline: ProjectSettingsDraft,
+	draft: ProjectSettingsDraft,
+	locallyTouched: ReadonlySet<ProjectDraftField>,
+	conflictedFields: ProjectDraftField[],
+	isSaving: boolean
+): {
+	locallyTouched: Set<ProjectDraftField>;
+	conflictedFields: ProjectDraftField[];
+} {
+	const nextTouched = new Set(locallyTouched);
+	let nextConflicts = conflictedFields;
+	if (!isSaving && !isFieldDirty(baseline, draft, field)) {
+		nextTouched.delete(field);
+		nextConflicts = conflictedFields.filter((f) => f !== field);
+	} else {
+		nextTouched.add(field);
+	}
+	return {
+		locallyTouched: nextTouched,
+		conflictedFields: nextConflicts
+	};
+}
+
+/**
  * Reconcile a background SSE snapshot update for the currently open Project against the form's
  * loaded `baseline`, in-progress `draft`, and set of `locallyTouchedFields`.
  *

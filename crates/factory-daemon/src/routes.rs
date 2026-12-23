@@ -1516,7 +1516,7 @@ async fn post_create_project(
         });
     }
 
-    let owner_hints = {
+    let (all_projects, owner_hints) = {
         let store = state
             .store
             .lock()
@@ -1525,12 +1525,14 @@ async fn post_create_project(
         let mut all_repos = store.list_repositories()?;
         all_projects.push(project.clone());
         all_repos.extend(repositories.clone());
-        AppState::collect_owner_hints_for_root(
+        let hints = AppState::collect_owner_hints_for_root(
             &all_projects,
             &all_repos,
             StdPath::new(&memory_root),
-        )
+        );
+        (all_projects, hints)
     };
+    state.validate_memory_roots_disjoint(&all_projects, &[])?;
 
     // P1: Strictly open & validate `memory_root` (rejecting symlinks, regular files, ambiguous legacy
     // repo dirs, and unusable paths like `<regular-file>/memory`) BEFORE committing to SQLite!
@@ -1546,7 +1548,7 @@ async fn post_create_project(
         if repo.in_repo_memory_paths.is_empty() || repo.local_path.trim().is_empty() {
             continue;
         }
-        let repo_docs = factory_memory::scan_in_repo_memory_paths_at_default_branch(
+        let repo_docs = factory_memory::scan_in_repo_memory_paths_at_default_branch_strict(
             StdPath::new(&repo.local_path),
             &repo.id,
             &repo.default_branch,
@@ -5492,7 +5494,7 @@ async fn put_update_project(
         if state.demo_mode {
             None
         } else {
-            let (all_projects, all_repos) = {
+            let (all_projects, all_repos, prev_root) = {
                 let store = state
                     .store
                     .lock()
@@ -5503,12 +5505,18 @@ async fn put_update_project(
                     .iter_mut()
                     .find(|p| p.id == project_id)
                     .ok_or_else(|| ApiError::NotFound(format!("project `{project_id}`")))?;
+                let prev_root = std::path::PathBuf::from(&target.memory_root);
                 target.memory_root = mem.to_string();
-                (all_projects, all_repos)
+                (all_projects, all_repos, prev_root)
             };
-            // Pre-scan the COMPLETE prospective memory state (all disjoint roots + all indexed
-            // repositories) BEFORE touching SQLite, then commit settings + FTS5 docs atomically!
-            Some(state.scan_prospective_memory_docs(&all_projects, &all_repos)?)
+            // Pre-scan the COMPLETE prospective memory state (all disjoint roots including this
+            // project's previous custom root + all indexed repositories) BEFORE touching SQLite,
+            // then commit settings + FTS5 docs atomically!
+            Some(state.scan_prospective_memory_docs_with_extra_disjoint(
+                &all_projects,
+                &all_repos,
+                &[prev_root],
+            )?)
         }
     } else {
         None

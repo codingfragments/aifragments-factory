@@ -2,6 +2,7 @@
 	import type { Project, Repository } from '$lib/generated';
 	import { isWorkflowExecutableHarness } from '$lib/harnesses';
 	import {
+		applyLocalFieldEdit,
 		buildDirtyProjectPatch,
 		buildDirtyRepoPatch,
 		draftFromProject,
@@ -81,9 +82,16 @@
 	}
 
 	function markLocalEdit(field: ProjectDraftField) {
-		const next = new Set(locallyTouched);
-		next.add(field);
-		locallyTouched = next;
+		const next = applyLocalFieldEdit(
+			field,
+			baseline,
+			draft,
+			locallyTouched,
+			conflictedFields,
+			savingProject
+		);
+		locallyTouched = next.locallyTouched;
+		conflictedFields = next.conflictedFields;
 		draftRevision += 1;
 	}
 
@@ -178,9 +186,11 @@
 				return;
 			}
 			if (stillMatchesForm) {
-				const refreshed = missionStore.snapshot.projects.find((p) => p.id === submittedProjectId);
-				if (refreshed) {
-					loadDraftFromProject(refreshed);
+				const authoritative =
+					res.project ??
+					missionStore.snapshot.projects.find((p) => p.id === submittedProjectId);
+				if (authoritative) {
+					loadDraftFromProject(authoritative);
 				}
 			}
 		} finally {

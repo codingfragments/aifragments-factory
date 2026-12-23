@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Project, Repository } from '$lib/generated';
 import {
+	applyLocalFieldEdit,
 	buildDirtyProjectPatch,
 	buildDirtyRepoPatch,
 	draftFromProject,
@@ -109,10 +110,32 @@ describe('project-settings draft reconciliation (Phase D)', () => {
 			filterActiveConflicts(reconciled.conflictedFields, reconciled.baseline, reconciled.draft)
 		).toEqual(['name']);
 
-		// Once user aligns draft with remote baseline, conflict clears immediately!
+		// Once user aligns draft with remote baseline, applyLocalFieldEdit clears BOTH stored conflict
+		// AND local ownership so editing again later does NOT resurrect the old conflict warning!
 		const resolvedDraft = { ...reconciled.draft, name: 'Other Operator Rename' };
+		const afterResolve = applyLocalFieldEdit(
+			'name',
+			reconciled.baseline,
+			resolvedDraft,
+			new Set(['name']),
+			reconciled.conflictedFields,
+			false
+		);
+		expect(afterResolve.conflictedFields).toEqual([]);
+		expect(afterResolve.locallyTouched.has('name')).toBe(false);
+
+		const editedAgain = { ...resolvedDraft, name: 'Fresh Edit Later' };
+		const afterSecondEdit = applyLocalFieldEdit(
+			'name',
+			reconciled.baseline,
+			editedAgain,
+			afterResolve.locallyTouched,
+			afterResolve.conflictedFields,
+			false
+		);
+		expect(afterSecondEdit.conflictedFields).toEqual([]);
 		expect(
-			filterActiveConflicts(reconciled.conflictedFields, reconciled.baseline, resolvedDraft)
+			filterActiveConflicts(afterSecondEdit.conflictedFields, reconciled.baseline, editedAgain)
 		).toEqual([]);
 	});
 
