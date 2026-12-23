@@ -1110,6 +1110,7 @@ async fn pr0_regression_bounds_abort_parity_schema_roundtrip_and_guards() {
         r_mc.intervention_reason = Some("Change B stuck".into());
         store.upsert_run(&r_mc).unwrap();
 
+        let past_ms = chrono::Utc::now().timestamp_millis() - 10_000;
         let plan_mc = Plan {
             id: "plan-two-change".into(),
             run_id: r_mc.id.clone(),
@@ -1119,14 +1120,14 @@ async fn pr0_regression_bounds_abort_parity_schema_roundtrip_and_guards() {
             summary: "Two-change plan".into(),
             plan_yaml: sample_plan.clone(),
             delivery_override_json: None,
-            created_at_ms: now_ms + 500,
-            approved_at_ms: Some(now_ms + 500),
+            created_at_ms: past_ms - 3_000,
+            approved_at_ms: Some(past_ms - 3_000),
         };
         store.upsert_plan(&plan_mc).unwrap();
 
         for (idx, (cid, slug, started)) in [
-            ("ch-a", "change-a", now_ms + 510),
-            ("ch-b", "change-b", now_ms + 520),
+            ("ch-a", "change-a", past_ms - 2_000),
+            ("ch-b", "change-b", past_ms - 1_000),
         ]
         .into_iter()
         .enumerate()
@@ -1219,8 +1220,28 @@ async fn pr0_regression_bounds_abort_parity_schema_roundtrip_and_guards() {
             .unwrap();
         assert_eq!(run_mc.status, RunStatus::NeedsIntervention);
         assert_eq!(run_mc.intervention_reason.as_deref(), Some("Stuck on ch-a"));
+
+        // Mark Change B's controller as an unconsumed terminal `Succeeded` completion while sibling
+        // Change A still keeps the aggregate Run in NeedsIntervention:
+        // 1. `list_unconsumed_completed_dag_attempts` MUST still include `ctrl_b` for advancement!
+        // 2. Operator intervention MUST still skip Change B (unconsumed terminal controller) and
+        //    cleanly target sibling Change A!
+        let mut ctrl_b_done = ctrl_b;
+        ctrl_b_done.status = StageAttemptStatus::Succeeded;
+        ctrl_b_done.verdict = Some(StageVerdict::Pass);
+        ctrl_b_done.outcome_transition = Some("retry_stage".into());
+        ctrl_b_done.ended_at_ms = Some(chrono::Utc::now().timestamp_millis());
+        store.upsert_stage_attempt(&ctrl_b_done).unwrap();
+
+        let unconsumed = store.list_unconsumed_completed_dag_attempts().unwrap();
+        assert!(
+            unconsumed
+                .iter()
+                .any(|(rid, aid)| rid == "run-two-change" && aid == &ctrl_b_id),
+            "unconsumed Change-scoped controller completion must remain eligible for advancement while sibling Change A keeps Run in NeedsIntervention"
+        );
     }
-    // Second intervention MUST skip Change B (active controller) and cleanly launch recovery for sibling Change A!
+    // Second intervention MUST skip Change B (unconsumed terminal controller) and cleanly launch recovery for sibling Change A!
     let r_mc_2 = app
         .clone()
         .oneshot(
