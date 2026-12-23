@@ -519,14 +519,30 @@ impl FactoryEngine {
             ended_at_ms: None,
         };
 
+        let expected_repo_branches: Vec<(String, String)> = target_repos
+            .iter()
+            .map(|r| (r.id.clone(), r.default_branch.clone()))
+            .collect();
         if let Err(err) = with_store(store, |s| {
-            Ok(s.create_requirement_run_intent(&requirement, &run, &attempt)?)
+            Ok(s.create_requirement_run_intent_checked(
+                &requirement,
+                &run,
+                &attempt,
+                &expected_repo_branches,
+            )?)
         }) {
-            // P1 #6: Roll back ONLY newly-created worktrees using their exact resolved git dirs!
+            // P1 #6 / Phase D P1 #4: Roll back ONLY newly-created worktrees & branches and surface
+            // any compensation failure fail-closed alongside the persistence error!
             if !newly_created_worktrees.is_empty() {
-                let _ = wt_mgr
+                let rollback_errs = wt_mgr
                     .rollback_newly_created(self.transport.as_ref(), &newly_created_worktrees)
                     .await;
+                if !rollback_errs.is_empty() {
+                    return Err(EngineError::InvalidState(format!(
+                        "{err}; additionally rollback failed: {}",
+                        rollback_errs.join("; ")
+                    )));
+                }
             }
             return Err(err);
         }
@@ -1941,7 +1957,27 @@ impl FactoryEngine {
                     ),
                 })?
         } else {
-            FEATURE_SDLC_V2_YAML.to_string()
+            // Honor Project's configured default Workflow v2 playbook when neither explicit nor
+            // requirement-preferred workflow is specified. Never silently fall back to another
+            // playbook if a non-legacy project workflow_id is missing from the catalog!
+            let project_wf = with_store(store, |s| {
+                Ok(s.list_projects()?
+                    .into_iter()
+                    .find(|p| p.id == existing_req.project_id)
+                    .map(|p| p.workflow_id))
+            })?;
+            match project_wf.as_deref().map(str::trim) {
+                None | Some("") | Some("default-sdlc-v1") => FEATURE_SDLC_V2_YAML.to_string(),
+                Some(wf_id) => load_builtin_workflow_yaml(wf_id)
+                    .map(ToOwned::to_owned)
+                    .ok_or_else(|| EngineError::InvalidWorkflow {
+                        workflow_id: wf_id.to_string(),
+                        reason: format!(
+                            "configured default workflow `{wf_id}` on project `{}` is not available",
+                            existing_req.project_id
+                        ),
+                    })?,
+            }
         };
 
         let effective_workflow_yaml =
@@ -2160,7 +2196,11 @@ impl FactoryEngine {
                     &req_slug,
                     &target_repos,
                 )?;
-                (planned, false, Vec::new())
+                (
+                    planned,
+                    false,
+                    crate::worktrees::NewlyCreatedWorkspaceResources::default(),
+                )
             } else {
                 let (node_rec, proj_roots, repo_overrides) =
                     self.resolve_executing_node_and_mappings(store, now_ms)?;
@@ -2327,9 +2367,13 @@ impl FactoryEngine {
             (plan, change)
         });
 
+        let expected_repo_branches: Vec<(String, String)> = target_repos
+            .iter()
+            .map(|r| (r.id.clone(), r.default_branch.clone()))
+            .collect();
         let persist_result = with_store(store, |s| {
             if is_existing_queued {
-                let fresh = s.persist_queued_requirement_start_v2_atomic(
+                let fresh = s.persist_queued_requirement_start_v2_atomic_checked(
                     &requirement.id,
                     &expected_queued_repos,
                     expected_queued_pref_wf.as_deref(),
@@ -2341,10 +2385,11 @@ impl FactoryEngine {
                     maybe_gate.as_ref(),
                     maybe_wait.as_ref(),
                     now_ms,
+                    &expected_repo_branches,
                 )?;
                 Ok(fresh)
             } else {
-                s.persist_requirement_start_v2_atomic(
+                s.persist_requirement_start_v2_atomic_checked(
                     &requirement,
                     &run,
                     singleton_plan_and_change.as_ref().map(|(p, c)| (p, c)),
@@ -2352,6 +2397,7 @@ impl FactoryEngine {
                     maybe_gate.as_ref(),
                     maybe_wait.as_ref(),
                     now_ms,
+                    &expected_repo_branches,
                 )?;
                 Ok(requirement.clone())
             }
@@ -2359,12 +2405,18 @@ impl FactoryEngine {
         let requirement = match persist_result {
             Ok(req) => req,
             Err(err) => {
-                // P1 #2: Compensate ONLY worktrees newly created by THIS call — NEVER delete
-                // pre-existing reused worktrees!
+                // P1 #2 / Phase D P1 #4: Compensate ONLY worktrees & branches newly created by THIS
+                // call, and surface any compensation failure fail-closed alongside the error!
                 if !newly_created_worktrees.is_empty() {
-                    let _ = wt_mgr
+                    let rollback_errs = wt_mgr
                         .rollback_newly_created(self.transport.as_ref(), &newly_created_worktrees)
                         .await;
+                    if !rollback_errs.is_empty() {
+                        return Err(EngineError::InvalidState(format!(
+                            "{err}; additionally rollback failed: {}",
+                            rollback_errs.join("; ")
+                        )));
+                    }
                 }
                 return Err(err);
             }

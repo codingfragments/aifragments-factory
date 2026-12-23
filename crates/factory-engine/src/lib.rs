@@ -60,8 +60,8 @@ pub use workflow_v2::{
     referenced_persona_ids, validate_workflow_v2, workflow_needs_implicit_singleton_change,
 };
 pub use worktrees::{
-    ChangedPathEntry, ChangedPathKind, RepoDiffSnapshot, WorkspaceDiffReport, WorkspaceManifest,
-    WorktreeManager,
+    ChangedPathEntry, ChangedPathKind, NewlyCreatedWorkspaceResources, RepoDiffSnapshot,
+    WorkspaceDiffReport, WorkspaceManifest, WorktreeManager,
 };
 
 #[cfg(test)]

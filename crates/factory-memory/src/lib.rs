@@ -15,7 +15,8 @@ pub use error::{MemoryError, MemoryResult};
 pub use promotion::apply_memory_promotion;
 pub use repo::{
     MAX_MEMORY_FILE_BYTES, MemoryRepository, RepoOwnerHint, canonical_memory_doc_id,
-    scan_in_repo_memory_paths, scan_in_repo_memory_paths_at_default_branch, sha256_hex,
+    scan_in_repo_memory_paths, scan_in_repo_memory_paths_at_default_branch,
+    scan_in_repo_memory_paths_at_default_branch_strict, sha256_hex,
 };
 pub use slice::{
     CompiledMemorySlice, CompiledMemorySliceV2, DEFAULT_MAX_MEMORY_SKILL_BYTES,

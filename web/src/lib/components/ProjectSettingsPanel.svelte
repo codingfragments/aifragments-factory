@@ -1,0 +1,607 @@
+<script lang="ts">
+	import type { Project, Repository } from '$lib/generated';
+	import { isWorkflowExecutableHarness } from '$lib/harnesses';
+	import {
+		applyLocalFieldEdit,
+		buildDirtyProjectPatch,
+		buildDirtyRepoPatch,
+		draftFromProject,
+		filterActiveConflicts,
+		getDirtyProjectFields,
+		reconcileProjectSnapshotUpdate,
+		type ProjectDraftField,
+		type ProjectSettingsDraft
+	} from '$lib/project-settings';
+	import { missionStore } from '$lib/store.svelte';
+
+	interface Props {
+		initialProjectId?: string | null;
+		onSelectProject?: (projectId: string) => void;
+	}
+	let { initialProjectId = null, onSelectProject }: Props = $props();
+
+	const projects = $derived(missionStore.snapshot.projects ?? []);
+	const repositories = $derived(missionStore.snapshot.repositories ?? []);
+	const harnessProfiles = $derived(missionStore.snapshot.harness_profiles ?? []);
+	const globalDefaultHarness = $derived(missionStore.snapshot.default_harness_id || 'pi-plain');
+	const workflows = $derived(missionStore.workflows ?? []);
+
+	const EMPTY_DRAFT: ProjectSettingsDraft = {
+		name: '',
+		workflow_id: 'feature-sdlc-v2',
+		memory_root: '',
+		default_harness_id: '',
+		trust_project_pi: false,
+		trust_project_workflows: false,
+		strict_arch_blocking: false
+	};
+
+	let selectedProjectId = $state<string>('');
+	let baseline = $state<ProjectSettingsDraft>({ ...EMPTY_DRAFT });
+	let draft = $state<ProjectSettingsDraft>({ ...EMPTY_DRAFT });
+	let locallyTouched = $state<Set<ProjectDraftField>>(new Set());
+	let draftRevision = $state(0);
+	let conflictedFields = $state<ProjectDraftField[]>([]);
+	let savingProject = $state(false);
+	let projectError = $state<string | null>(null);
+
+	// Track which project ID + remote snapshot signature was last reconciled into `baseline`/`draft`.
+	let loadedProjectId = $state<string>('');
+	let lastRemoteSig = $state<string>('');
+
+	const selectedProject = $derived<Project | undefined>(
+		projects.find((p) => p.id === selectedProjectId) ?? projects[0]
+	);
+	const projectRepos = $derived(
+		selectedProject ? repositories.filter((r) => r.project_id === selectedProject.id) : []
+	);
+
+	function projectSignature(p: Project): string {
+		return JSON.stringify([
+			p.id,
+			p.name,
+			p.workflow_id,
+			p.memory_root,
+			p.default_harness_id ?? null,
+			p.trust_project_pi,
+			p.trust_project_workflows,
+			p.strict_arch_blocking
+		]);
+	}
+
+	function loadDraftFromProject(p: Project) {
+		const next = draftFromProject(p);
+		baseline = { ...next };
+		draft = { ...next };
+		locallyTouched = new Set();
+		draftRevision += 1;
+		conflictedFields = [];
+		projectError = null;
+		loadedProjectId = p.id;
+		lastRemoteSig = projectSignature(p);
+	}
+
+	function markLocalEdit(field: ProjectDraftField) {
+		const next = applyLocalFieldEdit(
+			field,
+			baseline,
+			draft,
+			locallyTouched,
+			conflictedFields,
+			savingProject
+		);
+		locallyTouched = next.locallyTouched;
+		conflictedFields = next.conflictedFields;
+		draftRevision += 1;
+	}
+
+	function selectProject(projectId: string) {
+		selectedProjectId = projectId;
+		onSelectProject?.(projectId);
+	}
+
+	// Honor deep-link `?project=<id>` when arriving from the Board swimlane "Settings →" link.
+	let lastHandledInitialId = $state<string | null>(null);
+	$effect(() => {
+		const target = initialProjectId?.trim() || null;
+		if (target && target !== lastHandledInitialId && projects.some((p) => p.id === target)) {
+			lastHandledInitialId = target;
+			selectedProjectId = target;
+		}
+	});
+
+	$effect(() => {
+		if (projects.length > 0 && !projects.some((p) => p.id === selectedProjectId)) {
+			const preferred =
+				initialProjectId && projects.some((p) => p.id === initialProjectId)
+					? initialProjectId
+					: projects[0].id;
+			selectedProjectId = preferred;
+		}
+	});
+
+	const dirtyFields = $derived(getDirtyProjectFields(baseline, draft));
+	const hasProjectChanges = $derived(Boolean(selectedProject && dirtyFields.length > 0));
+	const activeConflictedFields = $derived(
+		filterActiveConflicts(conflictedFields, baseline, draft)
+	);
+
+	// Reconcile background SSE refreshes per-field against `baseline` + `locallyTouched`:
+	// clean untouched fields adopt remote updates; dirty/touched fields preserve local edits (including
+	// toggle-backs made during in-flight saves!) and clear conflicts automatically once aligned.
+	$effect(() => {
+		const p = selectedProject;
+		if (!p) return;
+		const sig = projectSignature(p);
+		if (p.id !== loadedProjectId) {
+			loadDraftFromProject(p);
+			return;
+		}
+		if (sig !== lastRemoteSig) {
+			const reconciled = reconcileProjectSnapshotUpdate(
+				baseline,
+				draft,
+				draftFromProject(p),
+				locallyTouched,
+				savingProject
+			);
+			baseline = reconciled.baseline;
+			draft = reconciled.draft;
+			locallyTouched = reconciled.locallyTouched;
+			const merged = new Set([...conflictedFields, ...reconciled.conflictedFields]);
+			conflictedFields = filterActiveConflicts(
+				Array.from(merged),
+				reconciled.baseline,
+				reconciled.draft
+			);
+			lastRemoteSig = sig;
+		}
+	});
+
+	async function saveProjectSettings(ev: SubmitEvent) {
+		ev.preventDefault();
+		if (!selectedProject || savingProject) return;
+		projectError = null;
+		const patch = buildDirtyProjectPatch(baseline, draft);
+		if (Object.keys(patch).length === 0) return;
+		if (patch.name !== undefined && !patch.name) {
+			projectError = 'Project display name cannot be empty.';
+			return;
+		}
+		if (patch.memory_root !== undefined && !patch.memory_root) {
+			projectError = 'Memory root path cannot be empty.';
+			return;
+		}
+		// Capture submitted project ID + draft revision so switching projects or making newer edits
+		// while the request is in flight can never be clobbered when this save resolves!
+		const submittedProjectId = selectedProject.id;
+		const submittedRevision = draftRevision;
+		savingProject = true;
+		try {
+			const res = await missionStore.updateProjectSettings(submittedProjectId, patch);
+			const stillMatchesForm =
+				selectedProject?.id === submittedProjectId && draftRevision === submittedRevision;
+			if (!res.ok) {
+				if (selectedProject?.id === submittedProjectId) {
+					projectError = res.error ?? 'Failed to save project settings.';
+				}
+				return;
+			}
+			if (stillMatchesForm) {
+				const authoritative =
+					res.project ??
+					missionStore.snapshot.projects.find((p) => p.id === submittedProjectId);
+				if (authoritative) {
+					loadDraftFromProject(authoritative);
+				}
+			}
+		} finally {
+			savingProject = false;
+		}
+	}
+
+	// ---- Repository Settings Modal ----
+	let repoDialogEl: HTMLDialogElement | undefined = $state();
+	let editingRepo = $state<Repository | null>(null);
+	let editingRepoProjectId = $state<string>('');
+	let repoDialogSessionId = $state(0);
+	let repoBranchDraft = $state('');
+	let repoRoleDraft = $state('');
+	let repoMemoryPathsText = $state('');
+	let savingRepo = $state(false);
+	let repoError = $state<string | null>(null);
+
+	function parseMemoryPaths(raw: string): string[] {
+		return raw
+			.split('\n')
+			.map((l) => l.trim())
+			.filter(Boolean);
+	}
+
+	const repoPatch = $derived(
+		editingRepo
+			? buildDirtyRepoPatch(editingRepo, {
+					default_branch: repoBranchDraft,
+					arch_role: repoRoleDraft,
+					in_repo_memory_paths: parseMemoryPaths(repoMemoryPathsText)
+				})
+			: {}
+	);
+	const hasRepoChanges = $derived(Object.keys(repoPatch).length > 0);
+
+	function openEditRepo(repo: Repository) {
+		repoDialogSessionId += 1;
+		editingRepo = repo;
+		editingRepoProjectId = repo.project_id;
+		repoBranchDraft = repo.default_branch;
+		repoRoleDraft = repo.arch_role;
+		repoMemoryPathsText = (repo.in_repo_memory_paths ?? []).join('\n');
+		repoError = null;
+		savingRepo = false;
+		repoDialogEl?.showModal();
+	}
+
+	function closeRepoDialog() {
+		repoDialogSessionId += 1;
+		repoDialogEl?.close();
+	}
+
+	async function saveRepoSettings(ev: SubmitEvent) {
+		ev.preventDefault();
+		if (!editingRepo || !editingRepoProjectId || !hasRepoChanges || savingRepo) return;
+		repoError = null;
+		const submittedSession = repoDialogSessionId;
+		const submittedProjectId = editingRepoProjectId;
+		const submittedRepoId = editingRepo.id;
+		const payload = { ...repoPatch };
+		savingRepo = true;
+		try {
+			const res = await missionStore.updateRepositorySettings(
+				submittedProjectId,
+				submittedRepoId,
+				payload
+			);
+			if (repoDialogSessionId !== submittedSession) {
+				return;
+			}
+			if (!res.ok) {
+				repoError = res.error ?? 'Failed to save repository settings.';
+				return;
+			}
+			closeRepoDialog();
+		} finally {
+			if (repoDialogSessionId === submittedSession) {
+				savingRepo = false;
+			}
+		}
+	}
+</script>
+
+<div class="space-y-4">
+	{#if projects.length === 0}
+		<div class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-6 text-xs text-ctp-subtext0">
+			No projects registered yet. Register a project via <code class="font-mono">factory project add</code> or from the Board to manage its settings here.
+		</div>
+	{:else}
+		<div class="grid gap-4 lg:grid-cols-[280px_1fr] items-start">
+			<!-- Left: Registered Projects List -->
+			<aside class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-3 space-y-2.5">
+				<h2 class="text-xs font-semibold uppercase tracking-wider text-ctp-subtext1">
+					Registered Projects ({projects.length})
+				</h2>
+				<div class="space-y-1.5">
+					{#each projects as p (p.id)}
+						{@const active = selectedProject?.id === p.id}
+						{@const rCount = repositories.filter((r) => r.project_id === p.id).length}
+						<button
+							type="button"
+							onclick={() => selectProject(p.id)}
+							class="w-full text-left rounded-lg border p-2.5 space-y-1 transition cursor-pointer {active
+								? 'border-ctp-lavender bg-ctp-lavender/12'
+								: 'border-ctp-surface0 bg-ctp-base hover:border-ctp-surface1'}"
+						>
+							<div class="flex items-center justify-between gap-1.5">
+								<span class="text-xs font-semibold text-ctp-text truncate">{p.name}</span>
+								<span class="shrink-0 font-mono text-[9px] text-ctp-lavender">
+									{p.default_harness_id ?? `inherit (${globalDefaultHarness})`}
+								</span>
+							</div>
+							<div class="font-mono text-[10px] text-ctp-subtext0">{p.slug} · {rCount} repo(s)</div>
+							<div class="flex flex-wrap gap-1 text-[9px] font-mono text-ctp-overlay1">
+								<span>{p.workflow_id}</span>
+								{#if p.trust_project_pi}
+									<span class="text-ctp-yellow">· --approve</span>
+								{/if}
+								{#if p.strict_arch_blocking}
+									<span class="text-ctp-teal">· strict-arch</span>
+								{/if}
+							</div>
+						</button>
+					{/each}
+				</div>
+			</aside>
+
+			<!-- Right: Selected Project Settings -->
+			{#if selectedProject}
+				<section class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-4 space-y-5">
+					<form onsubmit={(ev) => void saveProjectSettings(ev)} class="space-y-4">
+						<div class="flex flex-wrap items-start justify-between gap-2 border-b border-ctp-surface0 pb-3">
+							<div>
+								<h3 class="text-base font-semibold text-ctp-text">{selectedProject.name}</h3>
+								<div class="font-mono text-[11px] text-ctp-overlay1">
+									id={selectedProject.id} · slug={selectedProject.slug}
+								</div>
+							</div>
+							<div class="flex items-center gap-2">
+								{#if hasProjectChanges}
+									<button
+										type="button"
+										onclick={() => loadDraftFromProject(selectedProject)}
+										class="rounded border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2.5 py-1 text-xs text-ctp-subtext1 cursor-pointer"
+									>
+										Reset
+									</button>
+								{/if}
+								<button
+									type="submit"
+									disabled={!missionStore.canMutate || savingProject || !hasProjectChanges}
+									class="rounded bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3.5 py-1.5 text-xs font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+								>
+									{savingProject ? 'Saving…' : 'Save Project Settings'}
+								</button>
+							</div>
+						</div>
+
+						{#if projectError}
+							<div class="rounded-lg border border-ctp-red/45 bg-ctp-red/12 p-2.5 text-xs text-ctp-red">
+								{projectError}
+							</div>
+						{/if}
+
+						{#if activeConflictedFields.length > 0}
+							<div class="rounded-lg border border-ctp-yellow/50 bg-ctp-yellow/12 p-2.5 text-xs text-ctp-status-yellow">
+								Another session updated <code class="font-mono">{activeConflictedFields.join(', ')}</code> while you were editing. Your unsaved edits were preserved — click <strong>Save Project Settings</strong> to apply them or <strong>Reset</strong> to adopt the latest remote state.
+							</div>
+						{/if}
+
+						<fieldset disabled={savingProject} class="space-y-4 disabled:opacity-70">
+						<div class="grid gap-3 sm:grid-cols-3 text-xs">
+							<label class="space-y-1 block">
+								<span class="text-[11px] font-medium text-ctp-subtext1">Display Name</span>
+								<input
+									type="text"
+									required
+									bind:value={draft.name}
+									oninput={() => markLocalEdit('name')}
+									class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 text-xs text-ctp-text"
+								/>
+							</label>
+
+							<label class="space-y-1 block">
+								<span class="text-[11px] font-medium text-ctp-subtext1">Default Workflow</span>
+								<select
+									bind:value={draft.workflow_id}
+									onchange={() => markLocalEdit('workflow_id')}
+									class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-xs text-ctp-text"
+								>
+									{#each workflows as wf (wf.id)}
+										<option value={wf.id}>{wf.id}</option>
+									{/each}
+									{#if draft.workflow_id !== 'default-sdlc-v1' && !workflows.some((w) => w.id === draft.workflow_id)}
+										<option value={draft.workflow_id}>{draft.workflow_id}</option>
+									{/if}
+									<option value="default-sdlc-v1">default-sdlc-v1 (legacy)</option>
+								</select>
+							</label>
+
+							<label class="space-y-1 block">
+								<span class="text-[11px] font-medium text-ctp-subtext1">Default Harness</span>
+								<select
+									bind:value={draft.default_harness_id}
+									onchange={() => markLocalEdit('default_harness_id')}
+									class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-xs text-ctp-text"
+								>
+									<option value="">Inherit Factory Default ({globalDefaultHarness})</option>
+									{#each harnessProfiles as hp (hp.id)}
+										<option value={hp.id} disabled={!isWorkflowExecutableHarness(hp)}>
+											{hp.name} ({hp.id}){isWorkflowExecutableHarness(hp) ? '' : ' — Rex test only'}
+										</option>
+									{/each}
+								</select>
+							</label>
+						</div>
+
+						<!-- Security & Governance Policy Toggles -->
+						<div class="rounded-lg border border-ctp-surface0 bg-ctp-base p-3.5 space-y-2.5 text-xs">
+							<div class="text-[11px] font-semibold uppercase tracking-wider text-ctp-overlay1">
+								Security &amp; Governance Policies
+							</div>
+
+							<label class="flex items-start gap-2.5 cursor-pointer">
+								<input
+									type="checkbox"
+									bind:checked={draft.trust_project_pi}
+									onchange={() => markLocalEdit('trust_project_pi')}
+									class="mt-0.5 accent-ctp-lavender"
+								/>
+								<div>
+									<div class="font-medium text-ctp-text">
+										Trust project <code class="font-mono">.pi</code> configuration (<code class="font-mono">--approve</code>)
+									</div>
+									<p class="text-[11px] text-ctp-subtext0">
+										Off by default (<code class="font-mono">--no-approve</code>). Enable only for trusted repositories whose in-repo Pi settings/extensions you review. Also gates <code class="font-mono">--approve</code> in Harness Test.
+									</p>
+								</div>
+							</label>
+
+							<label class="flex items-start gap-2.5 cursor-pointer">
+								<input
+									type="checkbox"
+									bind:checked={draft.trust_project_workflows}
+									onchange={() => markLocalEdit('trust_project_workflows')}
+									class="mt-0.5 accent-ctp-lavender"
+								/>
+								<div>
+									<div class="font-medium text-ctp-text">Trust in-repo workflow definitions</div>
+									<p class="text-[11px] text-ctp-subtext0">
+										Stored project governance policy recording opt-in trust for repository-checked-in playbooks (currently Factory executes configured and built-in workflow playbooks only).
+									</p>
+								</div>
+							</label>
+
+							<label class="flex items-start gap-2.5 cursor-pointer">
+								<input
+									type="checkbox"
+									bind:checked={draft.strict_arch_blocking}
+									onchange={() => markLocalEdit('strict_arch_blocking')}
+									class="mt-0.5 accent-ctp-lavender"
+								/>
+								<div>
+									<div class="font-medium text-ctp-text">Strict cross-architecture blocking</div>
+									<p class="text-[11px] text-ctp-subtext0">
+										Treat cross-repo architecture boundary warnings from <code class="font-mono">topology.yaml</code> as blocking verification failures.
+									</p>
+								</div>
+							</label>
+
+							<label class="space-y-1 block pt-1.5 border-t border-ctp-surface0">
+								<span class="text-[11px] font-medium text-ctp-subtext1">Memory Root Path</span>
+								<input
+									type="text"
+									required
+									bind:value={draft.memory_root}
+									oninput={() => markLocalEdit('memory_root')}
+									class="w-full rounded-md border border-ctp-surface1 bg-ctp-mantle px-2.5 py-1.5 font-mono text-[11px] text-ctp-text"
+								/>
+								<p class="text-[10px] text-ctp-overlay1">
+									Absolute directory storing this project's durable memory docs; strictly validated and re-indexed in FTS5 on change.
+								</p>
+							</label>
+						</div>
+						</fieldset>
+					</form>
+
+					<!-- Repositories Table -->
+					<div class="space-y-2.5 pt-1 border-t border-ctp-surface0">
+						<h4 class="text-xs font-semibold uppercase tracking-wider text-ctp-subtext1">
+							Repositories ({projectRepos.length})
+						</h4>
+						<div class="space-y-2">
+							{#each projectRepos as repo (repo.id)}
+								<div class="flex flex-wrap items-start justify-between gap-2 rounded-lg border border-ctp-surface0 bg-ctp-base p-3 text-xs">
+									<div class="space-y-1 min-w-0">
+										<div class="flex flex-wrap items-center gap-2">
+											<span class="font-semibold text-ctp-text">{repo.slug}</span>
+											<span class="rounded border border-ctp-surface1 bg-ctp-mantle px-1.5 py-0.2 font-mono text-[10px] text-ctp-lavender">
+												branch: {repo.default_branch}
+											</span>
+											<span class="rounded border border-ctp-surface1 bg-ctp-mantle px-1.5 py-0.2 font-mono text-[10px] text-ctp-subtext0">
+												role: {repo.arch_role}
+											</span>
+										</div>
+										<div class="font-mono text-[10px] text-ctp-overlay1 truncate">
+											{repo.local_path}
+										</div>
+										{#if (repo.in_repo_memory_paths ?? []).length > 0}
+											<div class="font-mono text-[10px] text-ctp-subtext1">
+												in-repo memory: {repo.in_repo_memory_paths.join(', ')}
+											</div>
+										{/if}
+									</div>
+									<button
+										type="button"
+										disabled={!missionStore.canMutate}
+										onclick={() => openEditRepo(repo)}
+										class="rounded border border-ctp-surface1 bg-ctp-mantle hover:bg-ctp-surface0 px-2.5 py-1 text-[11px] text-ctp-text cursor-pointer disabled:opacity-45"
+									>
+										Edit Repo…
+									</button>
+								</div>
+							{:else}
+								<p class="text-xs italic text-ctp-overlay1">No repositories attached to this project.</p>
+							{/each}
+						</div>
+					</div>
+				</section>
+			{/if}
+		</div>
+	{/if}
+</div>
+
+<dialog
+	bind:this={repoDialogEl}
+	onclose={() => {
+		repoDialogSessionId += 1;
+	}}
+	class="m-auto w-full max-w-lg rounded-xl border border-ctp-surface1 bg-ctp-mantle p-5 text-xs text-ctp-text backdrop:bg-black/60"
+>
+	{#if editingRepo}
+		<form onsubmit={(ev) => void saveRepoSettings(ev)} class="space-y-3">
+			<div class="flex items-center justify-between">
+				<h3 class="text-sm font-semibold">Edit Repository — {editingRepo.slug}</h3>
+				<button
+					type="button"
+					onclick={closeRepoDialog}
+					class="text-ctp-overlay1 hover:text-ctp-text cursor-pointer"
+				>
+					✕
+				</button>
+			</div>
+			{#if repoError}
+				<div class="rounded border border-ctp-red/45 bg-ctp-red/12 p-2 text-ctp-red">
+					{repoError}
+				</div>
+			{/if}
+			<fieldset disabled={savingRepo} class="space-y-3 disabled:opacity-70">
+			<div class="grid sm:grid-cols-2 gap-3">
+				<label class="space-y-1 block">
+					<span class="text-ctp-subtext1">Default Branch</span>
+					<input
+						type="text"
+						required
+						bind:value={repoBranchDraft}
+						class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono"
+					/>
+					<p class="text-[10px] text-ctp-overlay1">
+						Locked while active Runs or pending stacked restacks reference this repo.
+					</p>
+				</label>
+				<label class="space-y-1 block">
+					<span class="text-ctp-subtext1">Architecture Role</span>
+					<input
+						type="text"
+						required
+						bind:value={repoRoleDraft}
+						class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono"
+					/>
+				</label>
+			</div>
+			<label class="space-y-1 block">
+				<span class="text-ctp-subtext1">In-Repo Memory Paths (read-only relative paths, one per line)</span>
+				<textarea
+					rows="4"
+					bind:value={repoMemoryPathsText}
+					placeholder={"AGENTS.md\ndocs/architecture.md"}
+					class="w-full rounded border border-ctp-surface1 bg-ctp-base p-2 font-mono text-[11px] resize-y"
+				></textarea>
+			</label>
+			</fieldset>
+			<div class="flex justify-end gap-2 pt-2 border-t border-ctp-surface0">
+				<button
+					type="button"
+					onclick={closeRepoDialog}
+					class="rounded border border-ctp-surface1 px-3 py-1.5 text-ctp-subtext1 cursor-pointer"
+				>
+					Cancel
+				</button>
+				<button
+					type="submit"
+					disabled={savingRepo || !hasRepoChanges}
+					class="rounded bg-ctp-action-primary px-3.5 py-1.5 font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+				>
+					{savingRepo ? 'Saving…' : 'Save Repository'}
+				</button>
+			</div>
+		</form>
+	{/if}
+</dialog>

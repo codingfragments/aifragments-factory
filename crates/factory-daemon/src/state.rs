@@ -10,7 +10,7 @@ use factory_harness::{HarnessAdapter, PiHarnessAdapter};
 use factory_memory::{
     MemoryRepository, RepoOwnerHint, RevertOutcome, execute_awareness_write_and_commit,
     execute_or_recover_awareness_revert, prepare_awareness_promotion, prepare_awareness_revert,
-    scan_in_repo_memory_paths_at_default_branch,
+    scan_in_repo_memory_paths_at_default_branch_strict,
 };
 use factory_mux::MultiplexerAdapter;
 use factory_plugins::{
@@ -465,6 +465,160 @@ impl AppState {
         self.sync_all_memory_roots_inner()
     }
 
+    /// Resolve symlinks on the deepest existing ancestor so disjointness checks catch nested
+    /// paths even before directories exist (and across macOS `/var` -> `/private/var` aliases).
+    fn normalize_path_for_overlap_check(p: &Path) -> PathBuf {
+        let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+        let mut cur = p.to_path_buf();
+        loop {
+            if let Ok(canon) = std::fs::canonicalize(&cur) {
+                let mut out = canon;
+                for part in suffix.into_iter().rev() {
+                    out.push(part);
+                }
+                return out;
+            }
+            let Some(name) = cur.file_name().map(ToOwned::to_owned) else {
+                return p.to_path_buf();
+            };
+            suffix.push(name);
+            if !cur.pop() {
+                return p.to_path_buf();
+            }
+        }
+    }
+
+    /// Verify that ALL distinct indexed memory roots (`work_root/memory`, every project's
+    /// configured `memory_root`, plus any `extra_roots` such as a project's prior unshared custom
+    /// root) are pairwise disjoint directories BEFORE opening or creating any directory on disk!
+    pub fn validate_memory_roots_disjoint(
+        &self,
+        projects: &[Project],
+        extra_roots: &[PathBuf],
+    ) -> ApiResult<()> {
+        let mut roots = std::collections::BTreeSet::new();
+        roots.insert(self.work_root.join("memory"));
+        for proj in projects {
+            let p = PathBuf::from(&proj.memory_root);
+            if p.is_absolute() {
+                roots.insert(p);
+            }
+        }
+        for extra in extra_roots {
+            if extra.is_absolute() {
+                roots.insert(extra.clone());
+            }
+        }
+
+        for root in &roots {
+            if root
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(ApiError::BadRequest(format!(
+                    "memory root `{}` must not contain `..` traversal components",
+                    root.display()
+                )));
+            }
+        }
+
+        let normalized_roots: Vec<(PathBuf, PathBuf)> = roots
+            .iter()
+            .map(|r| (r.clone(), Self::normalize_path_for_overlap_check(r)))
+            .collect();
+        for i in 0..normalized_roots.len() {
+            for j in (i + 1)..normalized_roots.len() {
+                let (raw_a, norm_a) = &normalized_roots[i];
+                let (raw_b, norm_b) = &normalized_roots[j];
+                if norm_a != norm_b && (norm_a.starts_with(norm_b) || norm_b.starts_with(norm_a)) {
+                    return Err(ApiError::BadRequest(format!(
+                        "memory root `{}` overlaps indexed memory root `{}`; configured memory roots must be disjoint directories",
+                        raw_a.display(),
+                        raw_b.display()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Scan and strictly validate the COMPLETE prospective memory state (`work_root/memory`, every
+    /// project's configured `memory_root`, AND every repository's `in_repo_memory_paths`) BEFORE
+    /// committing settings or updating FTS5.
+    pub fn scan_prospective_memory_docs(
+        &self,
+        projects: &[Project],
+        repositories: &[Repository],
+    ) -> ApiResult<Vec<MemoryDoc>> {
+        self.scan_prospective_memory_docs_with_extra_disjoint(projects, repositories, &[])
+    }
+
+    /// Same as [`Self::scan_prospective_memory_docs`], additionally checking disjointness against
+    /// `extra_disjoint_roots` (such as a sole project's previous custom root) BEFORE touching disk.
+    pub fn scan_prospective_memory_docs_with_extra_disjoint(
+        &self,
+        projects: &[Project],
+        repositories: &[Repository],
+        extra_disjoint_roots: &[PathBuf],
+    ) -> ApiResult<Vec<MemoryDoc>> {
+        self.validate_memory_roots_disjoint(projects, extra_disjoint_roots)?;
+
+        let mut roots = std::collections::BTreeSet::new();
+        roots.insert(self.work_root.join("memory"));
+        for proj in projects {
+            let p = PathBuf::from(&proj.memory_root);
+            if p.is_absolute() {
+                roots.insert(p);
+            }
+        }
+
+        let mut all_docs: BTreeMap<String, MemoryDoc> = BTreeMap::new();
+        for root in roots {
+            let owners = Self::collect_owner_hints_for_root(projects, repositories, &root);
+            for doc in Self::validate_and_scan_memory_root_strict(&root, &owners).map_err(|e| {
+                ApiError::BadRequest(format!(
+                    "memory root `{}` failed strict ownership/content validation: {e}",
+                    root.display()
+                ))
+            })? {
+                all_docs.insert(doc.id.clone(), doc);
+            }
+        }
+
+        // Index optional `in_repo_memory_paths` strictly from each repository's configured
+        // `default_branch` Git tree (never reading unmerged feature-branch edits — P1 #12).
+        // Uses strict ref resolution so a missing branch ref or non-Git directory fails preflight
+        // instead of silently erasing previously indexed repository docs!
+        for repo in repositories {
+            if repo.in_repo_memory_paths.is_empty() || repo.local_path.trim().is_empty() {
+                continue;
+            }
+            let repo_path = Path::new(&repo.local_path);
+            if !repo_path.is_dir() {
+                return Err(ApiError::BadRequest(format!(
+                    "repository `{}` local checkout `{}` does not exist or is not a directory",
+                    repo.slug, repo.local_path
+                )));
+            }
+            for doc in scan_in_repo_memory_paths_at_default_branch_strict(
+                repo_path,
+                &repo.id,
+                &repo.default_branch,
+                &repo.in_repo_memory_paths,
+            )
+            .map_err(|e| {
+                ApiError::BadRequest(format!(
+                    "invalid in_repo_memory_paths for repository `{}` on branch `{}`: {e}",
+                    repo.slug, repo.default_branch
+                ))
+            })? {
+                all_docs.insert(doc.id.clone(), doc);
+            }
+        }
+
+        Ok(all_docs.into_values().collect())
+    }
+
     fn sync_all_memory_roots_inner(&self) -> ApiResult<usize> {
         let (projects, repositories) = {
             let store = self
@@ -474,42 +628,7 @@ impl AppState {
             (store.list_projects()?, store.list_repositories()?)
         };
 
-        let mut roots = std::collections::BTreeSet::new();
-        roots.insert(self.work_root.join("memory"));
-        for proj in &projects {
-            let p = PathBuf::from(&proj.memory_root);
-            if p.is_absolute() {
-                roots.insert(p);
-            }
-        }
-
-        let mut all_docs: BTreeMap<String, MemoryDoc> = BTreeMap::new();
-        for root in roots {
-            let owners = Self::collect_owner_hints_for_root(&projects, &repositories, &root);
-            for doc in Self::scan_memory_root_scoped(&root, &owners)? {
-                all_docs.insert(doc.id.clone(), doc);
-            }
-        }
-        // Index optional `in_repo_memory_paths` strictly from each repository's configured
-        // `default_branch` Git tree (never reading unmerged feature-branch edits — P1 #12).
-        for repo in &repositories {
-            if repo.in_repo_memory_paths.is_empty() {
-                continue;
-            }
-            let repo_path = Path::new(&repo.local_path);
-            if repo_path.is_dir() {
-                for doc in scan_in_repo_memory_paths_at_default_branch(
-                    repo_path,
-                    &repo.id,
-                    &repo.default_branch,
-                    &repo.in_repo_memory_paths,
-                )? {
-                    all_docs.insert(doc.id.clone(), doc);
-                }
-            }
-        }
-
-        let docs_vec: Vec<MemoryDoc> = all_docs.into_values().collect();
+        let docs_vec = self.scan_prospective_memory_docs(&projects, &repositories)?;
         let count = docs_vec.len();
         let store = self
             .store
@@ -634,13 +753,15 @@ impl AppState {
         change_id: Option<String>,
         effective_policy: MemoryGovernancePolicy,
     ) -> ApiResult<MemoryAwarenessEvent> {
+        // Acquire shared memory_sync_lock BEFORE resolving project memory_root so a concurrent
+        // settings change cannot shift the target root between resolution and write!
+        let _sync_read = self.memory_sync_lock.read().await;
         let (mem_root, target_slug, scope_owner_id) = self.resolve_memory_target_context(
             &proposal.run_id,
             proposal.target_layer,
             &proposal.scope_id,
             &proposal.target_path,
         )?;
-        let _sync_read = self.memory_sync_lock.read().await;
         let mem_repo = MemoryRepository::open(&mem_root)?;
         let canonical_root = mem_repo.root().to_path_buf();
         let target_key = canonical_memory_target_key(
@@ -734,13 +855,15 @@ impl AppState {
             return Ok(initial_ev);
         }
 
+        // Acquire shared memory_sync_lock BEFORE resolving project memory_root so a concurrent
+        // settings change cannot shift the target root between resolution and revert!
+        let _sync_read = self.memory_sync_lock.read().await;
         let (mem_root, target_slug, scope_owner_id) = self.resolve_memory_target_context(
             &initial_ev.run_id,
             initial_ev.target_layer,
             &initial_ev.scope_id,
             &initial_ev.rel_path,
         )?;
-        let _sync_read = self.memory_sync_lock.read().await;
         let mem_repo = MemoryRepository::open(&mem_root)?;
         let canonical_root = mem_repo.root().to_path_buf();
         let target_key = canonical_memory_target_key(
@@ -909,6 +1032,9 @@ impl AppState {
                         self.mark_awareness_failed_strict(&ev.id)?;
                         continue;
                     };
+                    // Acquire shared memory_sync_lock BEFORE resolving project memory_root so a
+                    // concurrent settings update cannot race recovery target resolution!
+                    let _sync_read = self.memory_sync_lock.read().await;
                     let (mem_root, target_slug, scope_owner_id) = match self
                         .resolve_memory_target_context(
                             &ev.run_id,
@@ -932,7 +1058,6 @@ impl AppState {
                             continue;
                         }
                     };
-                    let _sync_read = self.memory_sync_lock.read().await;
                     let mem_repo = match MemoryRepository::open(&mem_root) {
                         Ok(r) => r,
                         Err(err) => {

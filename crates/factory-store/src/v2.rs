@@ -1101,7 +1101,42 @@ impl FactoryStore {
         maybe_wait: Option<&ExternalWait>,
         now_ms: i64,
     ) -> StoreResult<Requirement> {
+        self.persist_queued_requirement_start_v2_atomic_checked(
+            requirement_id,
+            expected_target_repo_ids,
+            expected_preferred_workflow_id,
+            target_repo_ids,
+            workflow_family,
+            run,
+            singleton_plan_and_change,
+            attempt,
+            maybe_gate,
+            maybe_wait,
+            now_ms,
+            &[],
+        )
+    }
+
+    /// Same as [`Self::persist_queued_requirement_start_v2_atomic`], plus transactional revalidation
+    /// of each repository's observed `default_branch` before persisting the Run (Phase D P1 #6).
+    #[allow(clippy::too_many_arguments)]
+    pub fn persist_queued_requirement_start_v2_atomic_checked(
+        &self,
+        requirement_id: &str,
+        expected_target_repo_ids: &[String],
+        expected_preferred_workflow_id: Option<&str>,
+        target_repo_ids: &[String],
+        workflow_family: &str,
+        run: &Run,
+        singleton_plan_and_change: Option<(&Plan, &Change)>,
+        attempt: &StageAttempt,
+        maybe_gate: Option<&GateRecord>,
+        maybe_wait: Option<&ExternalWait>,
+        now_ms: i64,
+        expected_repo_branches: &[(String, String)],
+    ) -> StoreResult<Requirement> {
         self.with_write_tx(|tx| {
+            Self::verify_repo_default_branches_tx(tx, expected_repo_branches)?;
             let current: Option<(String, String, Option<String>)> = tx
                 .query_row(
                     "SELECT status, target_repos_json, preferred_workflow_id FROM requirements WHERE id = ?1",
@@ -1224,7 +1259,34 @@ impl FactoryStore {
         maybe_wait: Option<&ExternalWait>,
         now_ms: i64,
     ) -> StoreResult<()> {
-        self.with_write_tx(|_tx| {
+        self.persist_requirement_start_v2_atomic_checked(
+            requirement,
+            run,
+            singleton_plan_and_change,
+            attempt,
+            maybe_gate,
+            maybe_wait,
+            now_ms,
+            &[],
+        )
+    }
+
+    /// Same as [`Self::persist_requirement_start_v2_atomic`], plus transactional revalidation
+    /// of each repository's observed `default_branch` before persisting the Run (Phase D P1 #6).
+    #[allow(clippy::too_many_arguments)]
+    pub fn persist_requirement_start_v2_atomic_checked(
+        &self,
+        requirement: &Requirement,
+        run: &Run,
+        singleton_plan_and_change: Option<(&Plan, &Change)>,
+        attempt: &StageAttempt,
+        maybe_gate: Option<&GateRecord>,
+        maybe_wait: Option<&ExternalWait>,
+        now_ms: i64,
+        expected_repo_branches: &[(String, String)],
+    ) -> StoreResult<()> {
+        self.with_write_tx(|tx| {
+            Self::verify_repo_default_branches_tx(tx, expected_repo_branches)?;
             self.verify_run_workflow_harnesses_exist(run, attempt)?;
             self.upsert_requirement(requirement)?;
             self.upsert_run(run)?;

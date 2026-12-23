@@ -1,9 +1,11 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
+	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import ActiveHarnessTestsStrip from '$lib/components/ActiveHarnessTestsStrip.svelte';
 	import HarnessModelsPanel from '$lib/components/HarnessModelsPanel.svelte';
 	import HarnessTestModal from '$lib/components/HarnessTestModal.svelte';
+	import ProjectSettingsPanel from '$lib/components/ProjectSettingsPanel.svelte';
 	import WorkflowStepsDag from '$lib/components/WorkflowStepsDag.svelte';
 	import { resolveModelsForPersonaOnHarness } from '$lib/harnesses';
 	import type {
@@ -45,7 +47,15 @@
 	} from '$lib/hub';
 	import { missionStore } from '$lib/store.svelte';
 
-	type HubTab = 'personas' | 'harnesses' | 'workflows' | 'skills' | 'memory' | 'nodes' | 'telemetry';
+	type HubTab =
+		| 'projects'
+		| 'personas'
+		| 'harnesses'
+		| 'workflows'
+		| 'skills'
+		| 'memory'
+		| 'nodes'
+		| 'telemetry';
 
 	let nodeTestModalOpen = $state(false);
 	let nodeTestModalNodeId = $state<string | null>(null);
@@ -112,6 +122,7 @@
 		}
 	}
 	const VALID_TABS: readonly HubTab[] = [
+		'projects',
 		'personas',
 		'harnesses',
 		'workflows',
@@ -591,9 +602,10 @@
 		{/if}
 	</div>
 
-	<!-- 6-Pillar Navigation Tabs -->
+	<!-- Navigation Tabs -->
 	<div class="flex flex-wrap gap-1.5 border-b border-ctp-surface0 pb-3 text-xs" role="tablist">
 		{#each [
+			{ id: 'projects', label: `Projects (${missionStore.snapshot.projects.length})`, badge: 0 },
 			{ id: 'personas', label: `Personas (${missionStore.snapshot.personas.length})`, badge: 0 },
 			{
 				id: 'harnesses',
@@ -641,8 +653,24 @@
 		{/each}
 	</div>
 
+	<!-- PILLAR 0: PROJECTS & REPOSITORY SETTINGS -->
+	{#if activeTab === 'projects'}
+		<ProjectSettingsPanel
+			initialProjectId={page.url.searchParams.get('project')}
+			onSelectProject={(projectId) => {
+				const url = new URL(page.url);
+				url.searchParams.set('tab', 'projects');
+				url.searchParams.set('project', projectId);
+				void goto(url.pathname + url.search, {
+					replaceState: true,
+					noScroll: true,
+					keepFocus: true
+				});
+			}}
+		/>
+
 	<!-- PILLAR 1: PERSONAS (FULL CRUD) -->
-	{#if activeTab === 'personas'}
+	{:else if activeTab === 'personas'}
 		<div class="grid md:grid-cols-2 gap-4">
 			{#each missionStore.snapshot.personas as p (p.id)}
 				{@const builtin = isBuiltinPersonaId(p.id)}

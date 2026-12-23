@@ -442,9 +442,9 @@ pub struct RunStartArgs {
     #[arg(long, value_enum)]
     pub kind: Option<CliRequirementWorkKind>,
 
-    /// Workflow v2 playbook ID (`feature-sdlc-v2`, `bugfix-fast-v2`, `refactor-stacked-v2`, `research-spike-v2`, `doc-sync-v2`, `gsd-waves-v2`, `superpowers-tdd-v2`, `openspec-brownfield-v2`, `ralph-oracle-v2`, `bmad-agile-v2`), `default-sdlc-v1`, or path to a custom `.yaml` file.
-    #[arg(long, default_value = "feature-sdlc-v2")]
-    pub workflow: String,
+    /// Optional Workflow playbook ID (`feature-sdlc-v2`, `bugfix-fast-v2`, `refactor-stacked-v2`, `research-spike-v2`, `doc-sync-v2`, `gsd-waves-v2`, `superpowers-tdd-v2`, `openspec-brownfield-v2`, `ralph-oracle-v2`, `bmad-agile-v2`), `default-sdlc-v1`, or path to a custom `.yaml` file. Omit to inherit the Project's configured default workflow.
+    #[arg(long)]
+    pub workflow: Option<String>,
 
     /// Optional per-Run target harness override (defaults to Project default -> Factory Global Default).
     #[arg(long)]
@@ -2347,10 +2347,16 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                     };
                     let resolved_cfg_dir =
                         lifecycle::resolve_data_root(global_config_dir.as_deref());
-                    let workflow_yaml = resolve_workflow_yaml_arg_in_config_dir(
-                        &args.workflow,
-                        Some(&resolved_cfg_dir),
-                    )?;
+                    let (workflow_id, workflow_yaml) = match args.workflow.as_deref() {
+                        None => (None, None),
+                        Some(raw) if raw.trim() == "default-sdlc-v1" => {
+                            (Some("default-sdlc-v1".to_string()), None)
+                        }
+                        Some(raw) => (
+                            None,
+                            resolve_workflow_yaml_arg_in_config_dir(raw, Some(&resolved_cfg_dir))?,
+                        ),
+                    };
                     let resp = client
                         .start_requirement(&StartRequirementRequest {
                             project_id: proj.id.clone(),
@@ -2359,6 +2365,7 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                             target_repo_ids,
                             work_kind: args.kind.map(Into::into),
                             workflow_yaml,
+                            workflow_id,
                             harness_id: args.harness,
                             node_id: None,
                             node_group_id: None,
@@ -4013,7 +4020,7 @@ mod tests {
                 command: RunCommand::Start(args),
             } => {
                 assert_eq!(args.project, "my-project");
-                assert_eq!(args.workflow, "gsd-waves-v2");
+                assert_eq!(args.workflow.as_deref(), Some("gsd-waves-v2"));
                 assert_eq!(args.title, "Implement webhook delivery pipeline");
                 assert!(args.desc.as_deref().unwrap().contains("signed webhooks"));
             }

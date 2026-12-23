@@ -636,6 +636,12 @@ mod tests {
         DeleteHarnessFallbackRuleResponse::export_all_to(&out_dir)
             .expect("export DeleteHarnessFallbackRuleResponse");
         MemoryInjectedSkill::export_all_to(&out_dir).expect("export MemoryInjectedSkill");
+        UpdateProjectRequest::export_all_to(&out_dir).expect("export UpdateProjectRequest");
+        UpdateProjectResponse::export_all_to(&out_dir).expect("export UpdateProjectResponse");
+        UpdateRepositorySettingsRequest::export_all_to(&out_dir)
+            .expect("export UpdateRepositorySettingsRequest");
+        UpdateRepositorySettingsResponse::export_all_to(&out_dir)
+            .expect("export UpdateRepositorySettingsResponse");
 
         let mut stems = vec![
             "ArchCheckReport",
@@ -823,6 +829,10 @@ mod tests {
             "HarnessFallbackRuleActionResponse",
             "DeleteHarnessFallbackRuleResponse",
             "MemoryInjectedSkill",
+            "UpdateProjectRequest",
+            "UpdateProjectResponse",
+            "UpdateRepositorySettingsRequest",
+            "UpdateRepositorySettingsResponse",
             "WorkflowCatalogResponse",
             "PatchRequirementRequest",
             "PersonaActionResponse",

@@ -84,6 +84,11 @@ pub fn api_router(state: Arc<AppState>) -> Router {
             put(put_update_harness_rule).delete(delete_harness_rule),
         )
         .route("/api/projects/{id}/harness", put(put_project_harness))
+        .route("/api/projects/{id}", put(put_update_project))
+        .route(
+            "/api/projects/{project_id}/repositories/{repo_id}",
+            put(put_update_repository_settings),
+        )
         .route(
             "/api/harness-tests",
             get(get_harness_tests).post(post_start_harness_test),
@@ -1440,9 +1445,13 @@ async fn post_create_project(
                 .to_string_lossy()
                 .into_owned()
         });
-    if !StdPath::new(&memory_root).is_absolute() {
+    if !StdPath::new(&memory_root).is_absolute()
+        || StdPath::new(&memory_root)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
         return Err(ApiError::BadRequest(
-            "memory_root must be an absolute path".into(),
+            "memory_root must be an absolute path without `..` traversal".into(),
         ));
     }
 
@@ -1511,7 +1520,7 @@ async fn post_create_project(
         });
     }
 
-    let owner_hints = {
+    let (all_projects, owner_hints) = {
         let store = state
             .store
             .lock()
@@ -1520,12 +1529,14 @@ async fn post_create_project(
         let mut all_repos = store.list_repositories()?;
         all_projects.push(project.clone());
         all_repos.extend(repositories.clone());
-        AppState::collect_owner_hints_for_root(
+        let hints = AppState::collect_owner_hints_for_root(
             &all_projects,
             &all_repos,
             StdPath::new(&memory_root),
-        )
+        );
+        (all_projects, hints)
     };
+    state.validate_memory_roots_disjoint(&all_projects, &[])?;
 
     // P1: Strictly open & validate `memory_root` (rejecting symlinks, regular files, ambiguous legacy
     // repo dirs, and unusable paths like `<regular-file>/memory`) BEFORE committing to SQLite!
@@ -1541,7 +1552,7 @@ async fn post_create_project(
         if repo.in_repo_memory_paths.is_empty() || repo.local_path.trim().is_empty() {
             continue;
         }
-        let repo_docs = factory_memory::scan_in_repo_memory_paths_at_default_branch(
+        let repo_docs = factory_memory::scan_in_repo_memory_paths_at_default_branch_strict(
             StdPath::new(&repo.local_path),
             &repo.id,
             &repo.default_branch,
@@ -1620,6 +1631,51 @@ async fn post_start_requirement(
         ));
     }
 
+    // Unified workflow precedence:
+    //   1. Explicit `workflow_yaml`
+    //   2. Explicit `workflow_id` (`default-sdlc-v1` explicitly selects legacy v1; unknown IDs -> 400)
+    //   3. Project's configured `workflow_id` (`default-sdlc-v1`/empty -> legacy v1; missing non-legacy ID -> 400)
+    let effective_workflow_yaml = if req.workflow_yaml.is_some() {
+        req.workflow_yaml
+    } else if let Some(ref raw_wf_id) = req.workflow_id {
+        let trimmed = raw_wf_id.trim();
+        if trimmed.is_empty() {
+            return Err(ApiError::BadRequest("workflow_id must not be empty".into()));
+        }
+        if trimmed == "default-sdlc-v1" {
+            None
+        } else {
+            let yaml = state
+                .resolve_workflow_yaml_by_id(trimmed)
+                .ok_or_else(|| ApiError::BadRequest(format!("unknown workflow `{trimmed}`")))?;
+            Some(yaml)
+        }
+    } else {
+        let proj_wf_id = {
+            let store = state
+                .store
+                .lock()
+                .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+            store
+                .list_projects()?
+                .into_iter()
+                .find(|p| p.id == req.project_id)
+                .map(|p| p.workflow_id)
+        };
+        match proj_wf_id.as_deref().map(str::trim) {
+            None | Some("") | Some("default-sdlc-v1") => None,
+            Some(wf_id) => {
+                let yaml = state.resolve_workflow_yaml_by_id(wf_id).ok_or_else(|| {
+                    ApiError::BadRequest(format!(
+                        "configured default workflow `{wf_id}` on project `{}` is not available in the active workflow catalog",
+                        req.project_id
+                    ))
+                })?;
+                Some(yaml)
+            }
+        }
+    };
+
     let started = state
         .engine
         .start_requirement(
@@ -1630,7 +1686,7 @@ async fn post_start_requirement(
                 description: req.description,
                 target_repo_ids: req.target_repo_ids,
                 work_kind: req.work_kind,
-                workflow_yaml: req.workflow_yaml,
+                workflow_yaml: effective_workflow_yaml,
                 harness_id: req_harness_id,
                 node_id: req_node_id,
                 node_group_id: req_node_group_id,
@@ -3063,14 +3119,24 @@ async fn post_start_queued_requirement(
             .ok_or_else(|| ApiError::BadRequest(format!("unknown workflow `{trimmed}`")))?;
         (Some(yaml), None)
     } else {
-        let pref = {
+        let (pref, proj_wf_id) = {
             let store = state
                 .store
                 .lock()
                 .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-            store
-                .get_requirement(&requirement_id)?
-                .and_then(|r| r.preferred_workflow_id)
+            let req_row = store.get_requirement(&requirement_id)?;
+            let pref = req_row
+                .as_ref()
+                .and_then(|r| r.preferred_workflow_id.clone());
+            let pwf = match req_row {
+                Some(ref r) => store
+                    .list_projects()?
+                    .into_iter()
+                    .find(|p| p.id == r.project_id)
+                    .map(|p| p.workflow_id),
+                None => None,
+            };
+            (pref, pwf)
         };
         if let Some(ref wf_id) = pref {
             let trimmed = wf_id.trim();
@@ -3081,10 +3147,20 @@ async fn post_start_queued_requirement(
             })?;
             (Some(yaml), Some(pref))
         } else {
-            (
-                state.resolve_workflow_yaml_by_id("feature-sdlc-v2"),
-                Some(None),
-            )
+            let resolved_project_yaml = match proj_wf_id.as_deref().map(str::trim) {
+                None | Some("") | Some("default-sdlc-v1") => {
+                    state.resolve_workflow_yaml_by_id("feature-sdlc-v2")
+                }
+                Some(wf_id) => {
+                    let yaml = state.resolve_workflow_yaml_by_id(wf_id).ok_or_else(|| {
+                        ApiError::BadRequest(format!(
+                            "configured default workflow `{wf_id}` for requirement `{requirement_id}`'s project is not available in the active workflow catalog"
+                        ))
+                    })?;
+                    Some(yaml)
+                }
+            };
+            (resolved_project_yaml, Some(None))
         }
     };
 
@@ -3413,6 +3489,10 @@ async fn post_accept_memory_proposal(
     let prop_lock = state.proposal_lock(&proposal_id)?;
     let _prop_guard = prop_lock.lock().await;
 
+    // Coordinate against full memory synchronization & memory_root edits BEFORE resolving project
+    // target context so a concurrent settings update can never shift the target root mid-promotion!
+    let _sync_read = state.memory_sync_lock.read().await;
+
     let (proposal, project_memory_root, target_slug, scope_owner_id) = {
         let proposal = {
             let store = state
@@ -3442,9 +3522,6 @@ async fn post_accept_memory_proposal(
 
     let mut accepted = proposal.clone();
     accepted.status = MemoryProposalStatus::Accepted;
-
-    // P1 #5: Coordinate against full memory synchronization via shared RwLock read guard!
-    let _sync_read = state.memory_sync_lock.read().await;
 
     let updated_doc = if state.demo_mode {
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -4015,21 +4092,65 @@ async fn run_local_git_explicit_dir(
     }
 }
 
+async fn run_local_git_no_ancestor(
+    canonical_repo_dir: &StdPath,
+    args: &[&str],
+) -> Result<std::process::Output, String> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args(args)
+        .current_dir(canonical_repo_dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .kill_on_drop(true);
+    if let Some(parent) = canonical_repo_dir.parent() {
+        cmd.env("GIT_CEILING_DIRECTORIES", parent);
+    }
+    match tokio::time::timeout(LOCAL_GIT_PROBE_TIMEOUT, cmd.output()).await {
+        Ok(Ok(out)) => Ok(out),
+        Ok(Err(err)) => Err(format!(
+            "failed to run local git probe in `{}`: {err}",
+            canonical_repo_dir.display()
+        )),
+        Err(_) => Err(format!(
+            "local git probe timed out after {}s in `{}`",
+            LOCAL_GIT_PROBE_TIMEOUT.as_secs(),
+            canonical_repo_dir.display()
+        )),
+    }
+}
+
 /// Returns `Ok(true)` only when `repo_dir` itself is a Git repository root (normal checkout,
-/// worktree, or bare repo) — avoiding ancestor `.git` discovery while propagating probe failures
-/// on existing checkouts and malformed bare repositories instead of silently bypassing validation.
+/// worktree, or bare repo) — strictly blocking ancestor `.git` discovery (including nested
+/// directories containing an empty `.git/` inside an enclosing checkout!) while propagating probe
+/// failures on existing checkouts and malformed bare repositories.
 async fn is_local_git_repo_root(repo_dir: &StdPath) -> ApiResult<bool> {
     if !repo_dir.is_dir() {
         return Ok(false);
     }
-    if repo_dir.join(".git").exists() {
-        let out = run_local_git(repo_dir, &["rev-parse", "--git-dir"])
+    let canonical_repo = std::fs::canonicalize(repo_dir).map_err(|e| {
+        ApiError::BadRequest(format!(
+            "repository path `{}` could not be canonicalized: {e}",
+            repo_dir.display()
+        ))
+    })?;
+    if canonical_repo.join(".git").exists() {
+        let out = run_local_git_no_ancestor(&canonical_repo, &["rev-parse", "--show-toplevel"])
             .await
             .map_err(ApiError::Internal)?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             return Err(ApiError::BadRequest(format!(
                 "repository path `{}` has a `.git` entry that is not a valid git repository: {stderr}",
+                repo_dir.display()
+            )));
+        }
+        let toplevel = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let matches_root = !toplevel.is_empty()
+            && std::fs::canonicalize(&toplevel)
+                .map(|p| p == canonical_repo)
+                .unwrap_or(false);
+        if !matches_root {
+            return Err(ApiError::BadRequest(format!(
+                "repository path `{}` has a `.git` entry that does not belong to a git repository rooted at that directory",
                 repo_dir.display()
             )));
         }
@@ -5364,7 +5485,13 @@ async fn put_project_harness(
                 "unknown harness profile `{hid}`"
             )));
         }
-        store.update_project_default_harness(&project_id, normalized.as_deref())?
+        store
+            .update_project_default_harness(&project_id, normalized.as_deref())
+            .map_err(|err| match err {
+                factory_store::StoreError::CorruptRecord(msg)
+                | factory_store::StoreError::TransitionConflict(msg) => ApiError::BadRequest(msg),
+                other => other.into(),
+            })?
     };
 
     state.broadcast(DaemonSseEvent::StateUpdated {
@@ -5374,6 +5501,249 @@ async fn put_project_harness(
     Ok(Json(UpdateProjectHarnessResponse {
         ok: true,
         project: updated,
+    }))
+}
+
+async fn put_update_project(
+    State(state): State<Arc<AppState>>,
+    Path(project_id): Path<String>,
+    payload: Result<Json<UpdateProjectRequest>, JsonRejection>,
+) -> ApiResult<Json<UpdateProjectResponse>> {
+    validate_safe_id(&project_id, "project_id")?;
+    let Json(req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+
+    if let Some(ref raw_wf) = req.workflow_id {
+        let wf = raw_wf.trim();
+        validate_safe_id(wf, "workflow_id")?;
+        let known_wf = wf == "default-sdlc-v1" || state.resolve_workflow_yaml_by_id(wf).is_some();
+        if !known_wf {
+            return Err(ApiError::BadRequest(format!("unknown workflow_id `{wf}`")));
+        }
+    }
+
+    let _mem_guard = if req.memory_root.is_some() {
+        Some(state.memory_sync_lock.write().await)
+    } else {
+        None
+    };
+
+    let prospective_docs = if let Some(ref raw_mem) = req.memory_root {
+        let mem = raw_mem.trim();
+        if mem.is_empty()
+            || !StdPath::new(mem).is_absolute()
+            || StdPath::new(mem)
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(ApiError::BadRequest(
+                "memory_root must be an absolute path without `..` traversal".into(),
+            ));
+        }
+        if state.demo_mode {
+            None
+        } else {
+            let (all_projects, all_repos, prev_root) = {
+                let store = state
+                    .store
+                    .lock()
+                    .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+                let mut all_projects = store.list_projects()?;
+                let all_repos = store.list_repositories()?;
+                let target = all_projects
+                    .iter_mut()
+                    .find(|p| p.id == project_id)
+                    .ok_or_else(|| ApiError::NotFound(format!("project `{project_id}`")))?;
+                let prev_root = std::path::PathBuf::from(&target.memory_root);
+                target.memory_root = mem.to_string();
+                (all_projects, all_repos, prev_root)
+            };
+            // Pre-scan the COMPLETE prospective memory state (all disjoint roots including this
+            // project's previous custom root + all indexed repositories) BEFORE touching SQLite,
+            // then commit settings + FTS5 docs atomically!
+            Some(state.scan_prospective_memory_docs_with_extra_disjoint(
+                &all_projects,
+                &all_repos,
+                &[prev_root],
+            )?)
+        }
+    } else {
+        None
+    };
+
+    let updated = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store
+            .update_project_settings_with_memory_docs(
+                &project_id,
+                &req,
+                prospective_docs.as_deref(),
+            )
+            .map_err(|err| match err {
+                factory_store::StoreError::CorruptRecord(msg) => ApiError::BadRequest(msg),
+                factory_store::StoreError::TransitionConflict(msg) => ApiError::Conflict(msg),
+                other => other.into(),
+            })?
+    };
+
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "project_settings_updated".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    Ok(Json(UpdateProjectResponse {
+        ok: true,
+        project: updated,
+    }))
+}
+
+async fn put_update_repository_settings(
+    State(state): State<Arc<AppState>>,
+    Path((project_id, repo_id)): Path<(String, String)>,
+    payload: Result<Json<UpdateRepositorySettingsRequest>, JsonRejection>,
+) -> ApiResult<Json<UpdateRepositorySettingsResponse>> {
+    validate_safe_id(&project_id, "project_id")?;
+    validate_safe_id(&repo_id, "repo_id")?;
+    let Json(mut req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+
+    let affects_memory = req.default_branch.is_some() || req.in_repo_memory_paths.is_some();
+    let _mem_guard = if affects_memory {
+        Some(state.memory_sync_lock.write().await)
+    } else {
+        None
+    };
+
+    let existing = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store
+            .list_repositories()?
+            .into_iter()
+            .find(|r| r.id == repo_id && r.project_id == project_id)
+            .ok_or_else(|| {
+                ApiError::NotFound(format!("repository `{repo_id}` in project `{project_id}`"))
+            })?
+    };
+
+    // For configured local checkouts (non-URL-only repos), reject unavailable/missing checkout
+    // directories BEFORE committing memory-affecting settings (`default_branch` or `in_repo_memory_paths`)!
+    let has_local_checkout = !existing.local_path.trim().is_empty();
+    if affects_memory && has_local_checkout && !StdPath::new(&existing.local_path).is_dir() {
+        return Err(ApiError::BadRequest(format!(
+            "repository `{}` local checkout `{}` does not exist or is not a directory",
+            existing.slug, existing.local_path
+        )));
+    }
+
+    if let Some(ref raw_branch) = req.default_branch {
+        if has_local_checkout && !is_local_git_repo_root(StdPath::new(&existing.local_path)).await?
+        {
+            return Err(ApiError::BadRequest(format!(
+                "repository `{}` local checkout `{}` is not a git repository root",
+                existing.slug, existing.local_path
+            )));
+        }
+        let validated_branch = validate_local_git_default_branch(
+            &existing.slug,
+            StdPath::new(&existing.local_path),
+            raw_branch,
+        )
+        .await?;
+        req.default_branch = Some(validated_branch);
+    }
+
+    let normalized_candidate_paths: Option<Vec<String>> = if let Some(ref raw_paths) =
+        req.in_repo_memory_paths
+    {
+        let mut deduped = Vec::with_capacity(raw_paths.len());
+        for p in raw_paths {
+            let s = p.trim();
+            if s.is_empty() {
+                continue;
+            }
+            let norm = s.trim_end_matches(['/', '\\']);
+            if norm.is_empty()
+                || norm.len() > 300
+                || norm.starts_with('/')
+                || norm.starts_with('\\')
+                || norm.chars().any(|c| c.is_control())
+                || norm
+                    .split(['/', '\\'])
+                    .any(|seg| seg == "." || seg == ".." || seg.is_empty())
+            {
+                return Err(ApiError::BadRequest(format!(
+                    "in_repo_memory_paths entry `{s}` must be a clean relative path without `.` or `..`"
+                )));
+            }
+            if !deduped.iter().any(|e| e == norm) {
+                deduped.push(norm.to_string());
+            }
+        }
+        Some(deduped)
+    } else {
+        None
+    };
+    if let Some(norm_paths) = normalized_candidate_paths {
+        req.in_repo_memory_paths = Some(norm_paths);
+    }
+
+    // Pre-scan the COMPLETE prospective memory state (all disjoint roots + ALL indexed
+    // repositories, with this repository's updated branch/paths applied) BEFORE committing SQLite,
+    // then publish settings + FTS5 docs atomically in ONE SQLite write transaction!
+    let prospective_docs = if affects_memory && !state.demo_mode {
+        let (all_projects, mut all_repos) = {
+            let store = state
+                .store
+                .lock()
+                .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+            (store.list_projects()?, store.list_repositories()?)
+        };
+        let target = all_repos
+            .iter_mut()
+            .find(|r| r.id == repo_id && r.project_id == project_id)
+            .ok_or_else(|| {
+                ApiError::NotFound(format!("repository `{repo_id}` in project `{project_id}`"))
+            })?;
+        if let Some(ref b) = req.default_branch {
+            target.default_branch = b.clone();
+        }
+        if let Some(ref p) = req.in_repo_memory_paths {
+            target.in_repo_memory_paths = p.clone();
+        }
+        Some(state.scan_prospective_memory_docs(&all_projects, &all_repos)?)
+    } else {
+        None
+    };
+
+    let updated = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store
+            .update_repository_settings_with_memory_docs(
+                &project_id,
+                &repo_id,
+                &req,
+                prospective_docs.as_deref(),
+            )
+            .map_err(|err| match err {
+                factory_store::StoreError::CorruptRecord(msg) => ApiError::BadRequest(msg),
+                factory_store::StoreError::TransitionConflict(msg) => ApiError::Conflict(msg),
+                other => other.into(),
+            })?
+    };
+
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "repository_settings_updated".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    Ok(Json(UpdateRepositorySettingsResponse {
+        ok: true,
+        repository: updated,
     }))
 }
 

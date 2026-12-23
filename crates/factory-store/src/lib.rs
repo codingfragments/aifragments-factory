@@ -535,6 +535,9 @@ impl FactoryStore {
         default_harness_id: Option<&str>,
     ) -> StoreResult<Project> {
         self.with_write_tx(|tx| {
+            if let Some(hid) = default_harness_id {
+                self.verify_workflow_harness_exists(hid)?;
+            }
             let affected = tx.execute(
                 "UPDATE projects SET default_harness_id = ?2 WHERE id = ?1",
                 params![project_id, default_harness_id],
@@ -552,6 +555,269 @@ impl FactoryStore {
                     entity: "project",
                     id: project_id.to_string(),
                 })
+        })
+    }
+
+    /// Atomically update a Project's settings (`name`, `workflow_id`, `memory_root`, trust/arch flags,
+    /// and optional `default_harness_id`), enforcing workflow-executable Pi validation on any
+    /// explicit `default_harness_id` inside the write transaction (Phase D).
+    pub fn update_project_settings(
+        &self,
+        project_id: &str,
+        req: &UpdateProjectRequest,
+    ) -> StoreResult<Project> {
+        self.update_project_settings_with_memory_docs(project_id, req, None)
+    }
+
+    /// Same as [`Self::update_project_settings`], optionally committing the reconciled FTS5 memory
+    /// document set inside the SAME `BEGIN IMMEDIATE` write transaction so settings and memory index
+    /// never diverge on failure!
+    pub fn update_project_settings_with_memory_docs(
+        &self,
+        project_id: &str,
+        req: &UpdateProjectRequest,
+        synced_memory_docs: Option<&[MemoryDoc]>,
+    ) -> StoreResult<Project> {
+        self.with_write_tx(|tx| {
+            let mut project = self
+                .list_projects()?
+                .into_iter()
+                .find(|p| p.id == project_id)
+                .ok_or_else(|| StoreError::NotFound {
+                    entity: "project",
+                    id: project_id.to_string(),
+                })?;
+
+            if let Some(ref raw_name) = req.name {
+                let name = raw_name.trim();
+                if name.is_empty() || name.len() > 120 || name.chars().any(|c| c.is_control()) {
+                    return Err(StoreError::CorruptRecord(
+                        "project.name must be 1..=120 printable characters".into(),
+                    ));
+                }
+                project.name = name.to_string();
+            }
+            if let Some(ref raw_wf) = req.workflow_id {
+                let wf = raw_wf.trim();
+                validate_safe_domain_id(wf, "project.workflow_id")
+                    .map_err(StoreError::CorruptRecord)?;
+                project.workflow_id = wf.to_string();
+            }
+            if let Some(ref raw_mem) = req.memory_root {
+                let mem = raw_mem.trim();
+                if mem.is_empty()
+                    || mem.len() > 512
+                    || mem.chars().any(|c| c.is_control())
+                    || !std::path::Path::new(mem).is_absolute()
+                    || std::path::Path::new(mem)
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(StoreError::CorruptRecord(
+                        "project.memory_root must be an absolute path without `..` traversal"
+                            .into(),
+                    ));
+                }
+                if mem != project.memory_root {
+                    let active_awareness: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM memory_awareness_events e
+                         JOIN runs r ON r.id = e.run_id
+                         JOIN requirements req ON req.id = r.requirement_id
+                         WHERE req.project_id = ?1
+                           AND e.status NOT IN ('reverted', 'failed')",
+                        params![project.id],
+                        |r| r.get(0),
+                    )?;
+                    if active_awareness > 0 {
+                        return Err(StoreError::TransitionConflict(format!(
+                            "cannot change memory_root on project `{}` while {active_awareness} non-reverted memory awareness operation(s) reference its existing memory root",
+                            project.slug
+                        )));
+                    }
+                }
+                project.memory_root = mem.to_string();
+            }
+            if let Some(v) = req.trust_project_pi {
+                project.trust_project_pi = v;
+            }
+            if let Some(v) = req.trust_project_workflows {
+                project.trust_project_workflows = v;
+            }
+            if let Some(v) = req.strict_arch_blocking {
+                project.strict_arch_blocking = v;
+            }
+            if let Some(ref opt_hid) = req.default_harness_id {
+                let normalized = opt_hid
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                if let Some(ref hid) = normalized {
+                    validate_safe_domain_id(hid, "project.default_harness_id")
+                        .map_err(StoreError::CorruptRecord)?;
+                    self.verify_workflow_harness_exists(hid).map_err(|e| match e {
+                        StoreError::TransitionConflict(msg) => StoreError::CorruptRecord(msg),
+                        other => other,
+                    })?;
+                }
+                project.default_harness_id = normalized;
+            }
+
+            tx.execute(
+                "UPDATE projects
+                 SET name = ?2,
+                     workflow_id = ?3,
+                     memory_root = ?4,
+                     trust_project_pi = ?5,
+                     trust_project_workflows = ?6,
+                     strict_arch_blocking = ?7,
+                     default_harness_id = ?8
+                 WHERE id = ?1",
+                params![
+                    project.id,
+                    project.name,
+                    project.workflow_id,
+                    project.memory_root,
+                    i64::from(project.trust_project_pi),
+                    i64::from(project.trust_project_workflows),
+                    i64::from(project.strict_arch_blocking),
+                    project.default_harness_id,
+                ],
+            )?;
+            if let Some(docs) = synced_memory_docs {
+                self.replace_synced_memory_docs_tx(tx, docs)?;
+            }
+            Ok(project)
+        })
+    }
+
+    /// Atomically update a Repository's settings (`default_branch`, `arch_role`, and
+    /// `in_repo_memory_paths`) scoped strictly to `project_id` (Phase D).
+    ///
+    /// Rejects `default_branch` changes while this repository is referenced by any non-terminal
+    /// Run or pending stacked restack so crash-recovery targets can never be redirected mid-flight.
+    pub fn update_repository_settings(
+        &self,
+        project_id: &str,
+        repo_id: &str,
+        req: &UpdateRepositorySettingsRequest,
+    ) -> StoreResult<Repository> {
+        self.update_repository_settings_with_memory_docs(project_id, repo_id, req, None)
+    }
+
+    /// Same as [`Self::update_repository_settings`], optionally committing the reconciled FTS5 memory
+    /// document set inside the SAME `BEGIN IMMEDIATE` write transaction so settings and memory index
+    /// never diverge on failure!
+    pub fn update_repository_settings_with_memory_docs(
+        &self,
+        project_id: &str,
+        repo_id: &str,
+        req: &UpdateRepositorySettingsRequest,
+        synced_memory_docs: Option<&[MemoryDoc]>,
+    ) -> StoreResult<Repository> {
+        self.with_write_tx(|tx| {
+            let mut repo = self
+                .list_repositories()?
+                .into_iter()
+                .find(|r| r.id == repo_id && r.project_id == project_id)
+                .ok_or_else(|| StoreError::NotFound {
+                    entity: "repository",
+                    id: repo_id.to_string(),
+                })?;
+
+            if let Some(ref raw_branch) = req.default_branch {
+                let branch = normalize_default_branch_name(raw_branch)
+                    .map_err(StoreError::CorruptRecord)?;
+                if branch != repo.default_branch {
+                    let active_runs: Vec<String> = self
+                        .list_runs()?
+                        .into_iter()
+                        .filter(|r| {
+                            !matches!(
+                                r.status,
+                                RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
+                            ) && r.workspace.repos.iter().any(|wt| wt.repo_id == repo.id)
+                        })
+                        .map(|r| r.id)
+                        .collect();
+                    if !active_runs.is_empty() {
+                        return Err(StoreError::TransitionConflict(format!(
+                            "cannot change default_branch on repository `{}` while active run(s) reference it: {}",
+                            repo.slug,
+                            active_runs.join(", ")
+                        )));
+                    }
+                    let pending_restacks: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM change_repo_prs
+                         WHERE repo_id = ?1 AND restack_state != 'idle'",
+                        params![repo.id],
+                        |r| r.get(0),
+                    )?;
+                    if pending_restacks > 0 {
+                        return Err(StoreError::TransitionConflict(format!(
+                            "cannot change default_branch on repository `{}` while {pending_restacks} pending restack(s) are in flight",
+                            repo.slug
+                        )));
+                    }
+                }
+                repo.default_branch = branch.to_string();
+            }
+            if let Some(ref raw_role) = req.arch_role {
+                let role = raw_role.trim();
+                if role.is_empty() || role.len() > 64 || role.chars().any(|c| c.is_control()) {
+                    return Err(StoreError::CorruptRecord(
+                        "repository.arch_role must be 1..=64 printable characters".into(),
+                    ));
+                }
+                repo.arch_role = role.to_string();
+            }
+            if let Some(ref raw_paths) = req.in_repo_memory_paths {
+                let mut deduped = Vec::with_capacity(raw_paths.len());
+                for p in raw_paths {
+                    let s = p.trim();
+                    if s.is_empty() {
+                        continue;
+                    }
+                    let normalized = s.trim_end_matches(['/', '\\']);
+                    if normalized.is_empty()
+                        || normalized.len() > 300
+                        || normalized.starts_with('/')
+                        || normalized.starts_with('\\')
+                        || normalized.chars().any(|c| c.is_control())
+                        || normalized
+                            .split(['/', '\\'])
+                            .any(|seg| seg == "." || seg == ".." || seg.is_empty())
+                    {
+                        return Err(StoreError::CorruptRecord(format!(
+                            "in_repo_memory_paths entry `{s}` must be a clean relative path without `.` or `..`"
+                        )));
+                    }
+                    if !deduped.iter().any(|e| e == normalized) {
+                        deduped.push(normalized.to_string());
+                    }
+                }
+                repo.in_repo_memory_paths = deduped;
+            }
+
+            let in_repo_json = serde_json::to_string(&repo.in_repo_memory_paths)?;
+            tx.execute(
+                "UPDATE repositories
+                 SET default_branch = ?3,
+                     arch_role = ?4,
+                     in_repo_memory_paths_json = ?5
+                 WHERE id = ?1 AND project_id = ?2",
+                params![
+                    repo.id,
+                    repo.project_id,
+                    repo.default_branch,
+                    repo.arch_role,
+                    in_repo_json,
+                ],
+            )?;
+            if let Some(docs) = synced_memory_docs {
+                self.replace_synced_memory_docs_tx(tx, docs)?;
+            }
+            Ok(repo)
         })
     }
 
@@ -3738,22 +4004,57 @@ impl FactoryStore {
     /// Synchronize a full scanned set of Git-backed Memory Layers 0–2 docs into SQLite FTS5,
     /// pruning any previously indexed docs whose files were deleted from disk (P1 #9).
     pub fn replace_synced_memory_docs(&self, docs: &[MemoryDoc]) -> StoreResult<()> {
+        self.with_write_tx(|tx| self.replace_synced_memory_docs_tx(tx, docs))
+    }
+
+    pub(crate) fn replace_synced_memory_docs_tx(
+        &self,
+        tx: &rusqlite::Connection,
+        docs: &[MemoryDoc],
+    ) -> StoreResult<()> {
         let keep_ids: std::collections::BTreeSet<&str> =
             docs.iter().map(|d| d.id.as_str()).collect();
-        self.with_write_tx(|tx| {
-            for doc in docs {
-                self.upsert_memory_doc(doc)?;
+        for doc in docs {
+            self.upsert_memory_doc(doc)?;
+        }
+        let mut stmt = tx.prepare("SELECT id FROM memory_docs")?;
+        let existing_ids: Vec<String> = collect_rows(stmt.query_map([], |r| r.get(0))?)?;
+        drop(stmt);
+        for id in existing_ids {
+            if !keep_ids.contains(id.as_str()) {
+                tx.execute("DELETE FROM memory_docs WHERE id = ?1", params![id])?;
             }
-            let mut stmt = tx.prepare("SELECT id FROM memory_docs")?;
-            let existing_ids: Vec<String> = collect_rows(stmt.query_map([], |r| r.get(0))?)?;
-            drop(stmt);
-            for id in existing_ids {
-                if !keep_ids.contains(id.as_str()) {
-                    tx.execute("DELETE FROM memory_docs WHERE id = ?1", params![id])?;
-                }
+        }
+        Ok(())
+    }
+
+    /// Verify inside an active write transaction that every repository's `default_branch` still
+    /// matches the branch observed before asynchronous worktree preparation (Phase D P1 #6).
+    pub(crate) fn verify_repo_default_branches_tx(
+        tx: &rusqlite::Connection,
+        expected_repo_branches: &[(String, String)],
+    ) -> StoreResult<()> {
+        for (repo_id, expected_branch) in expected_repo_branches {
+            let live_branch: Option<String> = tx
+                .query_row(
+                    "SELECT default_branch FROM repositories WHERE id = ?1",
+                    params![repo_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(live_branch) = live_branch else {
+                return Err(StoreError::NotFound {
+                    entity: "repository",
+                    id: repo_id.clone(),
+                });
+            };
+            if live_branch != *expected_branch {
+                return Err(StoreError::TransitionConflict(format!(
+                    "repository `{repo_id}` default_branch changed concurrently during run creation (`{expected_branch}` -> `{live_branch}`); retry start"
+                )));
             }
-            Ok(())
-        })
+        }
+        Ok(())
     }
 
     /// Atomically insert a brand-new `Requirement`, `Run` (`Queued`), and initial `StageAttempt` (`Queued`)
@@ -3763,6 +4064,18 @@ impl FactoryStore {
         requirement: &Requirement,
         run: &Run,
         initial_attempt: &StageAttempt,
+    ) -> StoreResult<()> {
+        self.create_requirement_run_intent_checked(requirement, run, initial_attempt, &[])
+    }
+
+    /// Same as [`Self::create_requirement_run_intent`], plus transactional revalidation of each
+    /// repository's observed `default_branch` before persisting the Run (Phase D P1 #6).
+    pub fn create_requirement_run_intent_checked(
+        &self,
+        requirement: &Requirement,
+        run: &Run,
+        initial_attempt: &StageAttempt,
+        expected_repo_branches: &[(String, String)],
     ) -> StoreResult<()> {
         run.workspace.validate()?;
         let offset = validate_safe_offset(initial_attempt.last_event_offset)?;
@@ -3784,6 +4097,7 @@ impl FactoryStore {
             .transpose()?;
 
         self.with_write_tx(|tx| {
+            Self::verify_repo_default_branches_tx(tx, expected_repo_branches)?;
             self.verify_run_workflow_harnesses_exist(run, initial_attempt)?;
             tx.execute(
                 "INSERT INTO requirements (id, project_id, slug, title, description, target_repos_json, status, preferred_harness_id, created_at_ms)

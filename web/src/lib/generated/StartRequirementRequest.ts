@@ -3,6 +3,12 @@ import type { RequirementWorkKind } from "./RequirementWorkKind";
 
 export type StartRequirementRequest = { project_id: string, title: string, description: string, target_repo_ids: Array<string>, work_kind?: RequirementWorkKind, workflow_yaml: string | null, 
 /**
+ * Optional explicit workflow playbook ID (`feature-sdlc-v2`, `default-sdlc-v1`, etc.).
+ * Distinguishes an explicit legacy `default-sdlc-v1` selection from omitting the workflow
+ * (which inherits the Project's configured `workflow_id`).
+ */
+workflow_id?: string, 
+/**
  * Optional per-Run harness override (defaults to Project default -> Factory Global Default).
  */
 harness_id?: string, 
