@@ -1197,9 +1197,9 @@ impl FactoryStore {
                 continue;
             };
             let pid = raw_pid.trim();
-            if pid.is_empty() {
+            if pid.is_empty() || raw_pid != pid {
                 return Err(StoreError::TransitionConflict(format!(
-                    "run `{}` has blank `parent_run_id`",
+                    "run `{}` has blank or noncanonical whitespace-padded `parent_run_id` `{raw_pid}`",
                     run.id
                 )));
             }

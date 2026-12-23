@@ -739,5 +739,36 @@ async fn pr3_done_archive_unarchive_guards_and_resubmit_parent_run_lineage() {
         "import MUST reject cross-project parent_run_id"
     );
 
+    //    (e) Noncanonical whitespace-padded `parent_run_id` MUST be rejected in BOTH dry-run and real import!
+    let mut padded_bundle = export_bundle.clone();
+    for r in &mut padded_bundle.data.runs {
+        if r.id == child.run_id {
+            r.parent_run_id = Some(format!(" {} ", parent.run_id));
+        }
+    }
+    let padded_dest = FactoryStore::open(tmp.join("dest-padded.db")).unwrap();
+    assert!(
+        padded_dest
+            .import_bundle(
+                &padded_bundle,
+                &ImportBundleOptions {
+                    dry_run: true,
+                    ..Default::default()
+                }
+            )
+            .is_err(),
+        "dry-run MUST reject whitespace-padded parent_run_id"
+    );
+    assert!(
+        padded_dest
+            .import_bundle(&padded_bundle, &ImportBundleOptions::default())
+            .is_err(),
+        "live import MUST reject whitespace-padded parent_run_id"
+    );
+    assert!(
+        padded_dest.list_runs().unwrap().is_empty(),
+        "rejected whitespace-padded parent_run_id import MUST roll back cleanly"
+    );
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

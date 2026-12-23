@@ -123,6 +123,9 @@
 	let resubmitNotes = $state('');
 	let resubmitMissingRepos = $state<string[]>([]);
 	let resubmitUnavailableWorkflowId = $state<string | null>(null);
+	const resubmitNeedsWorkflowReplacement = $derived(
+		resubmitUnavailableWorkflowId != null && !newWorkflowOverrideId
+	);
 
 	const newReqProjectDefaultHarness = $derived(
 		missionStore.snapshot.projects.find((p) => p.id === selectedProjectId)?.default_harness_id ??
@@ -975,16 +978,18 @@
 					<label class="space-y-1 block">
 						<span class="text-ctp-subtext0">Workflow</span>
 						<select
-							value={selectedWorkflowId}
+							value={resubmitNeedsWorkflowReplacement ? '' : selectedWorkflowId}
 							onchange={(e) => {
 								const val = (e.currentTarget as HTMLSelectElement).value;
 								newWorkflowOverrideId = val || null;
 							}}
 							class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-ctp-text"
 						>
-							{#if !selectedWorkflowId}
+							{#if resubmitNeedsWorkflowReplacement || !selectedWorkflowId}
 								<option value="">
-									{#if newSelection.unresolvedProjectDefaultId && !newWorkflowOverrideId}
+									{#if resubmitNeedsWorkflowReplacement}
+										— Select replacement for unavailable predecessor workflow "{resubmitUnavailableWorkflowId}" —
+									{:else if newSelection.unresolvedProjectDefaultId && !newWorkflowOverrideId}
 										— Select replacement for unavailable project default "{newSelection.unresolvedProjectDefaultId}" —
 									{:else if missionStore.workflowsError}
 										— Workflow catalog unavailable (retry below) —
@@ -1200,7 +1205,11 @@
 					{/if}
 					<button
 						type="submit"
-						disabled={startingReq || queueingReq || selectedRepoIds.length === 0 || !selectedWorkflowReady}
+						disabled={startingReq ||
+							queueingReq ||
+							selectedRepoIds.length === 0 ||
+							!selectedWorkflowReady ||
+							resubmitNeedsWorkflowReplacement}
 						class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover disabled:opacity-40 px-4 py-1.5 font-semibold text-ctp-action-primary-text cursor-pointer"
 					>
 						{startingReq
