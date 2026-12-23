@@ -1,0 +1,1220 @@
+use std::path::Path;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use factory_daemon::{AppState, build_app, config_dir};
+use factory_domain::*;
+use factory_harness::PiHarnessAdapter;
+use factory_mux::{BlockStatus, MultiplexerAdapter, MuxHealth, MuxResult};
+use factory_plugins::{
+    PluginResult, PrMergeRequest, PrMergeResponse, PrPollRequest, PrPollResponse,
+    PrRetargetBaseRequest, PrSensorPlugin,
+};
+use factory_store::FactoryStore;
+use factory_transport::LocalTransport;
+use tower::ServiceExt;
+
+struct DummyMux;
+
+#[async_trait]
+impl MultiplexerAdapter for DummyMux {
+    fn kind(&self) -> MuxKind {
+        MuxKind::Rex
+    }
+    async fn check_available(&self) -> MuxResult<MuxHealth> {
+        Ok(MuxHealth {
+            kind: MuxKind::Rex,
+            available: true,
+            version: Some("stub".into()),
+            message: None,
+        })
+    }
+    async fn ensure_session(&self, label: &str, _cwd: &str) -> MuxResult<String> {
+        Ok(format!("sess-{label}"))
+    }
+    async fn spawn_block(&self, session_id: &str, spec: SpawnSpec) -> MuxResult<MuxHandle> {
+        Ok(MuxHandle {
+            node_id: NodeId::local(),
+            mux_kind: MuxKind::Rex,
+            session_id: session_id.to_string(),
+            session_label: spec.session_label,
+            window_id: "win-1".into(),
+            block_id: format!("blk-{}", uuid::Uuid::new_v4().simple()),
+        })
+    }
+    async fn block_status(&self, _handle: &MuxHandle) -> MuxResult<BlockStatus> {
+        Ok(BlockStatus::Running)
+    }
+    async fn capture(
+        &self,
+        _handle: &MuxHandle,
+        _format: CaptureFormat,
+        _trim: bool,
+    ) -> MuxResult<String> {
+        Ok("ok\n".into())
+    }
+    async fn send_input(&self, _handle: &MuxHandle, _text: &str, _submit: bool) -> MuxResult<()> {
+        Ok(())
+    }
+    async fn send_key(&self, _handle: &MuxHandle, _key: &str) -> MuxResult<()> {
+        Ok(())
+    }
+    async fn kill_block(&self, _handle: &MuxHandle) -> MuxResult<()> {
+        Ok(())
+    }
+    async fn kill_session(&self, _session_id: &str) -> MuxResult<()> {
+        Ok(())
+    }
+    async fn focus_client(
+        &self,
+        client_id: Option<&str>,
+        _handle: &MuxHandle,
+    ) -> MuxResult<FocusOutcome> {
+        Ok(FocusOutcome::Focused {
+            client_id: client_id.unwrap_or("c1").into(),
+        })
+    }
+}
+
+struct ToggleablePrPlugin {
+    approved_on_merge: Arc<Mutex<bool>>,
+}
+
+#[async_trait]
+impl PrSensorPlugin for ToggleablePrPlugin {
+    fn plugin_id(&self) -> &str {
+        "pr-sensor"
+    }
+    fn program_display(&self) -> Option<String> {
+        Some("/plugins/factory-plugin-github.mjs".into())
+    }
+    async fn poll_pr(&self, req: &PrPollRequest) -> PluginResult<PrPollResponse> {
+        let approved = *self.approved_on_merge.lock().unwrap();
+        Ok(PrPollResponse {
+            events: vec![ExternalEvent::PrMerged {
+                change_id: req.change_id.clone(),
+                repo_id: req.repo_id.clone(),
+                pr_number: req.pr_number,
+                external_event_id: format!("merged:{}:sha-head-1", req.pr_number),
+                merge_commit_sha: "merge-commit-1".into(),
+                merged_into_branch: "main".into(),
+                merged_by: Some("leika".into()),
+                ts_ms: chrono::Utc::now().timestamp_millis(),
+            }],
+            next_cursor_json: "{}".into(),
+            live_head_sha: Some("sha-head-1".into()),
+            live_base_branch: Some("main".into()),
+            live_state: Some(ChangePrState::Merged),
+            approved_and_green_for_head_and_base: approved,
+        })
+    }
+    async fn retarget_base(&self, _req: &PrRetargetBaseRequest) -> PluginResult<()> {
+        Ok(())
+    }
+    async fn merge_pr(&self, _req: &PrMergeRequest) -> PluginResult<PrMergeResponse> {
+        Ok(PrMergeResponse {
+            merged: true,
+            already_merged_externally: false,
+            pending: false,
+            merge_commit_sha: Some("merge-commit-1".into()),
+            merged_into_branch: Some("main".into()),
+            head_sha: Some("sha-head-1".into()),
+        })
+    }
+}
+
+fn init_git_repo(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.email", "test@factory.local"][..],
+        &["config", "user.name", "Factory Test"][..],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    std::fs::write(dir.join("README.md"), "# wait retry\n").unwrap();
+    for args in [&["add", "."][..], &["commit", "-m", "init"][..]] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+}
+
+async fn json_body<T: serde::de::DeserializeOwned>(resp: axum::response::Response) -> T {
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
+async fn external_pr_plugin_surfaces_in_snapshot_and_wait_stage_retry_recovers_pr_review_wait() {
+    let tmp = std::env::temp_dir().join(format!(
+        "factoryd-wait-retry-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let cfg_dir = tmp.join("cfg");
+    let repo_dir = tmp.join("repo");
+    init_git_repo(&repo_dir);
+    config_dir::init_config_dir(&cfg_dir, &config_dir::ConfigInitOptions { empty: false }).unwrap();
+
+    let approved_flag = Arc::new(Mutex::new(false));
+    let pr_plugin: Arc<dyn PrSensorPlugin> = Arc::new(ToggleablePrPlugin {
+        approved_on_merge: approved_flag.clone(),
+    });
+
+    let work_root = cfg_dir.join("work");
+    let store = FactoryStore::open(cfg_dir.join("state.db")).unwrap();
+    let state = AppState::new_with_pr_plugin(
+        store,
+        Arc::new(LocalTransport::new(NodeId::local())),
+        Arc::new(DummyMux),
+        Arc::new(PiHarnessAdapter::new()),
+        work_root,
+        false,
+        Some(pr_plugin),
+    );
+    state.configure_local_config_dir(cfg_dir.clone()).unwrap();
+    state.ensure_live_defaults().unwrap();
+    let app = build_app(state.clone());
+
+    // 1. Fix 1: GET /api/state MUST surface the active external PR plugin (`builtin: false`, `stdio-rpc`)!
+    let snap: FactorySnapshot = json_body(
+        app.clone()
+            .oneshot(Request::get("/api/state").body(Body::empty()).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await;
+    let ext_plugin = snap
+        .plugins
+        .iter()
+        .find(|p| p.id == "pr-sensor")
+        .expect("active --pr-plugin MUST appear in snapshot.plugins");
+    assert!(!ext_plugin.builtin);
+    assert_eq!(ext_plugin.status, PluginStatus::Active);
+    assert!(ext_plugin.capabilities.contains(&"pr.poll".to_string()));
+    assert!(
+        ext_plugin
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("factory-plugin-github.mjs")
+    );
+
+    // 2. Create project + Workflow v2 Run with Change 1 at `pr_review_wait` and Change 2 queued.
+    let proj: CreateProjectResponse = json_body(
+        app.clone()
+            .oneshot(
+                Request::post("/api/projects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&CreateProjectRequest {
+                            slug: "todo".into(),
+                            name: "Todo".into(),
+                            memory_root: None,
+                            trust_project_pi: false,
+                            strict_arch_blocking: false,
+                            default_harness_id: None,
+                            repositories: vec![CreateRepositoryInput {
+                                slug: "todoapp".into(),
+                                local_path: repo_dir.to_string_lossy().into_owned(),
+                                git_url: None,
+                                rel_path: None,
+                                default_branch: "main".into(),
+                                arch_role: "web".into(),
+                                in_repo_memory_paths: vec![],
+                            }],
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let repo_id = proj.repositories[0].id.clone();
+
+    let started: StartRequirementResponse = json_body(
+        app.clone()
+            .oneshot(
+                Request::post("/api/requirements/start")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&StartRequirementRequest {
+                            project_id: proj.project.id.clone(),
+                            title: "Stacked wait retry".into(),
+                            description: "Test wait retry and escalation reason".into(),
+                            target_repo_ids: vec![repo_id.clone()],
+                            work_kind: Some(RequirementWorkKind::Story),
+                            workflow_yaml: None,
+                            workflow_id: Some("feature-sdlc-v2".into()),
+                            harness_id: None,
+                            node_id: None,
+                            node_group_id: None,
+                            parent_run_id: None,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+
+    // Seed Active Plan + Change 1 at `pr_review_wait` (with open ChangeRepoPr #1) + Change 2 queued.
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let plan_id = "plan-v1".to_string();
+    let ch1_id = "ch-1".to_string();
+    let ch2_id = "ch-2".to_string();
+    let wait_att_id = "att-wait-1".to_string();
+    let wait_id = "wait-1".to_string();
+    {
+        let store = state.store.lock().unwrap();
+        // Mark initial enqueue attempt succeeded & consumed
+        let mut init_att = store
+            .list_stage_attempts(Some(&started.run_id))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == started.attempt_id)
+            .unwrap();
+        init_att.status = StageAttemptStatus::Succeeded;
+        init_att.verdict = Some(StageVerdict::Pass);
+        init_att.ended_at_ms = Some(now_ms);
+        store.upsert_stage_attempt(&init_att).unwrap();
+        let mut run = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == started.run_id)
+            .unwrap();
+        run.status = RunStatus::WaitingForExternal;
+        run.current_stage = "pr_review_wait".into();
+        run.workspace_materialized = true;
+        store.upsert_run(&run).unwrap();
+        store
+            .upsert_plan(&Plan {
+                id: plan_id.clone(),
+                run_id: started.run_id.clone(),
+                version: 1,
+                implicit: false,
+                status: PlanStatus::Active,
+                summary: "2-change plan".into(),
+                plan_yaml: "plan_version: 1\nsummary: 2-change\nchanges:\n  - id: ch-1\n    title: One\n    target_repos: [todoapp]\n  - id: ch-2\n    title: Two\n    target_repos: [todoapp]\n    depends_on: [ch-1]\n".into(),
+                delivery_override_json: None,
+                created_at_ms: now_ms,
+                approved_at_ms: Some(now_ms),
+            })
+            .unwrap();
+        let ch_ws = RequirementWorkspace::new(
+            repo_dir.to_string_lossy().into_owned(),
+            vec![RepoWorktree {
+                repo_id: repo_id.clone(),
+                slug: "todoapp".into(),
+                path: repo_dir.to_string_lossy().into_owned(),
+                branch: "factory/ch-1".into(),
+                base_ref: "main".into(),
+            }],
+        )
+        .unwrap();
+        store
+            .upsert_change(&Change {
+                id: ch1_id.clone(),
+                plan_id: plan_id.clone(),
+                run_id: started.run_id.clone(),
+                slug: "ch-1".into(),
+                title: "One".into(),
+                depends_on: vec![],
+                target_repos: vec![repo_id.clone()],
+                acceptance_criteria: vec![],
+                workspace: ch_ws.clone(),
+                branch_strategy: BranchStrategy::RebaseOnMain,
+                status: ChangeStatus::WaitingForExternal,
+                current_stage: Some("pr_review_wait".into()),
+                review_cycle_count: 0,
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+                merged_at_ms: None,
+            })
+            .unwrap();
+        store
+            .upsert_change(&Change {
+                id: ch2_id.clone(),
+                plan_id: plan_id.clone(),
+                run_id: started.run_id.clone(),
+                slug: "ch-2".into(),
+                title: "Two".into(),
+                depends_on: vec![ch1_id.clone()],
+                target_repos: vec![repo_id.clone()],
+                acceptance_criteria: vec![],
+                workspace: ch_ws,
+                branch_strategy: BranchStrategy::RebaseOnMain,
+                status: ChangeStatus::Queued,
+                current_stage: None,
+                review_cycle_count: 0,
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+                merged_at_ms: None,
+            })
+            .unwrap();
+        store
+            .upsert_change_repo_pr(&ChangeRepoPr {
+                id: "pr-ch-1".into(),
+                run_id: started.run_id.clone(),
+                plan_id: plan_id.clone(),
+                change_id: ch1_id.clone(),
+                repo_id: repo_id.clone(),
+                repo_slug: "todoapp".into(),
+                branch: "factory/ch-1".into(),
+                base_branch: "main".into(),
+                merge_order: 0,
+                pr_number: Some(1),
+                pr_url: Some("https://github.com/example/todoapp/pull/1".into()),
+                expected_head_sha: Some("sha-head-1".into()),
+                remote_head_sha: Some("sha-head-1".into()),
+                pre_push_remote_sha: None,
+                pending_push_head_sha: None,
+                parent_change_id: None,
+                branch_point_sha: None,
+                restack_state: RestackState::Idle,
+                merge_commit_sha: None,
+                state: ChangePrState::Open,
+                cursor_json: "{}".into(),
+                updated_at_ms: now_ms,
+            })
+            .unwrap();
+        store
+            .upsert_stage_attempt(&StageAttempt {
+                id: wait_att_id.clone(),
+                run_id: started.run_id.clone(),
+                change_id: Some(ch1_id.clone()),
+                stage_id: "pr_review_wait".into(),
+                stage_kind: StageKind::Wait,
+                board_column: SemanticBoardColumn::PrAndMerge,
+                stage_label: Some("PR Awaiting Review".into()),
+                attempt_no: 1,
+                parent_attempt_id: None,
+                transition_reason: Some("pass".into()),
+                node_id: None,
+                harness_id: None,
+                persona_id: None,
+                mux_handle: None,
+                last_event_offset: 0,
+                status: StageAttemptStatus::WaitingForExternal,
+                verdict: None,
+                outcome_transition: None,
+                intervention_reason: None,
+                started_at_ms: now_ms,
+                ended_at_ms: None,
+            })
+            .unwrap();
+        store
+            .upsert_external_wait(&ExternalWait {
+                id: wait_id.clone(),
+                run_id: started.run_id.clone(),
+                attempt_id: wait_att_id.clone(),
+                plugin_id: "pr-sensor".into(),
+                status: ExternalWaitStatus::Pending,
+                sensor_config_json: r#"{"poll_interval_secs":0}"#.into(),
+                created_at_ms: now_ms,
+                resolved_at_ms: None,
+                consumed_at_ms: None,
+            })
+            .unwrap();
+    }
+
+    // 3. Fix 2: First poll with `approved_on_merge = false` escalates to NeedsIntervention AND
+    //    durably persists the non-final merge violation `intervention_reason` on Run & attempt!
+    let _ = state
+        .engine
+        .poll_external_waits_for_run(&state.store, &started.run_id, now_ms + 1000)
+        .await
+        .unwrap();
+    {
+        let store = state.store.lock().unwrap();
+        let run = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == started.run_id)
+            .unwrap();
+        assert_eq!(run.status, RunStatus::NeedsIntervention);
+        assert!(
+            run.intervention_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("approved_green=false"),
+            "non_final_merge_violation reason MUST be persisted on Run: {:?}",
+            run.intervention_reason
+        );
+        let att = store
+            .list_stage_attempts(Some(&started.run_id))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == wait_att_id)
+            .unwrap();
+        assert_eq!(att.status, StageAttemptStatus::NeedsIntervention);
+        assert!(
+            att.intervention_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("approved_green=false")
+        );
+    }
+
+    // 4. Fix 3: Flip `approved_on_merge = true` and call `POST /api/runs/{id}/intervene` (`retry_stage`)
+    //    on the stuck `kind: wait` stage (`pr_review_wait`)! Must NOT fail with `has no persona to retry`;
+    //    must open a fresh ExternalWait, poll immediately, mark Change 1 Merged, and clear NeedsIntervention!
+    *approved_flag.lock().unwrap() = true;
+    let r_retry = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/runs/{}/intervene", started.run_id))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"action":"retry_stage"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r_retry.status(),
+        StatusCode::OK,
+        "RetryStage on kind:wait pr_review_wait MUST succeed"
+    );
+    let retry_resp: InterveneRunResponse = json_body(r_retry).await;
+    assert!(retry_resp.ok);
+    {
+        let store = state.store.lock().unwrap();
+        let ch1 = store
+            .list_changes(Some(&started.run_id), None)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == ch1_id)
+            .unwrap();
+        assert_eq!(
+            ch1.status,
+            ChangeStatus::Merged,
+            "retrying pr_review_wait must immediately poll and mark Change 1 Merged"
+        );
+        let run = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == started.run_id)
+            .unwrap();
+        assert_ne!(run.status, RunStatus::NeedsIntervention);
+        assert!(run.intervention_reason.is_none());
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[derive(Clone, Copy)]
+enum ScriptedPrMode {
+    ClosedWithoutMerge,
+    OmittedLiveStateNoEvents,
+    MergedUnapproved,
+    MergedApproved,
+}
+
+struct ScriptedPrPlugin {
+    mode: Arc<Mutex<ScriptedPrMode>>,
+}
+
+#[async_trait]
+impl PrSensorPlugin for ScriptedPrPlugin {
+    fn plugin_id(&self) -> &str {
+        "pr-sensor"
+    }
+    fn program_display(&self) -> Option<String> {
+        Some("/usr/local/bin/pr-plugin".into())
+    }
+    async fn poll_pr(&self, req: &PrPollRequest) -> PluginResult<PrPollResponse> {
+        let mode = *self.mode.lock().unwrap();
+        match mode {
+            ScriptedPrMode::ClosedWithoutMerge => Ok(PrPollResponse {
+                events: vec![ExternalEvent::PrClosedWithoutMerge {
+                    change_id: req.change_id.clone(),
+                    repo_id: req.repo_id.clone(),
+                    pr_number: req.pr_number,
+                    external_event_id: format!("closed:{}:sha-head-2", req.pr_number),
+                    ts_ms: chrono::Utc::now().timestamp_millis(),
+                }],
+                next_cursor_json: "{}".into(),
+                live_head_sha: Some("sha-head-2".into()),
+                live_base_branch: Some("main".into()),
+                live_state: Some(ChangePrState::ClosedWithoutMerge),
+                approved_and_green_for_head_and_base: false,
+            }),
+            ScriptedPrMode::OmittedLiveStateNoEvents => Ok(PrPollResponse {
+                events: vec![],
+                next_cursor_json: "{}".into(),
+                live_head_sha: Some("sha-head-2".into()),
+                live_base_branch: Some("main".into()),
+                live_state: None,
+                approved_and_green_for_head_and_base: false,
+            }),
+            ScriptedPrMode::MergedUnapproved | ScriptedPrMode::MergedApproved => {
+                let approved = matches!(mode, ScriptedPrMode::MergedApproved);
+                Ok(PrPollResponse {
+                    events: vec![ExternalEvent::PrMerged {
+                        change_id: req.change_id.clone(),
+                        repo_id: req.repo_id.clone(),
+                        pr_number: req.pr_number,
+                        external_event_id: format!("merged:{}:sha-head-2", req.pr_number),
+                        merge_commit_sha: "merge-commit-2".into(),
+                        merged_into_branch: "main".into(),
+                        merged_by: Some("leika".into()),
+                        ts_ms: chrono::Utc::now().timestamp_millis(),
+                    }],
+                    next_cursor_json: "{}".into(),
+                    live_head_sha: Some("sha-head-2".into()),
+                    live_base_branch: Some("main".into()),
+                    live_state: Some(ChangePrState::Merged),
+                    approved_and_green_for_head_and_base: approved,
+                })
+            }
+        }
+    }
+    async fn retarget_base(&self, _req: &PrRetargetBaseRequest) -> PluginResult<()> {
+        Ok(())
+    }
+    async fn merge_pr(&self, _req: &PrMergeRequest) -> PluginResult<PrMergeResponse> {
+        Ok(PrMergeResponse {
+            merged: true,
+            already_merged_externally: false,
+            pending: false,
+            merge_commit_sha: Some("merge-commit-2".into()),
+            merged_into_branch: Some("main".into()),
+            head_sha: Some("sha-head-2".into()),
+        })
+    }
+}
+
+#[tokio::test]
+async fn closed_pr_retry_re_escalates_stacked_merged_parent_stays_merged_and_controller_wait_retry_respects_max_cycles()
+ {
+    let tmp = std::env::temp_dir().join(format!(
+        "factoryd-wait-edges-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let cfg_dir = tmp.join("cfg");
+    let repo_dir = tmp.join("repo");
+    init_git_repo(&repo_dir);
+    config_dir::init_config_dir(&cfg_dir, &config_dir::ConfigInitOptions { empty: false }).unwrap();
+
+    let mode = Arc::new(Mutex::new(ScriptedPrMode::ClosedWithoutMerge));
+    let pr_plugin: Arc<dyn PrSensorPlugin> = Arc::new(ScriptedPrPlugin { mode: mode.clone() });
+
+    let work_root = cfg_dir.join("work");
+    let store = FactoryStore::open(cfg_dir.join("state.db")).unwrap();
+    let state = AppState::new_with_pr_plugin(
+        store,
+        Arc::new(LocalTransport::new(NodeId::local())),
+        Arc::new(DummyMux),
+        Arc::new(PiHarnessAdapter::new()),
+        work_root,
+        false,
+        Some(pr_plugin),
+    );
+    state.configure_local_config_dir(cfg_dir.clone()).unwrap();
+    state.ensure_live_defaults().unwrap();
+    let app = build_app(state.clone());
+
+    let proj: CreateProjectResponse = json_body(
+        app.clone()
+            .oneshot(
+                Request::post("/api/projects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&CreateProjectRequest {
+                            slug: "stack".into(),
+                            name: "Stack".into(),
+                            memory_root: None,
+                            trust_project_pi: false,
+                            strict_arch_blocking: false,
+                            default_harness_id: None,
+                            repositories: vec![CreateRepositoryInput {
+                                slug: "todoapp".into(),
+                                local_path: repo_dir.to_string_lossy().into_owned(),
+                                git_url: None,
+                                rel_path: None,
+                                default_branch: "main".into(),
+                                arch_role: "web".into(),
+                                in_repo_memory_paths: vec![],
+                            }],
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let repo_id = proj.repositories[0].id.clone();
+
+    let started: StartRequirementResponse = json_body(
+        app.clone()
+            .oneshot(
+                Request::post("/api/requirements/start")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&StartRequirementRequest {
+                            project_id: proj.project.id.clone(),
+                            title: "Stacked edge cases".into(),
+                            description: "Closed PR retry, stacked parent, controller wait retry"
+                                .into(),
+                            target_repo_ids: vec![repo_id.clone()],
+                            work_kind: Some(RequirementWorkKind::Story),
+                            workflow_yaml: None,
+                            workflow_id: Some("feature-sdlc-v2".into()),
+                            harness_id: None,
+                            node_id: None,
+                            node_group_id: None,
+                            parent_run_id: None,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let plan_id = "plan-stack-1".to_string();
+    let ch1_id = "ch-parent".to_string();
+    let ch2_id = "ch-child".to_string();
+    let ch_ws = RequirementWorkspace::new(
+        repo_dir.to_string_lossy().into_owned(),
+        vec![RepoWorktree {
+            repo_id: repo_id.clone(),
+            slug: "todoapp".into(),
+            path: repo_dir.to_string_lossy().into_owned(),
+            branch: "factory/ch-child".into(),
+            base_ref: "main".into(),
+        }],
+    )
+    .unwrap();
+    {
+        let store = state.store.lock().unwrap();
+        let mut init_att = store
+            .list_stage_attempts(Some(&started.run_id))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == started.attempt_id)
+            .unwrap();
+        init_att.status = StageAttemptStatus::Succeeded;
+        init_att.verdict = Some(StageVerdict::Pass);
+        init_att.ended_at_ms = Some(now_ms);
+        store.upsert_stage_attempt(&init_att).unwrap();
+
+        let mut run = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == started.run_id)
+            .unwrap();
+        run.status = RunStatus::WaitingForExternal;
+        run.current_stage = "pr_review_wait".into();
+        run.workspace_materialized = true;
+        store.upsert_run(&run).unwrap();
+
+        store
+            .upsert_plan(&Plan {
+                id: plan_id.clone(),
+                run_id: started.run_id.clone(),
+                version: 1,
+                implicit: false,
+                status: PlanStatus::Active,
+                summary: "stacked".into(),
+                plan_yaml: "plan_version: 1\nsummary: stacked\nchanges:\n  - id: ch-parent\n    title: Parent\n    target_repos: [todoapp]\n  - id: ch-child\n    title: Child\n    target_repos: [todoapp]\n    depends_on: [ch-parent]\n".into(),
+                delivery_override_json: None,
+                created_at_ms: now_ms,
+                approved_at_ms: Some(now_ms),
+            })
+            .unwrap();
+        // Parent Change 1 is ALREADY cleanly Merged!
+        store
+            .upsert_change(&Change {
+                id: ch1_id.clone(),
+                plan_id: plan_id.clone(),
+                run_id: started.run_id.clone(),
+                slug: "ch-parent".into(),
+                title: "Parent".into(),
+                depends_on: vec![],
+                target_repos: vec![repo_id.clone()],
+                acceptance_criteria: vec![],
+                workspace: ch_ws.clone(),
+                branch_strategy: BranchStrategy::Stacked,
+                status: ChangeStatus::Merged,
+                current_stage: Some("pr_review_wait".into()),
+                review_cycle_count: 0,
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+                merged_at_ms: Some(now_ms),
+            })
+            .unwrap();
+        store
+            .upsert_change(&Change {
+                id: ch2_id.clone(),
+                plan_id: plan_id.clone(),
+                run_id: started.run_id.clone(),
+                slug: "ch-child".into(),
+                title: "Child".into(),
+                depends_on: vec![ch1_id.clone()],
+                target_repos: vec![repo_id.clone()],
+                acceptance_criteria: vec![],
+                workspace: ch_ws,
+                branch_strategy: BranchStrategy::Stacked,
+                status: ChangeStatus::WaitingForExternal,
+                current_stage: Some("pr_review_wait".into()),
+                review_cycle_count: 0,
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+                merged_at_ms: None,
+            })
+            .unwrap();
+        store
+            .upsert_change_repo_pr(&ChangeRepoPr {
+                id: "pr-parent".into(),
+                run_id: started.run_id.clone(),
+                plan_id: plan_id.clone(),
+                change_id: ch1_id.clone(),
+                repo_id: repo_id.clone(),
+                repo_slug: "todoapp".into(),
+                branch: "factory/ch-parent".into(),
+                base_branch: "main".into(),
+                merge_order: 0,
+                pr_number: Some(1),
+                pr_url: Some("https://github.com/example/todoapp/pull/1".into()),
+                expected_head_sha: Some("sha-head-1".into()),
+                remote_head_sha: Some("sha-head-1".into()),
+                pre_push_remote_sha: None,
+                pending_push_head_sha: None,
+                parent_change_id: None,
+                branch_point_sha: None,
+                restack_state: RestackState::Idle,
+                merge_commit_sha: Some("merge-1".into()),
+                state: ChangePrState::Merged,
+                cursor_json: "{}".into(),
+                updated_at_ms: now_ms,
+            })
+            .unwrap();
+        store
+            .upsert_change_repo_pr(&ChangeRepoPr {
+                id: "pr-child".into(),
+                run_id: started.run_id.clone(),
+                plan_id: plan_id.clone(),
+                change_id: ch2_id.clone(),
+                repo_id: repo_id.clone(),
+                repo_slug: "todoapp".into(),
+                branch: "factory/ch-child".into(),
+                base_branch: "main".into(),
+                merge_order: 1,
+                pr_number: Some(2),
+                pr_url: Some("https://github.com/example/todoapp/pull/2".into()),
+                expected_head_sha: Some("sha-head-2".into()),
+                remote_head_sha: Some("sha-head-2".into()),
+                pre_push_remote_sha: None,
+                pending_push_head_sha: None,
+                parent_change_id: Some(ch1_id.clone()),
+                branch_point_sha: None,
+                restack_state: RestackState::Idle,
+                merge_commit_sha: None,
+                state: ChangePrState::Open,
+                cursor_json: "{}".into(),
+                updated_at_ms: now_ms,
+            })
+            .unwrap();
+        store
+            .upsert_stage_attempt(&StageAttempt {
+                id: "att-child-wait-1".into(),
+                run_id: started.run_id.clone(),
+                change_id: Some(ch2_id.clone()),
+                stage_id: "pr_review_wait".into(),
+                stage_kind: StageKind::Wait,
+                board_column: SemanticBoardColumn::PrAndMerge,
+                stage_label: Some("PR Awaiting Review".into()),
+                attempt_no: 1,
+                parent_attempt_id: None,
+                transition_reason: Some("pass".into()),
+                node_id: None,
+                harness_id: None,
+                persona_id: None,
+                mux_handle: None,
+                last_event_offset: 0,
+                status: StageAttemptStatus::WaitingForExternal,
+                verdict: None,
+                outcome_transition: None,
+                intervention_reason: None,
+                started_at_ms: now_ms,
+                ended_at_ms: None,
+            })
+            .unwrap();
+        store
+            .upsert_external_wait(&ExternalWait {
+                id: "wait-child-1".into(),
+                run_id: started.run_id.clone(),
+                attempt_id: "att-child-wait-1".into(),
+                plugin_id: "pr-sensor".into(),
+                status: ExternalWaitStatus::Pending,
+                sensor_config_json: r#"{"poll_interval_secs":0}"#.into(),
+                created_at_ms: now_ms,
+                resolved_at_ms: None,
+                consumed_at_ms: None,
+            })
+            .unwrap();
+    }
+
+    // 1. P1 #2 (Closed PR across two wait generations): PR #2 is ClosedWithoutMerge -> escalates
+    //    with specific resolver diagnostic -> operator retries while still closed -> MUST immediately
+    //    re-escalate to NeedsIntervention instead of hanging in WaitingForExternal!
+    state
+        .engine
+        .poll_external_waits_for_run(&state.store, &started.run_id, now_ms + 1000)
+        .await
+        .unwrap();
+    {
+        let store = state.store.lock().unwrap();
+        let run = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == started.run_id)
+            .unwrap();
+        assert_eq!(run.status, RunStatus::NeedsIntervention);
+        assert!(
+            run.intervention_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("closed_without_merge"),
+            "closed_without_merge escalation reason must be preserved: {:?}",
+            run.intervention_reason
+        );
+    }
+    let r_closed_retry = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/runs/{}/intervene", started.run_id))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"action":"retry_stage"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_closed_retry.status(), StatusCode::OK);
+    {
+        let store = state.store.lock().unwrap();
+        let run = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == started.run_id)
+            .unwrap();
+        assert_eq!(
+            run.status,
+            RunStatus::NeedsIntervention,
+            "retrying an unchanged closed PR MUST re-escalate immediately, never hang in WaitingForExternal"
+        );
+    }
+
+    // 1b. P1 r2 regression: if the PR was previously persisted as ClosedWithoutMerge, and a retry
+    //     receives a response that OMITS `live_state: None`, sensor MUST NOT mistake stale persisted
+    //     closure for live closure (stays WaitingForExternal cleanly)!
+    *mode.lock().unwrap() = ScriptedPrMode::OmittedLiveStateNoEvents;
+    let r_omitted = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/runs/{}/intervene", started.run_id))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"action":"retry_stage"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_omitted.status(), StatusCode::OK);
+    {
+        let store = state.store.lock().unwrap();
+        let run = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == started.run_id)
+            .unwrap();
+        assert_eq!(
+            run.status,
+            RunStatus::WaitingForExternal,
+            "poll response omitting live_state MUST NOT re-escalate from stale persisted ClosedWithoutMerge"
+        );
+    }
+
+    // 2. P1 #3 (Stacked already-merged parent stays Merged!): Switch PR #2 to MergedUnapproved
+    //    (and live state back to Open before poll), poll -> child escalates for approved_green=false,
+    //    but ALREADY-MERGED parent Change 1 MUST stay `Merged` (never demoted to NeedsIntervention)!
+    {
+        let store = state.store.lock().unwrap();
+        let mut pr2 = store
+            .list_change_repo_prs(Some(&ch2_id))
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == "pr-child")
+            .unwrap();
+        pr2.state = ChangePrState::Open;
+        store.upsert_change_repo_pr(&pr2).unwrap();
+    }
+    *mode.lock().unwrap() = ScriptedPrMode::MergedUnapproved;
+    state
+        .engine
+        .poll_external_waits_for_run(&state.store, &started.run_id, now_ms + 120_000)
+        .await
+        .unwrap();
+    {
+        let store = state.store.lock().unwrap();
+        let ch1 = store
+            .list_changes(Some(&started.run_id), None)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == ch1_id)
+            .unwrap();
+        assert_eq!(
+            ch1.status,
+            ChangeStatus::Merged,
+            "already-merged stacked parent MUST NOT be demoted to NeedsIntervention on child-only failure"
+        );
+        let ch2 = store
+            .list_changes(Some(&started.run_id), None)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == ch2_id)
+            .unwrap();
+        assert_eq!(ch2.status, ChangeStatus::NeedsIntervention);
+    }
+
+    // 3. P2 #6 (Controller wait retry below max_cycles AND exhausted max_cycles):
+    //    First test controller `retry_stage` below max_cycles (attempt 4 <= 5) with MergedApproved!
+    *mode.lock().unwrap() = ScriptedPrMode::MergedApproved;
+    let ctrl_att_id = "att-ctrl-wait-retry".to_string();
+    {
+        let store = state.store.lock().unwrap();
+        let stuck_wait_id = store
+            .list_stage_attempts(Some(&started.run_id))
+            .unwrap()
+            .into_iter()
+            .filter(|a| {
+                a.change_id.as_deref() == Some(ch2_id.as_str()) && a.stage_id == "pr_review_wait"
+            })
+            .max_by_key(|a| a.attempt_no)
+            .unwrap()
+            .id;
+        store
+            .upsert_stage_attempt(&StageAttempt {
+                id: ctrl_att_id.clone(),
+                run_id: started.run_id.clone(),
+                change_id: Some(ch2_id.clone()),
+                stage_id: CONTROLLER_RECOVER_STAGE_ID.into(),
+                stage_kind: StageKind::Harness,
+                board_column: SemanticBoardColumn::PrAndMerge,
+                stage_label: Some("Controller".into()),
+                attempt_no: 1,
+                parent_attempt_id: Some(stuck_wait_id),
+                transition_reason: Some("operator_controller_recover".into()),
+                node_id: Some(NodeId::local()),
+                harness_id: Some(DEFAULT_HARNESS_ID.into()),
+                persona_id: Some("factory-controller".into()),
+                mux_handle: None,
+                last_event_offset: 0,
+                status: StageAttemptStatus::Succeeded,
+                verdict: Some(StageVerdict::Pass),
+                outcome_transition: Some("retry_stage".into()),
+                intervention_reason: None,
+                started_at_ms: now_ms + 5000,
+                ended_at_ms: Some(now_ms + 5100),
+            })
+            .unwrap();
+    }
+    let ctrl_out = state
+        .engine
+        .advance_after_stage_completion(
+            &state.store,
+            &started.run_id,
+            &ctrl_att_id,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        ctrl_out.decision,
+        factory_engine::DagDecision::AdvanceStage { .. }
+    ));
+    {
+        let store = state.store.lock().unwrap();
+        let ch2 = store
+            .list_changes(Some(&started.run_id), None)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == ch2_id)
+            .unwrap();
+        assert_eq!(
+            ch2.status,
+            ChangeStatus::Merged,
+            "controller retry_stage on kind:wait below max_cycles MUST consume controller and advance Change 2 to Merged"
+        );
+        // Verify controller attempt was directly consumed via `is_attempt_consumed`!
+        assert!(
+            store.is_attempt_consumed(&ctrl_att_id).unwrap(),
+            "controller attempt MUST be durably marked consumed"
+        );
+    }
+
+    // 4. Exhausted max_cycles (attempt_no 5 -> next 6 > 5): controller `retry_stage` MUST NOT create
+    //    a replacement wait and MUST record max_cycles exhaustion diagnosis!
+    let ctrl_cap_id = "att-ctrl-cap".to_string();
+    {
+        let store = state.store.lock().unwrap();
+        // Put child back in NeedsIntervention at attempt_no = 5 (pr_review_wait max_cycles = 5)
+        let mut ch2 = store
+            .list_changes(Some(&started.run_id), None)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == ch2_id)
+            .unwrap();
+        ch2.status = ChangeStatus::NeedsIntervention;
+        store.upsert_change(&ch2).unwrap();
+        let mut run = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == started.run_id)
+            .unwrap();
+        run.status = RunStatus::NeedsIntervention;
+        store.upsert_run(&run).unwrap();
+        store
+            .upsert_stage_attempt(&StageAttempt {
+                id: "att-child-wait-5".into(),
+                run_id: started.run_id.clone(),
+                change_id: Some(ch2_id.clone()),
+                stage_id: "pr_review_wait".into(),
+                stage_kind: StageKind::Wait,
+                board_column: SemanticBoardColumn::PrAndMerge,
+                stage_label: Some("PR Awaiting Review".into()),
+                attempt_no: 5,
+                parent_attempt_id: None,
+                transition_reason: Some("pass".into()),
+                node_id: None,
+                harness_id: None,
+                persona_id: None,
+                mux_handle: None,
+                last_event_offset: 0,
+                status: StageAttemptStatus::NeedsIntervention,
+                verdict: None,
+                outcome_transition: None,
+                intervention_reason: Some("capped".into()),
+                started_at_ms: now_ms + 9000,
+                ended_at_ms: Some(now_ms + 9000),
+            })
+            .unwrap();
+        store
+            .upsert_stage_attempt(&StageAttempt {
+                id: ctrl_cap_id.clone(),
+                run_id: started.run_id.clone(),
+                change_id: Some(ch2_id.clone()),
+                stage_id: CONTROLLER_RECOVER_STAGE_ID.into(),
+                stage_kind: StageKind::Harness,
+                board_column: SemanticBoardColumn::PrAndMerge,
+                stage_label: Some("Controller".into()),
+                attempt_no: 2,
+                parent_attempt_id: Some("att-child-wait-5".into()),
+                transition_reason: Some("operator_controller_recover".into()),
+                node_id: Some(NodeId::local()),
+                harness_id: Some(DEFAULT_HARNESS_ID.into()),
+                persona_id: Some("factory-controller".into()),
+                mux_handle: None,
+                last_event_offset: 0,
+                status: StageAttemptStatus::Succeeded,
+                verdict: Some(StageVerdict::Pass),
+                outcome_transition: Some("retry_stage".into()),
+                intervention_reason: None,
+                started_at_ms: now_ms + 10_000,
+                ended_at_ms: Some(now_ms + 10_100),
+            })
+            .unwrap();
+    }
+    let total_waits_before = state
+        .store
+        .lock()
+        .unwrap()
+        .list_external_waits(Some(&started.run_id), false)
+        .unwrap()
+        .len();
+    let cap_out = state
+        .engine
+        .advance_after_stage_completion(
+            &state.store,
+            &started.run_id,
+            &ctrl_cap_id,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        cap_out.decision,
+        factory_engine::DagDecision::EscalateUnroutableBlocker { .. }
+    ));
+    {
+        let store = state.store.lock().unwrap();
+        let total_waits_after = store
+            .list_external_waits(Some(&started.run_id), false)
+            .unwrap()
+            .len();
+        assert_eq!(
+            total_waits_after, total_waits_before,
+            "exhausted max_cycles MUST NOT create any replacement ExternalWait (pending or resolved)"
+        );
+        assert!(
+            store.is_attempt_consumed(&ctrl_cap_id).unwrap(),
+            "exhausted-cap controller attempt MUST be consumed"
+        );
+        let run = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == started.run_id)
+            .unwrap();
+        assert!(
+            run.intervention_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("max_cycles"),
+            "exhausted max_cycles diagnosis MUST be durably persisted on Run: {:?}",
+            run.intervention_reason
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

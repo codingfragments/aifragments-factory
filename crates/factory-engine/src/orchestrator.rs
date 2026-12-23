@@ -134,6 +134,30 @@ impl FactoryEngine {
         }
     }
 
+    /// Return live plugin metadata for the attached external PR sensor/ops plugin (`--pr-plugin` /
+    /// `FACTORY_PR_PLUGIN_CMD`) so Hub → Plugins accurately displays active stdio RPC plugins.
+    pub fn pr_plugin_info(&self) -> Option<PluginRecord> {
+        let plugin = self.pr_plugin.as_ref()?;
+        let pid = plugin.plugin_id().to_string();
+        let msg = match plugin.program_display() {
+            Some(cmd) => format!("Active external JSON-RPC stdio PR plugin (`{cmd}`)"),
+            None => "Active external JSON-RPC stdio PR plugin".into(),
+        };
+        Some(PluginRecord {
+            id: pid.clone(),
+            name: format!("External PR Sensor ({pid})"),
+            version: "json-rpc-2.0".into(),
+            builtin: false,
+            capabilities: vec![
+                "pr.poll".into(),
+                "pr.retarget_base".into(),
+                "pr.merge".into(),
+            ],
+            status: PluginStatus::Active,
+            message: Some(msg),
+        })
+    }
+
     /// Select and validate a compatible `(Node, HarnessProfile)` pair at Run instantiation,
     /// supporting explicit `node_id`, `node_group_id` (intersecting `NodeGroup.provided_harnesses`
     /// with member `Node.provided_harnesses` and picking the least-loaded reachable online node),
@@ -9347,6 +9371,77 @@ impl FactoryEngine {
             }
         }
         if is_pass && transition == "retry_stage" {
+            // Support retrying `kind: wait` stages (e.g. `pr_review_wait`) by opening a fresh
+            // `WaitingForExternal` attempt + pending `ExternalWait` and polling immediately!
+            if let Some(wait_stage_spec) = Self::resolve_wait_stage_for_retry(run, &stuck_attempt) {
+                let (retry_attempt, retry_wait) = build_wait_stage_and_external_wait(
+                    prior_attempts,
+                    &run.id,
+                    stuck_attempt.change_id.as_deref(),
+                    &wait_stage_spec,
+                    Some(&stuck_attempt.id),
+                    Some("controller_retry"),
+                    now_ms,
+                )?;
+                if let Some(cap) = wait_stage_spec.max_cycles
+                    && retry_attempt.attempt_no > cap
+                {
+                    let diag = format!(
+                        "Controller recommended retrying wait stage `{}` (`{controller_summary}`), but workflow max_cycles ({cap}) is exhausted; use explicit Retry Stage to override.",
+                        stuck_attempt.stage_id
+                    );
+                    with_store(store, |s| {
+                        s.commit_controller_diagnosis_atomic(
+                            &run.id,
+                            &controller_attempt.id,
+                            &stuck_attempt.stage_id,
+                            stuck_attempt.change_id.as_deref(),
+                            &diag,
+                            now_ms,
+                        )?;
+                        Ok(())
+                    })?;
+                    return Ok(StageAdvanceOutcome {
+                        decision: DagDecision::EscalateUnroutableBlocker {
+                            stage_id: stuck_attempt.stage_id.clone(),
+                            reason: diag,
+                        },
+                        launched_attempt: None,
+                        opened_gate: None,
+                        arch_report: None,
+                        docs_summary: None,
+                    });
+                }
+                with_store(store, |s| {
+                    s.commit_controller_wait_retry_atomic(
+                        &run.id,
+                        &controller_attempt.id,
+                        &stuck_attempt.id,
+                        &retry_attempt,
+                        &retry_wait,
+                        now_ms,
+                    )?;
+                    Ok(())
+                })?;
+                if let Ok(mut guard) = self.wait_last_polled_ms.lock() {
+                    guard.remove(&retry_wait.id);
+                }
+                let _ = self
+                    .poll_external_waits_for_run(store, &run.id, now_ms)
+                    .await;
+                return Ok(StageAdvanceOutcome {
+                    decision: DagDecision::AdvanceStage {
+                        next_stage_id: retry_attempt.stage_id.clone(),
+                        next_attempt_no: retry_attempt.attempt_no,
+                        reason: "controller_retry".into(),
+                    },
+                    launched_attempt: Some(retry_attempt),
+                    opened_gate: None,
+                    arch_report: None,
+                    docs_summary: None,
+                });
+            }
+
             let (next_attempt_no, max_retries, persona, stage_label, board_column, base_prompt) =
                 match self.prepare_retry_stage_metadata(
                     store,
@@ -9622,6 +9717,30 @@ impl FactoryEngine {
         Ok((llm_arch, docs_diff, mem_props))
     }
 
+    /// Return the Workflow v2 `WorkflowStageSpecV2` when `stuck_attempt` is a `kind: wait` stage
+    /// (e.g. `pr_review_wait`) that can be retried by opening a fresh `ExternalWait` instead of
+    /// spawning a harness persona.
+    fn resolve_wait_stage_for_retry(
+        run: &Run,
+        stuck_attempt: &StageAttempt,
+    ) -> Option<WorkflowStageSpecV2> {
+        if is_legacy_v1_yaml(&run.workflow_yaml) {
+            return None;
+        }
+        let wf_v2 = parse_and_validate_workflow_v2(&run.workflow_yaml).ok()?;
+        let stage_spec = find_stage_v2(
+            &wf_v2,
+            &stuck_attempt.stage_id,
+            stuck_attempt.change_id.is_some(),
+        )
+        .ok()?;
+        if stage_spec.kind == StageKind::Wait {
+            Some(stage_spec.clone())
+        } else {
+            None
+        }
+    }
+
     #[allow(clippy::type_complexity)]
     fn prepare_retry_stage_metadata(
         &self,
@@ -9814,6 +9933,58 @@ impl FactoryEngine {
 
         match action {
             InterveneAction::RetryStage => {
+                // Support explicit operator Retry Stage on `kind: wait` stages (e.g. `pr_review_wait`):
+                // opens a fresh `WaitingForExternal` attempt + pending `ExternalWait` and immediately
+                // triggers a sensor poll so already-merged PRs advance without waiting for the interval!
+                if let Some(wait_stage_spec) =
+                    Self::resolve_wait_stage_for_retry(&run, &stuck_attempt)
+                {
+                    let (retry_attempt, retry_wait) = build_wait_stage_and_external_wait(
+                        &prior_attempts,
+                        &run.id,
+                        stuck_attempt.change_id.as_deref(),
+                        &wait_stage_spec,
+                        Some(&stuck_attempt.id),
+                        Some("operator_retry"),
+                        now_ms,
+                    )?;
+                    with_store(store, |s| {
+                        s.create_operator_wait_retry_attempt_atomic(
+                            &run.id,
+                            &stuck_attempt.id,
+                            &retry_attempt,
+                            &retry_wait,
+                            now_ms,
+                        )?;
+                        Ok(())
+                    })?;
+                    if let Ok(mut guard) = self.wait_last_polled_ms.lock() {
+                        guard.remove(&retry_wait.id);
+                    }
+                    let triggered = self
+                        .poll_external_waits_for_run(store, &run.id, now_ms)
+                        .await
+                        .unwrap_or(0);
+                    return Ok(InterveneRunResponse {
+                        ok: true,
+                        run_id: run.id,
+                        action,
+                        attempt_id: Some(retry_attempt.id),
+                        gate_id: None,
+                        message: if triggered > 0 {
+                            format!(
+                                "Retried wait stage `{}` (attempt #{}) and immediately processed external sensor update",
+                                retry_attempt.stage_id, retry_attempt.attempt_no
+                            )
+                        } else {
+                            format!(
+                                "Retried wait stage `{}` as attempt #{} (awaiting external sensor)",
+                                retry_attempt.stage_id, retry_attempt.attempt_no
+                            )
+                        },
+                    });
+                }
+
                 self.teardown_stuck_attempt_pane_safe(store, &run.id, &stuck_attempt, now_ms)
                     .await?;
                 let (next_attempt_no, _max_r, persona, stage_label, board_column, base_prompt) =

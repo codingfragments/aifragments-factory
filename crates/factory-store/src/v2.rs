@@ -2588,8 +2588,10 @@ impl FactoryStore {
         successor_gate: Option<&GateRecord>,
         successor_wait: Option<&ExternalWait>,
         escalate_change_ids: &[String],
+        escalation_reason: Option<&str>,
         now_ms: i64,
     ) -> StoreResult<()> {
+        let clean_esc_reason = escalation_reason.map(str::trim).filter(|s| !s.is_empty());
         self.with_write_tx(|tx| {
             for pr in updated_prs {
                 self.upsert_change_repo_pr(pr)?;
@@ -2599,7 +2601,8 @@ impl FactoryStore {
             }
 
             // Observation-only escalation (e.g. non-final stacked merge violation): consume the
-            // wait & attempt so the broken PR is never re-polled, and escalate Change(s) + Run!
+            // wait & attempt so the broken PR is never re-polled, and escalate Change(s) + Run
+            // with the durable plain-English `intervention_reason` persisted!
             if !escalate_change_ids.is_empty() && triggered_transition.is_none() {
                 tx.execute(
                     "UPDATE external_waits
@@ -2611,9 +2614,12 @@ impl FactoryStore {
                 let ni_att = encode_enum(&StageAttemptStatus::NeedsIntervention)?;
                 tx.execute(
                     "UPDATE stage_attempts
-                     SET status = ?1, ended_at_ms = COALESCE(ended_at_ms, ?2), consumed_at_ms = ?2
-                     WHERE id = ?3 AND run_id = ?4 AND consumed_at_ms IS NULL",
-                    params![ni_att, now_ms, attempt_id, run_id],
+                     SET status = ?1,
+                         intervention_reason = COALESCE(?2, intervention_reason),
+                         ended_at_ms = COALESCE(ended_at_ms, ?3),
+                         consumed_at_ms = ?3
+                     WHERE id = ?4 AND run_id = ?5 AND consumed_at_ms IS NULL",
+                    params![ni_att, clean_esc_reason, now_ms, attempt_id, run_id],
                 )?;
                 let ni_ch = encode_enum(&ChangeStatus::NeedsIntervention)?;
                 let ni_run = encode_enum(&RunStatus::NeedsIntervention)?;
@@ -2625,8 +2631,12 @@ impl FactoryStore {
                     )?;
                 }
                 tx.execute(
-                    "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
-                    params![ni_run, now_ms, run_id],
+                    "UPDATE runs
+                     SET status = ?1,
+                         intervention_reason = COALESCE(?2, intervention_reason),
+                         updated_at_ms = ?3
+                     WHERE id = ?4",
+                    params![ni_run, clean_esc_reason, now_ms, run_id],
                 )?;
                 return Ok(());
             }
@@ -2662,12 +2672,25 @@ impl FactoryStore {
                 } else {
                     encode_enum(&StageAttemptStatus::Succeeded)?
                 };
+                let att_esc_reason = if !escalate_change_ids.is_empty() {
+                    clean_esc_reason
+                } else {
+                    None
+                };
                 let att_updated = tx.execute(
                     "UPDATE stage_attempts
                      SET status = ?1, verdict = 'pass', outcome_transition = ?2,
-                         ended_at_ms = COALESCE(ended_at_ms, ?3), consumed_at_ms = ?3
-                     WHERE id = ?4 AND run_id = ?5 AND consumed_at_ms IS NULL",
-                    params![final_att_status, transition_key, now_ms, attempt_id, run_id],
+                         intervention_reason = COALESCE(?3, intervention_reason),
+                         ended_at_ms = COALESCE(ended_at_ms, ?4), consumed_at_ms = ?4
+                     WHERE id = ?5 AND run_id = ?6 AND consumed_at_ms IS NULL",
+                    params![
+                        final_att_status,
+                        transition_key,
+                        att_esc_reason,
+                        now_ms,
+                        attempt_id,
+                        run_id
+                    ],
                 )?;
                 if att_updated != 1 {
                     return Err(StoreError::TransitionConflict(format!(
@@ -2705,8 +2728,12 @@ impl FactoryStore {
                         )?;
                     }
                     tx.execute(
-                        "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
-                        params![ni_run, now_ms, run_id],
+                        "UPDATE runs
+                         SET status = ?1,
+                             intervention_reason = COALESCE(?2, intervention_reason),
+                             updated_at_ms = ?3
+                         WHERE id = ?4",
+                        params![ni_run, clean_esc_reason, now_ms, run_id],
                     )?;
                     return Ok(());
                 }

@@ -381,6 +381,7 @@ pub fn evaluate_poll_batch_in_store_on_node(
     let mut approved_verified_by_pr_id: BTreeMap<String, bool> = BTreeMap::new();
     let mut live_head_by_pr_id: BTreeMap<String, String> = BTreeMap::new();
     let mut live_base_by_pr_id: BTreeMap<String, String> = BTreeMap::new();
+    let mut live_closed_pr_ids: BTreeSet<String> = BTreeSet::new();
     let mut updated_pr_ids: BTreeSet<String> = BTreeSet::new();
     let mut observed_new_count = 0usize;
 
@@ -404,6 +405,9 @@ pub fn evaluate_poll_batch_in_store_on_node(
             && st != ChangePrState::Merged
         {
             pr_row.state = st;
+        }
+        if resp.live_state == Some(ChangePrState::ClosedWithoutMerge) {
+            live_closed_pr_ids.insert(pr_row.id.clone());
         }
         approved_verified_by_pr_id
             .insert(pr_row.id.clone(), resp.approved_and_green_for_head_and_base);
@@ -485,6 +489,7 @@ pub fn evaluate_poll_batch_in_store_on_node(
             None,
             None,
             &[],
+            None,
             now_ms,
         )?;
         return Ok(SensorEvaluationOutcome::DeferredForTakeover {
@@ -551,8 +556,12 @@ pub fn evaluate_poll_batch_in_store_on_node(
                 )
             {
                 let mut esc_ids = vec![change_id.to_string()];
-                // P1 #8 (RFC-004 §5.2): Escalate BOTH child AND affected same-repo parent Change!
-                if let Some(ref pid) = pr_row.parent_change_id {
+                // P1 #8 (RFC-004 §5.2): Escalate affected same-repo parent ONLY when the parent is
+                // NOT already cleanly integrated (`parent_state != Some(Merged)`) — never demote an
+                // already-merged parent Change because of a child-only approval/check failure!
+                if let Some(ref pid) = pr_row.parent_change_id
+                    && parent_state != Some(ChangePrState::Merged)
+                {
                     esc_ids.push(pid.clone());
                 }
                 non_final_merge_violation = Some((
@@ -595,6 +604,7 @@ pub fn evaluate_poll_batch_in_store_on_node(
             None,
             None,
             &esc_ids,
+            Some(&reason),
             now_ms,
         )?;
         return Ok(SensorEvaluationOutcome::EscalatedIntervention { reason });
@@ -683,9 +693,14 @@ pub fn evaluate_poll_batch_in_store_on_node(
             .unwrap_or(true)
     };
 
+    // Authoritative LIVE closure from current poll responses ONLY (never stale persisted state
+    // when a subsequent plugin response omits `live_state: None`!).
+    let any_live_closed_without_merge = !live_closed_pr_ids.is_empty();
+
     let selected_transition: Option<&'static str> = if actionable
         .iter()
         .any(|(_, e)| matches!(e, ExternalEvent::PrClosedWithoutMerge { .. }))
+        || any_live_closed_without_merge
     {
         Some("closed_without_merge")
     } else if all_required_prs_present
@@ -787,6 +802,7 @@ pub fn evaluate_poll_batch_in_store_on_node(
             None,
             None,
             &[],
+            None,
             now_ms,
         )?;
         return Ok(SensorEvaluationOutcome::StillWaiting {
@@ -827,6 +843,7 @@ pub fn evaluate_poll_batch_in_store_on_node(
     let mut successor_wait: Option<ExternalWait> = None;
     let mut pending_control_entry: Option<TaskMemoryEntry> = None;
     let mut extra_escalate: Vec<String> = Vec::new();
+    let mut transition_escalation_reason: Option<String> = None;
 
     let mk_control = |payload: serde_json::Value| -> TaskMemoryEntry {
         let content = payload.to_string();
@@ -946,8 +963,12 @@ pub fn evaluate_poll_batch_in_store_on_node(
                         }
                     }
                 }
-                V2TransitionTarget::NeedsIntervention { .. } => {
+                V2TransitionTarget::NeedsIntervention { reason, .. } => {
                     extra_escalate.push(change_id.to_string());
+                    transition_escalation_reason = Some(format!(
+                        "External wait `{}` escalated via `{transition_key}`: {reason}",
+                        attempt.stage_id
+                    ));
                 }
                 V2TransitionTarget::ChangeDone => {
                     if transition_key == "merged_externally" {
@@ -1094,6 +1115,17 @@ pub fn evaluate_poll_batch_in_store_on_node(
         }
     }
 
+    let extra_escalate_reason = if !extra_escalate.is_empty() {
+        transition_escalation_reason.or_else(|| {
+            Some(format!(
+                "External wait `{}` escalated via transition `{transition_key}`",
+                attempt.stage_id
+            ))
+        })
+    } else {
+        None
+    };
+
     // Single atomic `BEGIN IMMEDIATE` compare-and-consume + durable successor/control commit!
     s.commit_external_wait_evaluation_atomic(
         run_id,
@@ -1110,6 +1142,7 @@ pub fn evaluate_poll_batch_in_store_on_node(
         successor_gate.as_ref(),
         successor_wait.as_ref(),
         &extra_escalate,
+        extra_escalate_reason.as_deref(),
         now_ms,
     )?;
 
