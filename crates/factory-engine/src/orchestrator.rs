@@ -8335,17 +8335,15 @@ impl FactoryEngine {
         Ok(())
     }
 
-    /// Archive final colored ANSI scrollback to `<stage_dir>/terminal.ansi` over `NodeTransport`
-    /// and cleanly close the Rex mux block for a terminal, already-consumed stage attempt
-    /// (PR 1 / feedback `fb-eb83bad6`), failing closed whenever Human Takeover is active!
-    pub async fn cleanup_completed_stage_pane(
+    /// Shared fail-closed eligibility guard for completed-stage Rex cleanup (PR 1 P0 #1):
+    /// checks SQLite terminal/consumed/unexited state, Run/Attempt/Change Human Takeover state,
+    /// optional expected handle identity, AND strict `bridge-cursor.json` takeover state!
+    async fn check_completed_pane_cleanup_eligible(
         &self,
         store: &Mutex<FactoryStore>,
         attempt_id: &str,
-    ) -> EngineResult<bool> {
-        const MAX_TERMINAL_ARCHIVE_BYTES: usize = 512 * 1024;
-        let now_ms = chrono::Utc::now().timestamp_millis();
-
+        expected_block_id: Option<&str>,
+    ) -> EngineResult<Option<(StageAttempt, MuxHandle)>> {
         let maybe_target: Option<(StageAttempt, MuxHandle)> = with_store(store, |s| {
             let Some(att) = s
                 .list_stage_attempts(None)?
@@ -8368,6 +8366,11 @@ impl FactoryEngine {
             let Some(handle) = att.mux_handle.clone() else {
                 return Ok(None);
             };
+            if let Some(exp_bid) = expected_block_id
+                && handle.block_id != exp_bid
+            {
+                return Ok(None);
+            }
             let run_paused = s
                 .list_runs()?
                 .into_iter()
@@ -8388,64 +8391,98 @@ impl FactoryEngine {
         })?;
 
         let Some((att, handle)) = maybe_target else {
+            return Ok(None);
+        };
+        if self
+            .assert_bridge_cursor_not_takeover(&att.id)
+            .await
+            .is_err()
+        {
+            return Ok(None);
+        }
+        Ok(Some((att, handle)))
+    }
+
+    /// Archive final colored ANSI scrollback to `<stage_dir>/terminal.ansi` over `NodeTransport`
+    /// and cleanly close the Rex mux block for a terminal, already-consumed stage attempt
+    /// (PR 1 / feedback `fb-eb83bad6`).
+    ///
+    /// Invariants:
+    /// - Revalidates BOTH SQLite takeover (Run/all attempts/all Changes) AND `bridge-cursor.json`
+    ///   immediately BEFORE capture AND immediately BEFORE `kill_block` (P0 #1).
+    /// - Propagates capture/write archival errors instead of destroying scrollback silently; only
+    ///   skips archival when the Rex block is already confirmed `Missing` (P1 #2).
+    /// - Only marks cleanup done when `kill_block` succeeds OR `block_status` confirms `Missing`
+    ///   (never retiring retained `--keep-open` `Exited` panes on failed `kill_block` — P1 #3).
+    pub async fn cleanup_completed_stage_pane(
+        &self,
+        store: &Mutex<FactoryStore>,
+        attempt_id: &str,
+    ) -> EngineResult<bool> {
+        const MAX_TERMINAL_ARCHIVE_BYTES: usize = 512 * 1024;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+
+        let Some((att, handle)) = self
+            .check_completed_pane_cleanup_eligible(store, attempt_id, None)
+            .await?
+        else {
             return Ok(false);
         };
 
-        // Fail-closed bridge-cursor takeover check BEFORE capturing/killing the pane!
-        if self
-            .assert_bridge_cursor_not_takeover(&att.id)
-            .await
-            .is_err()
-        {
-            return Ok(false);
-        }
-
         let stage_dir = self.work_root.join("stages").join(&att.id);
         let archive_path = stage_dir.join("terminal.ansi");
-        let already_archived = self
-            .transport
-            .path_exists(&archive_path)
-            .await
-            .unwrap_or(false);
-        if !already_archived
-            && let Ok(ansi) = self.mux.capture(&handle, CaptureFormat::Vt, false).await
-            && !ansi.is_empty()
-        {
-            let slice = if ansi.len() > MAX_TERMINAL_ARCHIVE_BYTES {
-                let mut start = ansi.len() - MAX_TERMINAL_ARCHIVE_BYTES;
-                while start < ansi.len() && !ansi.is_char_boundary(start) {
-                    start += 1;
+        match self.mux.capture(&handle, CaptureFormat::Vt, false).await {
+            Ok(ansi) => {
+                if !ansi.is_empty() {
+                    let slice = if ansi.len() > MAX_TERMINAL_ARCHIVE_BYTES {
+                        let mut start = ansi.len() - MAX_TERMINAL_ARCHIVE_BYTES;
+                        while start < ansi.len() && !ansi.is_char_boundary(start) {
+                            start += 1;
+                        }
+                        &ansi[start..]
+                    } else {
+                        ansi.as_str()
+                    };
+                    self.transport.ensure_dir(&stage_dir).await?;
+                    self.transport
+                        .write_file_atomic(&archive_path, slice.as_bytes())
+                        .await?;
                 }
-                &ansi[start..]
-            } else {
-                ansi.as_str()
-            };
-            let _ = self.transport.ensure_dir(&stage_dir).await;
-            let _ = self
-                .transport
-                .write_file_atomic(&archive_path, slice.as_bytes())
-                .await;
+            }
+            Err(capture_err) => match self.mux.block_status(&handle).await {
+                Ok(factory_mux::BlockStatus::Missing) => {
+                    with_store(store, |s| {
+                        s.mark_attempt_process_exited_only(&att.id, now_ms)?;
+                        Ok(())
+                    })?;
+                    return Ok(true);
+                }
+                _ => return Err(EngineError::Mux(capture_err)),
+            },
         }
 
-        // Re-check bridge cursor immediately prior to kill_block so human keystroke during capture wins!
+        // P0 #1: Revalidate SQLite takeover (Run/all attempts/all Changes) + handle identity +
+        // `bridge-cursor.json` IMMEDIATELY BEFORE `kill_block`!
         if self
-            .assert_bridge_cursor_not_takeover(&att.id)
-            .await
-            .is_err()
+            .check_completed_pane_cleanup_eligible(store, &att.id, Some(&handle.block_id))
+            .await?
+            .is_none()
         {
             return Ok(false);
         }
 
+        // P1 #3: Only accept `kill_block` success OR confirmed `BlockStatus::Missing` as complete
+        // pane cleanup (retaining `--keep-open` `Exited` panes for retry if `kill_block` failed!).
         let kill_ok = self.mux.kill_block(&handle).await.is_ok();
-        let confirmed_exited = if kill_ok {
+        let confirmed_closed = if kill_ok {
             true
         } else {
             matches!(
                 self.mux.block_status(&handle).await,
-                Ok(factory_mux::BlockStatus::Exited { .. } | factory_mux::BlockStatus::Missing)
+                Ok(factory_mux::BlockStatus::Missing)
             )
         };
-        if !confirmed_exited {
+        if !confirmed_closed {
             return Ok(false);
         }
 

@@ -22,19 +22,16 @@
 
 	const swimlanes = $derived(buildProjectSwimlanes(boardSnapshot()));
 
-	// PR 1 (#29 / fb-2b6ad630): Right-hand Task Side Drawer synced with `?run=<id>` without leaving Board.
-	let activeDrawerRunId = $state<string | null>(null);
-	$effect(() => {
-		const qRun = page.url.searchParams.get('run')?.trim() || null;
-		if (qRun && missionStore.snapshot.runs.some((r) => r.id === qRun)) {
-			activeDrawerRunId = qRun;
-		} else if (!qRun) {
-			activeDrawerRunId = null;
-		}
-	});
+	// PR 1 (#29 / fb-2b6ad630): Derive active drawer Run strictly from current `?run=` URL param
+	// and live snapshot so navigating to an unknown `?run=` clears stale selection cleanly!
+	const requestedDrawerRunId = $derived(page.url.searchParams.get('run')?.trim() || null);
+	const activeDrawerRunId = $derived(
+		requestedDrawerRunId && missionStore.snapshot.runs.some((r) => r.id === requestedDrawerRunId)
+			? requestedDrawerRunId
+			: null
+	);
 
 	function openTaskDrawer(runId: string) {
-		activeDrawerRunId = runId;
 		const url = new URL(page.url);
 		url.searchParams.set('run', runId);
 		void goto(url.pathname + url.search, {
@@ -45,7 +42,6 @@
 	}
 
 	function closeTaskDrawer() {
-		activeDrawerRunId = null;
 		const url = new URL(page.url);
 		url.searchParams.delete('run');
 		void goto(url.pathname + url.search, {
@@ -608,7 +604,8 @@
 								changes: card.changes,
 								attempts: runAttempts,
 								pendingGates: card.pendingGates,
-								personas: missionStore.snapshot.personas
+								personas: missionStore.snapshot.personas,
+								hasConflict: card.hasConflict
 							})}
 							{@const isSelected = activeDrawerRunId === card.run.id}
 							<div

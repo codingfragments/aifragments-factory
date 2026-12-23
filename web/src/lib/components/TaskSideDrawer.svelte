@@ -1,6 +1,13 @@
 <script lang="ts">
-	import { onDestroy } from 'svelte';
 	import { formatRunStatus, statusBadgeClasses } from '$lib/board';
+	import {
+		buildAskGateResponse,
+		buildBriefGateResponse,
+		buildGrillGateResponse,
+		questionDraftKey,
+		questionHasExplicitAnswer,
+		type GateQuestionDraftState
+	} from '$lib/gate-answers';
 	import {
 		isWorkflowExecutableHarness,
 		nodeProvidesHarness,
@@ -13,7 +20,7 @@
 		GateRecord,
 		HarnessSelectionReason,
 		InterveneAction,
-		JsonValue
+		StageAttempt
 	} from '$lib/generated';
 	import { missionStore } from '$lib/store.svelte';
 
@@ -23,8 +30,7 @@
 	}
 	let { runId, onClose }: Props = $props();
 
-	let closeBtnEl: HTMLButtonElement | undefined = $state();
-	let previouslyFocused: HTMLElement | null = null;
+	let dialogEl: HTMLDialogElement | undefined = $state();
 
 	const run = $derived(
 		runId ? missionStore.snapshot.runs.find((r) => r.id === runId) ?? null : null
@@ -65,6 +71,11 @@
 	const changePrs = $derived(
 		run ? (missionStore.snapshot.change_repo_prs ?? []).filter((p) => p.run_id === run.id) : []
 	);
+	const hasConflict = $derived(
+		changes.some(
+			(c) => c.current_stage === 'conflict_resolve' || c.current_stage === 'merge_verify'
+		) || changePrs.some((p) => p.restack_state === 'conflict')
+	);
 	const pendingGates = $derived(
 		run
 			? missionStore.snapshot.gates.filter((g) => g.run_id === run.id && g.status === 'pending')
@@ -84,135 +95,168 @@
 					changes,
 					attempts,
 					pendingGates,
-					personas: missionStore.snapshot.personas
+					personas: missionStore.snapshot.personas,
+					hasConflict
 				})
 			: null
 	);
 	const workKindMeta = $derived(requirement ? getWorkKindMeta(requirement.work_kind) : null);
 
-	// Interactive gate / intervention / steer local state (reset when switching runs)
-	let askAnswers = $state<Record<string, string[]>>({});
+	// P1 #5: Action-specific attempt targets (NEVER blindly targeting latestAttempt across concurrent Changes!)
+	const pausedAttempts = $derived(attempts.filter((a) => a.status === 'paused_for_takeover'));
+	const steerableAttempts = $derived(
+		run && run.status !== 'paused_for_takeover'
+			? attempts.filter(
+					(a) =>
+						a.stage_kind === 'harness' &&
+						a.mux_handle !== null &&
+						a.verdict === null &&
+						(a.status === 'running' || a.status === 'waiting_for_human')
+				)
+			: []
+	);
+	const focusableAttempt = $derived(
+		pausedAttempts.find((a) => a.mux_handle !== null) ??
+			[...steerableAttempts].reverse()[0] ??
+			[...attempts].reverse().find((a) => a.mux_handle !== null)
+	);
+
+	// Scoped interactive state (reset cleanly when switching Runs; async handlers guard on submittedRunId!)
+	let askSelected = $state<Record<string, string[]>>({});
 	let askCustom = $state<Record<string, string>>({});
 	let briefComment = $state<Record<string, string>>({});
 	let humanNote = $state<Record<string, string>>({});
 	let hselChoice = $state<Record<string, string>>({});
 	let hselApplyRun = $state<Record<string, boolean>>({});
-	let submittingGateId = $state<string | null>(null);
+	let submittingGateIds = $state<Set<string>>(new Set());
 	let interveneNote = $state('');
 	let intervening = $state<InterveneAction | null>(null);
 	let interveneError = $state<string | null>(null);
+	let selectedSteerAttemptId = $state<string>('');
 	let steerText = $state('');
 	let steering = $state(false);
-	let handbackBusy = $state(false);
+	let handbackBusyIds = $state<Set<string>>(new Set());
+
+	const questionState = $derived<GateQuestionDraftState>({
+		selected: askSelected,
+		custom: askCustom
+	});
 
 	let lastRunId = $state<string | null>(null);
 	$effect(() => {
 		if (runId !== lastRunId) {
-			if (runId && !lastRunId && typeof document !== 'undefined') {
-				previouslyFocused = document.activeElement as HTMLElement | null;
-			}
 			lastRunId = runId;
-			askAnswers = {};
+			askSelected = {};
 			askCustom = {};
 			briefComment = {};
 			humanNote = {};
 			hselChoice = {};
 			hselApplyRun = {};
 			interveneNote = '';
+			intervening = null;
 			interveneError = null;
 			steerText = '';
-			if (runId) {
-				queueMicrotask(() => closeBtnEl?.focus());
-			} else if (previouslyFocused) {
-				previouslyFocused.focus();
-				previouslyFocused = null;
-			}
+			steering = false;
+			selectedSteerAttemptId = '';
 		}
 	});
 
-	function handleKeydown(ev: KeyboardEvent) {
-		if (ev.key === 'Escape' && runId) {
-			ev.preventDefault();
+	$effect(() => {
+		if (steerableAttempts.length > 0 && !steerableAttempts.some((a) => a.id === selectedSteerAttemptId)) {
+			selectedSteerAttemptId = steerableAttempts[steerableAttempts.length - 1].id;
+		} else if (steerableAttempts.length === 0) {
+			selectedSteerAttemptId = '';
+		}
+	});
+
+	// Native <dialog> modal lifecycle: guarantees keyboard focus trap, inert background, and native Escape!
+	$effect(() => {
+		const el = dialogEl;
+		if (!el) return;
+		if (run && !el.open) {
+			el.showModal();
+		} else if (!run && el.open) {
+			el.close();
+		}
+	});
+
+	function handleDialogCancel(ev: Event) {
+		ev.preventDefault();
+		onClose();
+	}
+
+	function handleBackdropClick(ev: MouseEvent) {
+		if (ev.target === dialogEl) {
 			onClose();
 		}
 	}
 
-	onDestroy(() => {
-		if (previouslyFocused) {
-			previouslyFocused.focus();
-		}
-	});
+	function attemptLabel(att: StageAttempt): string {
+		const stage = formatFriendlyStageName(att.stage_id, att.stage_label);
+		if (!att.change_id) return stage;
+		const ch = changes.find((c) => c.id === att.change_id);
+		return ch ? `${ch.slug} · ${stage}` : stage;
+	}
 
-	function toggleAskChoice(gateId: string, q: AskQuestion, label: string) {
-		const key = `${gateId}:${q.id}`;
-		const cur = askAnswers[key] ?? [];
+	function gateChangeContext(gate: GateRecord) {
+		const att = attempts.find((a) => a.id === gate.attempt_id);
+		if (!att?.change_id) return null;
+		const ch = changes.find((c) => c.id === att.change_id) ?? null;
+		const prs = changePrs.filter((p) => p.change_id === att.change_id);
+		return { change: ch, prs };
+	}
+
+	function setGateBusy(gateId: string, busy: boolean) {
+		const next = new Set(submittingGateIds);
+		if (busy) next.add(gateId);
+		else next.delete(gateId);
+		submittingGateIds = next;
+	}
+
+	function toggleChoice(gateId: string, q: AskQuestion, label: string) {
+		const key = questionDraftKey(gateId, q.id);
+		const cur = askSelected[key] ?? [];
 		if (q.multi_select) {
-			askAnswers[key] = cur.includes(label) ? cur.filter((x) => x !== label) : [...cur, label];
+			askSelected[key] = cur.includes(label) ? cur.filter((x) => x !== label) : [...cur, label];
 		} else {
-			askAnswers[key] = cur.includes(label) ? [] : [label];
+			askSelected[key] = cur.includes(label) ? [] : [label];
 		}
-	}
-
-	function questionAnswered(gateId: string, q: AskQuestion): boolean {
-		const key = `${gateId}:${q.id}`;
-		return (askAnswers[key]?.length ?? 0) > 0 || Boolean(askCustom[key]?.trim());
-	}
-
-	function collectQuestionAnswer(gateId: string, q: AskQuestion): JsonValue {
-		const key = `${gateId}:${q.id}`;
-		const picked = askAnswers[key] ?? [];
-		const custom = askCustom[key]?.trim();
-		if (q.multi_select) {
-			return custom ? [...picked, custom] : picked;
-		}
-		return custom || picked[0] || '';
 	}
 
 	async function submitAskGate(gate: GateRecord, questions: AskQuestion[]) {
-		submittingGateId = gate.id;
+		if (!questions.every((q) => questionHasExplicitAnswer(questionState, gate.id, q))) return;
+		setGateBusy(gate.id, true);
 		try {
-			const answers: Record<string, JsonValue> = {};
-			for (const q of questions) {
-				answers[q.id] = collectQuestionAnswer(gate.id, q);
-			}
-			await missionStore.resolveGate(gate.id, { answers });
+			await missionStore.resolveGate(gate.id, buildAskGateResponse(questionState, gate.id, questions));
 		} finally {
-			submittingGateId = null;
+			setGateBusy(gate.id, false);
 		}
 	}
 
 	async function submitGrillGate(gate: GateRecord, q: AskQuestion) {
-		if (!questionAnswered(gate.id, q)) return;
-		submittingGateId = gate.id;
+		if (!questionHasExplicitAnswer(questionState, gate.id, q)) return;
+		setGateBusy(gate.id, true);
 		try {
-			await missionStore.resolveGate(gate.id, {
-				answer: collectQuestionAnswer(gate.id, q)
-			});
+			await missionStore.resolveGate(gate.id, buildGrillGateResponse(questionState, gate.id, q));
 		} finally {
-			submittingGateId = null;
+			setGateBusy(gate.id, false);
 		}
 	}
 
 	async function submitBriefGate(gate: GateRecord, allQuestions: AskQuestion[]) {
-		submittingGateId = gate.id;
+		setGateBusy(gate.id, true);
 		try {
-			const answers: Record<string, JsonValue> = {};
-			for (const q of allQuestions) {
-				if (questionAnswered(gate.id, q)) {
-					answers[q.id] = collectQuestionAnswer(gate.id, q);
-				}
-			}
-			await missionStore.resolveGate(gate.id, {
-				answers,
-				notes: briefComment[gate.id]?.trim() || null
-			});
+			await missionStore.resolveGate(
+				gate.id,
+				buildBriefGateResponse(questionState, gate.id, allQuestions, briefComment[gate.id] ?? '')
+			);
 		} finally {
-			submittingGateId = null;
+			setGateBusy(gate.id, false);
 		}
 	}
 
 	async function submitHumanStageDecision(gate: GateRecord, transition: string) {
-		submittingGateId = gate.id;
+		setGateBusy(gate.id, true);
 		try {
 			const note = humanNote[gate.id]?.trim();
 			await missionStore.resolveGate(gate.id, {
@@ -220,16 +264,16 @@
 				...(note ? { note } : {})
 			});
 		} finally {
-			submittingGateId = null;
+			setGateBusy(gate.id, false);
 		}
 	}
 
 	async function submitStageApproval(gate: GateRecord, approved: boolean) {
-		submittingGateId = gate.id;
+		setGateBusy(gate.id, true);
 		try {
 			await missionStore.resolveGate(gate.id, { approved });
 		} finally {
-			submittingGateId = null;
+			setGateBusy(gate.id, false);
 		}
 	}
 
@@ -273,52 +317,68 @@
 	async function submitHarnessSelection(gate: GateRecord, fallbackIds: string[]) {
 		const selected = hselChoice[gate.id] || fallbackIds[0];
 		if (!selected) return;
-		submittingGateId = gate.id;
+		setGateBusy(gate.id, true);
 		try {
 			await missionStore.resolveGate(gate.id, {
 				harness_id: selected,
 				apply_to_run: Boolean(hselApplyRun[gate.id])
 			});
 		} finally {
-			submittingGateId = null;
+			setGateBusy(gate.id, false);
 		}
 	}
 
 	async function triggerIntervention(action: InterveneAction) {
 		if (!run || intervening) return;
+		const submittedRunId = run.id;
+		const submittedNote = interveneNote;
 		intervening = action;
 		interveneError = null;
 		try {
-			const res = await missionStore.interveneRun(run.id, action, interveneNote);
+			const res = await missionStore.interveneRun(submittedRunId, action, submittedNote);
+			if (run?.id !== submittedRunId) return;
 			if (!res.ok) {
 				interveneError = res.error ?? 'Intervention action failed.';
-			} else {
+			} else if (interveneNote === submittedNote) {
 				interveneNote = '';
 			}
 		} finally {
-			intervening = null;
+			if (run?.id === submittedRunId) {
+				intervening = null;
+			}
 		}
 	}
 
 	async function sendQuickSteer(ev: SubmitEvent) {
 		ev.preventDefault();
-		if (!latestAttempt || !steerText.trim() || steering) return;
+		const targetId = selectedSteerAttemptId;
+		const submittedRunId = run?.id ?? null;
+		const submittedText = steerText;
+		if (!submittedRunId || !targetId || !submittedText.trim() || steering) return;
 		steering = true;
 		try {
-			await missionStore.steerStage(latestAttempt.id, 'steer', steerText.trim());
-			steerText = '';
+			const ok = await missionStore.steerStage(targetId, 'steer', submittedText.trim());
+			if (run?.id === submittedRunId && ok && steerText === submittedText) {
+				steerText = '';
+			}
 		} finally {
-			steering = false;
+			if (run?.id === submittedRunId) {
+				steering = false;
+			}
 		}
 	}
 
-	async function handleHandback() {
-		if (!latestAttempt || handbackBusy) return;
-		handbackBusy = true;
+	async function handleHandback(attemptId: string) {
+		if (handbackBusyIds.has(attemptId)) return;
+		const next = new Set(handbackBusyIds);
+		next.add(attemptId);
+		handbackBusyIds = next;
 		try {
-			await missionStore.handbackStage(latestAttempt.id);
+			await missionStore.handbackStage(attemptId);
 		} finally {
-			handbackBusy = false;
+			const after = new Set(handbackBusyIds);
+			after.delete(attemptId);
+			handbackBusyIds = after;
 		}
 	}
 
@@ -331,23 +391,15 @@
 	}
 </script>
 
-<svelte:window onkeydown={handleKeydown} />
-
-{#if run && display}
-	<!-- Backdrop -->
-	<div
-		class="fixed inset-0 z-40 bg-ctp-crust/55 backdrop-blur-[1px] transition-opacity"
-		role="presentation"
-		onclick={onClose}
-	></div>
-
-	<!-- Right-Hand Task Side Drawer (#29 / fb-2b6ad630) -->
-	<div
-		role="dialog"
-		aria-modal="true"
-		aria-label="Task summary drawer"
-		class="fixed inset-y-0 right-0 z-50 flex w-full max-w-[500px] flex-col border-l border-ctp-surface1 bg-ctp-mantle shadow-2xl"
-	>
+<!-- Native modal <dialog> for guaranteed focus trap, inert background, and native Escape (#29) -->
+<dialog
+	bind:this={dialogEl}
+	oncancel={handleDialogCancel}
+	onclick={handleBackdropClick}
+	aria-label="Task summary drawer"
+	class="m-0 ml-auto h-dvh max-h-none w-full max-w-[500px] border-0 border-l border-ctp-surface1 bg-ctp-mantle p-0 text-ctp-text shadow-2xl backdrop:bg-ctp-crust/60 backdrop:backdrop-blur-[1px] open:flex open:flex-col"
+>
+	{#if run && display}
 		<!-- Sticky Drawer Header -->
 		<header class="shrink-0 border-b border-ctp-surface0 bg-ctp-mantle/95 px-4 py-3.5 space-y-2.5">
 			<div class="flex items-start justify-between gap-2">
@@ -379,7 +431,6 @@
 					<p class="text-xs text-ctp-subtext1">{display.headline}</p>
 				</div>
 				<button
-					bind:this={closeBtnEl}
 					type="button"
 					onclick={onClose}
 					aria-label="Close task drawer"
@@ -405,10 +456,10 @@
 				>
 					Open here
 				</a>
-				{#if latestAttempt?.mux_handle}
+				{#if focusableAttempt?.mux_handle}
 					<button
 						type="button"
-						onclick={() => void missionStore.focusRex(latestAttempt.id)}
+						onclick={() => void missionStore.focusRex(focusableAttempt.id)}
 						class="ml-auto rounded-md border border-ctp-mauve/50 bg-ctp-mauve/15 hover:bg-ctp-mauve/25 px-2.5 py-1 font-medium text-ctp-mauve cursor-pointer"
 					>
 						Focus in Rex
@@ -438,24 +489,28 @@
 				</div>
 			</div>
 
-			<!-- Human Takeover Banner -->
-			{#if run.status === 'paused_for_takeover'}
+			<!-- Human Takeover Banner (targets the actual paused attempt(s), never a running sibling!) -->
+			{#if pausedAttempts.length > 0 || run.status === 'paused_for_takeover'}
 				<section class="rounded-lg border border-ctp-mauve/55 bg-ctp-mauve/12 p-3 space-y-2">
 					<div class="font-semibold text-ctp-mauve">Human Takeover Active</div>
 					<p class="text-[11px] text-ctp-subtext1">
-						Automation is paused while you control the live Rex terminal pane. Hand back control when you're ready for Factory to resume.
+						Automation is paused while you control the live Rex terminal pane. Hand back the paused stage when you're ready for Factory to resume.
 					</p>
 					<div class="flex flex-wrap gap-2">
-						{#if latestAttempt}
+						{#each pausedAttempts as paused (paused.id)}
 							<button
 								type="button"
-								disabled={handbackBusy || !missionStore.canMutate}
-								onclick={() => void handleHandback()}
+								disabled={handbackBusyIds.has(paused.id) || !missionStore.canMutate}
+								onclick={() => void handleHandback(paused.id)}
 								class="rounded-md bg-ctp-mauve px-3 py-1.5 font-semibold text-ctp-crust cursor-pointer disabled:opacity-45"
 							>
-								{handbackBusy ? 'Handing back…' : 'Hand Back to Factory'}
+								{handbackBusyIds.has(paused.id)
+									? 'Handing back…'
+									: pausedAttempts.length > 1
+										? `Hand Back (${attemptLabel(paused)})`
+										: 'Hand Back to Factory'}
 							</button>
-						{/if}
+						{/each}
 					</div>
 				</section>
 			{/if}
@@ -481,12 +536,15 @@
 							{interveneError}
 						</div>
 					{/if}
-					<textarea
-						rows="2"
-						bind:value={interveneNote}
-						placeholder="Optional guidance for Controller or retried stage…"
-						class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 text-ctp-text placeholder:text-ctp-overlay0 resize-y"
-					></textarea>
+					<label class="block space-y-1">
+						<span class="sr-only">Corrective guidance for intervention</span>
+						<textarea
+							rows="2"
+							bind:value={interveneNote}
+							placeholder="Optional guidance for Controller or retried stage…"
+							class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 text-ctp-text placeholder:text-ctp-overlay0 resize-y"
+						></textarea>
+					</label>
 					<div class="flex flex-wrap gap-1.5">
 						<button
 							type="button"
@@ -524,36 +582,77 @@
 				</section>
 			{/if}
 
-			<!-- Pending Interactive Gates (inline actionable resolution right from the Board!) -->
+			<!-- Pending Interactive Gates -->
 			{#if pendingGates.length > 0}
 				<section class="space-y-2.5">
 					<h3 class="text-[11px] font-semibold uppercase tracking-wider text-ctp-status-yellow">
 						Waiting On You ({pendingGates.length})
 					</h3>
 					{#each pendingGates as gate (gate.id)}
+						{@const busy = submittingGateIds.has(gate.id)}
 						<div class="rounded-lg border border-ctp-yellow/50 bg-ctp-base p-3 space-y-3">
 							{#if gate.request.type === 'human_stage_decision'}
-								<div class="space-y-1">
+								{@const ctx = gateChangeContext(gate)}
+								<div class="space-y-1.5">
 									<div class="font-semibold text-ctp-text">
 										{formatFriendlyStageName(gate.request.stage_id, gate.request.stage_label)}
 									</div>
-									<p class="text-[11px] text-ctp-subtext0">
-										Choose how to proceed with this stage. Open full view if you want to edit `plan.yaml` or inspect full diffs.
-									</p>
+									{#if ctx?.change}
+										<div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+											<span class="font-mono text-ctp-lavender">{ctx.change.slug}</span>
+											<span class="text-ctp-subtext1">{ctx.change.title}</span>
+											{#each ctx.prs as pr (pr.id)}
+												{#if pr.pr_url && pr.pr_url.startsWith('https://')}
+													<a
+														href={pr.pr_url}
+														target="_blank"
+														rel="noopener noreferrer"
+														class="font-mono text-ctp-blue hover:underline"
+													>
+														#{pr.pr_number} ↗
+													</a>
+												{/if}
+											{/each}
+										</div>
+									{/if}
+									{#if gate.request.prompt}
+										<p class="rounded border border-ctp-surface0 bg-ctp-mantle/80 p-2 text-[11px] text-ctp-subtext1 whitespace-pre-wrap leading-relaxed">
+											{gate.request.prompt}
+										</p>
+									{/if}
+									{#if gate.request.concurrency_review_required}
+										<div class="rounded border border-ctp-yellow/50 bg-ctp-yellow/12 p-2 text-[11px] text-ctp-status-yellow">
+											This decision requires reviewing Plan concurrency/overlap blockers before approving.{' '}
+											<a
+												href="/runs/{run.id}"
+												target="_blank"
+												rel="noopener noreferrer"
+												class="underline font-semibold"
+											>
+												Open full view ↗
+											</a>
+										</div>
+									{/if}
 								</div>
-								<input
-									type="text"
-									bind:value={humanNote[gate.id]}
-									placeholder="Optional operator note…"
-									class="w-full rounded border border-ctp-surface1 bg-ctp-mantle px-2.5 py-1.5 text-ctp-text"
-								/>
+								<label class="block">
+									<span class="sr-only">Operator note for {gate.request.stage_id}</span>
+									<input
+										type="text"
+										bind:value={humanNote[gate.id]}
+										placeholder="Optional operator note…"
+										class="w-full rounded border border-ctp-surface1 bg-ctp-mantle px-2.5 py-1.5 text-ctp-text"
+									/>
+								</label>
 								<div class="flex flex-wrap gap-1.5">
 									{#each gate.request.transitions as tr (tr)}
+										{@const blockedByConcurrency =
+											gate.request.concurrency_review_required &&
+											(tr === 'approve' || tr === 'start')}
 										<button
 											type="button"
-											disabled={!missionStore.canMutate || submittingGateId === gate.id}
+											disabled={!missionStore.canMutate || busy || blockedByConcurrency}
 											onclick={() => void submitHumanStageDecision(gate, tr)}
-											class="rounded px-3 py-1.5 font-semibold cursor-pointer disabled:opacity-45 {tr ===
+											class="rounded px-3 py-1.5 font-semibold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed {tr ===
 												'approve' || tr === 'start'
 												? 'bg-ctp-action-primary text-ctp-action-primary-text hover:bg-ctp-action-primary-hover'
 												: tr === 'cancel'
@@ -566,10 +665,12 @@
 								</div>
 							{:else if gate.request.type === 'ask'}
 								{@const questions = gate.request.questions}
-								{@const ready = questions.every((q) => questionAnswered(gate.id, q))}
+								{@const ready = questions.every((q) =>
+									questionHasExplicitAnswer(questionState, gate.id, q)
+								)}
 								<div class="space-y-3">
 									{#each questions as q (q.id)}
-										{@const key = `${gate.id}:${q.id}`}
+										{@const key = questionDraftKey(gate.id, q.id)}
 										<div class="space-y-1.5">
 											<div class="font-medium text-ctp-text">{q.question}</div>
 											{#if q.context}
@@ -577,10 +678,11 @@
 											{/if}
 											<div class="space-y-1">
 												{#each q.options as opt}
-													{@const active = (askAnswers[key] ?? []).includes(opt.label)}
+													{@const active = (askSelected[key] ?? []).includes(opt.label)}
 													<button
 														type="button"
-														onclick={() => toggleAskChoice(gate.id, q, opt.label)}
+														aria-pressed={active}
+														onclick={() => toggleChoice(gate.id, q, opt.label)}
 														class="w-full text-left rounded border px-2.5 py-1.5 transition cursor-pointer {active
 															? 'border-ctp-lavender bg-ctp-lavender/18 text-ctp-text'
 															: 'border-ctp-surface1 bg-ctp-mantle text-ctp-subtext1 hover:border-ctp-surface2'}"
@@ -597,26 +699,29 @@
 													</button>
 												{/each}
 											</div>
-											<input
-												type="text"
-												bind:value={askCustom[key]}
-												placeholder="Or type a custom answer…"
-												class="w-full rounded border border-ctp-surface1 bg-ctp-mantle px-2.5 py-1 text-[11px] text-ctp-text"
-											/>
+											<label class="block">
+												<span class="sr-only">Custom answer for {q.question}</span>
+												<input
+													type="text"
+													bind:value={askCustom[key]}
+													placeholder="Optional custom note / answer…"
+													class="w-full rounded border border-ctp-surface1 bg-ctp-mantle px-2.5 py-1 text-[11px] text-ctp-text"
+												/>
+											</label>
 										</div>
 									{/each}
 									<button
 										type="button"
-										disabled={!ready || !missionStore.canMutate || submittingGateId === gate.id}
+										disabled={!ready || !missionStore.canMutate || busy}
 										onclick={() => void submitAskGate(gate, questions)}
 										class="rounded bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3 py-1.5 font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-45"
 									>
-										{submittingGateId === gate.id ? 'Submitting…' : 'Submit Answers'}
+										{busy ? 'Submitting…' : 'Submit Answers'}
 									</button>
 								</div>
 							{:else if gate.request.type === 'grill'}
 								{@const q = gate.request.question}
-								{@const key = `${gate.id}:${q.id}`}
+								{@const key = questionDraftKey(gate.id, q.id)}
 								<div class="space-y-2.5">
 									<div class="text-[11px] font-medium text-ctp-lavender">
 										Grill Round {gate.request.round} · {gate.request.topic}
@@ -627,10 +732,11 @@
 									{/if}
 									<div class="space-y-1">
 										{#each q.options as opt}
-											{@const active = (askAnswers[key] ?? []).includes(opt.label)}
+											{@const active = (askSelected[key] ?? []).includes(opt.label)}
 											<button
 												type="button"
-												onclick={() => toggleAskChoice(gate.id, q, opt.label)}
+												aria-pressed={active}
+												onclick={() => toggleChoice(gate.id, q, opt.label)}
 												class="w-full text-left rounded border px-2.5 py-1.5 transition cursor-pointer {active
 													? 'border-ctp-lavender bg-ctp-lavender/18 text-ctp-text'
 													: 'border-ctp-surface1 bg-ctp-mantle text-ctp-subtext1 hover:border-ctp-surface2'}"
@@ -647,52 +753,129 @@
 											</button>
 										{/each}
 									</div>
-									<input
-										type="text"
-										bind:value={askCustom[key]}
-										placeholder="Or type a custom decision…"
-										class="w-full rounded border border-ctp-surface1 bg-ctp-mantle px-2.5 py-1 text-[11px] text-ctp-text"
-									/>
+									<label class="block">
+										<span class="sr-only">Custom decision for {q.question}</span>
+										<input
+											type="text"
+											bind:value={askCustom[key]}
+											placeholder="Optional custom note / decision…"
+											class="w-full rounded border border-ctp-surface1 bg-ctp-mantle px-2.5 py-1 text-[11px] text-ctp-text"
+										/>
+									</label>
 									<button
 										type="button"
-										disabled={!questionAnswered(gate.id, q) ||
+										disabled={!questionHasExplicitAnswer(questionState, gate.id, q) ||
 											!missionStore.canMutate ||
-											submittingGateId === gate.id}
+											busy}
 										onclick={() => void submitGrillGate(gate, q)}
 										class="rounded bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3 py-1.5 font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-45"
 									>
-										{submittingGateId === gate.id ? 'Submitting…' : 'Submit Decision'}
+										{busy ? 'Submitting…' : 'Submit Decision'}
 									</button>
 								</div>
 							{:else if gate.request.type === 'brief'}
 								{@const briefChunkQs = gate.request.chunks.flatMap((c) => c.questions ?? [])}
 								{@const allBriefQs = [...briefChunkQs, ...(gate.request.summary_questions ?? [])]}
-								<div class="space-y-2">
-									<div class="font-semibold text-ctp-text">{gate.request.title}</div>
-									<p class="text-[11px] text-ctp-subtext0">{gate.request.goal}</p>
-									{#if gate.request.chunks.length > 0}
-										<ul class="space-y-1 text-[11px] text-ctp-subtext1 list-disc pl-4">
-											{#each gate.request.chunks.slice(0, 4) as chunk (chunk.title)}
-												<li>
-													<strong class="text-ctp-text">{chunk.title}:</strong> {chunk.main_point}
-												</li>
+								<div class="space-y-3">
+									<div class="space-y-1">
+										<div class="font-semibold text-ctp-text">{gate.request.title}</div>
+										<p class="text-[11px] text-ctp-subtext0">{gate.request.goal}</p>
+									</div>
+
+									{#each gate.request.chunks as chunk, idx (chunk.title + idx)}
+										<details class="rounded border border-ctp-surface0 bg-ctp-mantle/80 p-2" open={idx === 0}>
+											<summary class="cursor-pointer font-medium text-ctp-text">
+												{idx + 1}. {chunk.title}
+											</summary>
+											<p class="mt-1 text-[11px] text-ctp-subtext1">{chunk.main_point}</p>
+											{#if chunk.key_points.length > 0}
+												<ul class="mt-1 list-disc pl-4 space-y-0.5 text-[10.5px] text-ctp-subtext0">
+													{#each chunk.key_points as kp}
+														<li>{kp}</li>
+													{/each}
+												</ul>
+											{/if}
+											{#if chunk.questions && chunk.questions.length > 0}
+												<div class="mt-2 space-y-2 border-t border-ctp-surface0 pt-2">
+													{#each chunk.questions as q (q.id)}
+														{@const key = questionDraftKey(gate.id, q.id)}
+														<div class="space-y-1">
+															<div class="font-medium text-[11px] text-ctp-text">{q.question}</div>
+															{#each q.options as opt}
+																{@const active = (askSelected[key] ?? []).includes(opt.label)}
+																<button
+																	type="button"
+																	aria-pressed={active}
+																	onclick={() => toggleChoice(gate.id, q, opt.label)}
+																	class="w-full text-left rounded border px-2 py-1 text-[11px] cursor-pointer {active
+																		? 'border-ctp-lavender bg-ctp-lavender/18 text-ctp-text'
+																		: 'border-ctp-surface1 bg-ctp-base text-ctp-subtext1'}"
+																>
+																	{opt.label}{opt.recommended ? ' (Recommended)' : ''}
+																</button>
+															{/each}
+															<input
+																type="text"
+																aria-label={`Custom answer for ${q.question}`}
+																bind:value={askCustom[key]}
+																placeholder="Custom answer…"
+																class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2 py-1 text-[11px] text-ctp-text"
+															/>
+														</div>
+													{/each}
+												</div>
+											{/if}
+										</details>
+									{/each}
+
+									{#if gate.request.summary_questions.length > 0}
+										<div class="space-y-2 border-t border-ctp-surface0 pt-2">
+											{#each gate.request.summary_questions as q (q.id)}
+												{@const key = questionDraftKey(gate.id, q.id)}
+												<div class="space-y-1">
+													<div class="font-medium text-[11px] text-ctp-text">{q.question}</div>
+													{#each q.options as opt}
+														{@const active = (askSelected[key] ?? []).includes(opt.label)}
+														<button
+															type="button"
+															aria-pressed={active}
+															onclick={() => toggleChoice(gate.id, q, opt.label)}
+															class="w-full text-left rounded border px-2 py-1 text-[11px] cursor-pointer {active
+																? 'border-ctp-lavender bg-ctp-lavender/18 text-ctp-text'
+																: 'border-ctp-surface1 bg-ctp-base text-ctp-subtext1'}"
+														>
+															{opt.label}{opt.recommended ? ' (Recommended)' : ''}
+														</button>
+													{/each}
+													<input
+														type="text"
+														aria-label={`Custom answer for ${q.question}`}
+														bind:value={askCustom[key]}
+														placeholder="Custom answer…"
+														class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2 py-1 text-[11px] text-ctp-text"
+													/>
+												</div>
 											{/each}
-										</ul>
+										</div>
 									{/if}
-									<input
-										type="text"
-										bind:value={briefComment[gate.id]}
-										placeholder="Optional feedback notes…"
-										class="w-full rounded border border-ctp-surface1 bg-ctp-mantle px-2.5 py-1.5 text-ctp-text"
-									/>
+
+									<label class="block">
+										<span class="sr-only">Brief feedback notes</span>
+										<input
+											type="text"
+											bind:value={briefComment[gate.id]}
+											placeholder="Optional feedback notes…"
+											class="w-full rounded border border-ctp-surface1 bg-ctp-mantle px-2.5 py-1.5 text-ctp-text"
+										/>
+									</label>
 									<div class="flex items-center gap-2">
 										<button
 											type="button"
-											disabled={!missionStore.canMutate || submittingGateId === gate.id}
+											disabled={!missionStore.canMutate || busy}
 											onclick={() => void submitBriefGate(gate, allBriefQs)}
 											class="rounded bg-ctp-action-primary px-3 py-1.5 font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-45"
 										>
-											Acknowledge &amp; Continue
+											{busy ? 'Submitting…' : 'Submit Brief Feedback'}
 										</button>
 										<a
 											href="/runs/{run.id}"
@@ -700,7 +883,7 @@
 											rel="noopener noreferrer"
 											class="text-[11px] text-ctp-lavender hover:underline"
 										>
-											Read full brief ↗
+											Open full view ↗
 										</a>
 									</div>
 								</div>
@@ -715,17 +898,20 @@
 										{formatHarnessReason(gate.request.reason)} (blocked: <code class="font-mono">{gate.request.blocked_harness_id}</code>).
 									</p>
 									{#if opts.length > 0}
-										<select
-											value={hselChoice[gate.id] ?? opts[0]}
-											onchange={(e) => {
-												hselChoice[gate.id] = (e.currentTarget as HTMLSelectElement).value;
-											}}
-											class="w-full rounded border border-ctp-surface1 bg-ctp-mantle px-2.5 py-1.5 font-mono text-ctp-text"
-										>
-											{#each opts as hid (hid)}
-												<option value={hid}>{hid}</option>
-											{/each}
-										</select>
+										<label class="block">
+											<span class="sr-only">Select compatible harness</span>
+											<select
+												value={hselChoice[gate.id] ?? opts[0]}
+												onchange={(e) => {
+													hselChoice[gate.id] = (e.currentTarget as HTMLSelectElement).value;
+												}}
+												class="w-full rounded border border-ctp-surface1 bg-ctp-mantle px-2.5 py-1.5 font-mono text-ctp-text"
+											>
+												{#each opts as hid (hid)}
+													<option value={hid}>{hid}</option>
+												{/each}
+											</select>
+										</label>
 										{#if gate.request.allow_apply_to_run}
 											<label class="flex items-center gap-2 text-[11px] text-ctp-subtext1 cursor-pointer">
 												<input type="checkbox" bind:checked={hselApplyRun[gate.id]} class="accent-ctp-lavender" />
@@ -734,11 +920,11 @@
 										{/if}
 										<button
 											type="button"
-											disabled={!missionStore.canMutate || submittingGateId === gate.id}
+											disabled={!missionStore.canMutate || busy}
 											onclick={() => void submitHarnessSelection(gate, opts)}
 											class="rounded bg-ctp-action-primary px-3 py-1.5 font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-45"
 										>
-											Use Selected Harness
+											{busy ? 'Applying…' : 'Use Selected Harness'}
 										</button>
 									{:else}
 										<p class="text-[11px] text-ctp-status-red">
@@ -754,7 +940,7 @@
 									<div class="flex gap-2">
 										<button
 											type="button"
-											disabled={!missionStore.canMutate || submittingGateId === gate.id}
+											disabled={!missionStore.canMutate || busy}
 											onclick={() => void submitStageApproval(gate, true)}
 											class="rounded bg-ctp-action-primary px-3 py-1.5 font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-45"
 										>
@@ -762,7 +948,7 @@
 										</button>
 										<button
 											type="button"
-											disabled={!missionStore.canMutate || submittingGateId === gate.id}
+											disabled={!missionStore.canMutate || busy}
 											onclick={() => void submitStageApproval(gate, false)}
 											class="rounded border border-ctp-red/50 px-3 py-1.5 text-ctp-status-red cursor-pointer disabled:opacity-45"
 										>
@@ -791,11 +977,9 @@
 			<!-- Plan & Changes Checklist -->
 			{#if activePlan && changes.length > 0}
 				<section class="space-y-2">
-					<div class="flex items-center justify-between">
-						<h3 class="text-[11px] font-semibold uppercase tracking-wider text-ctp-overlay1">
-							Plan v{activePlan.version} · Changes ({changes.length})
-						</h3>
-					</div>
+					<h3 class="text-[11px] font-semibold uppercase tracking-wider text-ctp-overlay1">
+						Plan v{activePlan.version} · Changes ({changes.length})
+					</h3>
 					<div class="space-y-1.5">
 						{#each changes as ch (ch.id)}
 							{@const prs = changePrs.filter((p) => p.change_id === ch.id)}
@@ -836,15 +1020,29 @@
 				</section>
 			{/if}
 
-			<!-- Quick Steer (when live harness is active & not paused for takeover) -->
-			{#if latestAttempt && latestAttempt.stage_kind === 'harness' && (latestAttempt.status === 'running' || latestAttempt.status === 'waiting_for_human')}
+			<!-- Quick Steer (strictly for live, handle-bearing, verdict-free harness attempts while NOT in takeover!) -->
+			{#if steerableAttempts.length > 0}
 				<form onsubmit={sendQuickSteer} class="space-y-1.5">
 					<h3 class="text-[11px] font-semibold uppercase tracking-wider text-ctp-overlay1">
 						Quick Steer Agent
 					</h3>
+					{#if steerableAttempts.length > 1}
+						<label class="block">
+							<span class="sr-only">Choose target agent pane to steer</span>
+							<select
+								bind:value={selectedSteerAttemptId}
+								class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1 text-[11px] text-ctp-text"
+							>
+								{#each steerableAttempts as att (att.id)}
+									<option value={att.id}>{attemptLabel(att)}</option>
+								{/each}
+							</select>
+						</label>
+					{/if}
 					<div class="flex gap-1.5">
 						<input
 							type="text"
+							aria-label="Steering instruction for running agent"
 							bind:value={steerText}
 							placeholder="Send a gentle course-correction without taking over…"
 							class="flex-1 rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 text-ctp-text placeholder:text-ctp-overlay0"
@@ -860,7 +1058,7 @@
 				</form>
 			{/if}
 
-			<!-- Collapsible Technical Details (progressive disclosure) -->
+			<!-- Collapsible Technical Details -->
 			<details class="rounded-lg border border-ctp-surface0 bg-ctp-base/60 p-3">
 				<summary class="cursor-pointer text-[11px] font-semibold uppercase tracking-wider text-ctp-overlay1 select-none">
 					Technical Details &amp; Telemetry
@@ -902,5 +1100,5 @@
 				</dl>
 			</details>
 		</div>
-	</div>
-{/if}
+	{/if}
+</dialog>

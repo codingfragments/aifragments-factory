@@ -63,6 +63,8 @@ export function buildTaskDisplaySummary(params: {
 	attempts: StageAttempt[];
 	pendingGates: GateRecord[];
 	personas: ResolvedPersona[];
+	/** Authoritative PR restack/merge conflict signal computed by `board.ts` (never conflating general `needs_intervention` with merge conflicts!). */
+	hasConflict?: boolean;
 }): TaskDisplaySummary {
 	const { run, activePlan, changes, attempts, pendingGates, personas } = params;
 	const latestAttempt = attempts.length > 0 ? attempts[attempts.length - 1] : undefined;
@@ -75,12 +77,11 @@ export function buildTaskDisplaySummary(params: {
 	const activePersonaName = activePersona?.name ?? latestAttempt?.persona_id ?? null;
 
 	const mergedChanges = changes.filter((c) => c.status === 'merged').length;
-	const hasConflict = changes.some(
-		(c) =>
-			c.status === 'needs_intervention' ||
-			c.current_stage === 'conflict_resolve' ||
-			c.current_stage === 'merge_verify'
-	);
+	const hasConflict =
+		params.hasConflict ??
+		changes.some(
+			(c) => c.current_stage === 'conflict_resolve' || c.current_stage === 'merge_verify'
+		);
 
 	// Compute progress bar: Change-based when an active multi-Change Plan exists; otherwise semantic column progress.
 	let progress: { label: string; percent: number };
@@ -218,6 +219,16 @@ export function buildTaskDisplaySummary(params: {
 			stageDisplay,
 			activePersonaName,
 			attentionBadge: { label: 'Failed', tone: 'red' },
+			progress
+		};
+	}
+
+	if (run.status === 'waiting_for_human') {
+		return {
+			headline: `Waiting for your input in ${stageDisplay}`,
+			stageDisplay,
+			activePersonaName,
+			attentionBadge: { label: 'Waiting on You', tone: 'yellow' },
 			progress
 		};
 	}

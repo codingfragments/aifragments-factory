@@ -478,14 +478,14 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
       .filter(Boolean)
       .join("/");
     let mode = extra ?? "AUTO";
-    if (state.takeoverActive) {
-      mode = "PAUSED FOR HUMAN TAKEOVER (run /factory-resume to hand back)";
-    } else if (state.budgetExhausted) {
-      mode = "PAUSED: BUDGET CAP REACHED";
-    } else if (state.stageCompleted) {
-      mode = `COMPLETED (${state.completedVerdict ?? "done"})`;
-    }
-    ctx.ui.setStatus("factory-bridge", `Factory [${label}] ${mode}`);
+    let displayMode = state.takeoverActive
+      ? "PAUSED FOR HUMAN TAKEOVER (run /factory-resume to hand back)"
+      : state.budgetExhausted
+        ? "PAUSED: BUDGET CAP REACHED"
+        : state.stageCompleted
+          ? (extra ?? `COMPLETED (${state.completedVerdict ?? "done"})`)
+          : mode;
+    ctx.ui.setStatus("factory-bridge", `Factory [${label}] ${displayMode}`);
   }
 
   async function processInbox(ctx: ExtensionContext): Promise<void> {

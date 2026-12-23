@@ -197,4 +197,49 @@ describe('task-display human-friendly summaries (PR 1)', () => {
 		expect(summary.progress.label).toBe('2/3 Changes merged');
 		expect(summary.progress.percent).toBe(67);
 	});
+
+	it('does not misclassify non-conflict Change intervention as a merge conflict and handles gate-less waiting_for_human', () => {
+		const stuckNonConflictChange: Change = {
+			id: 'c1',
+			run_id: 'run-1',
+			plan_id: 'p-1',
+			slug: 'c1',
+			title: 'Change 1',
+			target_repos: ['r1'],
+			depends_on: [],
+			acceptance_criteria: [],
+			status: 'needs_intervention',
+			workspace: makeRun().workspace,
+			branch_strategy: 'rebase_on_main',
+			current_stage: 'implement',
+			review_cycle_count: 0,
+			created_at_ms: 1000,
+			updated_at_ms: 1000,
+			merged_at_ms: null
+		};
+		const nonConflict = buildTaskDisplaySummary({
+			run: makeRun({ status: 'needs_intervention', current_stage: 'implement' }),
+			requirement: undefined,
+			activePlan: undefined,
+			changes: [stuckNonConflictChange],
+			attempts: [makeAttempt({ stage_id: 'implement', status: 'needs_intervention' })],
+			pendingGates: [],
+			personas: PERSONAS,
+			hasConflict: false
+		});
+		expect(nonConflict.attentionBadge).toEqual({ label: 'Needs Intervention', tone: 'red' });
+		expect(nonConflict.headline).not.toContain('Merge conflict');
+
+		const gateLessWaiting = buildTaskDisplaySummary({
+			run: makeRun({ status: 'waiting_for_human', current_stage: 'discuss' }),
+			requirement: undefined,
+			activePlan: undefined,
+			changes: [],
+			attempts: [makeAttempt({ stage_id: 'discuss', stage_label: 'Architecture Discussion', status: 'waiting_for_human' })],
+			pendingGates: [],
+			personas: PERSONAS
+		});
+		expect(gateLessWaiting.headline).toBe('Waiting for your input in Architecture Discussion');
+		expect(gateLessWaiting.attentionBadge).toEqual({ label: 'Waiting on You', tone: 'yellow' });
+	});
 });

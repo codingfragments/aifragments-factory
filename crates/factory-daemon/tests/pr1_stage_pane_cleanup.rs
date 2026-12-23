@@ -359,3 +359,276 @@ async fn pr1_completed_stage_archives_ansi_scrollback_kills_rex_block_and_respec
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+type CaptureHook = Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>;
+
+struct ConfigurableMux {
+    killed_blocks: Arc<Mutex<Vec<String>>>,
+    fail_kill: Arc<Mutex<bool>>,
+    status_override: Arc<Mutex<BlockStatus>>,
+    on_capture: CaptureHook,
+}
+
+#[async_trait]
+impl MultiplexerAdapter for ConfigurableMux {
+    fn kind(&self) -> MuxKind {
+        MuxKind::Rex
+    }
+    async fn check_available(&self) -> MuxResult<MuxHealth> {
+        Ok(MuxHealth {
+            kind: MuxKind::Rex,
+            available: true,
+            version: Some("stub".into()),
+            message: None,
+        })
+    }
+    async fn ensure_session(&self, label: &str, _cwd: &str) -> MuxResult<String> {
+        Ok(format!("sess-{label}"))
+    }
+    async fn spawn_block(&self, session_id: &str, spec: SpawnSpec) -> MuxResult<MuxHandle> {
+        Ok(MuxHandle {
+            node_id: NodeId::local(),
+            mux_kind: MuxKind::Rex,
+            session_id: session_id.to_string(),
+            session_label: spec.session_label,
+            window_id: "win-1".into(),
+            block_id: format!("blk-{}", uuid::Uuid::new_v4().simple()),
+        })
+    }
+    async fn block_status(&self, _handle: &MuxHandle) -> MuxResult<BlockStatus> {
+        Ok(self.status_override.lock().unwrap().clone())
+    }
+    async fn capture(
+        &self,
+        _handle: &MuxHandle,
+        _format: CaptureFormat,
+        _trim: bool,
+    ) -> MuxResult<String> {
+        if let Some(cb) = self.on_capture.lock().unwrap().as_ref() {
+            cb();
+        }
+        Ok("\x1b[36mcaptured output\x1b[0m\n".into())
+    }
+    async fn send_input(&self, _handle: &MuxHandle, _text: &str, _submit: bool) -> MuxResult<()> {
+        Ok(())
+    }
+    async fn send_key(&self, _handle: &MuxHandle, _key: &str) -> MuxResult<()> {
+        Ok(())
+    }
+    async fn kill_block(&self, handle: &MuxHandle) -> MuxResult<()> {
+        if *self.fail_kill.lock().unwrap() {
+            return Err(factory_mux::MuxError::CommandFailed {
+                command: "kill_block".into(),
+                exit_code: 1,
+                stderr: "transient rex error".into(),
+            });
+        }
+        self.killed_blocks
+            .lock()
+            .unwrap()
+            .push(handle.block_id.clone());
+        Ok(())
+    }
+    async fn kill_session(&self, _session_id: &str) -> MuxResult<()> {
+        Ok(())
+    }
+    async fn focus_client(
+        &self,
+        client_id: Option<&str>,
+        _handle: &MuxHandle,
+    ) -> MuxResult<FocusOutcome> {
+        Ok(FocusOutcome::Focused {
+            client_id: client_id.unwrap_or("c1").into(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn pr1_cleanup_negative_paths_mid_capture_takeover_retained_exited_and_controller_pane() {
+    let tmp = std::env::temp_dir().join(format!(
+        "factoryd-pr1-neg-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let cfg_dir = tmp.join("cfg");
+    let repo_dir = tmp.join("repo");
+    init_git_repo(&repo_dir);
+    config_dir::init_config_dir(&cfg_dir, &config_dir::ConfigInitOptions { empty: false }).unwrap();
+
+    let killed = Arc::new(Mutex::new(Vec::new()));
+    let fail_kill = Arc::new(Mutex::new(false));
+    let status_override = Arc::new(Mutex::new(BlockStatus::Running));
+    let on_capture: CaptureHook = Arc::new(Mutex::new(None));
+
+    let mux = Arc::new(ConfigurableMux {
+        killed_blocks: killed.clone(),
+        fail_kill: fail_kill.clone(),
+        status_override: status_override.clone(),
+        on_capture: on_capture.clone(),
+    });
+
+    let work_root = cfg_dir.join("work");
+    let db_path = cfg_dir.join("state.db");
+    let store = FactoryStore::open(&db_path).unwrap();
+    let state = AppState::new_with_pr_plugin(
+        store,
+        Arc::new(LocalTransport::new(NodeId::local())),
+        mux,
+        Arc::new(PiHarnessAdapter::new()),
+        work_root.clone(),
+        false,
+        None,
+    );
+    state.configure_local_config_dir(cfg_dir.clone()).unwrap();
+    state.ensure_live_defaults().unwrap();
+    let app = build_app(state.clone());
+
+    let r_proj = app
+        .clone()
+        .oneshot(
+            Request::post("/api/projects")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&CreateProjectRequest {
+                        slug: "neg".into(),
+                        name: "Neg".into(),
+                        memory_root: None,
+                        trust_project_pi: false,
+                        strict_arch_blocking: false,
+                        default_harness_id: None,
+                        repositories: vec![CreateRepositoryInput {
+                            slug: "app".into(),
+                            local_path: repo_dir.to_string_lossy().into_owned(),
+                            git_url: None,
+                            rel_path: None,
+                            default_branch: "main".into(),
+                            arch_role: "web".into(),
+                            in_repo_memory_paths: vec![],
+                        }],
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let created: CreateProjectResponse = json_body(r_proj).await;
+
+    let r_start = app
+        .clone()
+        .oneshot(
+            Request::post("/api/requirements/start")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&StartRequirementRequest {
+                        project_id: created.project.id.clone(),
+                        title: "Mid-capture takeover & retained pane".into(),
+                        description: "Exercise negative paths".into(),
+                        target_repo_ids: vec![created.repositories[0].id.clone()],
+                        work_kind: Some(RequirementWorkKind::Feature),
+                        workflow_yaml: Some(TWO_STAGE_V2.to_string()),
+                        workflow_id: None,
+                        harness_id: None,
+                        node_id: None,
+                        node_group_id: None,
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let started: StartRequirementResponse = json_body(r_start).await;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    // Mark attempt completed+consumed in SQLite so cleanup is eligible.
+    {
+        let store = state.store.lock().unwrap();
+        let mut att = store
+            .list_stage_attempts(Some(&started.run_id))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == started.attempt_id)
+            .unwrap();
+        att.status = StageAttemptStatus::Succeeded;
+        att.verdict = Some(StageVerdict::Pass);
+        att.ended_at_ms = Some(now_ms);
+        store.upsert_stage_attempt(&att).unwrap();
+        store
+            .transition_completed_attempt_terminal(
+                &started.run_id,
+                &started.attempt_id,
+                RunStatus::Running,
+                RequirementStatus::Active,
+                None,
+                &[],
+                &[],
+                now_ms,
+            )
+            .unwrap();
+    }
+
+    // 1. P0 #1: SQLite transitions to `PausedForTakeover` DURING `mux.capture` -> MUST NOT call kill_block!
+    let db_for_cb = db_path.clone();
+    let run_id_for_cb = started.run_id.clone();
+    *on_capture.lock().unwrap() = Some(Box::new(move || {
+        let s = FactoryStore::open(&db_for_cb).unwrap();
+        s.update_run_status(
+            &run_id_for_cb,
+            RunStatus::PausedForTakeover,
+            None,
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .unwrap();
+    }));
+    let cleaned_during_takeover = state
+        .engine
+        .cleanup_completed_stage_pane(&state.store, &started.attempt_id)
+        .await
+        .unwrap();
+    assert!(!cleaned_during_takeover);
+    assert!(
+        killed.lock().unwrap().is_empty(),
+        "mid-capture SQLite takeover MUST abort kill_block"
+    );
+
+    // Clear callback and release takeover back to Running.
+    *on_capture.lock().unwrap() = None;
+    {
+        let store = state.store.lock().unwrap();
+        store
+            .update_run_status(&started.run_id, RunStatus::Running, None, now_ms + 10)
+            .unwrap();
+    }
+
+    // 2. P1 #3: `kill_block` fails while pane is still retained `BlockStatus::Exited` (--keep-open)
+    //    -> MUST return Ok(false) and NOT mark `process_exited_at_ms` so future sweeps retry!
+    *fail_kill.lock().unwrap() = true;
+    *status_override.lock().unwrap() = BlockStatus::Exited { exit_code: Some(0) };
+    let cleaned_retained = state
+        .engine
+        .cleanup_completed_stage_pane(&state.store, &started.attempt_id)
+        .await
+        .unwrap();
+    assert!(!cleaned_retained);
+    {
+        let store = state.store.lock().unwrap();
+        assert!(
+            !store
+                .is_attempt_process_exited(&started.attempt_id)
+                .unwrap(),
+            "retained --keep-open Exited pane after failed kill_block must NOT be marked closed"
+        );
+    }
+
+    // Once kill_block succeeds on next sweep, cleanup finishes cleanly!
+    *fail_kill.lock().unwrap() = false;
+    let cleaned_ok = state
+        .engine
+        .cleanup_completed_stage_pane(&state.store, &started.attempt_id)
+        .await
+        .unwrap();
+    assert!(cleaned_ok);
+    assert_eq!(killed.lock().unwrap().len(), 1);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

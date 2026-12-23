@@ -3838,13 +3838,14 @@ impl FactoryStore {
                     params![now_ms, cid, run_id],
                 )?;
             }
-            // Finalize controller attempt as terminal & consumed (freeing node capacity!).
+            // Finalize controller attempt as terminal & consumed (status='succeeded' immediately
+            // frees node capacity while leaving `process_exited_at_ms` NULL so PR 1's pane cleanup
+            // archives its ANSI scrollback and closes its Rex block cleanly!).
             tx.execute(
                 "UPDATE stage_attempts
                  SET status = 'succeeded',
                      consumed_at_ms = ?1,
-                     ended_at_ms = COALESCE(ended_at_ms, ?1),
-                     process_exited_at_ms = COALESCE(process_exited_at_ms, ?1)
+                     ended_at_ms = COALESCE(ended_at_ms, ?1)
                  WHERE id = ?2 AND run_id = ?3",
                 params![now_ms, controller_attempt_id, run_id],
             )?;
@@ -3913,8 +3914,7 @@ impl FactoryStore {
                 "UPDATE stage_attempts
                  SET status = 'succeeded',
                      consumed_at_ms = ?1,
-                     ended_at_ms = COALESCE(ended_at_ms, ?1),
-                     process_exited_at_ms = COALESCE(process_exited_at_ms, ?1)
+                     ended_at_ms = COALESCE(ended_at_ms, ?1)
                  WHERE id = ?2 AND run_id = ?3",
                 params![now_ms, controller_attempt_id, run_id],
             )?;
@@ -3972,8 +3972,7 @@ impl FactoryStore {
                  SET status = 'succeeded',
                      intervention_reason = ?1,
                      consumed_at_ms = ?2,
-                     ended_at_ms = COALESCE(ended_at_ms, ?2),
-                     process_exited_at_ms = COALESCE(process_exited_at_ms, ?2)
+                     ended_at_ms = COALESCE(ended_at_ms, ?2)
                  WHERE id = ?3 AND run_id = ?4",
                 params![trimmed, now_ms, controller_attempt_id, run_id],
             )?;

@@ -470,24 +470,26 @@ export class FactoryMissionStore {
 		}
 	}
 
-	async steerStage(attemptId: string, mode: SteerMode, message?: string): Promise<void> {
+	async steerStage(attemptId: string, mode: SteerMode, message?: string): Promise<boolean> {
 		if (this.staticMode) {
 			this.showNotice('info', `Demo ${mode} queued`, message ?? 'Simulated in Static Demo Mode.');
-			return;
+			return true;
 		}
 		const gen = this.modeGeneration;
 		const signal = this.modeAbortController?.signal;
 		try {
 			const res = await factoryApi.steerStage(attemptId, mode, message, DEFAULT_API_BASE, signal);
-			if (gen !== this.modeGeneration) return;
+			if (gen !== this.modeGeneration) return false;
 			if (res.dispatch_failures.length > 0) {
 				this.showNotice('warn', `Sent ${mode} with unreachable panes`, res.dispatch_failures.join('; '));
 			} else {
 				this.showNotice('success', `Sent ${mode} (seq ${res.seq})`, message);
 			}
+			return true;
 		} catch (err) {
-			if (gen !== this.modeGeneration) return;
+			if (gen !== this.modeGeneration) return false;
 			this.showNotice('error', `Failed to send ${mode}`, String(err));
+			return false;
 		}
 	}
 
