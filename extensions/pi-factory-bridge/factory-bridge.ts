@@ -1466,61 +1466,309 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
     },
   });
 
+const MAX_PLAN_YAML_BYTES = 256 * 1024;
+
+function stripYamlScalarQuotes(v: string): string {
+  const t = v.trim();
+  if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))) {
+    return t.slice(1, -1).trim();
+  }
+  return t;
+}
+
+function parseFlowStringList(raw: string): string[] | null {
+  const t = raw.trim();
+  if (!t.startsWith("[") || !t.endsWith("]")) return null;
+  const inner = t.slice(1, -1).trim();
+  if (!inner) return [];
+  return inner
+    .split(",")
+    .map((item) => stripYamlScalarQuotes(item))
+    .filter((s) => s.length > 0);
+}
+
+function validateParsedPlanObject(obj: unknown): string | null {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+    return "plan.yaml root must be a YAML mapping";
+  }
+  const rec = obj as Record<string, unknown>;
+  const errs: string[] = [];
+  if (typeof rec.plan_version !== "number" || !Number.isInteger(rec.plan_version) || rec.plan_version < 1) {
+    errs.push("top-level `plan_version` must be an integer >= 1");
+  }
+  if (typeof rec.summary !== "string" || rec.summary.trim().length === 0) {
+    errs.push("top-level `summary` must be a non-empty string");
+  }
+  if (!Array.isArray(rec.changes) || rec.changes.length === 0) {
+    errs.push("top-level `changes` must be a non-empty list");
+  } else {
+    rec.changes.forEach((entry, idx) => {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        errs.push(`changes[${idx}] must be a mapping`);
+        return;
+      }
+      const ch = entry as Record<string, unknown>;
+      if (typeof ch.id !== "string" || ch.id.trim().length === 0) {
+        errs.push(`changes[${idx}].id must be a non-empty string`);
+      }
+      if (typeof ch.title !== "string" || ch.title.trim().length === 0) {
+        errs.push(`changes[${idx}].title must be a non-empty string`);
+      }
+      if (
+        !Array.isArray(ch.target_repos) ||
+        ch.target_repos.length === 0 ||
+        !ch.target_repos.every((r) => typeof r === "string" && r.trim().length > 0)
+      ) {
+        errs.push(`changes[${idx}].target_repos must be a non-empty list of repo slugs`);
+      }
+    });
+  }
+  return errs.length > 0 ? formatPlanSchemaError(errs) : null;
+}
+
+function formatPlanSchemaError(errors: string[]): string {
+  return (
+    `Invalid plan.yaml schema: ${errors.join("; ")}.\n` +
+    `Required structure:\n` +
+    `plan_version: 1\n` +
+    `summary: "Concise plan summary"\n` +
+    `changes:\n` +
+    `  - id: change-1\n` +
+    `    title: "Change title"\n` +
+    `    target_repos: ["<repo-slug>"]\n` +
+    `    depends_on: []\n` +
+    `    acceptance_criteria:\n` +
+    `      - "Concrete criterion"`
+  );
+}
+
 /**
- * Lightweight zero-dependency structural validator for `plan.yaml` artifacts (PR 0).
- * Catches missing required coordinator fields (`plan_version`, `summary`, `changes[].id/title/target_repos`)
- * in-turn so the agent self-corrects immediately instead of failing after `factory_complete_stage`.
+ * Per-Change structural validator for `plan.yaml` artifacts (PR 0 P1 #13).
+ * Supports JSON/flow-style YAML and standard block-style YAML (regardless of key ordering such as
+ * `- title:` before `id:`), validates EVERY Change entry individually, and rejects empty
+ * `target_repos: []` or missing required fields so the agent self-corrects in-turn.
  */
 function validatePlanYamlStructure(raw: string): string | null {
+  if (Buffer.byteLength(raw, "utf8") > MAX_PLAN_YAML_BYTES) {
+    return `plan.yaml exceeds maximum allowed size (${MAX_PLAN_YAML_BYTES} bytes)`;
+  }
   const trimmed = raw.trim();
   if (!trimmed) {
     return "plan.yaml is empty";
   }
-  const missing: string[] = [];
-  const planVerMatch = trimmed.match(/^plan_version\s*:\s*(\d+)\s*$/m);
-  if (!planVerMatch) {
-    missing.push("top-level `plan_version: 1` (integer >= 1)");
-  } else if (Number.parseInt(planVerMatch[1], 10) < 1) {
-    missing.push("`plan_version` must be >= 1");
-  }
-  const summaryMatch = trimmed.match(/^summary\s*:\s*(.*)$/m);
-  if (!summaryMatch) {
-    missing.push("top-level `summary: \"...\"`");
-  } else {
-    const val = summaryMatch[1].trim();
-    const isBlockScalar = val.startsWith("|") || val.startsWith(">");
-    if (!isBlockScalar && val.replace(/^["']|["']$/g, "").trim().length === 0) {
-      missing.push("non-empty top-level `summary`");
+  // 1. JSON / flow-style YAML root object (`{ ... }`)
+  if (trimmed.startsWith("{")) {
+    try {
+      return validateParsedPlanObject(JSON.parse(trimmed));
+    } catch {
+      // Fall through to block/YAML parser if flow YAML uses unquoted keys.
     }
   }
-  if (!/^changes\s*:/m.test(trimmed)) {
-    missing.push("top-level `changes:` list");
-  } else {
-    if (!/^\s*-\s+id\s*:/m.test(trimmed) && !/^\s+id\s*:/m.test(trimmed)) {
-      missing.push("at least one change entry with `id:`");
-    }
-    if (!/^\s*title\s*:/m.test(trimmed)) {
-      missing.push("`changes[].title`");
-    }
-    if (!/^\s*target_repos\s*:/m.test(trimmed)) {
-      missing.push("`changes[].target_repos` (non-empty list of repository slugs)");
+
+  const lines = raw.replace(/\r\n/g, "\n").split("\n");
+  const errors: string[] = [];
+
+  // Parse top-level `plan_version`, `summary`, and locate `changes:` block.
+  let planVersion: number | null = null;
+  let hasSummary = false;
+  let summaryNonEmpty = false;
+  let changesLineIdx = -1;
+  let changesInlineValue = "";
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^\s*(#.*)?$/.test(line) || line === "---" || line === "...") continue;
+    // Only inspect top-level (0-indent) keys
+    if (/^\s/.test(line)) continue;
+    const m = line.match(/^([A-Za-z0-9_-]+)\s*:\s*(.*)$/);
+    if (!m) continue;
+    const key = m[1];
+    const val = m[2].replace(/\s+#.*$/, "").trim();
+    if (key === "plan_version") {
+      if (/^\d+$/.test(val)) {
+        planVersion = Number.parseInt(val, 10);
+      } else {
+        planVersion = 0;
+      }
+    } else if (key === "summary") {
+      hasSummary = true;
+      if (val.startsWith("|") || val.startsWith(">")) {
+        for (let k = i + 1; k < lines.length; k++) {
+          const next = lines[k];
+          if (/^\s*$/.test(next)) continue;
+          if (!/^\s+/.test(next)) break;
+          if (next.trim().length > 0) {
+            summaryNonEmpty = true;
+            break;
+          }
+        }
+      } else if (stripYamlScalarQuotes(val).length > 0) {
+        summaryNonEmpty = true;
+      }
+    } else if (key === "changes") {
+      changesLineIdx = i;
+      changesInlineValue = val;
     }
   }
-  if (missing.length > 0) {
-    return (
-      `Invalid plan.yaml schema — missing required field(s): ${missing.join(", ")}.\n` +
-      `Required structure:\n` +
-      `plan_version: 1\n` +
-      `summary: "Concise plan summary"\n` +
-      `changes:\n` +
-      `  - id: change-1\n` +
-      `    title: "Change title"\n` +
-      `    target_repos: ["<repo-slug>"]\n` +
-      `    depends_on: []\n` +
-      `    acceptance_criteria: ["..."]`
-    );
+
+  if (planVersion === null || planVersion < 1) {
+    errors.push("top-level `plan_version` must be an integer >= 1");
   }
-  return null;
+  if (!hasSummary || !summaryNonEmpty) {
+    errors.push("top-level `summary` must be a non-empty string");
+  }
+  if (changesLineIdx === -1) {
+    errors.push("top-level `changes:` list is required");
+    return formatPlanSchemaError(errors);
+  }
+
+  // Handle inline flow `changes: [...]`
+  if (changesInlineValue.startsWith("[")) {
+    if (changesInlineValue === "[]") {
+      errors.push("top-level `changes` must be a non-empty list");
+      return formatPlanSchemaError(errors);
+    }
+    try {
+      const parsedChanges = JSON.parse(changesInlineValue);
+      return validateParsedPlanObject({
+        plan_version: planVersion ?? 0,
+        summary: summaryNonEmpty ? "ok" : "",
+        changes: parsedChanges,
+      });
+    } catch {
+      // Unquoted flow YAML list — allow coordinator's serde_yaml to perform full parse if top-level keys passed.
+      return errors.length > 0 ? formatPlanSchemaError(errors) : null;
+    }
+  }
+
+  // Split block `changes:` into individual Change item line slices based on the first `- ` indent!
+  const changeBlocks: string[][] = [];
+  let itemIndent: number | null = null;
+  let currentBlock: string[] | null = null;
+
+  for (let i = changesLineIdx + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^\s*(#.*)?$/.test(line)) continue;
+    if (!/^\s/.test(line) && !line.startsWith("-")) {
+      // Next top-level key ends `changes:`
+      break;
+    }
+    const dashMatch = line.match(/^(\s*)-\s*(.*)$/);
+    if (dashMatch) {
+      const indent = dashMatch[1].length;
+      if (itemIndent === null) {
+        itemIndent = indent;
+      }
+      if (indent === itemIndent) {
+        if (currentBlock) changeBlocks.push(currentBlock);
+        currentBlock = [line];
+        continue;
+      }
+    }
+    if (currentBlock) {
+      currentBlock.push(line);
+    }
+  }
+  if (currentBlock) changeBlocks.push(currentBlock);
+
+  if (changeBlocks.length === 0) {
+    errors.push("top-level `changes` must declare at least one Change entry");
+    return formatPlanSchemaError(errors);
+  }
+
+  // Validate EVERY individual Change block for non-empty `id`, `title`, and non-empty `target_repos`!
+  changeBlocks.forEach((block, idx) => {
+    let hasId = false;
+    let hasTitle = false;
+    let targetRepos: string[] | null = null;
+    const baseIndent = itemIndent ?? 0;
+
+    for (let li = 0; li < block.length; li++) {
+      let line = block[li];
+      if (li === 0) {
+        // Normalize leading `- key: val` to `  key: val` at the entry's property indent
+        const firstDash = line.match(/^(\s*)-\s+(.*)$/);
+        if (firstDash) {
+          line = `${" ".repeat(firstDash[1].length + 2)}${firstDash[2]}`;
+        } else {
+          continue;
+        }
+      }
+      const keyMatch = line.match(/^(\s+)([A-Za-z0-9_-]+)\s*:\s*(.*)$/);
+      if (!keyMatch) continue;
+      const keyIndent = keyMatch[1].length;
+      // Only inspect direct properties of the Change object (not nested sub-objects)
+      if (keyIndent < baseIndent + 1) continue;
+      const k = keyMatch[2];
+      const v = keyMatch[3].replace(/\s+#.*$/, "").trim();
+      if (k === "id" && stripYamlScalarQuotes(v).length > 0) {
+        hasId = true;
+      } else if (k === "title") {
+        if (v.startsWith("|") || v.startsWith(">") || stripYamlScalarQuotes(v).length > 0) {
+          hasTitle = true;
+        }
+      } else if (k === "target_repos") {
+        const flow = parseFlowStringList(v);
+        if (flow !== null) {
+          targetRepos = flow;
+        } else {
+          const collected: string[] = [];
+          for (let j = li + 1; j < block.length; j++) {
+            const sub = block[j];
+            if (/^\s*(#.*)?$/.test(sub)) continue;
+            const subIndent = sub.match(/^(\s*)/)?.[1].length ?? 0;
+            if (subIndent <= keyIndent) break;
+            const itemMatch = sub.match(/^\s*-\s+(.+)$/);
+            if (itemMatch) {
+              const cleaned = stripYamlScalarQuotes(itemMatch[1].replace(/\s+#.*$/, ""));
+              if (cleaned.length > 0) collected.push(cleaned);
+            }
+          }
+          targetRepos = collected;
+        }
+      }
+    }
+
+    if (!hasId) errors.push(`changes[${idx}].id is required`);
+    if (!hasTitle) errors.push(`changes[${idx}].title is required`);
+    if (!targetRepos || targetRepos.length === 0) {
+      errors.push(`changes[${idx}].target_repos must be a non-empty list of repo slugs`);
+    }
+  });
+
+  return errors.length > 0 ? formatPlanSchemaError(errors) : null;
+}
+
+function readContainedRegularPlanYaml(artifactsDir: string): { present: boolean; content?: string; error?: string } {
+  const planYamlPath = path.join(artifactsDir, "plan.yaml");
+  let lstat: fs.Stats;
+  try {
+    lstat = fs.lstatSync(planYamlPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return { present: false };
+    }
+    return { present: true, error: `Failed inspecting artifacts/plan.yaml: ${String(err)}` };
+  }
+  if (lstat.isSymbolicLink() || !lstat.isFile()) {
+    return { present: true, error: "artifacts/plan.yaml must be a regular non-symlink file" };
+  }
+  if (lstat.size > MAX_PLAN_YAML_BYTES) {
+    return {
+      present: true,
+      error: `artifacts/plan.yaml exceeds maximum size (${MAX_PLAN_YAML_BYTES} bytes)`,
+    };
+  }
+  try {
+    const realRoot = fs.realpathSync(artifactsDir);
+    const realFile = fs.realpathSync(planYamlPath);
+    if (realFile !== path.join(realRoot, "plan.yaml")) {
+      return { present: true, error: "artifacts/plan.yaml resolves outside stage artifacts directory" };
+    }
+    return { present: true, content: fs.readFileSync(realFile, "utf8") };
+  } catch (err) {
+    return { present: true, error: `Failed reading artifacts/plan.yaml: ${String(err)}` };
+  }
 }
 
   pi.registerTool({
@@ -1631,28 +1879,23 @@ function validatePlanYamlStructure(raw: string): string | null {
           `Stage already completed with verdict=${state.completedVerdict}; duplicate completion rejected.`
         );
       }
-      // PR 0: Validate `artifacts/plan.yaml` if present on disk before accepting verdict="pass"
-      // so agents that wrote plan.yaml via file/bash tools still self-correct in-turn!
+      // PR 0 (P1 #13): Strictly validate `artifacts/plan.yaml` if present on disk (bounded,
+      // non-symlink regular file, explicit error reporting) before accepting verdict="pass"!
       if (params.verdict === "pass") {
-        const planYamlPath = path.join(state.artifactsDir, "plan.yaml");
-        if (fs.existsSync(planYamlPath)) {
-          try {
-            const rawPlan = fs.readFileSync(planYamlPath, "utf8");
-            const schemaErr = validatePlanYamlStructure(rawPlan);
-            if (schemaErr) {
-              return {
-                content: [
-                  {
-                    type: "text",
-                    text: `Cannot complete stage with verdict=pass: ${schemaErr}\nFix artifacts/plan.yaml (prefer factory_emit_artifact) and call factory_complete_stage again.`,
-                  },
-                ],
-                isError: true,
-                details: { validation_error: schemaErr },
-              };
-            }
-          } catch {
-            // Let coordinator handle unreadable file fail-closed.
+        const inspected = readContainedRegularPlanYaml(state.artifactsDir);
+        if (inspected.present) {
+          const schemaErr = inspected.error ?? validatePlanYamlStructure(inspected.content ?? "");
+          if (schemaErr) {
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: `Cannot complete stage with verdict=pass: ${schemaErr}\nFix artifacts/plan.yaml (prefer factory_emit_artifact) and call factory_complete_stage again.`,
+                },
+              ],
+              isError: true,
+              details: { validation_error: schemaErr },
+            };
           }
         }
       }

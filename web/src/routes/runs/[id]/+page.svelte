@@ -680,7 +680,7 @@
 			</div>
 		{/if}
 
-		{#if run.status === 'needs_intervention' || latestAttempt?.status === 'needs_intervention'}
+		{#if run.status === 'needs_intervention'}
 			{@const reasonText =
 				run.intervention_reason ??
 				latestAttempt?.intervention_reason ??

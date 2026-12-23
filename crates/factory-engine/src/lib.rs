@@ -25,6 +25,7 @@ pub use dag::{
 pub use error::{EngineError, EngineResult};
 pub use orchestrator::{
     FactoryEngine, GateAdvanceFailure, StageAdvanceOutcome, StartRequirementInput, StartedRun,
+    render_canonical_plan_yaml_example, render_canonical_pr_result_example,
 };
 pub use plan_v2::{
     PlanChangeSpecYaml, PlanDeliveryOverrideYaml, PlanSpecYaml, ReplanOutcome,

@@ -638,6 +638,9 @@ impl FactoryEngine {
                     &run,
                     &prior_attempts,
                     &completed_attempt,
+                    llm_arch_report,
+                    docs_diff_artifact,
+                    memory_proposals_json,
                 )
                 .await;
         }
@@ -5427,12 +5430,23 @@ impl FactoryEngine {
                 ))
             })?;
             let persona = resolve_persona_strict(s, persona_id)?;
-            Ok(Some((project, requirement, run, attempt, persona)))
+            let saved_recovery_prompt = s.get_attempt_recovery_prompt(&attempt.id)?;
+            Ok(Some((
+                project,
+                requirement,
+                run,
+                attempt,
+                persona,
+                saved_recovery_prompt,
+            )))
         })?;
-        let Some((project, requirement, run, attempt, persona)) = maybe_ctx else {
+        let Some((project, requirement, run, attempt, persona, saved_recovery_prompt)) = maybe_ctx
+        else {
             return Ok(false);
         };
-        let prompt = if let Ok(wf_v2) = parse_and_validate_workflow_v2(&run.workflow_yaml)
+        let prompt = if let Some(saved) = saved_recovery_prompt {
+            saved
+        } else if let Ok(wf_v2) = parse_and_validate_workflow_v2(&run.workflow_yaml)
             && let Ok(stage_spec) =
                 find_stage_v2(&wf_v2, &attempt.stage_id, attempt.change_id.is_some())
         {
@@ -7457,19 +7471,29 @@ impl FactoryEngine {
         let mut ingested_draft_plan: Option<(String, String)> = None;
         let mut next_serialized_conflict: Option<(StageAttempt, Option<GateRecord>)> = None;
 
-        // 1. P1 #3: Replay-idempotent `plan.yaml` ingestion (deterministic Draft ID per attempt!)
-        if self
-            .transport
-            .path_exists(&artifacts_root.join("plan.yaml"))
-            .await
-            .unwrap_or(false)
-            && let Ok(Some((bytes, truncated))) = self
+        // 1. P1 #3 + PR 0 P1 #13: Replay-idempotent `plan.yaml` ingestion (fail-closed if present
+        //    on disk but unreadable, symlinked, truncated >256 KiB, or invalid UTF-8!).
+        let plan_yaml_path = artifacts_root.join("plan.yaml");
+        if self.transport.path_exists(&plan_yaml_path).await? {
+            let (bytes, truncated) = self
                 .transport
                 .read_bounded_contained_file(&artifacts_root, "plan.yaml", 256 * 1024)
                 .await
-            && !truncated
-            && let Ok(yaml_str) = String::from_utf8(bytes)
-        {
+                .map_err(|e| {
+                    EngineError::InvalidPlanYaml(format!("failed reading plan.yaml: {e}"))
+                })?
+                .ok_or_else(|| {
+                    EngineError::InvalidPlanYaml(
+                        "plan.yaml could not be read as a regular contained file".into(),
+                    )
+                })?;
+            if truncated {
+                return Err(EngineError::InvalidPlanYaml(
+                    "plan.yaml exceeded maximum size of 256 KiB".into(),
+                ));
+            }
+            let yaml_str = String::from_utf8(bytes)
+                .map_err(|e| EngineError::InvalidPlanYaml(format!("invalid UTF-8: {e}")))?;
             let parsed = parse_and_validate_plan_yaml(&yaml_str)?;
             let stable_draft_id = format!("plan-from-{}", completed_attempt.id);
             let draft_id = with_store(store, |s| {
@@ -8185,27 +8209,157 @@ impl FactoryEngine {
 
     // ---- PR 0: Offside `factory-controller` Autofix & Operator Intervention Recovery ----
 
-    /// Check whether an `intervention_reason` MUST stay quarantined in `NeedsIntervention` without
-    /// spawning an automatic `factory-controller` (either because the harness/node itself cannot
-    /// spawn, or because it is a security/integrity violation like artifact digest tampering,
-    /// symlink rejection, or path traversal that requires explicit human review!).
-    fn should_skip_auto_controller_for_reason(reason: &str) -> bool {
-        let lower = reason.to_ascii_lowercase();
-        lower.contains("no models")
-            || lower.contains("unsupported harness")
-            || lower.contains("harness_selection")
-            || lower.contains("paused_for_takeover")
-            || lower.contains("paused for takeover")
-            || lower.contains("digest")
-            || lower.contains("sha256")
-            || lower.contains("tamper")
-            || lower.contains("integrity")
-            || lower.contains("symlink")
-            || lower.contains("traversal")
-            || lower.contains("escaped")
+    /// Count how many `factory-controller-recover` attempts have already run across the ENTIRE
+    /// retry lineage of `(stuck_attempt.stage_id, stuck_attempt.change_id)` so controller-directed
+    /// retries can NEVER loop indefinitely (`plan #1 -> ctrl #1 -> plan #2 -> ctrl #2 -> ...`).
+    fn count_controllers_in_stage_lineage(
+        prior_attempts: &[StageAttempt],
+        stuck_attempt: &StageAttempt,
+    ) -> usize {
+        let by_id: std::collections::BTreeMap<&str, &StageAttempt> =
+            prior_attempts.iter().map(|a| (a.id.as_str(), a)).collect();
+        prior_attempts
+            .iter()
+            .filter(|a| {
+                a.stage_id == CONTROLLER_RECOVER_STAGE_ID && a.change_id == stuck_attempt.change_id
+            })
+            .filter(|ctrl| {
+                let mut cur = ctrl.parent_attempt_id.as_deref();
+                let mut hops = 0usize;
+                while let Some(pid) = cur {
+                    hops += 1;
+                    if hops > 32 {
+                        break;
+                    }
+                    if let Some(parent) = by_id.get(pid) {
+                        if parent.stage_id != CONTROLLER_RECOVER_STAGE_ID {
+                            return parent.stage_id == stuck_attempt.stage_id;
+                        }
+                        cur = parent.parent_attempt_id.as_deref();
+                    } else {
+                        break;
+                    }
+                }
+                false
+            })
+            .count()
     }
 
-    /// Spawn a bounded offside `factory-controller` recovery attempt (`stage_id = "$controller_recover"`)
+    /// Fail-closed pre-teardown guard for a stuck attempt (PR 0 P0 #4):
+    /// 1. Verifies zero Human Takeover across Run, all attempts, all Changes, and `bridge-cursor.json`.
+    /// 2. If `mux_handle` is present, terminates the pane AND verifies exit (`kill_block` succeeded
+    ///    OR `mux.block_status` confirms `Exited`/`Missing`) BEFORE marking `process_exited_at_ms`.
+    /// 3. If `mux_handle` is `None` (ambiguous pre-handle spawn quarantine), NEVER releases its
+    ///    reservation unconditionally!
+    async fn teardown_stuck_attempt_pane_safe(
+        &self,
+        store: &Mutex<FactoryStore>,
+        run_id: &str,
+        stuck_attempt: &StageAttempt,
+        now_ms: i64,
+    ) -> EngineResult<()> {
+        with_store(store, |s| {
+            let run = s
+                .list_runs()?
+                .into_iter()
+                .find(|r| r.id == run_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "run",
+                    id: run_id.to_string(),
+                })?;
+            if run.status == RunStatus::PausedForTakeover {
+                return Err(EngineError::InvalidState(format!(
+                    "run `{run_id}` is paused for Human Takeover; teardown blocked"
+                )));
+            }
+            if s.list_stage_attempts(Some(run_id))?
+                .iter()
+                .any(|a| a.status == StageAttemptStatus::PausedForTakeover)
+            {
+                return Err(EngineError::InvalidState(format!(
+                    "run `{run_id}` has an attempt in Human Takeover; teardown blocked"
+                )));
+            }
+            if s.list_changes(Some(run_id), None)?
+                .iter()
+                .any(|c| c.status == ChangeStatus::PausedForTakeover)
+            {
+                return Err(EngineError::InvalidState(format!(
+                    "run `{run_id}` has a Change in Human Takeover; teardown blocked"
+                )));
+            }
+            Ok(())
+        })?;
+
+        let stage_dir = self.work_root.join("stages").join(&stuck_attempt.id);
+        let cursor_path = stage_dir.join("bridge-cursor.json");
+        if self
+            .transport
+            .path_exists(&cursor_path)
+            .await
+            .unwrap_or(false)
+        {
+            let cursor_bytes = self
+                .transport
+                .read_bounded_contained_file(&stage_dir, "bridge-cursor.json", 64 * 1024)
+                .await
+                .map_err(|e| {
+                    EngineError::InvalidState(format!(
+                        "refusing teardown of `{}`: unreadable bridge-cursor.json ({e})",
+                        stuck_attempt.id
+                    ))
+                })?
+                .ok_or_else(|| {
+                    EngineError::InvalidState(format!(
+                        "refusing teardown of `{}`: bridge-cursor.json is not a regular contained file",
+                        stuck_attempt.id
+                    ))
+                })?;
+            if cursor_bytes.1 {
+                return Err(EngineError::InvalidState(format!(
+                    "refusing teardown of `{}`: bridge-cursor.json exceeded size limit",
+                    stuck_attempt.id
+                )));
+            }
+            let val: serde_json::Value = serde_json::from_slice(&cursor_bytes.0).map_err(|e| {
+                EngineError::InvalidState(format!(
+                    "refusing teardown of `{}`: corrupt bridge-cursor.json ({e})",
+                    stuck_attempt.id
+                ))
+            })?;
+            if val.get("takeover_active").and_then(|v| v.as_bool()) == Some(true) {
+                return Err(EngineError::InvalidState(format!(
+                    "refusing teardown of `{}`: Human Takeover is active in bridge-cursor.json",
+                    stuck_attempt.id
+                )));
+            }
+        }
+
+        if let Some(ref handle) = stuck_attempt.mux_handle {
+            let kill_ok = self.mux.kill_block(handle).await.is_ok();
+            let confirmed_exited = if kill_ok {
+                true
+            } else {
+                matches!(
+                    self.mux.block_status(handle).await,
+                    Ok(factory_mux::BlockStatus::Exited { .. } | factory_mux::BlockStatus::Missing)
+                )
+            };
+            if !confirmed_exited {
+                return Err(EngineError::InvalidState(format!(
+                    "failed to confirm termination of live mux block `{}` for attempt `{}`; refusing to release capacity slot",
+                    handle.block_id, stuck_attempt.id
+                )));
+            }
+            with_store(store, |s| {
+                s.mark_attempt_process_exited_only(&stuck_attempt.id, now_ms)?;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Spawn a bounded offside `factory-controller` recovery attempt (`stage_id = "factory-controller-recover"`)
     /// for a stuck `NeedsIntervention` stage attempt — dynamically injectable into ANY workflow
     /// without hardcoding recovery stages into workflow YAMLs (PR 0).
     pub async fn spawn_controller_recovery_for_stuck_attempt(
@@ -8217,7 +8371,7 @@ impl FactoryEngine {
         allow_repeat: bool,
     ) -> EngineResult<Option<StageAttempt>> {
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let prep = with_store(store, |s| {
+        let pre = with_store(store, |s| {
             let (project, requirement, run, prior_attempts, stuck_attempt) =
                 load_run_context(s, run_id, stuck_attempt_id)?;
             if run.status == RunStatus::PausedForTakeover
@@ -8232,14 +8386,10 @@ impl FactoryEngine {
             if stuck_attempt.stage_id == CONTROLLER_RECOVER_STAGE_ID {
                 return Ok(None);
             }
-            if !allow_repeat {
-                let already_tried = prior_attempts.iter().any(|a| {
-                    a.stage_id == CONTROLLER_RECOVER_STAGE_ID
-                        && a.parent_attempt_id.as_deref() == Some(stuck_attempt_id)
-                });
-                if already_tried {
-                    return Ok(None);
-                }
+            if !allow_repeat
+                && Self::count_controllers_in_stage_lineage(&prior_attempts, &stuck_attempt) >= 1
+            {
+                return Ok(None);
             }
             let reason = stuck_attempt
                 .intervention_reason
@@ -8251,9 +8401,6 @@ impl FactoryEngine {
                         stuck_attempt.stage_id
                     )
                 });
-            if !allow_repeat && Self::should_skip_auto_controller_for_reason(&reason) {
-                return Ok(None);
-            }
             let persona = match resolve_persona_strict(s, FACTORY_CONTROLLER_PERSONA_ID) {
                 Ok(p) => p,
                 Err(_) if !allow_repeat => return Ok(None),
@@ -8272,7 +8419,6 @@ impl FactoryEngine {
                     hp.id, FACTORY_CONTROLLER_PERSONA_ID
                 )));
             }
-
             let controller_attempt_no = prior_attempts
                 .iter()
                 .filter(|a| a.stage_id == CONTROLLER_RECOVER_STAGE_ID)
@@ -8280,69 +8426,32 @@ impl FactoryEngine {
                 .max()
                 .unwrap_or(0)
                 + 1;
-            let controller_attempt = StageAttempt {
-                id: format!("att-{}", Uuid::new_v4().simple()),
-                run_id: run.id.clone(),
-                change_id: stuck_attempt.change_id.clone(),
-                stage_id: CONTROLLER_RECOVER_STAGE_ID.to_string(),
-                stage_kind: StageKind::Harness,
-                board_column: stuck_attempt.board_column,
-                stage_label: Some("Controller Recovery".into()),
-                attempt_no: controller_attempt_no,
-                parent_attempt_id: Some(stuck_attempt.id.clone()),
-                transition_reason: Some(if allow_repeat {
-                    "operator_controller_recover".into()
-                } else {
-                    "auto_controller_recover".into()
-                }),
-                node_id: Some(run.node_id.clone()),
-                harness_id: Some(run.harness_id.clone()),
-                persona_id: Some(FACTORY_CONTROLLER_PERSONA_ID.into()),
-                mux_handle: None,
-                last_event_offset: 0,
-                status: StageAttemptStatus::Queued,
-                verdict: None,
-                outcome_transition: None,
-                intervention_reason: None,
-                started_at_ms: now_ms,
-                ended_at_ms: None,
-            };
-            s.upsert_stage_attempt(&controller_attempt)?;
-            s.update_run_status_with_reason(
-                &run.id,
-                RunStatus::Running,
-                Some(CONTROLLER_RECOVER_STAGE_ID),
-                None,
-                now_ms,
-            )?;
             Ok(Some((
                 project,
                 requirement,
                 run,
                 stuck_attempt,
-                controller_attempt,
                 persona,
                 reason,
+                controller_attempt_no,
             )))
         })?;
 
-        let Some((project, requirement, run, stuck_attempt, controller_attempt, persona, reason)) =
-            prep
+        let Some((
+            project,
+            requirement,
+            run,
+            stuck_attempt,
+            persona,
+            reason,
+            controller_attempt_no,
+        )) = pre
         else {
             return Ok(None);
         };
 
-        // Release any live non-takeover Rex block on the stuck attempt so a 1-slot node never
-        // deadlocks admitting the offside controller recovery attempt!
-        if stuck_attempt.status != StageAttemptStatus::PausedForTakeover {
-            if let Some(ref h) = stuck_attempt.mux_handle {
-                let _ = self.mux.kill_block(h).await;
-            }
-            let _ = with_store(store, |s| {
-                s.mark_attempt_process_exited_only(&stuck_attempt.id, now_ms)?;
-                Ok(())
-            });
-        }
+        self.teardown_stuck_attempt_pane_safe(store, &run.id, &stuck_attempt, now_ms)
+            .await?;
 
         let stuck_stage_dir = self.work_root.join("stages").join(&stuck_attempt.id);
         let stuck_artifacts_dir = stuck_stage_dir.join("artifacts");
@@ -8422,10 +8531,49 @@ impl FactoryEngine {
         prompt.push_str(
             "\n## How to Resolve\n\
              Choose ONE of these 3 outcomes:\n\
-             1. **Autofix malformed artifact & advance:** Emit the repaired artifact(s) via `factory_emit_artifact(name=\"plan.yaml\", content=...)` (preserving all substantive content from the stuck stage's artifacts) and call `factory_complete_stage(verdict=\"pass\", transition=\"reingest\", summary=\"Repaired <artifact> and ready to advance\")`.\n\
+             1. **Autofix malformed artifact & advance:** Emit the repaired declared artifact(s) via `factory_emit_artifact(name=\"plan.yaml\", content=...)` (preserving all substantive content from the stuck stage's artifacts) and call `factory_complete_stage(verdict=\"pass\", transition=\"reingest\", summary=\"Repaired <artifact> and ready to advance\")`.\n\
              2. **Retry the stuck stage cleanly:** If the work itself needs a fresh attempt, call `factory_complete_stage(verdict=\"pass\", transition=\"retry_stage\", summary=\"<concise corrective instructions for the retried stage>\")`.\n\
              3. **Escalate cleanly to the human operator:** If human judgement is genuinely required, call `factory_ask` with 2-4 concrete options OR call `factory_complete_stage(verdict=\"needs_human\", summary=\"<clear plain-English explanation of what went wrong and what the operator should do>\")`.\n",
         );
+
+        let controller_attempt = StageAttempt {
+            id: format!("att-{}", Uuid::new_v4().simple()),
+            run_id: run.id.clone(),
+            change_id: stuck_attempt.change_id.clone(),
+            stage_id: CONTROLLER_RECOVER_STAGE_ID.to_string(),
+            stage_kind: StageKind::Harness,
+            board_column: stuck_attempt.board_column,
+            stage_label: Some("Controller Recovery".into()),
+            attempt_no: controller_attempt_no,
+            parent_attempt_id: Some(stuck_attempt.id.clone()),
+            transition_reason: Some(if allow_repeat {
+                "operator_controller_recover".into()
+            } else {
+                "auto_controller_recover".into()
+            }),
+            node_id: Some(run.node_id.clone()),
+            harness_id: Some(run.harness_id.clone()),
+            persona_id: Some(FACTORY_CONTROLLER_PERSONA_ID.into()),
+            mux_handle: None,
+            last_event_offset: 0,
+            status: StageAttemptStatus::Queued,
+            verdict: None,
+            outcome_transition: None,
+            intervention_reason: None,
+            started_at_ms: now_ms,
+            ended_at_ms: None,
+        };
+
+        with_store(store, |s| {
+            s.create_controller_recovery_attempt_atomic(
+                &run.id,
+                &stuck_attempt.id,
+                &controller_attempt,
+                &prompt,
+                now_ms,
+            )?;
+            Ok(())
+        })?;
 
         let (launched, _) = self
             .launch_stage_attempt(
@@ -8441,16 +8589,20 @@ impl FactoryEngine {
         Ok(Some(launched))
     }
 
-    /// Handle completion of an offside `$controller_recover` attempt (`reingest`, `retry_stage`,
-    /// or `needs_human` escalation with clean plain-English diagnosis — PR 0).
+    /// Handle completion of an offside `factory-controller-recover` attempt (`reingest`,
+    /// `retry_stage`, or `needs_human` escalation) atomically & fail-closed (PR 0).
+    #[allow(clippy::too_many_arguments)]
     async fn advance_after_controller_recovery_completion(
         &self,
         store: &Mutex<FactoryStore>,
-        _project: &Project,
-        _requirement: &Requirement,
+        project: &Project,
+        requirement: &Requirement,
         run: &Run,
         prior_attempts: &[StageAttempt],
         controller_attempt: &StageAttempt,
+        llm_arch_report: Option<ArchCheckReport>,
+        docs_diff_artifact: Option<&str>,
+        memory_proposals_json: Option<&str>,
     ) -> EngineResult<StageAdvanceOutcome> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let stuck_attempt_id = controller_attempt
@@ -8496,6 +8648,25 @@ impl FactoryEngine {
         let is_pass = controller_attempt.verdict == Some(StageVerdict::Pass);
 
         if is_pass && transition == "reingest" {
+            let declared_outputs: std::collections::BTreeSet<String> =
+                parse_and_validate_workflow_v2(&run.workflow_yaml)
+                    .ok()
+                    .and_then(|wf| {
+                        find_stage_v2(
+                            &wf,
+                            &stuck_attempt.stage_id,
+                            stuck_attempt.change_id.is_some(),
+                        )
+                        .ok()
+                        .map(|st| {
+                            st.outputs
+                                .iter()
+                                .map(|o| o.trim().trim_start_matches("artifacts/").to_string())
+                                .collect()
+                        })
+                    })
+                    .unwrap_or_default();
+
             let ctrl_artifacts_dir = self
                 .work_root
                 .join("stages")
@@ -8506,50 +8677,218 @@ impl FactoryEngine {
                 .join("stages")
                 .join(&stuck_attempt.id)
                 .join("artifacts");
-            if let Ok(entries) = self.transport.list_dir(&ctrl_artifacts_dir).await {
-                if !entries.is_empty() {
-                    let _ = self.transport.ensure_dir(&stuck_artifacts_dir).await;
-                }
-                for entry in entries {
-                    if entry.contains('/') || entry.contains('\\') || entry == "." || entry == ".."
-                    {
-                        continue;
+
+            let ctrl_records: std::collections::BTreeMap<String, ArtifactRecord> =
+                with_store(store, |s| {
+                    Ok(s.list_artifacts()?
+                        .into_iter()
+                        .filter(|a| a.attempt_id == controller_attempt.id)
+                        .map(|a| (a.rel_path.clone(), a))
+                        .collect())
+                })?;
+
+            let mut repaired_records: Vec<ArtifactRecord> = Vec::new();
+            let mut repair_err: Option<String> = None;
+
+            if self
+                .transport
+                .path_exists(&ctrl_artifacts_dir)
+                .await
+                .unwrap_or(false)
+            {
+                match self.transport.list_dir(&ctrl_artifacts_dir).await {
+                    Err(e) => {
+                        repair_err = Some(format!(
+                            "failed listing controller artifacts directory: {e}"
+                        ));
                     }
-                    if let Ok(Some((bytes, truncated))) = self
-                        .transport
-                        .read_bounded_contained_file(&ctrl_artifacts_dir, &entry, 512 * 1024)
-                        .await
-                        && !truncated
-                    {
-                        self.transport
-                            .write_file_atomic(&stuck_artifacts_dir.join(&entry), &bytes)
-                            .await?;
+                    Ok(entries) => {
+                        if let Ok(meta) = std::fs::symlink_metadata(&stuck_artifacts_dir)
+                            && meta.file_type().is_symlink()
+                        {
+                            repair_err = Some(format!(
+                                "refusing repair write: destination `{}` is a symlink",
+                                stuck_artifacts_dir.display()
+                            ));
+                        }
+                        if repair_err.is_none()
+                            && !entries.is_empty()
+                            && let Err(e) = self.transport.ensure_dir(&stuck_artifacts_dir).await
+                        {
+                            repair_err =
+                                Some(format!("failed ensuring destination artifacts dir: {e}"));
+                        }
+                        for entry in entries {
+                            if repair_err.is_some() {
+                                break;
+                            }
+                            if entry.contains('/')
+                                || entry.contains('\\')
+                                || entry == "."
+                                || entry == ".."
+                            {
+                                repair_err = Some(format!(
+                                    "rejected unsafe controller artifact filename `{entry}`"
+                                ));
+                                break;
+                            }
+                            if !declared_outputs.is_empty() && !declared_outputs.contains(&entry) {
+                                repair_err = Some(format!(
+                                    "controller emitted undeclared artifact `{entry}` (allowed outputs for stage `{}`: {:?})",
+                                    stuck_attempt.stage_id, declared_outputs
+                                ));
+                                break;
+                            }
+                            match self
+                                .transport
+                                .read_bounded_contained_file(
+                                    &ctrl_artifacts_dir,
+                                    &entry,
+                                    512 * 1024,
+                                )
+                                .await
+                            {
+                                Ok(Some((bytes, false))) => {
+                                    let actual_sha = factory_memory::sha256_hex(&bytes);
+                                    let rel_path = format!("artifacts/{entry}");
+                                    if let Some(rec) = ctrl_records.get(&rel_path)
+                                        && rec.sha256 != actual_sha
+                                    {
+                                        repair_err = Some(format!(
+                                            "controller artifact `{rel_path}` SHA-256 mismatch (recorded {}, on-disk {actual_sha})",
+                                            rec.sha256
+                                        ));
+                                        break;
+                                    }
+                                    if let Err(e) = self
+                                        .transport
+                                        .write_file_atomic(
+                                            &stuck_artifacts_dir.join(&entry),
+                                            &bytes,
+                                        )
+                                        .await
+                                    {
+                                        repair_err = Some(format!(
+                                            "failed writing repaired artifact `{entry}`: {e}"
+                                        ));
+                                        break;
+                                    }
+                                    let mime = if entry.ends_with(".json") {
+                                        "application/json"
+                                    } else if entry.ends_with(".yaml") || entry.ends_with(".yml") {
+                                        "application/yaml"
+                                    } else {
+                                        "text/markdown"
+                                    };
+                                    repaired_records.push(ArtifactRecord {
+                                        id: format!("art-{}", Uuid::new_v4().simple()),
+                                        attempt_id: stuck_attempt.id.clone(),
+                                        name: entry.clone(),
+                                        sha256: actual_sha,
+                                        rel_path,
+                                        mime_type: mime.into(),
+                                        created_at_ms: now_ms,
+                                    });
+                                }
+                                Ok(Some((_, true))) => {
+                                    repair_err = Some(format!(
+                                        "controller artifact `{entry}` exceeded maximum repair size (512 KiB)"
+                                    ));
+                                    break;
+                                }
+                                Ok(None) => {
+                                    repair_err = Some(format!(
+                                        "controller artifact `{entry}` is not a regular contained file"
+                                    ));
+                                    break;
+                                }
+                                Err(e) => {
+                                    repair_err = Some(format!(
+                                        "failed reading controller artifact `{entry}`: {e}"
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
             }
 
-            with_store(store, |s| {
-                s.transition_completed_attempt_terminal(
+            if let Some(err_detail) = repair_err {
+                let diag = format!(
+                    "Controller repair for stage `{}` failed verification: {err_detail}",
+                    stuck_attempt.stage_id
+                );
+                with_store(store, |s| {
+                    s.commit_controller_diagnosis_atomic(
+                        &run.id,
+                        &controller_attempt.id,
+                        &stuck_attempt.stage_id,
+                        stuck_attempt.change_id.as_deref(),
+                        &diag,
+                        now_ms,
+                    )?;
+                    Ok(())
+                })?;
+                return Ok(StageAdvanceOutcome {
+                    decision: DagDecision::EscalateUnroutableBlocker {
+                        stage_id: stuck_attempt.stage_id.clone(),
+                        reason: diag,
+                    },
+                    launched_attempt: None,
+                    opened_gate: None,
+                    arch_report: None,
+                    docs_summary: None,
+                });
+            }
+
+            match with_store(store, |s| {
+                s.commit_controller_reingest_atomic(
                     &run.id,
                     &controller_attempt.id,
-                    RunStatus::Running,
-                    RequirementStatus::Active,
-                    None,
-                    &[],
-                    &[],
+                    &stuck_attempt.id,
+                    &repaired_records,
                     now_ms,
                 )?;
-                s.prepare_stuck_attempt_for_reingest(&run.id, &stuck_attempt.id, now_ms)?;
                 Ok(())
-            })?;
+            }) {
+                Ok(()) => {}
+                Err(err) => {
+                    let diag = format!(
+                        "Controller requested re-ingest (`{controller_summary}`), but stage `{}` is not eligible: {err}",
+                        stuck_attempt.stage_id
+                    );
+                    with_store(store, |s| {
+                        s.commit_controller_diagnosis_atomic(
+                            &run.id,
+                            &controller_attempt.id,
+                            &stuck_attempt.stage_id,
+                            stuck_attempt.change_id.as_deref(),
+                            &diag,
+                            now_ms,
+                        )?;
+                        Ok(())
+                    })?;
+                    return Ok(StageAdvanceOutcome {
+                        decision: DagDecision::EscalateUnroutableBlocker {
+                            stage_id: stuck_attempt.stage_id.clone(),
+                            reason: diag,
+                        },
+                        launched_attempt: None,
+                        opened_gate: None,
+                        arch_report: None,
+                        docs_summary: None,
+                    });
+                }
+            }
 
             match Box::pin(self.advance_after_stage_completion(
                 store,
                 &run.id,
                 &stuck_attempt.id,
-                None,
-                None,
-                None,
+                llm_arch_report,
+                docs_diff_artifact,
+                memory_proposals_json,
             ))
             .await
             {
@@ -8559,10 +8898,9 @@ impl FactoryEngine {
                         "Controller attempted artifact repair (`{controller_summary}`), but re-ingestion still failed: {err}"
                     );
                     with_store(store, |s| {
-                        s.update_run_status_with_reason(
+                        s.escalate_run_if_attempt_current_unconsumed(
                             &run.id,
-                            RunStatus::NeedsIntervention,
-                            Some(&stuck_attempt.stage_id),
+                            &stuck_attempt.id,
                             Some(&diag),
                             now_ms,
                         )?;
@@ -8589,35 +8927,144 @@ impl FactoryEngine {
         }
 
         if is_pass && transition == "retry_stage" {
+            let (next_attempt_no, max_retries, persona, stage_label, board_column, base_prompt) =
+                match self.prepare_retry_stage_metadata(
+                    store,
+                    requirement,
+                    run,
+                    prior_attempts,
+                    &stuck_attempt,
+                    "controller_retry",
+                ) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let diag = format!(
+                            "Controller requested retry for stage `{}`, but retry is ineligible: {err}",
+                            stuck_attempt.stage_id
+                        );
+                        with_store(store, |s| {
+                            s.commit_controller_diagnosis_atomic(
+                                &run.id,
+                                &controller_attempt.id,
+                                &stuck_attempt.stage_id,
+                                stuck_attempt.change_id.as_deref(),
+                                &diag,
+                                now_ms,
+                            )?;
+                            Ok(())
+                        })?;
+                        return Ok(StageAdvanceOutcome {
+                            decision: DagDecision::EscalateUnroutableBlocker {
+                                stage_id: stuck_attempt.stage_id.clone(),
+                                reason: diag,
+                            },
+                            launched_attempt: None,
+                            opened_gate: None,
+                            arch_report: None,
+                            docs_summary: None,
+                        });
+                    }
+                };
+            if let Some(cap) = max_retries
+                && next_attempt_no > cap
+            {
+                let diag = format!(
+                    "Controller recommended retrying stage `{}` (`{controller_summary}`), but workflow max_retries ({cap}) is exhausted; use explicit Retry Stage to override.",
+                    stuck_attempt.stage_id
+                );
+                with_store(store, |s| {
+                    s.commit_controller_diagnosis_atomic(
+                        &run.id,
+                        &controller_attempt.id,
+                        &stuck_attempt.stage_id,
+                        stuck_attempt.change_id.as_deref(),
+                        &diag,
+                        now_ms,
+                    )?;
+                    Ok(())
+                })?;
+                return Ok(StageAdvanceOutcome {
+                    decision: DagDecision::EscalateUnroutableBlocker {
+                        stage_id: stuck_attempt.stage_id.clone(),
+                        reason: diag,
+                    },
+                    launched_attempt: None,
+                    opened_gate: None,
+                    arch_report: None,
+                    docs_summary: None,
+                });
+            }
+
+            let mut retry_prompt = base_prompt;
+            if let Some(prev_err) = stuck_attempt
+                .intervention_reason
+                .as_deref()
+                .or(run.intervention_reason.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                retry_prompt.push_str(&format!(
+                    "\n\n## Previous Attempt Failure (Fix This)\n{prev_err}\n"
+                ));
+            }
+            retry_prompt.push_str(&format!(
+                "\n\n## Corrective Guidance from Factory Controller\n{controller_summary}\n"
+            ));
+
+            let retry_attempt = StageAttempt {
+                id: format!("att-{}", Uuid::new_v4().simple()),
+                run_id: run.id.clone(),
+                change_id: stuck_attempt.change_id.clone(),
+                stage_id: stuck_attempt.stage_id.clone(),
+                stage_kind: StageKind::Harness,
+                board_column,
+                stage_label,
+                attempt_no: next_attempt_no,
+                parent_attempt_id: Some(stuck_attempt.id.clone()),
+                transition_reason: Some("controller_retry".into()),
+                node_id: Some(run.node_id.clone()),
+                harness_id: Some(run.harness_id.clone()),
+                persona_id: Some(persona.id.clone()),
+                mux_handle: None,
+                last_event_offset: 0,
+                status: StageAttemptStatus::Queued,
+                verdict: None,
+                outcome_transition: None,
+                intervention_reason: None,
+                started_at_ms: now_ms,
+                ended_at_ms: None,
+            };
+
             with_store(store, |s| {
-                s.transition_completed_attempt_terminal(
+                s.commit_controller_retry_atomic(
                     &run.id,
                     &controller_attempt.id,
-                    RunStatus::Running,
-                    RequirementStatus::Active,
-                    None,
-                    &[],
-                    &[],
+                    &stuck_attempt.id,
+                    &retry_attempt,
+                    &retry_prompt,
                     now_ms,
                 )?;
                 Ok(())
             })?;
-            let retried = self
-                .retry_stuck_stage_attempt(
+
+            let (launched, _) = self
+                .launch_stage_attempt(
                     store,
-                    &run.id,
-                    &stuck_attempt.id,
-                    Some(&controller_summary),
-                    "controller_retry",
+                    project,
+                    requirement,
+                    run,
+                    &retry_attempt,
+                    &persona,
+                    &retry_prompt,
                 )
                 .await?;
             return Ok(StageAdvanceOutcome {
                 decision: DagDecision::AdvanceStage {
-                    next_stage_id: retried.stage_id.clone(),
-                    next_attempt_no: retried.attempt_no,
+                    next_stage_id: launched.stage_id.clone(),
+                    next_attempt_no: launched.attempt_no,
                     reason: "controller_retry".into(),
                 },
-                launched_attempt: Some(retried),
+                launched_attempt: Some(launched),
                 opened_gate: None,
                 arch_report: None,
                 docs_summary: None,
@@ -8629,24 +9076,14 @@ impl FactoryEngine {
             stuck_attempt.stage_id, controller_summary
         );
         with_store(store, |s| {
-            s.transition_completed_attempt_terminal(
+            s.commit_controller_diagnosis_atomic(
                 &run.id,
                 &controller_attempt.id,
-                RunStatus::NeedsIntervention,
-                RequirementStatus::WaitingForHuman,
-                None,
-                &[],
-                &[],
+                &stuck_attempt.stage_id,
+                stuck_attempt.change_id.as_deref(),
+                &reason,
                 now_ms,
             )?;
-            s.update_run_status_with_reason(
-                &run.id,
-                RunStatus::NeedsIntervention,
-                Some(&stuck_attempt.stage_id),
-                Some(&reason),
-                now_ms,
-            )?;
-            s.record_intervention_reason(&run.id, Some(&controller_attempt.id), &reason, now_ms)?;
             Ok(())
         })?;
         Ok(StageAdvanceOutcome {
@@ -8661,200 +9098,108 @@ impl FactoryEngine {
         })
     }
 
-    /// Launch a fresh retry attempt of a stuck stage (v1 or v2, outer or Change-scoped) with
-    /// optional corrective instructions from the operator or `factory-controller` (PR 0).
-    pub async fn retry_stuck_stage_attempt(
+    #[allow(clippy::type_complexity)]
+    fn prepare_retry_stage_metadata(
         &self,
         store: &Mutex<FactoryStore>,
-        run_id: &str,
-        stuck_attempt_id: &str,
-        guidance_note: Option<&str>,
+        requirement: &Requirement,
+        run: &Run,
+        prior_attempts: &[StageAttempt],
+        stuck_attempt: &StageAttempt,
         transition_reason: &str,
-    ) -> EngineResult<StageAttempt> {
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        let (project, requirement, run, stuck_attempt, next_attempt, persona, base_prompt) =
-            with_store(store, |s| {
-                let (project, requirement, run, prior_attempts, stuck_attempt) =
-                    load_run_context(s, run_id, stuck_attempt_id)?;
-                if run.status == RunStatus::PausedForTakeover
-                    || matches!(
-                        run.status,
-                        RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
-                    )
-                {
-                    return Err(EngineError::InvalidState(format!(
-                        "run `{run_id}` is `{:?}` and cannot retry stage `{}`",
-                        run.status, stuck_attempt.stage_id
-                    )));
-                }
-                let next_attempt_no = prior_attempts
-                    .iter()
-                    .filter(|a| {
-                        a.stage_id == stuck_attempt.stage_id
-                            && a.change_id == stuck_attempt.change_id
-                    })
-                    .map(|a| a.attempt_no)
-                    .max()
-                    .unwrap_or(0)
-                    + 1;
+    ) -> EngineResult<(
+        u32,
+        Option<u32>,
+        ResolvedPersona,
+        Option<String>,
+        SemanticBoardColumn,
+        String,
+    )> {
+        let next_attempt_no = prior_attempts
+            .iter()
+            .filter(|a| {
+                a.stage_id == stuck_attempt.stage_id && a.change_id == stuck_attempt.change_id
+            })
+            .map(|a| a.attempt_no)
+            .max()
+            .unwrap_or(0)
+            + 1;
 
-                let (persona_id, stage_label, board_column, base_prompt) =
-                    if !is_legacy_v1_yaml(&run.workflow_yaml)
-                        && let Ok(wf_v2) = parse_and_validate_workflow_v2(&run.workflow_yaml)
-                        && let Ok(stage_spec) = find_stage_v2(
-                            &wf_v2,
-                            &stuck_attempt.stage_id,
-                            stuck_attempt.change_id.is_some(),
-                        )
-                    {
-                        let pid = stage_spec
-                            .persona
-                            .clone()
-                            .or_else(|| stuck_attempt.persona_id.clone())
-                            .ok_or_else(|| {
-                                EngineError::InvalidState(format!(
-                                    "stage `{}` has no persona to retry",
-                                    stuck_attempt.stage_id
-                                ))
-                            })?;
-                        let prompt = build_v2_stage_prompt(
-                            &requirement,
-                            stage_spec,
-                            Some(transition_reason),
-                            &run.workspace,
-                        );
-                        (
-                            pid,
-                            stage_spec
-                                .label
-                                .clone()
-                                .or_else(|| stuck_attempt.stage_label.clone()),
-                            stage_spec.board_column,
-                            prompt,
-                        )
-                    } else {
-                        let pid = stuck_attempt.persona_id.clone().ok_or_else(|| {
-                            EngineError::InvalidState(format!(
-                                "stage `{}` has no persona to retry",
-                                stuck_attempt.stage_id
-                            ))
-                        })?;
-                        let prompt = build_v2_stage_prompt_fallback(
-                            &requirement,
-                            &stuck_attempt.stage_id,
-                            Some(transition_reason),
-                        );
-                        (
-                            pid,
-                            stuck_attempt.stage_label.clone(),
-                            stuck_attempt.board_column,
-                            prompt,
-                        )
-                    };
-
-                let persona = resolve_persona_strict(s, &persona_id)?;
-                let next_attempt = StageAttempt {
-                    id: format!("att-{}", Uuid::new_v4().simple()),
-                    run_id: run.id.clone(),
-                    change_id: stuck_attempt.change_id.clone(),
-                    stage_id: stuck_attempt.stage_id.clone(),
-                    stage_kind: StageKind::Harness,
-                    board_column,
-                    stage_label,
-                    attempt_no: next_attempt_no,
-                    parent_attempt_id: Some(stuck_attempt.id.clone()),
-                    transition_reason: Some(transition_reason.to_string()),
-                    node_id: Some(run.node_id.clone()),
-                    harness_id: Some(run.harness_id.clone()),
-                    persona_id: Some(persona.id.clone()),
-                    mux_handle: None,
-                    last_event_offset: 0,
-                    status: StageAttemptStatus::Queued,
-                    verdict: None,
-                    outcome_transition: None,
-                    intervention_reason: None,
-                    started_at_ms: now_ms,
-                    ended_at_ms: None,
-                };
-                s.upsert_stage_attempt(&next_attempt)?;
-                if let Some(ref cid) = stuck_attempt.change_id
-                    && let Ok(chs) = s.list_changes(Some(&run.id), None)
-                    && let Some(mut ch) = chs.into_iter().find(|c| c.id == *cid)
-                {
-                    ch.status = ChangeStatus::Running;
-                    ch.updated_at_ms = now_ms;
-                    let _ = s.upsert_change(&ch);
-                }
-                s.update_run_status_with_reason(
-                    &run.id,
-                    RunStatus::Running,
-                    Some(&stuck_attempt.stage_id),
-                    None,
-                    now_ms,
-                )?;
-                Ok((
-                    project,
+        let (persona_id, max_retries, stage_label, board_column, base_prompt) =
+            if !is_legacy_v1_yaml(&run.workflow_yaml)
+                && let Ok(wf_v2) = parse_and_validate_workflow_v2(&run.workflow_yaml)
+                && let Ok(stage_spec) = find_stage_v2(
+                    &wf_v2,
+                    &stuck_attempt.stage_id,
+                    stuck_attempt.change_id.is_some(),
+                )
+            {
+                let pid = stage_spec
+                    .persona
+                    .clone()
+                    .or_else(|| stuck_attempt.persona_id.clone())
+                    .ok_or_else(|| {
+                        EngineError::InvalidState(format!(
+                            "stage `{}` has no persona to retry",
+                            stuck_attempt.stage_id
+                        ))
+                    })?;
+                let prompt = build_v2_stage_prompt(
                     requirement,
-                    run,
-                    stuck_attempt,
-                    next_attempt,
-                    persona,
-                    base_prompt,
-                ))
-            })?;
+                    stage_spec,
+                    Some(transition_reason),
+                    &run.workspace,
+                );
+                (
+                    pid,
+                    stage_spec.max_retries,
+                    stage_spec
+                        .label
+                        .clone()
+                        .or_else(|| stuck_attempt.stage_label.clone()),
+                    stage_spec.board_column,
+                    prompt,
+                )
+            } else {
+                let pid = stuck_attempt.persona_id.clone().ok_or_else(|| {
+                    EngineError::InvalidState(format!(
+                        "stage `{}` has no persona to retry",
+                        stuck_attempt.stage_id
+                    ))
+                })?;
+                let prompt = build_v2_stage_prompt_fallback(
+                    requirement,
+                    &stuck_attempt.stage_id,
+                    Some(transition_reason),
+                );
+                (
+                    pid,
+                    None,
+                    stuck_attempt.stage_label.clone(),
+                    stuck_attempt.board_column,
+                    prompt,
+                )
+            };
 
-        if stuck_attempt.status != StageAttemptStatus::PausedForTakeover {
-            if let Some(ref h) = stuck_attempt.mux_handle {
-                let _ = self.mux.kill_block(h).await;
-            }
-            let _ = with_store(store, |s| {
-                s.mark_attempt_process_exited_only(&stuck_attempt.id, now_ms)?;
-                Ok(())
-            });
-        }
-
-        let mut prompt = base_prompt;
-        if let Some(prev_err) = stuck_attempt
-            .intervention_reason
-            .as_deref()
-            .or(run.intervention_reason.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            prompt.push_str(&format!(
-                "\n\n## Previous Attempt Failure (Fix This)\n{prev_err}\n"
-            ));
-        }
-        if let Some(note) = guidance_note.map(str::trim).filter(|s| !s.is_empty()) {
-            prompt.push_str(&format!(
-                "\n\n## Corrective Guidance for This Retry\n{note}\n"
-            ));
-        }
-
-        let (launched, _) = self
-            .launch_stage_attempt(
-                store,
-                &project,
-                &requirement,
-                &run,
-                &next_attempt,
-                &persona,
-                &prompt,
-            )
-            .await?;
-        Ok(launched)
+        let persona = with_store(store, |s| resolve_persona_strict(s, &persona_id))?;
+        Ok((
+            next_attempt_no,
+            max_retries,
+            persona,
+            stage_label,
+            board_column,
+            base_prompt,
+        ))
     }
 
-    /// Execute an explicit operator recovery action on a Run in `NeedsIntervention` (PR 0).
-    pub async fn intervene_run(
+    /// Resolve the current eligible `NeedsIntervention` stage attempt for `run_id` (used by
+    /// daemon to read verified completion inputs before `ReingestAndAdvance` — PR 0 P0 #3 & P0 #5).
+    pub fn find_current_stuck_attempt_for_run(
         &self,
         store: &Mutex<FactoryStore>,
         run_id: &str,
-        action: InterveneAction,
-        note: Option<&str>,
-    ) -> EngineResult<InterveneRunResponse> {
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        let (run, stuck_attempt) = with_store(store, |s| {
+    ) -> EngineResult<StageAttempt> {
+        with_store(store, |s| {
             let run = s
                 .list_runs()?
                 .into_iter()
@@ -8868,52 +9213,125 @@ impl FactoryEngine {
                     "run `{run_id}` is paused for Human Takeover; release takeover before intervening"
                 )));
             }
-            if matches!(
-                run.status,
-                RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
-            ) {
+            if run.status != RunStatus::NeedsIntervention {
                 return Err(EngineError::InvalidState(format!(
-                    "run `{run_id}` is already terminal (`{:?}`)",
+                    "run `{run_id}` is `{:?}` (intervention actions require `needs_intervention`)",
                     run.status
                 )));
             }
             let attempts = s.list_stage_attempts(Some(run_id))?;
-            let stuck = attempts
-                .iter()
-                .rev()
-                .find(|a| {
-                    a.stage_id != CONTROLLER_RECOVER_STAGE_ID
-                        && a.status == StageAttemptStatus::NeedsIntervention
-                })
-                .or_else(|| {
-                    if run.status == RunStatus::NeedsIntervention {
-                        attempts
-                            .iter()
-                            .rev()
-                            .find(|a| a.stage_id != CONTROLLER_RECOVER_STAGE_ID)
-                    } else {
-                        None
-                    }
-                })
+            let mut latest_by_scope: std::collections::BTreeMap<Option<String>, &StageAttempt> =
+                std::collections::BTreeMap::new();
+            for a in &attempts {
+                if a.stage_id == CONTROLLER_RECOVER_STAGE_ID {
+                    continue;
+                }
+                latest_by_scope.insert(a.change_id.clone(), a);
+            }
+            latest_by_scope
+                .into_values()
+                .filter(|a| a.status == StageAttemptStatus::NeedsIntervention)
+                .max_by_key(|a| a.started_at_ms)
                 .cloned()
                 .ok_or_else(|| {
                     EngineError::InvalidState(format!(
-                        "run `{run_id}` is `{:?}` and has no stage needing intervention",
-                        run.status
+                        "run `{run_id}` has no current stage attempt in `needs_intervention`"
                     ))
-                })?;
-            Ok((run, stuck))
+                })
+        })
+    }
+
+    /// Execute an explicit operator recovery action (`RetryStage`, `ReingestAndAdvance`, or
+    /// `SpawnController`) strictly against a Run currently in `NeedsIntervention` (PR 0).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn intervene_run_with_verified_inputs(
+        &self,
+        store: &Mutex<FactoryStore>,
+        run_id: &str,
+        action: InterveneAction,
+        note: Option<&str>,
+        llm_arch_report: Option<ArchCheckReport>,
+        docs_diff_artifact: Option<&str>,
+        memory_proposals_json: Option<&str>,
+    ) -> EngineResult<InterveneRunResponse> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let stuck_attempt = self.find_current_stuck_attempt_for_run(store, run_id)?;
+        let (project, requirement, run, prior_attempts) = with_store(store, |s| {
+            let (project, requirement, run, prior_attempts, _) =
+                load_run_context(s, run_id, &stuck_attempt.id)?;
+            Ok((project, requirement, run, prior_attempts))
         })?;
 
         match action {
             InterveneAction::RetryStage => {
-                let launched = self
-                    .retry_stuck_stage_attempt(
+                self.teardown_stuck_attempt_pane_safe(store, &run.id, &stuck_attempt, now_ms)
+                    .await?;
+                let (next_attempt_no, _max_r, persona, stage_label, board_column, base_prompt) =
+                    self.prepare_retry_stage_metadata(
                         store,
+                        &requirement,
+                        &run,
+                        &prior_attempts,
+                        &stuck_attempt,
+                        "operator_retry",
+                    )?;
+                let mut prompt = base_prompt;
+                if let Some(prev_err) = stuck_attempt
+                    .intervention_reason
+                    .as_deref()
+                    .or(run.intervention_reason.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    prompt.push_str(&format!(
+                        "\n\n## Previous Attempt Failure (Fix This)\n{prev_err}\n"
+                    ));
+                }
+                if let Some(n) = note.map(str::trim).filter(|s| !s.is_empty()) {
+                    prompt.push_str(&format!("\n\n## Corrective Guidance for This Retry\n{n}\n"));
+                }
+                let retry_attempt = StageAttempt {
+                    id: format!("att-{}", Uuid::new_v4().simple()),
+                    run_id: run.id.clone(),
+                    change_id: stuck_attempt.change_id.clone(),
+                    stage_id: stuck_attempt.stage_id.clone(),
+                    stage_kind: StageKind::Harness,
+                    board_column,
+                    stage_label,
+                    attempt_no: next_attempt_no,
+                    parent_attempt_id: Some(stuck_attempt.id.clone()),
+                    transition_reason: Some("operator_retry".into()),
+                    node_id: Some(run.node_id.clone()),
+                    harness_id: Some(run.harness_id.clone()),
+                    persona_id: Some(persona.id.clone()),
+                    mux_handle: None,
+                    last_event_offset: 0,
+                    status: StageAttemptStatus::Queued,
+                    verdict: None,
+                    outcome_transition: None,
+                    intervention_reason: None,
+                    started_at_ms: now_ms,
+                    ended_at_ms: None,
+                };
+                with_store(store, |s| {
+                    s.create_operator_retry_attempt_atomic(
                         &run.id,
                         &stuck_attempt.id,
-                        note,
-                        "operator_retry",
+                        &retry_attempt,
+                        &prompt,
+                        now_ms,
+                    )?;
+                    Ok(())
+                })?;
+                let (launched, _) = self
+                    .launch_stage_attempt(
+                        store,
+                        &project,
+                        &requirement,
+                        &run,
+                        &retry_attempt,
+                        &persona,
+                        &prompt,
                     )
                     .await?;
                 Ok(InterveneRunResponse {
@@ -8938,9 +9356,9 @@ impl FactoryEngine {
                         store,
                         &run.id,
                         &stuck_attempt.id,
-                        None,
-                        None,
-                        None,
+                        llm_arch_report,
+                        docs_diff_artifact,
+                        memory_proposals_json,
                     )
                     .await
                 {
@@ -8958,17 +9376,10 @@ impl FactoryEngine {
                     Err(err) => {
                         let reason = format!("Re-ingest failed: {err}");
                         let _ = with_store(store, |s| {
-                            s.update_run_status_with_reason(
+                            s.escalate_run_if_attempt_current_unconsumed(
                                 &run.id,
-                                RunStatus::NeedsIntervention,
-                                Some(&stuck_attempt.stage_id),
+                                &stuck_attempt.id,
                                 Some(&reason),
-                                now_ms,
-                            )?;
-                            s.record_intervention_reason(
-                                &run.id,
-                                Some(&stuck_attempt.id),
-                                &reason,
                                 now_ms,
                             )?;
                             Ok(())
@@ -9004,35 +9415,9 @@ impl FactoryEngine {
                     ),
                 })
             }
-            InterveneAction::Abort => {
-                let handles: Vec<MuxHandle> = with_store(store, |s| {
-                    let atts = s.list_stage_attempts(Some(&run.id))?;
-                    let handles = atts
-                        .into_iter()
-                        .filter(|a| a.status != StageAttemptStatus::PausedForTakeover)
-                        .filter_map(|a| a.mux_handle)
-                        .collect();
-                    s.update_run_status_with_reason(
-                        &run.id,
-                        RunStatus::Cancelled,
-                        None,
-                        None,
-                        now_ms,
-                    )?;
-                    Ok(handles)
-                })?;
-                for h in &handles {
-                    let _ = self.mux.kill_block(h).await;
-                }
-                Ok(InterveneRunResponse {
-                    ok: true,
-                    run_id: run.id,
-                    action,
-                    attempt_id: None,
-                    gate_id: None,
-                    message: "Run aborted by operator intervention".into(),
-                })
-            }
+            InterveneAction::Abort => Err(EngineError::InvalidState(
+                "InterveneAction::Abort must be dispatched through daemon abort_run_locked".into(),
+            )),
         }
     }
 }
@@ -9518,6 +9903,52 @@ fn build_v2_stage_prompt_fallback(
     }
 }
 
+/// Render a canonical, parser-verified `plan.yaml` example using actual repository slugs (PR 0 P1 #12).
+pub fn render_canonical_plan_yaml_example(repo_slugs: &[&str]) -> String {
+    let slugs_yaml = if repo_slugs.is_empty() {
+        "[\"repo-slug\"]".to_string()
+    } else {
+        format!(
+            "[{}]",
+            repo_slugs
+                .iter()
+                .map(|s| format!("\"{s}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    [
+        "plan_version: 1".to_string(),
+        "summary: \"Concise multi-change plan summary\"".to_string(),
+        "changes:".to_string(),
+        "  - id: change-1-slug".to_string(),
+        "    title: \"Human-readable Change title\"".to_string(),
+        format!("    target_repos: {slugs_yaml}"),
+        "    depends_on: []".to_string(),
+        "    acceptance_criteria:".to_string(),
+        "      - \"Concrete verification criterion\"".to_string(),
+        "    touched_paths:".to_string(),
+        "      - \"src/**\"".to_string(),
+        "    shared_resources: []".to_string(),
+    ]
+    .join("\n")
+}
+
+/// Render a canonical, parser-verified `pr-result.json` example matching `ingest_v2_stage_artifacts` (PR 0 P1 #12).
+pub fn render_canonical_pr_result_example(repo_id: &str) -> String {
+    serde_json::to_string_pretty(&serde_json::json!([
+        {
+            "repo_id": repo_id,
+            "branch": "factory/change-1",
+            "base_branch": "main",
+            "pr_number": 1,
+            "pr_url": "https://github.com/org/repo/pull/1",
+            "head_sha": "0123456789abcdef0123456789abcdef01234567"
+        }
+    ]))
+    .unwrap_or_else(|_| "[]".into())
+}
+
 fn append_expected_artifact_schemas(
     out: &mut String,
     outputs: &[String],
@@ -9541,29 +9972,13 @@ fn append_expected_artifact_schemas(
         .iter()
         .any(|o| o.trim().trim_start_matches("artifacts/") == "plan.yaml")
     {
+        let example = render_canonical_plan_yaml_example(&repo_slugs);
+        out.push_str("\n\n## Required `plan.yaml` Schema (strictly validated by coordinator)\n");
         out.push_str(
-            "\n\n## Required `plan.yaml` Schema (strictly validated by coordinator)\n\
-Emit `plan.yaml` via `factory_emit_artifact(name=\"plan.yaml\", content=...)` using these exact top-level keys:\n\
-```yaml\n\
-plan_version: 1\n\
-summary: \"Concise multi-change plan summary\"\n\
-changes:\n\
-  - id: change-1-slug\n\
-    title: \"Human-readable Change title\"\n\
-    target_repos: ",
+            "Emit `plan.yaml` via `factory_emit_artifact(name=\"plan.yaml\", content=...)` using these exact top-level keys:\n```yaml\n",
         );
-        out.push_str(&slugs_yaml);
-        out.push_str(
-            "\n\
-    depends_on: []\n\
-    acceptance_criteria:\n\
-      - \"Concrete verification criterion\"\n\
-    touched_paths:\n\
-      - \"src/**\"\n\
-    shared_resources: []\n\
-```\n\
-Valid `target_repos` slugs for this Run: ",
-        );
+        out.push_str(&example);
+        out.push_str("\n```\nValid `target_repos` slugs for this Run: ");
         out.push_str(&slugs_yaml);
         out.push_str(
             ". Do NOT omit `plan_version`, top-level `summary`, or per-change `target_repos`.",
@@ -9574,10 +9989,18 @@ Valid `target_repos` slugs for this Run: ",
         .iter()
         .any(|o| o.trim().trim_start_matches("artifacts/") == "pr-result.json")
     {
+        let sample_repo_id = workspace
+            .repos
+            .first()
+            .map(|r| r.repo_id.as_str())
+            .unwrap_or("repo-id");
+        let example = render_canonical_pr_result_example(sample_repo_id);
+        out.push_str("\n\n## Required `pr-result.json` Schema\n");
         out.push_str(
-            "\n\n## Required `pr-result.json` Schema\n\
-Emit `pr-result.json` via `factory_emit_artifact` as JSON containing `repo_slug`, `pr_url`, `pr_number`, `branch`, `base_branch`, and `head_sha`.",
+            "Emit `pr-result.json` via `factory_emit_artifact` as a JSON array (or `{\"prs\": [...]}`) using exact `repo_id` values:\n```json\n",
         );
+        out.push_str(&example);
+        out.push_str("\n```");
     }
 }
 

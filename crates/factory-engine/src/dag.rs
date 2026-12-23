@@ -72,6 +72,15 @@ pub fn validate_workflow(spec: &WorkflowSpec) -> EngineResult<()> {
     let mut next_map: BTreeMap<&str, &str> = BTreeMap::new();
     for stage in &spec.stages {
         validate_safe_slug("stage.id", &stage.id)?;
+        if stage.id == factory_domain::CONTROLLER_RECOVER_STAGE_ID {
+            return Err(EngineError::InvalidWorkflow {
+                workflow_id: spec.id.clone(),
+                reason: format!(
+                    "stage id `{}` is reserved for offside factory-controller recovery",
+                    factory_domain::CONTROLLER_RECOVER_STAGE_ID
+                ),
+            });
+        }
         if !stage_ids.insert(stage.id.as_str()) {
             return Err(EngineError::InvalidWorkflow {
                 workflow_id: spec.id.clone(),

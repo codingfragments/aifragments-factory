@@ -1119,6 +1119,7 @@ changes:
                 attempt_status: StageAttemptStatus::Succeeded,
                 verdict: Some(StageVerdict::Pass),
                 outcome_transition: Some("re_discover".into()),
+                intervention_reason: None,
                 ended_at_ms: Some(discuss_ts + 1),
                 run_status: RunStatus::Running,
                 updated_at_ms: discuss_ts + 1,

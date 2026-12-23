@@ -530,3 +530,309 @@ async fn pr0_plan_schema_prompt_auto_controller_reingest_and_operator_intervene(
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn pr0_regression_bounds_abort_parity_schema_roundtrip_and_guards() {
+    // 1. P1 #12: Canonical prompt examples round-trip cleanly through the actual coordinator parsers!
+    let sample_plan = factory_engine::render_canonical_plan_yaml_example(&["todoapp"]);
+    let parsed_plan = factory_engine::parse_and_validate_plan_yaml(&sample_plan)
+        .expect("canonical plan.yaml prompt example must pass parse_and_validate_plan_yaml");
+    assert_eq!(parsed_plan.plan_version, 1);
+    assert_eq!(parsed_plan.changes[0].target_repos, vec!["todoapp"]);
+
+    let sample_pr = factory_engine::render_canonical_pr_result_example("repo-123");
+    let parsed_pr: serde_json::Value = serde_json::from_str(&sample_pr).unwrap();
+    assert_eq!(parsed_pr[0]["repo_id"], "repo-123");
+
+    // 2. P2 #1: Reserved stage ID `factory-controller-recover` is rejected in workflow YAML!
+    let colliding_yaml =
+        PLAN_ONLY_V2_YAML.replace("id: plan\n", "id: factory-controller-recover\n");
+    assert!(
+        factory_engine::parse_and_validate_workflow_v2(&colliding_yaml).is_err(),
+        "reserved controller stage id must be rejected in user workflow YAML"
+    );
+
+    let tmp = std::env::temp_dir().join(format!(
+        "factoryd-pr0-reg-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let cfg_dir = tmp.join("cfg");
+    let repo_dir = tmp.join("todoapp");
+    init_git_repo(&repo_dir);
+    config_dir::init_config_dir(&cfg_dir, &config_dir::ConfigInitOptions { empty: false }).unwrap();
+
+    let db_path = cfg_dir.join("state.db");
+    let work_root = cfg_dir.join("work");
+    let store = FactoryStore::open(&db_path).unwrap();
+    let state = AppState::new_with_pr_plugin(
+        store,
+        Arc::new(LocalTransport::new(NodeId::local())),
+        Arc::new(StubMux),
+        Arc::new(PiHarnessAdapter::new()),
+        work_root.clone(),
+        false,
+        None,
+    );
+    state.configure_local_config_dir(cfg_dir.clone()).unwrap();
+    state.ensure_live_defaults().unwrap();
+    let app = build_app(state.clone());
+
+    let r_proj = app
+        .clone()
+        .oneshot(
+            Request::post("/api/projects")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&CreateProjectRequest {
+                        slug: "todoapp".into(),
+                        name: "Todo App".into(),
+                        memory_root: None,
+                        trust_project_pi: false,
+                        strict_arch_blocking: false,
+                        default_harness_id: None,
+                        repositories: vec![CreateRepositoryInput {
+                            slug: "todoapp".into(),
+                            local_path: repo_dir.to_string_lossy().into_owned(),
+                            git_url: None,
+                            rel_path: None,
+                            default_branch: "main".into(),
+                            arch_role: "web".into(),
+                            in_repo_memory_paths: vec![],
+                        }],
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let created: CreateProjectResponse = json_body(r_proj).await;
+    let project_id = created.project.id;
+    let repo_id = created.repositories[0].id.clone();
+
+    // 3. P0 #1: Lineage-bounded automatic controller:
+    //    plan #1 fails -> auto controller #1 picks retry_stage -> plan #2 fails with bad plan.yaml
+    //    -> MUST NOT spawn a 2nd automatic controller!
+    let r_start = app
+        .clone()
+        .oneshot(
+            Request::post("/api/requirements/start")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&StartRequirementRequest {
+                        project_id: project_id.clone(),
+                        title: "Lineage bound test".into(),
+                        description: "Ensure auto controller runs at most once across retries"
+                            .into(),
+                        target_repo_ids: vec![repo_id.clone()],
+                        work_kind: Some(RequirementWorkKind::Story),
+                        workflow_yaml: Some(PLAN_ONLY_V2_YAML.to_string()),
+                        workflow_id: None,
+                        harness_id: None,
+                        node_id: None,
+                        node_group_id: None,
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_start.status(), StatusCode::OK);
+    let started: StartRequirementResponse = json_body(r_start).await;
+    let run_id = started.run_id.clone();
+    let plan1_id = started.attempt_id.clone();
+    let bad_plan_yaml = "requirement_id: bad\nchanges:\n  - id: c1\n    title: T\n";
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    let p1_dir = work_root.join("stages").join(&plan1_id);
+    std::fs::create_dir_all(p1_dir.join("artifacts")).unwrap();
+    std::fs::write(p1_dir.join("artifacts/plan.yaml"), bad_plan_yaml).unwrap();
+    std::fs::write(
+        p1_dir.join("events.jsonl"),
+        format!(
+            "{}\n",
+            serde_json::to_string(&HarnessEvent::StageCompleted {
+                verdict: StageVerdict::Pass,
+                transition: Some("pass".into()),
+                summary: "plan #1".into(),
+                ts_ms: now_ms,
+            })
+            .unwrap()
+        ),
+    )
+    .unwrap();
+    watcher::reconcile_stage_dir(&state, &plan1_id, false)
+        .await
+        .unwrap();
+
+    let ctrl1_id = {
+        let store = state.store.lock().unwrap();
+        store
+            .list_stage_attempts(Some(&run_id))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.stage_id == CONTROLLER_RECOVER_STAGE_ID)
+            .expect("first auto controller must spawn")
+            .id
+    };
+
+    // Controller #1 selects `retry_stage` -> creates plan #2!
+    let ctrl1_dir = work_root.join("stages").join(&ctrl1_id);
+    std::fs::write(
+        ctrl1_dir.join("events.jsonl"),
+        format!(
+            "{}\n",
+            serde_json::to_string(&HarnessEvent::StageCompleted {
+                verdict: StageVerdict::Pass,
+                transition: Some("retry_stage".into()),
+                summary: "Retry with proper schema".into(),
+                ts_ms: now_ms + 50,
+            })
+            .unwrap()
+        ),
+    )
+    .unwrap();
+    watcher::reconcile_stage_dir(&state, &ctrl1_id, false)
+        .await
+        .unwrap();
+
+    let plan2_id = {
+        let store = state.store.lock().unwrap();
+        store
+            .list_stage_attempts(Some(&run_id))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.stage_id == "plan" && a.attempt_no == 2)
+            .expect("controller retry_stage must launch plan #2")
+            .id
+    };
+
+    // Plan #2 fails with bad plan.yaml again -> MUST stay in NeedsIntervention with ONLY 1 controller!
+    let p2_dir = work_root.join("stages").join(&plan2_id);
+    std::fs::create_dir_all(p2_dir.join("artifacts")).unwrap();
+    std::fs::write(p2_dir.join("artifacts/plan.yaml"), bad_plan_yaml).unwrap();
+    std::fs::write(
+        p2_dir.join("events.jsonl"),
+        format!(
+            "{}\n",
+            serde_json::to_string(&HarnessEvent::StageCompleted {
+                verdict: StageVerdict::Pass,
+                transition: Some("pass".into()),
+                summary: "plan #2".into(),
+                ts_ms: now_ms + 100,
+            })
+            .unwrap()
+        ),
+    )
+    .unwrap();
+    watcher::reconcile_stage_dir(&state, &plan2_id, false)
+        .await
+        .unwrap();
+
+    {
+        let store = state.store.lock().unwrap();
+        let run = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == run_id)
+            .unwrap();
+        assert_eq!(run.status, RunStatus::NeedsIntervention);
+        let ctrl_count = store
+            .list_stage_attempts(Some(&run_id))
+            .unwrap()
+            .iter()
+            .filter(|a| a.stage_id == CONTROLLER_RECOVER_STAGE_ID)
+            .count();
+        assert_eq!(
+            ctrl_count, 1,
+            "lineage-wide auto controller bound MUST prevent spawning controller #2 after retry_stage fails"
+        );
+    }
+
+    // 4. P0 #3: ReingestAndAdvance refuses to manufacture a passing verdict when attempt has verdict=None!
+    let r_start_crash = app
+        .clone()
+        .oneshot(
+            Request::post("/api/requirements/start")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&StartRequirementRequest {
+                        project_id: project_id.clone(),
+                        title: "Crash verdict guard".into(),
+                        description: "Unexpected exit without verdict cannot be re-ingested".into(),
+                        target_repo_ids: vec![repo_id.clone()],
+                        work_kind: Some(RequirementWorkKind::Story),
+                        workflow_yaml: Some(PLAN_ONLY_V2_YAML.to_string()),
+                        workflow_id: None,
+                        harness_id: None,
+                        node_id: None,
+                        node_group_id: None,
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let crash_started: StartRequirementResponse = json_body(r_start_crash).await;
+    {
+        let store = state.store.lock().unwrap();
+        store
+            .mark_attempt_process_exited_atomic(
+                &crash_started.run_id,
+                &crash_started.attempt_id,
+                now_ms + 200,
+            )
+            .unwrap();
+    }
+    let r_bad_reingest = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/runs/{}/intervene", crash_started.run_id))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"action":"reingest_and_advance"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        r_bad_reingest.status().is_client_error(),
+        "reingest_and_advance must refuse an attempt with verdict=None instead of manufacturing Pass"
+    );
+
+    // 5. P0 #7: InterveneAction::Abort performs full abort cleanup parity (archives Requirement,
+    //    cancels Run, clears run.intervention_reason, aborts attempts)!
+    let r_abort = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/runs/{}/intervene", crash_started.run_id))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"action":"abort","note":"stopping crashed test"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_abort.status(), StatusCode::OK);
+    {
+        let store = state.store.lock().unwrap();
+        let run = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == crash_started.run_id)
+            .unwrap();
+        assert_eq!(run.status, RunStatus::Cancelled);
+        assert_eq!(run.intervention_reason, None);
+        let req = store
+            .get_requirement(&crash_started.requirement_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(req.status, RequirementStatus::Archived);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

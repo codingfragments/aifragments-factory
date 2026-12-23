@@ -1465,6 +1465,7 @@ impl FactoryStore {
             r.workspace_materialized = false;
             if is_non_terminal_run_status(r.status) {
                 r.status = RunStatus::Cancelled;
+                r.intervention_reason = None;
             }
             if existing_runs.contains_key(&r.id) {
                 if opts.mode == ImportMode::SkipExisting || opts.mode == ImportMode::ReplaceProject

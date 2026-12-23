@@ -3007,6 +3007,89 @@ async fn post_archive_requirement(
 /// Abort a Run from ANY step — including a human gate where no live Pi/mux handle exists
 /// (feedback `fb-5d70e3ee`). Stops every live harness, then atomically cancels the Run and
 /// archives its Requirement.
+/// Shared per-run-locked abort helper used by BOTH `POST /api/runs/{id}/abort` and
+/// `POST /api/runs/{id}/intervene` (`InterveneAction::Abort`) so both paths guarantee identical
+/// cleanup (cancelling gates, retiring attempts, cancelling Changes/waits, archiving Requirement,
+/// and running the post-commit late-spawn sweep — PR 0 P0 #7).
+async fn abort_run_holding_lock(
+    state: &Arc<AppState>,
+    run_id: &str,
+    reason: &str,
+    reject_if_takeover: bool,
+) -> ApiResult<CloseRunResponse> {
+    let requirement_id = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let run = store
+            .list_runs()?
+            .into_iter()
+            .find(|r| r.id == run_id)
+            .ok_or_else(|| ApiError::NotFound(format!("run `{run_id}`")))?;
+        if reject_if_takeover {
+            let att_paused = store
+                .list_stage_attempts(Some(run_id))?
+                .iter()
+                .any(|a| a.status == StageAttemptStatus::PausedForTakeover);
+            let ch_paused = store
+                .list_changes(Some(run_id), None)?
+                .iter()
+                .any(|c| c.status == ChangeStatus::PausedForTakeover);
+            if run.status == RunStatus::PausedForTakeover || att_paused || ch_paused {
+                return Err(ApiError::Conflict(format!(
+                    "run `{run_id}` is paused for Human Takeover; release takeover before aborting via intervention"
+                )));
+            }
+        }
+        run.requirement_id
+    };
+
+    let (dispatched, dispatch_failures) = abort_live_harnesses(state, run_id, reason, false).await;
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let outcome = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store.close_run_and_archive_requirement_with_reason(
+            &requirement_id,
+            Some(run_id),
+            Some(("aborted", reason)),
+            now_ms,
+        )?
+    };
+
+    let (late_dispatched, mut late_failures) =
+        abort_live_harnesses(state, run_id, reason, true).await;
+    if late_dispatched > 0 {
+        tracing::info!(
+            "post-closure sweep aborted {late_dispatched} late-finalized harness(es) for `{run_id}`"
+        );
+    }
+
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "run_aborted".into(),
+        ts_ms: now_ms,
+    });
+    tracing::info!("aborted run `{run_id}` (dispatched_aborts={dispatched})");
+    Ok(CloseRunResponse {
+        ok: true,
+        run_id: Some(run_id.to_string()),
+        requirement_id,
+        requirement_status: RequirementStatus::Archived,
+        cancelled_gates: outcome.cancelled_gates,
+        aborted_attempts: outcome.aborted_attempts,
+        run_cancelled: outcome.run_cancelled,
+        dispatch_failures: {
+            let mut all = dispatch_failures;
+            all.append(&mut late_failures);
+            all
+        },
+    })
+}
+
 async fn post_abort_run(
     State(state): State<Arc<AppState>>,
     Path(run_id): Path<String>,
@@ -3022,67 +3105,8 @@ async fn post_abort_run(
     let run_lock = state.run_lock(&run_id)?;
     let _run_guard = run_lock.lock().await;
 
-    let requirement_id = {
-        let store = state
-            .store
-            .lock()
-            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-        store
-            .list_runs()?
-            .into_iter()
-            .find(|r| r.id == run_id)
-            .ok_or_else(|| ApiError::NotFound(format!("run `{run_id}`")))?
-            .requirement_id
-    };
-
-    let (dispatched, dispatch_failures) =
-        abort_live_harnesses(&state, &run_id, &reason, false).await;
-
-    let now_ms = chrono::Utc::now().timestamp_millis();
-    let outcome = {
-        let store = state
-            .store
-            .lock()
-            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-        store.close_run_and_archive_requirement_with_reason(
-            &requirement_id,
-            Some(&run_id),
-            Some(("aborted", reason.as_str())),
-            now_ms,
-        )?
-    };
-
-    // Second sweep AFTER the closure transaction commits: any harness that finalized its mux
-    // handle while the first sweep ran is now discoverable and gets told to stop. Together with
-    // the engine's post-spawn closure re-check this closes the spawn/closure race — whichever of
-    // the two observes the other's commit first, the agent is stopped.
-    let (late_dispatched, mut late_failures) =
-        abort_live_harnesses(&state, &run_id, &reason, true).await;
-    if late_dispatched > 0 {
-        tracing::info!(
-            "post-closure sweep aborted {late_dispatched} late-finalized harness(es) for `{run_id}`"
-        );
-    }
-
-    state.broadcast(DaemonSseEvent::StateUpdated {
-        reason: "run_aborted".into(),
-        ts_ms: now_ms,
-    });
-    tracing::info!("aborted run `{run_id}` (dispatched_aborts={dispatched})");
-    Ok(Json(CloseRunResponse {
-        ok: true,
-        run_id: Some(run_id),
-        requirement_id,
-        requirement_status: RequirementStatus::Archived,
-        cancelled_gates: outcome.cancelled_gates,
-        aborted_attempts: outcome.aborted_attempts,
-        run_cancelled: outcome.run_cancelled,
-        dispatch_failures: {
-            let mut all = dispatch_failures;
-            all.append(&mut late_failures);
-            all
-        },
-    }))
+    let resp = abort_run_holding_lock(&state, &run_id, &reason, false).await?;
+    Ok(Json(resp))
 }
 
 async fn post_intervene_run(
@@ -3102,9 +3126,46 @@ async fn post_intervene_run(
     let _run_guard = run_lock.lock().await;
 
     let note = req.note.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+    // P0 #7: Route `InterveneAction::Abort` through the exact same durable abort implementation
+    // as `POST /api/runs/{id}/abort` (with takeover veto preserved)!
+    if req.action == InterveneAction::Abort {
+        let abort_reason = note.unwrap_or("operator_intervention_abort");
+        let _closed = abort_run_holding_lock(&state, &run_id, abort_reason, true).await?;
+        return Ok(Json(InterveneRunResponse {
+            ok: true,
+            run_id,
+            action: InterveneAction::Abort,
+            attempt_id: None,
+            gate_id: None,
+            message: "Run aborted and archived cleanly by operator intervention".into(),
+        }));
+    }
+
+    // P0 #5: For `ReingestAndAdvance`, read SHA-256 verified completion artifacts through the exact
+    // same `watcher::read_verified_completion_artifacts` pipeline used by normal DAG completion!
+    let (llm_arch, docs_diff, mem_props) = if req.action == InterveneAction::ReingestAndAdvance {
+        let stuck = state
+            .engine
+            .find_current_stuck_attempt_for_run(&state.store, &run_id)?;
+        crate::watcher::read_verified_completion_artifacts(&state, &stuck.id)
+            .await
+            .map_err(ApiError::BadRequest)?
+    } else {
+        (None, None, None)
+    };
+
     let resp = state
         .engine
-        .intervene_run(&state.store, &run_id, req.action, note)
+        .intervene_run_with_verified_inputs(
+            &state.store,
+            &run_id,
+            req.action,
+            note,
+            llm_arch,
+            docs_diff.as_deref(),
+            mem_props.as_deref(),
+        )
         .await?;
 
     state.broadcast(DaemonSseEvent::StateUpdated {
