@@ -519,8 +519,17 @@ impl FactoryEngine {
             ended_at_ms: None,
         };
 
+        let expected_repo_branches: Vec<(String, String)> = target_repos
+            .iter()
+            .map(|r| (r.id.clone(), r.default_branch.clone()))
+            .collect();
         if let Err(err) = with_store(store, |s| {
-            Ok(s.create_requirement_run_intent(&requirement, &run, &attempt)?)
+            Ok(s.create_requirement_run_intent_checked(
+                &requirement,
+                &run,
+                &attempt,
+                &expected_repo_branches,
+            )?)
         }) {
             // P1 #6: Roll back ONLY newly-created worktrees using their exact resolved git dirs!
             if !newly_created_worktrees.is_empty() {
@@ -1942,19 +1951,26 @@ impl FactoryEngine {
                 })?
         } else {
             // Honor Project's configured default Workflow v2 playbook when neither explicit nor
-            // requirement-preferred workflow is specified (falling back to `feature-sdlc-v2`).
+            // requirement-preferred workflow is specified. Never silently fall back to another
+            // playbook if a non-legacy project workflow_id is missing from the catalog!
             let project_wf = with_store(store, |s| {
                 Ok(s.list_projects()?
                     .into_iter()
                     .find(|p| p.id == existing_req.project_id)
                     .map(|p| p.workflow_id))
             })?;
-            project_wf
-                .as_deref()
-                .filter(|wf| *wf != "default-sdlc-v1")
-                .and_then(load_builtin_workflow_yaml)
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| FEATURE_SDLC_V2_YAML.to_string())
+            match project_wf.as_deref().map(str::trim) {
+                None | Some("") | Some("default-sdlc-v1") => FEATURE_SDLC_V2_YAML.to_string(),
+                Some(wf_id) => load_builtin_workflow_yaml(wf_id)
+                    .map(ToOwned::to_owned)
+                    .ok_or_else(|| EngineError::InvalidWorkflow {
+                        workflow_id: wf_id.to_string(),
+                        reason: format!(
+                            "configured default workflow `{wf_id}` on project `{}` is not available",
+                            existing_req.project_id
+                        ),
+                    })?,
+            }
         };
 
         let effective_workflow_yaml =
@@ -2340,9 +2356,13 @@ impl FactoryEngine {
             (plan, change)
         });
 
+        let expected_repo_branches: Vec<(String, String)> = target_repos
+            .iter()
+            .map(|r| (r.id.clone(), r.default_branch.clone()))
+            .collect();
         let persist_result = with_store(store, |s| {
             if is_existing_queued {
-                let fresh = s.persist_queued_requirement_start_v2_atomic(
+                let fresh = s.persist_queued_requirement_start_v2_atomic_checked(
                     &requirement.id,
                     &expected_queued_repos,
                     expected_queued_pref_wf.as_deref(),
@@ -2354,10 +2374,11 @@ impl FactoryEngine {
                     maybe_gate.as_ref(),
                     maybe_wait.as_ref(),
                     now_ms,
+                    &expected_repo_branches,
                 )?;
                 Ok(fresh)
             } else {
-                s.persist_requirement_start_v2_atomic(
+                s.persist_requirement_start_v2_atomic_checked(
                     &requirement,
                     &run,
                     singleton_plan_and_change.as_ref().map(|(p, c)| (p, c)),
@@ -2365,6 +2386,7 @@ impl FactoryEngine {
                     maybe_gate.as_ref(),
                     maybe_wait.as_ref(),
                     now_ms,
+                    &expected_repo_branches,
                 )?;
                 Ok(requirement.clone())
             }

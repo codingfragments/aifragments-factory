@@ -606,6 +606,23 @@ impl FactoryStore {
                             .into(),
                     ));
                 }
+                if mem != project.memory_root {
+                    let active_awareness: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM memory_awareness_events e
+                         JOIN runs r ON r.id = e.run_id
+                         JOIN requirements req ON req.id = r.requirement_id
+                         WHERE req.project_id = ?1
+                           AND e.status NOT IN ('reverted', 'failed')",
+                        params![project.id],
+                        |r| r.get(0),
+                    )?;
+                    if active_awareness > 0 {
+                        return Err(StoreError::TransitionConflict(format!(
+                            "cannot change memory_root on project `{}` while {active_awareness} non-reverted memory awareness operation(s) reference its existing memory root",
+                            project.slug
+                        )));
+                    }
+                }
                 project.memory_root = mem.to_string();
             }
             if let Some(v) = req.trust_project_pi {
@@ -626,7 +643,10 @@ impl FactoryStore {
                 if let Some(ref hid) = normalized {
                     validate_safe_domain_id(hid, "project.default_harness_id")
                         .map_err(StoreError::CorruptRecord)?;
-                    self.verify_workflow_harness_exists(hid)?;
+                    self.verify_workflow_harness_exists(hid).map_err(|e| match e {
+                        StoreError::TransitionConflict(msg) => StoreError::CorruptRecord(msg),
+                        other => other,
+                    })?;
                 }
                 project.default_harness_id = normalized;
             }
@@ -3982,6 +4002,35 @@ impl FactoryStore {
         })
     }
 
+    /// Verify inside an active write transaction that every repository's `default_branch` still
+    /// matches the branch observed before asynchronous worktree preparation (Phase D P1 #6).
+    pub(crate) fn verify_repo_default_branches_tx(
+        tx: &rusqlite::Connection,
+        expected_repo_branches: &[(String, String)],
+    ) -> StoreResult<()> {
+        for (repo_id, expected_branch) in expected_repo_branches {
+            let live_branch: Option<String> = tx
+                .query_row(
+                    "SELECT default_branch FROM repositories WHERE id = ?1",
+                    params![repo_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(live_branch) = live_branch else {
+                return Err(StoreError::NotFound {
+                    entity: "repository",
+                    id: repo_id.clone(),
+                });
+            };
+            if live_branch != *expected_branch {
+                return Err(StoreError::TransitionConflict(format!(
+                    "repository `{repo_id}` default_branch changed concurrently during run creation (`{expected_branch}` -> `{live_branch}`); retry start"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Atomically insert a brand-new `Requirement`, `Run` (`Queued`), and initial `StageAttempt` (`Queued`)
     /// using insert-only SQL so colliding IDs never overwrite another run (P0 #3 & P1 #12).
     pub fn create_requirement_run_intent(
@@ -3989,6 +4038,18 @@ impl FactoryStore {
         requirement: &Requirement,
         run: &Run,
         initial_attempt: &StageAttempt,
+    ) -> StoreResult<()> {
+        self.create_requirement_run_intent_checked(requirement, run, initial_attempt, &[])
+    }
+
+    /// Same as [`Self::create_requirement_run_intent`], plus transactional revalidation of each
+    /// repository's observed `default_branch` before persisting the Run (Phase D P1 #6).
+    pub fn create_requirement_run_intent_checked(
+        &self,
+        requirement: &Requirement,
+        run: &Run,
+        initial_attempt: &StageAttempt,
+        expected_repo_branches: &[(String, String)],
     ) -> StoreResult<()> {
         run.workspace.validate()?;
         let offset = validate_safe_offset(initial_attempt.last_event_offset)?;
@@ -4010,6 +4071,7 @@ impl FactoryStore {
             .transpose()?;
 
         self.with_write_tx(|tx| {
+            Self::verify_repo_default_branches_tx(tx, expected_repo_branches)?;
             self.verify_run_workflow_harnesses_exist(run, initial_attempt)?;
             tx.execute(
                 "INSERT INTO requirements (id, project_id, slug, title, description, target_repos_json, status, preferred_harness_id, created_at_ms)

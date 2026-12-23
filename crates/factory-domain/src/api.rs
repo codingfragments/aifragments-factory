@@ -225,6 +225,12 @@ pub struct StartRequirementRequest {
     pub work_kind: Option<RequirementWorkKind>,
     #[serde(default)]
     pub workflow_yaml: Option<String>,
+    /// Optional explicit workflow playbook ID (`feature-sdlc-v2`, `default-sdlc-v1`, etc.).
+    /// Distinguishes an explicit legacy `default-sdlc-v1` selection from omitting the workflow
+    /// (which inherits the Project's configured `workflow_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workflow_id: Option<String>,
     /// Optional per-Run harness override (defaults to Project default -> Factory Global Default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

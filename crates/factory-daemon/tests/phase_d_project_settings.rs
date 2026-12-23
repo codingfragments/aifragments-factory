@@ -575,3 +575,431 @@ async fn phase_d_project_and_repository_settings_crud_validation_and_auth() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn phase_d_memory_root_safety_workflow_precedence_and_branch_concurrency() {
+    let tmp = std::env::temp_dir().join(format!(
+        "factoryd-phase-d-r2-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let cfg_dir = tmp.join("cfg");
+    let repo_dir = tmp.join("repo");
+    let vanished_repo_dir = tmp.join("vanished-repo");
+    init_git_repo_with_develop(&repo_dir);
+    init_git_repo_with_develop(&vanished_repo_dir);
+
+    config_dir::init_config_dir(&cfg_dir, &config_dir::ConfigInitOptions { empty: false }).unwrap();
+
+    let db_path = cfg_dir.join("state.db");
+    let work_root = cfg_dir.join("work");
+    let store = FactoryStore::open(&db_path).unwrap();
+    let state = AppState::new_with_pr_plugin(
+        store,
+        Arc::new(LocalTransport::new(NodeId::local())),
+        Arc::new(NoopMux),
+        Arc::new(PiHarnessAdapter::new()),
+        work_root.clone(),
+        false,
+        None,
+    );
+    state.configure_local_config_dir(cfg_dir.clone()).unwrap();
+    state.ensure_live_defaults().unwrap();
+
+    let app = build_app(state.clone());
+
+    let r_proj = app
+        .clone()
+        .oneshot(
+            Request::post("/api/projects")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&CreateProjectRequest {
+                        slug: "gamma".into(),
+                        name: "Gamma".into(),
+                        memory_root: None,
+                        trust_project_pi: false,
+                        strict_arch_blocking: false,
+                        default_harness_id: None,
+                        repositories: vec![
+                            CreateRepositoryInput {
+                                slug: "svc".into(),
+                                local_path: repo_dir.to_string_lossy().into_owned(),
+                                git_url: None,
+                                rel_path: None,
+                                default_branch: "main".into(),
+                                arch_role: "service".into(),
+                                in_repo_memory_paths: vec![],
+                            },
+                            CreateRepositoryInput {
+                                slug: "gone".into(),
+                                local_path: vanished_repo_dir.to_string_lossy().into_owned(),
+                                git_url: None,
+                                rel_path: None,
+                                default_branch: "main".into(),
+                                arch_role: "service".into(),
+                                in_repo_memory_paths: vec![],
+                            },
+                        ],
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_proj.status(), StatusCode::OK);
+    let created: CreateProjectResponse = json_body(r_proj).await;
+    let project_id = created.project.id.clone();
+    let svc_repo_id = created
+        .repositories
+        .iter()
+        .find(|r| r.slug == "svc")
+        .unwrap()
+        .id
+        .clone();
+    let gone_repo_id = created
+        .repositories
+        .iter()
+        .find(|r| r.slug == "gone")
+        .unwrap()
+        .id
+        .clone();
+    let original_memory_root = created.project.memory_root.clone();
+
+    // 1. P1 #1: Populate the default canonical memory root with `projects/gamma/contracts.md`, then
+    // attempt to point `gamma.memory_root` elsewhere. Must reject with 400 BEFORE mutating SQLite
+    // and subsequent full reconciliation must remain healthy!
+    std::fs::create_dir_all(work_root.join("memory/projects/gamma")).unwrap();
+    std::fs::write(
+        work_root.join("memory/projects/gamma/contracts.md"),
+        "---\nid: gamma-old\nlayer: project\n---\nOLD_CANONICAL_DOC\n",
+    )
+    .unwrap();
+    let alt_root = tmp.join("alt-gamma-memory");
+    std::fs::create_dir_all(alt_root.join("projects/gamma")).unwrap();
+    let r_move_populated = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/api/projects/{project_id}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "memory_root": alt_root.to_string_lossy().to_string()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r_move_populated.status(),
+        StatusCode::BAD_REQUEST,
+        "moving away from a populated canonical memory root must fail pre-validation before SQLite commit"
+    );
+    {
+        let store = state.store.lock().unwrap();
+        let proj = store
+            .list_projects()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == project_id)
+            .unwrap();
+        assert_eq!(proj.memory_root, original_memory_root);
+    }
+    state
+        .sync_all_memory_roots_locked()
+        .await
+        .expect("reconciliation must remain healthy after rejected memory_root move");
+
+    // 2. P1 #7: Remove a configured local checkout directory; memory-affecting repository settings
+    // MUST fail with 400 BadRequest rather than silently skipping validation!
+    std::fs::remove_dir_all(&vanished_repo_dir).unwrap();
+    let r_vanished = app
+        .clone()
+        .oneshot(
+            Request::put(format!(
+                "/api/projects/{project_id}/repositories/{gone_repo_id}"
+            ))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"in_repo_memory_paths":["AGENTS.md"]}"#))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_vanished.status(), StatusCode::BAD_REQUEST);
+
+    // 3. P1 #4: Configure `project.workflow_id = "bugfix-fast-v2"`:
+    //    - Immediate start with omitted workflow honors `bugfix-fast-v2`!
+    //    - Immediate start with explicit `workflow_id: "default-sdlc-v1", workflow_yaml: null` starts legacy v1!
+    let r_set_wf = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/api/projects/{project_id}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"workflow_id":"bugfix-fast-v2"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_set_wf.status(), StatusCode::OK);
+
+    let r_imm_default = app
+        .clone()
+        .oneshot(
+            Request::post("/api/requirements/start")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&StartRequirementRequest {
+                        project_id: project_id.clone(),
+                        title: "Immediate uses project default".into(),
+                        description: "No workflow supplied".into(),
+                        target_repo_ids: vec![svc_repo_id.clone()],
+                        work_kind: None,
+                        workflow_yaml: None,
+                        workflow_id: None,
+                        harness_id: None,
+                        node_id: None,
+                        node_group_id: None,
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_imm_default.status(), StatusCode::OK);
+    let started_default: StartRequirementResponse = json_body(r_imm_default).await;
+    {
+        let store = state.store.lock().unwrap();
+        let run = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == started_default.run_id)
+            .unwrap();
+        assert_eq!(run.workflow_id, "bugfix-fast-v2");
+    }
+
+    let r_imm_legacy = app
+        .clone()
+        .oneshot(
+            Request::post("/api/requirements/start")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&StartRequirementRequest {
+                        project_id: project_id.clone(),
+                        title: "Immediate explicit legacy v1".into(),
+                        description: "Explicit default-sdlc-v1".into(),
+                        target_repo_ids: vec![svc_repo_id.clone()],
+                        work_kind: None,
+                        workflow_yaml: None,
+                        workflow_id: Some("default-sdlc-v1".into()),
+                        harness_id: None,
+                        node_id: None,
+                        node_group_id: None,
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_imm_legacy.status(), StatusCode::OK);
+    let started_legacy: StartRequirementResponse = json_body(r_imm_legacy).await;
+    {
+        let store = state.store.lock().unwrap();
+        let run = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == started_legacy.run_id)
+            .unwrap();
+        assert_eq!(
+            run.workflow_id, "default-sdlc-v1",
+            "explicit workflow_id=default-sdlc-v1 must select legacy v1 even when project default is v2"
+        );
+    }
+
+    // 4. P1 #2: Outstanding non-reverted awareness event blocks `memory_root` change with 409 Conflict!
+    // Remove the old directory from canonical root so only the awareness guard would block moving.
+    std::fs::remove_dir_all(work_root.join("memory/projects/gamma")).unwrap();
+    {
+        let store = state.store.lock().unwrap();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let prop = MemoryProposal {
+            id: "mp-phase-d".into(),
+            run_id: started_default.run_id.clone(),
+            target_layer: MemoryLayer::Project,
+            scope_id: project_id.clone(),
+            target_path: "contracts.md".into(),
+            rationale: "test".into(),
+            diff_markdown: "+note".into(),
+            status: MemoryProposalStatus::Accepted,
+            created_at_ms: now_ms,
+        };
+        store.upsert_memory_proposal(&prop).unwrap();
+        let aw = MemoryAwarenessEvent {
+            id: "aw-phase-d".into(),
+            operation_id: "op-phase-d".into(),
+            revert_operation_id: None,
+            proposal_id: prop.id.clone(),
+            run_id: started_default.run_id.clone(),
+            change_id: None,
+            persona_id: None,
+            target_layer: MemoryLayer::Project,
+            scope_id: project_id.clone(),
+            rel_path: "contracts.md".into(),
+            before_file_sha256: None,
+            after_file_sha256: Some("abc".into()),
+            revert_expected_file_sha256: None,
+            promoted_block_sha256: "def".into(),
+            edited_block_sha256: None,
+            commit_sha: Some("111".into()),
+            revert_commit_sha: None,
+            diff_markdown: "+note".into(),
+            status: MemoryAwarenessStatus::Indexed,
+            created_at_ms: now_ms,
+            acknowledged_at_ms: None,
+            reverted_at_ms: None,
+        };
+        store.upsert_memory_awareness_event(&aw).unwrap();
+    }
+    let r_aw_conflict = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/api/projects/{project_id}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "memory_root": alt_root.to_string_lossy().to_string()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r_aw_conflict.status(),
+        StatusCode::CONFLICT,
+        "changing memory_root while non-reverted awareness events exist must return 409 Conflict"
+    );
+
+    // 5. P1 #5: Missing configured project workflow returns 400 on BOTH immediate and queued starts
+    // (never silently falling back to legacy v1 or feature-sdlc-v2)!
+    {
+        let store = state.store.lock().unwrap();
+        let mut proj = store
+            .list_projects()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == project_id)
+            .unwrap();
+        proj.workflow_id = "removed-custom-playbook".into();
+        store.upsert_project(&proj).unwrap();
+    }
+    let r_missing_imm = app
+        .clone()
+        .oneshot(
+            Request::post("/api/requirements/start")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&StartRequirementRequest {
+                        project_id: project_id.clone(),
+                        title: "Missing workflow immediate".into(),
+                        description: "Must reject".into(),
+                        target_repo_ids: vec![svc_repo_id.clone()],
+                        work_kind: None,
+                        workflow_yaml: None,
+                        workflow_id: None,
+                        harness_id: None,
+                        node_id: None,
+                        node_group_id: None,
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_missing_imm.status(), StatusCode::BAD_REQUEST);
+
+    let r_q = app
+        .clone()
+        .oneshot(
+            Request::post("/api/requirements")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "project_id": project_id,
+                        "title": "Missing workflow queued",
+                        "description": "Must reject",
+                        "target_repo_ids": [svc_repo_id],
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_q.status(), StatusCode::OK);
+    let q_resp: CreateRequirementResponse = json_body(r_q).await;
+    let r_missing_q = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/requirements/{}/start", q_resp.requirement.id))
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_missing_q.status(), StatusCode::BAD_REQUEST);
+
+    // 6. P1 #6: Concurrent default_branch drift during Run creation is rejected transactionally
+    // with StoreError::TransitionConflict!
+    {
+        let store = state.store.lock().unwrap();
+        let mut req_drift = store
+            .get_requirement(&started_default.requirement_id)
+            .unwrap()
+            .unwrap();
+        req_drift.id = "req-drift".into();
+        req_drift.slug = "drift-test".into();
+        let mut run_drift = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == started_default.run_id)
+            .unwrap();
+        run_drift.id = "run-drift".into();
+        run_drift.requirement_id = req_drift.id.clone();
+        let mut att_drift = store
+            .list_stage_attempts(Some(&started_default.run_id))
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        att_drift.id = "att-drift".into();
+        att_drift.run_id = run_drift.id.clone();
+        let err = store
+            .persist_requirement_start_v2_atomic_checked(
+                &req_drift,
+                &run_drift,
+                None,
+                &att_drift,
+                None,
+                None,
+                1000,
+                &[(svc_repo_id.clone(), "stale-branch".into())],
+            )
+            .expect_err("stale observed default_branch must fail transactionally");
+        assert!(
+            matches!(err, factory_store::StoreError::TransitionConflict(_)),
+            "expected TransitionConflict, got {err:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

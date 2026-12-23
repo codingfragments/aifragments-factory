@@ -348,6 +348,7 @@
 				target_repo_ids: selectedRepoIds,
 				work_kind: selectedWorkKind,
 				workflow_yaml: workflowYaml,
+				workflow_id: selectedWorkflowId,
 				harness_id: selectedHarnessOverrideId || undefined,
 				node_id: chosenNodeId,
 				node_group_id: chosenNodeGroupId
@@ -461,7 +462,7 @@
 						</select>
 					</label>
 					<a
-						href="/hub?tab=projects"
+						href={`/hub?tab=projects&project=${encodeURIComponent(lane.project.id)}`}
 						class="text-[11px] text-ctp-lavender hover:underline"
 					>
 						Settings →

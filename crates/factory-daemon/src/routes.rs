@@ -1625,10 +1625,25 @@ async fn post_start_requirement(
         ));
     }
 
-    // Unified workflow precedence: explicit `workflow_yaml` -> Project's configured v2 `workflow_id`
-    // (when non-legacy) -> legacy default.
+    // Unified workflow precedence:
+    //   1. Explicit `workflow_yaml`
+    //   2. Explicit `workflow_id` (`default-sdlc-v1` explicitly selects legacy v1; unknown IDs -> 400)
+    //   3. Project's configured `workflow_id` (`default-sdlc-v1`/empty -> legacy v1; missing non-legacy ID -> 400)
     let effective_workflow_yaml = if req.workflow_yaml.is_some() {
         req.workflow_yaml
+    } else if let Some(ref raw_wf_id) = req.workflow_id {
+        let trimmed = raw_wf_id.trim();
+        if trimmed.is_empty() {
+            return Err(ApiError::BadRequest("workflow_id must not be empty".into()));
+        }
+        if trimmed == "default-sdlc-v1" {
+            None
+        } else {
+            let yaml = state
+                .resolve_workflow_yaml_by_id(trimmed)
+                .ok_or_else(|| ApiError::BadRequest(format!("unknown workflow `{trimmed}`")))?;
+            Some(yaml)
+        }
     } else {
         let proj_wf_id = {
             let store = state
@@ -1641,10 +1656,18 @@ async fn post_start_requirement(
                 .find(|p| p.id == req.project_id)
                 .map(|p| p.workflow_id)
         };
-        proj_wf_id
-            .as_deref()
-            .filter(|wf| !wf.trim().is_empty() && wf.trim() != "default-sdlc-v1")
-            .and_then(|wf| state.resolve_workflow_yaml_by_id(wf.trim()))
+        match proj_wf_id.as_deref().map(str::trim) {
+            None | Some("") | Some("default-sdlc-v1") => None,
+            Some(wf_id) => {
+                let yaml = state.resolve_workflow_yaml_by_id(wf_id).ok_or_else(|| {
+                    ApiError::BadRequest(format!(
+                        "configured default workflow `{wf_id}` on project `{}` is not available in the active workflow catalog",
+                        req.project_id
+                    ))
+                })?;
+                Some(yaml)
+            }
+        }
     };
 
     let started = state
@@ -3118,15 +3141,20 @@ async fn post_start_queued_requirement(
             })?;
             (Some(yaml), Some(pref))
         } else {
-            let project_default_yaml = proj_wf_id
-                .as_deref()
-                .filter(|wf| !wf.trim().is_empty() && wf.trim() != "default-sdlc-v1")
-                .and_then(|wf| state.resolve_workflow_yaml_by_id(wf.trim()));
-            (
-                project_default_yaml
-                    .or_else(|| state.resolve_workflow_yaml_by_id("feature-sdlc-v2")),
-                Some(None),
-            )
+            let resolved_project_yaml = match proj_wf_id.as_deref().map(str::trim) {
+                None | Some("") | Some("default-sdlc-v1") => {
+                    state.resolve_workflow_yaml_by_id("feature-sdlc-v2")
+                }
+                Some(wf_id) => {
+                    let yaml = state.resolve_workflow_yaml_by_id(wf_id).ok_or_else(|| {
+                        ApiError::BadRequest(format!(
+                            "configured default workflow `{wf_id}` for requirement `{requirement_id}`'s project is not available in the active workflow catalog"
+                        ))
+                    })?;
+                    Some(yaml)
+                }
+            };
+            (resolved_project_yaml, Some(None))
         }
     };
 
@@ -3455,6 +3483,10 @@ async fn post_accept_memory_proposal(
     let prop_lock = state.proposal_lock(&proposal_id)?;
     let _prop_guard = prop_lock.lock().await;
 
+    // Coordinate against full memory synchronization & memory_root edits BEFORE resolving project
+    // target context so a concurrent settings update can never shift the target root mid-promotion!
+    let _sync_read = state.memory_sync_lock.read().await;
+
     let (proposal, project_memory_root, target_slug, scope_owner_id) = {
         let proposal = {
             let store = state
@@ -3484,9 +3516,6 @@ async fn post_accept_memory_proposal(
 
     let mut accepted = proposal.clone();
     accepted.status = MemoryProposalStatus::Accepted;
-
-    // P1 #5: Coordinate against full memory synchronization via shared RwLock read guard!
-    let _sync_read = state.memory_sync_lock.read().await;
 
     let updated_doc = if state.demo_mode {
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -5460,7 +5489,7 @@ async fn put_update_project(
                 "memory_root must be an absolute path without `..` traversal".into(),
             ));
         }
-        let owner_hints = {
+        let (all_projects, all_repos) = {
             let store = state
                 .store
                 .lock()
@@ -5472,10 +5501,11 @@ async fn put_update_project(
                 .find(|p| p.id == project_id)
                 .ok_or_else(|| ApiError::NotFound(format!("project `{project_id}`")))?;
             target.memory_root = mem.to_string();
-            AppState::collect_owner_hints_for_root(&all_projects, &all_repos, StdPath::new(mem))
+            (all_projects, all_repos)
         };
-        let _ = AppState::validate_and_scan_memory_root_strict(StdPath::new(mem), &owner_hints)
-            .map_err(|e| ApiError::BadRequest(format!("invalid memory_root `{mem}`: {e}")))?;
+        // Validate the COMPLETE prospective memory-root set (including canonical `work_root/memory`
+        // and any old shared root that remains indexed) BEFORE committing SQLite!
+        state.validate_prospective_memory_roots(&all_projects, &all_repos)?;
     }
 
     let updated = {
@@ -5486,8 +5516,8 @@ async fn put_update_project(
         store
             .update_project_settings(&project_id, &req)
             .map_err(|err| match err {
-                factory_store::StoreError::CorruptRecord(msg)
-                | factory_store::StoreError::TransitionConflict(msg) => ApiError::BadRequest(msg),
+                factory_store::StoreError::CorruptRecord(msg) => ApiError::BadRequest(msg),
+                factory_store::StoreError::TransitionConflict(msg) => ApiError::Conflict(msg),
                 other => other.into(),
             })?
     };
@@ -5535,6 +5565,16 @@ async fn put_update_repository_settings(
                 ApiError::NotFound(format!("repository `{repo_id}` in project `{project_id}`"))
             })?
     };
+
+    // For configured local checkouts (non-URL-only repos), reject unavailable/missing checkout
+    // directories BEFORE committing memory-affecting settings (`default_branch` or `in_repo_memory_paths`)!
+    let has_local_checkout = !existing.local_path.trim().is_empty();
+    if affects_memory && has_local_checkout && !StdPath::new(&existing.local_path).is_dir() {
+        return Err(ApiError::BadRequest(format!(
+            "repository `{}` local checkout `{}` does not exist or is not a directory",
+            existing.slug, existing.local_path
+        )));
+    }
 
     if let Some(ref raw_branch) = req.default_branch {
         let validated_branch = validate_local_git_default_branch(
@@ -5584,11 +5624,7 @@ async fn put_update_repository_settings(
     let effective_paths = normalized_candidate_paths
         .as_deref()
         .unwrap_or(&existing.in_repo_memory_paths);
-    if affects_memory
-        && !effective_paths.is_empty()
-        && !existing.local_path.trim().is_empty()
-        && StdPath::new(&existing.local_path).is_dir()
-    {
+    if affects_memory && !effective_paths.is_empty() && has_local_checkout {
         let _ = factory_memory::scan_in_repo_memory_paths_at_default_branch(
             StdPath::new(&existing.local_path),
             &existing.id,

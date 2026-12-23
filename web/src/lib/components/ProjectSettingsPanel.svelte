@@ -1,6 +1,14 @@
 <script lang="ts">
-	import type { Project, Repository, UpdateProjectRequest, UpdateRepositorySettingsRequest } from '$lib/generated';
+	import type { Project, Repository, UpdateRepositorySettingsRequest } from '$lib/generated';
 	import { isWorkflowExecutableHarness } from '$lib/harnesses';
+	import {
+		buildDirtyProjectPatch,
+		draftFromProject,
+		getDirtyProjectFields,
+		reconcileProjectSnapshotUpdate,
+		type ProjectDraftField,
+		type ProjectSettingsDraft
+	} from '$lib/project-settings';
 	import { missionStore } from '$lib/store.svelte';
 
 	interface Props {
@@ -15,21 +23,27 @@
 	const globalDefaultHarness = $derived(missionStore.snapshot.default_harness_id || 'pi-plain');
 	const workflows = $derived(missionStore.workflows ?? []);
 
+	const EMPTY_DRAFT: ProjectSettingsDraft = {
+		name: '',
+		workflow_id: 'feature-sdlc-v2',
+		memory_root: '',
+		default_harness_id: '',
+		trust_project_pi: false,
+		trust_project_workflows: false,
+		strict_arch_blocking: false
+	};
+
 	let selectedProjectId = $state<string>('');
-	let nameDraft = $state('');
-	let workflowIdDraft = $state('feature-sdlc-v2');
-	let memoryRootDraft = $state('');
-	let defaultHarnessDraft = $state('');
-	let trustPiDraft = $state(false);
-	let trustWorkflowsDraft = $state(false);
-	let strictArchDraft = $state(false);
+	let baseline = $state<ProjectSettingsDraft>({ ...EMPTY_DRAFT });
+	let draft = $state<ProjectSettingsDraft>({ ...EMPTY_DRAFT });
+	let draftRevision = $state(0);
+	let conflictedFields = $state<ProjectDraftField[]>([]);
 	let savingProject = $state(false);
 	let projectError = $state<string | null>(null);
 
-	// Track which project ID + snapshot baseline was seeded into the form so background SSE
-	// refreshes NEVER clobber dirty unsaved edits!
+	// Track which project ID + remote snapshot signature was last reconciled into `baseline`/`draft`.
 	let loadedProjectId = $state<string>('');
-	let loadedBaseline = $state<string>('');
+	let lastRemoteSig = $state<string>('');
 
 	const selectedProject = $derived<Project | undefined>(
 		projects.find((p) => p.id === selectedProjectId) ?? projects[0]
@@ -52,16 +66,18 @@
 	}
 
 	function loadDraftFromProject(p: Project) {
-		nameDraft = p.name;
-		workflowIdDraft = p.workflow_id;
-		memoryRootDraft = p.memory_root;
-		defaultHarnessDraft = p.default_harness_id ?? '';
-		trustPiDraft = p.trust_project_pi;
-		trustWorkflowsDraft = p.trust_project_workflows;
-		strictArchDraft = p.strict_arch_blocking;
+		const next = draftFromProject(p);
+		baseline = { ...next };
+		draft = { ...next };
+		draftRevision += 1;
+		conflictedFields = [];
 		projectError = null;
 		loadedProjectId = p.id;
-		loadedBaseline = projectSignature(p);
+		lastRemoteSig = projectSignature(p);
+	}
+
+	function markLocalEdit() {
+		draftRevision += 1;
 	}
 
 	function selectProject(projectId: string) {
@@ -89,20 +105,11 @@
 		}
 	});
 
-	const hasProjectChanges = $derived(
-		Boolean(
-			selectedProject &&
-				(nameDraft.trim() !== selectedProject.name ||
-					workflowIdDraft !== selectedProject.workflow_id ||
-					memoryRootDraft.trim() !== selectedProject.memory_root ||
-					(defaultHarnessDraft || null) !== (selectedProject.default_harness_id ?? null) ||
-					trustPiDraft !== selectedProject.trust_project_pi ||
-					trustWorkflowsDraft !== selectedProject.trust_project_workflows ||
-					strictArchDraft !== selectedProject.strict_arch_blocking)
-		)
-	);
+	const dirtyFields = $derived(getDirtyProjectFields(baseline, draft));
+	const hasProjectChanges = $derived(Boolean(selectedProject && dirtyFields.length > 0));
 
-	// Re-seed form ONLY when switching projects or when there are NO dirty local edits!
+	// Reconcile background SSE refreshes per-field against `baseline` (NOT latest snapshot):
+	// clean fields silently adopt remote updates; dirty fields preserve local edits and warn on conflict.
 	$effect(() => {
 		const p = selectedProject;
 		if (!p) return;
@@ -111,8 +118,15 @@
 			loadDraftFromProject(p);
 			return;
 		}
-		if (sig !== loadedBaseline && !hasProjectChanges) {
-			loadDraftFromProject(p);
+		if (sig !== lastRemoteSig) {
+			const reconciled = reconcileProjectSnapshotUpdate(baseline, draft, draftFromProject(p));
+			baseline = reconciled.baseline;
+			draft = reconciled.draft;
+			if (reconciled.conflictedFields.length > 0) {
+				const merged = new Set([...conflictedFields, ...reconciled.conflictedFields]);
+				conflictedFields = Array.from(merged);
+			}
+			lastRemoteSig = sig;
 		}
 	});
 
@@ -120,35 +134,36 @@
 		ev.preventDefault();
 		if (!selectedProject) return;
 		projectError = null;
-		if (!nameDraft.trim()) {
+		const patch = buildDirtyProjectPatch(baseline, draft);
+		if (Object.keys(patch).length === 0) return;
+		if (patch.name !== undefined && !patch.name) {
 			projectError = 'Project display name cannot be empty.';
 			return;
 		}
-		if (!memoryRootDraft.trim()) {
+		if (patch.memory_root !== undefined && !patch.memory_root) {
 			projectError = 'Memory root path cannot be empty.';
 			return;
 		}
+		// Capture submitted project ID + draft revision so switching projects or making newer edits
+		// while the request is in flight can never be clobbered when this save resolves!
+		const submittedProjectId = selectedProject.id;
+		const submittedRevision = draftRevision;
 		savingProject = true;
 		try {
-			const payload: UpdateProjectRequest = {
-				name: nameDraft.trim(),
-				workflow_id: workflowIdDraft,
-				default_harness_id: defaultHarnessDraft.trim() ? defaultHarnessDraft.trim() : null,
-				trust_project_pi: trustPiDraft,
-				trust_project_workflows: trustWorkflowsDraft,
-				strict_arch_blocking: strictArchDraft
-			};
-			if (memoryRootDraft.trim() !== selectedProject.memory_root) {
-				payload.memory_root = memoryRootDraft.trim();
-			}
-			const res = await missionStore.updateProjectSettings(selectedProject.id, payload);
+			const res = await missionStore.updateProjectSettings(submittedProjectId, patch);
+			const stillMatchesForm =
+				selectedProject?.id === submittedProjectId && draftRevision === submittedRevision;
 			if (!res.ok) {
-				projectError = res.error ?? 'Failed to save project settings.';
+				if (selectedProject?.id === submittedProjectId) {
+					projectError = res.error ?? 'Failed to save project settings.';
+				}
 				return;
 			}
-			const refreshed = missionStore.snapshot.projects.find((p) => p.id === selectedProject.id);
-			if (refreshed) {
-				loadDraftFromProject(refreshed);
+			if (stillMatchesForm) {
+				const refreshed = missionStore.snapshot.projects.find((p) => p.id === submittedProjectId);
+				if (refreshed) {
+					loadDraftFromProject(refreshed);
+				}
 			}
 		} finally {
 			savingProject = false;
@@ -158,6 +173,7 @@
 	// ---- Repository Settings Modal ----
 	let repoDialogEl: HTMLDialogElement | undefined = $state();
 	let editingRepo = $state<Repository | null>(null);
+	let editingRepoProjectId = $state<string>('');
 	let repoBranchDraft = $state('');
 	let repoRoleDraft = $state('');
 	let repoMemoryPathsText = $state('');
@@ -166,6 +182,7 @@
 
 	function openEditRepo(repo: Repository) {
 		editingRepo = repo;
+		editingRepoProjectId = repo.project_id;
 		repoBranchDraft = repo.default_branch;
 		repoRoleDraft = repo.arch_role;
 		repoMemoryPathsText = (repo.in_repo_memory_paths ?? []).join('\n');
@@ -175,7 +192,7 @@
 
 	async function saveRepoSettings(ev: SubmitEvent) {
 		ev.preventDefault();
-		if (!selectedProject || !editingRepo) return;
+		if (!editingRepo || !editingRepoProjectId) return;
 		repoError = null;
 		const paths = repoMemoryPathsText
 			.split('\n')
@@ -196,7 +213,7 @@
 		savingRepo = true;
 		try {
 			const res = await missionStore.updateRepositorySettings(
-				selectedProject.id,
+				editingRepoProjectId,
 				editingRepo.id,
 				payload
 			);
@@ -292,13 +309,20 @@
 							</div>
 						{/if}
 
+						{#if conflictedFields.length > 0}
+							<div class="rounded-lg border border-ctp-yellow/50 bg-ctp-yellow/12 p-2.5 text-xs text-ctp-status-yellow">
+								Another session updated <code class="font-mono">{conflictedFields.join(', ')}</code> while you were editing. Your unsaved edits were preserved — click <strong>Save Project Settings</strong> to apply them or <strong>Reset</strong> to adopt the latest remote state.
+							</div>
+						{/if}
+
 						<div class="grid gap-3 sm:grid-cols-3 text-xs">
 							<label class="space-y-1 block">
 								<span class="text-[11px] font-medium text-ctp-subtext1">Display Name</span>
 								<input
 									type="text"
 									required
-									bind:value={nameDraft}
+									bind:value={draft.name}
+									oninput={markLocalEdit}
 									class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 text-xs text-ctp-text"
 								/>
 							</label>
@@ -306,14 +330,15 @@
 							<label class="space-y-1 block">
 								<span class="text-[11px] font-medium text-ctp-subtext1">Default Workflow</span>
 								<select
-									bind:value={workflowIdDraft}
+									bind:value={draft.workflow_id}
+									onchange={markLocalEdit}
 									class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-xs text-ctp-text"
 								>
 									{#each workflows as wf (wf.id)}
 										<option value={wf.id}>{wf.id}</option>
 									{/each}
-									{#if !workflows.some((w) => w.id === workflowIdDraft)}
-										<option value={workflowIdDraft}>{workflowIdDraft}</option>
+									{#if draft.workflow_id !== 'default-sdlc-v1' && !workflows.some((w) => w.id === draft.workflow_id)}
+										<option value={draft.workflow_id}>{draft.workflow_id}</option>
 									{/if}
 									<option value="default-sdlc-v1">default-sdlc-v1 (legacy)</option>
 								</select>
@@ -322,7 +347,8 @@
 							<label class="space-y-1 block">
 								<span class="text-[11px] font-medium text-ctp-subtext1">Default Harness</span>
 								<select
-									bind:value={defaultHarnessDraft}
+									bind:value={draft.default_harness_id}
+									onchange={markLocalEdit}
 									class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-xs text-ctp-text"
 								>
 									<option value="">Inherit Factory Default ({globalDefaultHarness})</option>
@@ -344,7 +370,8 @@
 							<label class="flex items-start gap-2.5 cursor-pointer">
 								<input
 									type="checkbox"
-									bind:checked={trustPiDraft}
+									bind:checked={draft.trust_project_pi}
+									onchange={markLocalEdit}
 									class="mt-0.5 accent-ctp-lavender"
 								/>
 								<div>
@@ -360,13 +387,14 @@
 							<label class="flex items-start gap-2.5 cursor-pointer">
 								<input
 									type="checkbox"
-									bind:checked={trustWorkflowsDraft}
+									bind:checked={draft.trust_project_workflows}
+									onchange={markLocalEdit}
 									class="mt-0.5 accent-ctp-lavender"
 								/>
 								<div>
 									<div class="font-medium text-ctp-text">Trust in-repo workflow definitions</div>
 									<p class="text-[11px] text-ctp-subtext0">
-										Allows workflow playbooks checked into this project's repositories to be loaded alongside Factory-managed workflows.
+										Stored project governance policy recording opt-in trust for repository-checked-in playbooks (currently Factory executes configured and built-in workflow playbooks only).
 									</p>
 								</div>
 							</label>
@@ -374,7 +402,8 @@
 							<label class="flex items-start gap-2.5 cursor-pointer">
 								<input
 									type="checkbox"
-									bind:checked={strictArchDraft}
+									bind:checked={draft.strict_arch_blocking}
+									onchange={markLocalEdit}
 									class="mt-0.5 accent-ctp-lavender"
 								/>
 								<div>
@@ -390,7 +419,8 @@
 								<input
 									type="text"
 									required
-									bind:value={memoryRootDraft}
+									bind:value={draft.memory_root}
+									oninput={markLocalEdit}
 									class="w-full rounded-md border border-ctp-surface1 bg-ctp-mantle px-2.5 py-1.5 font-mono text-[11px] text-ctp-text"
 								/>
 								<p class="text-[10px] text-ctp-overlay1">

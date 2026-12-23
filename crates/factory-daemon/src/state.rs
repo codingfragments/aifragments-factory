@@ -471,6 +471,36 @@ impl AppState {
         self.sync_all_memory_roots_inner()
     }
 
+    /// Validate the complete prospective set of indexed memory roots (`work_root/memory` plus every
+    /// project's configured `memory_root`) BEFORE persisting a `memory_root` change to SQLite.
+    ///
+    /// Prevents moving a project away from a populated shared or canonical memory root from leaving
+    /// an unowned `projects/<slug>/` directory behind and breaking subsequent reconciliations.
+    pub fn validate_prospective_memory_roots(
+        &self,
+        projects: &[Project],
+        repositories: &[Repository],
+    ) -> ApiResult<()> {
+        let mut roots = std::collections::BTreeSet::new();
+        roots.insert(self.work_root.join("memory"));
+        for proj in projects {
+            let p = PathBuf::from(&proj.memory_root);
+            if p.is_absolute() {
+                roots.insert(p);
+            }
+        }
+        for root in roots {
+            let owners = Self::collect_owner_hints_for_root(projects, repositories, &root);
+            let _ = Self::validate_and_scan_memory_root_strict(&root, &owners).map_err(|e| {
+                ApiError::BadRequest(format!(
+                    "memory root `{}` failed strict ownership/content validation after update: {e}",
+                    root.display()
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
     fn sync_all_memory_roots_inner(&self) -> ApiResult<usize> {
         let (projects, repositories) = {
             let store = self
@@ -499,19 +529,23 @@ impl AppState {
         // Index optional `in_repo_memory_paths` strictly from each repository's configured
         // `default_branch` Git tree (never reading unmerged feature-branch edits — P1 #12).
         for repo in &repositories {
-            if repo.in_repo_memory_paths.is_empty() {
+            if repo.in_repo_memory_paths.is_empty() || repo.local_path.trim().is_empty() {
                 continue;
             }
             let repo_path = Path::new(&repo.local_path);
-            if repo_path.is_dir() {
-                for doc in scan_in_repo_memory_paths_at_default_branch(
-                    repo_path,
-                    &repo.id,
-                    &repo.default_branch,
-                    &repo.in_repo_memory_paths,
-                )? {
-                    all_docs.insert(doc.id.clone(), doc);
-                }
+            if !repo_path.is_dir() {
+                return Err(ApiError::BadRequest(format!(
+                    "repository `{}` local checkout `{}` does not exist or is not a directory",
+                    repo.slug, repo.local_path
+                )));
+            }
+            for doc in scan_in_repo_memory_paths_at_default_branch(
+                repo_path,
+                &repo.id,
+                &repo.default_branch,
+                &repo.in_repo_memory_paths,
+            )? {
+                all_docs.insert(doc.id.clone(), doc);
             }
         }
 
@@ -640,13 +674,15 @@ impl AppState {
         change_id: Option<String>,
         effective_policy: MemoryGovernancePolicy,
     ) -> ApiResult<MemoryAwarenessEvent> {
+        // Acquire shared memory_sync_lock BEFORE resolving project memory_root so a concurrent
+        // settings change cannot shift the target root between resolution and write!
+        let _sync_read = self.memory_sync_lock.read().await;
         let (mem_root, target_slug, scope_owner_id) = self.resolve_memory_target_context(
             &proposal.run_id,
             proposal.target_layer,
             &proposal.scope_id,
             &proposal.target_path,
         )?;
-        let _sync_read = self.memory_sync_lock.read().await;
         let mem_repo = MemoryRepository::open(&mem_root)?;
         let canonical_root = mem_repo.root().to_path_buf();
         let target_key = canonical_memory_target_key(
@@ -740,13 +776,15 @@ impl AppState {
             return Ok(initial_ev);
         }
 
+        // Acquire shared memory_sync_lock BEFORE resolving project memory_root so a concurrent
+        // settings change cannot shift the target root between resolution and revert!
+        let _sync_read = self.memory_sync_lock.read().await;
         let (mem_root, target_slug, scope_owner_id) = self.resolve_memory_target_context(
             &initial_ev.run_id,
             initial_ev.target_layer,
             &initial_ev.scope_id,
             &initial_ev.rel_path,
         )?;
-        let _sync_read = self.memory_sync_lock.read().await;
         let mem_repo = MemoryRepository::open(&mem_root)?;
         let canonical_root = mem_repo.root().to_path_buf();
         let target_key = canonical_memory_target_key(
@@ -915,6 +953,9 @@ impl AppState {
                         self.mark_awareness_failed_strict(&ev.id)?;
                         continue;
                     };
+                    // Acquire shared memory_sync_lock BEFORE resolving project memory_root so a
+                    // concurrent settings update cannot race recovery target resolution!
+                    let _sync_read = self.memory_sync_lock.read().await;
                     let (mem_root, target_slug, scope_owner_id) = match self
                         .resolve_memory_target_context(
                             &ev.run_id,
@@ -938,7 +979,6 @@ impl AppState {
                             continue;
                         }
                     };
-                    let _sync_read = self.memory_sync_lock.read().await;
                     let mem_repo = match MemoryRepository::open(&mem_root) {
                         Ok(r) => r,
                         Err(err) => {
