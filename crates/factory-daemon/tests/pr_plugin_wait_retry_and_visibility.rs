@@ -531,6 +531,7 @@ async fn external_pr_plugin_surfaces_in_snapshot_and_wait_stage_retry_recovers_p
 #[derive(Clone, Copy)]
 enum ScriptedPrMode {
     ClosedWithoutMerge,
+    OmittedLiveStateNoEvents,
     MergedUnapproved,
     MergedApproved,
 }
@@ -562,6 +563,14 @@ impl PrSensorPlugin for ScriptedPrPlugin {
                 live_head_sha: Some("sha-head-2".into()),
                 live_base_branch: Some("main".into()),
                 live_state: Some(ChangePrState::ClosedWithoutMerge),
+                approved_and_green_for_head_and_base: false,
+            }),
+            ScriptedPrMode::OmittedLiveStateNoEvents => Ok(PrPollResponse {
+                events: vec![],
+                next_cursor_json: "{}".into(),
+                live_head_sha: Some("sha-head-2".into()),
+                live_base_branch: Some("main".into()),
+                live_state: None,
                 approved_and_green_for_head_and_base: false,
             }),
             ScriptedPrMode::MergedUnapproved | ScriptedPrMode::MergedApproved => {
@@ -931,8 +940,38 @@ async fn closed_pr_retry_re_escalates_stacked_merged_parent_stays_merged_and_con
         );
     }
 
+    // 1b. P1 r2 regression: if the PR was previously persisted as ClosedWithoutMerge, and a retry
+    //     receives a response that OMITS `live_state: None`, sensor MUST NOT mistake stale persisted
+    //     closure for live closure (stays WaitingForExternal cleanly)!
+    *mode.lock().unwrap() = ScriptedPrMode::OmittedLiveStateNoEvents;
+    let r_omitted = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/runs/{}/intervene", started.run_id))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"action":"retry_stage"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_omitted.status(), StatusCode::OK);
+    {
+        let store = state.store.lock().unwrap();
+        let run = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == started.run_id)
+            .unwrap();
+        assert_eq!(
+            run.status,
+            RunStatus::WaitingForExternal,
+            "poll response omitting live_state MUST NOT re-escalate from stale persisted ClosedWithoutMerge"
+        );
+    }
+
     // 2. P1 #3 (Stacked already-merged parent stays Merged!): Switch PR #2 to MergedUnapproved
-    //    (and live state back to Open before poll), retry -> child escalates for approved_green=false,
+    //    (and live state back to Open before poll), poll -> child escalates for approved_green=false,
     //    but ALREADY-MERGED parent Change 1 MUST stay `Merged` (never demoted to NeedsIntervention)!
     {
         let store = state.store.lock().unwrap();
@@ -946,17 +985,11 @@ async fn closed_pr_retry_re_escalates_stacked_merged_parent_stays_merged_and_con
         store.upsert_change_repo_pr(&pr2).unwrap();
     }
     *mode.lock().unwrap() = ScriptedPrMode::MergedUnapproved;
-    let r_unapp = app
-        .clone()
-        .oneshot(
-            Request::post(format!("/api/runs/{}/intervene", started.run_id))
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"action":"retry_stage"}"#))
-                .unwrap(),
-        )
+    state
+        .engine
+        .poll_external_waits_for_run(&state.store, &started.run_id, now_ms + 120_000)
         .await
         .unwrap();
-    assert_eq!(r_unapp.status(), StatusCode::OK);
     {
         let store = state.store.lock().unwrap();
         let ch1 = store
@@ -1050,11 +1083,10 @@ async fn closed_pr_retry_re_escalates_stacked_merged_parent_stays_merged_and_con
             ChangeStatus::Merged,
             "controller retry_stage on kind:wait below max_cycles MUST consume controller and advance Change 2 to Merged"
         );
-        // Verify controller attempt was consumed (cannot be re-processed!)
+        // Verify controller attempt was directly consumed via `is_attempt_consumed`!
         assert!(
-            !store
-                .is_attempt_current_and_unconsumed(&started.run_id, &ctrl_att_id)
-                .unwrap()
+            store.is_attempt_consumed(&ctrl_att_id).unwrap(),
+            "controller attempt MUST be durably marked consumed"
         );
     }
 
@@ -1131,11 +1163,11 @@ async fn closed_pr_retry_re_escalates_stacked_merged_parent_stays_merged_and_con
             })
             .unwrap();
     }
-    let waits_before = state
+    let total_waits_before = state
         .store
         .lock()
         .unwrap()
-        .list_external_waits(Some(&started.run_id), true)
+        .list_external_waits(Some(&started.run_id), false)
         .unwrap()
         .len();
     let cap_out = state
@@ -1154,17 +1186,35 @@ async fn closed_pr_retry_re_escalates_stacked_merged_parent_stays_merged_and_con
         cap_out.decision,
         factory_engine::DagDecision::EscalateUnroutableBlocker { .. }
     ));
-    let waits_after = state
-        .store
-        .lock()
-        .unwrap()
-        .list_external_waits(Some(&started.run_id), true)
-        .unwrap()
-        .len();
-    assert_eq!(
-        waits_after, waits_before,
-        "exhausted max_cycles MUST NOT create a replacement pending ExternalWait"
-    );
+    {
+        let store = state.store.lock().unwrap();
+        let total_waits_after = store
+            .list_external_waits(Some(&started.run_id), false)
+            .unwrap()
+            .len();
+        assert_eq!(
+            total_waits_after, total_waits_before,
+            "exhausted max_cycles MUST NOT create any replacement ExternalWait (pending or resolved)"
+        );
+        assert!(
+            store.is_attempt_consumed(&ctrl_cap_id).unwrap(),
+            "exhausted-cap controller attempt MUST be consumed"
+        );
+        let run = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == started.run_id)
+            .unwrap();
+        assert!(
+            run.intervention_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("max_cycles"),
+            "exhausted max_cycles diagnosis MUST be durably persisted on Run: {:?}",
+            run.intervention_reason
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

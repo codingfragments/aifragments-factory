@@ -381,6 +381,7 @@ pub fn evaluate_poll_batch_in_store_on_node(
     let mut approved_verified_by_pr_id: BTreeMap<String, bool> = BTreeMap::new();
     let mut live_head_by_pr_id: BTreeMap<String, String> = BTreeMap::new();
     let mut live_base_by_pr_id: BTreeMap<String, String> = BTreeMap::new();
+    let mut live_closed_pr_ids: BTreeSet<String> = BTreeSet::new();
     let mut updated_pr_ids: BTreeSet<String> = BTreeSet::new();
     let mut observed_new_count = 0usize;
 
@@ -404,6 +405,9 @@ pub fn evaluate_poll_batch_in_store_on_node(
             && st != ChangePrState::Merged
         {
             pr_row.state = st;
+        }
+        if resp.live_state == Some(ChangePrState::ClosedWithoutMerge) {
+            live_closed_pr_ids.insert(pr_row.id.clone());
         }
         approved_verified_by_pr_id
             .insert(pr_row.id.clone(), resp.approved_and_green_for_head_and_base);
@@ -689,9 +693,9 @@ pub fn evaluate_poll_batch_in_store_on_node(
             .unwrap_or(true)
     };
 
-    let any_live_closed_without_merge = change_prs
-        .iter()
-        .any(|p| p.state == ChangePrState::ClosedWithoutMerge);
+    // Authoritative LIVE closure from current poll responses ONLY (never stale persisted state
+    // when a subsequent plugin response omits `live_state: None`!).
+    let any_live_closed_without_merge = !live_closed_pr_ids.is_empty();
 
     let selected_transition: Option<&'static str> = if actionable
         .iter()
