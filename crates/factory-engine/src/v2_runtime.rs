@@ -125,6 +125,7 @@ pub fn build_human_stage_and_gate(
         status: StageAttemptStatus::WaitingForHuman,
         verdict: None,
         outcome_transition: None,
+        intervention_reason: None,
         started_at_ms: now_ms,
         ended_at_ms: None,
     };
@@ -189,6 +190,7 @@ pub fn build_wait_stage_and_external_wait(
         status: StageAttemptStatus::WaitingForExternal,
         verdict: None,
         outcome_transition: None,
+        intervention_reason: None,
         started_at_ms: now_ms,
         ended_at_ms: None,
     };

@@ -785,6 +785,7 @@ mod tests {
             status: StageAttemptStatus::Succeeded,
             verdict: None,
             outcome_transition: Some("approve".into()),
+            intervention_reason: None,
             started_at_ms: first_plan_ts + 30_000,
             ended_at_ms: Some(first_plan_ts + 30_500),
         });
@@ -809,6 +810,7 @@ mod tests {
             status: StageAttemptStatus::Succeeded,
             verdict: Some(StageVerdict::Pass),
             outcome_transition: Some("pass".into()),
+            intervention_reason: None,
             started_at_ms: first_plan_ts + 2,
             ended_at_ms: Some(first_plan_ts + 3),
         });
@@ -831,6 +833,7 @@ mod tests {
             status: StageAttemptStatus::Succeeded,
             verdict: None,
             outcome_transition: Some("approve".into()),
+            intervention_reason: None,
             started_at_ms: first_plan_ts + 4,
             ended_at_ms: Some(first_plan_ts + 5),
         });

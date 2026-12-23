@@ -14,7 +14,11 @@ pub const BUILTIN_PERSONA_IDS: &[&str] = &[
     "release-operator",
     "merge-verifier",
     "docs-curator",
+    "factory-controller",
 ];
+
+/// Canonical built-in offside recovery persona ID (PR 0).
+pub const FACTORY_CONTROLLER_PERSONA_ID: &str = "factory-controller";
 
 pub fn is_builtin_persona_id(id: &str) -> bool {
     BUILTIN_PERSONA_IDS.contains(&id)

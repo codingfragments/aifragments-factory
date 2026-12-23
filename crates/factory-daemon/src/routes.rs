@@ -141,6 +141,7 @@ pub fn api_router(state: Arc<AppState>) -> Router {
             get(get_run_comments).post(post_run_comment),
         )
         .route("/api/runs/{run_id}/abort", post(post_abort_run))
+        .route("/api/runs/{run_id}/intervene", post(post_intervene_run))
         .route("/api/artifacts/{id}/content", get(get_artifact_content))
         .route("/api/memory/search", get(get_memory_search))
         .route(
@@ -591,6 +592,7 @@ async fn post_launch_stage(
         node_group_id: None,
         status: RunStatus::Queued,
         current_stage: stage_id.clone(),
+        intervention_reason: None,
         workspace: workspace.clone(),
         workspace_materialized: true,
         pr_set: vec![],
@@ -616,6 +618,7 @@ async fn post_launch_stage(
         status: StageAttemptStatus::Queued,
         verdict: None,
         outcome_transition: None,
+        intervention_reason: None,
         started_at_ms: now_ms,
         ended_at_ms: None,
     };
@@ -3080,6 +3083,35 @@ async fn post_abort_run(
             all
         },
     }))
+}
+
+async fn post_intervene_run(
+    State(state): State<Arc<AppState>>,
+    Path(run_id): Path<String>,
+    payload: Result<Json<InterveneRunRequest>, JsonRejection>,
+) -> ApiResult<Json<InterveneRunResponse>> {
+    validate_safe_id(&run_id, "run_id")?;
+    let Json(req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+    if state.demo_mode {
+        return Err(ApiError::BadRequest(
+            "Operator intervention is disabled in --demo mode.".into(),
+        ));
+    }
+
+    let run_lock = state.run_lock(&run_id)?;
+    let _run_guard = run_lock.lock().await;
+
+    let note = req.note.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let resp = state
+        .engine
+        .intervene_run(&state.store, &run_id, req.action, note)
+        .await?;
+
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "run_intervened".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    Ok(Json(resp))
 }
 
 async fn post_start_queued_requirement(

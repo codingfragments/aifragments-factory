@@ -610,6 +610,7 @@ changes:
             status: StageAttemptStatus::WaitingForExternal,
             verdict: None,
             outcome_transition: None,
+            intervention_reason: None,
             started_at_ms: 120,
             ended_at_ms: None,
         })
@@ -746,6 +747,7 @@ changes:
                 status: StageAttemptStatus::WaitingForExternal,
                 verdict: None,
                 outcome_transition: None,
+                intervention_reason: None,
                 started_at_ms: 138,
                 ended_at_ms: None,
             },
@@ -872,6 +874,7 @@ changes:
             status: StageAttemptStatus::WaitingForExternal,
             verdict: None,
             outcome_transition: None,
+            intervention_reason: None,
             started_at_ms: 150,
             ended_at_ms: None,
         })
@@ -1002,6 +1005,7 @@ changes:
             status: StageAttemptStatus::WaitingForExternal,
             verdict: None,
             outcome_transition: None,
+            intervention_reason: None,
             started_at_ms: 156,
             ended_at_ms: None,
         })
@@ -1095,6 +1099,7 @@ changes:
             status: StageAttemptStatus::Running,
             verdict: None,
             outcome_transition: None,
+            intervention_reason: None,
             started_at_ms: discuss_ts,
             ended_at_ms: None,
         })

@@ -703,6 +703,7 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
             node_group_id: None,
             status: RunStatus::Queued,
             current_stage: "fix".into(),
+            intervention_reason: None,
             workspace: ws,
             workspace_materialized: true,
             pr_set: vec![],
@@ -728,6 +729,7 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
             status: StageAttemptStatus::Queued,
             verdict: None,
             outcome_transition: None,
+            intervention_reason: None,
             started_at_ms: 1,
             ended_at_ms: None,
         };
@@ -836,6 +838,7 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
                     status: StageAttemptStatus::Queued,
                     verdict: None,
                     outcome_transition: None,
+                    intervention_reason: None,
                     started_at_ms: 999,
                     ended_at_ms: None,
                 })

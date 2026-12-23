@@ -357,6 +357,7 @@ stages:
             node_group_id: None,
             status: RunStatus::Running,
             current_stage: "execute_changes".into(),
+            intervention_reason: None,
             workspace: ws.clone(),
             workspace_materialized: true,
             pr_set: vec![],
@@ -439,6 +440,7 @@ changes:
                 status: StageAttemptStatus::Running,
                 verdict: None,
                 outcome_transition: None,
+                intervention_reason: None,
                 started_at_ms: 5,
                 ended_at_ms: None,
             })
@@ -464,6 +466,7 @@ changes:
             status: StageAttemptStatus::Queued,
             verdict: None,
             outcome_transition: None,
+            intervention_reason: None,
             started_at_ms: 10,
             ended_at_ms: None,
         })
@@ -548,6 +551,7 @@ changes:
             node_group_id: None,
             status: RunStatus::Running,
             current_stage: "plan".into(),
+            intervention_reason: None,
             workspace: ws.clone(),
             workspace_materialized: true,
             pr_set: vec![],
@@ -574,6 +578,7 @@ changes:
             status: StageAttemptStatus::Queued,
             verdict: None,
             outcome_transition: None,
+            intervention_reason: None,
             started_at_ms: 41,
             ended_at_ms: None,
         })
@@ -709,6 +714,7 @@ changes:
             status: StageAttemptStatus::Queued,
             verdict: None,
             outcome_transition: None,
+            intervention_reason: None,
             started_at_ms: 63,
             ended_at_ms: None,
         })
@@ -1323,6 +1329,7 @@ stages:
             node_group_id: None,
             status: RunStatus::WaitingForExternal,
             current_stage: "execute_changes".into(),
+            intervention_reason: None,
             workspace: ws.clone(),
             workspace_materialized: true,
             pr_set: vec![],
@@ -1384,6 +1391,7 @@ stages:
             status: StageAttemptStatus::Queued,
             verdict: None,
             outcome_transition: None,
+            intervention_reason: None,
             started_at_ms: 10,
             ended_at_ms: None,
         })
@@ -1407,6 +1415,7 @@ stages:
             status: StageAttemptStatus::Queued,
             verdict: None,
             outcome_transition: None,
+            intervention_reason: None,
             started_at_ms: 20,
             ended_at_ms: None,
         })
@@ -1441,6 +1450,7 @@ stages:
             node_group_id: None,
             status: RunStatus::Queued,
             current_stage: "implement".into(),
+            intervention_reason: None,
             workspace: ws.clone(),
             workspace_materialized: true,
             pr_set: vec![],
@@ -1467,6 +1477,7 @@ stages:
             status: StageAttemptStatus::Queued,
             verdict: None,
             outcome_transition: None,
+            intervention_reason: None,
             started_at_ms: 5,
             ended_at_ms: None,
         })
@@ -1628,6 +1639,7 @@ stages:
             status: StageAttemptStatus::Queued,
             verdict: None,
             outcome_transition: None,
+            intervention_reason: None,
             started_at_ms: 43,
             ended_at_ms: None,
         };
@@ -1715,6 +1727,7 @@ stages:
                 node_group_id: None,
                 status: RunStatus::Queued,
                 current_stage: "implement".into(),
+                intervention_reason: None,
                 workspace: ws.clone(),
                 workspace_materialized: true,
                 pr_set: vec![],
@@ -1741,6 +1754,7 @@ stages:
                 status: StageAttemptStatus::Queued,
                 verdict: None,
                 outcome_transition: None,
+                intervention_reason: None,
                 started_at_ms: started,
                 ended_at_ms: None,
             })
@@ -1796,6 +1810,7 @@ stages:
             status: StageAttemptStatus::WaitingForExternal,
             verdict: None,
             outcome_transition: None,
+            intervention_reason: None,
             started_at_ms: 205,
             ended_at_ms: None,
         };
@@ -1843,6 +1858,7 @@ stages:
             status: StageAttemptStatus::Succeeded,
             verdict: Some(StageVerdict::Pass),
             outcome_transition: Some("pass".into()),
+            intervention_reason: None,
             started_at_ms: 210,
             ended_at_ms: Some(211),
         })
@@ -1866,6 +1882,7 @@ stages:
             status: StageAttemptStatus::WaitingForHuman,
             verdict: None,
             outcome_transition: None,
+            intervention_reason: None,
             started_at_ms: 212,
             ended_at_ms: None,
         };
@@ -1932,6 +1949,7 @@ stages:
             status: StageAttemptStatus::WaitingForExternal,
             verdict: None,
             outcome_transition: None,
+            intervention_reason: None,
             started_at_ms: 216,
             ended_at_ms: None,
         };
@@ -2142,6 +2160,7 @@ stages:
                 node_group_id: None,
                 status: RunStatus::Running,
                 current_stage: "implement".into(),
+                intervention_reason: None,
                 workspace: ws.clone(),
                 workspace_materialized: true,
                 pr_set: vec![],
@@ -2168,6 +2187,7 @@ stages:
                 status: StageAttemptStatus::Queued,
                 verdict: None,
                 outcome_transition: None,
+                intervention_reason: None,
                 started_at_ms: 10,
                 ended_at_ms: None,
             })
@@ -2363,6 +2383,7 @@ stages:
                 node_group_id: None,
                 status: RunStatus::WaitingForHuman,
                 current_stage: human_stage.into(),
+                intervention_reason: None,
                 workspace: ws.clone(),
                 workspace_materialized: true,
                 pr_set: vec![],
@@ -2421,6 +2442,7 @@ stages:
                 status: StageAttemptStatus::WaitingForHuman,
                 verdict: None,
                 outcome_transition: None,
+                intervention_reason: None,
                 started_at_ms: 100,
                 ended_at_ms: None,
             })
@@ -2714,6 +2736,7 @@ stages:
             node_group_id: None,
             status: RunStatus::Running,
             current_stage: "execute_changes".into(),
+            intervention_reason: None,
             workspace: ws.clone(),
             workspace_materialized: true,
             pr_set: vec![],
@@ -2772,6 +2795,7 @@ stages:
             status: StageAttemptStatus::Queued,
             verdict: None,
             outcome_transition: None,
+            intervention_reason: None,
             started_at_ms: 10,
             ended_at_ms: None,
         })
@@ -2871,6 +2895,7 @@ stages:
             status: StageAttemptStatus::Running,
             verdict: None,
             outcome_transition: None,
+            intervention_reason: None,
             started_at_ms: 15,
             ended_at_ms: None,
         })
@@ -3051,6 +3076,7 @@ stages:
                 node_group_id: None,
                 status: RunStatus::Queued,
                 current_stage: "implement".into(),
+                intervention_reason: None,
                 workspace: ws.clone(),
                 workspace_materialized: true,
                 pr_set: vec![],
@@ -3077,6 +3103,7 @@ stages:
                 status: StageAttemptStatus::Queued,
                 verdict: None,
                 outcome_transition: None,
+                intervention_reason: None,
                 started_at_ms: started,
                 ended_at_ms: None,
             })
@@ -3325,6 +3352,7 @@ stages:
             node_group_id: None,
             status: RunStatus::Running,
             current_stage: "implement".into(),
+            intervention_reason: None,
             workspace: ws.clone(),
             workspace_materialized: true,
             pr_set: vec![],
@@ -3351,6 +3379,7 @@ stages:
             status: StageAttemptStatus::Queued,
             verdict: None,
             outcome_transition: None,
+            intervention_reason: None,
             started_at_ms: 1,
             ended_at_ms: None,
         })
@@ -3607,6 +3636,7 @@ stages:
             status: StageAttemptStatus::Queued,
             verdict: None,
             outcome_transition: None,
+            intervention_reason: None,
             started_at_ms: 72,
             ended_at_ms: None,
         })
@@ -3943,6 +3973,7 @@ stages:
             node_group_id: None,
             status: RunStatus::Running,
             current_stage: "plan".into(),
+            intervention_reason: None,
             workspace: ws.clone(),
             workspace_materialized: true,
             pr_set: vec![],
@@ -3994,6 +4025,7 @@ changes:
             status: StageAttemptStatus::Succeeded,
             verdict: Some(StageVerdict::Pass),
             outcome_transition: Some("pass".into()),
+            intervention_reason: None,
             started_at_ms: 100,
             ended_at_ms: Some(105),
         })
@@ -4108,6 +4140,7 @@ changes:
             node_group_id: None,
             status: RunStatus::Running,
             current_stage: "execute_changes".into(),
+            intervention_reason: None,
             workspace: ws.clone(),
             workspace_materialized: true,
             pr_set: vec![],
@@ -4166,6 +4199,7 @@ changes:
             status: StageAttemptStatus::Succeeded,
             verdict: Some(StageVerdict::Pass),
             outcome_transition: Some("plan_invalidated".into()),
+            intervention_reason: None,
             started_at_ms: 200,
             ended_at_ms: Some(205),
         })
@@ -4346,6 +4380,7 @@ stages:
             node_group_id: None,
             status: RunStatus::WaitingForHuman,
             current_stage: "review".into(),
+            intervention_reason: None,
             workspace: ws.clone(),
             workspace_materialized: true,
             pr_set: vec![],
@@ -4405,6 +4440,7 @@ stages:
             status: StageAttemptStatus::WaitingForHuman,
             verdict: None,
             outcome_transition: None,
+            intervention_reason: None,
             started_at_ms: 300,
             ended_at_ms: None,
         })

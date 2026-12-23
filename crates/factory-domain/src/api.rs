@@ -897,3 +897,43 @@ pub struct UpdateRepositorySettingsResponse {
     pub ok: bool,
     pub repository: Repository,
 }
+
+// ---- PR 0: NeedsIntervention Operator Recovery & Offside Factory-Controller Contracts ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum InterveneAction {
+    /// Launch a fresh retry attempt of the stuck stage with optional operator instructions.
+    RetryStage,
+    /// Re-validate and re-ingest the stuck stage's artifacts on disk and advance the workflow.
+    ReingestAndAdvance,
+    /// Spawn an offside `factory-controller` recovery attempt to diagnose/repair the stuck stage.
+    SpawnController,
+    /// Cancel/abort the Run cleanly.
+    Abort,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct InterveneRunRequest {
+    pub action: InterveneAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct InterveneRunResponse {
+    pub ok: bool,
+    pub run_id: String,
+    pub action: InterveneAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub attempt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub gate_id: Option<String>,
+    pub message: String,
+}

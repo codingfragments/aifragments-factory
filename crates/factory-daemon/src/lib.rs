@@ -527,6 +527,7 @@ mod tests {
                 status: StageAttemptStatus::Running,
                 verdict: None,
                 outcome_transition: None,
+                intervention_reason: None,
                 started_at_ms: chrono::Utc::now().timestamp_millis(),
                 ended_at_ms: None,
             })
@@ -666,6 +667,7 @@ mod tests {
             status: StageAttemptStatus::Running,
             verdict: None,
             outcome_transition: None,
+            intervention_reason: None,
             started_at_ms: 1,
             ended_at_ms: None,
         };
@@ -870,6 +872,7 @@ mod tests {
             node_group_id: None,
             status: RunStatus::Running,
             current_stage: "pr_deploy".into(),
+            intervention_reason: None,
             workspace: ws,
             workspace_materialized: true,
             pr_set: vec![],
@@ -902,6 +905,7 @@ mod tests {
             status: StageAttemptStatus::Running,
             verdict: None,
             outcome_transition: None,
+            intervention_reason: None,
             started_at_ms: 2,
             ended_at_ms: None,
         };
@@ -3374,6 +3378,7 @@ mod tests {
                     status: StageAttemptStatus::Running,
                     verdict: None,
                     outcome_transition: None,
+                    intervention_reason: None,
                     started_at_ms: rec_now,
                     ended_at_ms: None,
                 })
@@ -5582,6 +5587,7 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                 status: StageAttemptStatus::Succeeded,
                 verdict: Some(StageVerdict::Pass),
                 outcome_transition: Some("pass".into()),
+                intervention_reason: None,
                 started_at_ms: bf_now,
                 ended_at_ms: Some(bf_now + 1),
             })
@@ -6027,6 +6033,7 @@ changes:
                 status: StageAttemptStatus::Succeeded,
                 verdict: Some(StageVerdict::Pass),
                 outcome_transition: Some("pass".into()),
+                intervention_reason: None,
                 started_at_ms: now + 12,
                 ended_at_ms: Some(now + 13),
             })
@@ -6126,6 +6133,7 @@ changes:
                 status: StageAttemptStatus::Succeeded,
                 verdict: Some(StageVerdict::Pass),
                 outcome_transition: Some("pass".into()),
+                intervention_reason: None,
                 started_at_ms: t2 + 1,
                 ended_at_ms: Some(t2 + 2),
             })
@@ -6329,6 +6337,7 @@ changes:
                     status: StageAttemptStatus::WaitingForHuman,
                     verdict: None,
                     outcome_transition: None,
+                    intervention_reason: None,
                     started_at_ms: now + 35,
                     ended_at_ms: None,
                 },
@@ -6463,6 +6472,7 @@ stages:
                     status: StageAttemptStatus::WaitingForHuman,
                     verdict: None,
                     outcome_transition: None,
+                    intervention_reason: None,
                     started_at_ms: h_now,
                     ended_at_ms: None,
                 },
@@ -6553,6 +6563,7 @@ stages:
                     status: StageAttemptStatus::WaitingForHuman,
                     verdict: None,
                     outcome_transition: None,
+                    intervention_reason: None,
                     started_at_ms: h_now + 11,
                     ended_at_ms: None,
                 },
@@ -7583,6 +7594,7 @@ stages:
                 status: StageAttemptStatus::Succeeded,
                 verdict: Some(StageVerdict::Pass),
                 outcome_transition: Some("pass".into()),
+                intervention_reason: None,
                 started_at_ms: mr_now + 1,
                 ended_at_ms: Some(mr_now + 2),
             })
@@ -8002,6 +8014,7 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                 status: StageAttemptStatus::Succeeded,
                 verdict: Some(StageVerdict::Pass),
                 outcome_transition: Some("pass".into()),
+                intervention_reason: None,
                 started_at_ms: now,
                 ended_at_ms: Some(now + 1),
             })
@@ -8109,6 +8122,7 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                 status: StageAttemptStatus::Succeeded,
                 verdict: Some(StageVerdict::Pass),
                 outcome_transition: Some("pass".into()),
+                intervention_reason: None,
                 started_at_ms: now + 2,
                 ended_at_ms: Some(now + 3),
             })
@@ -8954,6 +8968,7 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                 status: StageAttemptStatus::Queued,
                 verdict: None,
                 outcome_transition: None,
+                intervention_reason: None,
                 started_at_ms: t_ser + 29,
                 ended_at_ms: None,
             })
@@ -9053,6 +9068,7 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                 status: StageAttemptStatus::Succeeded,
                 verdict: Some(StageVerdict::Pass),
                 outcome_transition: Some("pass".into()),
+                intervention_reason: None,
                 started_at_ms: t_ser + 31,
                 ended_at_ms: Some(t_ser + 32),
             })
@@ -9607,6 +9623,7 @@ if (req.method === 'pr.poll') {{
                     status: StageAttemptStatus::WaitingForExternal,
                     verdict: None,
                     outcome_transition: None,
+                    intervention_reason: None,
                     started_at_ms: t0,
                     ended_at_ms: None,
                 },
@@ -9710,6 +9727,7 @@ if (req.method === 'pr.poll') {{
                 status: StageAttemptStatus::WaitingForHuman,
                 verdict: Some(StageVerdict::NeedsHuman),
                 outcome_transition: Some("needs_human".into()),
+                intervention_reason: None,
                 started_at_ms: bad_push_ts,
                 ended_at_ms: Some(bad_push_ts + 1),
             })
@@ -9778,6 +9796,7 @@ if (req.method === 'pr.poll') {{
                     status: StageAttemptStatus::WaitingForExternal,
                     verdict: None,
                     outcome_transition: None,
+                    intervention_reason: None,
                     started_at_ms: w2_ts,
                     ended_at_ms: None,
                 },
@@ -9948,6 +9967,7 @@ if (req.method === 'pr.poll') {{
                     status: StageAttemptStatus::WaitingForExternal,
                     verdict: None,
                     outcome_transition: None,
+                    intervention_reason: None,
                     started_at_ms: ct,
                     ended_at_ms: None,
                 },
@@ -10498,6 +10518,7 @@ if (req.method === 'pr.poll') {{
                 node_group_id: None,
                 status: RunStatus::Running,
                 current_stage: "implement".into(),
+                intervention_reason: None,
                 workspace: race_ws,
                 workspace_materialized: true,
                 pr_set: vec![],
@@ -10523,6 +10544,7 @@ if (req.method === 'pr.poll') {{
                 status: StageAttemptStatus::Running,
                 verdict: None,
                 outcome_transition: None,
+                intervention_reason: None,
                 started_at_ms: 1,
                 ended_at_ms: None,
             };
@@ -12706,6 +12728,7 @@ stages:
                     node_group_id: None,
                     status: RunStatus::WaitingForHuman,
                     current_stage: "final_merge".into(),
+                    intervention_reason: None,
                     workspace: ws.clone(),
                     workspace_materialized: true,
                     pr_set: vec![],
@@ -12812,6 +12835,7 @@ stages:
                     status: StageAttemptStatus::WaitingForHuman,
                     verdict: None,
                     outcome_transition: None,
+                    intervention_reason: None,
                     started_at_ms: 100,
                     ended_at_ms: None,
                 })

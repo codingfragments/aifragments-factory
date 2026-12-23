@@ -177,13 +177,21 @@ pub fn reconcile_stranded_launch_intents(state: &AppState) -> Result<usize, Stri
                 continue;
             }
             if att.status == StageAttemptStatus::Queued && att.mux_handle.is_none() {
+                let reason = "Stranded manual launch attempt recovered on daemon startup without an active Rex pane.";
                 att.status = StageAttemptStatus::NeedsIntervention;
+                att.intervention_reason = Some(reason.into());
                 att.ended_at_ms = Some(now_ms);
                 store
                     .upsert_stage_attempt(&att)
                     .map_err(|e| e.to_string())?;
                 store
-                    .update_run_status(&att.run_id, RunStatus::NeedsIntervention, None, now_ms)
+                    .update_run_status_with_reason(
+                        &att.run_id,
+                        RunStatus::NeedsIntervention,
+                        None,
+                        Some(reason),
+                        now_ms,
+                    )
                     .map_err(|e| e.to_string())?;
                 stranded += 1;
             }
@@ -542,9 +550,11 @@ pub async fn reconcile_queued_v2_harness_attempts(state: &AppState) -> Result<us
                         )
                 ) {
                     let now_ms = chrono::Utc::now().timestamp_millis();
+                    let err_msg = format!("Stage launch failed: {err}");
                     if let Ok(store) = state.store.lock() {
                         let mut failed_att = att.clone();
                         failed_att.status = StageAttemptStatus::NeedsIntervention;
+                        failed_att.intervention_reason = Some(err_msg.clone());
                         failed_att.ended_at_ms = Some(now_ms);
                         let _ = store.upsert_stage_attempt(&failed_att);
                         if let Some(ref cid) = failed_att.change_id
@@ -555,10 +565,11 @@ pub async fn reconcile_queued_v2_harness_attempts(state: &AppState) -> Result<us
                             ch.updated_at_ms = now_ms;
                             let _ = store.upsert_change(&ch);
                         }
-                        let _ = store.update_run_status(
+                        let _ = store.update_run_status_with_reason(
                             &att.run_id,
                             RunStatus::NeedsIntervention,
                             None,
+                            Some(&err_msg),
                             now_ms,
                         );
                     }
@@ -745,6 +756,7 @@ async fn advance_dag_attempt_serialized(
                     .escalate_run_if_attempt_current_unconsumed(
                         run_id,
                         attempt_id,
+                        Some(&reason),
                         chrono::Utc::now().timestamp_millis(),
                     )
                     .unwrap_or(false)
@@ -756,6 +768,22 @@ async fn advance_dag_attempt_serialized(
                     reason: "dag_advance_artifact_error".into(),
                     ts_ms: chrono::Utc::now().timestamp_millis(),
                 });
+                if let Ok(Some(_)) = state
+                    .engine
+                    .spawn_controller_recovery_for_stuck_attempt(
+                        &state.store,
+                        run_id,
+                        attempt_id,
+                        None,
+                        false,
+                    )
+                    .await
+                {
+                    state.broadcast(DaemonSseEvent::StateUpdated {
+                        reason: "controller_recovery_spawned".into(),
+                        ts_ms: chrono::Utc::now().timestamp_millis(),
+                    });
+                }
             }
             return Err(reason);
         }
@@ -790,12 +818,14 @@ async fn advance_dag_attempt_serialized(
         }
         Err(factory_engine::EngineError::Store(StoreError::TransitionConflict(_))) => Ok(false),
         Err(err) => {
-            warn!("DAG auto-advance failed for {run_id}/{attempt_id}: {err}");
+            let err_msg = err.to_string();
+            warn!("DAG auto-advance failed for {run_id}/{attempt_id}: {err_msg}");
             let escalated = if let Ok(store) = state.store.lock() {
                 store
                     .escalate_run_if_attempt_current_unconsumed(
                         run_id,
                         attempt_id,
+                        Some(&err_msg),
                         chrono::Utc::now().timestamp_millis(),
                     )
                     .unwrap_or(false)
@@ -807,8 +837,24 @@ async fn advance_dag_attempt_serialized(
                     reason: "dag_advance_failed".into(),
                     ts_ms: chrono::Utc::now().timestamp_millis(),
                 });
+                if let Ok(Some(_)) = state
+                    .engine
+                    .spawn_controller_recovery_for_stuck_attempt(
+                        &state.store,
+                        run_id,
+                        attempt_id,
+                        None,
+                        false,
+                    )
+                    .await
+                {
+                    state.broadcast(DaemonSseEvent::StateUpdated {
+                        reason: "controller_recovery_spawned".into(),
+                        ts_ms: chrono::Utc::now().timestamp_millis(),
+                    });
+                }
             }
-            Err(err.to_string())
+            Err(err_msg)
         }
     }
 }
@@ -1042,6 +1088,15 @@ pub async fn reconcile_stage_dir(
                         if p.ended_at_ms.is_some() {
                             attempt.ended_at_ms = p.ended_at_ms;
                         }
+                        if let Some(ref reason) = p.intervention_reason {
+                            attempt.intervention_reason = Some(reason.clone());
+                            let _ = store.record_intervention_reason(
+                                &attempt.run_id,
+                                Some(&attempt.id),
+                                reason,
+                                now_ms,
+                            );
+                        }
                     }
                     true
                 }
@@ -1232,16 +1287,23 @@ pub async fn reconcile_stage_dir(
 
 fn mark_unexpected_exit(state: &AppState, attempt: &mut StageAttempt) -> Result<(), String> {
     let now_ms = chrono::Utc::now().timestamp_millis();
+    let reason = format!(
+        "Stage `{}` harness process exited unexpectedly before calling `factory_complete_stage`.",
+        attempt.stage_id
+    );
     {
         let store = state
             .store
             .lock()
             .map_err(|_| "store mutex poisoned".to_string())?;
         attempt.status = StageAttemptStatus::NeedsIntervention;
+        attempt.intervention_reason = Some(reason.clone());
         attempt.ended_at_ms = Some(now_ms);
         store
             .mark_attempt_process_exited_atomic(&attempt.run_id, &attempt.id, now_ms)
             .map_err(|e| e.to_string())?;
+        let _ =
+            store.record_intervention_reason(&attempt.run_id, Some(&attempt.id), &reason, now_ms);
     }
     state.broadcast(DaemonSseEvent::StateUpdated {
         reason: "unexpected_process_exit".into(),
@@ -1257,6 +1319,7 @@ pub struct ProjectedLifecycle {
     pub outcome_transition: Option<String>,
     pub ended_at_ms: Option<i64>,
     pub run_status: RunStatus,
+    pub intervention_reason: Option<String>,
 }
 
 /// Pure, deterministic lifecycle reducer (P1-3, P1-5 & P2-15):
@@ -1294,6 +1357,7 @@ pub fn project_lifecycle_with_intervention(
     let mut verdict = attempt.verdict;
     let mut outcome_transition = attempt.outcome_transition.clone();
     let mut ended_at_ms = attempt.ended_at_ms;
+    let mut intervention_reason = attempt.intervention_reason.clone();
     let mut outstanding_gates = initial_outstanding_gate_ids.clone();
     let mut open_prompts = initial_open_prompts;
     let mut changed = false;
@@ -1307,6 +1371,9 @@ pub fn project_lifecycle_with_intervention(
             && !is_valid_artifact_metadata(rel_path, sha256)
         {
             intervention_latched = true;
+            intervention_reason = Some(format!(
+                "Invalid artifact metadata emitted (`{rel_path}`, sha256=`{sha256}`)."
+            ));
             if status != StageAttemptStatus::PausedForTakeover {
                 status = StageAttemptStatus::NeedsIntervention;
                 changed = true;
@@ -1429,10 +1496,13 @@ pub fn project_lifecycle_with_intervention(
                         };
                         changed = true;
                     }
-                    Err(_) => {
+                    Err(err_msg) => {
                         // Explicit blank transition key escalates fail-closed to NeedsIntervention (P2).
                         ended_at_ms = Some(*ts_ms);
                         status = StageAttemptStatus::NeedsIntervention;
+                        intervention_reason = Some(format!(
+                            "Invalid stage completion transition key: {err_msg}"
+                        ));
                         changed = true;
                     }
                 }
@@ -1443,13 +1513,23 @@ pub fn project_lifecycle_with_intervention(
                 {
                     status = StageAttemptStatus::NeedsIntervention;
                     ended_at_ms = Some(*ts_ms);
+                    intervention_reason = Some(format!(
+                        "Harness session for stage `{}` ended before calling `factory_complete_stage`.",
+                        attempt.stage_id
+                    ));
                     changed = true;
                 }
             }
             HarnessEvent::Error {
-                retryable: false, ..
+                message,
+                retryable: false,
+                ..
             } if status != StageAttemptStatus::PausedForTakeover => {
                 status = StageAttemptStatus::NeedsIntervention;
+                intervention_reason = Some(format!(
+                    "Fatal harness error in stage `{}`: {message}",
+                    attempt.stage_id
+                ));
                 changed = true;
             }
             _ => {}
@@ -1497,6 +1577,7 @@ pub fn project_lifecycle_with_intervention(
         outcome_transition,
         ended_at_ms,
         run_status,
+        intervention_reason,
     })
 }
 
@@ -1630,6 +1711,7 @@ mod tests {
                     node_group_id: None,
                     status: RunStatus::Queued,
                     current_stage: "implement".into(),
+                    intervention_reason: None,
                     workspace: ws.clone(),
                     workspace_materialized: true,
                     pr_set: vec![],
@@ -1657,6 +1739,7 @@ mod tests {
                     status: StageAttemptStatus::Queued,
                     verdict: None,
                     outcome_transition: None,
+                    intervention_reason: None,
                     started_at_ms: 1,
                     ended_at_ms: None,
                 })

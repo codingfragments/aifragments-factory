@@ -532,6 +532,7 @@ stages:
             status: StageAttemptStatus::Succeeded,
             verdict: Some(StageVerdict::Pass),
             outcome_transition: None,
+            intervention_reason: None,
             started_at_ms: 1,
             ended_at_ms: Some(2),
         };

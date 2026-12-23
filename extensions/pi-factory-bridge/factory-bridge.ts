@@ -1466,11 +1466,68 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
     },
   });
 
+/**
+ * Lightweight zero-dependency structural validator for `plan.yaml` artifacts (PR 0).
+ * Catches missing required coordinator fields (`plan_version`, `summary`, `changes[].id/title/target_repos`)
+ * in-turn so the agent self-corrects immediately instead of failing after `factory_complete_stage`.
+ */
+function validatePlanYamlStructure(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return "plan.yaml is empty";
+  }
+  const missing: string[] = [];
+  const planVerMatch = trimmed.match(/^plan_version\s*:\s*(\d+)\s*$/m);
+  if (!planVerMatch) {
+    missing.push("top-level `plan_version: 1` (integer >= 1)");
+  } else if (Number.parseInt(planVerMatch[1], 10) < 1) {
+    missing.push("`plan_version` must be >= 1");
+  }
+  const summaryMatch = trimmed.match(/^summary\s*:\s*(.*)$/m);
+  if (!summaryMatch) {
+    missing.push("top-level `summary: \"...\"`");
+  } else {
+    const val = summaryMatch[1].trim();
+    const isBlockScalar = val.startsWith("|") || val.startsWith(">");
+    if (!isBlockScalar && val.replace(/^["']|["']$/g, "").trim().length === 0) {
+      missing.push("non-empty top-level `summary`");
+    }
+  }
+  if (!/^changes\s*:/m.test(trimmed)) {
+    missing.push("top-level `changes:` list");
+  } else {
+    if (!/^\s*-\s+id\s*:/m.test(trimmed) && !/^\s+id\s*:/m.test(trimmed)) {
+      missing.push("at least one change entry with `id:`");
+    }
+    if (!/^\s*title\s*:/m.test(trimmed)) {
+      missing.push("`changes[].title`");
+    }
+    if (!/^\s*target_repos\s*:/m.test(trimmed)) {
+      missing.push("`changes[].target_repos` (non-empty list of repository slugs)");
+    }
+  }
+  if (missing.length > 0) {
+    return (
+      `Invalid plan.yaml schema — missing required field(s): ${missing.join(", ")}.\n` +
+      `Required structure:\n` +
+      `plan_version: 1\n` +
+      `summary: "Concise plan summary"\n` +
+      `changes:\n` +
+      `  - id: change-1\n` +
+      `    title: "Change title"\n` +
+      `    target_repos: ["<repo-slug>"]\n` +
+      `    depends_on: []\n` +
+      `    acceptance_criteria: ["..."]`
+    );
+  }
+  return null;
+}
+
   pi.registerTool({
     name: "factory_emit_artifact",
     label: "Factory Emit Artifact",
     description:
-      "Write and register a structured stage artifact (e.g. discovery.md, plan.md, arch-check.json, docs-diff.md).",
+      "Write and register a structured stage artifact (e.g. discovery.md, plan.md, plan.yaml, arch-check.json, docs-diff.md).",
     parameters: {
       type: "object",
       properties: {
@@ -1482,6 +1539,16 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
     async execute(_callId, rawParams) {
       const params = rawParams as { name: string; content: string };
       const absTarget = safeRelativeArtifactPath(state.artifactsDir, params.name);
+      if (path.basename(absTarget) === "plan.yaml") {
+        const schemaErr = validatePlanYamlStructure(params.content);
+        if (schemaErr) {
+          return {
+            content: [{ type: "text", text: `Artifact rejected: ${schemaErr}` }],
+            isError: true,
+            details: { validation_error: schemaErr },
+          };
+        }
+      }
       writeFileAtomic(absTarget, params.content);
       const sha256 = createHash("sha256").update(params.content, "utf8").digest("hex");
       // Derive rel_path against canonicalized artifacts root (never mixing /tmp vs /private/tmp).
@@ -1563,6 +1630,31 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
         throw new Error(
           `Stage already completed with verdict=${state.completedVerdict}; duplicate completion rejected.`
         );
+      }
+      // PR 0: Validate `artifacts/plan.yaml` if present on disk before accepting verdict="pass"
+      // so agents that wrote plan.yaml via file/bash tools still self-correct in-turn!
+      if (params.verdict === "pass") {
+        const planYamlPath = path.join(state.artifactsDir, "plan.yaml");
+        if (fs.existsSync(planYamlPath)) {
+          try {
+            const rawPlan = fs.readFileSync(planYamlPath, "utf8");
+            const schemaErr = validatePlanYamlStructure(rawPlan);
+            if (schemaErr) {
+              return {
+                content: [
+                  {
+                    type: "text",
+                    text: `Cannot complete stage with verdict=pass: ${schemaErr}\nFix artifacts/plan.yaml (prefer factory_emit_artifact) and call factory_complete_stage again.`,
+                  },
+                ],
+                isError: true,
+                details: { validation_error: schemaErr },
+              };
+            }
+          } catch {
+            // Let coordinator handle unreadable file fail-closed.
+          }
+        }
       }
       const ts = nowMs();
       state.pendingCompletion = {

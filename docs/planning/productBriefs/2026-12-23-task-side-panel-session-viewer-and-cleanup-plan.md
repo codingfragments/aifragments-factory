@@ -1,9 +1,10 @@
 # Product Plan & Decision Record — Task Side Panel, User-Friendly Displays, Session Viewer & Stage Cleanup
 
 - **Date:** 2026-12-23
-- **Status:** Locked Plan — Ready for Implementation (3 staged PRs)
+- **Status:** Locked Plan — In Progress (4 staged PRs: PR 0 + PRs 1–3)
 - **GitHub Issues Covered:** `#29` (*Board: open tasks in a sidebar drawer with full-view option*), `#28` (*Board: archive or resubmit finished tasks*)
-- **In-App Feedback Incorporated (`~/.aifragments-factory/state.db`):**
+- **In-App Feedback & Live Dogfooding Gaps Incorporated (`~/.aifragments-factory/state.db`):**
+  - **Stuck `NeedsIntervention` on `todoapp` planning stage** — `plan.yaml` schema missing from stage prompt & unvalidated in-turn, `NeedsIntervention` reason thrown away instead of persisted, zero UI recovery actions, and no offside autofix controller.
   - `fb-2b6ad630` — *"need a side panel on the tasks, full view as a drill down"*
   - `fb-5451490a` — *"on the full screen task view, need better session display, want to be able to see the history, filter for thinking, tools, skills, output, input and steering. show in a chat style layout. add optional terminal copy with coloring, be able to optionally send text and steering in that live tail of the terminal output"*
   - `fb-eb83bad6` — *"cleanup old harness sections — got `factory_complete_stage verdict="pass" ... Stage marked completed with verdict=pass. Operation aborted` on one stage after moving to the next, when do we clean up those"*
@@ -23,7 +24,19 @@
 
 ---
 
-## 2. Three-PR Execution Plan
+## 2. Four-PR Execution Plan (PR 0 + PRs 1–3)
+
+### PR 0 — `NeedsIntervention` Explainability, `plan.yaml` Schema Guard, Recovery Actions & Offside `factory-controller` Autofix Task
+- **Prevent `plan.yaml` failures at the source:**
+  - Automatically inject the exact `plan.yaml` (and `pr-result.json`) schema + the Run's actual `target_repos` slugs into stage prompts expecting those artifacts (`crates/factory-engine/src/orchestrator.rs`).
+  - Validate `plan.yaml` right inside `extensions/pi-factory-bridge/factory-bridge.ts` (`factory_emit_artifact` & `factory_complete_stage`) so agents self-correct malformed plans in-turn before completing the stage.
+- **Persist & surface `NeedsIntervention` everywhere (`0014_intervention_reason_and_controller.sql`):**
+  - Persist `intervention_reason: Option<String>` on `Run` and `StageAttempt` across every quarantine/escalation path (zero silent failures).
+  - Add loopback-only `POST /api/runs/{run_id}/intervene` (`RetryStage`, `ReingestAndAdvance`, `SpawnController`, `Abort`) + prominent **"Needs Your Intervention"** recovery banner on `/runs/{id}` showing the exact reason and 1-click actions.
+- **Offside `factory-controller` Autofix Persona & Task (not hardcoded in workflow YAMLs):**
+  - Add built-in `factory-controller` persona (`BUILTIN_PERSONA_IDS`).
+  - Dynamically spawn a bounded offside `$controller_recover` attempt (max 1 automatic attempt per stuck stage, strictly skipping when `PausedForTakeover` or harness-unconfigured) with full failure context and stuck stage artifacts.
+  - Controller can repair malformed artifacts & signal `reingest`, nudge a fresh retry (`retry_stage`), or escalate with a plain-English diagnosis + structured human choices (`needs_human`).
 
 ### PR 1 — Completed-Stage Rex Cleanup (`fb-eb83bad6`), Actionable Task Side Drawer (`#29` / `fb-2b6ad630`) & Human-First Board Cards
 - **Engine & Bridge (`crates/factory-engine/src/orchestrator.rs`, `crates/factory-daemon/src/watcher.rs`, `extensions/pi-factory-bridge/factory-bridge.ts`):**

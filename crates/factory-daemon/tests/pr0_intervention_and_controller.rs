@@ -1,0 +1,532 @@
+use std::process::Command;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use factory_daemon::{AppState, build_app, config_dir, watcher};
+use factory_domain::*;
+use factory_harness::PiHarnessAdapter;
+use factory_mux::{BlockStatus, MultiplexerAdapter, MuxHealth, MuxResult};
+use factory_store::FactoryStore;
+use factory_store::auth::{AuthStore, TokenScope};
+use factory_transport::LocalTransport;
+use tower::ServiceExt;
+
+struct StubMux;
+
+#[async_trait]
+impl MultiplexerAdapter for StubMux {
+    fn kind(&self) -> MuxKind {
+        MuxKind::Rex
+    }
+    async fn check_available(&self) -> MuxResult<MuxHealth> {
+        Ok(MuxHealth {
+            kind: MuxKind::Rex,
+            available: true,
+            version: Some("stub".into()),
+            message: None,
+        })
+    }
+    async fn ensure_session(&self, label: &str, _cwd: &str) -> MuxResult<String> {
+        Ok(format!("sess-{label}"))
+    }
+    async fn spawn_block(&self, session_id: &str, spec: SpawnSpec) -> MuxResult<MuxHandle> {
+        Ok(MuxHandle {
+            node_id: NodeId::local(),
+            mux_kind: MuxKind::Rex,
+            session_id: session_id.to_string(),
+            session_label: spec.session_label,
+            window_id: "win-1".into(),
+            block_id: format!("blk-{}", uuid::Uuid::new_v4().simple()),
+        })
+    }
+    async fn block_status(&self, _handle: &MuxHandle) -> MuxResult<BlockStatus> {
+        Ok(BlockStatus::Running)
+    }
+    async fn capture(
+        &self,
+        _handle: &MuxHandle,
+        _format: CaptureFormat,
+        _trim: bool,
+    ) -> MuxResult<String> {
+        Ok("stub terminal output".into())
+    }
+    async fn send_input(&self, _handle: &MuxHandle, _text: &str, _submit: bool) -> MuxResult<()> {
+        Ok(())
+    }
+    async fn send_key(&self, _handle: &MuxHandle, _key: &str) -> MuxResult<()> {
+        Ok(())
+    }
+    async fn kill_block(&self, _handle: &MuxHandle) -> MuxResult<()> {
+        Ok(())
+    }
+    async fn kill_session(&self, _session_id: &str) -> MuxResult<()> {
+        Ok(())
+    }
+    async fn focus_client(
+        &self,
+        client_id: Option<&str>,
+        _handle: &MuxHandle,
+    ) -> MuxResult<FocusOutcome> {
+        Ok(FocusOutcome::Focused {
+            client_id: client_id.unwrap_or("c1").into(),
+        })
+    }
+}
+
+fn init_git_repo(dir: &std::path::Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    let run = |args: &[&str]| {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    };
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.email", "test@example.test"]);
+    run(&["config", "user.name", "Test"]);
+    std::fs::write(dir.join("README.md"), "# TodoApp\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-m", "initial"]);
+}
+
+async fn json_body<T: serde::de::DeserializeOwned>(resp: axum::response::Response) -> T {
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+        panic!(
+            "JSON decode error: {e}; body={}",
+            String::from_utf8_lossy(&bytes)
+        )
+    })
+}
+
+const PLAN_ONLY_V2_YAML: &str = r#"id: plan-autofix-test-v2
+version: 2
+workflow_family: feature-sdlc
+description: Minimal v2 workflow starting at plan -> plan_signoff for PR 0 controller autofix tests
+delivery:
+  branch_strategy: rebase_on_main
+  on_plan_invalidated: escalate_human
+  max_plan_revisions: 3
+  stacked:
+    start_next_after: push_pr
+    restack_timing: on_parent_merge
+stages:
+  - id: plan
+    kind: harness
+    board_column: plan
+    label: Multi-Change Planning
+    persona: staff-architect
+    max_retries: 4
+    outputs:
+      - plan.md
+      - plan.yaml
+    transitions:
+      pass: plan_signoff
+  - id: plan_signoff
+    kind: human
+    board_column: plan
+    label: Approve Plan
+    max_cycles: 4
+    review_artifacts:
+      - plan.md
+      - plan.yaml
+    transitions:
+      approve: $completed
+      revise: plan
+"#;
+
+#[tokio::test]
+async fn pr0_plan_schema_prompt_auto_controller_reingest_and_operator_intervene() {
+    let tmp = std::env::temp_dir().join(format!(
+        "factoryd-pr0-ctrl-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let cfg_dir = tmp.join("cfg");
+    let repo_dir = tmp.join("todoapp");
+    init_git_repo(&repo_dir);
+
+    config_dir::init_config_dir(&cfg_dir, &config_dir::ConfigInitOptions { empty: false }).unwrap();
+
+    let db_path = cfg_dir.join("state.db");
+    let work_root = cfg_dir.join("work");
+    let store = FactoryStore::open(&db_path).unwrap();
+    let state = AppState::new_with_pr_plugin(
+        store,
+        Arc::new(LocalTransport::new(NodeId::local())),
+        Arc::new(StubMux),
+        Arc::new(PiHarnessAdapter::new()),
+        work_root.clone(),
+        false,
+        None,
+    );
+    state.configure_local_config_dir(cfg_dir.clone()).unwrap();
+    state.ensure_live_defaults().unwrap();
+
+    let auth_store = AuthStore::open(tmp.join("auth.db")).unwrap();
+    let tok = auth_store
+        .create_token("ci", &[TokenScope::Read, TokenScope::IntakeWrite], 1)
+        .unwrap();
+    *state.auth_store.lock().unwrap() = Some(auth_store);
+
+    let app = build_app(state.clone());
+
+    // 1. Register project `todoapp`.
+    let r_proj = app
+        .clone()
+        .oneshot(
+            Request::post("/api/projects")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&CreateProjectRequest {
+                        slug: "todoapp".into(),
+                        name: "Todo App".into(),
+                        memory_root: None,
+                        trust_project_pi: false,
+                        strict_arch_blocking: false,
+                        default_harness_id: None,
+                        repositories: vec![CreateRepositoryInput {
+                            slug: "todoapp".into(),
+                            local_path: repo_dir.to_string_lossy().into_owned(),
+                            git_url: None,
+                            rel_path: None,
+                            default_branch: "main".into(),
+                            arch_role: "web".into(),
+                            in_repo_memory_paths: vec![],
+                        }],
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_proj.status(), StatusCode::OK);
+    let created: CreateProjectResponse = json_body(r_proj).await;
+    let project_id = created.project.id;
+    let repo_id = created.repositories[0].id.clone();
+
+    // 2. Start Run on `PLAN_ONLY_V2_YAML` -> verify stage prompt injects `plan.yaml` schema + `todoapp` slug!
+    let r_start = app
+        .clone()
+        .oneshot(
+            Request::post("/api/requirements/start")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&StartRequirementRequest {
+                        project_id: project_id.clone(),
+                        title: "Build modern todo app".into(),
+                        description: "SvelteKit + Catppuccin Macchiato + SQLite + SSE".into(),
+                        target_repo_ids: vec![repo_id.clone()],
+                        work_kind: Some(RequirementWorkKind::Story),
+                        workflow_yaml: Some(PLAN_ONLY_V2_YAML.to_string()),
+                        workflow_id: None,
+                        harness_id: None,
+                        node_id: None,
+                        node_group_id: None,
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    if r_start.status() != StatusCode::OK {
+        let status = r_start.status();
+        let body = String::from_utf8_lossy(
+            &axum::body::to_bytes(r_start.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .to_string();
+        panic!("expected 200 OK on start, got {status}: {body}");
+    }
+    let started: StartRequirementResponse = json_body(r_start).await;
+    let run_id = started.run_id.clone();
+    let plan_attempt_id = started.attempt_id.clone();
+
+    let plan_stage_dir = work_root.join("stages").join(&plan_attempt_id);
+    let plan_prompt = std::fs::read_to_string(plan_stage_dir.join("stage-prompt.md")).unwrap();
+    assert!(
+        plan_prompt.contains("plan_version: 1")
+            && plan_prompt.contains("target_repos: [\"todoapp\"]"),
+        "plan stage prompt must inject exact plan.yaml schema and valid repo slugs; got:\n{plan_prompt}"
+    );
+
+    // 3. Simulate malformed `plan.yaml` (missing `plan_version` & `target_repos` — reproducing live todoapp failure!)
+    //    followed by `StageCompleted(verdict="pass")`.
+    let bad_plan_yaml = "requirement_id: todoapp\ntitle: Modern Todo\nchanges:\n  - id: ch-1\n    title: Foundation\n";
+    let bad_plan_path = plan_stage_dir.join("artifacts/plan.yaml");
+    std::fs::create_dir_all(bad_plan_path.parent().unwrap()).unwrap();
+    std::fs::write(&bad_plan_path, bad_plan_yaml).unwrap();
+    let bad_sha = factory_memory::sha256_hex(bad_plan_yaml.as_bytes());
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let ev_lines = format!(
+        "{}\n{}\n",
+        serde_json::to_string(&HarnessEvent::ArtifactEmitted {
+            name: "plan.yaml".into(),
+            rel_path: "artifacts/plan.yaml".into(),
+            sha256: bad_sha,
+            ts_ms: now_ms,
+        })
+        .unwrap(),
+        serde_json::to_string(&HarnessEvent::StageCompleted {
+            verdict: StageVerdict::Pass,
+            transition: Some("pass".into()),
+            summary: "Finished planning".into(),
+            ts_ms: now_ms + 10,
+        })
+        .unwrap()
+    );
+    std::fs::write(plan_stage_dir.join("events.jsonl"), ev_lines).unwrap();
+
+    // Watcher ingests completion -> `parse_and_validate_plan_yaml` fails -> persists `intervention_reason`
+    // AND automatically spawns offside `$controller_recover` (`factory-controller`) attempt!
+    watcher::reconcile_stage_dir(&state, &plan_attempt_id, false)
+        .await
+        .unwrap();
+
+    let (stuck_att, controller_att) = {
+        let store = state.store.lock().unwrap();
+        let atts = store.list_stage_attempts(Some(&run_id)).unwrap();
+        let stuck = atts
+            .iter()
+            .find(|a| a.id == plan_attempt_id)
+            .cloned()
+            .unwrap();
+        let ctrl = atts
+            .iter()
+            .find(|a| a.stage_id == CONTROLLER_RECOVER_STAGE_ID)
+            .cloned()
+            .expect("watcher must automatically spawn offside $controller_recover attempt");
+        (stuck, ctrl)
+    };
+    assert!(
+        stuck_att
+            .intervention_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("invalid plan.yaml"),
+        "stuck plan attempt must persist exact plan.yaml error; got: {:?}",
+        stuck_att.intervention_reason
+    );
+    assert_eq!(
+        controller_att.persona_id.as_deref(),
+        Some(FACTORY_CONTROLLER_PERSONA_ID)
+    );
+    assert_eq!(
+        controller_att.parent_attempt_id.as_deref(),
+        Some(plan_attempt_id.as_str())
+    );
+
+    // Controller prompt must include failure reason, existing broken plan.yaml, and valid target_repos!
+    let ctrl_stage_dir = work_root.join("stages").join(&controller_att.id);
+    let ctrl_prompt = std::fs::read_to_string(ctrl_stage_dir.join("stage-prompt.md")).unwrap();
+    assert!(ctrl_prompt.contains("plan_version"));
+    assert!(ctrl_prompt.contains("requirement_id: todoapp"));
+    assert!(ctrl_prompt.contains("transition=\"reingest\""));
+
+    // 4. Controller repairs `plan.yaml` and calls `StageCompleted(verdict="pass", transition="reingest")`!
+    let fixed_plan_yaml = "plan_version: 1\nsummary: Repaired TodoApp multi-change plan\nchanges:\n  - id: change-1-foundation\n    title: Foundation & DB\n    target_repos: [\"todoapp\"]\n    depends_on: []\n    acceptance_criteria: [\"tests pass\"]\n";
+    let ctrl_fixed_path = ctrl_stage_dir.join("artifacts/plan.yaml");
+    std::fs::create_dir_all(ctrl_fixed_path.parent().unwrap()).unwrap();
+    std::fs::write(&ctrl_fixed_path, fixed_plan_yaml).unwrap();
+    let ctrl_ev = format!(
+        "{}\n",
+        serde_json::to_string(&HarnessEvent::StageCompleted {
+            verdict: StageVerdict::Pass,
+            transition: Some("reingest".into()),
+            summary: "Repaired plan.yaml with required plan_version, summary, and target_repos"
+                .into(),
+            ts_ms: now_ms + 100,
+        })
+        .unwrap()
+    );
+    std::fs::write(ctrl_stage_dir.join("events.jsonl"), ctrl_ev).unwrap();
+
+    watcher::reconcile_stage_dir(&state, &controller_att.id, false)
+        .await
+        .unwrap();
+
+    // Verify: workflow seamlessly ingested Draft Plan and advanced to `plan_signoff` gate with NO NeedsIntervention!
+    {
+        let store = state.store.lock().unwrap();
+        let run = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == run_id)
+            .unwrap();
+        assert_eq!(run.current_stage, "plan_signoff");
+        assert_eq!(run.status, RunStatus::WaitingForHuman);
+        assert_eq!(run.intervention_reason, None);
+        let plans = store.list_plans(Some(&run_id)).unwrap();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].summary, "Repaired TodoApp multi-change plan");
+    }
+
+    // 5. Verify bounded auto-controller escalation (`needs_human` diagnosis, zero infinite loops!),
+    //    403 Forbidden for scoped bearer tokens, and loopback `POST /api/runs/{id}/intervene` (`retry_stage`)!
+    let r_start2 = app
+        .clone()
+        .oneshot(
+            Request::post("/api/requirements/start")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&StartRequirementRequest {
+                        project_id: project_id.clone(),
+                        title: "Second todo run for diagnosis & retry".into(),
+                        description: "Exercise needs_human controller diagnosis + operator retry"
+                            .into(),
+                        target_repo_ids: vec![repo_id.clone()],
+                        work_kind: Some(RequirementWorkKind::Story),
+                        workflow_yaml: Some(PLAN_ONLY_V2_YAML.to_string()),
+                        workflow_id: None,
+                        harness_id: None,
+                        node_id: None,
+                        node_group_id: None,
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_start2.status(), StatusCode::OK);
+    let started2: StartRequirementResponse = json_body(r_start2).await;
+    let run2_id = started2.run_id.clone();
+    let plan2_att_id = started2.attempt_id.clone();
+    let plan2_dir = work_root.join("stages").join(&plan2_att_id);
+    std::fs::create_dir_all(plan2_dir.join("artifacts")).unwrap();
+    std::fs::write(plan2_dir.join("artifacts/plan.yaml"), bad_plan_yaml).unwrap();
+    std::fs::write(
+        plan2_dir.join("events.jsonl"),
+        format!(
+            "{}\n",
+            serde_json::to_string(&HarnessEvent::StageCompleted {
+                verdict: StageVerdict::Pass,
+                transition: Some("pass".into()),
+                summary: "Done".into(),
+                ts_ms: now_ms + 200,
+            })
+            .unwrap()
+        ),
+    )
+    .unwrap();
+    watcher::reconcile_stage_dir(&state, &plan2_att_id, false)
+        .await
+        .unwrap();
+
+    let ctrl2_att_id = {
+        let store = state.store.lock().unwrap();
+        store
+            .list_stage_attempts(Some(&run2_id))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.stage_id == CONTROLLER_RECOVER_STAGE_ID)
+            .expect("auto controller should spawn once for stuck run2")
+            .id
+    };
+    // Controller concludes human input is required (`needs_human`) with a crisp diagnosis!
+    std::fs::write(
+        work_root.join("stages").join(&ctrl2_att_id).join("events.jsonl"),
+        format!(
+            "{}\n",
+            serde_json::to_string(&HarnessEvent::StageCompleted {
+                verdict: StageVerdict::NeedsHuman,
+                transition: None,
+                summary: "plan.yaml omits target_repos and the repo layout is ambiguous; please specify target repos and retry.".into(),
+                ts_ms: now_ms + 300,
+            })
+            .unwrap()
+        ),
+    )
+    .unwrap();
+    watcher::reconcile_stage_dir(&state, &ctrl2_att_id, false)
+        .await
+        .unwrap();
+
+    // Run2 must be in NeedsIntervention with controller's clear plain-English diagnosis & ONLY 1 controller attempt!
+    {
+        let store = state.store.lock().unwrap();
+        let r2 = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == run2_id)
+            .unwrap();
+        assert_eq!(r2.status, RunStatus::NeedsIntervention);
+        assert!(
+            r2.intervention_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("Controller diagnosis"),
+            "expected controller diagnosis on run2, got {:?}",
+            r2.intervention_reason
+        );
+        let ctrl_count = store
+            .list_stage_attempts(Some(&run2_id))
+            .unwrap()
+            .iter()
+            .filter(|a| a.stage_id == CONTROLLER_RECOVER_STAGE_ID)
+            .count();
+        assert_eq!(ctrl_count, 1, "controller must never auto-loop recursively");
+    }
+
+    let r_tok = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/runs/{run2_id}/intervene"))
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", tok.plaintext_token))
+                .body(Body::from(r#"{"action":"retry_stage"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_tok.status(), StatusCode::FORBIDDEN);
+
+    let r_retry = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/runs/{run2_id}/intervene"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "action": "retry_stage",
+                        "note": "Split CSS theme setup into its own focused change"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_retry.status(), StatusCode::OK);
+    let retry_resp: InterveneRunResponse = json_body(r_retry).await;
+    assert!(retry_resp.ok);
+    let retried_att_id = retry_resp
+        .attempt_id
+        .expect("retry must return new attempt_id");
+    let retried_prompt = std::fs::read_to_string(
+        work_root
+            .join("stages")
+            .join(&retried_att_id)
+            .join("stage-prompt.md"),
+    )
+    .unwrap();
+    assert!(
+        retried_prompt.contains("Split CSS theme setup into its own focused change"),
+        "operator guidance must be included in retried stage prompt"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

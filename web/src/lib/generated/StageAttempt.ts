@@ -22,4 +22,9 @@ persona_id: string | null, mux_handle: MuxHandle | null, last_event_offset: numb
 /**
  * Durable resolved v2 transition key persisted atomically on StageCompleted (RFC-004 §4.1).
  */
-outcome_transition: string | null, started_at_ms: number, ended_at_ms: number | null, };
+outcome_transition: string | null, 
+/**
+ * Durable plain-English error/escalation reason persisted when this attempt entered
+ * `NeedsIntervention` (kept as historical audit trail even after recovery — PR 0).
+ */
+intervention_reason?: string, started_at_ms: number, ended_at_ms: number | null, };

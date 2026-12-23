@@ -363,6 +363,10 @@ pub fn builtin_pi_plain_profile() -> HarnessProfile {
             "docs-curator".to_string(),
             vec![sonnet(ThinkingLevel::Medium), astra(ThinkingLevel::Medium)],
         ),
+        (
+            "factory-controller".to_string(),
+            vec![sonnet(ThinkingLevel::High), astra(ThinkingLevel::High)],
+        ),
     ]);
     HarnessProfile {
         id: DEFAULT_HARNESS_ID.to_string(),

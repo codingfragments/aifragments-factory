@@ -892,6 +892,7 @@ pub fn evaluate_poll_batch_in_store_on_node(
                                     status: StageAttemptStatus::Queued,
                                     verdict: None,
                                     outcome_transition: None,
+                                    intervention_reason: None,
                                     started_at_ms: now_ms,
                                     ended_at_ms: None,
                                 });
@@ -1015,6 +1016,7 @@ pub fn evaluate_poll_batch_in_store_on_node(
                                             status: StageAttemptStatus::Queued,
                                             verdict: None,
                                             outcome_transition: None,
+                                            intervention_reason: None,
                                             started_at_ms: now_ms,
                                             ended_at_ms: None,
                                         });
