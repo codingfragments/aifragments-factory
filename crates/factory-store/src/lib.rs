@@ -2403,6 +2403,45 @@ impl FactoryStore {
         Ok(exited.flatten().is_some())
     }
 
+    /// True if this attempt's completion has already been consumed by `FactoryEngine` (PR 1).
+    pub fn is_attempt_consumed(&self, attempt_id: &str) -> StoreResult<bool> {
+        let consumed: Option<Option<i64>> = self
+            .conn
+            .query_row(
+                "SELECT consumed_at_ms FROM stage_attempts WHERE id = ?1",
+                params![attempt_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(consumed.flatten().is_some())
+    }
+
+    /// List terminal, already-consumed stage attempts whose Rex mux block has not yet been
+    /// confirmed exited/cleaned up (PR 1 / feedback `fb-eb83bad6`).
+    pub fn list_consumed_completed_attempts_with_live_mux(&self) -> StoreResult<Vec<StageAttempt>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id
+             FROM stage_attempts
+             WHERE status IN ('succeeded', 'failed', 'aborted')
+               AND consumed_at_ms IS NOT NULL
+               AND mux_handle_json IS NOT NULL
+               AND process_exited_at_ms IS NULL
+             ORDER BY started_at_ms ASC, rowid ASC",
+        )?;
+        let ids: Vec<String> = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let id_set: std::collections::BTreeSet<&str> = ids.iter().map(String::as_str).collect();
+        Ok(self
+            .list_stage_attempts(None)?
+            .into_iter()
+            .filter(|a| id_set.contains(a.id.as_str()))
+            .collect())
+    }
+
     /// Record `process_exited_at_ms` on an attempt after its non-takeover Rex block has been
     /// terminated (freeing its node concurrency slot without altering its historical status — PR 0).
     pub fn mark_attempt_process_exited_only(

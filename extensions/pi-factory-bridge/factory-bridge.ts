@@ -2074,7 +2074,10 @@ function readContainedRegularPlanYaml(
       state.completedVerdict = params.verdict;
       state.pendingCompletion = null;
       persistCursor();
-      updateStatusBanner(ctx);
+      updateStatusBanner(
+        ctx,
+        `STAGE COMPLETE (${params.verdict}${normalizedTransition ? ` -> ${normalizedTransition}` : ""}) — HANDING OFF`
+      );
       ctx.abort();
       return {
         content: [
