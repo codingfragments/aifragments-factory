@@ -763,7 +763,10 @@ function handlePoll(params) {
 		failedChecks.length === 0 && !pendingChecks && allChecksAcceptable;
 	const reviewSatisfiedForOpen = pr.reviewDecision === 'APPROVED';
 	const reviewSatisfiedForMerged =
-		pr.reviewDecision === 'APPROVED' || !pr.reviewDecision;
+		Object.prototype.hasOwnProperty.call(pr, 'reviewDecision') &&
+		(pr.reviewDecision === 'APPROVED' ||
+			pr.reviewDecision === '' ||
+			pr.reviewDecision === null);
 	const checksGreenAndApproved =
 		checksGreen &&
 		(pr.state === 'MERGED' ? reviewSatisfiedForMerged : reviewSatisfiedForOpen);

@@ -552,8 +552,12 @@ pub fn evaluate_poll_batch_in_store_on_node(
                 )
             {
                 let mut esc_ids = vec![change_id.to_string()];
-                // P1 #8 (RFC-004 §5.2): Escalate BOTH child AND affected same-repo parent Change!
-                if let Some(ref pid) = pr_row.parent_change_id {
+                // P1 #8 (RFC-004 §5.2): Escalate affected same-repo parent ONLY when the parent is
+                // NOT already cleanly integrated (`parent_state != Some(Merged)`) — never demote an
+                // already-merged parent Change because of a child-only approval/check failure!
+                if let Some(ref pid) = pr_row.parent_change_id
+                    && parent_state != Some(ChangePrState::Merged)
+                {
                     esc_ids.push(pid.clone());
                 }
                 non_final_merge_violation = Some((
@@ -685,9 +689,14 @@ pub fn evaluate_poll_batch_in_store_on_node(
             .unwrap_or(true)
     };
 
+    let any_live_closed_without_merge = change_prs
+        .iter()
+        .any(|p| p.state == ChangePrState::ClosedWithoutMerge);
+
     let selected_transition: Option<&'static str> = if actionable
         .iter()
         .any(|(_, e)| matches!(e, ExternalEvent::PrClosedWithoutMerge { .. }))
+        || any_live_closed_without_merge
     {
         Some("closed_without_merge")
     } else if all_required_prs_present
@@ -830,6 +839,7 @@ pub fn evaluate_poll_batch_in_store_on_node(
     let mut successor_wait: Option<ExternalWait> = None;
     let mut pending_control_entry: Option<TaskMemoryEntry> = None;
     let mut extra_escalate: Vec<String> = Vec::new();
+    let mut transition_escalation_reason: Option<String> = None;
 
     let mk_control = |payload: serde_json::Value| -> TaskMemoryEntry {
         let content = payload.to_string();
@@ -949,8 +959,12 @@ pub fn evaluate_poll_batch_in_store_on_node(
                         }
                     }
                 }
-                V2TransitionTarget::NeedsIntervention { .. } => {
+                V2TransitionTarget::NeedsIntervention { reason, .. } => {
                     extra_escalate.push(change_id.to_string());
+                    transition_escalation_reason = Some(format!(
+                        "External wait `{}` escalated via `{transition_key}`: {reason}",
+                        attempt.stage_id
+                    ));
                 }
                 V2TransitionTarget::ChangeDone => {
                     if transition_key == "merged_externally" {
@@ -1098,10 +1112,12 @@ pub fn evaluate_poll_batch_in_store_on_node(
     }
 
     let extra_escalate_reason = if !extra_escalate.is_empty() {
-        Some(format!(
-            "External wait `{}` escalated via transition `{transition_key}`",
-            attempt.stage_id
-        ))
+        transition_escalation_reason.or_else(|| {
+            Some(format!(
+                "External wait `{}` escalated via transition `{transition_key}`",
+                attempt.stage_id
+            ))
+        })
     } else {
         None
     };
