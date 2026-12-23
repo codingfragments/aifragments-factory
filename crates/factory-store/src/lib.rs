@@ -4070,6 +4070,150 @@ impl FactoryStore {
         })
     }
 
+    /// Atomically retry a stuck `kind: wait` stage (e.g. `pr_review_wait`) from a completed
+    /// `factory-controller-recover` attempt: consumes controller + stuck wait attempt, inserts a
+    /// fresh `WaitingForExternal` attempt + pending `ExternalWait`, clears `intervention_reason`,
+    /// and updates Change/Run status cleanly!
+    pub fn commit_controller_wait_retry_atomic(
+        &self,
+        run_id: &str,
+        controller_attempt_id: &str,
+        stuck_attempt_id: &str,
+        retry_attempt: &StageAttempt,
+        retry_wait: &ExternalWait,
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        self.with_write_tx(|tx| {
+            Self::assert_no_run_takeover_tx(tx, run_id)?;
+            verify_consumable_parent_attempt(tx, run_id, controller_attempt_id)?;
+            if let Some(cid) = retry_attempt.change_id.as_deref() {
+                Self::assert_change_recoverable_tx(tx, run_id, cid)?;
+                tx.execute(
+                    "UPDATE changes SET status = 'waiting_for_external', current_stage = ?1, updated_at_ms = ?2
+                     WHERE id = ?3 AND run_id = ?4",
+                    params![retry_attempt.stage_id, now_ms, cid, run_id],
+                )?;
+            }
+            tx.execute(
+                "UPDATE stage_attempts
+                 SET status = 'succeeded',
+                     consumed_at_ms = ?1,
+                     ended_at_ms = COALESCE(ended_at_ms, ?1)
+                 WHERE id = ?2 AND run_id = ?3",
+                params![now_ms, controller_attempt_id, run_id],
+            )?;
+            tx.execute(
+                "UPDATE stage_attempts
+                 SET consumed_at_ms = COALESCE(consumed_at_ms, ?1)
+                 WHERE id = ?2 AND run_id = ?3",
+                params![now_ms, stuck_attempt_id, run_id],
+            )?;
+            self.upsert_stage_attempt(retry_attempt)?;
+            self.upsert_external_wait(retry_wait)?;
+            if retry_attempt.change_id.is_some() {
+                self.recompute_run_status_and_reason_for_changes_tx(
+                    tx,
+                    run_id,
+                    Some(&retry_attempt.stage_id),
+                    now_ms,
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE runs
+                     SET status = 'waiting_for_external',
+                         current_stage = ?1,
+                         intervention_reason = NULL,
+                         updated_at_ms = ?2
+                     WHERE id = ?3",
+                    params![retry_attempt.stage_id, now_ms, run_id],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Atomically retry a stuck `kind: wait` stage (e.g. `pr_review_wait`) from an explicit
+    /// operator `RetryStage` action: retires any dead controller + stuck wait attempt, inserts a
+    /// fresh `WaitingForExternal` attempt + pending `ExternalWait`, clears `intervention_reason`,
+    /// and updates Change/Run status cleanly!
+    pub fn create_operator_wait_retry_attempt_atomic(
+        &self,
+        run_id: &str,
+        stuck_attempt_id: &str,
+        retry_attempt: &StageAttempt,
+        retry_wait: &ExternalWait,
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        self.with_write_tx(|tx| {
+            Self::assert_no_run_takeover_tx(tx, run_id)?;
+            let meta: Option<(Option<String>, String)> = tx
+                .query_row(
+                    "SELECT change_id, status FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
+                    params![stuck_attempt_id, run_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((change_id, att_status)) = meta else {
+                return Err(StoreError::NotFound {
+                    entity: "stage_attempt",
+                    id: stuck_attempt_id.to_string(),
+                });
+            };
+            let run_status: String = tx.query_row(
+                "SELECT status FROM runs WHERE id = ?1",
+                params![run_id],
+                |r| r.get(0),
+            )?;
+            if run_status != "needs_intervention" && att_status != "needs_intervention" {
+                return Err(StoreError::TransitionConflict(format!(
+                    "run `{run_id}` / attempt `{stuck_attempt_id}` is not in `needs_intervention`"
+                )));
+            }
+            Self::retire_dead_controller_if_blocking_tx(tx, run_id, change_id.as_deref(), now_ms)?;
+            let latest = Self::latest_workflow_attempt_id_tx(tx, run_id, change_id.as_deref())?;
+            if latest.as_deref() != Some(stuck_attempt_id) {
+                return Err(StoreError::TransitionConflict(format!(
+                    "attempt `{stuck_attempt_id}` is no longer the latest attempt for run `{run_id}`"
+                )));
+            }
+            if let Some(cid) = change_id.as_deref() {
+                Self::assert_change_recoverable_tx(tx, run_id, cid)?;
+                tx.execute(
+                    "UPDATE changes SET status = 'waiting_for_external', current_stage = ?1, updated_at_ms = ?2
+                     WHERE id = ?3 AND run_id = ?4",
+                    params![retry_attempt.stage_id, now_ms, cid, run_id],
+                )?;
+            }
+            tx.execute(
+                "UPDATE stage_attempts
+                 SET consumed_at_ms = COALESCE(consumed_at_ms, ?1)
+                 WHERE id = ?2 AND run_id = ?3",
+                params![now_ms, stuck_attempt_id, run_id],
+            )?;
+            self.upsert_stage_attempt(retry_attempt)?;
+            self.upsert_external_wait(retry_wait)?;
+            if change_id.is_some() {
+                self.recompute_run_status_and_reason_for_changes_tx(
+                    tx,
+                    run_id,
+                    Some(&retry_attempt.stage_id),
+                    now_ms,
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE runs
+                     SET status = 'waiting_for_external',
+                         current_stage = ?1,
+                         intervention_reason = NULL,
+                         updated_at_ms = ?2
+                     WHERE id = ?3",
+                    params![retry_attempt.stage_id, now_ms, run_id],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     /// Atomically finalize a `factory-controller-recover` attempt that escalated `needs_human`
     /// as terminal & consumed (freeing node capacity and preventing unexpected-exit overwrites — PR 0 P1 #9),
     /// recording the controller's plain-English diagnosis on Run and attempt!

@@ -330,11 +330,22 @@ async fn get_health(State(state): State<Arc<AppState>>) -> ApiResult<Json<Health
 }
 
 async fn get_state(State(state): State<Arc<AppState>>) -> ApiResult<Json<FactorySnapshot>> {
-    let store = state
-        .store
-        .lock()
-        .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-    let snapshot = store.load_snapshot(state.demo_mode)?;
+    let mut snapshot = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store.load_snapshot(state.demo_mode)?
+    };
+    if !state.demo_mode
+        && let Some(pr_plugin) = state.engine.pr_plugin_info()
+    {
+        if let Some(existing) = snapshot.plugins.iter_mut().find(|p| p.id == pr_plugin.id) {
+            *existing = pr_plugin;
+        } else {
+            snapshot.plugins.push(pr_plugin);
+        }
+    }
     Ok(Json(snapshot))
 }
 

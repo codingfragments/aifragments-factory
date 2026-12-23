@@ -755,11 +755,18 @@ function handlePoll(params) {
 
 	// P0 #5: Compute verified approval & green checks for BOTH OPEN and MERGED PRs
 	// so valid external merges satisfy RFC-004 §5.2 eligibility!
+	// For OPEN PRs, require explicit `APPROVED` review + green checks.
+	// For ALREADY-MERGED PRs, accept `APPROVED` OR empty/null `reviewDecision` (standard on
+	// solo/personal repos where GitHub has no required-review rule and prohibits self-approval),
+	// while still strictly rejecting `CHANGES_REQUESTED`, `REVIEW_REQUIRED`, and non-green checks!
+	const checksGreen =
+		failedChecks.length === 0 && !pendingChecks && allChecksAcceptable;
+	const reviewSatisfiedForOpen = pr.reviewDecision === 'APPROVED';
+	const reviewSatisfiedForMerged =
+		pr.reviewDecision === 'APPROVED' || !pr.reviewDecision;
 	const checksGreenAndApproved =
-		pr.reviewDecision === 'APPROVED' &&
-		failedChecks.length === 0 &&
-		!pendingChecks &&
-		allChecksAcceptable;
+		checksGreen &&
+		(pr.state === 'MERGED' ? reviewSatisfiedForMerged : reviewSatisfiedForOpen);
 
 	if (pr.state === 'OPEN' && checksGreenAndApproved) {
 		events.push({

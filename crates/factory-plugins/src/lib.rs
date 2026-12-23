@@ -123,6 +123,11 @@ pub struct PrMergeResponse {
 pub trait PrSensorPlugin: Send + Sync {
     fn plugin_id(&self) -> &str;
 
+    /// Optional human-readable command/path summary for Hub → Plugins visibility (never secrets).
+    fn program_display(&self) -> Option<String> {
+        None
+    }
+
     async fn poll_pr(&self, req: &PrPollRequest) -> PluginResult<PrPollResponse>;
 
     async fn retarget_base(&self, req: &PrRetargetBaseRequest) -> PluginResult<()>;
@@ -346,6 +351,18 @@ impl JsonRpcStdioPrPlugin {
 impl PrSensorPlugin for JsonRpcStdioPrPlugin {
     fn plugin_id(&self) -> &str {
         &self.plugin_id
+    }
+
+    fn program_display(&self) -> Option<String> {
+        if self.args.is_empty() {
+            Some(self.program.display().to_string())
+        } else {
+            Some(format!(
+                "{} {}",
+                self.program.display(),
+                self.args.join(" ")
+            ))
+        }
     }
 
     async fn poll_pr(&self, req: &PrPollRequest) -> PluginResult<PrPollResponse> {
@@ -590,6 +607,15 @@ case "$*" in
   *"pr view 103"*)
     printf '{"state":"OPEN","baseRefName":"main","headRefOid":"sha103","mergeCommit":null,"mergedBy":null,"reviewDecision":"APPROVED","reviews":[],"comments":[],"statusCheckRollup":[{"name":"ci","status":"COMPLETED","conclusion":"SUCCESS"}]}\n'
     ;;
+  *"pr view 104"*)
+    printf '{"state":"MERGED","baseRefName":"main","headRefOid":"sha104","mergeCommit":{"oid":"merge104"},"mergedBy":{"login":"leika"},"reviewDecision":"","reviews":[],"comments":[],"statusCheckRollup":[{"name":"Proof","status":"COMPLETED","conclusion":"SKIPPED"}]}\n'
+    ;;
+  *"pr view 105"*)
+    printf '{"state":"MERGED","baseRefName":"main","headRefOid":"sha105","mergeCommit":{"oid":"merge105"},"mergedBy":{"login":"leika"},"reviewDecision":"REVIEW_REQUIRED","reviews":[],"comments":[],"statusCheckRollup":[{"name":"ci","status":"COMPLETED","conclusion":"SUCCESS"}]}\n'
+    ;;
+  *"pr view 106"*)
+    printf '{"state":"OPEN","baseRefName":"main","headRefOid":"sha106","mergeCommit":null,"mergedBy":null,"reviewDecision":"","reviews":[],"comments":[],"statusCheckRollup":[{"name":"ci","status":"COMPLETED","conclusion":"SUCCESS"}]}\n'
+    ;;
   *"api repos/:owner/:repo/pulls/102/comments"*)
     printf '[{"id":9001,"user":{"login":"bob"},"body":"Fix null check","path":"src/app.ts","line":17,"created_at":"2026-01-01T00:00:00Z"}]\n'
     ;;
@@ -643,6 +669,57 @@ esac
                 .any(|e| matches!(e, ExternalEvent::PrMerged { merged_into_branch, .. } if merged_into_branch == "main"))
         );
         assert!(!p101.next_cursor_json.contains("\"prev\""));
+
+        // Solo/personal repo MERGED PR with empty reviewDecision + SKIPPED/green checks -> eligible!
+        let p104 = gh_plugin
+            .poll_pr(&PrPollRequest {
+                change_id: "ch-4".into(),
+                repo_id: "r1".into(),
+                repo_path: tmp.to_string_lossy().into_owned(),
+                pr_number: 104,
+                cursor_json: "{}".into(),
+                config: serde_json::json!({}),
+            })
+            .await
+            .unwrap();
+        assert!(
+            p104.approved_and_green_for_head_and_base,
+            "MERGED PR with empty reviewDecision and green/skipped checks must be eligible"
+        );
+
+        // MERGED PR with REVIEW_REQUIRED (admin bypass) -> STILL rejected!
+        let p105 = gh_plugin
+            .poll_pr(&PrPollRequest {
+                change_id: "ch-5".into(),
+                repo_id: "r1".into(),
+                repo_path: tmp.to_string_lossy().into_owned(),
+                pr_number: 105,
+                cursor_json: "{}".into(),
+                config: serde_json::json!({}),
+            })
+            .await
+            .unwrap();
+        assert!(
+            !p105.approved_and_green_for_head_and_base,
+            "MERGED PR with REVIEW_REQUIRED must NOT be treated as approved"
+        );
+
+        // OPEN PR with empty reviewDecision -> STILL NOT approved!
+        let p106 = gh_plugin
+            .poll_pr(&PrPollRequest {
+                change_id: "ch-6".into(),
+                repo_id: "r1".into(),
+                repo_path: tmp.to_string_lossy().into_owned(),
+                pr_number: 106,
+                cursor_json: "{}".into(),
+                config: serde_json::json!({}),
+            })
+            .await
+            .unwrap();
+        assert!(
+            !p106.approved_and_green_for_head_and_base,
+            "OPEN PR with empty reviewDecision must NOT emit approved_and_green"
+        );
 
         // P1 #11: CANCELLED check is NOT green + inline review comment includes real `path` & `line`!
         let p102 = gh_plugin

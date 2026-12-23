@@ -485,6 +485,7 @@ pub fn evaluate_poll_batch_in_store_on_node(
             None,
             None,
             &[],
+            None,
             now_ms,
         )?;
         return Ok(SensorEvaluationOutcome::DeferredForTakeover {
@@ -595,6 +596,7 @@ pub fn evaluate_poll_batch_in_store_on_node(
             None,
             None,
             &esc_ids,
+            Some(&reason),
             now_ms,
         )?;
         return Ok(SensorEvaluationOutcome::EscalatedIntervention { reason });
@@ -787,6 +789,7 @@ pub fn evaluate_poll_batch_in_store_on_node(
             None,
             None,
             &[],
+            None,
             now_ms,
         )?;
         return Ok(SensorEvaluationOutcome::StillWaiting {
@@ -1094,6 +1097,15 @@ pub fn evaluate_poll_batch_in_store_on_node(
         }
     }
 
+    let extra_escalate_reason = if !extra_escalate.is_empty() {
+        Some(format!(
+            "External wait `{}` escalated via transition `{transition_key}`",
+            attempt.stage_id
+        ))
+    } else {
+        None
+    };
+
     // Single atomic `BEGIN IMMEDIATE` compare-and-consume + durable successor/control commit!
     s.commit_external_wait_evaluation_atomic(
         run_id,
@@ -1110,6 +1122,7 @@ pub fn evaluate_poll_batch_in_store_on_node(
         successor_gate.as_ref(),
         successor_wait.as_ref(),
         &extra_escalate,
+        extra_escalate_reason.as_deref(),
         now_ms,
     )?;
 
