@@ -1569,8 +1569,19 @@ pub fn project_lifecycle_with_intervention(
                 ts_ms,
                 ..
             } => {
-                // Takeover remains authoritative until explicit handback (P1-5).
+                // Takeover remains authoritative until explicit handback (P1-5 / PR 2 P1 #1):
+                // if a `StageCompleted` event arrives while paused (e.g. coordinator-side Web raw
+                // input takeover), durably record its verdict & transition while KEEPING
+                // `PausedForTakeover` so Hand Back resumes & advances cleanly without losing it!
                 if status == StageAttemptStatus::PausedForTakeover {
+                    if let Ok(resolved) =
+                        HarnessEvent::resolve_stage_transition(*v, transition.as_deref())
+                    {
+                        verdict = Some(*v);
+                        outcome_transition = Some(resolved);
+                        ended_at_ms = Some(*ts_ms);
+                        changed = true;
+                    }
                     continue;
                 }
                 match HarnessEvent::resolve_stage_transition(*v, transition.as_deref()) {

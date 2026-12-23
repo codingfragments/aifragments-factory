@@ -1,0 +1,373 @@
+<script lang="ts">
+	import { factoryApi } from '$lib/api';
+	import type {
+		SessionEntryKind,
+		StageAttempt,
+		StageSessionTranscriptResponse
+	} from '$lib/generated';
+	import { parseSafeMarkdownBlocks } from '$lib/markdown-blocks';
+	import { missionStore } from '$lib/store.svelte';
+	import { formatFriendlyStageName } from '$lib/task-display';
+
+	interface Props {
+		attempt: StageAttempt | null;
+	}
+	let { attempt }: Props = $props();
+
+	const ALL_KINDS: Array<{ kind: SessionEntryKind; label: string; activeCls: string }> = [
+		{ kind: 'output', label: 'Output', activeCls: 'border-ctp-green/60 bg-ctp-green/18 text-ctp-status-green' },
+		{ kind: 'thinking', label: 'Thinking', activeCls: 'border-ctp-lavender/60 bg-ctp-lavender/18 text-ctp-lavender' },
+		{ kind: 'tool', label: 'Tools', activeCls: 'border-ctp-blue/60 bg-ctp-blue/18 text-ctp-blue' },
+		{ kind: 'skill', label: 'Skills', activeCls: 'border-ctp-teal/60 bg-ctp-teal/18 text-ctp-teal' },
+		{ kind: 'input', label: 'Input', activeCls: 'border-ctp-sky/60 bg-ctp-sky/18 text-ctp-sky' },
+		{ kind: 'steering', label: 'Steering', activeCls: 'border-ctp-mauve/60 bg-ctp-mauve/18 text-ctp-mauve' }
+	];
+
+	const attemptId = $derived(attempt?.id ?? null);
+	const isLiveAttempt = $derived(
+		Boolean(
+			attempt &&
+				(attempt.status === 'running' ||
+					attempt.status === 'waiting_for_human' ||
+					attempt.status === 'paused_for_takeover')
+		)
+	);
+
+	let activeKinds = $state<Set<SessionEntryKind>>(
+		new Set(['output', 'thinking', 'tool', 'skill', 'input', 'steering'])
+	);
+	let searchQuery = $state('');
+	let autoRefresh = $state(true);
+	let transcript = $state<StageSessionTranscriptResponse | null>(null);
+	let loading = $state(false);
+	let errorMsg = $state<string | null>(null);
+	let reqSeq = 0;
+
+	async function loadTranscript(targetId: string, silent = false) {
+		if (missionStore.staticMode) {
+			transcript = {
+				attempt_id: targetId,
+				stage_id: attempt?.stage_id ?? 'stage',
+				source: 'harness_events',
+				loaded_skills: [],
+				entries: [
+					{
+						id: 'demo-1',
+						kind: 'input',
+						title: 'Prompt / Input',
+						body: 'Static Demo Mode — connect to a live factoryd daemon to view real Pi session transcripts.',
+						is_error: false
+					}
+				],
+				truncated: false
+			};
+			errorMsg = null;
+			return;
+		}
+		if (activeInFlight && activeInFlight.id === targetId) {
+			return activeInFlight.promise;
+		}
+		const mySeq = ++reqSeq;
+		if (!silent) loading = true;
+		errorMsg = null;
+		const promise = (async () => {
+			try {
+				const res = await factoryApi.getStageSessionTranscript(targetId);
+				if (mySeq !== reqSeq || attemptId !== targetId) return;
+				transcript = res;
+			} catch (err) {
+				if (mySeq !== reqSeq || attemptId !== targetId) return;
+				errorMsg = err instanceof Error ? err.message : String(err);
+			} finally {
+				if (mySeq === reqSeq) {
+					loading = false;
+					if (activeInFlight?.id === targetId) activeInFlight = null;
+				}
+			}
+		})();
+		activeInFlight = { id: targetId, promise };
+		return promise;
+	}
+
+	let activeInFlight: { id: string; promise: Promise<void> } | null = null;
+
+	// Depend ONLY on stable `attemptId` so same-ID SSE snapshot refreshes never reset or flicker state!
+	$effect(() => {
+		const _id = attemptId;
+		transcript = null;
+		errorMsg = null;
+		activeInFlight = null;
+	});
+
+	// Truly single-flight initial + sequential polling: initial fetch settles BEFORE the first poll
+	// timer is scheduled, and manual refreshes coalesce onto `activeInFlight` (P1 #7).
+	$effect(() => {
+		const id = attemptId;
+		const shouldPoll = isLiveAttempt && autoRefresh && !missionStore.staticMode;
+		if (!id) return;
+		let cancelled = false;
+		let timer: ReturnType<typeof setTimeout> | null = null;
+		const run = async (initial: boolean) => {
+			if (cancelled) return;
+			await loadTranscript(id, !initial);
+			if (cancelled || !shouldPoll) return;
+			timer = setTimeout(() => void run(false), 3000);
+		};
+		void run(true);
+		return () => {
+			cancelled = true;
+			if (timer) clearTimeout(timer);
+		};
+	});
+
+	function toggleKind(kind: SessionEntryKind) {
+		const next = new Set(activeKinds);
+		if (next.has(kind)) next.delete(kind);
+		else next.add(kind);
+		activeKinds = next;
+	}
+
+	function selectAllKinds() {
+		activeKinds = new Set(['output', 'thinking', 'tool', 'skill', 'input', 'steering']);
+	}
+
+	const matchedTranscript = $derived(
+		transcript && transcript.attempt_id === attemptId ? transcript : null
+	);
+
+	const countsByKind = $derived.by(() => {
+		const counts: Record<SessionEntryKind, number> = {
+			thinking: 0,
+			tool: 0,
+			skill: 0,
+			output: 0,
+			input: 0,
+			steering: 0
+		};
+		for (const e of matchedTranscript?.entries ?? []) {
+			counts[e.kind] = (counts[e.kind] ?? 0) + 1;
+		}
+		return counts;
+	});
+
+	const filteredEntries = $derived.by(() => {
+		const q = searchQuery.trim().toLowerCase();
+		return (matchedTranscript?.entries ?? []).filter((e) => {
+			if (!activeKinds.has(e.kind)) return false;
+			if (!q) return true;
+			return (
+				e.title.toLowerCase().includes(q) ||
+				e.body.toLowerCase().includes(q) ||
+				(e.meta?.toLowerCase().includes(q) ?? false)
+			);
+		});
+	});
+
+	function formatTime(ts?: number): string {
+		if (!ts) return '';
+		try {
+			return new Date(ts).toLocaleTimeString([], {
+				hour: '2-digit',
+				minute: '2-digit',
+				second: '2-digit'
+			});
+		} catch {
+			return '';
+		}
+	}
+
+	function cardStyle(kind: SessionEntryKind, isError: boolean): string {
+		if (isError) return 'border-ctp-red/50 bg-ctp-red/10';
+		switch (kind) {
+			case 'input':
+				return 'border-ctp-sky/40 bg-ctp-sky/10 ml-6';
+			case 'steering':
+				return 'border-ctp-mauve/50 bg-ctp-mauve/12 ml-6';
+			case 'output':
+				return 'border-ctp-green/35 bg-ctp-base mr-4';
+			case 'thinking':
+				return 'border-ctp-surface1 bg-ctp-crust/70 mr-6';
+			case 'tool':
+				return 'border-ctp-blue/30 bg-ctp-base/80 mr-6';
+			case 'skill':
+				return 'border-ctp-teal/40 bg-ctp-teal/10 mr-6';
+		}
+	}
+</script>
+
+<div class="rounded-xl border border-ctp-surface0 bg-ctp-mantle flex flex-col min-h-[420px] max-h-[680px]">
+	<!-- Header & Filters -->
+	<div class="shrink-0 border-b border-ctp-surface0 p-3 space-y-2.5">
+		<div class="flex flex-wrap items-center justify-between gap-2">
+			<div class="flex items-center gap-2">
+				<h3 class="text-xs font-semibold uppercase tracking-wider text-ctp-text">
+					Session History
+				</h3>
+				{#if attempt}
+					<span class="font-mono text-[10px] text-ctp-subtext0">
+						{formatFriendlyStageName(attempt.stage_id, attempt.stage_label)} #{attempt.attempt_no}
+					</span>
+				{/if}
+				{#if matchedTranscript}
+					<span class="rounded bg-ctp-surface0 px-1.5 py-0.5 font-mono text-[9.5px] text-ctp-overlay1">
+						{matchedTranscript.source === 'pi_session_jsonl' ? 'Pi JSONL' : 'Events'}
+					</span>
+				{/if}
+			</div>
+
+			<div class="flex items-center gap-2 text-[11px]">
+				{#if isLiveAttempt}
+					<label class="flex items-center gap-1 text-ctp-subtext0 cursor-pointer">
+						<input type="checkbox" bind:checked={autoRefresh} class="accent-ctp-lavender" />
+						Live
+					</label>
+				{/if}
+				<button
+					type="button"
+					disabled={!attemptId || loading}
+					onclick={() => attemptId && void loadTranscript(attemptId, false)}
+					class="rounded border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2 py-0.5 text-ctp-subtext1 cursor-pointer disabled:opacity-45"
+				>
+					{loading ? 'Loading…' : 'Refresh'}
+				</button>
+			</div>
+		</div>
+
+		<!-- 6 Category Filter Pills -->
+		<div class="flex flex-wrap items-center gap-1.5">
+			{#each ALL_KINDS as item (item.kind)}
+				{@const on = activeKinds.has(item.kind)}
+				<button
+					type="button"
+					aria-pressed={on}
+					onclick={() => toggleKind(item.kind)}
+					class="rounded-full border px-2.5 py-0.5 text-[10.5px] font-medium transition cursor-pointer {on
+						? item.activeCls
+						: 'border-ctp-surface1 bg-ctp-base text-ctp-overlay1 hover:text-ctp-subtext1'}"
+				>
+					{item.label}
+					<span class="ml-1 font-mono text-[9.5px] opacity-80">{countsByKind[item.kind]}</span>
+				</button>
+			{/each}
+			{#if activeKinds.size < ALL_KINDS.length}
+				<button
+					type="button"
+					onclick={selectAllKinds}
+					class="text-[10px] text-ctp-lavender hover:underline cursor-pointer ml-1"
+				>
+					Show all
+				</button>
+			{/if}
+		</div>
+
+		<!-- Search & Loaded Skills Strip -->
+		<div class="flex flex-wrap items-center gap-2">
+			<input
+				type="search"
+				aria-label="Filter session messages"
+				bind:value={searchQuery}
+				placeholder="Filter transcript text, tool names, skills…"
+				class="flex-1 min-w-[180px] rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1 text-xs text-ctp-text placeholder:text-ctp-overlay0"
+			/>
+			{#if (matchedTranscript?.loaded_skills?.length ?? 0) > 0}
+				<div class="flex flex-wrap items-center gap-1 text-[10px]">
+					<span class="text-ctp-overlay1">Skills:</span>
+					{#each matchedTranscript!.loaded_skills as sk (sk)}
+						<span class="rounded border border-ctp-teal/40 bg-ctp-teal/12 px-1.5 py-0.2 font-mono text-ctp-teal">
+							{sk}
+						</span>
+					{/each}
+				</div>
+			{/if}
+		</div>
+	</div>
+
+	<!-- Chat Timeline -->
+	<div class="flex-1 overflow-y-auto p-3 space-y-2.5 text-xs">
+		{#if !attempt}
+			<p class="text-ctp-overlay1 italic">Select a stage attempt to inspect its session history.</p>
+		{:else if errorMsg}
+			<div class="rounded border border-ctp-red/45 bg-ctp-red/12 p-2.5 text-ctp-status-red">
+				Failed loading session transcript: {errorMsg}
+			</div>
+		{:else if filteredEntries.length === 0}
+			<p class="text-ctp-overlay1 italic">
+				{loading
+					? 'Loading session transcript…'
+					: 'No session messages match the current filters.'}
+			</p>
+		{:else}
+			{#if matchedTranscript?.truncated}
+				<div class="rounded border border-ctp-yellow/40 bg-ctp-yellow/10 px-2.5 py-1.5 text-[11px] text-ctp-status-yellow">
+					Showing the most recent session activity window (earlier history truncated).
+				</div>
+			{/if}
+			{#each filteredEntries as entry (entry.id)}
+				<article class="rounded-lg border p-2.5 space-y-1 {cardStyle(entry.kind, entry.is_error)}">
+					<div class="flex items-center justify-between gap-2 text-[10.5px]">
+						<div class="flex items-center gap-1.5 min-w-0">
+							<span class="font-semibold text-ctp-text truncate">{entry.title}</span>
+							{#if entry.meta}
+								<span class="font-mono text-[9.5px] text-ctp-overlay1 truncate">{entry.meta}</span>
+							{/if}
+							{#if entry.is_error}
+								<span class="rounded bg-ctp-red/20 px-1 py-0.2 font-mono text-[9px] uppercase text-ctp-status-red">
+									error
+								</span>
+							{/if}
+						</div>
+						{#if entry.ts_ms}
+							<span class="shrink-0 font-mono text-[9.5px] text-ctp-overlay1">
+								{formatTime(entry.ts_ms)}
+							</span>
+						{/if}
+					</div>
+
+					{#if entry.kind === 'thinking' || entry.kind === 'tool'}
+						<details open={entry.is_error}>
+							<summary class="cursor-pointer text-[11px] text-ctp-subtext0 select-none line-clamp-1">
+								{entry.body.split('\n')[0].slice(0, 140)}
+							</summary>
+							<pre class="mt-1.5 overflow-x-auto whitespace-pre-wrap break-words rounded bg-ctp-crust/80 p-2 font-mono text-[11px] text-ctp-subtext1 max-h-72 overflow-y-auto">{entry.body}</pre>
+						</details>
+					{:else if entry.kind === 'output'}
+						<!-- Safe structured Markdown rendering via Svelte text nodes (zero @html XSS!) -->
+						<div class="space-y-1.5 text-ctp-text leading-relaxed">
+							{#each parseSafeMarkdownBlocks(entry.body) as block}
+								{#if block.kind === 'heading'}
+									<div class="font-semibold text-ctp-lavender {block.level === 1 ? 'text-sm' : 'text-xs'}">
+										{#each block.inlines as seg}
+											{#if seg.kind === 'code'}<code class="rounded bg-ctp-surface0 px-1 font-mono text-[11px]">{seg.text}</code>{:else if seg.kind === 'bold'}<strong>{seg.text}</strong>{:else}{seg.text}{/if}
+										{/each}
+									</div>
+								{:else if block.kind === 'code'}
+									<pre class="overflow-x-auto rounded bg-ctp-crust p-2 font-mono text-[11px] text-ctp-subtext1">{block.code}</pre>
+								{:else if block.kind === 'list'}
+									<ul class="list-disc pl-4 space-y-0.5">
+										{#each block.items as item}
+											<li>
+												{#each item as seg}
+													{#if seg.kind === 'code'}<code class="rounded bg-ctp-surface0 px-1 font-mono text-[11px]">{seg.text}</code>{:else if seg.kind === 'bold'}<strong>{seg.text}</strong>{:else}{seg.text}{/if}
+												{/each}
+											</li>
+										{/each}
+									</ul>
+								{:else}
+									<p class="whitespace-pre-wrap break-words">
+										{#each block.inlines as seg}
+											{#if seg.kind === 'code'}<code class="rounded bg-ctp-surface0 px-1 font-mono text-[11px]">{seg.text}</code>{:else if seg.kind === 'bold'}<strong>{seg.text}</strong>{:else}{seg.text}{/if}
+										{/each}
+									</p>
+								{/if}
+							{/each}
+						</div>
+					{:else}
+						<div class="whitespace-pre-wrap break-words text-ctp-text leading-relaxed">
+							{entry.body}
+						</div>
+					{/if}
+				</article>
+			{/each}
+		{/if}
+	</div>
+</div>

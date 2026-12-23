@@ -1067,6 +1067,9 @@ pub struct HarnessCommandEnvelope {
     #[ts(type = "number")]
     pub seq: u64,
     pub cmd_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number | undefined", optional)]
+    pub ts_ms: Option<i64>,
     #[serde(flatten)]
     pub command: HarnessCommand,
 }

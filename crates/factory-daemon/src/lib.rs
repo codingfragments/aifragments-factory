@@ -3,6 +3,7 @@ pub mod config_dir;
 pub mod error;
 pub mod lifecycle;
 pub mod routes;
+pub mod session_parser;
 pub mod state;
 pub mod watcher;
 pub mod web_assets;

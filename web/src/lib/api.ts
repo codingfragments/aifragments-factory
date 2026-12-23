@@ -59,6 +59,10 @@ import type {
 	ResolveGateRequest,
 	ResolveGateResponse,
 	RunComment,
+	StageSendInputRequest,
+	StageSendInputResponse,
+	StageSessionTranscriptResponse,
+	StageTerminalResponse,
 	StartHarnessTestRequest,
 	StartHarnessTestResponse,
 	StartQueuedRequirementRequest,
@@ -971,6 +975,44 @@ export const factoryApi = {
 	): Promise<InterveneRunResponse> {
 		return fetchJson<InterveneRunResponse>(
 			`${base}/api/runs/${encodeURIComponent(runId)}/intervene`,
+			{
+				method: 'POST',
+				body: JSON.stringify(payload),
+				signal
+			}
+		);
+	},
+
+	async getStageSessionTranscript(
+		attemptId: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<StageSessionTranscriptResponse> {
+		return fetchJson<StageSessionTranscriptResponse>(
+			`${base}/api/stages/${encodeURIComponent(attemptId)}/session`,
+			{ signal }
+		);
+	},
+
+	async getStageTerminal(
+		attemptId: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<StageTerminalResponse> {
+		return fetchJson<StageTerminalResponse>(
+			`${base}/api/stages/${encodeURIComponent(attemptId)}/terminal`,
+			{ signal }
+		);
+	},
+
+	async sendStageInput(
+		attemptId: string,
+		payload: StageSendInputRequest,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<StageSendInputResponse> {
+		return fetchJson<StageSendInputResponse>(
+			`${base}/api/stages/${encodeURIComponent(attemptId)}/input`,
 			{
 				method: 'POST',
 				body: JSON.stringify(payload),

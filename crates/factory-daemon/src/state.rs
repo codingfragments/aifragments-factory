@@ -1539,6 +1539,7 @@ impl AppState {
         let envelope = HarnessCommandEnvelope {
             seq: next_seq,
             cmd_id: Uuid::new_v4().to_string(),
+            ts_ms: Some(chrono::Utc::now().timestamp_millis()),
             command,
         };
 

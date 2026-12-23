@@ -8,7 +8,10 @@
 		buildGrillGateResponse,
 		questionHasExplicitAnswer as sharedQuestionHasExplicitAnswer
 	} from '$lib/gate-answers';
+	import AnsiTerminalTail from '$lib/components/AnsiTerminalTail.svelte';
+	import SessionChatViewer from '$lib/components/SessionChatViewer.svelte';
 	import TaskHistoryDag from '$lib/components/TaskHistoryDag.svelte';
+	import { formatFriendlyStageName } from '$lib/task-display';
 	import {
 		isWorkflowExecutableHarness,
 		nodeProvidesHarness,
@@ -33,6 +36,17 @@
 	let interveneNote = $state('');
 	let intervening = $state<InterveneAction | null>(null);
 	let interveneError = $state<string | null>(null);
+	let selectedSessionAttemptId = $state<string>('');
+	let sessionPaneMode = $state<'split' | 'chat' | 'terminal'>('split');
+
+	const selectedSessionAttempt = $derived.by(() => {
+		if (selectedSessionAttemptId) {
+			const hit = attempts.find((a) => a.id === selectedSessionAttemptId);
+			if (hit) return hit;
+		}
+		const latestHarness = [...attempts].reverse().find((a) => a.stage_kind === 'harness');
+		return latestHarness ?? latestAttempt ?? null;
+	});
 
 	async function triggerIntervention(action: InterveneAction) {
 		if (!run || intervening) return;
@@ -1515,6 +1529,79 @@
 			{/if}
 		</div>
 
+		<!-- PR 2 (`fb-5451490a`): Full-Screen Chat Session Viewer + Colored ANSI Live Terminal Tail -->
+		<section class="space-y-3" aria-label="Session History and Live Terminal">
+			<div class="flex flex-wrap items-center justify-between gap-2">
+				<div class="flex flex-wrap items-center gap-2 text-xs">
+					<h2 class="text-xs font-semibold uppercase tracking-wider text-ctp-subtext0">
+						Session &amp; Terminal
+					</h2>
+					{#if attempts.length > 0}
+						<label class="inline-flex items-center gap-1.5">
+							<span class="sr-only">Select stage attempt to inspect</span>
+							<select
+								value={selectedSessionAttempt?.id ?? ''}
+								onchange={(e) => {
+									selectedSessionAttemptId = (e.currentTarget as HTMLSelectElement).value;
+								}}
+								class="rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1 font-mono text-[11px] text-ctp-text"
+							>
+								{#each [...attempts].reverse() as att (att.id)}
+									<option value={att.id}>
+										{formatFriendlyStageName(att.stage_id, att.stage_label)} #{att.attempt_no} ({att.status})
+									</option>
+								{/each}
+							</select>
+						</label>
+					{/if}
+				</div>
+
+				<div class="inline-flex rounded-md border border-ctp-surface1 bg-ctp-mantle p-0.5 text-[11px]">
+					<button
+						type="button"
+						aria-pressed={sessionPaneMode === 'split'}
+						onclick={() => (sessionPaneMode = 'split')}
+						class="rounded px-2.5 py-0.5 font-medium cursor-pointer {sessionPaneMode === 'split'
+							? 'bg-ctp-lavender/20 text-ctp-lavender'
+							: 'text-ctp-subtext0 hover:text-ctp-text'}"
+					>
+						Split View
+					</button>
+					<button
+						type="button"
+						aria-pressed={sessionPaneMode === 'chat'}
+						onclick={() => (sessionPaneMode = 'chat')}
+						class="rounded px-2.5 py-0.5 font-medium cursor-pointer {sessionPaneMode === 'chat'
+							? 'bg-ctp-lavender/20 text-ctp-lavender'
+							: 'text-ctp-subtext0 hover:text-ctp-text'}"
+					>
+						Chat Only
+					</button>
+					<button
+						type="button"
+						aria-pressed={sessionPaneMode === 'terminal'}
+						onclick={() => (sessionPaneMode = 'terminal')}
+						class="rounded px-2.5 py-0.5 font-medium cursor-pointer {sessionPaneMode === 'terminal'
+							? 'bg-ctp-lavender/20 text-ctp-lavender'
+							: 'text-ctp-subtext0 hover:text-ctp-text'}"
+					>
+						Terminal Only
+					</button>
+				</div>
+			</div>
+
+			{#key selectedSessionAttempt?.id ?? 'none'}
+				<div class="grid gap-4 {sessionPaneMode === 'split' ? 'xl:grid-cols-2' : 'grid-cols-1'}">
+					{#if sessionPaneMode !== 'terminal'}
+						<SessionChatViewer attempt={selectedSessionAttempt} />
+					{/if}
+					{#if sessionPaneMode !== 'chat'}
+						<AnsiTerminalTail attempt={selectedSessionAttempt} />
+					{/if}
+				</div>
+			{/key}
+		</section>
+
 		<div class="grid {historyView === 'list' ? 'lg:grid-cols-3' : 'lg:grid-cols-1'} gap-5">
 			{#if historyView === 'list'}
 				<section class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-4 space-y-3">
@@ -1549,62 +1636,64 @@
 				</section>
 			{/if}
 
-			<section class="{historyView === 'list' ? 'lg:col-span-2' : ''} rounded-xl border border-ctp-surface0 bg-ctp-mantle p-4 space-y-4">
-				<div class="flex items-center justify-between">
-					<h2 class="text-xs font-semibold uppercase tracking-wider text-ctp-subtext0">
-						Live Steering & Event Stream ({events.length})
-					</h2>
-					{#if latestAttempt?.status === 'paused_for_takeover'}
-						<input
-							type="text"
-							bind:value={handbackNote}
-							placeholder="Optional handback note..."
-							class="rounded border border-ctp-surface1 bg-ctp-base px-2 py-1 text-xs text-ctp-text w-56"
-						/>
-					{/if}
-				</div>
-
-				{#if latestAttempt && !isTerminal}
-					<form onsubmit={handleSteer} class="flex gap-2">
-						<select
-							bind:value={steerMode}
-							class="rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-2 text-xs text-ctp-text"
-						>
-							<option value="steer">Steer</option>
-							<option value="follow_up">Follow-up</option>
-						</select>
-						<input
-							type="text"
-							bind:value={steerMessage}
-							placeholder="Send live steering instruction to Pi via inbox.jsonl..."
-							class="flex-1 rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-xs text-ctp-text placeholder:text-ctp-overlay0"
-						/>
-						<button
-							type="submit"
-							class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3.5 py-2 text-xs font-semibold text-ctp-action-primary-text cursor-pointer"
-						>
-							Send
-						</button>
-					</form>
-				{:else if latestAttempt}
-					<div class="rounded border border-ctp-surface0 bg-ctp-base px-3 py-2 text-xs text-ctp-subtext0">
-						Stage attempt `{latestAttempt.id}` is completed/terminal (`{latestAttempt.status}`); steering disabled.
+			<details class="{historyView === 'list' ? 'lg:col-span-2' : ''} rounded-xl border border-ctp-surface0 bg-ctp-mantle p-4">
+				<summary class="cursor-pointer text-xs font-semibold uppercase tracking-wider text-ctp-subtext0 select-none">
+					Technical Debug · Raw Steering &amp; Harness Event Ledger ({events.length})
+				</summary>
+				<div class="mt-4 space-y-4">
+					<div class="flex items-center justify-end">
+						{#if latestAttempt?.status === 'paused_for_takeover'}
+							<input
+								type="text"
+								bind:value={handbackNote}
+								placeholder="Optional handback note..."
+								class="rounded border border-ctp-surface1 bg-ctp-base px-2 py-1 text-xs text-ctp-text w-56"
+							/>
+						{/if}
 					</div>
-				{/if}
 
-				<div class="max-h-96 overflow-y-auto space-y-1.5 font-mono text-[11px]">
-					{#if events.length === 0}
-						<div class="text-ctp-overlay1 py-6 text-center">No events recorded yet for this run.</div>
-					{:else}
-						{#each events as evt, idx (idx)}
-							<div class="rounded border border-ctp-surface0 bg-ctp-base px-3 py-2 text-ctp-subtext1">
-								<span class="text-ctp-lavender font-semibold">{evt.kind}</span>
-								<span class="text-ctp-overlay1 ml-2">{JSON.stringify(evt)}</span>
-							</div>
-						{/each}
+					{#if latestAttempt && !isTerminal}
+						<form onsubmit={handleSteer} class="flex gap-2">
+							<select
+								bind:value={steerMode}
+								class="rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-2 text-xs text-ctp-text"
+							>
+								<option value="steer">Steer</option>
+								<option value="follow_up">Follow-up</option>
+							</select>
+							<input
+								type="text"
+								bind:value={steerMessage}
+								placeholder="Send live steering instruction to Pi via inbox.jsonl..."
+								class="flex-1 rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-xs text-ctp-text placeholder:text-ctp-overlay0"
+							/>
+							<button
+								type="submit"
+								class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3.5 py-2 text-xs font-semibold text-ctp-action-primary-text cursor-pointer"
+							>
+								Send
+							</button>
+						</form>
+					{:else if latestAttempt}
+						<div class="rounded border border-ctp-surface0 bg-ctp-base px-3 py-2 text-xs text-ctp-subtext0">
+							Stage attempt `{latestAttempt.id}` is completed/terminal (`{latestAttempt.status}`); steering disabled.
+						</div>
 					{/if}
+
+					<div class="max-h-96 overflow-y-auto space-y-1.5 font-mono text-[11px]">
+						{#if events.length === 0}
+							<div class="text-ctp-overlay1 py-6 text-center">No events recorded yet for this run.</div>
+						{:else}
+							{#each events as evt, idx (idx)}
+								<div class="rounded border border-ctp-surface0 bg-ctp-base px-3 py-2 text-ctp-subtext1">
+									<span class="text-ctp-lavender font-semibold">{evt.kind}</span>
+									<span class="text-ctp-overlay1 ml-2">{JSON.stringify(evt)}</span>
+								</div>
+							{/each}
+						{/if}
+					</div>
 				</div>
-			</section>
+			</details>
 		</div>
 	</div>
 {/if}

@@ -527,12 +527,14 @@ mod tests {
         let ok_cmd = HarnessCommandEnvelope {
             seq: MAX_SAFE_JS_INT,
             cmd_id: "c1".into(),
+            ts_ms: Some(1_700_000_000_000),
             command: HarnessCommand::Shutdown,
         };
         assert!(ok_cmd.has_valid_seq());
         let bad_cmd = HarnessCommandEnvelope {
             seq: MAX_SAFE_JS_INT + 1,
             cmd_id: "c2".into(),
+            ts_ms: None,
             command: HarnessCommand::Shutdown,
         };
         assert!(!bad_cmd.has_valid_seq());
@@ -645,6 +647,13 @@ mod tests {
         InterveneAction::export_all_to(&out_dir).expect("export InterveneAction");
         InterveneRunRequest::export_all_to(&out_dir).expect("export InterveneRunRequest");
         InterveneRunResponse::export_all_to(&out_dir).expect("export InterveneRunResponse");
+        SessionEntryKind::export_all_to(&out_dir).expect("export SessionEntryKind");
+        SessionTranscriptEntry::export_all_to(&out_dir).expect("export SessionTranscriptEntry");
+        StageSessionTranscriptResponse::export_all_to(&out_dir)
+            .expect("export StageSessionTranscriptResponse");
+        StageTerminalResponse::export_all_to(&out_dir).expect("export StageTerminalResponse");
+        StageSendInputRequest::export_all_to(&out_dir).expect("export StageSendInputRequest");
+        StageSendInputResponse::export_all_to(&out_dir).expect("export StageSendInputResponse");
 
         let mut stems = vec![
             "ArchCheckReport",
@@ -839,6 +848,12 @@ mod tests {
             "InterveneAction",
             "InterveneRunRequest",
             "InterveneRunResponse",
+            "SessionEntryKind",
+            "SessionTranscriptEntry",
+            "StageSessionTranscriptResponse",
+            "StageTerminalResponse",
+            "StageSendInputRequest",
+            "StageSendInputResponse",
             "WorkflowCatalogResponse",
             "PatchRequirementRequest",
             "PersonaActionResponse",

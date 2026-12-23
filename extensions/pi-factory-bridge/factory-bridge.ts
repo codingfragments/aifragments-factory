@@ -677,28 +677,28 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
         break;
       }
       case "resume_takeover": {
-        if (state.takeoverActive) {
-          state.takeoverActive = false;
-          persistCursor();
-          emit({
-            kind: "human_takeover_released",
-            note: cmd.note ?? null,
-            ts_ms: nowMs(),
-          });
-          updateStatusBanner(ctx, "AUTO");
-          if (
-            cmd.note &&
-            cmd.note.trim() &&
-            !state.aborted &&
-            !state.stageCompleted &&
-            !state.budgetExhausted
-          ) {
-            const noteMsg = `Human handed control back with note: ${cmd.note.trim()}`;
-            if (ctx.isIdle()) {
-              pi.sendUserMessage(noteMsg);
-            } else {
-              pi.sendUserMessage(noteMsg, { deliverAs: "followUp" });
-            }
+        // Always emit `human_takeover_released` on explicit `resume_takeover` (even if takeover
+        // was initiated coordinator-side via Web raw key/PTY input before Pi emitted `input`!).
+        state.takeoverActive = false;
+        persistCursor();
+        emit({
+          kind: "human_takeover_released",
+          note: cmd.note ?? null,
+          ts_ms: nowMs(),
+        });
+        updateStatusBanner(ctx, "AUTO");
+        if (
+          cmd.note &&
+          cmd.note.trim() &&
+          !state.aborted &&
+          !state.stageCompleted &&
+          !state.budgetExhausted
+        ) {
+          const noteMsg = `Human handed control back with note: ${cmd.note.trim()}`;
+          if (ctx.isIdle()) {
+            pi.sendUserMessage(noteMsg);
+          } else {
+            pi.sendUserMessage(noteMsg, { deliverAs: "followUp" });
           }
         }
         break;

@@ -392,6 +392,7 @@ mod tests {
         let unsupported = HarnessCommandEnvelope {
             seq: 2,
             cmd_id: "c2".into(),
+            ts_ms: None,
             command: HarnessCommand::SetModel {
                 provider: "openai".into(),
                 model_id: "gpt-6.3-astra".into(),
