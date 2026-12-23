@@ -1235,7 +1235,12 @@ impl FactoryEngine {
             let global_default = s.get_global_default_harness()?;
             let fallback_rules = s.list_harness_fallback_rules()?;
             let node_group = match run.node_group_id.as_deref() {
-                Some(gid) => s.get_node_group(gid)?,
+                Some(gid) => Some(s.get_node_group(gid)?.ok_or_else(|| {
+                    EngineError::InvalidState(format!(
+                        "persisted node group `{gid}` for run `{}` is missing (failing closed)",
+                        run.id
+                    ))
+                })?),
                 None => None,
             };
             match evaluate_stage_harness_compatibility(
@@ -1407,9 +1412,16 @@ impl FactoryEngine {
         } else {
             None
         };
-        let allowed_skill_layers: Option<Vec<MemoryLayer>> = v2_mem_target
-            .as_ref()
-            .map(|(_, _, mem_cfg)| mem_cfg.read.iter().map(|r| r.scope).collect());
+        let allowed_skill_layers: Option<Vec<MemoryLayer>> = v2_mem_target.as_ref().map(
+            |(wf_v2, _, mem_cfg)| {
+                mem_cfg
+                    .read
+                    .iter()
+                    .filter(|r| r.max_bytes.unwrap_or(wf_v2.memory_defaults.task_max_bytes) > 0)
+                    .map(|r| r.scope)
+                    .collect()
+            },
+        );
         let skill_ctx = MemorySliceContextV2 {
             run_id: run.id.clone(),
             change_id: attempt.change_id.clone(),

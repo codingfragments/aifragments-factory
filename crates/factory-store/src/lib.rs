@@ -1289,8 +1289,9 @@ impl FactoryStore {
     }
 
     /// Revalidate inside an active write transaction that `run.harness_id`, `attempt.harness_id`,
-    /// AND every explicit outer/nested `stage.harness` override in `run.workflow_yaml` still exist
-    /// and remain workflow-executable (`HarnessKind::Pi`).
+    /// every explicit outer/nested `stage.harness` override in `run.workflow_yaml`, AND any
+    /// bound `run.node_group_id` (existence, member node inclusion, and harness allowlist) remain
+    /// valid, preventing concurrent DELETE from stripping a Run's policy or leaving dangling bindings.
     pub(crate) fn verify_run_workflow_harnesses_exist(
         &self,
         run: &Run,
@@ -1302,6 +1303,30 @@ impl FactoryStore {
         }
         for stage_h in Self::collect_workflow_yaml_harness_overrides(&run.workflow_yaml) {
             self.verify_workflow_harness_exists(&stage_h)?;
+        }
+        if let Some(ref gid) = run.node_group_id {
+            let group = self.get_node_group(gid)?.ok_or_else(|| {
+                StoreError::TransitionConflict(format!(
+                    "node group `{gid}` was deleted concurrently before run creation"
+                ))
+            })?;
+            if !group.node_ids.iter().any(|n| n == &run.node_id) {
+                return Err(StoreError::TransitionConflict(format!(
+                    "node `{}` is no longer a member of node group `{gid}`",
+                    run.node_id.as_str()
+                )));
+            }
+            if !group.provided_harnesses.is_empty()
+                && !group
+                    .provided_harnesses
+                    .iter()
+                    .any(|h| h == &run.harness_id)
+            {
+                return Err(StoreError::TransitionConflict(format!(
+                    "node group `{gid}` no longer allows harness `{}`",
+                    run.harness_id
+                )));
+            }
         }
         Ok(())
     }

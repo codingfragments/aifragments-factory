@@ -505,6 +505,33 @@ fn memory_skill_layer_priority(layer: MemoryLayer) -> u8 {
     }
 }
 
+/// Identify the path tail beneath a recognized Memory-Injected Skill directory (`skills/...`).
+///
+/// Matches qualified `repos/<project>/<repo>/skills/...` BEFORE legacy `repos/<repo>/skills/...`
+/// so a repository legitimately named `skills` (`repos/<project>/skills/skills/review.md`) resolves
+/// cleanly. Used by BOTH `is_memory_skill_doc` (excluding ALL skill-location files from ordinary
+/// memory slices regardless of slug length/validity!) and `extract_skill_slug_from_rel_path`.
+fn skill_path_tail<'a>(segments: &'a [&'a str]) -> Option<&'a [&'a str]> {
+    if segments.is_empty()
+        || segments
+            .iter()
+            .any(|seg| seg.is_empty() || *seg == "." || *seg == "..")
+    {
+        return None;
+    }
+    match segments {
+        ["skills", rest @ ..] if !rest.is_empty() => Some(rest),
+        ["global", "skills", rest @ ..] if !rest.is_empty() => Some(rest),
+        ["projects", _, "skills", rest @ ..] if !rest.is_empty() => Some(rest),
+        // Match qualified `repos/<proj>/<repo>/skills/...` FIRST to disambiguate a repo named `skills`.
+        ["repos", _, _, "skills", rest @ ..] if !rest.is_empty() => Some(rest),
+        ["repos", _, "skills", rest @ ..] if !rest.is_empty() => Some(rest),
+        ["workflows", _, "skills", rest @ ..] if !rest.is_empty() => Some(rest),
+        ["personas", _, "skills", rest @ ..] if !rest.is_empty() => Some(rest),
+        _ => None,
+    }
+}
+
 /// Resolve a portable Memory-Injected Skill slug from a `MemoryDoc`'s `rel_path`, supporting BOTH
 /// production `MemoryRepository::scan_all` paths (rooted at the memory repository root):
 /// - `global/skills/<slug>.md` or `global/skills/<slug>/SKILL.md`
@@ -517,24 +544,7 @@ pub fn extract_skill_slug_from_rel_path(rel_path: &str) -> Option<String> {
     let norm = rel_path.replace('\\', "/");
     let trimmed = norm.trim_start_matches("./").trim_start_matches('/');
     let segments: Vec<&str> = trimmed.split('/').collect();
-    if segments.is_empty()
-        || segments
-            .iter()
-            .any(|seg| seg.is_empty() || *seg == "." || *seg == "..")
-    {
-        return None;
-    }
-
-    let tail: &[&str] = match segments.as_slice() {
-        ["skills", rest @ ..] => rest,
-        ["global", "skills", rest @ ..] => rest,
-        ["projects", _, "skills", rest @ ..] => rest,
-        ["repos", _, "skills", rest @ ..] => rest,
-        ["repos", _, _, "skills", rest @ ..] => rest,
-        ["workflows", _, "skills", rest @ ..] => rest,
-        ["personas", _, "skills", rest @ ..] => rest,
-        _ => return None,
-    };
+    let tail = skill_path_tail(&segments)?;
 
     let raw_slug = match tail {
         [file] => file.strip_suffix(".md")?,
@@ -560,11 +570,14 @@ pub fn extract_skill_slug_from_rel_path(rel_path: &str) -> Option<String> {
     Some(clean)
 }
 
-/// Returns `true` when `doc` is a Memory-Injected Skill document (kept strictly separate from
-/// ordinary `memory-slice.md` / `persona-memory.md` prose so secret-rejected or overridden skills
-/// can NEVER leak into Execution Bundles or system prompts).
+/// Returns `true` for ANY document residing under a recognized Factory Memory `skills/` location,
+/// independent of slug validity or secret checks — guaranteeing rejected/overlong/malformed skill
+/// files NEVER fall back into ordinary `memory-slice.md` or `persona-memory.md`!
 pub fn is_memory_skill_doc(doc: &MemoryDoc) -> bool {
-    extract_skill_slug_from_rel_path(&doc.rel_path).is_some()
+    let norm = doc.rel_path.replace('\\', "/");
+    let trimmed = norm.trim_start_matches("./").trim_start_matches('/');
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    skill_path_tail(&segments).is_some()
 }
 
 fn content_contains_secret_literal(content: &str) -> bool {
@@ -751,6 +764,24 @@ mod tests {
         );
         assert_eq!(scoped.len(), 1);
         assert_eq!(scoped[0].slug, "owned-skill");
+
+        // Overlong (65-char) slug skill is STILL recognized by `is_memory_skill_doc` (excluded from
+        // ordinary memory slices!) while rejected from skill extraction!
+        let overlong = mk(
+            "d-overlong",
+            MemoryLayer::Global,
+            "global",
+            &format!("global/skills/{}.md", "a".repeat(65)),
+            "api_key=sk-live-overlong-secret",
+        );
+        assert!(is_memory_skill_doc(&overlong));
+        assert!(extract_skill_slug_from_rel_path(&overlong.rel_path).is_none());
+
+        // Qualified repository named `skills` disambiguates cleanly (`repos/alpha/skills/skills/review.md`)!
+        assert_eq!(
+            extract_skill_slug_from_rel_path("repos/alpha/skills/skills/review.md").as_deref(),
+            Some("review")
+        );
     }
 
     #[test]

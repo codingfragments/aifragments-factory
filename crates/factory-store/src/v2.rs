@@ -1570,7 +1570,12 @@ impl FactoryStore {
                 .into_iter()
                 .find(|n| n.id == run.node_id);
             let node_group = match run.node_group_id.as_deref() {
-                Some(gid) => self.get_node_group(gid)?,
+                Some(gid) => Some(self.get_node_group(gid)?.ok_or_else(|| {
+                    StoreError::TransitionConflict(format!(
+                        "persisted node group `{gid}` for run `{}` is missing (failing closed)",
+                        run.id
+                    ))
+                })?),
                 None => None,
             };
             let effective_allowlist =

@@ -263,6 +263,13 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
             "# Leaked Secret\napi_key=sk-live-do-not-inject\n",
         )
         .unwrap();
+        // P0 regression: overlong 65-char slug containing a secret MUST ALSO be excluded from
+        // skill dir, persona-memory.md, AND immutable bundle memory-slice.md!
+        std::fs::write(
+            proj_skills_dir.join(format!("{}.md", "x".repeat(65))),
+            "# Overlong Secret\napi_key=sk-live-overlong-never-leak\n",
+        )
+        .unwrap();
         let mem_repo = factory_memory::MemoryRepository::open(&project_memory_root).unwrap();
         let scanned = mem_repo
             .scan_all_with_owners(&[factory_memory::RepoOwnerHint {
@@ -456,8 +463,9 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
     );
     let persona_mem = std::fs::read_to_string(stage_dir_group.join("persona-memory.md")).unwrap();
     assert!(
-        !persona_mem.contains("sk-live-do-not-inject"),
-        "rejected secret-bearing skill MUST NEVER leak into stage persona-memory.md"
+        !persona_mem.contains("sk-live-do-not-inject")
+            && !persona_mem.contains("sk-live-overlong-never-leak"),
+        "rejected secret-bearing skills (incl. overlong slugs) MUST NEVER leak into stage persona-memory.md"
     );
     let bundle_slice = state
         .work_root
@@ -467,8 +475,9 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
     if bundle_slice.is_file() {
         let slice_text = std::fs::read_to_string(&bundle_slice).unwrap();
         assert!(
-            !slice_text.contains("sk-live-do-not-inject"),
-            "rejected secret-bearing skill MUST NEVER leak into immutable Execution Bundle memory-slice.md"
+            !slice_text.contains("sk-live-do-not-inject")
+                && !slice_text.contains("sk-live-overlong-never-leak"),
+            "rejected secret-bearing skills (incl. overlong slugs) MUST NEVER leak into immutable Execution Bundle memory-slice.md"
         );
     }
     {
@@ -760,11 +769,175 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
             .await
             .unwrap();
         assert_eq!(r_off_group.status(), StatusCode::BAD_REQUEST);
+        let r_off_explicit = app
+            .clone()
+            .oneshot(
+                Request::post("/api/requirements/start")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&StartRequirementRequest {
+                            project_id: project_id.clone(),
+                            title: "Offline Explicit Node Admission".into(),
+                            description: "Must fail cleanly".into(),
+                            target_repo_ids: vec![repo_id.clone()],
+                            work_kind: Some(RequirementWorkKind::Bug),
+                            workflow_yaml: Some(factory_engine::BUGFIX_FAST_V2_YAML.into()),
+                            harness_id: Some("pi-plain".into()),
+                            node_id: Some("local".into()),
+                            node_group_id: None,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_off_explicit.status(), StatusCode::BAD_REQUEST);
         assert_eq!(
             state.store.lock().unwrap().list_runs().unwrap().len(),
             runs_before
         );
     }
+
+    // 4b. P1: Transactional run creation rejects a concurrently deleted NodeGroup!
+    {
+        let store = state.store.lock().unwrap();
+        let ws_g = RequirementWorkspace::new(
+            tmp.join("ghost-ng-ws").to_string_lossy(),
+            vec![RepoWorktree {
+                repo_id: repo_id.clone(),
+                slug: "repo".into(),
+                path: repo_dir.to_string_lossy().into_owned(),
+                branch: "main".into(),
+                base_ref: "main".into(),
+            }],
+        )
+        .unwrap();
+        let req_g = Requirement {
+            id: "req-deleted-ng".into(),
+            project_id: project_id.clone(),
+            slug: "req-deleted-ng".into(),
+            title: "Deleted NG".into(),
+            description: "desc".into(),
+            target_repo_ids: vec![repo_id.clone()],
+            workflow_family: "bugfix-fast".into(),
+            status: RequirementStatus::Active,
+            external_ref: None,
+            work_kind: RequirementWorkKind::Bug,
+            priority: RequirementPriority::Normal,
+            labels: vec![],
+            preferred_workflow_id: None,
+            preferred_harness_id: None,
+            external_metadata_json: None,
+            created_at_ms: 9000,
+        };
+        let run_g = Run {
+            id: "run-deleted-ng".into(),
+            requirement_id: "req-deleted-ng".into(),
+            workflow_id: "bugfix-fast-v2".into(),
+            workflow_yaml: factory_engine::BUGFIX_FAST_V2_YAML.into(),
+            harness_id: DEFAULT_HARNESS_ID.into(),
+            node_id: NodeId::local(),
+            node_group_id: Some("group-vanished-concurrently".into()),
+            status: RunStatus::Queued,
+            current_stage: "reproduce".into(),
+            workspace: ws_g,
+            workspace_materialized: true,
+            pr_set: vec![],
+            created_at_ms: 9000,
+            updated_at_ms: 9000,
+        };
+        let att_g = StageAttempt {
+            id: "att-deleted-ng".into(),
+            run_id: "run-deleted-ng".into(),
+            change_id: None,
+            stage_id: "reproduce".into(),
+            stage_kind: StageKind::Harness,
+            board_column: SemanticBoardColumn::Discover,
+            stage_label: Some("Reproduce".into()),
+            attempt_no: 1,
+            parent_attempt_id: None,
+            transition_reason: None,
+            node_id: Some(NodeId::local()),
+            harness_id: Some(DEFAULT_HARNESS_ID.into()),
+            persona_id: Some("staff-explorer".into()),
+            mux_handle: None,
+            last_event_offset: 0,
+            status: StageAttemptStatus::Queued,
+            verdict: None,
+            outcome_transition: None,
+            started_at_ms: 9000,
+            ended_at_ms: None,
+        };
+        let err_ng = store
+            .persist_requirement_start_v2_atomic(&req_g, &run_g, None, &att_g, None, None, 9000)
+            .unwrap_err();
+        assert!(matches!(
+            err_ng,
+            factory_store::StoreError::TransitionConflict(_)
+        ));
+    }
+
+    // 4c. P1: Zero-byte `stage.memory.read` rule (`max_bytes: 0` on project) excludes project skills!
+    {
+        let store = state.store.lock().unwrap();
+        let mut local_n = store
+            .list_nodes()
+            .unwrap()
+            .into_iter()
+            .find(|n| n.id == NodeId::local())
+            .unwrap();
+        local_n.health.status = NodeStatus::Online;
+        store.upsert_node(&local_n).unwrap();
+    }
+    let mut wf_zero_budget =
+        factory_engine::parse_and_validate_workflow_v2(factory_engine::BUGFIX_FAST_V2_YAML)
+            .unwrap();
+    wf_zero_budget.stages[0].memory = Some(StageMemoryConfig {
+        read: vec![StageMemoryReadRule {
+            scope: MemoryLayer::Project,
+            max_bytes: Some(0),
+            keys: vec![],
+        }],
+        write: vec![],
+        propose_promotions: vec![],
+        in_repo_memory_editable: false,
+    });
+    let r_zero = app
+        .clone()
+        .oneshot(
+            Request::post("/api/requirements/start")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&StartRequirementRequest {
+                        project_id: project_id.clone(),
+                        title: "Zero Budget Excludes Skill".into(),
+                        description: "max_bytes=0 must not inject project skill".into(),
+                        target_repo_ids: vec![repo_id.clone()],
+                        work_kind: Some(RequirementWorkKind::Bug),
+                        workflow_yaml: Some(serde_yaml::to_string(&wf_zero_budget).unwrap()),
+                        harness_id: Some("pi-plain".into()),
+                        node_id: None,
+                        node_group_id: None,
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_zero.status(), StatusCode::OK);
+    let started_zero: StartRequirementResponse = json_body(r_zero).await;
+    assert!(
+        !state
+            .work_root
+            .join("stages")
+            .join(&started_zero.attempt_id)
+            .join("memory-skills")
+            .join("rust-safety")
+            .exists(),
+        "zero-byte project memory read rule must NOT inject project skill"
+    );
 
     // 5. P2 #8: Deleting a custom persona prunes its persona-specific fallback rules while keeping `"*"` wildcard rules!
     {
