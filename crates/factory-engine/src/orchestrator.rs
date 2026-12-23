@@ -8342,7 +8342,7 @@ impl FactoryEngine {
         &self,
         store: &Mutex<FactoryStore>,
         attempt_id: &str,
-        expected_block_id: Option<&str>,
+        expected_handle: Option<&MuxHandle>,
     ) -> EngineResult<Option<(StageAttempt, MuxHandle)>> {
         let maybe_target: Option<(StageAttempt, MuxHandle)> = with_store(store, |s| {
             let Some(att) = s
@@ -8366,8 +8366,8 @@ impl FactoryEngine {
             let Some(handle) = att.mux_handle.clone() else {
                 return Ok(None);
             };
-            if let Some(exp_bid) = expected_block_id
-                && handle.block_id != exp_bid
+            if let Some(exp_h) = expected_handle
+                && &handle != exp_h
             {
                 return Ok(None);
             }
@@ -8451,6 +8451,14 @@ impl FactoryEngine {
             }
             Err(capture_err) => match self.mux.block_status(&handle).await {
                 Ok(factory_mux::BlockStatus::Missing) => {
+                    // Revalidate full handle identity & takeover before marking exited on Missing!
+                    if self
+                        .check_completed_pane_cleanup_eligible(store, &att.id, Some(&handle))
+                        .await?
+                        .is_none()
+                    {
+                        return Ok(false);
+                    }
                     with_store(store, |s| {
                         s.mark_attempt_process_exited_only(&att.id, now_ms)?;
                         Ok(())
@@ -8461,10 +8469,10 @@ impl FactoryEngine {
             },
         }
 
-        // P0 #1: Revalidate SQLite takeover (Run/all attempts/all Changes) + handle identity +
-        // `bridge-cursor.json` IMMEDIATELY BEFORE `kill_block`!
+        // P0 #1: Revalidate SQLite takeover (Run/all attempts/all Changes) + complete MuxHandle
+        // identity (`PartialEq`) + `bridge-cursor.json` IMMEDIATELY BEFORE `kill_block`!
         if self
-            .check_completed_pane_cleanup_eligible(store, &att.id, Some(&handle.block_id))
+            .check_completed_pane_cleanup_eligible(store, &att.id, Some(&handle))
             .await?
             .is_none()
         {

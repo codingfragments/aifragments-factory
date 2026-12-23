@@ -85,6 +85,7 @@ interface BridgeState {
   takeoverActive: boolean;
   stageCompleted: boolean;
   completedVerdict: string | null;
+  completedStatusText: string | null;
   pendingCompletion: PendingCompletion | null;
   settlementNudgeCount: number;
   modelIndex: number;
@@ -410,6 +411,7 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
     takeoverActive: corruptError !== null ? true : (savedCursor?.takeoverActive ?? false),
     stageCompleted: savedCursor?.stageCompleted ?? false,
     completedVerdict: savedCursor?.completedVerdict ?? null,
+    completedStatusText: null,
     pendingCompletion: savedCursor?.pendingCompletion ?? null,
     settlementNudgeCount: 0,
     modelIndex: initialModelIndex,
@@ -478,12 +480,12 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
       .filter(Boolean)
       .join("/");
     let mode = extra ?? "AUTO";
-    let displayMode = state.takeoverActive
+    const displayMode = state.takeoverActive
       ? "PAUSED FOR HUMAN TAKEOVER (run /factory-resume to hand back)"
       : state.budgetExhausted
         ? "PAUSED: BUDGET CAP REACHED"
         : state.stageCompleted
-          ? (extra ?? `COMPLETED (${state.completedVerdict ?? "done"})`)
+          ? (state.completedStatusText ?? `COMPLETED (${state.completedVerdict ?? "done"})`)
           : mode;
     ctx.ui.setStatus("factory-bridge", `Factory [${label}] ${displayMode}`);
   }
@@ -2072,12 +2074,10 @@ function readContainedRegularPlanYaml(
 
       state.stageCompleted = true;
       state.completedVerdict = params.verdict;
+      state.completedStatusText = `STAGE COMPLETE (${params.verdict}${normalizedTransition ? ` -> ${normalizedTransition}` : ""}) — HANDING OFF`;
       state.pendingCompletion = null;
       persistCursor();
-      updateStatusBanner(
-        ctx,
-        `STAGE COMPLETE (${params.verdict}${normalizedTransition ? ` -> ${normalizedTransition}` : ""}) — HANDING OFF`
-      );
+      updateStatusBanner(ctx);
       ctx.abort();
       return {
         content: [

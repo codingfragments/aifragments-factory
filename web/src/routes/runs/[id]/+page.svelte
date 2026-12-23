@@ -2,6 +2,12 @@
 	import { page } from '$app/state';
 	import { factoryApi } from '$lib/api';
 	import { formatRunStatus, statusBadgeClasses } from '$lib/board';
+	import {
+		buildAskGateResponse,
+		buildBriefGateResponse,
+		buildGrillGateResponse,
+		questionHasExplicitAnswer as sharedQuestionHasExplicitAnswer
+	} from '$lib/gate-answers';
 	import TaskHistoryDag from '$lib/components/TaskHistoryDag.svelte';
 	import {
 		isWorkflowExecutableHarness,
@@ -312,27 +318,15 @@
 	}
 
 	function questionHasExplicitAnswer(gateId: string, q: AskQuestion): boolean {
-		const key = `${gateId}:${q.id}`;
-		const chosen = selectedMulti[key] ?? [];
-		const typed = (customText[key] ?? '').trim();
-		return chosen.length > 0 || typed.length > 0;
-	}
-
-	function collectQuestionAnswer(gateId: string, q: AskQuestion): JsonValue {
-		const key = `${gateId}:${q.id}`;
-		return {
-			selected: selectedMulti[key] ?? [],
-			custom: (customText[key] ?? '').trim() || null
-		};
+		return sharedQuestionHasExplicitAnswer({ selected: selectedMulti, custom: customText }, gateId, q);
 	}
 
 	async function submitAskGate(gate: GateRecord, questions: AskQuestion[]) {
 		if (!questions.every((q) => questionHasExplicitAnswer(gate.id, q))) return;
-		const answers: Record<string, JsonValue> = {};
-		for (const q of questions) {
-			answers[q.id] = collectQuestionAnswer(gate.id, q);
-		}
-		await missionStore.resolveGate(gate.id, { answers });
+		await missionStore.resolveGate(
+			gate.id,
+			buildAskGateResponse({ selected: selectedMulti, custom: customText }, gate.id, questions)
+		);
 	}
 
 	async function submitBriefGate(
@@ -340,23 +334,23 @@
 		chunkQuestions: AskQuestion[],
 		summaryQuestions: AskQuestion[]
 	) {
-		const answers: Record<string, JsonValue> = {};
-		for (const q of [...chunkQuestions, ...summaryQuestions]) {
-			if (questionHasExplicitAnswer(gate.id, q)) {
-				answers[q.id] = collectQuestionAnswer(gate.id, q);
-			}
-		}
-		await missionStore.resolveGate(gate.id, {
-			answers,
-			notes: (briefNotes[gate.id] ?? '').trim() || null
-		});
+		await missionStore.resolveGate(
+			gate.id,
+			buildBriefGateResponse(
+				{ selected: selectedMulti, custom: customText },
+				gate.id,
+				[...chunkQuestions, ...summaryQuestions],
+				briefNotes[gate.id] ?? ''
+			)
+		);
 	}
 
 	async function submitGrillGate(gate: GateRecord, q: AskQuestion) {
 		if (!questionHasExplicitAnswer(gate.id, q)) return;
-		await missionStore.resolveGate(gate.id, {
-			answer: collectQuestionAnswer(gate.id, q)
-		});
+		await missionStore.resolveGate(
+			gate.id,
+			buildGrillGateResponse({ selected: selectedMulti, custom: customText }, gate.id, q)
+		);
 	}
 
 	async function handleAddComment() {

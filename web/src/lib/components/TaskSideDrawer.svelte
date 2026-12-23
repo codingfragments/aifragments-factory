@@ -69,13 +69,14 @@
 			: []
 	);
 	const changePrs = $derived(
-		run ? (missionStore.snapshot.change_repo_prs ?? []).filter((p) => p.run_id === run.id) : []
+		run
+			? (missionStore.snapshot.change_repo_prs ?? []).filter(
+					(p) => p.run_id === run.id && (!activePlan || p.plan_id === activePlan.id)
+				)
+			: []
 	);
-	const hasConflict = $derived(
-		changes.some(
-			(c) => c.current_stage === 'conflict_resolve' || c.current_stage === 'merge_verify'
-		) || changePrs.some((p) => p.restack_state === 'conflict')
-	);
+	// Match `web/src/lib/board.ts` active-Plan conflict signal 1:1 (never consulting superseded Plans!).
+	const hasConflict = $derived(changePrs.some((p) => p.restack_state === 'conflict'));
 	const pendingGates = $derived(
 		run
 			? missionStore.snapshot.gates.filter((g) => g.run_id === run.id && g.status === 'pending')
@@ -115,13 +116,17 @@
 				)
 			: []
 	);
+	// Restrict Focus in Rex strictly to potentially live attempts (never offering Focus on an
+	// already-completed/cleaned terminal attempt whose Rex pane has been destroyed!).
 	const focusableAttempt = $derived(
 		pausedAttempts.find((a) => a.mux_handle !== null) ??
 			[...steerableAttempts].reverse()[0] ??
-			[...attempts].reverse().find((a) => a.mux_handle !== null)
+			[...attempts]
+				.reverse()
+				.find((a) => a.mux_handle !== null && a.status === 'needs_intervention')
 	);
 
-	// Scoped interactive state (reset cleanly when switching Runs; async handlers guard on submittedRunId!)
+	// Scoped interactive state (reset cleanly when switching Runs; steer drafts keyed per attemptId!)
 	let askSelected = $state<Record<string, string[]>>({});
 	let askCustom = $state<Record<string, string>>({});
 	let briefComment = $state<Record<string, string>>({});
@@ -133,7 +138,7 @@
 	let intervening = $state<InterveneAction | null>(null);
 	let interveneError = $state<string | null>(null);
 	let selectedSteerAttemptId = $state<string>('');
-	let steerText = $state('');
+	let steerTextByAttempt = $state<Record<string, string>>({});
 	let steering = $state(false);
 	let handbackBusyIds = $state<Set<string>>(new Set());
 
@@ -155,7 +160,7 @@
 			interveneNote = '';
 			intervening = null;
 			interveneError = null;
-			steerText = '';
+			steerTextByAttempt = {};
 			steering = false;
 			selectedSteerAttemptId = '';
 		}
@@ -353,13 +358,13 @@
 		ev.preventDefault();
 		const targetId = selectedSteerAttemptId;
 		const submittedRunId = run?.id ?? null;
-		const submittedText = steerText;
+		const submittedText = steerTextByAttempt[targetId] ?? '';
 		if (!submittedRunId || !targetId || !submittedText.trim() || steering) return;
 		steering = true;
 		try {
 			const ok = await missionStore.steerStage(targetId, 'steer', submittedText.trim());
-			if (run?.id === submittedRunId && ok && steerText === submittedText) {
-				steerText = '';
+			if (run?.id === submittedRunId && ok && steerTextByAttempt[targetId] === submittedText) {
+				steerTextByAttempt[targetId] = '';
 			}
 		} finally {
 			if (run?.id === submittedRunId) {
@@ -645,9 +650,10 @@
 								</label>
 								<div class="flex flex-wrap gap-1.5">
 									{#each gate.request.transitions as tr (tr)}
+										<!-- P1 #6: When concurrency review is required, route ALL non-cancel decisions
+										     through the full Run view regardless of custom transition key naming! -->
 										{@const blockedByConcurrency =
-											gate.request.concurrency_review_required &&
-											(tr === 'approve' || tr === 'start')}
+											gate.request.concurrency_review_required && tr !== 'cancel'}
 										<button
 											type="button"
 											disabled={!missionStore.canMutate || busy || blockedByConcurrency}
@@ -782,11 +788,34 @@
 										<p class="text-[11px] text-ctp-subtext0">{gate.request.goal}</p>
 									</div>
 
+									{#if gate.request.tray}
+										<div class="rounded border border-ctp-lavender/35 bg-ctp-lavender/8 p-2 space-y-1 text-[10.5px]">
+											{#if gate.request.tray.running_summary}
+												<p class="text-ctp-text">{gate.request.tray.running_summary}</p>
+											{/if}
+											{#if gate.request.tray.key_context.length > 0}
+												<div class="text-ctp-subtext0">
+													<strong class="text-ctp-subtext1">Context:</strong>
+													{gate.request.tray.key_context.join(' · ')}
+												</div>
+											{/if}
+											{#if gate.request.tray.open_questions.length > 0}
+												<div class="text-ctp-status-yellow">
+													<strong>Open questions:</strong>
+													{gate.request.tray.open_questions.join(' · ')}
+												</div>
+											{/if}
+										</div>
+									{/if}
+
 									{#each gate.request.chunks as chunk, idx (chunk.title + idx)}
 										<details class="rounded border border-ctp-surface0 bg-ctp-mantle/80 p-2" open={idx === 0}>
 											<summary class="cursor-pointer font-medium text-ctp-text">
 												{idx + 1}. {chunk.title}
 											</summary>
+											{#if chunk.purpose}
+												<p class="mt-1 text-[10.5px] italic text-ctp-subtext0">{chunk.purpose}</p>
+											{/if}
 											<p class="mt-1 text-[11px] text-ctp-subtext1">{chunk.main_point}</p>
 											{#if chunk.key_points.length > 0}
 												<ul class="mt-1 list-disc pl-4 space-y-0.5 text-[10.5px] text-ctp-subtext0">
@@ -794,6 +823,16 @@
 														<li>{kp}</li>
 													{/each}
 												</ul>
+											{/if}
+											{#if chunk.details}
+												<p class="mt-1.5 rounded bg-ctp-base/80 p-2 text-[10.5px] text-ctp-subtext1 whitespace-pre-wrap">
+													{chunk.details}
+												</p>
+											{/if}
+											{#if chunk.remember.length > 0}
+												<div class="mt-1 text-[10px] text-ctp-lavender">
+													<strong>Remember:</strong> {chunk.remember.join(' · ')}
+												</div>
 											{/if}
 											{#if chunk.questions && chunk.questions.length > 0}
 												<div class="mt-2 space-y-2 border-t border-ctp-surface0 pt-2">
@@ -1043,13 +1082,20 @@
 						<input
 							type="text"
 							aria-label="Steering instruction for running agent"
-							bind:value={steerText}
+							value={steerTextByAttempt[selectedSteerAttemptId] ?? ''}
+							oninput={(e) => {
+								steerTextByAttempt[selectedSteerAttemptId] = (
+									e.currentTarget as HTMLInputElement
+								).value;
+							}}
 							placeholder="Send a gentle course-correction without taking over…"
 							class="flex-1 rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 text-ctp-text placeholder:text-ctp-overlay0"
 						/>
 						<button
 							type="submit"
-							disabled={!missionStore.canMutate || !steerText.trim() || steering}
+							disabled={!missionStore.canMutate ||
+								!(steerTextByAttempt[selectedSteerAttemptId] ?? '').trim() ||
+								steering}
 							class="rounded-md bg-ctp-surface0 hover:bg-ctp-surface1 border border-ctp-surface1 px-3 py-1.5 font-medium text-ctp-text cursor-pointer disabled:opacity-45"
 						>
 							{steering ? '…' : 'Steer'}

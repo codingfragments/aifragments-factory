@@ -600,6 +600,58 @@ async fn pr1_cleanup_negative_paths_mid_capture_takeover_retained_exited_and_con
             .unwrap();
     }
 
+    // 1b. P0 #1 (r2): Mid-capture MuxHandle session_id replacement (same block_id, different session_id)
+    //     MUST abort kill_block so cleanup never kills a stale handle!
+    let db_for_handle_cb = db_path.clone();
+    let run_id_for_h = started.run_id.clone();
+    let att_id_for_h = started.attempt_id.clone();
+    let orig_handle = {
+        let store = state.store.lock().unwrap();
+        store
+            .list_stage_attempts(Some(&started.run_id))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == started.attempt_id)
+            .unwrap()
+            .mux_handle
+            .unwrap()
+    };
+    *on_capture.lock().unwrap() = Some(Box::new(move || {
+        let s = FactoryStore::open(&db_for_handle_cb).unwrap();
+        let mut att = s
+            .list_stage_attempts(Some(&run_id_for_h))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == att_id_for_h)
+            .unwrap();
+        if let Some(ref mut h) = att.mux_handle {
+            h.session_id = "sess-replaced-different-session".into();
+        }
+        s.upsert_stage_attempt(&att).unwrap();
+    }));
+    let cleaned_handle_replaced = state
+        .engine
+        .cleanup_completed_stage_pane(&state.store, &started.attempt_id)
+        .await
+        .unwrap();
+    assert!(!cleaned_handle_replaced);
+    assert!(
+        killed.lock().unwrap().is_empty(),
+        "mid-capture MuxHandle session_id replacement MUST abort kill_block"
+    );
+    *on_capture.lock().unwrap() = None;
+    {
+        let store = state.store.lock().unwrap();
+        let mut att = store
+            .list_stage_attempts(Some(&started.run_id))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == started.attempt_id)
+            .unwrap();
+        att.mux_handle = Some(orig_handle);
+        store.upsert_stage_attempt(&att).unwrap();
+    }
+
     // 2. P1 #3: `kill_block` fails while pane is still retained `BlockStatus::Exited` (--keep-open)
     //    -> MUST return Ok(false) and NOT mark `process_exited_at_ms` so future sweeps retry!
     *fail_kill.lock().unwrap() = true;
