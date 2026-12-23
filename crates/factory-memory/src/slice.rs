@@ -520,8 +520,14 @@ fn skill_path_tail_with_project<'a>(
         ["skills", rest @ ..] if !rest.is_empty() => Some(rest),
         ["global", "skills", rest @ ..] if !rest.is_empty() => Some(rest),
         ["projects", _, "skills", rest @ ..] if !rest.is_empty() => Some(rest),
-        // Qualified `repos/<project_slug>/<repo_slug>/skills/...` always takes precedence:
-        ["repos", _, _, "skills", rest @ ..] if !rest.is_empty() => Some(rest),
+        // Qualified `repos/<project_slug>/<repo_slug>/skills/...` (when project_slug is known,
+        // `first` MUST equal `project_slug` so nested legacy docs like `repos/api/docs/skills/review.md`
+        // are NEVER misclassified as qualified skills!):
+        ["repos", first, _, "skills", rest @ ..]
+            if !rest.is_empty() && project_slug.is_none_or(|ps| ps == *first) =>
+        {
+            Some(rest)
+        }
         // Legacy `repos/<repo_slug>/skills/...` ONLY when `segments[1]` is NOT the known qualified
         // `project_slug` (otherwise `repos/<project>/skills/README.md` is ordinary memory inside a
         // repository legitimately named `skills`!).
@@ -829,6 +835,24 @@ mod tests {
             extract_skill_slug_for_project(&genuine_in_skills_repo.rel_path, Some("alpha"))
                 .as_deref(),
             Some("review")
+        );
+
+        // Nested ordinary doc in a legacy repo (`repos/api/docs/skills/review.md` for project `alpha`)
+        // MUST NOT be misclassified as a qualified skill!
+        let nested_legacy_doc = mk(
+            "d-nested-legacy",
+            MemoryLayer::Repository,
+            "repo-id-api",
+            "repos/api/docs/skills/review.md",
+            "# Nested ordinary doc",
+        );
+        assert!(!is_memory_skill_doc_for_project(
+            &nested_legacy_doc,
+            Some("alpha")
+        ));
+        assert_eq!(
+            extract_skill_slug_for_project(&nested_legacy_doc.rel_path, Some("alpha")),
+            None
         );
     }
 
