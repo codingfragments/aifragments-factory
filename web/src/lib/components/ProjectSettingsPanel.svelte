@@ -1,9 +1,11 @@
 <script lang="ts">
-	import type { Project, Repository, UpdateRepositorySettingsRequest } from '$lib/generated';
+	import type { Project, Repository } from '$lib/generated';
 	import { isWorkflowExecutableHarness } from '$lib/harnesses';
 	import {
 		buildDirtyProjectPatch,
+		buildDirtyRepoPatch,
 		draftFromProject,
+		filterActiveConflicts,
 		getDirtyProjectFields,
 		reconcileProjectSnapshotUpdate,
 		type ProjectDraftField,
@@ -36,6 +38,7 @@
 	let selectedProjectId = $state<string>('');
 	let baseline = $state<ProjectSettingsDraft>({ ...EMPTY_DRAFT });
 	let draft = $state<ProjectSettingsDraft>({ ...EMPTY_DRAFT });
+	let locallyTouched = $state<Set<ProjectDraftField>>(new Set());
 	let draftRevision = $state(0);
 	let conflictedFields = $state<ProjectDraftField[]>([]);
 	let savingProject = $state(false);
@@ -69,6 +72,7 @@
 		const next = draftFromProject(p);
 		baseline = { ...next };
 		draft = { ...next };
+		locallyTouched = new Set();
 		draftRevision += 1;
 		conflictedFields = [];
 		projectError = null;
@@ -76,7 +80,10 @@
 		lastRemoteSig = projectSignature(p);
 	}
 
-	function markLocalEdit() {
+	function markLocalEdit(field: ProjectDraftField) {
+		const next = new Set(locallyTouched);
+		next.add(field);
+		locallyTouched = next;
 		draftRevision += 1;
 	}
 
@@ -107,9 +114,13 @@
 
 	const dirtyFields = $derived(getDirtyProjectFields(baseline, draft));
 	const hasProjectChanges = $derived(Boolean(selectedProject && dirtyFields.length > 0));
+	const activeConflictedFields = $derived(
+		filterActiveConflicts(conflictedFields, baseline, draft)
+	);
 
-	// Reconcile background SSE refreshes per-field against `baseline` (NOT latest snapshot):
-	// clean fields silently adopt remote updates; dirty fields preserve local edits and warn on conflict.
+	// Reconcile background SSE refreshes per-field against `baseline` + `locallyTouched`:
+	// clean untouched fields adopt remote updates; dirty/touched fields preserve local edits (including
+	// toggle-backs made during in-flight saves!) and clear conflicts automatically once aligned.
 	$effect(() => {
 		const p = selectedProject;
 		if (!p) return;
@@ -119,20 +130,27 @@
 			return;
 		}
 		if (sig !== lastRemoteSig) {
-			const reconciled = reconcileProjectSnapshotUpdate(baseline, draft, draftFromProject(p));
+			const reconciled = reconcileProjectSnapshotUpdate(
+				baseline,
+				draft,
+				draftFromProject(p),
+				locallyTouched
+			);
 			baseline = reconciled.baseline;
 			draft = reconciled.draft;
-			if (reconciled.conflictedFields.length > 0) {
-				const merged = new Set([...conflictedFields, ...reconciled.conflictedFields]);
-				conflictedFields = Array.from(merged);
-			}
+			const merged = new Set([...conflictedFields, ...reconciled.conflictedFields]);
+			conflictedFields = filterActiveConflicts(
+				Array.from(merged),
+				reconciled.baseline,
+				reconciled.draft
+			);
 			lastRemoteSig = sig;
 		}
 	});
 
 	async function saveProjectSettings(ev: SubmitEvent) {
 		ev.preventDefault();
-		if (!selectedProject) return;
+		if (!selectedProject || savingProject) return;
 		projectError = null;
 		const patch = buildDirtyProjectPatch(baseline, draft);
 		if (Object.keys(patch).length === 0) return;
@@ -174,56 +192,75 @@
 	let repoDialogEl: HTMLDialogElement | undefined = $state();
 	let editingRepo = $state<Repository | null>(null);
 	let editingRepoProjectId = $state<string>('');
+	let repoDialogSessionId = $state(0);
 	let repoBranchDraft = $state('');
 	let repoRoleDraft = $state('');
 	let repoMemoryPathsText = $state('');
 	let savingRepo = $state(false);
 	let repoError = $state<string | null>(null);
 
+	function parseMemoryPaths(raw: string): string[] {
+		return raw
+			.split('\n')
+			.map((l) => l.trim())
+			.filter(Boolean);
+	}
+
+	const repoPatch = $derived(
+		editingRepo
+			? buildDirtyRepoPatch(editingRepo, {
+					default_branch: repoBranchDraft,
+					arch_role: repoRoleDraft,
+					in_repo_memory_paths: parseMemoryPaths(repoMemoryPathsText)
+				})
+			: {}
+	);
+	const hasRepoChanges = $derived(Object.keys(repoPatch).length > 0);
+
 	function openEditRepo(repo: Repository) {
+		repoDialogSessionId += 1;
 		editingRepo = repo;
 		editingRepoProjectId = repo.project_id;
 		repoBranchDraft = repo.default_branch;
 		repoRoleDraft = repo.arch_role;
 		repoMemoryPathsText = (repo.in_repo_memory_paths ?? []).join('\n');
 		repoError = null;
+		savingRepo = false;
 		repoDialogEl?.showModal();
+	}
+
+	function closeRepoDialog() {
+		repoDialogSessionId += 1;
+		repoDialogEl?.close();
 	}
 
 	async function saveRepoSettings(ev: SubmitEvent) {
 		ev.preventDefault();
-		if (!editingRepo || !editingRepoProjectId) return;
+		if (!editingRepo || !editingRepoProjectId || !hasRepoChanges || savingRepo) return;
 		repoError = null;
-		const paths = repoMemoryPathsText
-			.split('\n')
-			.map((l) => l.trim())
-			.filter(Boolean);
-		const prevPaths = editingRepo.in_repo_memory_paths ?? [];
-		const pathsChanged =
-			paths.length !== prevPaths.length || paths.some((p, i) => p !== prevPaths[i]);
-		const payload: UpdateRepositorySettingsRequest = {
-			arch_role: repoRoleDraft.trim()
-		};
-		if (repoBranchDraft.trim() !== editingRepo.default_branch) {
-			payload.default_branch = repoBranchDraft.trim();
-		}
-		if (pathsChanged) {
-			payload.in_repo_memory_paths = paths;
-		}
+		const submittedSession = repoDialogSessionId;
+		const submittedProjectId = editingRepoProjectId;
+		const submittedRepoId = editingRepo.id;
+		const payload = { ...repoPatch };
 		savingRepo = true;
 		try {
 			const res = await missionStore.updateRepositorySettings(
-				editingRepoProjectId,
-				editingRepo.id,
+				submittedProjectId,
+				submittedRepoId,
 				payload
 			);
+			if (repoDialogSessionId !== submittedSession) {
+				return;
+			}
 			if (!res.ok) {
 				repoError = res.error ?? 'Failed to save repository settings.';
 				return;
 			}
-			repoDialogEl?.close();
+			closeRepoDialog();
 		} finally {
-			savingRepo = false;
+			if (repoDialogSessionId === submittedSession) {
+				savingRepo = false;
+			}
 		}
 	}
 </script>
@@ -309,12 +346,13 @@
 							</div>
 						{/if}
 
-						{#if conflictedFields.length > 0}
+						{#if activeConflictedFields.length > 0}
 							<div class="rounded-lg border border-ctp-yellow/50 bg-ctp-yellow/12 p-2.5 text-xs text-ctp-status-yellow">
-								Another session updated <code class="font-mono">{conflictedFields.join(', ')}</code> while you were editing. Your unsaved edits were preserved — click <strong>Save Project Settings</strong> to apply them or <strong>Reset</strong> to adopt the latest remote state.
+								Another session updated <code class="font-mono">{activeConflictedFields.join(', ')}</code> while you were editing. Your unsaved edits were preserved — click <strong>Save Project Settings</strong> to apply them or <strong>Reset</strong> to adopt the latest remote state.
 							</div>
 						{/if}
 
+						<fieldset disabled={savingProject} class="space-y-4 disabled:opacity-70">
 						<div class="grid gap-3 sm:grid-cols-3 text-xs">
 							<label class="space-y-1 block">
 								<span class="text-[11px] font-medium text-ctp-subtext1">Display Name</span>
@@ -322,7 +360,7 @@
 									type="text"
 									required
 									bind:value={draft.name}
-									oninput={markLocalEdit}
+									oninput={() => markLocalEdit('name')}
 									class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 text-xs text-ctp-text"
 								/>
 							</label>
@@ -331,7 +369,7 @@
 								<span class="text-[11px] font-medium text-ctp-subtext1">Default Workflow</span>
 								<select
 									bind:value={draft.workflow_id}
-									onchange={markLocalEdit}
+									onchange={() => markLocalEdit('workflow_id')}
 									class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-xs text-ctp-text"
 								>
 									{#each workflows as wf (wf.id)}
@@ -348,7 +386,7 @@
 								<span class="text-[11px] font-medium text-ctp-subtext1">Default Harness</span>
 								<select
 									bind:value={draft.default_harness_id}
-									onchange={markLocalEdit}
+									onchange={() => markLocalEdit('default_harness_id')}
 									class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-xs text-ctp-text"
 								>
 									<option value="">Inherit Factory Default ({globalDefaultHarness})</option>
@@ -371,7 +409,7 @@
 								<input
 									type="checkbox"
 									bind:checked={draft.trust_project_pi}
-									onchange={markLocalEdit}
+									onchange={() => markLocalEdit('trust_project_pi')}
 									class="mt-0.5 accent-ctp-lavender"
 								/>
 								<div>
@@ -388,7 +426,7 @@
 								<input
 									type="checkbox"
 									bind:checked={draft.trust_project_workflows}
-									onchange={markLocalEdit}
+									onchange={() => markLocalEdit('trust_project_workflows')}
 									class="mt-0.5 accent-ctp-lavender"
 								/>
 								<div>
@@ -403,7 +441,7 @@
 								<input
 									type="checkbox"
 									bind:checked={draft.strict_arch_blocking}
-									onchange={markLocalEdit}
+									onchange={() => markLocalEdit('strict_arch_blocking')}
 									class="mt-0.5 accent-ctp-lavender"
 								/>
 								<div>
@@ -420,7 +458,7 @@
 									type="text"
 									required
 									bind:value={draft.memory_root}
-									oninput={markLocalEdit}
+									oninput={() => markLocalEdit('memory_root')}
 									class="w-full rounded-md border border-ctp-surface1 bg-ctp-mantle px-2.5 py-1.5 font-mono text-[11px] text-ctp-text"
 								/>
 								<p class="text-[10px] text-ctp-overlay1">
@@ -428,6 +466,7 @@
 								</p>
 							</label>
 						</div>
+						</fieldset>
 					</form>
 
 					<!-- Repositories Table -->
@@ -479,6 +518,9 @@
 
 <dialog
 	bind:this={repoDialogEl}
+	onclose={() => {
+		repoDialogSessionId += 1;
+	}}
 	class="m-auto w-full max-w-lg rounded-xl border border-ctp-surface1 bg-ctp-mantle p-5 text-xs text-ctp-text backdrop:bg-black/60"
 >
 	{#if editingRepo}
@@ -487,7 +529,7 @@
 				<h3 class="text-sm font-semibold">Edit Repository — {editingRepo.slug}</h3>
 				<button
 					type="button"
-					onclick={() => repoDialogEl?.close()}
+					onclick={closeRepoDialog}
 					class="text-ctp-overlay1 hover:text-ctp-text cursor-pointer"
 				>
 					✕
@@ -498,6 +540,7 @@
 					{repoError}
 				</div>
 			{/if}
+			<fieldset disabled={savingRepo} class="space-y-3 disabled:opacity-70">
 			<div class="grid sm:grid-cols-2 gap-3">
 				<label class="space-y-1 block">
 					<span class="text-ctp-subtext1">Default Branch</span>
@@ -530,18 +573,19 @@
 					class="w-full rounded border border-ctp-surface1 bg-ctp-base p-2 font-mono text-[11px] resize-y"
 				></textarea>
 			</label>
+			</fieldset>
 			<div class="flex justify-end gap-2 pt-2 border-t border-ctp-surface0">
 				<button
 					type="button"
-					onclick={() => repoDialogEl?.close()}
+					onclick={closeRepoDialog}
 					class="rounded border border-ctp-surface1 px-3 py-1.5 text-ctp-subtext1 cursor-pointer"
 				>
 					Cancel
 				</button>
 				<button
 					type="submit"
-					disabled={savingRepo}
-					class="rounded bg-ctp-action-primary px-3.5 py-1.5 font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-50"
+					disabled={savingRepo || !hasRepoChanges}
+					class="rounded bg-ctp-action-primary px-3.5 py-1.5 font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
 				>
 					{savingRepo ? 'Saving…' : 'Save Repository'}
 				</button>

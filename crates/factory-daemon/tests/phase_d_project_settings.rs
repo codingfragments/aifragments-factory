@@ -1003,3 +1003,300 @@ async fn phase_d_memory_root_safety_workflow_precedence_and_branch_concurrency()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn phase_d_nested_roots_cross_repo_preflight_and_queued_branch_rollback_retry() {
+    let tmp = std::env::temp_dir().join(format!(
+        "factoryd-phase-d-r3-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let cfg_dir = tmp.join("cfg");
+    let repo_a_dir = tmp.join("repo-a");
+    let repo_b_dir = tmp.join("repo-b");
+    init_git_repo_with_develop(&repo_a_dir);
+    init_git_repo_with_develop(&repo_b_dir);
+
+    config_dir::init_config_dir(&cfg_dir, &config_dir::ConfigInitOptions { empty: false }).unwrap();
+
+    let db_path = cfg_dir.join("state.db");
+    let work_root = cfg_dir.join("work");
+    let store = FactoryStore::open(&db_path).unwrap();
+    let state = AppState::new_with_pr_plugin(
+        store,
+        Arc::new(LocalTransport::new(NodeId::local())),
+        Arc::new(NoopMux),
+        Arc::new(PiHarnessAdapter::new()),
+        work_root.clone(),
+        false,
+        None,
+    );
+    state.configure_local_config_dir(cfg_dir.clone()).unwrap();
+    state.ensure_live_defaults().unwrap();
+
+    let app = build_app(state.clone());
+
+    let r_proj = app
+        .clone()
+        .oneshot(
+            Request::post("/api/projects")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&CreateProjectRequest {
+                        slug: "omega".into(),
+                        name: "Omega".into(),
+                        memory_root: None,
+                        trust_project_pi: false,
+                        strict_arch_blocking: false,
+                        default_harness_id: None,
+                        repositories: vec![
+                            CreateRepositoryInput {
+                                slug: "repo-a".into(),
+                                local_path: repo_a_dir.to_string_lossy().into_owned(),
+                                git_url: None,
+                                rel_path: None,
+                                default_branch: "main".into(),
+                                arch_role: "service".into(),
+                                in_repo_memory_paths: vec!["AGENTS.md".into()],
+                            },
+                            CreateRepositoryInput {
+                                slug: "repo-b".into(),
+                                local_path: repo_b_dir.to_string_lossy().into_owned(),
+                                git_url: None,
+                                rel_path: None,
+                                default_branch: "main".into(),
+                                arch_role: "service".into(),
+                                in_repo_memory_paths: vec![],
+                            },
+                        ],
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_proj.status(), StatusCode::OK);
+    let created: CreateProjectResponse = json_body(r_proj).await;
+    let project_id = created.project.id.clone();
+    let original_memory_root = created.project.memory_root.clone();
+    let repo_b_id = created
+        .repositories
+        .iter()
+        .find(|r| r.slug == "repo-b")
+        .unwrap()
+        .id
+        .clone();
+
+    // 1. P1 #2: Nested memory root inside canonical `<work_root>/memory/projects/unowned` must be
+    // rejected with 400 BEFORE creating any directory on disk!
+    let nested_root = work_root.join("memory/projects/unowned");
+    assert!(!nested_root.exists());
+    let r_nested = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/api/projects/{project_id}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "memory_root": nested_root.to_string_lossy().to_string()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_nested.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        !nested_root.exists(),
+        "rejected nested memory root must NOT create directories inside canonical memory root"
+    );
+    state
+        .sync_all_memory_roots_locked()
+        .await
+        .expect("canonical memory root must stay completely healthy after nested-root rejection");
+
+    // 2. P1 #1: Remove Repo A's checkout while it has indexed `AGENTS.md`.
+    // Updating Repo B's default_branch OR Project's memory_root must fail preflight with 400,
+    // leaving BOTH SQLite settings and the previous FTS5 index completely untouched!
+    let docs_before = {
+        let store = state.store.lock().unwrap();
+        store.list_memory_docs().unwrap()
+    };
+    assert!(
+        docs_before
+            .iter()
+            .any(|d| d.body.contains("MAIN_ONLY_MARKER"))
+    );
+
+    std::fs::remove_dir_all(&repo_a_dir).unwrap();
+
+    let r_repo_b_fail = app
+        .clone()
+        .oneshot(
+            Request::put(format!(
+                "/api/projects/{project_id}/repositories/{repo_b_id}"
+            ))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"default_branch":"develop"}"#))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_repo_b_fail.status(), StatusCode::BAD_REQUEST);
+
+    let disjoint_root = tmp.join("disjoint-omega-mem");
+    std::fs::create_dir_all(&disjoint_root).unwrap();
+    let r_proj_fail = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/api/projects/{project_id}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "memory_root": disjoint_root.to_string_lossy().to_string()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_proj_fail.status(), StatusCode::BAD_REQUEST);
+
+    {
+        let store = state.store.lock().unwrap();
+        let proj = store
+            .list_projects()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == project_id)
+            .unwrap();
+        assert_eq!(
+            proj.memory_root, original_memory_root,
+            "failed preflight must NOT commit project.memory_root"
+        );
+        let rb = store
+            .list_repositories()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == repo_b_id)
+            .unwrap();
+        assert_eq!(
+            rb.default_branch, "main",
+            "failed preflight must NOT commit repo-b.default_branch"
+        );
+        let docs_after = store.list_memory_docs().unwrap();
+        assert_eq!(
+            docs_after.len(),
+            docs_before.len(),
+            "failed preflight must leave FTS5 memory index intact"
+        );
+    }
+
+    // 3. P1 #3: Queued-start branch-drift rollback cleans up newly-created Git branch so retry
+    // against `develop` checks out `develop`'s actual HEAD commit (not stale `main`)!
+    let git_rev = |dir: &std::path::Path, rev: &str| -> String {
+        let out = Command::new("git")
+            .args(["rev-parse", rev])
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let main_sha = git_rev(&repo_b_dir, "refs/heads/main");
+    let develop_sha = git_rev(&repo_b_dir, "refs/heads/develop");
+    assert_ne!(
+        main_sha, develop_sha,
+        "main and develop must point to distinct commits"
+    );
+
+    let wt_mgr = factory_engine::WorktreeManager::new(work_root.clone());
+    let transport = LocalTransport::new(NodeId::local());
+    let repo_b_main = Repository {
+        id: repo_b_id.clone(),
+        project_id: project_id.clone(),
+        slug: "repo-b".into(),
+        local_path: repo_b_dir.to_string_lossy().into_owned(),
+        git_url: None,
+        rel_path: None,
+        default_branch: "main".into(),
+        arch_role: "service".into(),
+        in_repo_memory_paths: vec![],
+    };
+    // First start attempt materializes `factory/queued-retry-slug` from `main`.
+    let (ws_first, created_first) = wt_mgr
+        .prepare_workspace_tracked(
+            &transport,
+            "omega",
+            "req-queued-retry",
+            "queued-retry-slug",
+            &[repo_b_main],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        git_rev(std::path::Path::new(&ws_first.repos[0].path), "HEAD"),
+        main_sha
+    );
+    assert_eq!(created_first.branches.len(), 1);
+
+    // Persistence detects concurrent branch drift and runs rollback_newly_created!
+    let rollback_errs = wt_mgr
+        .rollback_newly_created(&transport, &created_first)
+        .await;
+    assert!(
+        rollback_errs.is_empty(),
+        "rollback errors: {rollback_errs:?}"
+    );
+
+    // Verify the newly created branch was deleted!
+    let branch_exists = Command::new("git")
+        .args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            "refs/heads/factory/queued-retry-slug",
+        ])
+        .current_dir(&repo_b_dir)
+        .status()
+        .unwrap()
+        .success();
+    assert!(
+        !branch_exists,
+        "rollback_newly_created must delete newly created branch so retry does not reuse stale main commit"
+    );
+
+    // Retry with the same req_slug against updated default_branch `develop`: HEAD MUST be `develop_sha`!
+    let repo_b_dev = Repository {
+        id: repo_b_id.clone(),
+        project_id: project_id.clone(),
+        slug: "repo-b".into(),
+        local_path: repo_b_dir.to_string_lossy().into_owned(),
+        git_url: None,
+        rel_path: None,
+        default_branch: "develop".into(),
+        arch_role: "service".into(),
+        in_repo_memory_paths: vec![],
+    };
+    let (ws_retry, _) = wt_mgr
+        .prepare_workspace_tracked(
+            &transport,
+            "omega",
+            "req-queued-retry",
+            "queued-retry-slug",
+            &[repo_b_dev],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        git_rev(std::path::Path::new(&ws_retry.repos[0].path), "HEAD"),
+        develop_sha,
+        "retried queued start after branch-drift rollback must check out develop's HEAD commit"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

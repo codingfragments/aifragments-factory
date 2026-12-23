@@ -456,12 +456,6 @@ impl AppState {
         self.sync_all_memory_roots_inner()
     }
 
-    /// Reconcile all configured memory roots & in-repo memory paths while the caller already holds
-    /// an exclusive `memory_sync_lock.write().await` guard (Phase D atomic settings updates).
-    pub fn sync_all_memory_roots_with_held_lock(&self) -> ApiResult<usize> {
-        self.sync_all_memory_roots_inner()
-    }
-
     /// Synchronous startup/test helper (acquires blocking write lock when no promotions are active).
     pub fn sync_all_memory_roots(&self) -> ApiResult<usize> {
         let _write_guard = self
@@ -471,16 +465,40 @@ impl AppState {
         self.sync_all_memory_roots_inner()
     }
 
-    /// Validate the complete prospective set of indexed memory roots (`work_root/memory` plus every
-    /// project's configured `memory_root`) BEFORE persisting a `memory_root` change to SQLite.
+    /// Resolve symlinks on the deepest existing ancestor so disjointness checks catch nested
+    /// paths even before directories exist (and across macOS `/var` -> `/private/var` aliases).
+    fn normalize_path_for_overlap_check(p: &Path) -> PathBuf {
+        let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+        let mut cur = p.to_path_buf();
+        loop {
+            if let Ok(canon) = std::fs::canonicalize(&cur) {
+                let mut out = canon;
+                for part in suffix.into_iter().rev() {
+                    out.push(part);
+                }
+                return out;
+            }
+            let Some(name) = cur.file_name().map(ToOwned::to_owned) else {
+                return p.to_path_buf();
+            };
+            suffix.push(name);
+            if !cur.pop() {
+                return p.to_path_buf();
+            }
+        }
+    }
+
+    /// Scan and strictly validate the COMPLETE prospective memory state (`work_root/memory`, every
+    /// project's configured `memory_root`, AND every repository's `in_repo_memory_paths`) BEFORE
+    /// committing settings or updating FTS5.
     ///
-    /// Prevents moving a project away from a populated shared or canonical memory root from leaving
-    /// an unowned `projects/<slug>/` directory behind and breaking subsequent reconciliations.
-    pub fn validate_prospective_memory_roots(
+    /// Rejects nested/overlapping configured memory roots BEFORE creating any directory on disk so
+    /// a rejected settings update can never pollute a canonical/shared root with `projects/<unowned>`.
+    pub fn scan_prospective_memory_docs(
         &self,
         projects: &[Project],
         repositories: &[Repository],
-    ) -> ApiResult<()> {
+    ) -> ApiResult<Vec<MemoryDoc>> {
         let mut roots = std::collections::BTreeSet::new();
         roots.insert(self.work_root.join("memory"));
         for proj in projects {
@@ -489,46 +507,42 @@ impl AppState {
                 roots.insert(p);
             }
         }
-        for root in roots {
-            let owners = Self::collect_owner_hints_for_root(projects, repositories, &root);
-            let _ = Self::validate_and_scan_memory_root_strict(&root, &owners).map_err(|e| {
-                ApiError::BadRequest(format!(
-                    "memory root `{}` failed strict ownership/content validation after update: {e}",
-                    root.display()
-                ))
-            })?;
-        }
-        Ok(())
-    }
 
-    fn sync_all_memory_roots_inner(&self) -> ApiResult<usize> {
-        let (projects, repositories) = {
-            let store = self
-                .store
-                .lock()
-                .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-            (store.list_projects()?, store.list_repositories()?)
-        };
-
-        let mut roots = std::collections::BTreeSet::new();
-        roots.insert(self.work_root.join("memory"));
-        for proj in &projects {
-            let p = PathBuf::from(&proj.memory_root);
-            if p.is_absolute() {
-                roots.insert(p);
+        // Enforce strict disjointness across ALL distinct indexed memory roots BEFORE touching disk!
+        let normalized_roots: Vec<(PathBuf, PathBuf)> = roots
+            .iter()
+            .map(|r| (r.clone(), Self::normalize_path_for_overlap_check(r)))
+            .collect();
+        for i in 0..normalized_roots.len() {
+            for j in (i + 1)..normalized_roots.len() {
+                let (raw_a, norm_a) = &normalized_roots[i];
+                let (raw_b, norm_b) = &normalized_roots[j];
+                if norm_a != norm_b && (norm_a.starts_with(norm_b) || norm_b.starts_with(norm_a)) {
+                    return Err(ApiError::BadRequest(format!(
+                        "memory root `{}` overlaps indexed memory root `{}`; configured memory roots must be disjoint directories",
+                        raw_a.display(),
+                        raw_b.display()
+                    )));
+                }
             }
         }
 
         let mut all_docs: BTreeMap<String, MemoryDoc> = BTreeMap::new();
         for root in roots {
-            let owners = Self::collect_owner_hints_for_root(&projects, &repositories, &root);
-            for doc in Self::scan_memory_root_scoped(&root, &owners)? {
+            let owners = Self::collect_owner_hints_for_root(projects, repositories, &root);
+            for doc in Self::validate_and_scan_memory_root_strict(&root, &owners).map_err(|e| {
+                ApiError::BadRequest(format!(
+                    "memory root `{}` failed strict ownership/content validation: {e}",
+                    root.display()
+                ))
+            })? {
                 all_docs.insert(doc.id.clone(), doc);
             }
         }
+
         // Index optional `in_repo_memory_paths` strictly from each repository's configured
         // `default_branch` Git tree (never reading unmerged feature-branch edits — P1 #12).
-        for repo in &repositories {
+        for repo in repositories {
             if repo.in_repo_memory_paths.is_empty() || repo.local_path.trim().is_empty() {
                 continue;
             }
@@ -544,12 +558,30 @@ impl AppState {
                 &repo.id,
                 &repo.default_branch,
                 &repo.in_repo_memory_paths,
-            )? {
+            )
+            .map_err(|e| {
+                ApiError::BadRequest(format!(
+                    "invalid in_repo_memory_paths for repository `{}` on branch `{}`: {e}",
+                    repo.slug, repo.default_branch
+                ))
+            })? {
                 all_docs.insert(doc.id.clone(), doc);
             }
         }
 
-        let docs_vec: Vec<MemoryDoc> = all_docs.into_values().collect();
+        Ok(all_docs.into_values().collect())
+    }
+
+    fn sync_all_memory_roots_inner(&self) -> ApiResult<usize> {
+        let (projects, repositories) = {
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+            (store.list_projects()?, store.list_repositories()?)
+        };
+
+        let docs_vec = self.scan_prospective_memory_docs(&projects, &repositories)?;
         let count = docs_vec.len();
         let store = self
             .store

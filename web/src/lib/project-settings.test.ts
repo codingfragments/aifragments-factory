@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import type { Project } from '$lib/generated';
+import type { Project, Repository } from '$lib/generated';
 import {
 	buildDirtyProjectPatch,
+	buildDirtyRepoPatch,
 	draftFromProject,
+	filterActiveConflicts,
 	getDirtyProjectFields,
 	reconcileProjectSnapshotUpdate
 } from './project-settings';
@@ -23,6 +25,21 @@ function makeProject(overrides: Partial<Project> = {}): Project {
 	};
 }
 
+function makeRepo(overrides: Partial<Repository> = {}): Repository {
+	return {
+		id: 'repo-1',
+		project_id: 'proj-1',
+		slug: 'api',
+		local_path: '/tmp/repo',
+		git_url: null,
+		rel_path: null,
+		default_branch: 'main',
+		arch_role: 'service',
+		in_repo_memory_paths: ['AGENTS.md'],
+		...overrides
+	};
+}
+
 describe('project-settings draft reconciliation (Phase D)', () => {
 	it('refreshes untouched fields from SSE without making a clean form appear dirty', () => {
 		const initial = draftFromProject(makeProject({ trust_project_pi: true }));
@@ -38,10 +55,14 @@ describe('project-settings draft reconciliation (Phase D)', () => {
 	it('preserves dirty name edits while adopting remote policy changes and submits only dirty fields', () => {
 		const baseline = draftFromProject(makeProject({ name: 'Delta', trust_project_pi: true }));
 		const draft = { ...baseline, name: 'Delta Renamed' };
-		// Another operator disables `trust_project_pi` while we are renaming the project.
 		const remote = draftFromProject(makeProject({ name: 'Delta', trust_project_pi: false }));
 
-		const reconciled = reconcileProjectSnapshotUpdate(baseline, draft, remote);
+		const reconciled = reconcileProjectSnapshotUpdate(
+			baseline,
+			draft,
+			remote,
+			new Set(['name'])
+		);
 		expect(reconciled.conflictedFields).toEqual([]);
 		expect(reconciled.draft.name).toBe('Delta Renamed');
 		expect(reconciled.draft.trust_project_pi).toBe(false);
@@ -51,18 +72,48 @@ describe('project-settings draft reconciliation (Phase D)', () => {
 		expect('trust_project_pi' in patch).toBe(false);
 	});
 
-	it('surfaces a conflict when a remote SSE update changes an already-dirty field', () => {
+	it('preserves a toggle-back made during an in-flight save when SSE delivers the prior save result', () => {
+		// Start false -> user enables true -> saves -> immediately toggles back to false before SSE arrives.
+		const baseline = draftFromProject(makeProject({ trust_project_pi: false }));
+		const draftAfterToggleBack = { ...baseline, trust_project_pi: false };
+		const touched = new Set<'trust_project_pi'>(['trust_project_pi']);
+		const remoteFromInFlightSave = draftFromProject(makeProject({ trust_project_pi: true }));
+
+		const reconciled = reconcileProjectSnapshotUpdate(
+			baseline,
+			draftAfterToggleBack,
+			remoteFromInFlightSave,
+			touched
+		);
+		// Newer local edit (`false`) MUST survive SSE acknowledgement (`true`) and stay dirty!
+		expect(reconciled.draft.trust_project_pi).toBe(false);
+		expect(reconciled.baseline.trust_project_pi).toBe(true);
+		expect(buildDirtyProjectPatch(reconciled.baseline, reconciled.draft)).toEqual({
+			trust_project_pi: false
+		});
+	});
+
+	it('surfaces conflicts on concurrent remote edits and clears them once draft matches baseline', () => {
 		const baseline = draftFromProject(makeProject({ name: 'Delta' }));
 		const draft = { ...baseline, name: 'My Local Rename' };
 		const remote = draftFromProject(makeProject({ name: 'Other Operator Rename' }));
 
-		const reconciled = reconcileProjectSnapshotUpdate(baseline, draft, remote);
+		const reconciled = reconcileProjectSnapshotUpdate(
+			baseline,
+			draft,
+			remote,
+			new Set(['name'])
+		);
 		expect(reconciled.conflictedFields).toEqual(['name']);
-		// Local edit is preserved so user can review and either save or reset.
-		expect(reconciled.draft.name).toBe('My Local Rename');
-		expect(buildDirtyProjectPatch(reconciled.baseline, reconciled.draft)).toEqual({
-			name: 'My Local Rename'
-		});
+		expect(
+			filterActiveConflicts(reconciled.conflictedFields, reconciled.baseline, reconciled.draft)
+		).toEqual(['name']);
+
+		// Once user aligns draft with remote baseline, conflict clears immediately!
+		const resolvedDraft = { ...reconciled.draft, name: 'Other Operator Rename' };
+		expect(
+			filterActiveConflicts(reconciled.conflictedFields, reconciled.baseline, resolvedDraft)
+		).toEqual([]);
 	});
 
 	it('emits null for default_harness_id when cleared back to inherit Global Default', () => {
@@ -72,5 +123,30 @@ describe('project-settings draft reconciliation (Phase D)', () => {
 		expect(buildDirtyProjectPatch(baseline, draft)).toEqual({
 			default_harness_id: null
 		});
+	});
+
+	it('submits only locally modified repository fields and never overwrites an untouched arch_role', () => {
+		const repo = makeRepo({
+			default_branch: 'main',
+			arch_role: 'service',
+			in_repo_memory_paths: ['AGENTS.md']
+		});
+
+		expect(
+			buildDirtyRepoPatch(repo, {
+				default_branch: 'main',
+				arch_role: 'service',
+				in_repo_memory_paths: ['AGENTS.md']
+			})
+		).toEqual({});
+
+		const branchOnlyPatch = buildDirtyRepoPatch(repo, {
+			default_branch: 'develop',
+			arch_role: 'service',
+			in_repo_memory_paths: ['AGENTS.md']
+		});
+		expect(branchOnlyPatch).toEqual({ default_branch: 'develop' });
+		expect('arch_role' in branchOnlyPatch).toBe(false);
+		expect('in_repo_memory_paths' in branchOnlyPatch).toBe(false);
 	});
 });

@@ -2189,7 +2189,11 @@ impl FactoryEngine {
                     &req_slug,
                     &target_repos,
                 )?;
-                (planned, false, Vec::new())
+                (
+                    planned,
+                    false,
+                    crate::worktrees::NewlyCreatedWorkspaceResources::default(),
+                )
             } else {
                 let (node_rec, proj_roots, repo_overrides) =
                     self.resolve_executing_node_and_mappings(store, now_ms)?;

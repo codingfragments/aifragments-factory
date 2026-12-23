@@ -5477,7 +5477,7 @@ async fn put_update_project(
         None
     };
 
-    if let Some(ref raw_mem) = req.memory_root {
+    let prospective_docs = if let Some(ref raw_mem) = req.memory_root {
         let mem = raw_mem.trim();
         if mem.is_empty()
             || !StdPath::new(mem).is_absolute()
@@ -5489,24 +5489,30 @@ async fn put_update_project(
                 "memory_root must be an absolute path without `..` traversal".into(),
             ));
         }
-        let (all_projects, all_repos) = {
-            let store = state
-                .store
-                .lock()
-                .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-            let mut all_projects = store.list_projects()?;
-            let all_repos = store.list_repositories()?;
-            let target = all_projects
-                .iter_mut()
-                .find(|p| p.id == project_id)
-                .ok_or_else(|| ApiError::NotFound(format!("project `{project_id}`")))?;
-            target.memory_root = mem.to_string();
-            (all_projects, all_repos)
-        };
-        // Validate the COMPLETE prospective memory-root set (including canonical `work_root/memory`
-        // and any old shared root that remains indexed) BEFORE committing SQLite!
-        state.validate_prospective_memory_roots(&all_projects, &all_repos)?;
-    }
+        if state.demo_mode {
+            None
+        } else {
+            let (all_projects, all_repos) = {
+                let store = state
+                    .store
+                    .lock()
+                    .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+                let mut all_projects = store.list_projects()?;
+                let all_repos = store.list_repositories()?;
+                let target = all_projects
+                    .iter_mut()
+                    .find(|p| p.id == project_id)
+                    .ok_or_else(|| ApiError::NotFound(format!("project `{project_id}`")))?;
+                target.memory_root = mem.to_string();
+                (all_projects, all_repos)
+            };
+            // Pre-scan the COMPLETE prospective memory state (all disjoint roots + all indexed
+            // repositories) BEFORE touching SQLite, then commit settings + FTS5 docs atomically!
+            Some(state.scan_prospective_memory_docs(&all_projects, &all_repos)?)
+        }
+    } else {
+        None
+    };
 
     let updated = {
         let store = state
@@ -5514,17 +5520,17 @@ async fn put_update_project(
             .lock()
             .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
         store
-            .update_project_settings(&project_id, &req)
+            .update_project_settings_with_memory_docs(
+                &project_id,
+                &req,
+                prospective_docs.as_deref(),
+            )
             .map_err(|err| match err {
                 factory_store::StoreError::CorruptRecord(msg) => ApiError::BadRequest(msg),
                 factory_store::StoreError::TransitionConflict(msg) => ApiError::Conflict(msg),
                 other => other.into(),
             })?
     };
-
-    if _mem_guard.is_some() && !state.demo_mode {
-        state.sync_all_memory_roots_with_held_lock()?;
-    }
 
     state.broadcast(DaemonSseEvent::StateUpdated {
         reason: "project_settings_updated".into(),
@@ -5586,10 +5592,6 @@ async fn put_update_repository_settings(
         req.default_branch = Some(validated_branch);
     }
 
-    let effective_branch = req
-        .default_branch
-        .as_deref()
-        .unwrap_or(&existing.default_branch);
     let normalized_candidate_paths: Option<Vec<String>> = if let Some(ref raw_paths) =
         req.in_repo_memory_paths
     {
@@ -5621,26 +5623,37 @@ async fn put_update_repository_settings(
     } else {
         None
     };
-    let effective_paths = normalized_candidate_paths
-        .as_deref()
-        .unwrap_or(&existing.in_repo_memory_paths);
-    if affects_memory && !effective_paths.is_empty() && has_local_checkout {
-        let _ = factory_memory::scan_in_repo_memory_paths_at_default_branch(
-            StdPath::new(&existing.local_path),
-            &existing.id,
-            effective_branch,
-            effective_paths,
-        )
-        .map_err(|e| {
-            ApiError::BadRequest(format!(
-                "invalid in_repo_memory_paths for repository `{}` on branch `{effective_branch}`: {e}",
-                existing.slug
-            ))
-        })?;
-    }
     if let Some(norm_paths) = normalized_candidate_paths {
         req.in_repo_memory_paths = Some(norm_paths);
     }
+
+    // Pre-scan the COMPLETE prospective memory state (all disjoint roots + ALL indexed
+    // repositories, with this repository's updated branch/paths applied) BEFORE committing SQLite,
+    // then publish settings + FTS5 docs atomically in ONE SQLite write transaction!
+    let prospective_docs = if affects_memory && !state.demo_mode {
+        let (all_projects, mut all_repos) = {
+            let store = state
+                .store
+                .lock()
+                .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+            (store.list_projects()?, store.list_repositories()?)
+        };
+        let target = all_repos
+            .iter_mut()
+            .find(|r| r.id == repo_id && r.project_id == project_id)
+            .ok_or_else(|| {
+                ApiError::NotFound(format!("repository `{repo_id}` in project `{project_id}`"))
+            })?;
+        if let Some(ref b) = req.default_branch {
+            target.default_branch = b.clone();
+        }
+        if let Some(ref p) = req.in_repo_memory_paths {
+            target.in_repo_memory_paths = p.clone();
+        }
+        Some(state.scan_prospective_memory_docs(&all_projects, &all_repos)?)
+    } else {
+        None
+    };
 
     let updated = {
         let store = state
@@ -5648,17 +5661,18 @@ async fn put_update_repository_settings(
             .lock()
             .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
         store
-            .update_repository_settings(&project_id, &repo_id, &req)
+            .update_repository_settings_with_memory_docs(
+                &project_id,
+                &repo_id,
+                &req,
+                prospective_docs.as_deref(),
+            )
             .map_err(|err| match err {
                 factory_store::StoreError::CorruptRecord(msg) => ApiError::BadRequest(msg),
                 factory_store::StoreError::TransitionConflict(msg) => ApiError::Conflict(msg),
                 other => other.into(),
             })?
     };
-
-    if affects_memory && !state.demo_mode {
-        state.sync_all_memory_roots_with_held_lock()?;
-    }
 
     state.broadcast(DaemonSseEvent::StateUpdated {
         reason: "repository_settings_updated".into(),

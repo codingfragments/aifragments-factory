@@ -558,13 +558,25 @@ impl FactoryStore {
         })
     }
 
-    /// Atomically update a Project's settings (`name`, `workflow_id`, trust/arch flags, and
-    /// optional `default_harness_id`), enforcing workflow-executable Pi validation on any
+    /// Atomically update a Project's settings (`name`, `workflow_id`, `memory_root`, trust/arch flags,
+    /// and optional `default_harness_id`), enforcing workflow-executable Pi validation on any
     /// explicit `default_harness_id` inside the write transaction (Phase D).
     pub fn update_project_settings(
         &self,
         project_id: &str,
         req: &UpdateProjectRequest,
+    ) -> StoreResult<Project> {
+        self.update_project_settings_with_memory_docs(project_id, req, None)
+    }
+
+    /// Same as [`Self::update_project_settings`], optionally committing the reconciled FTS5 memory
+    /// document set inside the SAME `BEGIN IMMEDIATE` write transaction so settings and memory index
+    /// never diverge on failure!
+    pub fn update_project_settings_with_memory_docs(
+        &self,
+        project_id: &str,
+        req: &UpdateProjectRequest,
+        synced_memory_docs: Option<&[MemoryDoc]>,
     ) -> StoreResult<Project> {
         self.with_write_tx(|tx| {
             let mut project = self
@@ -672,6 +684,9 @@ impl FactoryStore {
                     project.default_harness_id,
                 ],
             )?;
+            if let Some(docs) = synced_memory_docs {
+                self.replace_synced_memory_docs_tx(tx, docs)?;
+            }
             Ok(project)
         })
     }
@@ -686,6 +701,19 @@ impl FactoryStore {
         project_id: &str,
         repo_id: &str,
         req: &UpdateRepositorySettingsRequest,
+    ) -> StoreResult<Repository> {
+        self.update_repository_settings_with_memory_docs(project_id, repo_id, req, None)
+    }
+
+    /// Same as [`Self::update_repository_settings`], optionally committing the reconciled FTS5 memory
+    /// document set inside the SAME `BEGIN IMMEDIATE` write transaction so settings and memory index
+    /// never diverge on failure!
+    pub fn update_repository_settings_with_memory_docs(
+        &self,
+        project_id: &str,
+        repo_id: &str,
+        req: &UpdateRepositorySettingsRequest,
+        synced_memory_docs: Option<&[MemoryDoc]>,
     ) -> StoreResult<Repository> {
         self.with_write_tx(|tx| {
             let mut repo = self
@@ -797,6 +825,9 @@ impl FactoryStore {
                     in_repo_json,
                 ],
             )?;
+            if let Some(docs) = synced_memory_docs {
+                self.replace_synced_memory_docs_tx(tx, docs)?;
+            }
             Ok(repo)
         })
     }
@@ -3984,22 +4015,28 @@ impl FactoryStore {
     /// Synchronize a full scanned set of Git-backed Memory Layers 0–2 docs into SQLite FTS5,
     /// pruning any previously indexed docs whose files were deleted from disk (P1 #9).
     pub fn replace_synced_memory_docs(&self, docs: &[MemoryDoc]) -> StoreResult<()> {
+        self.with_write_tx(|tx| self.replace_synced_memory_docs_tx(tx, docs))
+    }
+
+    pub(crate) fn replace_synced_memory_docs_tx(
+        &self,
+        tx: &rusqlite::Connection,
+        docs: &[MemoryDoc],
+    ) -> StoreResult<()> {
         let keep_ids: std::collections::BTreeSet<&str> =
             docs.iter().map(|d| d.id.as_str()).collect();
-        self.with_write_tx(|tx| {
-            for doc in docs {
-                self.upsert_memory_doc(doc)?;
+        for doc in docs {
+            self.upsert_memory_doc(doc)?;
+        }
+        let mut stmt = tx.prepare("SELECT id FROM memory_docs")?;
+        let existing_ids: Vec<String> = collect_rows(stmt.query_map([], |r| r.get(0))?)?;
+        drop(stmt);
+        for id in existing_ids {
+            if !keep_ids.contains(id.as_str()) {
+                tx.execute("DELETE FROM memory_docs WHERE id = ?1", params![id])?;
             }
-            let mut stmt = tx.prepare("SELECT id FROM memory_docs")?;
-            let existing_ids: Vec<String> = collect_rows(stmt.query_map([], |r| r.get(0))?)?;
-            drop(stmt);
-            for id in existing_ids {
-                if !keep_ids.contains(id.as_str()) {
-                    tx.execute("DELETE FROM memory_docs WHERE id = ?1", params![id])?;
-                }
-            }
-            Ok(())
-        })
+        }
+        Ok(())
     }
 
     /// Verify inside an active write transaction that every repository's `default_branch` still

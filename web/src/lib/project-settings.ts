@@ -1,4 +1,9 @@
-import type { Project, UpdateProjectRequest } from '$lib/generated';
+import type {
+	Project,
+	Repository,
+	UpdateProjectRequest,
+	UpdateRepositorySettingsRequest
+} from '$lib/generated';
 
 export interface ProjectSettingsDraft {
 	name: string;
@@ -11,6 +16,12 @@ export interface ProjectSettingsDraft {
 }
 
 export type ProjectDraftField = keyof ProjectSettingsDraft;
+
+export interface RepoSettingsDraft {
+	default_branch: string;
+	arch_role: string;
+	in_repo_memory_paths: string[];
+}
 
 const ALL_FIELDS: ProjectDraftField[] = [
 	'name',
@@ -60,19 +71,29 @@ export function getDirtyProjectFields(
 	return ALL_FIELDS.filter((field) => isFieldDirty(baseline, draft, field));
 }
 
+export function filterActiveConflicts(
+	conflictedFields: ProjectDraftField[],
+	baseline: ProjectSettingsDraft,
+	draft: ProjectSettingsDraft
+): ProjectDraftField[] {
+	return conflictedFields.filter((field) => isFieldDirty(baseline, draft, field));
+}
+
 /**
  * Reconcile a background SSE snapshot update for the currently open Project against the form's
- * loaded `baseline` and in-progress `draft`.
+ * loaded `baseline`, in-progress `draft`, and set of `locallyTouchedFields`.
  *
- * - Clean fields silently adopt the fresh remote value (so untouched forms never look dirty).
- * - Dirty fields preserve the operator's local edit while advancing the baseline to remote; if the
- *   remote value differs from both the previous baseline and the local draft, the field is reported
- *   in `conflictedFields` so the UI can warn the operator before saving.
+ * - Clean, untouched fields silently adopt the fresh remote value (so untouched forms never look dirty).
+ * - Dirty OR locally touched fields (including a toggle-back made while a save is in flight!)
+ *   preserve the operator's local edit while advancing the baseline to remote; if the remote value
+ *   differs from both the previous baseline and the local draft, the field is reported in
+ *   `conflictedFields`.
  */
 export function reconcileProjectSnapshotUpdate(
 	baseline: ProjectSettingsDraft,
 	draft: ProjectSettingsDraft,
-	remote: ProjectSettingsDraft
+	remote: ProjectSettingsDraft,
+	locallyTouchedFields: ReadonlySet<ProjectDraftField> = new Set()
 ): {
 	baseline: ProjectSettingsDraft;
 	draft: ProjectSettingsDraft;
@@ -83,9 +104,9 @@ export function reconcileProjectSnapshotUpdate(
 	const conflictedFields: ProjectDraftField[] = [];
 
 	for (const field of ALL_FIELDS) {
-		const dirty = isFieldDirty(baseline, draft, field);
+		const locallyOwned = isFieldDirty(baseline, draft, field) || locallyTouchedFields.has(field);
 		const remoteChanged = normalizedValue(remote, field) !== normalizedValue(baseline, field);
-		if (!dirty) {
+		if (!locallyOwned) {
 			(nextBaseline as Record<ProjectDraftField, unknown>)[field] = remote[field];
 			(nextDraft as Record<ProjectDraftField, unknown>)[field] = remote[field];
 		} else if (remoteChanged) {
@@ -133,6 +154,34 @@ export function buildDirtyProjectPatch(
 	}
 	if (isFieldDirty(baseline, draft, 'strict_arch_blocking')) {
 		patch.strict_arch_blocking = draft.strict_arch_blocking;
+	}
+	return patch;
+}
+
+/**
+ * Build a minimal partial `UpdateRepositorySettingsRequest` containing ONLY locally edited fields
+ * so editing a repository's branch or memory paths never overwrites a concurrently updated `arch_role`.
+ */
+export function buildDirtyRepoPatch(
+	repo: Repository,
+	draft: RepoSettingsDraft
+): UpdateRepositorySettingsRequest {
+	const patch: UpdateRepositorySettingsRequest = {};
+	const nextBranch = draft.default_branch.trim();
+	const nextRole = draft.arch_role.trim();
+	const prevPaths = repo.in_repo_memory_paths ?? [];
+	const pathsChanged =
+		draft.in_repo_memory_paths.length !== prevPaths.length ||
+		draft.in_repo_memory_paths.some((p, i) => p !== prevPaths[i]);
+
+	if (nextBranch !== repo.default_branch) {
+		patch.default_branch = nextBranch;
+	}
+	if (nextRole !== repo.arch_role) {
+		patch.arch_role = nextRole;
+	}
+	if (pathsChanged) {
+		patch.in_repo_memory_paths = draft.in_repo_memory_paths;
 	}
 	return patch;
 }

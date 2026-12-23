@@ -100,6 +100,21 @@ impl WorkspaceDiffReport {
     }
 }
 
+/// Newly created workspace resources owned strictly by a single preparation call, used for
+/// clean compensation on persistence conflict without ever deleting pre-existing reused worktrees
+/// or pre-existing Git branches (Phase D P1 #3).
+#[derive(Debug, Clone, Default)]
+pub struct NewlyCreatedWorkspaceResources {
+    pub worktrees: Vec<(String, PathBuf)>,
+    pub branches: Vec<(String, String)>,
+}
+
+impl NewlyCreatedWorkspaceResources {
+    pub fn is_empty(&self) -> bool {
+        self.worktrees.is_empty() && self.branches.is_empty()
+    }
+}
+
 /// Manages isolated per-requirement Git worktrees strictly over `NodeTransport`.
 pub struct WorktreeManager {
     work_root: PathBuf,
@@ -240,7 +255,7 @@ impl WorktreeManager {
         node_repo_overrides: &[NodeRepoOverride],
         topology: Option<&TopologyConfig>,
         base_ref_overrides: &std::collections::BTreeMap<String, String>,
-    ) -> EngineResult<(RequirementWorkspace, Vec<(String, PathBuf)>)> {
+    ) -> EngineResult<(RequirementWorkspace, NewlyCreatedWorkspaceResources)> {
         let mut resolved_repos = Vec::with_capacity(repos.len());
         let mut effective_overrides = base_ref_overrides.clone();
         for repo in repos {
@@ -312,7 +327,7 @@ impl WorktreeManager {
         req_slug: &str,
         repos: &[Repository],
         topology: Option<&TopologyConfig>,
-    ) -> EngineResult<(RequirementWorkspace, Vec<(String, PathBuf)>)> {
+    ) -> EngineResult<(RequirementWorkspace, NewlyCreatedWorkspaceResources)> {
         self.prepare_workspace_with_base_overrides_tracked(
             transport,
             project_slug,
@@ -363,7 +378,7 @@ impl WorktreeManager {
         repos: &[Repository],
         topology: Option<&TopologyConfig>,
         base_ref_overrides: &std::collections::BTreeMap<String, String>,
-    ) -> EngineResult<(RequirementWorkspace, Vec<(String, PathBuf)>)> {
+    ) -> EngineResult<(RequirementWorkspace, NewlyCreatedWorkspaceResources)> {
         validate_safe_slug("project_slug", project_slug)?;
         validate_safe_slug("req_id", req_id)?;
         validate_safe_slug("req_slug", req_slug)?;
@@ -599,38 +614,20 @@ impl WorktreeManager {
         .await;
 
         match build_result {
-            Ok(ws) => Ok((ws, created_for_rollback)),
+            Ok(ws) => Ok((
+                ws,
+                NewlyCreatedWorkspaceResources {
+                    worktrees: created_for_rollback,
+                    branches: created_branches_for_rollback,
+                },
+            )),
             Err(err) => {
-                let mut rollback_errs = self
-                    .rollback_created(transport, &created_for_rollback)
-                    .await;
+                let resources = NewlyCreatedWorkspaceResources {
+                    worktrees: created_for_rollback,
+                    branches: created_branches_for_rollback,
+                };
+                let mut rollback_errs = self.rollback_newly_created(transport, &resources).await;
                 rollback_errs.extend(rollback_probe_errors);
-                for (repo_path, br) in created_branches_for_rollback.iter().rev() {
-                    match transport
-                        .exec(
-                            &[
-                                "git".into(),
-                                "-C".into(),
-                                repo_path.clone(),
-                                "branch".into(),
-                                "-D".into(),
-                                br.clone(),
-                            ],
-                            None,
-                            GIT_TIMEOUT,
-                        )
-                        .await
-                    {
-                        Ok(out) if out.exit_code == 0 => {}
-                        Ok(out) => rollback_errs.push(format!(
-                            "delete branch `{br}` in `{repo_path}` failed: {}",
-                            out.stderr.trim()
-                        )),
-                        Err(e) => rollback_errs.push(format!(
-                            "delete branch `{br}` in `{repo_path}` transport error: {e}"
-                        )),
-                    }
-                }
                 if rollback_errs.is_empty() {
                     Err(err)
                 } else {
@@ -643,13 +640,41 @@ impl WorktreeManager {
         }
     }
 
-    /// Remove ONLY worktrees newly created by a failed attempt, leaving pre-existing reused worktrees untouched.
+    /// Remove ONLY worktrees and Git branches newly created by a failed attempt, leaving
+    /// pre-existing reused worktrees and pre-existing branches untouched (Phase D P1 #3).
     pub async fn rollback_newly_created(
         &self,
         transport: &dyn NodeTransport,
-        created: &[(String, PathBuf)],
+        created: &NewlyCreatedWorkspaceResources,
     ) -> Vec<String> {
-        self.rollback_created(transport, created).await
+        let mut errors = self.rollback_created(transport, &created.worktrees).await;
+        for (repo_path, br) in created.branches.iter().rev() {
+            match transport
+                .exec(
+                    &[
+                        "git".into(),
+                        "-C".into(),
+                        repo_path.clone(),
+                        "branch".into(),
+                        "-D".into(),
+                        br.clone(),
+                    ],
+                    None,
+                    GIT_TIMEOUT,
+                )
+                .await
+            {
+                Ok(out) if out.exit_code == 0 => {}
+                Ok(out) => errors.push(format!(
+                    "delete branch `{br}` in `{repo_path}` failed: {}",
+                    out.stderr.trim()
+                )),
+                Err(e) => errors.push(format!(
+                    "delete branch `{br}` in `{repo_path}` transport error: {e}"
+                )),
+            }
+        }
+        errors
     }
 
     async fn rollback_created(
