@@ -8320,7 +8320,12 @@ impl FactoryEngine {
                     stuck_attempt.id
                 ))
             })?;
-            let is_non_neg_int = |k: &str| obj.get(k).and_then(|v| v.as_u64()).is_some();
+            const MAX_SAFE_JS_INT: u64 = 9_007_199_254_740_991;
+            let is_non_neg_int = |k: &str| {
+                obj.get(k)
+                    .and_then(|v| v.as_u64())
+                    .is_some_and(|n| n <= MAX_SAFE_JS_INT)
+            };
             let is_bool = |k: &str| obj.get(k).and_then(|v| v.as_bool()).is_some();
             let is_non_neg_num = |k: &str| {
                 obj.get(k)
@@ -8329,14 +8334,27 @@ impl FactoryEngine {
             };
             let completed_verdict_ok = matches!(
                 obj.get("completedVerdict"),
-                None | Some(serde_json::Value::Null) | Some(serde_json::Value::String(_))
+                Some(serde_json::Value::Null) | Some(serde_json::Value::String(_))
             );
-            let pending_completion_ok = matches!(
-                obj.get("pendingCompletion"),
-                None | Some(serde_json::Value::Null) | Some(serde_json::Value::Object(_))
-            );
+            let pending_completion_ok = match obj.get("pendingCompletion") {
+                Some(serde_json::Value::Null) => true,
+                Some(serde_json::Value::Object(p)) => {
+                    let transition_ok = match p.get("transition") {
+                        None => true,
+                        Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+                        _ => false,
+                    };
+                    p.get("verdict").and_then(|v| v.as_str()).is_some()
+                        && transition_ok
+                        && p.get("summary").and_then(|v| v.as_str()).is_some()
+                        && p.get("ts_ms")
+                            .and_then(|v| v.as_f64())
+                            .is_some_and(|n| n.is_finite())
+                }
+                _ => false,
+            };
             let aborted_ok = match obj.get("aborted") {
-                None | Some(serde_json::Value::Null) => true,
+                None => true,
                 Some(v) => v.is_boolean(),
             };
             if !is_non_neg_int("inboxOffset")
@@ -8878,7 +8896,9 @@ impl FactoryEngine {
                 });
             }
 
-            let mut originals_backup: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+            let mut originals_backup: std::collections::BTreeMap<String, Option<Vec<u8>>> =
+                std::collections::BTreeMap::new();
+            let mut written_entries: Vec<String> = Vec::new();
             let mut write_err: Option<String> = None;
             if !staged_repairs.is_empty() {
                 if let Err(e) = self.transport.ensure_dir(&stuck_artifacts_dir).await {
@@ -8894,7 +8914,7 @@ impl FactoryEngine {
                         .await
                     {
                         Ok(Some((prev_bytes, false))) => {
-                            originals_backup.push((entry.clone(), Some(prev_bytes)));
+                            originals_backup.insert(entry.clone(), Some(prev_bytes));
                         }
                         Ok(Some((_, true))) => {
                             write_err = Some(format!(
@@ -8902,7 +8922,7 @@ impl FactoryEngine {
                             ));
                         }
                         Ok(None) => {
-                            originals_backup.push((entry.clone(), None));
+                            originals_backup.insert(entry.clone(), None);
                         }
                         Err(e) => {
                             write_err = Some(format!(
@@ -8922,23 +8942,69 @@ impl FactoryEngine {
                                 Some(format!("failed writing repaired artifact `{entry}`: {e}"));
                             break;
                         }
+                        written_entries.push(entry.clone());
                     }
                 }
             }
 
-            if let Some(w_err) = write_err {
-                for (entry, prev) in &originals_backup {
-                    if let Some(orig_bytes) = prev {
-                        let _ = self
-                            .transport
-                            .write_file_atomic(&stuck_artifacts_dir.join(entry), orig_bytes)
-                            .await;
+            async fn rollback_repaired_files(
+                transport: &dyn NodeTransport,
+                stuck_artifacts_dir: &Path,
+                written_entries: &[String],
+                originals_backup: &std::collections::BTreeMap<String, Option<Vec<u8>>>,
+            ) -> Vec<String> {
+                let mut errs = Vec::new();
+                for entry in written_entries.iter().rev() {
+                    let target = stuck_artifacts_dir.join(entry);
+                    match originals_backup.get(entry).and_then(|o| o.as_ref()) {
+                        Some(orig_bytes) => {
+                            if let Err(e) = transport.write_file_atomic(&target, orig_bytes).await {
+                                errs.push(format!("restore `{entry}` failed: {e}"));
+                            }
+                        }
+                        None => {
+                            let target_str = target.to_string_lossy().into_owned();
+                            match transport
+                                .exec(
+                                    &["rm".into(), "-f".into(), "--".into(), target_str],
+                                    None,
+                                    std::time::Duration::from_secs(10),
+                                )
+                                .await
+                            {
+                                Ok(out) if out.exit_code == 0 => {}
+                                Ok(out) => errs.push(format!(
+                                    "remove newly created `{entry}` failed: {}",
+                                    out.stderr.trim()
+                                )),
+                                Err(e) => {
+                                    errs.push(format!("remove newly created `{entry}` error: {e}"))
+                                }
+                            }
+                        }
                     }
                 }
-                let diag = format!(
+                errs
+            }
+
+            if let Some(w_err) = write_err {
+                let rb_errs = rollback_repaired_files(
+                    self.transport.as_ref(),
+                    &stuck_artifacts_dir,
+                    &written_entries,
+                    &originals_backup,
+                )
+                .await;
+                let mut diag = format!(
                     "Controller repair write failed for stage `{}`: {w_err}",
                     stuck_attempt.stage_id
                 );
+                if !rb_errs.is_empty() {
+                    diag.push_str(&format!(
+                        "; additionally rollback failed: {}",
+                        rb_errs.join("; ")
+                    ));
+                }
                 with_store(store, |s| {
                     s.commit_controller_diagnosis_atomic(
                         &run.id,
@@ -8977,18 +9043,23 @@ impl FactoryEngine {
             }) {
                 Ok(()) => {}
                 Err(err) => {
-                    for (entry, prev) in &originals_backup {
-                        if let Some(orig_bytes) = prev {
-                            let _ = self
-                                .transport
-                                .write_file_atomic(&stuck_artifacts_dir.join(entry), orig_bytes)
-                                .await;
-                        }
-                    }
-                    let diag = format!(
+                    let rb_errs = rollback_repaired_files(
+                        self.transport.as_ref(),
+                        &stuck_artifacts_dir,
+                        &written_entries,
+                        &originals_backup,
+                    )
+                    .await;
+                    let mut diag = format!(
                         "Controller requested re-ingest (`{controller_summary}`), but stage `{}` is not eligible: {err}",
                         stuck_attempt.stage_id
                     );
+                    if !rb_errs.is_empty() {
+                        diag.push_str(&format!(
+                            "; additionally rollback failed: {}",
+                            rb_errs.join("; ")
+                        ));
+                    }
                     with_store(store, |s| {
                         s.commit_controller_diagnosis_atomic(
                             &run.id,
@@ -9305,7 +9376,7 @@ impl FactoryEngine {
                 .read_bounded_contained_file(artifacts_dir, filename, max_bytes)
                 .await?
             {
-                Some((bytes, false)) if !bytes.is_empty() => {
+                Some((bytes, false)) => {
                     if let Some(rec) = rec_opt {
                         let actual = factory_memory::sha256_hex(&bytes);
                         if actual != rec.sha256 {
@@ -9315,12 +9386,14 @@ impl FactoryEngine {
                             )));
                         }
                     }
-                    Ok(Some(bytes))
+                    // Verify zero-byte files against their SHA-256 digest first, then normalize
+                    // empty content to `None` consistently with watcher completion reads!
+                    Ok(if bytes.is_empty() { None } else { Some(bytes) })
                 }
                 Some((_, true)) => Err(EngineError::InvalidState(format!(
                     "{filename} exceeded {max_bytes}-byte bound"
                 ))),
-                _ => {
+                None => {
                     if rec_opt.is_some() {
                         Err(EngineError::InvalidState(format!(
                             "registered artifact `{rel}` missing on disk"
@@ -9501,22 +9574,43 @@ impl FactoryEngine {
                 )));
             }
             let attempts = s.list_stage_attempts(Some(run_id))?;
+            // P1 #4 (r3): Track which `(change_id)` scopes currently have an active/non-retirable
+            // controller attempt (so if Change A has a live controller running while sibling
+            // Change B is stuck, operator recovery cleanly targets Change B instead of deadlocking!).
+            let mut blocked_scopes: std::collections::BTreeSet<Option<String>> =
+                std::collections::BTreeSet::new();
             let mut latest_by_scope: std::collections::BTreeMap<Option<String>, &StageAttempt> =
                 std::collections::BTreeMap::new();
             for a in &attempts {
                 if a.stage_id == CONTROLLER_RECOVER_STAGE_ID {
+                    let is_active_or_unconfirmed = matches!(
+                        a.status,
+                        StageAttemptStatus::Queued
+                            | StageAttemptStatus::Running
+                            | StageAttemptStatus::WaitingForHuman
+                            | StageAttemptStatus::PausedForTakeover
+                    ) || (a.status
+                        == StageAttemptStatus::NeedsIntervention
+                        && !s.is_attempt_process_exited(&a.id)?);
+                    if is_active_or_unconfirmed {
+                        blocked_scopes.insert(a.change_id.clone());
+                    }
                     continue;
                 }
                 latest_by_scope.insert(a.change_id.clone(), a);
             }
             latest_by_scope
-                .into_values()
-                .filter(|a| a.status == StageAttemptStatus::NeedsIntervention)
+                .into_iter()
+                .filter(|(scope, a)| {
+                    !blocked_scopes.contains(scope)
+                        && a.status == StageAttemptStatus::NeedsIntervention
+                })
+                .map(|(_, a)| a)
                 .max_by_key(|a| a.started_at_ms)
                 .cloned()
                 .ok_or_else(|| {
                     EngineError::InvalidState(format!(
-                        "run `{run_id}` has no current stage attempt in `needs_intervention`"
+                        "run `{run_id}` has no eligible stage attempt in `needs_intervention`"
                     ))
                 })
         })

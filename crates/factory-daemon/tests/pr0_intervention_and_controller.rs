@@ -1018,5 +1018,41 @@ async fn pr0_regression_bounds_abort_parity_schema_roundtrip_and_guards() {
         "operator retry_stage must cleanly retire a crashed/exited controller instead of permanently blocking"
     );
 
+    // 8. P0 #1 (r3): Malformed `bridge-cursor.json` (`takeoverActive: false` BUT `pendingCompletion: {}`)
+    //    MUST fail closed and veto teardown just like `factory-bridge.ts`!
+    std::fs::write(
+        tk_stage_dir.join("bridge-cursor.json"),
+        serde_json::json!({
+            "inboxOffset": 0,
+            "lastProcessedSeq": 0,
+            "initialPromptSent": true,
+            "takeoverActive": false,
+            "stageCompleted": false,
+            "completedVerdict": null,
+            "pendingCompletion": {},
+            "cumulativeCostUsd": 0.0,
+            "budgetExhausted": false,
+            "aborted": false,
+            "modelIndex": 0,
+            "failoverExhausted": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let r_malformed_cursor = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/runs/{}/intervene", tk_started.run_id))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"action":"retry_stage"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        r_malformed_cursor.status().is_client_error(),
+        "malformed pendingCompletion: {{}} in bridge-cursor.json MUST fail closed and veto teardown"
+    );
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

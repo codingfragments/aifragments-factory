@@ -1556,12 +1556,16 @@ function validatePlanYamlStructure(raw: string): string | null {
   if (!trimmed) {
     return "plan.yaml is empty";
   }
-  // 1. JSON / flow-style YAML root object (`{ ... }`)
+  // 1. JSON OR unquoted flow-style YAML root object (`{ plan_version: 1, ... }`)
   if (trimmed.startsWith("{")) {
     try {
       return validateParsedPlanObject(JSON.parse(trimmed));
     } catch {
-      // Fall through to block/YAML parser if flow YAML uses unquoted keys.
+      const flowRoot = parseYamlFlowValue(trimmed, 0);
+      if (!flowRoot || trimmed.slice(flowRoot.next).trim().length > 0) {
+        return formatPlanSchemaError(["flow-style root YAML mapping could not be parsed completely"]);
+      }
+      return validateParsedPlanObject(flowRoot.value);
     }
   }
 

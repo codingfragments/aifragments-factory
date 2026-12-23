@@ -1750,7 +1750,8 @@ impl FactoryStore {
                AND a.mux_handle_json IS NULL
                AND a.admitted_at_ms IS NULL
                AND COALESCE(a.transition_reason, '') != 'manual_m0_launch'
-               AND r.status NOT IN ('completed', 'failed', 'cancelled', 'needs_intervention', 'paused_for_takeover')
+               AND r.status NOT IN ('completed', 'failed', 'cancelled', 'paused_for_takeover')
+               AND (a.change_id IS NOT NULL OR r.status != 'needs_intervention')
                AND (a.change_id IS NULL OR (
                  c.status NOT IN ('merged', 'superseded', 'cancelled', 'paused_for_takeover', 'needs_intervention')
                  AND p.status = 'active'
@@ -2040,10 +2041,9 @@ impl FactoryStore {
             if rs == "paused_for_takeover" {
                 return Ok(HarnessAdmissionOutcome::DeferredForTakeover);
             }
-            if matches!(
-                rs.as_str(),
-                "completed" | "failed" | "cancelled" | "needs_intervention"
-            ) {
+            if matches!(rs.as_str(), "completed" | "failed" | "cancelled")
+                || (rs == "needs_intervention" && change_id.is_none())
+            {
                 return Ok(HarnessAdmissionOutcome::AlreadyNotQueued);
             }
 
