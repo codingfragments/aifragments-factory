@@ -1798,5 +1798,30 @@ async fn phase_d_missing_git_ref_custom_root_nesting_registration_overlap_and_ro
         assert_eq!(persisted.default_branch, "main");
     }
 
+    // Valid 150-char branch name accepted on URL-only repo AND its qualified managed-mirror ref
+    // `refs/remotes/origin/<branch>` (170 chars) passes `is_valid_git_ref_name` for workspace prep!
+    let long_branch = format!("release/{}", "a".repeat(142));
+    assert_eq!(long_branch.len(), 150);
+    let r_long_ok = app
+        .clone()
+        .oneshot(
+            Request::put(format!(
+                "/api/projects/{url_proj_id}/repositories/{url_repo_id}"
+            ))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({ "default_branch": long_branch }).to_string(),
+            ))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_long_ok.status(), StatusCode::OK);
+    let qualified_mirror_ref = format!("refs/remotes/origin/{long_branch}");
+    assert!(
+        is_valid_git_ref_name(&qualified_mirror_ref),
+        "qualified managed-mirror ref `{qualified_mirror_ref}` must remain valid for workspace prep"
+    );
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

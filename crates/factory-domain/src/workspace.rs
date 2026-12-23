@@ -42,7 +42,6 @@ pub enum WorkspaceError {
 /// rejected later by workspace preparation.
 pub fn is_valid_git_ref_name(value: &str) -> bool {
     if value.is_empty()
-        || value.len() > 160
         || value.starts_with('-')
         || value.starts_with('/')
         || value.ends_with('/')
@@ -74,6 +73,11 @@ pub fn normalize_default_branch_name(raw: &str) -> Result<String, String> {
         return Err("default_branch must not be empty".into());
     }
     let short = trimmed.strip_prefix("refs/heads/").unwrap_or(trimmed);
+    if short.len() > 160 {
+        return Err(format!(
+            "default_branch `{trimmed}` exceeds maximum length of 160 characters"
+        ));
+    }
     if short.starts_with("refs/") {
         return Err(format!(
             "default_branch `{trimmed}` must be a local branch name (qualified refs like `refs/tags/...` or `refs/remotes/...` are not allowed)"
