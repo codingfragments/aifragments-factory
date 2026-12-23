@@ -600,6 +600,13 @@ describe('FactoryMissionStore mode isolation, SSE reconnect resync & static gate
 			expect(fallbackStore.reconnecting).toBe(false);
 			expect(fallbackStore.workflowsLoaded).toBe(true);
 			expect(fallbackStore.workflows.length).toBe(10);
+			expect(fallbackStore.notice?.title).toBe('Static Demo Mode active');
+
+			// P2 #7: Switching back to Live dismisses the Static Demo notice cleanly!
+			await fallbackStore.connectLive();
+			expect(fallbackStore.staticMode).toBe(false);
+			expect(fallbackStore.notice).toBeNull();
+			fallbackStore.disconnectSse();
 		} finally {
 			vi.useRealTimers();
 		}
@@ -1557,5 +1564,105 @@ describe('Harness profiles & model catalog mode isolation (P0 #4 / P0 #5)', () =
 		});
 		expect(store.notice?.tone).toBe('warn');
 		expect(store.notice?.detail).toContain('optional initial prompt');
+	});
+
+	it('P1 #3 / #4 / #5: delayed refresh never masks SSE disconnect, disconnectSse aborts pending connectLive, and reconnect clears mutatingHarnessIds', async () => {
+		const liveSnap = createStaticDemoSnapshot();
+		liveSnap.demo_mode = false;
+
+		// 1. P1 #3: In-flight refreshState() resolving AFTER SSE error MUST NOT restore connected=true!
+		let resolveRefresh!: (r: Response) => void;
+		let stateCalls = 0;
+		vi.stubGlobal('EventSource', FakeEventSource);
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((input: string) => {
+				if (input.endsWith('/api/state')) {
+					stateCalls += 1;
+					if (stateCalls === 1) {
+						return Promise.resolve(
+							new Response(JSON.stringify(liveSnap), {
+								status: 200,
+								headers: { 'content-type': 'application/json' }
+							})
+						);
+					}
+					return new Promise<Response>((res) => {
+						resolveRefresh = res;
+					});
+				}
+				return Promise.resolve(
+					new Response(JSON.stringify({ workflows: [], sessions: [] }), {
+						status: 200,
+						headers: { 'content-type': 'application/json' }
+					})
+				);
+			})
+		);
+
+		const store = new FactoryMissionStore();
+		await store.connectLive();
+		expect(store.connected).toBe(true);
+
+		const pendingRefresh = store.refreshState();
+		const es = FakeEventSource.instances[FakeEventSource.instances.length - 1]!;
+		es.onerror?.();
+		expect(store.connected).toBe(false);
+		expect(store.reconnecting).toBe(true);
+
+		resolveRefresh(
+			new Response(JSON.stringify(liveSnap), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			})
+		);
+		await pendingRefresh;
+		expect(store.connected).toBe(false);
+		expect(store.reconnecting).toBe(true);
+
+		// 2. P1 #5: Reconnecting while a harness is mid-mutation MUST clear mutatingHarnessIds!
+		store.mutatingHarnessIds = { 'pi-plain': true };
+		expect(store.isHarnessMutating('pi-plain')).toBe(true);
+		stateCalls = 0;
+		await store.connectLive({ isRetry: true });
+		expect(store.isHarnessMutating('pi-plain')).toBe(false);
+		store.disconnectSse();
+
+		// 3. P1 #4: Public disconnectSse() during pending connectLive() MUST NOT open SSE on resolve or schedule retry on reject!
+		FakeEventSource.instances = [];
+		let resolvePending!: (r: Response) => void;
+		let rejectPending!: (err: unknown) => void;
+		let callMode: 'resolve' | 'reject' = 'resolve';
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(
+				() =>
+					new Promise<Response>((res, rej) => {
+						if (callMode === 'resolve') resolvePending = res;
+						else rejectPending = rej;
+					})
+			)
+		);
+
+		const store2 = new FactoryMissionStore();
+		const pRes = store2.connectLive();
+		store2.disconnectSse();
+		resolvePending(
+			new Response(JSON.stringify(liveSnap), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			})
+		);
+		await pRes;
+		expect(FakeEventSource.instances).toHaveLength(0);
+		expect(store2.connected).toBe(false);
+
+		callMode = 'reject';
+		const pRej = store2.connectLive();
+		store2.disconnectSse();
+		rejectPending(new Error('ECONNREFUSED'));
+		await pRej;
+		expect(store2.reconnecting).toBe(false);
+		expect(FakeEventSource.instances).toHaveLength(0);
 	});
 });

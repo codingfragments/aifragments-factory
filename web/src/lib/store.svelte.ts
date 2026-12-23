@@ -191,6 +191,7 @@ export class FactoryMissionStore {
 	private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 	private reconnectAttempt = 0;
 	private reconnectWakeHandler: (() => void) | null = null;
+	private staticDemoNoticeId: number | null = null;
 	private noticeCounter = 1;
 	/** Monotonic token incremented on every mode switch to invalidate all in-flight live requests (P1-10). */
 	private modeGeneration = 0;
@@ -277,12 +278,29 @@ export class FactoryMissionStore {
 		}, delay);
 	}
 
+	private teardownLiveTransport(): void {
+		this.clearReconnectLoop();
+		if (this.liveTransport) {
+			this.liveTransport.stop();
+			this.liveTransport = null;
+		}
+	}
+
 	private resetGeneration(): { gen: number; signal: AbortSignal } {
 		this.modeGeneration += 1;
 		this.refreshGeneration += 1;
+		this.catalogGeneration += 1;
+		// P1 #5: Always reset generation-scoped transient mutation/loading flags so aborted
+		// harness/catalog operations never permanently lock a harness across reconnects!
+		this.mutatingHarnessIds = {};
+		this.harnessTestsLoading = false;
+		this.harnessTestReadSeq += 1;
+		this.harnessTestMutationSeq += 1;
+		this.harnessCatalogReadSeq.clear();
+		this.harnessCatalogMutationSeq.clear();
 		this.modeAbortController?.abort();
 		this.modeAbortController = new AbortController();
-		this.disconnectSse();
+		this.teardownLiveTransport();
 		return { gen: this.modeGeneration, signal: this.modeAbortController.signal };
 	}
 
@@ -302,12 +320,6 @@ export class FactoryMissionStore {
 		this.runEvents = deepClonePlain(STATIC_DEMO_EVENTS);
 		this.harnessCatalogs = deepClonePlain(STATIC_DEMO_HARNESS_CATALOGS);
 		this.harnessTests = [];
-		this.harnessTestsLoading = false;
-		this.harnessTestReadSeq += 1;
-		this.harnessTestMutationSeq += 1;
-		this.harnessCatalogReadSeq.clear();
-		this.harnessCatalogMutationSeq.clear();
-		this.mutatingHarnessIds = {};
 		this.artifactContents = {};
 		this.snapshotGeneration += 1;
 		this.showNotice(
@@ -315,6 +327,7 @@ export class FactoryMissionStore {
 			'Static Demo Mode active',
 			'Running locally against deterministic fixtures (no factoryd required).'
 		);
+		this.staticDemoNoticeId = this.notice?.id ?? null;
 	}
 
 	async connectLive(opts?: { isRetry?: boolean }): Promise<void> {
@@ -324,6 +337,11 @@ export class FactoryMissionStore {
 		this.staticMode = false;
 		this.connected = false;
 		this.loading = !isRetry || !this.hasLiveSnapshot;
+		// P2 #7: Dismiss only the mode-specific Static Demo banner when returning to Live!
+		if (this.staticDemoNoticeId !== null && this.notice?.id === this.staticDemoNoticeId) {
+			this.notice = null;
+			this.staticDemoNoticeId = null;
+		}
 		if (!isRetry) {
 			this.reconnectAttempt = 0;
 			this.lastError = null;
@@ -335,12 +353,6 @@ export class FactoryMissionStore {
 			this.runEvents = {};
 			this.harnessCatalogs = {};
 			this.harnessTests = [];
-			this.harnessTestsLoading = false;
-			this.harnessTestReadSeq += 1;
-			this.harnessTestMutationSeq += 1;
-			this.harnessCatalogReadSeq.clear();
-			this.harnessCatalogMutationSeq.clear();
-			this.mutatingHarnessIds = {};
 			this.artifactContents = {};
 			this.workflows = [];
 			this.workflowsLoaded = false;
@@ -353,6 +365,7 @@ export class FactoryMissionStore {
 				return;
 			}
 			this.applyLiveSnapshot(snap, false);
+			this.connected = true;
 			this.reconnecting = false;
 			this.reconnectAttempt = 0;
 			this.lastError = null;
@@ -362,8 +375,13 @@ export class FactoryMissionStore {
 			void this.loadAllHarnessCatalogs();
 			void this.loadHarnessTests();
 			this.subscribeSse(gen);
-			// Broadcast fresh snapshot to any sibling follower tabs once transport is attached.
-			this.liveTransport?.broadcastSnapshot(snap);
+			// P1 #1: Only the authoritative leader broadcasts snapshots; a newly joined follower
+			// requests a catch-up refresh from the leader to close any initial GET -> SSE gap!
+			if (this.liveTransport?.isLeader) {
+				this.liveTransport.broadcastSnapshot(snap);
+			} else {
+				this.liveTransport?.requestLeaderRefresh();
+			}
 			if (this.activeRunId) {
 				void this.loadRunEvents(this.activeRunId);
 			}
@@ -384,12 +402,13 @@ export class FactoryMissionStore {
 		}
 	}
 
-	private applyLiveSnapshot(snap: FactorySnapshot, broadcast: boolean): void {
+	/**
+	 * Apply a fetched/remote live `FactorySnapshot` WITHOUT mutating connection lifecycle status
+	 * (`connected` / `reconnecting`), which is strictly owned by `connectLive` & SSE open/error (P1 #3).
+	 */
+	private applyLiveSnapshot(snap: FactorySnapshot, broadcastIfLeader: boolean): void {
 		this.snapshot = snap;
-		this.connected = true;
-		this.reconnecting = false;
 		this.hasLiveSnapshot = true;
-		this.lastError = null;
 		const validIds = new Set((snap.harness_profiles ?? []).map((h) => h.id));
 		const pruned: Record<string, HarnessCatalogSnapshot> = {};
 		for (const [k, v] of Object.entries(this.harnessCatalogs)) {
@@ -409,8 +428,8 @@ export class FactoryMissionStore {
 			}
 		}
 		this.harnessCatalogs = pruned;
-		if (broadcast) {
-			this.liveTransport?.broadcastSnapshot(snap);
+		if (broadcastIfLeader && this.liveTransport?.isLeader) {
+			this.liveTransport.broadcastSnapshot(snap);
 		}
 	}
 
@@ -424,7 +443,12 @@ export class FactoryMissionStore {
 			if (gen !== this.modeGeneration || refGen !== this.refreshGeneration) {
 				return;
 			}
+			// P1 #1: Leader broadcasts directly; follower applies locally and asks leader to broadcast
+			// its own authoritative refresh so stale follower snapshots can NEVER regress leader/peers!
 			this.applyLiveSnapshot(snap, true);
+			if (this.liveTransport && !this.liveTransport.isLeader) {
+				this.liveTransport.requestLeaderRefresh();
+			}
 		} catch (err) {
 			if (gen !== this.modeGeneration) return;
 			this.lastError = String(err);
@@ -460,7 +484,7 @@ export class FactoryMissionStore {
 	}
 
 	private subscribeSse(gen: number): void {
-		this.disconnectSse();
+		this.teardownLiveTransport();
 		const transport = new SharedLiveTransport(DEFAULT_API_BASE, {
 			onSseOpen: (isLeader) => {
 				if (gen !== this.modeGeneration) {
@@ -524,12 +548,20 @@ export class FactoryMissionStore {
 			},
 			onRemoteSnapshot: (snap) => {
 				if (gen !== this.modeGeneration || this.staticMode) return;
+				// P1 #3: Apply follower snapshot without falsely flipping `connected` when disconnected!
 				this.applyLiveSnapshot(snap, false);
+			},
+			onLeaderRefreshRequested: () => {
+				if (gen !== this.modeGeneration || this.staticMode) return;
+				void this.refreshState();
 			},
 			onSseError: (_isLeader) => {
 				if (gen !== this.modeGeneration) return;
 				this.connected = false;
 				this.reconnecting = true;
+				// P1 #3: Invalidate any in-flight refreshState() so a stale response settling after
+				// disconnect cannot overwrite or mask the disconnected state!
+				this.refreshGeneration += 1;
 				// P1: Advance `catalogGeneration` AND clear cached specs on SSE disconnect so any
 				// in-flight `/api/workflows` response that settles after disconnect is discarded!
 				this.catalogGeneration += 1;
@@ -541,12 +573,12 @@ export class FactoryMissionStore {
 		transport.start();
 	}
 
+	/** Public teardown (e.g. layout unmount): invalidates active generation, aborts in-flight work, and stops transport (P1 #4). */
 	disconnectSse(): void {
-		this.clearReconnectLoop();
-		if (this.liveTransport) {
-			this.liveTransport.stop();
-			this.liveTransport = null;
-		}
+		this.resetGeneration();
+		this.connected = false;
+		this.reconnecting = false;
+		this.loading = false;
 	}
 
 	async launchStage(payload: LaunchStageRequest): Promise<string | null> {

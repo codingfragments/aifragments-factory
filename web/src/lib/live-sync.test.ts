@@ -1,10 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createStaticDemoSnapshot } from './demo-snapshot';
 import { SharedLiveTransport, type SyncBusMessage } from './live-sync';
 
 class FakeEventSource {
 	static instances: FakeEventSource[] = [];
 	url: string;
+	readyState = 0;
 	closed = false;
 	onopen: ((ev: Event) => void) | null = null;
 	onmessage: ((ev: MessageEvent) => void) | null = null;
@@ -17,6 +18,7 @@ class FakeEventSource {
 
 	close(): void {
 		this.closed = true;
+		this.readyState = 2;
 	}
 }
 
@@ -123,13 +125,14 @@ class FakeLockManager {
 }
 
 describe('SharedLiveTransport (multi-tab single-leader SSE)', () => {
-	it('elects exactly ONE EventSource across 3 tabs, broadcasts SSE & snapshots, and fails over when leader closes', async () => {
+	it('elects ONE leader across 3 tabs, enforces leader-only snapshot authority, supports follower refresh requests, and fails over cleanly', async () => {
 		FakeEventSource.instances = [];
 		FakeBroadcastChannel.channels.clear();
 		const locks = new FakeLockManager();
 
 		const eventsByTab: Record<string, string[]> = { t1: [], t2: [], t3: [] };
 		const snapshotsByTab: Record<string, number> = { t1: 0, t2: 0, t3: 0 };
+		let leaderRefreshRequests = 0;
 
 		const makeTab = (name: string) =>
 			new SharedLiveTransport(
@@ -140,6 +143,9 @@ describe('SharedLiveTransport (multi-tab single-leader SSE)', () => {
 					onSseEvent: (ev, isLeader) => eventsByTab[name].push(`${ev.event_type}:${isLeader}`),
 					onRemoteSnapshot: () => {
 						snapshotsByTab[name] += 1;
+					},
+					onLeaderRefreshRequested: () => {
+						leaderRefreshRequests += 1;
 					}
 				},
 				{
@@ -156,13 +162,11 @@ describe('SharedLiveTransport (multi-tab single-leader SSE)', () => {
 		t2.start();
 		t3.start();
 
-		// Strictly ONE EventSource opened across all 3 tabs!
 		expect(FakeEventSource.instances).toHaveLength(1);
 		expect(t1.isLeader).toBe(true);
 		expect(t2.isLeader).toBe(false);
 		expect(t3.isLeader).toBe(false);
 
-		// Leader SSE open + event propagate to followers cleanly
 		const es1 = FakeEventSource.instances[0];
 		es1.onopen?.(new Event('open'));
 		es1.onmessage?.({
@@ -173,7 +177,15 @@ describe('SharedLiveTransport (multi-tab single-leader SSE)', () => {
 		expect(eventsByTab.t2).toEqual(['open:false', 'state_updated:false']);
 		expect(eventsByTab.t3).toEqual(['open:false', 'state_updated:false']);
 
-		// Leader broadcasts snapshot -> followers receive without extra HTTP fetches
+		// P1 #1: Follower calling broadcastSnapshot() MUST be a no-op (never overwrites leader or peers!)
+		t2.broadcastSnapshot(createStaticDemoSnapshot());
+		expect(snapshotsByTab).toEqual({ t1: 0, t2: 0, t3: 0 });
+
+		// Follower requesting a refresh notifies the authoritative leader!
+		t2.requestLeaderRefresh();
+		expect(leaderRefreshRequests).toBe(1);
+
+		// Leader broadcasts snapshot -> followers receive it; leader does not overwrite itself
 		t1.broadcastSnapshot(createStaticDemoSnapshot());
 		expect(snapshotsByTab).toEqual({ t1: 0, t2: 1, t3: 1 });
 
@@ -190,5 +202,98 @@ describe('SharedLiveTransport (multi-tab single-leader SSE)', () => {
 
 		t2.stop();
 		t3.stop();
+	});
+
+	it('P1 #2: recreates EventSource with bounded backoff on terminal EventSource.CLOSED without duplicate streams', async () => {
+		vi.useFakeTimers();
+		try {
+			FakeEventSource.instances = [];
+			FakeBroadcastChannel.channels.clear();
+			const locks = new FakeLockManager();
+
+			const log: string[] = [];
+			const t1 = new SharedLiveTransport(
+				'http://127.0.0.1:4170',
+				{
+					onSseOpen: () => log.push('open'),
+					onSseError: () => log.push('error'),
+					onSseEvent: () => {},
+					onRemoteSnapshot: () => {}
+				},
+				{
+					EventSourceCtor: FakeEventSource as unknown as typeof EventSource,
+					BroadcastChannelCtor: FakeBroadcastChannel as unknown as typeof BroadcastChannel,
+					locks: locks as unknown as Pick<LockManager, 'request'>
+				}
+			);
+			t1.start();
+			expect(FakeEventSource.instances).toHaveLength(1);
+
+			// Simulate terminal CLOSED failure where native EventSource stops retrying
+			const es1 = FakeEventSource.instances[0];
+			es1.readyState = 2;
+			es1.onerror?.(new Event('error'));
+			expect(log).toEqual(['error']);
+			expect(es1.closed).toBe(true);
+
+			// After 1s backoff, leader recreates ONE replacement stream cleanly
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(FakeEventSource.instances).toHaveLength(2);
+			const es2 = FakeEventSource.instances[1];
+			expect(es2.closed).toBe(false);
+			es2.onopen?.(new Event('open'));
+			expect(log).toEqual(['error', 'open']);
+
+			t1.stop();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('P2 #6: isolates tabs completely when BroadcastChannel exists without usable Web Locks', () => {
+		FakeEventSource.instances = [];
+		FakeBroadcastChannel.channels.clear();
+
+		const eventsA: string[] = [];
+		const eventsB: string[] = [];
+		const tA = new SharedLiveTransport(
+			'http://127.0.0.1:4170',
+			{
+				onSseOpen: () => eventsA.push('open'),
+				onSseError: () => eventsA.push('error'),
+				onSseEvent: (e) => eventsA.push(e.event_type),
+				onRemoteSnapshot: () => eventsA.push('snap')
+			},
+			{
+				EventSourceCtor: FakeEventSource as unknown as typeof EventSource,
+				BroadcastChannelCtor: FakeBroadcastChannel as unknown as typeof BroadcastChannel,
+				locks: undefined
+			}
+		);
+		const tB = new SharedLiveTransport(
+			'http://127.0.0.1:4170',
+			{
+				onSseOpen: () => eventsB.push('open'),
+				onSseError: () => eventsB.push('error'),
+				onSseEvent: (e) => eventsB.push(e.event_type),
+				onRemoteSnapshot: () => eventsB.push('snap')
+			},
+			{
+				EventSourceCtor: FakeEventSource as unknown as typeof EventSource,
+				BroadcastChannelCtor: FakeBroadcastChannel as unknown as typeof BroadcastChannel,
+				locks: undefined
+			}
+		);
+		tA.start();
+		tB.start();
+
+		expect(FakeEventSource.instances).toHaveLength(2);
+		FakeEventSource.instances[0].onerror?.(new Event('error'));
+		// Tab A's error MUST NOT cross-broadcast and mark Tab B disconnected!
+		expect(eventsA).toEqual(['error']);
+		expect(eventsB).toEqual([]);
+
+		tA.stop();
+		tB.stop();
 	});
 });
