@@ -58,9 +58,7 @@
 					.sort((a, b) => b.version - a.version)
 			: []
 	);
-	const activePlan = $derived(
-		plans.find((p) => p.status === 'active') ?? plans.find((p) => p.status === 'draft') ?? plans[0]
-	);
+	const activePlan = $derived(plans.find((p) => p.status === 'active') ?? plans[0]);
 	const changes = $derived(
 		run
 			? (missionStore.snapshot.changes ?? []).filter(
