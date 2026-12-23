@@ -7738,7 +7738,40 @@ impl FactoryEngine {
                     "pr-result.json exceeded maximum size (256 KiB)".into(),
                 ));
             }
-            let entries = parse_pr_result_json(&bytes)?;
+            // P0 #1: Verify recorded SHA-256 digest of `artifacts/pr-result.json` BEFORE parsing so
+            // tampered or unregistered files NEVER classify as auto-recoverable `InvalidArtifactSchema`!
+            let recorded_sha: Option<String> = with_store(store, |s| {
+                Ok(s.list_artifacts()?
+                    .into_iter()
+                    .find(|a| {
+                        a.attempt_id == completed_attempt.id
+                            && a.rel_path == "artifacts/pr-result.json"
+                    })
+                    .map(|a| a.sha256))
+            })?;
+            let actual_sha = factory_memory::sha256_hex(&bytes);
+            let verified_digest = match recorded_sha.as_deref() {
+                Some(expected) => {
+                    if expected != actual_sha {
+                        return Err(EngineError::InvalidState(format!(
+                            "pr-result.json SHA-256 digest mismatch (expected {expected}, got {actual_sha})"
+                        )));
+                    }
+                    true
+                }
+                None => false,
+            };
+            let entries = match parse_pr_result_json(&bytes) {
+                Ok(v) => v,
+                Err(EngineError::InvalidArtifactSchema { artifact, reason })
+                    if !verified_digest =>
+                {
+                    return Err(EngineError::InvalidState(format!(
+                        "malformed unregistered {artifact}: {reason}"
+                    )));
+                }
+                Err(e) => return Err(e),
+            };
             let topology = load_optional_topology(project)?;
             with_store(store, |s| {
                 let change = s
@@ -9709,9 +9742,15 @@ impl FactoryEngine {
         )
         .await?
         {
-            Some(bytes) => Some(String::from_utf8(bytes).map_err(|e| {
-                EngineError::InvalidState(format!("non-UTF-8 memory-proposals.json: {e}"))
-            })?),
+            Some(bytes) => {
+                let text = String::from_utf8(bytes).map_err(|e| {
+                    EngineError::InvalidState(format!("non-UTF-8 memory-proposals.json: {e}"))
+                })?;
+                // P1: Validate `memory-proposals.json` schema in post-repair controller reingest
+                // too so a no-op controller `reingest` can never bypass V2 memory schema validation!
+                parse_memory_proposals(&text, "validate", attempt_id, 0)?;
+                Some(text)
+            }
             None => None,
         };
         Ok((llm_arch, docs_diff, mem_props))
@@ -10651,8 +10690,11 @@ pub fn parse_pr_result_json(bytes: &[u8]) -> EngineResult<Vec<PrResultEntryJson>
         List(Vec<PrResultEntryJson>),
         Wrapped { prs: Vec<PrResultEntryJson> },
     }
-    let parsed: PrResultFile = serde_json::from_slice(bytes)
-        .map_err(|e| EngineError::InvalidState(format!("malformed pr-result.json: {e}")))?;
+    let parsed: PrResultFile =
+        serde_json::from_slice(bytes).map_err(|e| EngineError::InvalidArtifactSchema {
+            artifact: "pr-result.json",
+            reason: e.to_string(),
+        })?;
     Ok(match parsed {
         PrResultFile::List(v) => v,
         PrResultFile::Wrapped { prs } => prs,
@@ -10705,6 +10747,40 @@ pub fn render_canonical_pr_result_example(repo_id: &str) -> String {
     .unwrap_or_else(|_| "[]".into())
 }
 
+/// Render a canonical, parser-verified `arch-check.json` (`ArchCheckReport`) example.
+pub fn render_canonical_arch_check_example(repo_slug: &str) -> String {
+    serde_json::to_string_pretty(&serde_json::json!({
+        "verdict": "pass",
+        "violations": [
+            {
+                "severity": "advisory",
+                "origin": "llm_inferred",
+                "rule_ref": "boundary-check",
+                "repo": repo_slug,
+                "file": "src/index.ts",
+                "summary": "Optional advisory finding (use empty `[]` when clean)",
+                "suggested_fix": "Optional concrete recommendation"
+            }
+        ]
+    }))
+    .unwrap_or_else(|_| "{\"verdict\":\"pass\",\"violations\":[]}".into())
+}
+
+/// Render a canonical, parser- and promotion-verified `memory-proposals.json` example matching
+/// `parse_memory_proposals` and `factory-memory` promotion path rules (`repos/<repo_slug>/...`).
+pub fn render_canonical_memory_proposals_example(repo_slug: &str) -> String {
+    serde_json::to_string_pretty(&serde_json::json!([
+        {
+            "target_layer": "repository",
+            "scope_id": repo_slug,
+            "target_path": format!("repos/{repo_slug}/conventions.md"),
+            "rationale": "Capture durable repo convention learned during this run (or emit `[]` when none).",
+            "diff_markdown": "## Notes\n- Keep shared types in canonical module."
+        }
+    ]))
+    .unwrap_or_else(|_| "[]".into())
+}
+
 fn append_expected_artifact_schemas(
     out: &mut String,
     outputs: &[String],
@@ -10723,6 +10799,7 @@ fn append_expected_artifact_schemas(
                 .join(", ")
         )
     };
+    let sample_repo_slug = repo_slugs.first().copied().unwrap_or("repo-slug");
 
     if outputs
         .iter()
@@ -10743,6 +10820,23 @@ fn append_expected_artifact_schemas(
 
     if outputs
         .iter()
+        .any(|o| o.trim().trim_start_matches("artifacts/") == "arch-check.json")
+    {
+        let example = render_canonical_arch_check_example(sample_repo_slug);
+        out.push_str(
+            "\n\n## Required `arch-check.json` Schema (strictly validated by coordinator)\n",
+        );
+        out.push_str(
+            "Emit `arch-check.json` via `factory_emit_artifact(name=\"arch-check.json\", content=...)` using EXACTLY `verdict` (`\"pass\" | \"warn\" | \"fail\"`) and `violations` (array, `[]` when clean) — do NOT use `\"status\"` in place of `\"verdict\"`:\n```json\n",
+        );
+        out.push_str(&example);
+        out.push_str(
+            "\n```\nAllowed violation enums: `severity` ∈ `{\"hard_blocker\", \"advisory\"}`, `origin` ∈ `{\"declared_rule\", \"llm_inferred\"}`. Every violation object requires string fields: `severity`, `origin`, `rule_ref`, `repo`, `file`, `summary`, `suggested_fix`.",
+        );
+    }
+
+    if outputs
+        .iter()
         .any(|o| o.trim().trim_start_matches("artifacts/") == "pr-result.json")
     {
         let sample_repo_id = workspace
@@ -10751,9 +10845,37 @@ fn append_expected_artifact_schemas(
             .map(|r| r.repo_id.as_str())
             .unwrap_or("repo-id");
         let example = render_canonical_pr_result_example(sample_repo_id);
-        out.push_str("\n\n## Required `pr-result.json` Schema\n");
+        let repo_map = workspace
+            .repos
+            .iter()
+            .map(|r| format!("`{}` -> `repo_id: \"{}\"`", r.slug, r.repo_id))
+            .collect::<Vec<_>>()
+            .join(", ");
         out.push_str(
-            "Emit `pr-result.json` via `factory_emit_artifact` as a JSON array (or `{\"prs\": [...]}`) using exact `repo_id` values:\n```json\n",
+            "\n\n## Required `pr-result.json` Schema (strictly validated by coordinator)\n",
+        );
+        out.push_str(
+            "Emit `pr-result.json` via `factory_emit_artifact(name=\"pr-result.json\", content=...)` as a JSON array (or `{\"prs\": [...]}`) with required fields `repo_id`, `branch`, `base_branch`, `pr_number` (integer), `head_sha`, and optional `pr_url`:\n```json\n",
+        );
+        out.push_str(&example);
+        out.push_str("\n```");
+        if !repo_map.is_empty() {
+            out.push_str("\nValid repository IDs for this Run: ");
+            out.push_str(&repo_map);
+            out.push('.');
+        }
+    }
+
+    if outputs
+        .iter()
+        .any(|o| o.trim().trim_start_matches("artifacts/") == "memory-proposals.json")
+    {
+        let example = render_canonical_memory_proposals_example(sample_repo_slug);
+        out.push_str(
+            "\n\n## Required `memory-proposals.json` Schema (strictly validated by coordinator)\n",
+        );
+        out.push_str(
+            "Emit `memory-proposals.json` via `factory_emit_artifact(name=\"memory-proposals.json\", content=...)` as a JSON array (`[]` if no durable memory updates). Allowed `target_layer` values: `\"global\" | \"project\" | \"repository\" | \"workflow_type\" | \"persona\"` (never `\"task\"`):\n```json\n",
         );
         out.push_str(&example);
         out.push_str("\n```");

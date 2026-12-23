@@ -1275,3 +1275,929 @@ async fn pr0_regression_bounds_abort_parity_schema_roundtrip_and_guards() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+const ARCH_AND_PR_V2_YAML: &str = r#"
+id: arch-and-pr-v2
+version: 2
+workflow_family: feature-sdlc
+stages:
+  - id: test_review
+    label: "Test & Arch Review"
+    kind: harness
+    board_column: verify
+    persona: adversarial-reviewer
+    max_retries: 2
+    outputs: [arch-check.json]
+    transitions:
+      pass: push_pr
+  - id: push_pr
+    label: "Push PR"
+    kind: harness
+    board_column: pr_and_merge
+    persona: release-operator
+    max_retries: 2
+    outputs: [pr-result.json]
+    transitions:
+      pass: doc
+  - id: doc
+    label: "Closing Docs"
+    kind: harness
+    board_column: pr_and_merge
+    persona: docs-curator
+    max_retries: 1
+    outputs: [docs-summary.md, memory-proposals.json]
+    transitions:
+      pass: $completed
+"#;
+
+const PUSH_PR_FIRST_V2_YAML: &str = r#"
+id: push-pr-first-v2
+version: 2
+workflow_family: feature-sdlc
+stages:
+  - id: push_pr
+    label: "Push PR"
+    kind: harness
+    board_column: pr_and_merge
+    persona: release-operator
+    max_retries: 2
+    outputs: [pr-result.json]
+    transitions:
+      pass: pr_review_wait
+  - id: pr_review_wait
+    label: "PR Review Wait"
+    kind: wait
+    board_column: pr_and_merge
+    max_cycles: 3
+    sensor:
+      plugin: pr-sensor
+      poll_interval_secs: 90
+      config: {}
+    transitions:
+      merged_externally: $completed
+"#;
+
+#[tokio::test]
+async fn artifact_schema_prompt_roundtrip_and_typed_auto_controller_vs_tamper_guard() {
+    // 1. Canonical rendered examples round-trip through the real production parsers!
+    let arch_ex = factory_engine::render_canonical_arch_check_example("todoapp");
+    let parsed_arch: ArchCheckReport =
+        serde_json::from_str(&arch_ex).expect("canonical arch-check.json must deserialize cleanly");
+    assert_eq!(parsed_arch.verdict, ArchCheckVerdict::Pass);
+    assert_eq!(parsed_arch.violations.len(), 1);
+
+    let mem_ex = factory_engine::render_canonical_memory_proposals_example("todoapp");
+    let parsed_mem = factory_engine::parse_memory_proposals(&mem_ex, "run-1", "att-1", 1000)
+        .expect("canonical memory-proposals.json must parse cleanly");
+    assert_eq!(parsed_mem.len(), 1);
+    assert!(
+        parsed_mem[0].target_path.starts_with("repos/todoapp/"),
+        "canonical repository memory proposal must use promotable repos/<slug>/... prefix: {}",
+        parsed_mem[0].target_path
+    );
+    // Verify canonical memory example actually promotes through real MemoryRepository validation!
+    {
+        let promo_tmp = std::env::temp_dir().join(format!(
+            "factory-mem-promo-check-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        init_git_repo(&promo_tmp);
+        let mem_repo = factory_memory::MemoryRepository::open(&promo_tmp).unwrap();
+        let mut accepted = parsed_mem[0].clone();
+        accepted.status = MemoryProposalStatus::Accepted;
+        factory_memory::apply_memory_promotion(&mem_repo, &accepted, "todoapp").expect(
+            "canonical memory-proposals.json example MUST pass real apply_memory_promotion",
+        );
+        let _ = std::fs::remove_dir_all(&promo_tmp);
+    }
+
+    let pr_ex = factory_engine::render_canonical_pr_result_example("repo-1");
+    let parsed_pr = factory_engine::parse_pr_result_json(pr_ex.as_bytes())
+        .expect("canonical pr-result.json must parse cleanly");
+    assert_eq!(parsed_pr.len(), 1);
+
+    // 2. Live daemon checks:
+    //    - test_review stage-prompt.md injects canonical `arch-check.json` schema (`"verdict"`).
+    //    - Valid-digest malformed `arch-check.json` (`{"status":"pass"}`) auto-spawns `factory-controller`!
+    //    - SHA-256 tampered `arch-check.json` escalates to NeedsIntervention and NEVER auto-spawns controller!
+    //    - Valid-digest malformed `pr-result.json` auto-spawns `factory-controller`, whereas
+    //      foreign `repo_id` (`InvalidState`) NEVER auto-spawns controller!
+    let tmp = std::env::temp_dir().join(format!(
+        "factoryd-arch-guard-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let cfg_dir = tmp.join("cfg");
+    let repo_dir = tmp.join("repo");
+    init_git_repo(&repo_dir);
+    config_dir::init_config_dir(&cfg_dir, &config_dir::ConfigInitOptions { empty: false }).unwrap();
+
+    let work_root = cfg_dir.join("work");
+    let store = FactoryStore::open(cfg_dir.join("state.db")).unwrap();
+    let state = AppState::new_with_pr_plugin(
+        store,
+        Arc::new(LocalTransport::new(NodeId::local())),
+        Arc::new(StubMux),
+        Arc::new(PiHarnessAdapter::new()),
+        work_root.clone(),
+        false,
+        None,
+    );
+    state.configure_local_config_dir(cfg_dir.clone()).unwrap();
+    state.ensure_live_defaults().unwrap();
+    let app = build_app(state.clone());
+
+    let proj: CreateProjectResponse = json_body(
+        app.clone()
+            .oneshot(
+                Request::post("/api/projects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&CreateProjectRequest {
+                            slug: "archg".into(),
+                            name: "ArchGuard".into(),
+                            memory_root: None,
+                            trust_project_pi: false,
+                            strict_arch_blocking: false,
+                            default_harness_id: None,
+                            repositories: vec![CreateRepositoryInput {
+                                slug: "todoapp".into(),
+                                local_path: repo_dir.to_string_lossy().into_owned(),
+                                git_url: None,
+                                rel_path: None,
+                                default_branch: "main".into(),
+                                arch_role: "web".into(),
+                                in_repo_memory_paths: vec![],
+                            }],
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+
+    // 2a. Valid-digest malformed `arch-check.json` -> MUST auto-spawn `factory-controller`!
+    let s_ok: StartRequirementResponse = json_body(
+        app.clone()
+            .oneshot(
+                Request::post("/api/requirements/start")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&StartRequirementRequest {
+                            project_id: proj.project.id.clone(),
+                            title: "Arch schema auto-controller".into(),
+                            description:
+                                "Verify prompt schema + auto-spawn on malformed arch-check.json"
+                                    .into(),
+                            target_repo_ids: vec![proj.repositories[0].id.clone()],
+                            work_kind: Some(RequirementWorkKind::Story),
+                            workflow_yaml: Some(ARCH_AND_PR_V2_YAML.to_string()),
+                            workflow_id: None,
+                            harness_id: None,
+                            node_id: None,
+                            node_group_id: None,
+                            parent_run_id: None,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+
+    let stage_dir_a = work_root.join("stages").join(&s_ok.attempt_id);
+    let prompt_a = std::fs::read_to_string(stage_dir_a.join("stage-prompt.md")).unwrap();
+    assert!(
+        prompt_a.contains("Required `arch-check.json` Schema") && prompt_a.contains("\"verdict\""),
+        "test_review stage-prompt.md MUST include canonical arch-check.json schema"
+    );
+
+    let bad_arch_bytes = br#"{"status":"pass","violations":[]}"#;
+    std::fs::create_dir_all(stage_dir_a.join("artifacts")).unwrap();
+    std::fs::write(
+        stage_dir_a.join("artifacts/arch-check.json"),
+        bad_arch_bytes,
+    )
+    .unwrap();
+    let bad_sha = factory_memory::sha256_hex(bad_arch_bytes);
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let evs_a = format!(
+        "{}\n{}\n",
+        serde_json::to_string(&HarnessEvent::ArtifactEmitted {
+            name: "arch-check.json".into(),
+            rel_path: "artifacts/arch-check.json".into(),
+            sha256: bad_sha.clone(),
+            ts_ms: now_ms,
+        })
+        .unwrap(),
+        serde_json::to_string(&HarnessEvent::StageCompleted {
+            verdict: StageVerdict::Pass,
+            transition: Some("pass".into()),
+            summary: "done".into(),
+            ts_ms: now_ms + 1,
+        })
+        .unwrap()
+    );
+    std::fs::write(stage_dir_a.join("events.jsonl"), evs_a).unwrap();
+    let _ = watcher::reconcile_stage_dir(&state, &s_ok.attempt_id, false).await;
+
+    {
+        let store = state.store.lock().unwrap();
+        let atts = store.list_stage_attempts(Some(&s_ok.run_id)).unwrap();
+        assert!(
+            atts.iter()
+                .any(|a| a.stage_id == CONTROLLER_RECOVER_STAGE_ID),
+            "valid-digest malformed arch-check.json MUST automatically spawn factory-controller: {atts:?}"
+        );
+    }
+
+    // 2b. SHA-256 TAMPERED `arch-check.json` -> MUST escalate to NeedsIntervention and NEVER auto-spawn controller!
+    let s_tamper: StartRequirementResponse = json_body(
+        app.clone()
+            .oneshot(
+                Request::post("/api/requirements/start")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&StartRequirementRequest {
+                            project_id: proj.project.id.clone(),
+                            title: "Tampered arch-check guard".into(),
+                            description: "Verify SHA-256 mismatch never auto-spawns controller"
+                                .into(),
+                            target_repo_ids: vec![proj.repositories[0].id.clone()],
+                            work_kind: Some(RequirementWorkKind::Story),
+                            workflow_yaml: Some(ARCH_AND_PR_V2_YAML.to_string()),
+                            workflow_id: None,
+                            harness_id: None,
+                            node_id: None,
+                            node_group_id: None,
+                            parent_run_id: None,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+
+    let stage_dir_b = work_root.join("stages").join(&s_tamper.attempt_id);
+    std::fs::create_dir_all(stage_dir_b.join("artifacts")).unwrap();
+    std::fs::write(
+        stage_dir_b.join("artifacts/arch-check.json"),
+        bad_arch_bytes,
+    )
+    .unwrap();
+    let evs_b = format!(
+        "{}\n{}\n",
+        serde_json::to_string(&HarnessEvent::ArtifactEmitted {
+            name: "arch-check.json".into(),
+            rel_path: "artifacts/arch-check.json".into(),
+            sha256: "0".repeat(64),
+            ts_ms: now_ms,
+        })
+        .unwrap(),
+        serde_json::to_string(&HarnessEvent::StageCompleted {
+            verdict: StageVerdict::Pass,
+            transition: Some("pass".into()),
+            summary: "done".into(),
+            ts_ms: now_ms + 1,
+        })
+        .unwrap()
+    );
+    std::fs::write(stage_dir_b.join("events.jsonl"), evs_b).unwrap();
+    let _ = watcher::reconcile_stage_dir(&state, &s_tamper.attempt_id, false).await;
+
+    {
+        let store = state.store.lock().unwrap();
+        let run = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == s_tamper.run_id)
+            .unwrap();
+        assert_eq!(run.status, RunStatus::NeedsIntervention);
+        let atts = store.list_stage_attempts(Some(&s_tamper.run_id)).unwrap();
+        assert!(
+            !atts
+                .iter()
+                .any(|a| a.stage_id == CONTROLLER_RECOVER_STAGE_ID),
+            "SHA-256 tampered arch-check.json MUST NOT auto-spawn factory-controller: {atts:?}"
+        );
+    }
+
+    // 2c. Valid-digest malformed `pr-result.json` -> MUST auto-spawn `factory-controller`!
+    let s_pr_bad: StartRequirementResponse = json_body(
+        app.clone()
+            .oneshot(
+                Request::post("/api/requirements/start")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&StartRequirementRequest {
+                            project_id: proj.project.id.clone(),
+                            title: "Malformed pr-result auto-controller".into(),
+                            description: "Verify malformed pr-result.json auto-spawns controller"
+                                .into(),
+                            target_repo_ids: vec![proj.repositories[0].id.clone()],
+                            work_kind: Some(RequirementWorkKind::Story),
+                            workflow_yaml: Some(PUSH_PR_FIRST_V2_YAML.to_string()),
+                            workflow_id: None,
+                            harness_id: None,
+                            node_id: None,
+                            node_group_id: None,
+                            parent_run_id: None,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let stage_dir_c = work_root.join("stages").join(&s_pr_bad.attempt_id);
+    let bad_pr_bytes = br#"{"wrong":true}"#;
+    std::fs::create_dir_all(stage_dir_c.join("artifacts")).unwrap();
+    std::fs::write(stage_dir_c.join("artifacts/pr-result.json"), bad_pr_bytes).unwrap();
+    let evs_c = format!(
+        "{}\n{}\n",
+        serde_json::to_string(&HarnessEvent::ArtifactEmitted {
+            name: "pr-result.json".into(),
+            rel_path: "artifacts/pr-result.json".into(),
+            sha256: factory_memory::sha256_hex(bad_pr_bytes),
+            ts_ms: now_ms,
+        })
+        .unwrap(),
+        serde_json::to_string(&HarnessEvent::StageCompleted {
+            verdict: StageVerdict::Pass,
+            transition: Some("pass".into()),
+            summary: "done".into(),
+            ts_ms: now_ms + 1,
+        })
+        .unwrap()
+    );
+    std::fs::write(stage_dir_c.join("events.jsonl"), evs_c).unwrap();
+    let _ = watcher::reconcile_stage_dir(&state, &s_pr_bad.attempt_id, false).await;
+    {
+        let store = state.store.lock().unwrap();
+        let atts = store.list_stage_attempts(Some(&s_pr_bad.run_id)).unwrap();
+        assert!(
+            atts.iter()
+                .any(|a| a.stage_id == CONTROLLER_RECOVER_STAGE_ID),
+            "malformed pr-result.json MUST auto-spawn factory-controller: {atts:?}"
+        );
+    }
+
+    // 2d. Foreign `repo_id` inside structurally valid `pr-result.json` -> `InvalidState` security
+    //     violation MUST NOT auto-spawn `factory-controller`!
+    let s_pr_foreign: StartRequirementResponse = json_body(
+        app.clone()
+            .oneshot(
+                Request::post("/api/requirements/start")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&StartRequirementRequest {
+                            project_id: proj.project.id.clone(),
+                            title: "Foreign repo_id pr-result guard".into(),
+                            description: "Verify foreign repo_id never auto-spawns controller"
+                                .into(),
+                            target_repo_ids: vec![proj.repositories[0].id.clone()],
+                            work_kind: Some(RequirementWorkKind::Story),
+                            workflow_yaml: Some(PUSH_PR_FIRST_V2_YAML.to_string()),
+                            workflow_id: None,
+                            harness_id: None,
+                            node_id: None,
+                            node_group_id: None,
+                            parent_run_id: None,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let stage_dir_d = work_root.join("stages").join(&s_pr_foreign.attempt_id);
+    let foreign_pr_bytes = br#"[{"repo_id":"repo-foreign","branch":"b","base_branch":"main","pr_number":1,"head_sha":"0123456789abcdef"}]"#;
+    std::fs::create_dir_all(stage_dir_d.join("artifacts")).unwrap();
+    std::fs::write(
+        stage_dir_d.join("artifacts/pr-result.json"),
+        foreign_pr_bytes,
+    )
+    .unwrap();
+    let evs_d = format!(
+        "{}\n{}\n",
+        serde_json::to_string(&HarnessEvent::ArtifactEmitted {
+            name: "pr-result.json".into(),
+            rel_path: "artifacts/pr-result.json".into(),
+            sha256: factory_memory::sha256_hex(foreign_pr_bytes),
+            ts_ms: now_ms,
+        })
+        .unwrap(),
+        serde_json::to_string(&HarnessEvent::StageCompleted {
+            verdict: StageVerdict::Pass,
+            transition: Some("pass".into()),
+            summary: "done".into(),
+            ts_ms: now_ms + 1,
+        })
+        .unwrap()
+    );
+    std::fs::write(stage_dir_d.join("events.jsonl"), evs_d).unwrap();
+    let _ = watcher::reconcile_stage_dir(&state, &s_pr_foreign.attempt_id, false).await;
+    {
+        let store = state.store.lock().unwrap();
+        let run = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == s_pr_foreign.run_id)
+            .unwrap();
+        assert_eq!(run.status, RunStatus::NeedsIntervention);
+        let atts = store
+            .list_stage_attempts(Some(&s_pr_foreign.run_id))
+            .unwrap();
+        assert!(
+            !atts
+                .iter()
+                .any(|a| a.stage_id == CONTROLLER_RECOVER_STAGE_ID),
+            "foreign repo_id security error in pr-result.json MUST NOT auto-spawn factory-controller: {atts:?}"
+        );
+    }
+
+    // 2e. P0 #1: SHA-256 TAMPERED `pr-result.json` -> MUST NOT auto-spawn `factory-controller`!
+    let s_pr_tamper: StartRequirementResponse =
+        json_body(
+            app.clone()
+                .oneshot(
+                    Request::post("/api/requirements/start")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&StartRequirementRequest {
+                                project_id: proj.project.id.clone(),
+                                title: "Tampered pr-result guard".into(),
+                                description:
+                                    "Verify tampered pr-result.json never auto-spawns controller"
+                                        .into(),
+                                target_repo_ids: vec![proj.repositories[0].id.clone()],
+                                work_kind: Some(RequirementWorkKind::Story),
+                                workflow_yaml: Some(PUSH_PR_FIRST_V2_YAML.to_string()),
+                                workflow_id: None,
+                                harness_id: None,
+                                node_id: None,
+                                node_group_id: None,
+                                parent_run_id: None,
+                            })
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+    let stage_dir_e = work_root.join("stages").join(&s_pr_tamper.attempt_id);
+    std::fs::create_dir_all(stage_dir_e.join("artifacts")).unwrap();
+    std::fs::write(stage_dir_e.join("artifacts/pr-result.json"), bad_pr_bytes).unwrap();
+    let evs_e = format!(
+        "{}\n{}\n",
+        serde_json::to_string(&HarnessEvent::ArtifactEmitted {
+            name: "pr-result.json".into(),
+            rel_path: "artifacts/pr-result.json".into(),
+            sha256: "f".repeat(64),
+            ts_ms: now_ms,
+        })
+        .unwrap(),
+        serde_json::to_string(&HarnessEvent::StageCompleted {
+            verdict: StageVerdict::Pass,
+            transition: Some("pass".into()),
+            summary: "done".into(),
+            ts_ms: now_ms + 1,
+        })
+        .unwrap()
+    );
+    std::fs::write(stage_dir_e.join("events.jsonl"), evs_e).unwrap();
+    let _ = watcher::reconcile_stage_dir(&state, &s_pr_tamper.attempt_id, false).await;
+    {
+        let store = state.store.lock().unwrap();
+        let run = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == s_pr_tamper.run_id)
+            .unwrap();
+        assert_eq!(run.status, RunStatus::NeedsIntervention);
+        assert!(
+            run.intervention_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("does not match recorded")
+                || run
+                    .intervention_reason
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("SHA-256 digest mismatch"),
+            "tampered pr-result.json reason must mention digest mismatch: {:?}",
+            run.intervention_reason
+        );
+        let atts = store
+            .list_stage_attempts(Some(&s_pr_tamper.run_id))
+            .unwrap();
+        assert!(
+            !atts
+                .iter()
+                .any(|a| a.stage_id == CONTROLLER_RECOVER_STAGE_ID),
+            "tampered pr-result.json MUST NOT auto-spawn factory-controller"
+        );
+    }
+
+    // 2f. P0 #2 & P0 #3: Unregistered malformed `arch-check.json` (NO ArtifactEmitted) AND mixed-error
+    //     (valid-digest malformed `arch-check.json` + tampered-digest `memory-proposals.json`) MUST NOT auto-spawn!
+    let s_unreg: StartRequirementResponse = json_body(
+        app.clone()
+            .oneshot(
+                Request::post("/api/requirements/start")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&StartRequirementRequest {
+                            project_id: proj.project.id.clone(),
+                            title: "Unregistered arch-check guard".into(),
+                            description:
+                                "Verify unregistered malformed arch-check.json never auto-spawns"
+                                    .into(),
+                            target_repo_ids: vec![proj.repositories[0].id.clone()],
+                            work_kind: Some(RequirementWorkKind::Story),
+                            workflow_yaml: Some(ARCH_AND_PR_V2_YAML.to_string()),
+                            workflow_id: None,
+                            harness_id: None,
+                            node_id: None,
+                            node_group_id: None,
+                            parent_run_id: None,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let stage_dir_f = work_root.join("stages").join(&s_unreg.attempt_id);
+    std::fs::create_dir_all(stage_dir_f.join("artifacts")).unwrap();
+    std::fs::write(
+        stage_dir_f.join("artifacts/arch-check.json"),
+        bad_arch_bytes,
+    )
+    .unwrap();
+    let evs_f = format!(
+        "{}\n",
+        serde_json::to_string(&HarnessEvent::StageCompleted {
+            verdict: StageVerdict::Pass,
+            transition: Some("pass".into()),
+            summary: "done".into(),
+            ts_ms: now_ms + 1,
+        })
+        .unwrap()
+    );
+    std::fs::write(stage_dir_f.join("events.jsonl"), evs_f).unwrap();
+    let _ = watcher::reconcile_stage_dir(&state, &s_unreg.attempt_id, false).await;
+    {
+        let store = state.store.lock().unwrap();
+        let atts = store.list_stage_attempts(Some(&s_unreg.run_id)).unwrap();
+        assert!(
+            !atts
+                .iter()
+                .any(|a| a.stage_id == CONTROLLER_RECOVER_STAGE_ID),
+            "unregistered malformed arch-check.json MUST NOT auto-spawn factory-controller"
+        );
+    }
+
+    let s_mixed: StartRequirementResponse = json_body(
+        app.clone()
+            .oneshot(
+                Request::post("/api/requirements/start")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&StartRequirementRequest {
+                            project_id: proj.project.id.clone(),
+                            title: "Mixed error sibling tamper guard".into(),
+                            description: "Verify sibling memory-proposals tamper overrides malformed arch-check".into(),
+                            target_repo_ids: vec![proj.repositories[0].id.clone()],
+                            work_kind: Some(RequirementWorkKind::Story),
+                            workflow_yaml: Some(ARCH_AND_PR_V2_YAML.to_string()),
+                            workflow_id: None,
+                            harness_id: None,
+                            node_id: None,
+                            node_group_id: None,
+                            parent_run_id: None,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let stage_dir_g = work_root.join("stages").join(&s_mixed.attempt_id);
+    std::fs::create_dir_all(stage_dir_g.join("artifacts")).unwrap();
+    std::fs::write(
+        stage_dir_g.join("artifacts/arch-check.json"),
+        bad_arch_bytes,
+    )
+    .unwrap();
+    std::fs::write(stage_dir_g.join("artifacts/memory-proposals.json"), b"[]").unwrap();
+    let evs_g = format!(
+        "{}\n{}\n{}\n",
+        serde_json::to_string(&HarnessEvent::ArtifactEmitted {
+            name: "arch-check.json".into(),
+            rel_path: "artifacts/arch-check.json".into(),
+            sha256: bad_sha.clone(),
+            ts_ms: now_ms,
+        })
+        .unwrap(),
+        serde_json::to_string(&HarnessEvent::ArtifactEmitted {
+            name: "memory-proposals.json".into(),
+            rel_path: "artifacts/memory-proposals.json".into(),
+            sha256: "e".repeat(64),
+            ts_ms: now_ms,
+        })
+        .unwrap(),
+        serde_json::to_string(&HarnessEvent::StageCompleted {
+            verdict: StageVerdict::Pass,
+            transition: Some("pass".into()),
+            summary: "done".into(),
+            ts_ms: now_ms + 1,
+        })
+        .unwrap()
+    );
+    std::fs::write(stage_dir_g.join("events.jsonl"), evs_g).unwrap();
+    let _ = watcher::reconcile_stage_dir(&state, &s_mixed.attempt_id, false).await;
+    {
+        let store = state.store.lock().unwrap();
+        let atts = store.list_stage_attempts(Some(&s_mixed.run_id)).unwrap();
+        assert!(
+            !atts
+                .iter()
+                .any(|a| a.stage_id == CONTROLLER_RECOVER_STAGE_ID),
+            "sibling tampered memory-proposals.json MUST take precedence and block auto-controller"
+        );
+    }
+
+    // 2g. P1 #4: Valid-digest malformed V2 `memory-proposals.json` (forbidden `task` layer) MUST
+    //     reject V2 advancement and auto-spawn `factory-controller`!
+    let s_mem_bad: StartRequirementResponse = json_body(
+        app.clone()
+            .oneshot(
+                Request::post("/api/requirements/start")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&StartRequirementRequest {
+                            project_id: proj.project.id.clone(),
+                            title: "V2 malformed memory-proposals guard".into(),
+                            description: "Verify V2 stage rejects malformed memory-proposals.json and auto-spawns controller".into(),
+                            target_repo_ids: vec![proj.repositories[0].id.clone()],
+                            work_kind: Some(RequirementWorkKind::Story),
+                            workflow_yaml: Some(ARCH_AND_PR_V2_YAML.to_string()),
+                            workflow_id: None,
+                            harness_id: None,
+                            node_id: None,
+                            node_group_id: None,
+                            parent_run_id: None,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let stage_dir_h = work_root.join("stages").join(&s_mem_bad.attempt_id);
+    std::fs::create_dir_all(stage_dir_h.join("artifacts")).unwrap();
+    let bad_mem_bytes = br#"[{"target_layer":"task","scope_id":"todoapp","target_path":"repos/todoapp/a.md","rationale":"r","diff_markdown":"d"}]"#;
+    std::fs::write(
+        stage_dir_h.join("artifacts/memory-proposals.json"),
+        bad_mem_bytes,
+    )
+    .unwrap();
+    let evs_h = format!(
+        "{}\n{}\n",
+        serde_json::to_string(&HarnessEvent::ArtifactEmitted {
+            name: "memory-proposals.json".into(),
+            rel_path: "artifacts/memory-proposals.json".into(),
+            sha256: factory_memory::sha256_hex(bad_mem_bytes),
+            ts_ms: now_ms,
+        })
+        .unwrap(),
+        serde_json::to_string(&HarnessEvent::StageCompleted {
+            verdict: StageVerdict::Pass,
+            transition: Some("pass".into()),
+            summary: "done".into(),
+            ts_ms: now_ms + 1,
+        })
+        .unwrap()
+    );
+    std::fs::write(stage_dir_h.join("events.jsonl"), evs_h).unwrap();
+    let _ = watcher::reconcile_stage_dir(&state, &s_mem_bad.attempt_id, false).await;
+    {
+        let store = state.store.lock().unwrap();
+        let atts = store.list_stage_attempts(Some(&s_mem_bad.run_id)).unwrap();
+        assert!(
+            atts.iter()
+                .any(|a| a.stage_id == CONTROLLER_RECOVER_STAGE_ID),
+            "valid-digest malformed V2 memory-proposals.json MUST auto-spawn factory-controller"
+        );
+    }
+    // P1 r2: A no-op controller `reingest` (without repairing malformed V2 `memory-proposals.json`)
+    // MUST remain strictly blocked and NEVER advance the parent V2 stage!
+    {
+        let ctrl_mem_id = {
+            let store = state.store.lock().unwrap();
+            store
+                .list_stage_attempts(Some(&s_mem_bad.run_id))
+                .unwrap()
+                .into_iter()
+                .find(|a| a.stage_id == CONTROLLER_RECOVER_STAGE_ID)
+                .unwrap()
+                .id
+        };
+        let ctrl_dir = work_root.join("stages").join(&ctrl_mem_id);
+        let ctrl_ev = format!(
+            "{}\n",
+            serde_json::to_string(&HarnessEvent::StageCompleted {
+                verdict: StageVerdict::Pass,
+                transition: Some("reingest".into()),
+                summary: "noop reingest without repair".into(),
+                ts_ms: now_ms + 50,
+            })
+            .unwrap()
+        );
+        std::fs::write(ctrl_dir.join("events.jsonl"), ctrl_ev).unwrap();
+        let _ = watcher::reconcile_stage_dir(&state, &ctrl_mem_id, false).await;
+        let store = state.store.lock().unwrap();
+        let run = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == s_mem_bad.run_id)
+            .unwrap();
+        assert_eq!(
+            run.status,
+            RunStatus::NeedsIntervention,
+            "no-op controller reingest without repairing malformed V2 memory-proposals.json MUST stay blocked in NeedsIntervention"
+        );
+        assert!(
+            run.intervention_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("memory-proposals.json"),
+            "no-op controller reingest must persist memory-proposals.json error: {:?}",
+            run.intervention_reason
+        );
+        let atts_after = store.list_stage_attempts(Some(&s_mem_bad.run_id)).unwrap();
+        assert!(
+            !atts_after.iter().any(|a| a.stage_id == "push_pr"),
+            "parent V2 stage MUST NOT advance to push_pr while memory-proposals.json remains malformed"
+        );
+    }
+
+    // 2g-bis. P0 r2: Mixed-error publication stage (`push_pr` with valid-digest malformed
+    //         `arch-check.json` + tampered-digest `pr-result.json`) MUST fail on integrity and
+    //         NEVER auto-spawn `factory-controller`!
+    let s_mixed_pr: StartRequirementResponse = json_body(
+        app.clone()
+            .oneshot(
+                Request::post("/api/requirements/start")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&StartRequirementRequest {
+                            project_id: proj.project.id.clone(),
+                            title: "Mixed push_pr tamper guard".into(),
+                            description:
+                                "Verify tampered pr-result.json overrides malformed arch-check.json"
+                                    .into(),
+                            target_repo_ids: vec![proj.repositories[0].id.clone()],
+                            work_kind: Some(RequirementWorkKind::Story),
+                            workflow_yaml: Some(PUSH_PR_FIRST_V2_YAML.to_string()),
+                            workflow_id: None,
+                            harness_id: None,
+                            node_id: None,
+                            node_group_id: None,
+                            parent_run_id: None,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let stage_dir_i = work_root.join("stages").join(&s_mixed_pr.attempt_id);
+    std::fs::create_dir_all(stage_dir_i.join("artifacts")).unwrap();
+    std::fs::write(
+        stage_dir_i.join("artifacts/arch-check.json"),
+        bad_arch_bytes,
+    )
+    .unwrap();
+    std::fs::write(stage_dir_i.join("artifacts/pr-result.json"), bad_pr_bytes).unwrap();
+    let evs_i = format!(
+        "{}\n{}\n{}\n",
+        serde_json::to_string(&HarnessEvent::ArtifactEmitted {
+            name: "arch-check.json".into(),
+            rel_path: "artifacts/arch-check.json".into(),
+            sha256: bad_sha.clone(),
+            ts_ms: now_ms,
+        })
+        .unwrap(),
+        serde_json::to_string(&HarnessEvent::ArtifactEmitted {
+            name: "pr-result.json".into(),
+            rel_path: "artifacts/pr-result.json".into(),
+            sha256: "d".repeat(64),
+            ts_ms: now_ms,
+        })
+        .unwrap(),
+        serde_json::to_string(&HarnessEvent::StageCompleted {
+            verdict: StageVerdict::Pass,
+            transition: Some("pass".into()),
+            summary: "done".into(),
+            ts_ms: now_ms + 1,
+        })
+        .unwrap()
+    );
+    std::fs::write(stage_dir_i.join("events.jsonl"), evs_i).unwrap();
+    let _ = watcher::reconcile_stage_dir(&state, &s_mixed_pr.attempt_id, false).await;
+    {
+        let store = state.store.lock().unwrap();
+        let run = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == s_mixed_pr.run_id)
+            .unwrap();
+        assert_eq!(run.status, RunStatus::NeedsIntervention);
+        let reason_low = run
+            .intervention_reason
+            .as_deref()
+            .unwrap_or("")
+            .to_lowercase();
+        assert!(
+            reason_low.contains("sha")
+                || reason_low.contains("digest")
+                || reason_low.contains("mismatch"),
+            "mixed push_pr failure must record integrity intervention reason: {:?}",
+            run.intervention_reason
+        );
+        let atts = store.list_stage_attempts(Some(&s_mixed_pr.run_id)).unwrap();
+        assert!(
+            !atts
+                .iter()
+                .any(|a| a.stage_id == CONTROLLER_RECOVER_STAGE_ID),
+            "tampered pr-result.json sibling MUST block auto-controller even when arch-check.json is malformed"
+        );
+    }
+
+    // 2h. P2 #8: Manual `ReingestAndAdvance` on malformed `pr-result.json` MUST return HTTP 400 (NOT 500)!
+    {
+        let store = state.store.lock().unwrap();
+        let ctrl_id = store
+            .list_stage_attempts(Some(&s_pr_bad.run_id))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.stage_id == CONTROLLER_RECOVER_STAGE_ID)
+            .unwrap()
+            .id;
+        store
+            .commit_controller_diagnosis_atomic(
+                &s_pr_bad.run_id,
+                &ctrl_id,
+                "push_pr",
+                None,
+                "diag",
+                now_ms + 10,
+            )
+            .unwrap();
+    }
+    let r_reingest_400 = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/runs/{}/intervene", s_pr_bad.run_id))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"action":"reingest_and_advance"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r_reingest_400.status(),
+        StatusCode::BAD_REQUEST,
+        "manual ReingestAndAdvance on malformed pr-result.json MUST map InvalidArtifactSchema to HTTP 400 (not 500)"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

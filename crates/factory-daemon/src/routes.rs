@@ -3626,7 +3626,7 @@ async fn post_intervene_run(
             .find_current_stuck_attempt_for_run(&state.store, &run_id)?;
         crate::watcher::read_verified_completion_artifacts(&state, &stuck.id)
             .await
-            .map_err(ApiError::BadRequest)?
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?
     } else {
         (None, None, None)
     };

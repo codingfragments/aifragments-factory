@@ -624,22 +624,39 @@ pub async fn reconcile_queued_v2_harness_attempts(state: &AppState) -> Result<us
     Ok(launched)
 }
 
+/// Typed error distinguishing recoverable post-SHA-256 schema parse failures (eligible for bounded
+/// automatic `factory-controller` repair) from integrity/security/I/O failures (which MUST never
+/// auto-spawn a controller!).
+#[derive(Debug, Clone)]
+pub(crate) enum CompletionArtifactError {
+    SchemaMalformed(String),
+    IntegrityOrIo(String),
+}
+
+impl std::fmt::Display for CompletionArtifactError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SchemaMalformed(s) | Self::IntegrityOrIo(s) => f.write_str(s),
+        }
+    }
+}
+
 /// Read and SHA-256 verify the standard completion artifacts (`arch-check.json`, `docs-diff.md`,
 /// `memory-proposals.json`) for `attempt_id` (shared between watcher DAG advancement and
 /// operator/controller `ReingestAndAdvance` — PR 0 P0 #5).
 pub(crate) async fn read_verified_completion_artifacts(
     state: &AppState,
     attempt_id: &str,
-) -> Result<(Option<ArchCheckReport>, Option<String>, Option<String>), String> {
+) -> Result<(Option<ArchCheckReport>, Option<String>, Option<String>), CompletionArtifactError> {
     const MAX_CHECK_ARTIFACT_BYTES: usize = 256 * 1024;
     let attempt_artifacts: Vec<ArtifactRecord> = {
         let store = state
             .store
             .lock()
-            .map_err(|_| "store mutex poisoned".to_string())?;
+            .map_err(|_| CompletionArtifactError::IntegrityOrIo("store mutex poisoned".into()))?;
         store
             .list_artifacts()
-            .map_err(|e| e.to_string())?
+            .map_err(|e| CompletionArtifactError::IntegrityOrIo(e.to_string()))?
             .into_iter()
             .filter(|a| a.attempt_id == attempt_id)
             .collect()
@@ -652,7 +669,7 @@ pub(crate) async fn read_verified_completion_artifacts(
         artifacts_dir: &std::path::Path,
         filename: &str,
         max_bytes: usize,
-    ) -> Result<Option<Vec<u8>>, String> {
+    ) -> Result<Option<(Vec<u8>, bool)>, CompletionArtifactError> {
         let expected_rel = format!("artifacts/{filename}");
         if let Some(rec) = attempt_artifacts
             .iter()
@@ -661,60 +678,99 @@ pub(crate) async fn read_verified_completion_artifacts(
             let (bytes, _) = state
                 .read_verified_artifact(rec, max_bytes, true)
                 .await
-                .map_err(|e| e.to_string())?;
-            return Ok(if bytes.is_empty() { None } else { Some(bytes) });
+                .map_err(|e| CompletionArtifactError::IntegrityOrIo(e.to_string()))?;
+            return Ok(if bytes.is_empty() {
+                None
+            } else {
+                Some((bytes, true))
+            });
         }
         match state
             .transport
             .read_bounded_contained_file(artifacts_dir, filename, max_bytes)
             .await
-            .map_err(|e| format!("failed reading {filename}: {e}"))?
-        {
-            Some((bytes, false)) if !bytes.is_empty() => Ok(Some(bytes)),
-            Some((_, true)) => Err(format!("{filename} exceeded {max_bytes}-byte bound")),
+            .map_err(|e| {
+                CompletionArtifactError::IntegrityOrIo(format!("failed reading {filename}: {e}"))
+            })? {
+            Some((bytes, false)) if !bytes.is_empty() => Ok(Some((bytes, false))),
+            Some((_, true)) => Err(CompletionArtifactError::IntegrityOrIo(format!(
+                "{filename} exceeded {max_bytes}-byte bound"
+            ))),
             _ => Ok(None),
         }
     }
 
-    let llm_arch = match read_completion_file(
+    // P0 #2 & P0 #3: Complete bounded + SHA-256 integrity verification across ALL registered
+    // completion artifacts (`arch-check.json`, `docs-diff.md`, `memory-proposals.json`, AND
+    // preflight of registered `pr-result.json` / `plan.yaml`) FIRST so ANY sibling tampering,
+    // containment, or size error ALWAYS takes precedence over a recoverable schema error!
+    for preflight_rel in ["artifacts/pr-result.json", "artifacts/plan.yaml"] {
+        if let Some(rec) = attempt_artifacts
+            .iter()
+            .find(|a| a.rel_path == preflight_rel)
+        {
+            state
+                .read_verified_artifact(rec, MAX_CHECK_ARTIFACT_BYTES, true)
+                .await
+                .map_err(|e| CompletionArtifactError::IntegrityOrIo(e.to_string()))?;
+        }
+    }
+    let arch_raw = read_completion_file(
         state,
         &attempt_artifacts,
         &artifacts_dir,
         "arch-check.json",
         MAX_CHECK_ARTIFACT_BYTES,
     )
-    .await?
-    {
-        Some(bytes) => {
-            let parsed: ArchCheckReport = serde_json::from_slice(&bytes)
-                .map_err(|e| format!("malformed arch-check.json: {e}"))?;
-            Some(parsed)
-        }
-        None => None,
-    };
-
-    let docs_diff = read_completion_file(
+    .await?;
+    let docs_raw = read_completion_file(
         state,
         &attempt_artifacts,
         &artifacts_dir,
         "docs-diff.md",
         MAX_CHECK_ARTIFACT_BYTES,
     )
-    .await?
-    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
-
-    let mem_props = match read_completion_file(
+    .await?;
+    let mem_raw = read_completion_file(
         state,
         &attempt_artifacts,
         &artifacts_dir,
         "memory-proposals.json",
         MAX_CHECK_ARTIFACT_BYTES,
     )
-    .await?
-    {
-        Some(bytes) => {
-            let text = String::from_utf8(bytes)
-                .map_err(|e| format!("non-UTF-8 memory-proposals.json: {e}"))?;
+    .await?;
+
+    let classify_schema_err = |verified_digest: bool, msg: String| {
+        if verified_digest {
+            CompletionArtifactError::SchemaMalformed(msg)
+        } else {
+            CompletionArtifactError::IntegrityOrIo(msg)
+        }
+    };
+
+    let llm_arch = match arch_raw {
+        Some((bytes, verified_digest)) => {
+            let parsed: ArchCheckReport = serde_json::from_slice(&bytes).map_err(|e| {
+                classify_schema_err(verified_digest, format!("malformed arch-check.json: {e}"))
+            })?;
+            Some(parsed)
+        }
+        None => None,
+    };
+
+    let docs_diff = docs_raw.map(|(bytes, _)| String::from_utf8_lossy(&bytes).into_owned());
+
+    // P1 #4: Validate `memory-proposals.json` schema for BOTH V1 and V2 stages (not just UTF-8!).
+    let mem_props = match mem_raw {
+        Some((bytes, verified_digest)) => {
+            let text = String::from_utf8(bytes).map_err(|e| {
+                classify_schema_err(
+                    verified_digest,
+                    format!("non-UTF-8 memory-proposals.json: {e}"),
+                )
+            })?;
+            factory_engine::parse_memory_proposals(&text, "validate", attempt_id, 0)
+                .map_err(|e| classify_schema_err(verified_digest, e.to_string()))?;
             Some(text)
         }
         None => None,
@@ -820,7 +876,10 @@ async fn advance_dag_attempt_serialized(
     } else {
         match read_verified_completion_artifacts(state, &verification_attempt_id).await {
             Ok(vals) => vals,
-            Err(reason) => {
+            Err(artifact_err) => {
+                let auto_recoverable =
+                    matches!(artifact_err, CompletionArtifactError::SchemaMalformed(_));
+                let reason = artifact_err.to_string();
                 warn!(
                     "DAG completion artifact read/parse error for {run_id}/{attempt_id}: {reason}"
                 );
@@ -841,6 +900,23 @@ async fn advance_dag_attempt_serialized(
                         reason: "dag_advance_artifact_error".into(),
                         ts_ms: chrono::Utc::now().timestamp_millis(),
                     });
+                    if auto_recoverable
+                        && let Ok(Some(_)) = state
+                            .engine
+                            .spawn_controller_recovery_for_stuck_attempt(
+                                &state.store,
+                                run_id,
+                                attempt_id,
+                                None,
+                                false,
+                            )
+                            .await
+                    {
+                        state.broadcast(DaemonSseEvent::StateUpdated {
+                            reason: "controller_recovery_spawned".into(),
+                            ts_ms: chrono::Utc::now().timestamp_millis(),
+                        });
+                    }
                 }
                 return Err(reason);
             }
@@ -911,10 +987,14 @@ async fn advance_dag_attempt_serialized(
         Err(factory_engine::EngineError::Store(StoreError::TransitionConflict(_))) => Ok(false),
         Err(err) => {
             // P1 #8: Explicit allowlist — auto-spawn bounded `factory-controller` STRICTLY on
-            // classified recoverable schema failures (`InvalidPlanYaml`), NEVER on security,
-            // integrity, digest tampering, PR lineage, or arbitrary unknown engine errors!
+            // classified recoverable schema failures (`InvalidPlanYaml` / `InvalidArtifactSchema`),
+            // NEVER on security, integrity, digest tampering, PR lineage, or unknown engine errors!
             let auto_recoverable = !is_controller_attempt
-                && matches!(err, factory_engine::EngineError::InvalidPlanYaml(_));
+                && matches!(
+                    err,
+                    factory_engine::EngineError::InvalidPlanYaml(_)
+                        | factory_engine::EngineError::InvalidArtifactSchema { .. }
+                );
             let err_msg = err.to_string();
             warn!("DAG auto-advance failed for {run_id}/{attempt_id}: {err_msg}");
             let escalated = if let Ok(store) = state.store.lock() {

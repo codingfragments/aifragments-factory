@@ -64,6 +64,12 @@ pub enum EngineError {
     #[error("invalid plan.yaml: {0}")]
     InvalidPlanYaml(String),
 
+    #[error("malformed {artifact}: {reason}")]
+    InvalidArtifactSchema {
+        artifact: &'static str,
+        reason: String,
+    },
+
     #[error("invalid engine state: {0}")]
     InvalidState(String),
 }

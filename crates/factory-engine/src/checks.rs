@@ -168,19 +168,25 @@ pub fn parse_memory_proposals(
     attempt_id: &str,
     now_ms: i64,
 ) -> EngineResult<Vec<MemoryProposal>> {
-    let items: Vec<RawMemoryProposalInput> = serde_json::from_str(raw_json)?;
+    let items: Vec<RawMemoryProposalInput> =
+        serde_json::from_str(raw_json).map_err(|e| EngineError::InvalidArtifactSchema {
+            artifact: "memory-proposals.json",
+            reason: e.to_string(),
+        })?;
     let mut out = Vec::with_capacity(items.len());
 
     for raw in items {
         if !raw.target_layer.is_durable() {
-            return Err(EngineError::InvalidState(
-                "memory proposals cannot target ephemeral Task memory".into(),
-            ));
+            return Err(EngineError::InvalidArtifactSchema {
+                artifact: "memory-proposals.json",
+                reason: "memory proposals cannot target ephemeral Task memory".into(),
+            });
         }
         if raw.target_path.trim().is_empty() || raw.diff_markdown.trim().is_empty() {
-            return Err(EngineError::InvalidState(
-                "memory proposal target_path and diff_markdown must be non-empty".into(),
-            ));
+            return Err(EngineError::InvalidArtifactSchema {
+                artifact: "memory-proposals.json",
+                reason: "memory proposal target_path and diff_markdown must be non-empty".into(),
+            });
         }
         let id_seed = format!(
             "{run_id}:{attempt_id}:{:?}:{}:{}:{}",

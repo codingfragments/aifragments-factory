@@ -25,7 +25,8 @@ pub use dag::{
 pub use error::{EngineError, EngineResult};
 pub use orchestrator::{
     FactoryEngine, GateAdvanceFailure, PrResultEntryJson, StageAdvanceOutcome,
-    StartRequirementInput, StartedRun, parse_pr_result_json, render_canonical_plan_yaml_example,
+    StartRequirementInput, StartedRun, parse_pr_result_json, render_canonical_arch_check_example,
+    render_canonical_memory_proposals_example, render_canonical_plan_yaml_example,
     render_canonical_pr_result_example,
 };
 pub use plan_v2::{
