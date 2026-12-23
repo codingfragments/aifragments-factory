@@ -2,6 +2,7 @@
 	import '../app.css';
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
+	import { DEFAULT_API_BASE } from '$lib/api';
 	import { countTotalAttention } from '$lib/board';
 	import type { FeedbackKind, FeedbackStatus } from '$lib/generated';
 	import { missionStore } from '$lib/store.svelte';
@@ -118,10 +119,18 @@
 					type="button"
 					onclick={() => void missionStore.connectLive()}
 					class="px-2.5 py-1 rounded transition cursor-pointer {!missionStore.staticMode
-						? 'bg-ctp-green/18 text-ctp-status-green font-medium'
+						? missionStore.reconnecting
+							? 'bg-ctp-yellow/18 text-ctp-status-yellow font-medium'
+							: 'bg-ctp-green/18 text-ctp-status-green font-medium'
 						: 'text-ctp-subtext0 hover:text-ctp-text'}"
 				>
-					{missionStore.connected ? '● Live' : 'Live'}
+					{#if !missionStore.staticMode && missionStore.connected}
+						● Live
+					{:else if !missionStore.staticMode && missionStore.reconnecting}
+						◌ Reconnecting…
+					{:else}
+						Live
+					{/if}
 				</button>
 				<button
 					type="button"
@@ -157,6 +166,40 @@
 			</button>
 		</div>
 	</header>
+
+	{#if !missionStore.staticMode && missionStore.reconnecting}
+		<div class="px-5 pt-3">
+			<div
+				class="rounded-lg border border-ctp-yellow/50 bg-ctp-yellow/15 px-4 py-2.5 text-xs text-ctp-status-yellow flex flex-wrap items-center justify-between gap-3"
+				role="status"
+			>
+				<div class="flex flex-wrap items-center gap-2">
+					<span class="h-2 w-2 rounded-full bg-ctp-yellow animate-pulse"></span>
+					<span class="font-semibold">Reconnecting to factoryd</span>
+					<span class="text-ctp-text/85">
+						Waiting for <code class="font-mono">{DEFAULT_API_BASE}</code> — retrying automatically
+						without switching to Static Demo.
+					</span>
+				</div>
+				<div class="flex items-center gap-2">
+					<button
+						type="button"
+						onclick={() => void missionStore.connectLive()}
+						class="rounded border border-ctp-yellow/50 bg-ctp-base hover:bg-ctp-surface0 px-2.5 py-1 text-[11px] font-medium text-ctp-text cursor-pointer"
+					>
+						Retry now
+					</button>
+					<button
+						type="button"
+						onclick={() => missionStore.enableStaticDemoMode()}
+						class="rounded border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2.5 py-1 text-[11px] text-ctp-subtext1 hover:text-ctp-text cursor-pointer"
+					>
+						Open Static Demo
+					</button>
+				</div>
+			</div>
+		</div>
+	{/if}
 
 	{#if missionStore.notice}
 		{@const n = missionStore.notice}

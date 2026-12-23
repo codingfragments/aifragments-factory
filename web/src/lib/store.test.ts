@@ -186,7 +186,8 @@ describe('FactoryMissionStore mode isolation, SSE reconnect resync & static gate
 		vi.stubGlobal('EventSource', FakeEventSource);
 
 		const store = new FactoryMissionStore();
-		// Static Demo initially holds openai/gpt-6.3-astra fixture for run-atlas-checkout
+		store.enableStaticDemoMode();
+		// Static Demo holds openai/gpt-6.3-astra fixture for run-atlas-checkout
 		expect(store.runEvents['run-atlas-checkout']).toHaveLength(2);
 
 		await store.connectLive();
@@ -523,17 +524,85 @@ describe('FactoryMissionStore mode isolation, SSE reconnect resync & static gate
 		expect(reverted.revert_commit_sha).toBeTruthy();
 	});
 
-	it('P1-3 & P1-8: reports revert_conflict truthfully and restores workflow catalog on automatic static fallback', async () => {
-		// 1. Automatic fallback on unreachable daemon restores STATIC_DEMO_WORKFLOWS (P1-8)
-		vi.stubGlobal(
-			'fetch',
-			vi.fn(() => Promise.reject(new Error('ECONNREFUSED')))
-		);
-		const fallbackStore = new FactoryMissionStore();
-		await fallbackStore.connectLive();
-		expect(fallbackStore.staticMode).toBe(true);
-		expect(fallbackStore.workflowsLoaded).toBe(true);
-		expect(fallbackStore.workflows.length).toBe(10);
+	it('P1-3 & P1-8: reports revert_conflict truthfully, stays in live reconnecting mode on unreachable daemon (never hijacks to Static Demo), and auto-recovers', async () => {
+		vi.useFakeTimers();
+		try {
+			// 1. Unreachable daemon MUST stay in live reconnecting mode (NOT auto-switch to Static Demo!)
+			let reachable = false;
+			const liveSnap = createStaticDemoSnapshot();
+			liveSnap.demo_mode = false;
+			const conflictEvent = {
+				...liveSnap.memory_awareness_events[0],
+				status: 'revert_conflict' as const
+			};
+
+			vi.stubGlobal(
+				'fetch',
+				vi.fn((input: string) => {
+					if (!reachable) {
+						return Promise.reject(new Error('ECONNREFUSED'));
+					}
+					if (input.endsWith('/api/state')) {
+						return Promise.resolve(
+							new Response(JSON.stringify(liveSnap), {
+								status: 200,
+								headers: { 'content-type': 'application/json' }
+							})
+						);
+					}
+					if (input.endsWith('/api/workflows')) {
+						return Promise.resolve(
+							new Response(JSON.stringify({ workflows: [] }), {
+								status: 200,
+								headers: { 'content-type': 'application/json' }
+							})
+						);
+					}
+					if (input.endsWith('/api/harness-tests')) {
+						return Promise.resolve(
+							new Response(JSON.stringify({ sessions: [] }), {
+								status: 200,
+								headers: { 'content-type': 'application/json' }
+							})
+						);
+					}
+					if (input.endsWith('/api/memory/awareness/aware-mv-01/revert')) {
+						return Promise.resolve(
+							new Response(JSON.stringify({ ok: true, event: conflictEvent }), {
+								status: 200,
+								headers: { 'content-type': 'application/json' }
+							})
+						);
+					}
+					return Promise.resolve(new Response('{}', { status: 200 }));
+				})
+			);
+
+			const fallbackStore = new FactoryMissionStore();
+			await fallbackStore.connectLive();
+			expect(fallbackStore.staticMode).toBe(false);
+			expect(fallbackStore.connected).toBe(false);
+			expect(fallbackStore.reconnecting).toBe(true);
+			expect(fallbackStore.snapshot.runs).toHaveLength(0);
+
+			// Once daemon comes back, automatic backoff reconnect recovers without manual clicks!
+			reachable = true;
+			await vi.advanceTimersByTimeAsync(1100);
+			expect(fallbackStore.staticMode).toBe(false);
+			expect(fallbackStore.connected).toBe(true);
+			expect(fallbackStore.reconnecting).toBe(false);
+			expect(fallbackStore.snapshot.runs.length).toBe(liveSnap.runs.length);
+			fallbackStore.disconnectSse();
+
+			// Explicit enableStaticDemoMode still restores STATIC_DEMO_WORKFLOWS cleanly!
+			fallbackStore.enableStaticDemoMode();
+			expect(fallbackStore.staticMode).toBe(true);
+			expect(fallbackStore.reconnecting).toBe(false);
+			expect(fallbackStore.workflowsLoaded).toBe(true);
+			expect(fallbackStore.workflows.length).toBe(10);
+		} finally {
+			vi.useRealTimers();
+		}
 
 		// 2. Live revert_conflict returns false and surfaces warn notice instead of success (P1-3)
 		const liveSnap = createStaticDemoSnapshot();
@@ -784,7 +853,8 @@ describe('Harness profiles & model catalog mode isolation (P0 #4 / P0 #5)', () =
 		vi.stubGlobal('EventSource', FakeEventSource);
 
 		const store = new FactoryMissionStore();
-		// Initially in demo mode: fixture catalog has 3 builtin models
+		store.enableStaticDemoMode();
+		// In Static Demo mode: fixture catalog has 3 builtin models
 		expect(store.harnessCatalogs['pi-plain']?.models).toHaveLength(3);
 
 		await store.connectLive();
