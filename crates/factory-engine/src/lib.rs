@@ -649,6 +649,8 @@ stages:
                     work_kind: None,
                     workflow_yaml: None,
                     harness_id: None,
+                    node_id: None,
+                    node_group_id: None,
                 },
             )
             .await
@@ -899,6 +901,8 @@ stages:
                     work_kind: None,
                     workflow_yaml: None,
                     harness_id: None,
+                    node_id: None,
+                    node_group_id: None,
                 },
             )
             .await;
@@ -931,6 +935,8 @@ stages:
                         work_kind: None,
                         workflow_yaml: None,
                         harness_id: None,
+                        node_id: None,
+                        node_group_id: None,
                     },
                 )
                 .await,

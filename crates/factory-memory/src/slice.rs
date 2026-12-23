@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
 use factory_domain::{
-    MemoryDoc, MemoryLayer, MemorySourceKind, StageMemoryReadRule, TaskMemoryEntry,
-    TaskMemoryScopeKind,
+    MemoryDoc, MemoryInjectedSkill, MemoryLayer, MemorySourceKind, StageMemoryReadRule,
+    TaskMemoryEntry, TaskMemoryScopeKind,
 };
 use serde::{Deserialize, Serialize};
 
@@ -489,9 +489,215 @@ fn append_bounded_section(
     }
 }
 
+/// Maximum number of Memory-Injected Skills materialized per stage launch.
+pub const DEFAULT_MAX_MEMORY_SKILLS: usize = 8;
+/// Maximum byte length per Memory-Injected Skill file.
+pub const DEFAULT_MAX_MEMORY_SKILL_BYTES: usize = 16 * 1024;
+
+fn memory_skill_layer_priority(layer: MemoryLayer) -> u8 {
+    match layer {
+        MemoryLayer::Persona => 5,
+        MemoryLayer::WorkflowType => 4,
+        MemoryLayer::Repository => 3,
+        MemoryLayer::Project => 2,
+        MemoryLayer::Global => 1,
+        MemoryLayer::Task => 0,
+    }
+}
+
+fn extract_skill_slug_from_rel_path(rel_path: &str) -> Option<String> {
+    let norm = rel_path.replace('\\', "/");
+    let rest = norm.trim_start_matches("./").strip_prefix("skills/")?;
+    if rest.is_empty()
+        || rest
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+    let parts: Vec<&str> = rest.split('/').collect();
+    let raw_slug = match parts.as_slice() {
+        [file] => file.strip_suffix(".md")?,
+        [dir, file] if file.eq_ignore_ascii_case("SKILL.md") => dir,
+        _ => return None,
+    };
+    let clean: String = raw_slug
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let clean = clean.trim_matches('-').to_string();
+    if clean.is_empty() || clean.len() > 64 {
+        return None;
+    }
+    Some(clean)
+}
+
+fn content_contains_secret_literal(content: &str) -> bool {
+    content.lines().any(factory_domain::looks_like_secret_value)
+}
+
+/// Extract portable Memory-Injected Skills (`skills/<slug>.md` or `skills/<slug>/SKILL.md`)
+/// matching the stage's scope from Git-backed Factory Memory (Phase C).
+///
+/// - Higher-specificity layers override lower-specificity layers with the same slug
+///   (`Persona > WorkflowType > Repository > Project > Global`).
+/// - Rejects any doc whose content contains obvious secret literals so credentials never leak
+///   out of Git-backed Memory.
+pub fn extract_memory_injected_skills(
+    all_docs: &[MemoryDoc],
+    project_scopes: &[&str],
+    repo_scopes: &[String],
+    workflow_family: &str,
+    persona_id: &str,
+    max_skills: usize,
+    max_bytes_per_skill: usize,
+) -> Vec<MemoryInjectedSkill> {
+    let mut best_by_slug: std::collections::BTreeMap<String, (u8, MemoryInjectedSkill)> =
+        std::collections::BTreeMap::new();
+
+    for doc in all_docs {
+        let in_scope = match doc.layer {
+            MemoryLayer::Global => true,
+            MemoryLayer::Project => project_scopes.contains(&doc.scope_id.as_str()),
+            MemoryLayer::Repository => repo_scopes.iter().any(|s| s == &doc.scope_id),
+            MemoryLayer::WorkflowType => doc.scope_id == workflow_family,
+            MemoryLayer::Persona => doc.scope_id == persona_id,
+            MemoryLayer::Task => false,
+        };
+        if !in_scope {
+            continue;
+        }
+        let Some(slug) = extract_skill_slug_from_rel_path(&doc.rel_path) else {
+            continue;
+        };
+        let trimmed = doc.body.trim();
+        if trimmed.is_empty() || content_contains_secret_literal(trimmed) {
+            continue;
+        }
+        let prio = memory_skill_layer_priority(doc.layer);
+        let replace = best_by_slug
+            .get(&slug)
+            .is_none_or(|(prev_prio, prev_skill)| {
+                prio > *prev_prio || (prio == *prev_prio && doc.id < prev_skill.doc_id)
+            });
+        if replace {
+            let mut body = trimmed.to_string();
+            if body.len() > max_bytes_per_skill {
+                let mut end = max_bytes_per_skill;
+                while end > 0 && !body.is_char_boundary(end) {
+                    end -= 1;
+                }
+                body.truncate(end);
+            }
+            best_by_slug.insert(
+                slug.clone(),
+                (
+                    prio,
+                    MemoryInjectedSkill {
+                        slug,
+                        doc_id: doc.id.clone(),
+                        layer: doc.layer,
+                        content: body,
+                    },
+                ),
+            );
+        }
+    }
+
+    let mut ranked: Vec<(u8, MemoryInjectedSkill)> = best_by_slug.into_values().collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.slug.cmp(&b.1.slug)));
+    ranked
+        .into_iter()
+        .take(max_skills)
+        .map(|(_, s)| s)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extract_memory_injected_skills_respects_specificity_and_blocks_secret_literals() {
+        let mk = |id: &str, layer: MemoryLayer, scope: &str, rel: &str, body: &str| MemoryDoc {
+            id: id.into(),
+            layer,
+            source_kind: MemorySourceKind::FactoryRepo,
+            scope_id: scope.into(),
+            rel_path: rel.into(),
+            title: id.into(),
+            body: body.into(),
+            content_sha256: "0".repeat(64),
+            updated_at_ms: 1,
+        };
+        let docs = vec![
+            mk(
+                "d1",
+                MemoryLayer::Global,
+                "global",
+                "skills/tdd/SKILL.md",
+                "# Global TDD",
+            ),
+            mk(
+                "d2",
+                MemoryLayer::Persona,
+                "careful-implementer",
+                "skills/tdd.md",
+                "# Persona TDD",
+            ),
+            mk(
+                "d3",
+                MemoryLayer::Project,
+                "alpha",
+                "skills/review.md",
+                "# Project Review",
+            ),
+            mk(
+                "d4",
+                MemoryLayer::Project,
+                "other",
+                "skills/other.md",
+                "# Out of scope",
+            ),
+            mk(
+                "d5",
+                MemoryLayer::Global,
+                "global",
+                "skills/leaked.md",
+                "api_key=sk-live-secret12345",
+            ),
+            mk(
+                "d6",
+                MemoryLayer::Global,
+                "global",
+                "notes/not-a-skill.md",
+                "# Ignore",
+            ),
+        ];
+        let skills = extract_memory_injected_skills(
+            &docs,
+            &["proj-alpha", "alpha"],
+            &["repo-a".into()],
+            "feature-sdlc",
+            "careful-implementer",
+            DEFAULT_MAX_MEMORY_SKILLS,
+            DEFAULT_MAX_MEMORY_SKILL_BYTES,
+        );
+        assert_eq!(skills.len(), 2);
+        assert_eq!(skills[0].slug, "tdd");
+        assert_eq!(skills[0].layer, MemoryLayer::Persona);
+        assert_eq!(skills[0].content, "# Persona TDD");
+        assert_eq!(skills[1].slug, "review");
+        assert_eq!(skills[1].layer, MemoryLayer::Project);
+    }
 
     #[test]
     fn parse_task_key_accepts_optional_task_prefix_for_initiative_and_change() {

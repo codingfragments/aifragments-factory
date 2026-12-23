@@ -5,12 +5,14 @@ import type { ChangeRepoPr } from "./ChangeRepoPr";
 import type { ExternalWait } from "./ExternalWait";
 import type { FeedbackItem } from "./FeedbackItem";
 import type { GateRecord } from "./GateRecord";
+import type { HarnessFallbackRule } from "./HarnessFallbackRule";
 import type { HarnessProfile } from "./HarnessProfile";
 import type { HarnessTypeConfig } from "./HarnessTypeConfig";
 import type { MemoryAwarenessEvent } from "./MemoryAwarenessEvent";
 import type { MemoryDoc } from "./MemoryDoc";
 import type { MemoryProposal } from "./MemoryProposal";
 import type { Node } from "./Node";
+import type { NodeGroup } from "./NodeGroup";
 import type { Plan } from "./Plan";
 import type { PluginRecord } from "./PluginRecord";
 import type { Project } from "./Project";
@@ -29,7 +31,11 @@ export type FactorySnapshot = { demo_mode: boolean,
 /**
  * Global Factory Default Harness Profile ID (used when neither Run nor Project overrides).
  */
-default_harness_id: string, projects: Array<Project>, repositories: Array<Repository>, nodes: Array<Node>, requirements: Array<Requirement>, runs: Array<Run>, plans: Array<Plan>, changes: Array<Change>, change_repo_prs: Array<ChangeRepoPr>, stage_attempts: Array<StageAttempt>, artifacts: Array<ArtifactRecord>, gates: Array<GateRecord>, external_waits: Array<ExternalWait>, telemetry_summaries: Array<RunTelemetrySummary>, personas: Array<ResolvedPersona>, 
+default_harness_id: string, projects: Array<Project>, repositories: Array<Repository>, nodes: Array<Node>, 
+/**
+ * Logical worker NodeGroups with shared harness allowlists (Phase C).
+ */
+node_groups: Array<NodeGroup>, requirements: Array<Requirement>, runs: Array<Run>, plans: Array<Plan>, changes: Array<Change>, change_repo_prs: Array<ChangeRepoPr>, stage_attempts: Array<StageAttempt>, artifacts: Array<ArtifactRecord>, gates: Array<GateRecord>, external_waits: Array<ExternalWait>, telemetry_summaries: Array<RunTelemetrySummary>, personas: Array<ResolvedPersona>, 
 /**
  * Shared per-Harness-Type capability defaults (`pi`, `codex`, `claude_code`, `custom_pty`).
  */
@@ -37,7 +43,11 @@ harness_types: Array<HarnessTypeConfig>,
 /**
  * Configured target Harness Profiles (`pi-plain` built-in plus any user-managed profiles).
  */
-harness_profiles: Array<HarnessProfile>, memory_docs: Array<MemoryDoc>, memory_proposals: Array<MemoryProposal>, memory_awareness_events: Array<MemoryAwarenessEvent>, plugins: Array<PluginRecord>, feedback_items: Array<FeedbackItem>, 
+harness_profiles: Array<HarnessProfile>, 
+/**
+ * Ordered declarative Persona -> Harness fallback rules evaluated before `HarnessSelection` gates (Phase C).
+ */
+harness_fallback_rules: Array<HarnessFallbackRule>, memory_docs: Array<MemoryDoc>, memory_proposals: Array<MemoryProposal>, memory_awareness_events: Array<MemoryAwarenessEvent>, plugins: Array<PluginRecord>, feedback_items: Array<FeedbackItem>, 
 /**
  * Operator comments attached to Runs (rendered on the Run detail view and injected into
  * later stage prompts — feedback `fb-37dc8f1d`).

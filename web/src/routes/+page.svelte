@@ -63,6 +63,7 @@
 	let selectedWorkKind = $state<RequirementWorkKind>('story');
 	let newWorkflowOverrideId = $state<string | null>(null);
 	let selectedHarnessOverrideId = $state<string>('');
+	let selectedTargetNodeRef = $state<string>('');
 	let queuedHarnessOverrideId = $state<string>('');
 	let newReqTitle = $state('');
 
@@ -297,6 +298,7 @@
 		selectedWorkKind = 'story';
 		newWorkflowOverrideId = null;
 		selectedHarnessOverrideId = '';
+		selectedTargetNodeRef = '';
 		newReqError = null;
 		newReqOpen = true;
 	}
@@ -333,6 +335,12 @@
 					: selectedWorkflowSpec && selectedWorkflowSpec.stages.length > 0
 						? JSON.stringify(selectedWorkflowSpec)
 						: null;
+			const chosenNodeId = selectedTargetNodeRef.startsWith('node:')
+				? selectedTargetNodeRef.slice(5)
+				: undefined;
+			const chosenNodeGroupId = selectedTargetNodeRef.startsWith('group:')
+				? selectedTargetNodeRef.slice(6)
+				: undefined;
 			const runId = await missionStore.startRequirement({
 				project_id: selectedProjectId,
 				title: newReqTitle,
@@ -340,7 +348,9 @@
 				target_repo_ids: selectedRepoIds,
 				work_kind: selectedWorkKind,
 				workflow_yaml: workflowYaml,
-				harness_id: selectedHarnessOverrideId || undefined
+				harness_id: selectedHarnessOverrideId || undefined,
+				node_id: chosenNodeId,
+				node_group_id: chosenNodeGroupId
 			});
 			if (runId) {
 				newReqOpen = false;
@@ -808,6 +818,28 @@
 						{/each}
 					</select>
 				</label>
+
+				{#if (missionStore.snapshot.node_groups ?? []).length > 0 || missionStore.snapshot.nodes.length > 1}
+					<label class="space-y-1 block">
+						<span class="text-ctp-subtext0">Target Node / Node Group (pins Run to one Node for its lifetime)</span>
+						<select
+							bind:value={selectedTargetNodeRef}
+							class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-xs text-ctp-text"
+						>
+							<option value="">Default (active local node)</option>
+							{#each missionStore.snapshot.node_groups ?? [] as ng (ng.id)}
+								<option value={`group:${ng.id}`}>
+									Group: {ng.name} ({ng.id} · {ng.node_ids.length} node(s))
+								</option>
+							{/each}
+							{#each missionStore.snapshot.nodes as n (n.id)}
+								<option value={`node:${n.id}`}>
+									Node: {n.label} ({n.id} · {n.transport_kind})
+								</option>
+							{/each}
+						</select>
+					</label>
+				{/if}
 
 				<div class="space-y-1.5">
 					<span class="text-ctp-subtext0 block">Target Repositories (1..N isolated worktrees)</span>

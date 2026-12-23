@@ -297,6 +297,8 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
                         work_kind: Some(RequirementWorkKind::Bug),
                         workflow_yaml: Some(factory_engine::BUGFIX_FAST_V2_YAML.into()),
                         harness_id: None,
+                        node_id: None,
+                        node_group_id: None,
                     })
                     .unwrap(),
                 ))
@@ -353,6 +355,8 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
                         work_kind: Some(RequirementWorkKind::Bug),
                         workflow_yaml: Some(factory_engine::BUGFIX_FAST_V2_YAML.into()),
                         harness_id: None,
+                        node_id: None,
+                        node_group_id: None,
                     })
                     .unwrap(),
                 ))
@@ -377,6 +381,8 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
                         work_kind: Some(RequirementWorkKind::Bug),
                         workflow_yaml: Some(factory_engine::BUGFIX_FAST_V2_YAML.into()),
                         harness_id: Some("pi-alt".into()),
+                        node_id: None,
+                        node_group_id: None,
                     })
                     .unwrap(),
                 ))
@@ -472,6 +478,8 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
                         work_kind: Some(RequirementWorkKind::Bug),
                         workflow_yaml: Some(wf_future_stage),
                         harness_id: Some("pi-plain".into()),
+                        node_id: None,
+                        node_group_id: None,
                     })
                     .unwrap(),
                 ))
@@ -542,6 +550,8 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
                         work_kind: Some(RequirementWorkKind::Bug),
                         workflow_yaml: Some(factory_engine::BUGFIX_FAST_V2_YAML.into()),
                         harness_id: Some("codex-pty".into()),
+                        node_id: None,
+                        node_group_id: None,
                     })
                     .unwrap(),
                 ))
@@ -577,6 +587,8 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
                         work_kind: Some(RequirementWorkKind::Bug),
                         workflow_yaml: Some(wf_late_codex),
                         harness_id: None,
+                        node_id: None,
+                        node_group_id: None,
                     })
                     .unwrap(),
                 ))

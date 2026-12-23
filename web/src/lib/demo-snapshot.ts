@@ -125,6 +125,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				}
 			}
 		],
+		node_groups: [],
 		requirements: [
 			{
 				id: 'req-atlas-checkout',
@@ -1741,6 +1742,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				catalog_refresh: null
 			}
 		],
+		harness_fallback_rules: [],
 		memory_docs: [
 			{
 				id: 'mem-global-standards',

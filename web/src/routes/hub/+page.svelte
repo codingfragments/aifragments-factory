@@ -12,6 +12,7 @@
 		MemoryLayer,
 		MemorySourceKind,
 		Node,
+		NodeGroup,
 		ResolvedPersona,
 		WorkflowStageSpecV2
 	} from '$lib/generated';
@@ -52,6 +53,63 @@
 	function openNodeHarnessTestModal(node: Node) {
 		nodeTestModalNodeId = node.id;
 		nodeTestModalOpen = true;
+	}
+
+	// ---- Phase C: Node Groups CRUD ----
+	let nodeGroupDialogEl: HTMLDialogElement | undefined = $state();
+	let ngEditingId = $state<string | null>(null);
+	let ngId = $state('');
+	let ngName = $state('');
+	let ngDescription = $state('');
+	let ngNodeIds = $state<string[]>([]);
+	let ngProvidedHarnesses = $state<string[]>([]);
+	let ngSaving = $state(false);
+	let ngError = $state<string | null>(null);
+
+	function openCreateNodeGroup() {
+		ngEditingId = null;
+		ngId = '';
+		ngName = '';
+		ngDescription = '';
+		ngNodeIds = missionStore.snapshot.nodes.slice(0, 1).map((n) => n.id);
+		ngProvidedHarnesses = [];
+		ngError = null;
+		nodeGroupDialogEl?.showModal();
+	}
+
+	function openEditNodeGroup(group: NodeGroup) {
+		ngEditingId = group.id;
+		ngId = group.id;
+		ngName = group.name;
+		ngDescription = group.description;
+		ngNodeIds = [...group.node_ids];
+		ngProvidedHarnesses = [...group.provided_harnesses];
+		ngError = null;
+		nodeGroupDialogEl?.showModal();
+	}
+
+	async function submitNodeGroup() {
+		ngError = null;
+		ngSaving = true;
+		try {
+			const res = await missionStore.saveNodeGroup(
+				{
+					id: ngId.trim(),
+					name: ngName.trim(),
+					description: ngDescription.trim(),
+					node_ids: [...ngNodeIds],
+					provided_harnesses: [...ngProvidedHarnesses]
+				},
+				Boolean(ngEditingId)
+			);
+			if (!res.ok) {
+				ngError = res.error ?? 'Failed to save node group.';
+				return;
+			}
+			nodeGroupDialogEl?.close();
+		} finally {
+			ngSaving = false;
+		}
 	}
 	const VALID_TABS: readonly HubTab[] = [
 		'personas',
@@ -1643,6 +1701,76 @@
 				</div>
 			</div>
 
+			<!-- Node Groups (Phase C) -->
+			<div class="space-y-2.5">
+				<div class="flex items-center justify-between gap-2">
+					<h2 class="text-xs font-semibold uppercase tracking-wider text-ctp-text">
+						Node Groups ({(missionStore.snapshot.node_groups ?? []).length})
+					</h2>
+					<button
+						type="button"
+						onclick={openCreateNodeGroup}
+						class="rounded border border-ctp-lavender/50 bg-ctp-lavender/15 hover:bg-ctp-lavender/25 px-2.5 py-1 text-[11px] font-medium text-ctp-lavender cursor-pointer"
+					>
+						+ New Node Group
+					</button>
+				</div>
+				{#if (missionStore.snapshot.node_groups ?? []).length === 0}
+					<p class="text-xs italic text-ctp-overlay1">
+						No Node Groups configured yet. Group worker nodes to share harness allowlists and select a group when starting Runs.
+					</p>
+				{:else}
+					<div class="grid md:grid-cols-2 gap-4">
+						{#each missionStore.snapshot.node_groups ?? [] as group (group.id)}
+							<div class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-4 space-y-2 text-xs">
+								<div class="flex items-center justify-between gap-2">
+									<div>
+										<span class="text-sm font-semibold text-ctp-text">{group.name}</span>
+										<span class="ml-1.5 font-mono text-[10px] text-ctp-overlay1">{group.id}</span>
+									</div>
+									<div class="flex items-center gap-1.5">
+										<button
+											type="button"
+											onclick={() => openEditNodeGroup(group)}
+											class="rounded border border-ctp-surface1 bg-ctp-base px-2 py-0.5 text-[10px] text-ctp-text hover:bg-ctp-surface0 cursor-pointer"
+										>
+											Edit
+										</button>
+										<button
+											type="button"
+											onclick={() => void missionStore.deleteNodeGroup(group.id)}
+											class="rounded border border-ctp-red/35 bg-ctp-red/10 px-2 py-0.5 text-[10px] text-ctp-red hover:bg-ctp-red/20 cursor-pointer"
+										>
+											Delete
+										</button>
+									</div>
+								</div>
+								{#if group.description}
+									<p class="text-ctp-subtext0">{group.description}</p>
+								{/if}
+								<div class="font-mono text-[11px] text-ctp-subtext1">
+									nodes: {group.node_ids.join(', ') || 'none'}
+								</div>
+								<div class="flex flex-wrap items-center gap-1">
+									<span class="text-[10px] text-ctp-overlay1">Allowed harnesses:</span>
+									{#if group.provided_harnesses.length === 0}
+										<span class="rounded border border-ctp-surface1 bg-ctp-base px-1.5 py-0.5 font-mono text-[10px] text-ctp-subtext1">
+											all profiles
+										</span>
+									{:else}
+										{#each group.provided_harnesses as hid (hid)}
+											<span class="rounded border border-ctp-lavender/45 bg-ctp-lavender/12 px-1.5 py-0.5 font-mono text-[10px] text-ctp-lavender">
+												{hid}
+											</span>
+										{/each}
+									{/if}
+								</div>
+							</div>
+						{/each}
+					</div>
+				{/if}
+			</div>
+
 			<div class="space-y-2.5">
 				<h2 class="text-xs font-semibold uppercase tracking-wider text-ctp-text">
 					Vendor-Neutral Plugins — Built-In &amp; JSON-RPC 2.0 Stdio ({missionStore.snapshot.plugins.length})
@@ -2137,3 +2265,119 @@
 	initialNodeId={nodeTestModalNodeId}
 	onClose={() => (nodeTestModalOpen = false)}
 />
+
+<dialog
+	bind:this={nodeGroupDialogEl}
+	class="m-auto w-full max-w-lg rounded-xl border border-ctp-surface1 bg-ctp-mantle p-5 text-xs text-ctp-text backdrop:bg-black/60"
+>
+	<form
+		onsubmit={(ev) => {
+			ev.preventDefault();
+			void submitNodeGroup();
+		}}
+		class="space-y-3"
+	>
+		<div class="flex items-center justify-between">
+			<h3 class="text-sm font-semibold">
+				{ngEditingId ? `Edit Node Group — ${ngEditingId}` : 'New Node Group'}
+			</h3>
+			<button
+				type="button"
+				onclick={() => nodeGroupDialogEl?.close()}
+				class="text-ctp-overlay1 hover:text-ctp-text cursor-pointer"
+			>
+				✕
+			</button>
+		</div>
+		{#if ngError}
+			<div class="rounded border border-ctp-red/45 bg-ctp-red/12 p-2 text-ctp-red">{ngError}</div>
+		{/if}
+		<div class="grid sm:grid-cols-2 gap-3">
+			<label class="space-y-1 block">
+				<span class="text-ctp-subtext1">Group ID</span>
+				<input
+					type="text"
+					required
+					disabled={Boolean(ngEditingId)}
+					bind:value={ngId}
+					placeholder="e.g. local-pool"
+					class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono disabled:opacity-60"
+				/>
+			</label>
+			<label class="space-y-1 block">
+				<span class="text-ctp-subtext1">Name</span>
+				<input
+					type="text"
+					required
+					bind:value={ngName}
+					placeholder="e.g. Local Fleet"
+					class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5"
+				/>
+			</label>
+		</div>
+		<label class="space-y-1 block">
+			<span class="text-ctp-subtext1">Description</span>
+			<input
+				type="text"
+				bind:value={ngDescription}
+				class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5"
+			/>
+		</label>
+		<div class="space-y-1">
+			<span class="text-ctp-subtext1 block">Member Nodes</span>
+			<div class="flex flex-wrap gap-1.5">
+				{#each missionStore.snapshot.nodes as n (n.id)}
+					{@const checked = ngNodeIds.includes(n.id)}
+					<button
+						type="button"
+						onclick={() => {
+							ngNodeIds = checked ? ngNodeIds.filter((x) => x !== n.id) : [...ngNodeIds, n.id];
+						}}
+						class="rounded border px-2 py-1 font-mono text-[11px] cursor-pointer {checked
+							? 'border-ctp-lavender bg-ctp-lavender/20 text-ctp-lavender'
+							: 'border-ctp-surface1 bg-ctp-base text-ctp-subtext0'}"
+					>
+						{checked ? '✓ ' : '+ '}{n.id}
+					</button>
+				{/each}
+			</div>
+		</div>
+		<div class="space-y-1">
+			<span class="text-ctp-subtext1 block">Allowed Harnesses (leave all unchecked to allow all)</span>
+			<div class="flex flex-wrap gap-1.5">
+				{#each missionStore.snapshot.harness_profiles ?? [] as hp (hp.id)}
+					{@const checked = ngProvidedHarnesses.includes(hp.id)}
+					<button
+						type="button"
+						onclick={() => {
+							ngProvidedHarnesses = checked
+								? ngProvidedHarnesses.filter((x) => x !== hp.id)
+								: [...ngProvidedHarnesses, hp.id];
+						}}
+						class="rounded border px-2 py-1 font-mono text-[11px] cursor-pointer {checked
+							? 'border-ctp-lavender bg-ctp-lavender/20 text-ctp-lavender'
+							: 'border-ctp-surface1 bg-ctp-base text-ctp-subtext0'}"
+					>
+						{checked ? '✓ ' : '+ '}{hp.id}
+					</button>
+				{/each}
+			</div>
+		</div>
+		<div class="flex justify-end gap-2 pt-2 border-t border-ctp-surface0">
+			<button
+				type="button"
+				onclick={() => nodeGroupDialogEl?.close()}
+				class="rounded border border-ctp-surface1 px-3 py-1.5 text-ctp-subtext1 cursor-pointer"
+			>
+				Cancel
+			</button>
+			<button
+				type="submit"
+				disabled={ngSaving}
+				class="rounded bg-ctp-action-primary px-3.5 py-1.5 font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-50"
+			>
+				{ngSaving ? 'Saving…' : 'Save Node Group'}
+			</button>
+		</div>
+	</form>
+</dialog>

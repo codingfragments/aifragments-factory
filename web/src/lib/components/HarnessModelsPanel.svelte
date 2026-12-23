@@ -5,6 +5,7 @@
 	import ModelCatalogPickerDialog from '$lib/components/ModelCatalogPickerDialog.svelte';
 	import type {
 		HarnessCatalogRefreshSpec,
+		HarnessFallbackRule,
 		HarnessKind,
 		HarnessModelInfo,
 		HarnessProfile,
@@ -28,6 +29,7 @@
 	const HARNESS_KINDS: HarnessKind[] = ['pi', 'codex', 'claude_code', 'custom_pty'];
 
 	const profiles = $derived(missionStore.snapshot.harness_profiles ?? []);
+	const fallbackRules = $derived(missionStore.snapshot.harness_fallback_rules ?? []);
 	const harnessTypes = $derived(missionStore.snapshot.harness_types ?? []);
 	const personas = $derived(missionStore.snapshot.personas ?? []);
 	const nodes = $derived(missionStore.snapshot.nodes ?? []);
@@ -90,6 +92,59 @@
 		testModalHarnessId = harnessId;
 		testModalPersonaId = personaId ?? null;
 		testModalOpen = true;
+	}
+
+	// ---- Declarative Fallback Rules (Phase C) ----
+	let ruleDialogEl: HTMLDialogElement | undefined = $state();
+	let ruleId = $state('');
+	let rulePriority = $state(100);
+	let rulePersonaId = $state('*');
+	let ruleFromHarnessId = $state('');
+	let ruleTargets = $state<string[]>([]);
+	let ruleError = $state<string | null>(null);
+	let ruleSaving = $state(false);
+
+	function openNewRuleModal() {
+		ruleId = `rule-${Date.now().toString(36).slice(-4)}`;
+		rulePriority = 100;
+		rulePersonaId = '*';
+		ruleFromHarnessId = '';
+		ruleTargets = profiles.filter((p) => p.kind === 'pi').slice(0, 1).map((p) => p.id);
+		ruleError = null;
+		ruleDialogEl?.showModal();
+	}
+
+	async function submitNewRule() {
+		ruleError = null;
+		if (!ruleId.trim() || ruleTargets.length === 0) {
+			ruleError = 'Enter a rule ID and select at least one target Pi harness.';
+			return;
+		}
+		ruleSaving = true;
+		try {
+			const res = await missionStore.saveHarnessRule(
+				{
+					id: ruleId.trim(),
+					priority: Number(rulePriority) || 100,
+					persona_id: rulePersonaId.trim() || '*',
+					from_harness_id: ruleFromHarnessId.trim() || null,
+					target_harness_ids: [...ruleTargets],
+					enabled: true
+				},
+				false
+			);
+			if (!res.ok) {
+				ruleError = res.error ?? 'Failed to save fallback rule.';
+				return;
+			}
+			ruleDialogEl?.close();
+		} finally {
+			ruleSaving = false;
+		}
+	}
+
+	async function toggleRuleEnabled(rule: HarnessFallbackRule) {
+		await missionStore.saveHarnessRule({ ...rule, enabled: !rule.enabled }, true);
 	}
 	let pickerTitle = $state('Pick Model from Harness Catalog');
 	let pickerSelectedQid = $state<string | null>(null);
@@ -1224,7 +1279,180 @@
 			</section>
 		{/if}
 	</div>
+
+	<!-- 3. Declarative Pre-Gate Fallback Rules (Phase C) -->
+	<section class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-3.5 space-y-2.5">
+		<div class="flex flex-wrap items-center justify-between gap-2">
+			<div>
+				<h2 class="text-xs font-semibold uppercase tracking-wider text-ctp-subtext1">
+					Automatic Fallback Rules ({fallbackRules.length})
+				</h2>
+				<p class="text-[11px] text-ctp-overlay1">
+					Evaluated in priority order when a Persona is declined or unmapped on a harness; only falls back to the human HarnessSelection gate if no rule matches.
+				</p>
+			</div>
+			<button
+				type="button"
+				onclick={openNewRuleModal}
+				class="rounded border border-ctp-lavender/50 bg-ctp-lavender/15 hover:bg-ctp-lavender/25 px-2.5 py-1 text-[11px] font-medium text-ctp-lavender cursor-pointer"
+			>
+				+ Add Rule…
+			</button>
+		</div>
+		{#if fallbackRules.length === 0}
+			<p class="text-[11px] italic text-ctp-overlay1">
+				No automatic rules configured — incompatible stages escalate directly to the human HarnessSelection gate.
+			</p>
+		{:else}
+			<div class="space-y-1.5">
+				{#each fallbackRules as rule (rule.id)}
+					<div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-ctp-surface0 bg-ctp-base px-3 py-2 text-xs">
+						<div class="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+							<span class="rounded bg-ctp-surface0 px-1.5 py-0.5 text-[10px] text-ctp-subtext0">
+								p={rule.priority}
+							</span>
+							<span class="font-semibold text-ctp-text">{rule.id}</span>
+							<span class="text-ctp-overlay1">persona=</span>
+							<span class="text-ctp-lavender">{rule.persona_id}</span>
+							{#if rule.from_harness_id}
+								<span class="text-ctp-overlay1">from=</span>
+								<span class="text-ctp-yellow">{rule.from_harness_id}</span>
+							{/if}
+							<span class="text-ctp-overlay1">-&gt;</span>
+							<span class="text-ctp-status-green">{rule.target_harness_ids.join(' , ')}</span>
+						</div>
+						<div class="flex items-center gap-1.5">
+							<button
+								type="button"
+								onclick={() => void toggleRuleEnabled(rule)}
+								class="rounded border px-2 py-0.5 text-[10px] cursor-pointer {rule.enabled
+									? 'border-ctp-green/40 bg-ctp-green/12 text-ctp-status-green'
+									: 'border-ctp-surface1 bg-ctp-mantle text-ctp-overlay1'}"
+							>
+								{rule.enabled ? 'Enabled' : 'Disabled'}
+							</button>
+							<button
+								type="button"
+								onclick={() => void missionStore.deleteHarnessRule(rule.id)}
+								class="rounded border border-ctp-red/35 bg-ctp-red/10 px-2 py-0.5 text-[10px] text-ctp-red hover:bg-ctp-red/20 cursor-pointer"
+							>
+								Delete
+							</button>
+						</div>
+					</div>
+				{/each}
+			</div>
+		{/if}
+	</section>
 </div>
+
+<!-- Dialog G: Add Harness Fallback Rule -->
+<dialog
+	bind:this={ruleDialogEl}
+	class="m-auto w-full max-w-lg rounded-xl border border-ctp-surface1 bg-ctp-mantle p-5 text-xs text-ctp-text backdrop:bg-black/60"
+>
+	<form
+		onsubmit={(ev) => {
+			ev.preventDefault();
+			void submitNewRule();
+		}}
+		class="space-y-3"
+	>
+		<div class="flex items-center justify-between">
+			<h3 class="text-sm font-semibold">New Automatic Fallback Rule</h3>
+			<button
+				type="button"
+				onclick={() => ruleDialogEl?.close()}
+				class="text-ctp-overlay1 hover:text-ctp-text cursor-pointer"
+			>
+				✕
+			</button>
+		</div>
+		{#if ruleError}
+			<div class="rounded border border-ctp-red/45 bg-ctp-red/12 p-2 text-ctp-red">{ruleError}</div>
+		{/if}
+		<div class="grid sm:grid-cols-2 gap-3">
+			<label class="space-y-1 block">
+				<span class="text-ctp-subtext1">Rule ID</span>
+				<input
+					type="text"
+					required
+					bind:value={ruleId}
+					class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono"
+				/>
+			</label>
+			<label class="space-y-1 block">
+				<span class="text-ctp-subtext1">Priority (lower runs first)</span>
+				<input
+					type="number"
+					bind:value={rulePriority}
+					class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono"
+				/>
+			</label>
+			<label class="space-y-1 block">
+				<span class="text-ctp-subtext1">Persona (`*` = any)</span>
+				<select
+					bind:value={rulePersonaId}
+					class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono"
+				>
+					<option value="*">* (any persona)</option>
+					{#each personas as p (p.id)}
+						<option value={p.id}>{p.id} — {p.name}</option>
+					{/each}
+				</select>
+			</label>
+			<label class="space-y-1 block">
+				<span class="text-ctp-subtext1">When Blocked From (optional)</span>
+				<select
+					bind:value={ruleFromHarnessId}
+					class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono"
+				>
+					<option value="">Any harness</option>
+					{#each profiles as hp (hp.id)}
+						<option value={hp.id}>{hp.id}</option>
+					{/each}
+				</select>
+			</label>
+		</div>
+		<div class="space-y-1">
+			<span class="text-ctp-subtext1 block">Target Replacement Harnesses (Pi profiles, tried in order)</span>
+			<div class="flex flex-wrap gap-1.5">
+				{#each profiles.filter((p) => p.kind === 'pi') as hp (hp.id)}
+					{@const checked = ruleTargets.includes(hp.id)}
+					<button
+						type="button"
+						onclick={() => {
+							ruleTargets = checked
+								? ruleTargets.filter((x) => x !== hp.id)
+								: [...ruleTargets, hp.id];
+						}}
+						class="rounded border px-2 py-1 font-mono text-[11px] cursor-pointer {checked
+							? 'border-ctp-lavender bg-ctp-lavender/20 text-ctp-lavender'
+							: 'border-ctp-surface1 bg-ctp-base text-ctp-subtext0'}"
+					>
+						{checked ? '✓ ' : '+ '}{hp.id}
+					</button>
+				{/each}
+			</div>
+		</div>
+		<div class="flex justify-end gap-2 pt-2 border-t border-ctp-surface0">
+			<button
+				type="button"
+				onclick={() => ruleDialogEl?.close()}
+				class="rounded border border-ctp-surface1 px-3 py-1.5 text-ctp-subtext1 cursor-pointer"
+			>
+				Cancel
+			</button>
+			<button
+				type="submit"
+				disabled={ruleSaving}
+				class="rounded bg-ctp-action-primary px-3.5 py-1.5 font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-50"
+			>
+				{ruleSaving ? 'Saving…' : 'Save Rule'}
+			</button>
+		</div>
+	</form>
+</dialog>
 
 <!-- Shared Searchable / Filterable Model Catalog Picker Popup -->
 <ModelCatalogPickerDialog

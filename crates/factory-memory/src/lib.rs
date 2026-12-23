@@ -18,9 +18,10 @@ pub use repo::{
     scan_in_repo_memory_paths, scan_in_repo_memory_paths_at_default_branch, sha256_hex,
 };
 pub use slice::{
-    CompiledMemorySlice, CompiledMemorySliceV2, DEFAULT_MEMORY_SLICE_MAX_CHARS,
-    MemorySliceContextV2, ScopeRef, SlicedDocProvenance, SlicedTaskProvenance,
-    compile_memory_slice, compile_memory_slice_v2,
+    CompiledMemorySlice, CompiledMemorySliceV2, DEFAULT_MAX_MEMORY_SKILL_BYTES,
+    DEFAULT_MAX_MEMORY_SKILLS, DEFAULT_MEMORY_SLICE_MAX_CHARS, MemorySliceContextV2, ScopeRef,
+    SlicedDocProvenance, SlicedTaskProvenance, compile_memory_slice, compile_memory_slice_v2,
+    extract_memory_injected_skills,
 };
 pub use topology::{
     ChangedFileContent, ForbiddenImportRule, TopologyConfig, TopologyRepoEntry,

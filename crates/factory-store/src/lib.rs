@@ -76,6 +76,7 @@ pub enum HarnessProfileDeleteOutcome {
     ReferencedByProjects { project_ids: Vec<String> },
     ReferencedByActiveRuns { run_ids: Vec<String> },
     SoleHarnessOnNodes { node_ids: Vec<String> },
+    SoleHarnessOnNodeGroups { group_ids: Vec<String> },
 }
 
 /// Result of attempting to delete a persona atomically.
@@ -152,6 +153,11 @@ const MIGRATIONS: &[MigrationSpec] = &[
     MigrationSpec {
         version: 12,
         sql: include_str!("../migrations/0012_global_default_and_run_binding.sql"),
+        requires_fk_rebuild: false,
+    },
+    MigrationSpec {
+        version: 13,
+        sql: include_str!("../migrations/0013_node_groups_and_fallback_rules.sql"),
         requires_fk_rebuild: false,
     },
 ];
@@ -925,6 +931,21 @@ impl FactoryStore {
             });
         }
 
+        // Same safety invariant for NodeGroups: never turn a restricted group (`[id]`) into unrestricted (`[]`).
+        let node_groups = self.list_node_groups()?;
+        let sole_groups: Vec<String> = node_groups
+            .iter()
+            .filter(|g| g.provided_harnesses.len() == 1 && g.provided_harnesses[0] == id)
+            .map(|g| g.id.clone())
+            .collect();
+        if !sole_groups.is_empty() {
+            tx.commit()?;
+            return Ok(HarnessProfileDeleteOutcome::SoleHarnessOnNodeGroups {
+                group_ids: sole_groups,
+            });
+        }
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
         tx.execute("DELETE FROM harness_profiles WHERE id = ?1", params![id])?;
         // Clean deleted harness ID out of multi-harness Nodes' `provided_harnesses_json`.
         for node in nodes {
@@ -941,8 +962,145 @@ impl FactoryStore {
                 )?;
             }
         }
+        // Clean deleted harness ID out of multi-harness NodeGroups.
+        for mut group in node_groups {
+            if group.provided_harnesses.iter().any(|h| h == id) {
+                group.provided_harnesses.retain(|h| h != id);
+                let json = serde_json::to_string(&group)?;
+                tx.execute(
+                    "UPDATE node_groups SET group_json = ?2, updated_at_ms = ?3 WHERE id = ?1",
+                    params![group.id, json, now_ms],
+                )?;
+            }
+        }
+        // Clean deleted harness ID out of HarnessFallbackRules (delete rule if no targets remain or `from` matches).
+        for mut rule in self.list_harness_fallback_rules()? {
+            if rule.from_harness_id.as_deref() == Some(id) {
+                tx.execute(
+                    "DELETE FROM harness_fallback_rules WHERE id = ?1",
+                    params![rule.id],
+                )?;
+            } else if rule.target_harness_ids.iter().any(|h| h == id) {
+                rule.target_harness_ids.retain(|h| h != id);
+                if rule.target_harness_ids.is_empty() {
+                    tx.execute(
+                        "DELETE FROM harness_fallback_rules WHERE id = ?1",
+                        params![rule.id],
+                    )?;
+                } else {
+                    let json = serde_json::to_string(&rule)?;
+                    tx.execute(
+                        "UPDATE harness_fallback_rules SET rule_json = ?2, updated_at_ms = ?3 WHERE id = ?1",
+                        params![rule.id, json, now_ms],
+                    )?;
+                }
+            }
+        }
         tx.commit()?;
         Ok(HarnessProfileDeleteOutcome::Deleted)
+    }
+
+    // ---- Phase C: NodeGroups & Declarative Harness Fallback Rules ----
+
+    pub fn list_node_groups(&self) -> StoreResult<Vec<NodeGroup>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT group_json FROM node_groups ORDER BY id ASC")?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let raw: String = row.get(0)?;
+            out.push(serde_json::from_str(&raw)?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_node_group(&self, id: &str) -> StoreResult<Option<NodeGroup>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT group_json FROM node_groups WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        raw.map(|s| serde_json::from_str(&s).map_err(StoreError::from))
+            .transpose()
+    }
+
+    pub fn upsert_node_group(&self, group: &NodeGroup) -> StoreResult<()> {
+        let normalized =
+            validate_and_normalize_node_group(group.clone()).map_err(StoreError::CorruptRecord)?;
+        let json = serde_json::to_string(&normalized)?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.conn.execute(
+            "INSERT INTO node_groups (id, name, group_json, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               group_json = excluded.group_json,
+               updated_at_ms = excluded.updated_at_ms",
+            params![normalized.id, normalized.name, json, now_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_node_group(&self, id: &str) -> StoreResult<bool> {
+        let rows = self
+            .conn
+            .execute("DELETE FROM node_groups WHERE id = ?1", params![id])?;
+        Ok(rows > 0)
+    }
+
+    pub fn list_harness_fallback_rules(&self) -> StoreResult<Vec<HarnessFallbackRule>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT rule_json FROM harness_fallback_rules ORDER BY priority ASC, id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let raw: String = row.get(0)?;
+            out.push(serde_json::from_str(&raw)?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_harness_fallback_rule(&self, id: &str) -> StoreResult<Option<HarnessFallbackRule>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT rule_json FROM harness_fallback_rules WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        raw.map(|s| serde_json::from_str(&s).map_err(StoreError::from))
+            .transpose()
+    }
+
+    pub fn upsert_harness_fallback_rule(&self, rule: &HarnessFallbackRule) -> StoreResult<()> {
+        let normalized = validate_and_normalize_harness_fallback_rule(rule.clone())
+            .map_err(StoreError::CorruptRecord)?;
+        let json = serde_json::to_string(&normalized)?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.conn.execute(
+            "INSERT INTO harness_fallback_rules (id, priority, rule_json, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+               priority = excluded.priority,
+               rule_json = excluded.rule_json,
+               updated_at_ms = excluded.updated_at_ms",
+            params![normalized.id, normalized.priority, json, now_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_harness_fallback_rule(&self, id: &str) -> StoreResult<bool> {
+        let rows = self.conn.execute(
+            "DELETE FROM harness_fallback_rules WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(rows > 0)
     }
 
     /// Read the active Global Factory Default Harness Profile ID (defaults to `pi-plain`).
@@ -5447,6 +5605,7 @@ impl FactoryStore {
             projects: self.list_projects()?,
             repositories: self.list_repositories()?,
             nodes: self.list_nodes()?,
+            node_groups: self.list_node_groups()?,
             requirements: self.list_requirements()?,
             runs,
             plans: self.list_plans(None)?,
@@ -5460,6 +5619,7 @@ impl FactoryStore {
             personas: self.list_personas()?,
             harness_types: self.list_harness_types()?,
             harness_profiles: self.list_harness_profiles()?,
+            harness_fallback_rules: self.list_harness_fallback_rules()?,
             memory_docs: self.list_memory_docs()?,
             memory_proposals: self.list_memory_proposals()?,
             memory_awareness_events: self.list_memory_awareness_events()?,

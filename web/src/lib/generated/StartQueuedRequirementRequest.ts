@@ -5,4 +5,12 @@ export type StartQueuedRequirementRequest = { target_repo_ids: Array<string> | n
 /**
  * Optional per-Run harness override (overrides requirement preferred_harness_id / project / global default).
  */
-harness_id?: string, };
+harness_id?: string, 
+/**
+ * Optional explicit worker Node ID to pin this Run onto (mutually exclusive with `node_group_id`).
+ */
+node_id?: string, 
+/**
+ * Optional NodeGroup ID from which to select and pin one compatible concrete Node for this Run.
+ */
+node_group_id?: string, };

@@ -3249,6 +3249,8 @@ mod tests {
                                 work_kind: None,
                                 workflow_yaml: Some(factory_engine::FEATURE_SDLC_V2_YAML.into()),
                                 harness_id: None,
+                                node_id: None,
+                                node_group_id: None,
                             })
                             .unwrap(),
                         ))
@@ -4338,6 +4340,8 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                             work_kind: None,
                             workflow_yaml: Some(factory_engine::FEATURE_SDLC_V2_YAML.into()),
                             harness_id: None,
+                            node_id: None,
+                            node_group_id: None,
                         })
                         .unwrap(),
                     ))
@@ -4984,6 +4988,8 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                             work_kind: None,
                             workflow_yaml: Some(factory_engine::REFACTOR_STACKED_V2_YAML.into()),
                             harness_id: None,
+                            node_id: None,
+                            node_group_id: None,
                         })
                         .unwrap(),
                     ))
@@ -5526,6 +5532,8 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                             work_kind: None,
                             workflow_yaml: Some(factory_engine::BUGFIX_FAST_V2_YAML.into()),
                             harness_id: None,
+                            node_id: None,
+                            node_group_id: None,
                         })
                         .unwrap(),
                     ))
@@ -5815,6 +5823,8 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                                         factory_engine::REFACTOR_STACKED_V2_YAML.into(),
                                     ),
                                     harness_id: None,
+                                    node_id: None,
+                                    node_group_id: None,
                                 })
                                 .unwrap(),
                             ))
@@ -6399,6 +6409,8 @@ stages:
                                     work_kind: None,
                                     workflow_yaml: Some(human_wf_yaml.into()),
                                     harness_id: None,
+                                    node_id: None,
+                                    node_group_id: None,
                                 })
                                 .unwrap(),
                             ))
@@ -6832,6 +6844,8 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                                         factory_engine::REFACTOR_STACKED_V2_YAML.into(),
                                     ),
                                     harness_id: None,
+                                    node_id: None,
+                                    node_group_id: None,
                                 })
                                 .unwrap(),
                             ))
@@ -7430,6 +7444,8 @@ stages:
                                     work_kind: None,
                                     workflow_yaml: Some(two_repo_human_wf.into()),
                                     harness_id: None,
+                                    node_id: None,
+                                    node_group_id: None,
                                 })
                                 .unwrap(),
                             ))
@@ -7861,6 +7877,8 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                                         factory_engine::REFACTOR_STACKED_V2_YAML.into(),
                                     ),
                                     harness_id: None,
+                                    node_id: None,
+                                    node_group_id: None,
                                 })
                                 .unwrap(),
                             ))
@@ -9109,6 +9127,8 @@ stages:
                                     work_kind: None,
                                     workflow_yaml: Some(hg_wf.into()),
                                     harness_id: None,
+                                    node_id: None,
+                                    node_group_id: None,
                                 })
                                 .unwrap(),
                             ))
@@ -9446,6 +9466,8 @@ if (req.method === 'pr.poll') {{
                                     work_kind: None,
                                     workflow_yaml: Some(wf_45s),
                                     harness_id: None,
+                                    node_id: None,
+                                    node_group_id: None,
                                 })
                                 .unwrap(),
                             ))
@@ -9805,6 +9827,8 @@ if (req.method === 'pr.poll') {{
                                         factory_engine::FEATURE_SDLC_V2_YAML.into(),
                                     ),
                                     harness_id: None,
+                                    node_id: None,
+                                    node_group_id: None,
                                 })
                                 .unwrap(),
                             ))
@@ -11391,6 +11415,8 @@ if (req.method === 'pr.poll') {{
                             work_kind: None,
                             workflow_yaml: Some(factory_engine::FEATURE_SDLC_V2_YAML.into()),
                             harness_id: None,
+                            node_id: None,
+                            node_group_id: None,
                         })
                         .unwrap(),
                     ))
@@ -11952,6 +11978,8 @@ if (req.method === 'pr.poll') {{
                             work_kind: None,
                             workflow_yaml: Some(factory_engine::FEATURE_SDLC_V2_YAML.into()),
                             harness_id: None,
+                            node_id: None,
+                            node_group_id: None,
                         })
                         .unwrap(),
                     ))
@@ -12486,6 +12514,8 @@ stages:
                             work_kind: None,
                             workflow_yaml: Some(missing_persona_wf.into()),
                             harness_id: None,
+                            node_id: None,
+                            node_group_id: None,
                         })
                         .unwrap(),
                     ))

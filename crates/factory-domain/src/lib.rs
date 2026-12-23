@@ -38,6 +38,9 @@ pub struct FactorySnapshot {
     pub projects: Vec<Project>,
     pub repositories: Vec<Repository>,
     pub nodes: Vec<Node>,
+    /// Logical worker NodeGroups with shared harness allowlists (Phase C).
+    #[serde(default)]
+    pub node_groups: Vec<NodeGroup>,
     pub requirements: Vec<Requirement>,
     pub runs: Vec<Run>,
     #[serde(default)]
@@ -59,6 +62,9 @@ pub struct FactorySnapshot {
     /// Configured target Harness Profiles (`pi-plain` built-in plus any user-managed profiles).
     #[serde(default)]
     pub harness_profiles: Vec<HarnessProfile>,
+    /// Ordered declarative Persona -> Harness fallback rules evaluated before `HarnessSelection` gates (Phase C).
+    #[serde(default)]
+    pub harness_fallback_rules: Vec<HarnessFallbackRule>,
     pub memory_docs: Vec<MemoryDoc>,
     pub memory_proposals: Vec<MemoryProposal>,
     #[serde(default)]
@@ -621,6 +627,15 @@ mod tests {
             .expect("export UpdateDefaultHarnessRequest");
         UpdateDefaultHarnessResponse::export_all_to(&out_dir)
             .expect("export UpdateDefaultHarnessResponse");
+        NodeGroup::export_all_to(&out_dir).expect("export NodeGroup");
+        NodeGroupActionResponse::export_all_to(&out_dir).expect("export NodeGroupActionResponse");
+        DeleteNodeGroupResponse::export_all_to(&out_dir).expect("export DeleteNodeGroupResponse");
+        HarnessFallbackRule::export_all_to(&out_dir).expect("export HarnessFallbackRule");
+        HarnessFallbackRuleActionResponse::export_all_to(&out_dir)
+            .expect("export HarnessFallbackRuleActionResponse");
+        DeleteHarnessFallbackRuleResponse::export_all_to(&out_dir)
+            .expect("export DeleteHarnessFallbackRuleResponse");
+        MemoryInjectedSkill::export_all_to(&out_dir).expect("export MemoryInjectedSkill");
 
         let mut stems = vec![
             "ArchCheckReport",
@@ -801,6 +816,13 @@ mod tests {
             "FactorySettings",
             "UpdateDefaultHarnessRequest",
             "UpdateDefaultHarnessResponse",
+            "NodeGroup",
+            "NodeGroupActionResponse",
+            "DeleteNodeGroupResponse",
+            "HarnessFallbackRule",
+            "HarnessFallbackRuleActionResponse",
+            "DeleteHarnessFallbackRuleResponse",
+            "MemoryInjectedSkill",
             "WorkflowCatalogResponse",
             "PatchRequirementRequest",
             "PersonaActionResponse",

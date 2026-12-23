@@ -53,6 +53,8 @@ pub struct StartRequirementInput {
     pub work_kind: Option<RequirementWorkKind>,
     pub workflow_yaml: Option<String>,
     pub harness_id: Option<String>,
+    pub node_id: Option<String>,
+    pub node_group_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -129,6 +131,137 @@ impl FactoryEngine {
             pr_plugin: None,
             wait_last_polled_ms: Mutex::new(std::collections::BTreeMap::new()),
         }
+    }
+
+    /// Select and validate a compatible `(Node, HarnessProfile)` pair at Run instantiation,
+    /// supporting explicit `node_id`, `node_group_id` (intersecting `NodeGroup.provided_harnesses`
+    /// with member `Node.provided_harnesses` and picking the least-loaded reachable online node),
+    /// or default active transport node (Phase C).
+    fn select_run_node_and_harness(
+        &self,
+        store: &FactoryStore,
+        input_harness: Option<&str>,
+        project_harness: Option<&str>,
+        input_node_id: Option<&str>,
+        input_node_group_id: Option<&str>,
+    ) -> EngineResult<(NodeId, HarnessProfile)> {
+        let req_node = input_node_id.map(str::trim).filter(|s| !s.is_empty());
+        let req_group = input_node_group_id.map(str::trim).filter(|s| !s.is_empty());
+        if req_node.is_some() && req_group.is_some() {
+            return Err(EngineError::InvalidState(
+                "specify at most one of `node_id` or `node_group_id` when starting a Run".into(),
+            ));
+        }
+
+        let global_default = store.get_global_default_harness()?;
+        let profiles = store.list_harness_profiles()?;
+        let all_nodes = store.list_nodes()?;
+
+        // First validate the target harness exists and is workflow-executable (`HarnessKind::Pi`).
+        let selected_hid = [
+            input_harness,
+            project_harness,
+            Some(global_default.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_HARNESS_ID);
+        let profile = validate_workflow_harness_exists_and_executable(selected_hid, &profiles)?;
+
+        let node_allows = |n: &Node, hid: &str| {
+            n.provided_harnesses.is_empty() || n.provided_harnesses.iter().any(|h| h == hid)
+        };
+
+        if let Some(nid) = req_node {
+            let node = all_nodes
+                .into_iter()
+                .find(|n| n.id.as_str() == nid)
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "node",
+                    id: nid.to_string(),
+                })?;
+            if !node_allows(&node, &profile.id) {
+                return Err(EngineError::InvalidState(format!(
+                    "node `{nid}` does not provide required harness `{}` (node provides: {:?})",
+                    profile.id, node.provided_harnesses
+                )));
+            }
+            if &node.id != self.transport.node_id() {
+                return Err(EngineError::InvalidState(format!(
+                    "node `{nid}` is not reachable on this daemon's active transport (`{}`; remote SSH multi-node transport is not active on this coordinator)",
+                    self.transport.node_id().as_str()
+                )));
+            }
+            return Ok((node.id, profile));
+        }
+
+        if let Some(gid) = req_group {
+            let group = store
+                .get_node_group(gid)?
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "node_group",
+                    id: gid.to_string(),
+                })?;
+            if !group.provided_harnesses.is_empty()
+                && !group.provided_harnesses.iter().any(|h| h == &profile.id)
+            {
+                return Err(EngineError::InvalidState(format!(
+                    "node group `{gid}` does not allow harness `{}` (group provides: {:?})",
+                    profile.id, group.provided_harnesses
+                )));
+            }
+            if group.node_ids.is_empty() {
+                return Err(EngineError::InvalidState(format!(
+                    "node group `{gid}` has no member nodes configured"
+                )));
+            }
+            let mut candidates: Vec<(bool, usize, NodeId)> = Vec::new();
+            for member_id in &group.node_ids {
+                let Some(node) = all_nodes.iter().find(|n| &n.id == member_id) else {
+                    continue;
+                };
+                if !node_allows(node, &profile.id) {
+                    continue;
+                }
+                if &node.id != self.transport.node_id() {
+                    continue;
+                }
+                let load = store
+                    .count_active_harness_attempts_on_node(node.id.as_str(), None)
+                    .unwrap_or(0);
+                let is_online = node.health.status == NodeStatus::Online;
+                candidates.push((!is_online, load, node.id.clone()));
+            }
+            candidates.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.0.cmp(&b.2.0))
+            });
+            let (_, _, picked_node) = candidates.into_iter().next().ok_or_else(|| {
+                EngineError::InvalidState(format!(
+                    "node group `{gid}` has no reachable compatible member node providing harness `{}` on this daemon (active transport: `{}`)",
+                    profile.id,
+                    self.transport.node_id().as_str()
+                ))
+            })?;
+            return Ok((picked_node, profile));
+        }
+
+        let exec_node = all_nodes
+            .into_iter()
+            .find(|n| &n.id == self.transport.node_id());
+        let resolved = resolve_target_harness_for_stage(
+            None,
+            None,
+            input_harness,
+            project_harness,
+            &global_default,
+            exec_node.as_ref(),
+            &profiles,
+        )?;
+        Ok((self.transport.node_id().clone(), resolved))
     }
 
     fn assert_run_pinned_to_transport(&self, run: &Run) -> EngineResult<()> {
@@ -267,20 +400,12 @@ impl FactoryEngine {
                     let _ = resolve_persona_strict(s, &stage.persona)?;
                 }
                 let first_persona = resolve_persona_strict(s, &first_stage.persona)?;
-                let global_default = s.get_global_default_harness()?;
-                let profiles = s.list_harness_profiles()?;
-                let exec_node = s
-                    .list_nodes()?
-                    .into_iter()
-                    .find(|n| &n.id == self.transport.node_id());
-                let run_harness = resolve_target_harness_for_stage(
-                    None,
-                    None,
+                let (_selected_node, run_harness) = self.select_run_node_and_harness(
+                    s,
                     input.harness_id.as_deref(),
                     project.default_harness_id.as_deref(),
-                    &global_default,
-                    exec_node.as_ref(),
-                    &profiles,
+                    input.node_id.as_deref(),
+                    input.node_group_id.as_deref(),
                 )?;
                 Ok((project, target_repos, first_persona, run_harness.id))
             })?;
@@ -1092,6 +1217,7 @@ impl FactoryEngine {
                 });
             }
             let global_default = s.get_global_default_harness()?;
+            let fallback_rules = s.list_harness_fallback_rules()?;
             match evaluate_stage_harness_compatibility(
                 attempt.harness_id.as_deref(),
                 stage_harness_override.as_deref(),
@@ -1101,6 +1227,7 @@ impl FactoryEngine {
                 persona,
                 node.as_ref(),
                 &profiles,
+                &fallback_rules,
             )? {
                 StageHarnessCheck::Compatible(boxed) => {
                     let mut resolved = *boxed;
@@ -1482,6 +1609,21 @@ impl FactoryEngine {
             .effective_models_for_persona(persona)
             .to_vec();
 
+        let repo_scopes_for_skills: Vec<String> = active_workspace
+            .repos
+            .iter()
+            .flat_map(|r| [r.repo_id.clone(), r.slug.clone()])
+            .collect();
+        let memory_skills = factory_memory::extract_memory_injected_skills(
+            &all_docs,
+            &[project.id.as_str(), project.slug.as_str()],
+            &repo_scopes_for_skills,
+            &requirement.workflow_family,
+            &persona.id,
+            factory_memory::DEFAULT_MAX_MEMORY_SKILLS,
+            factory_memory::DEFAULT_MAX_MEMORY_SKILL_BYTES,
+        );
+
         let launch_cfg = StageLaunchConfig {
             stage_run_id: attempt.id.clone(),
             workspace: active_workspace.clone(),
@@ -1494,6 +1636,7 @@ impl FactoryEngine {
             trust_project_pi: project.trust_project_pi,
             harness_profile: Some(resolved_harness_profile),
             harness_type_config: Some(resolved_harness_type_cfg),
+            memory_skills,
         };
 
         let session_label = format!("{}-{}", project.slug, requirement.slug);
@@ -1774,6 +1917,8 @@ impl FactoryEngine {
                 .harness_id
                 .clone()
                 .or_else(|| existing_req.preferred_harness_id.clone()),
+            node_id: req_opts.node_id.clone(),
+            node_group_id: req_opts.node_group_id.clone(),
         };
 
         self.start_requirement_v2_inner(
@@ -1871,20 +2016,13 @@ impl FactoryEngine {
                 } else {
                     None
                 };
-                let global_default = s.get_global_default_harness()?;
                 let profiles = s.list_harness_profiles()?;
-                let exec_node = s
-                    .list_nodes()?
-                    .into_iter()
-                    .find(|n| &n.id == self.transport.node_id());
-                let run_harness = resolve_target_harness_for_stage(
-                    None,
-                    None,
+                let (_selected_node, run_harness) = self.select_run_node_and_harness(
+                    s,
                     input.harness_id.as_deref(),
                     project.default_harness_id.as_deref(),
-                    &global_default,
-                    exec_node.as_ref(),
-                    &profiles,
+                    input.node_id.as_deref(),
+                    input.node_group_id.as_deref(),
                 )?;
                 // Preflight-validate EVERY outer and nested stage's explicit harness override for
                 // existence and executable Pi kind BEFORE materializing worktrees or persisting Runs;
@@ -8049,13 +8187,34 @@ pub enum StageHarnessCheck {
     },
 }
 
-/// Phase C seam: automatic Persona->Harness fallback rule evaluator.
-/// Returns `None` in Phase B so every incompatibility escalates cleanly to the human decision gate.
+/// Phase C declarative Persona -> Harness automatic fallback rule evaluator.
+///
+/// Rules are evaluated in `(priority ASC, id ASC)` order; the first enabled rule matching
+/// `persona_id` (or `"*"`) and optional `from_harness_id` selects the first target harness that is
+/// already confirmed compatible on the Run's pinned Node (`compatible_harness_ids`).
 pub fn resolve_fallback_harness(
-    _persona_id: &str,
-    _blocked_harness_id: &str,
-    _compatible_harness_ids: &[String],
+    persona_id: &str,
+    blocked_harness_id: &str,
+    compatible_harness_ids: &[String],
+    rules: &[HarnessFallbackRule],
 ) -> Option<String> {
+    let mut ordered: Vec<&HarnessFallbackRule> = rules.iter().filter(|r| r.enabled).collect();
+    ordered.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+    for rule in ordered {
+        let persona_matches = rule.persona_id == "*" || rule.persona_id == persona_id;
+        let from_matches = rule
+            .from_harness_id
+            .as_deref()
+            .is_none_or(|f| f == blocked_harness_id);
+        if !persona_matches || !from_matches {
+            continue;
+        }
+        for candidate in &rule.target_harness_ids {
+            if compatible_harness_ids.iter().any(|c| c == candidate) {
+                return Some(candidate.clone());
+            }
+        }
+    }
     None
 }
 
@@ -8064,7 +8223,7 @@ pub fn resolve_fallback_harness(
 /// - Missing or non-Pi target profile returns an explicit error (fail fast).
 /// - If the profile is disallowed on `pinned_node`, declines `persona.id`, or has zero effective
 ///   models for `persona`, computes all compatible Pi harnesses available on `pinned_node`,
-///   consults `resolve_fallback_harness` (Phase C seam), and otherwise returns
+///   consults `resolve_fallback_harness` (Phase C declarative rules), and otherwise returns
 ///   `StageHarnessCheck::NeedsHumanSelection` so the coordinator injects a `HarnessSelection` gate.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_stage_harness_compatibility(
@@ -8076,6 +8235,7 @@ pub fn evaluate_stage_harness_compatibility(
     persona: &ResolvedPersona,
     pinned_node: Option<&Node>,
     profiles: &[HarnessProfile],
+    fallback_rules: &[HarnessFallbackRule],
 ) -> EngineResult<StageHarnessCheck> {
     let node_allows = |hid: &str| match pinned_node {
         Some(n) if !n.provided_harnesses.is_empty() => {
@@ -8146,9 +8306,12 @@ pub fn evaluate_stage_harness_compatibility(
     compatible_harness_ids.sort();
     compatible_harness_ids.dedup();
 
-    if let Some(fallback_id) =
-        resolve_fallback_harness(&persona.id, &profile.id, &compatible_harness_ids)
-        && let Some(fb_profile) = lookup_profile(&fallback_id)
+    if let Some(fallback_id) = resolve_fallback_harness(
+        &persona.id,
+        &profile.id,
+        &compatible_harness_ids,
+        fallback_rules,
+    ) && let Some(fb_profile) = lookup_profile(&fallback_id)
     {
         return Ok(StageHarnessCheck::Compatible(Box::new(fb_profile)));
     }

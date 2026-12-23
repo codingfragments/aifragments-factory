@@ -5,6 +5,7 @@ use ts_rs::TS;
 
 use crate::gates::GateType;
 use crate::ids::{MAX_SAFE_JS_INT, MuxKind, NodeId};
+use crate::memory::MemoryLayer;
 use crate::persona::{
     McpAllowlist, ModelSpec, ResolvedPersona, ThinkingLevel, validate_and_normalize_mcp_allowlist,
     validate_and_normalize_model_chain, validate_safe_domain_id,
@@ -804,6 +805,91 @@ pub struct StageLaunchConfig {
     /// Optional `HarnessTypeConfig` providing shared type-level skills/extensions/MCP defaults.
     #[serde(default)]
     pub harness_type_config: Option<HarnessTypeConfig>,
+    /// Optional portable skill playbooks compiled from Factory Memory for this stage launch (Phase C).
+    #[serde(default)]
+    pub memory_skills: Vec<MemoryInjectedSkill>,
+}
+
+/// Portable Markdown skill playbook compiled from Git-backed Factory Memory and materialized
+/// into an ephemeral per-stage skill directory at launch (Phase C).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MemoryInjectedSkill {
+    pub slug: String,
+    pub doc_id: String,
+    pub layer: MemoryLayer,
+    pub content: String,
+}
+
+fn default_rule_enabled() -> bool {
+    true
+}
+
+/// Declarative Persona -> Harness automatic fallback rule evaluated ahead of the `HarnessSelection`
+/// human gate when a stage's active harness cannot execute the required Persona (Phase C).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HarnessFallbackRule {
+    pub id: String,
+    /// Lower priority numbers are evaluated first (tie-broken by `id` ascending).
+    #[serde(default = "default_fallback_rule_priority")]
+    pub priority: i32,
+    /// Target persona ID, or `"*"` to match every persona.
+    pub persona_id: String,
+    /// Optional blocked source harness ID (`None` matches any blocked harness).
+    #[serde(default)]
+    pub from_harness_id: Option<String>,
+    /// Ordered candidate replacement harness profile IDs (first compatible Pi harness on the pinned Node wins).
+    #[serde(default)]
+    pub target_harness_ids: Vec<String>,
+    #[serde(default = "default_rule_enabled")]
+    pub enabled: bool,
+}
+
+fn default_fallback_rule_priority() -> i32 {
+    100
+}
+
+pub fn validate_and_normalize_harness_fallback_rule(
+    mut rule: HarnessFallbackRule,
+) -> Result<HarnessFallbackRule, String> {
+    rule.id = rule.id.trim().to_string();
+    validate_safe_domain_id(&rule.id, "harness_fallback_rule.id")?;
+    rule.persona_id = rule.persona_id.trim().to_string();
+    if rule.persona_id != "*" {
+        validate_safe_domain_id(&rule.persona_id, "harness_fallback_rule.persona_id")?;
+    }
+    rule.from_harness_id = rule
+        .from_harness_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(ref from_h) = rule.from_harness_id {
+        validate_safe_domain_id(from_h, "harness_fallback_rule.from_harness_id")?;
+    }
+    let mut norm_targets = Vec::with_capacity(rule.target_harness_ids.len());
+    for raw in rule.target_harness_ids {
+        let t = raw.trim().to_string();
+        if t.is_empty() {
+            continue;
+        }
+        validate_safe_domain_id(&t, "harness_fallback_rule.target_harness_ids[]")?;
+        if rule.from_harness_id.as_deref() == Some(t.as_str()) {
+            continue;
+        }
+        if !norm_targets.iter().any(|e| e == &t) {
+            norm_targets.push(t);
+        }
+    }
+    if norm_targets.is_empty() {
+        return Err(
+            "harness_fallback_rule.target_harness_ids must contain at least one target harness"
+                .into(),
+        );
+    }
+    rule.target_harness_ids = norm_targets;
+    Ok(rule)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
