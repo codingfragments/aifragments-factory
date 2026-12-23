@@ -1590,14 +1590,16 @@
 				</div>
 			</div>
 
-			<div class="grid gap-4 {sessionPaneMode === 'split' ? 'xl:grid-cols-2' : 'grid-cols-1'}">
-				{#if sessionPaneMode !== 'terminal'}
-					<SessionChatViewer attempt={selectedSessionAttempt} />
-				{/if}
-				{#if sessionPaneMode !== 'chat'}
-					<AnsiTerminalTail attempt={selectedSessionAttempt} />
-				{/if}
-			</div>
+			{#key selectedSessionAttempt?.id ?? 'none'}
+				<div class="grid gap-4 {sessionPaneMode === 'split' ? 'xl:grid-cols-2' : 'grid-cols-1'}">
+					{#if sessionPaneMode !== 'terminal'}
+						<SessionChatViewer attempt={selectedSessionAttempt} />
+					{/if}
+					{#if sessionPaneMode !== 'chat'}
+						<AnsiTerminalTail attempt={selectedSessionAttempt} />
+					{/if}
+				</div>
+			{/key}
 		</section>
 
 		<div class="grid {historyView === 'list' ? 'lg:grid-cols-3' : 'lg:grid-cols-1'} gap-5">

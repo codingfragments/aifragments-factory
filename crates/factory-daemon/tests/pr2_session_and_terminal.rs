@@ -16,6 +16,7 @@ use tower::ServiceExt;
 struct TermRecordingMux {
     sent_inputs: Arc<Mutex<Vec<(String, bool)>>>,
     sent_keys: Arc<Mutex<Vec<String>>>,
+    status: Arc<Mutex<BlockStatus>>,
     ansi_output: String,
 }
 
@@ -46,7 +47,7 @@ impl MultiplexerAdapter for TermRecordingMux {
         })
     }
     async fn block_status(&self, _handle: &MuxHandle) -> MuxResult<BlockStatus> {
-        Ok(BlockStatus::Running)
+        Ok(self.status.lock().unwrap().clone())
     }
     async fn capture(
         &self,
@@ -133,10 +134,12 @@ async fn pr2_session_transcript_terminal_tail_and_raw_input_guards() {
 
     let sent_inputs = Arc::new(Mutex::new(Vec::new()));
     let sent_keys = Arc::new(Mutex::new(Vec::new()));
+    let block_status = Arc::new(Mutex::new(BlockStatus::Running));
     let live_ansi = "\x1b[32mLIVE\x1b[0m running tests...\n";
     let mux = Arc::new(TermRecordingMux {
         sent_inputs: sent_inputs.clone(),
         sent_keys: sent_keys.clone(),
+        status: block_status.clone(),
         ansi_output: live_ansi.into(),
     });
 
@@ -263,7 +266,7 @@ async fn pr2_session_transcript_terminal_tail_and_raw_input_guards() {
             "type": "message",
             "id": "m3",
             "timestamp": "2026-12-23T12:00:02.000Z",
-            "message": {"role": "toolResult", "toolName": "read", "isError": false, "content": [{"type": "text", "text": "# Skill"}]}
+            "message": {"role": "toolResult", "toolCallId": "tc1", "toolName": "read", "isError": false, "content": [{"type": "text", "text": "# Skill"}]}
         }),
     ]
     .iter()
@@ -362,7 +365,7 @@ async fn pr2_session_transcript_terminal_tail_and_raw_input_guards() {
         .oneshot(
             Request::post(format!("/api/stages/{att_id}/input"))
                 .header("content-type", "application/json")
-                .body(Body::from(r#"{"text":"yes","submit":true}"#))
+                .body(Body::from(r#"{"text":"yes","submit":false}"#))
                 .unwrap(),
         )
         .await
@@ -373,8 +376,26 @@ async fn pr2_session_transcript_terminal_tail_and_raw_input_guards() {
     assert!(inp_resp.takeover_notice.is_some());
     assert_eq!(
         sent_inputs.lock().unwrap().as_slice(),
-        &[("yes".to_string(), true)]
+        &[("yes".to_string(), false)]
     );
+    // P0 #1: Raw PTY input (even with submit=false!) MUST durably establish PausedForTakeover on BOTH attempt & Run!
+    {
+        let store = state.store.lock().unwrap();
+        let att = store
+            .list_stage_attempts(Some(&started.run_id))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == att_id)
+            .unwrap();
+        assert_eq!(att.status, StageAttemptStatus::PausedForTakeover);
+        let run = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == started.run_id)
+            .unwrap();
+        assert_eq!(run.status, RunStatus::PausedForTakeover);
+    }
 
     let r_key_ok = app
         .clone()
@@ -390,6 +411,39 @@ async fn pr2_session_transcript_terminal_tail_and_raw_input_guards() {
     assert_eq!(
         sent_keys.lock().unwrap().as_slice(),
         &["Ctrl+C".to_string()]
+    );
+
+    // P1 #5: Retained Exited pane in Rex MUST report `live: false` on GET /terminal and return 409 on POST /input!
+    *block_status.lock().unwrap() = BlockStatus::Exited { exit_code: Some(0) };
+    let r_exited_term = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/stages/{att_id}/terminal"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_exited_term.status(), StatusCode::OK);
+    let exited_term: StageTerminalResponse = json_body(r_exited_term).await;
+    assert!(
+        !exited_term.live,
+        "retained exited Rex pane must report live=false"
+    );
+    let r_exited_inp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/stages/{att_id}/input"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"text":"still alive?"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r_exited_inp.status(),
+        StatusCode::CONFLICT,
+        "POST /input against retained exited Rex pane must fail with 409 Conflict"
     );
 
     // 4. Once attempt is terminal and `terminal.ansi` is archived:

@@ -3,11 +3,24 @@
 	import { factoryApi } from '$lib/api';
 	import type { StageAttempt, StageTerminalResponse } from '$lib/generated';
 	import { missionStore } from '$lib/store.svelte';
+	import { formatFriendlyStageName } from '$lib/task-display';
 
 	interface Props {
 		attempt: StageAttempt | null;
 	}
 	let { attempt }: Props = $props();
+
+	const attemptId = $derived(attempt?.id ?? null);
+	const isLiveCandidate = $derived(
+		Boolean(
+			attempt &&
+				attempt.mux_handle !== null &&
+				attempt.verdict === null &&
+				(attempt.status === 'running' ||
+					attempt.status === 'waiting_for_human' ||
+					attempt.status === 'paused_for_takeover')
+		)
+	);
 
 	let termResp = $state<StageTerminalResponse | null>(null);
 	let loading = $state(false);
@@ -17,29 +30,36 @@
 	let composerMode = $state<'steer' | 'raw'>('steer');
 	let inputText = $state('');
 	let sending = $state(false);
+	let handbackBusy = $state(false);
 	let sendFeedback = $state<string | null>(null);
 	let preEl: HTMLPreElement | undefined = $state();
 	let reqSeq = 0;
 
-	const isLiveAttempt = $derived(
-		Boolean(
-			attempt &&
-				attempt.mux_handle !== null &&
-				(attempt.status === 'running' ||
-					attempt.status === 'waiting_for_human' ||
-					attempt.status === 'paused_for_takeover')
-		)
+	const matchedResp = $derived(
+		termResp && termResp.attempt_id === attemptId ? termResp : null
 	);
-
-	const spans = $derived(parseAnsiSpans(termResp?.ansi ?? ''));
+	const spans = $derived(parseAnsiSpans(matchedResp?.ansi ?? ''));
 
 	async function loadTerminal(targetId: string, silent = false) {
+		// P2 #12: Never issue daemon requests in Static Demo Mode.
+		if (missionStore.staticMode) {
+			termResp = {
+				attempt_id: targetId,
+				live: false,
+				ansi: `\x1b[36m[demo]\x1b[0m Stage \`${attempt?.stage_id ?? 'stage'}\` — Static Demo terminal preview.\n`,
+				captured_at_ms: Date.now(),
+				takeover_active: attempt?.status === 'paused_for_takeover',
+				harness_kind: 'pi'
+			};
+			errorMsg = null;
+			return;
+		}
 		const mySeq = ++reqSeq;
 		if (!silent) loading = true;
 		errorMsg = null;
 		try {
 			const res = await factoryApi.getStageTerminal(targetId);
-			if (mySeq !== reqSeq || attempt?.id !== targetId) return;
+			if (mySeq !== reqSeq || attemptId !== targetId) return;
 			termResp = res;
 			if (autoTail) {
 				queueMicrotask(() => {
@@ -47,37 +67,49 @@
 				});
 			}
 		} catch (err) {
-			if (mySeq !== reqSeq || attempt?.id !== targetId) return;
+			if (mySeq !== reqSeq || attemptId !== targetId) return;
 			errorMsg = err instanceof Error ? err.message : String(err);
 		} finally {
 			if (mySeq === reqSeq) loading = false;
 		}
 	}
 
+	// Depend ONLY on stable `attemptId` so SSE snapshot updates NEVER erase operator drafts (P1 #7)!
 	$effect(() => {
-		const id = attempt?.id ?? null;
+		const id = attemptId;
+		termResp = null;
+		errorMsg = null;
 		sendFeedback = null;
 		inputText = '';
-		if (!id) {
-			termResp = null;
-			errorMsg = null;
-			return;
-		}
+		composerMode = 'steer';
+		sending = false;
+		if (!id) return;
 		void loadTerminal(id, false);
 	});
 
+	// Single-flight sequential polling: schedule next capture AFTER previous settles (P1 #7).
 	$effect(() => {
-		const id = attempt?.id ?? null;
-		if (!id || !isLiveAttempt || !autoTail || missionStore.staticMode) return;
-		const timer = setInterval(() => {
-			void loadTerminal(id, true);
-		}, 2000);
-		return () => clearInterval(timer);
+		const id = attemptId;
+		if (!id || !isLiveCandidate || !autoTail || missionStore.staticMode) return;
+		let cancelled = false;
+		let timer: ReturnType<typeof setTimeout> | null = null;
+		const tick = async () => {
+			if (cancelled) return;
+			await loadTerminal(id, true);
+			if (!cancelled) {
+				timer = setTimeout(() => void tick(), 2000);
+			}
+		};
+		timer = setTimeout(() => void tick(), 2000);
+		return () => {
+			cancelled = true;
+			if (timer) clearTimeout(timer);
+		};
 	});
 
 	async function copyTerminal(mode: 'plain' | 'ansi') {
-		if (!termResp?.ansi) return;
-		const text = mode === 'ansi' ? termResp.ansi : stripAnsi(termResp.ansi);
+		if (!matchedResp?.ansi) return;
+		const text = mode === 'ansi' ? matchedResp.ansi : stripAnsi(matchedResp.ansi);
 		try {
 			await navigator.clipboard.writeText(text);
 			copiedState = mode;
@@ -91,55 +123,67 @@
 
 	async function handleSendComposer(ev: SubmitEvent) {
 		ev.preventDefault();
-		if (!attempt || !inputText.trim() || sending) return;
-		const targetId = attempt.id;
-		const text = inputText;
+		const targetId = attemptId;
+		if (!targetId || !matchedResp?.live || !inputText.trim() || sending) return;
+		const submittedText = inputText;
 		sending = true;
 		sendFeedback = null;
 		try {
 			if (composerMode === 'steer') {
-				const ok = await missionStore.steerStage(targetId, 'steer', text.trim());
-				if (attempt?.id === targetId && ok) {
-					if (inputText === text) inputText = '';
+				const ok = await missionStore.steerStage(targetId, 'steer', submittedText.trim());
+				if (attemptId === targetId && ok) {
+					if (inputText === submittedText) inputText = '';
 					sendFeedback = 'Steering queued via inbox.jsonl (no takeover triggered).';
 				}
 			} else {
 				const res = await factoryApi.sendStageInput(targetId, {
-					text: text.trim(),
+					text: submittedText.trim(),
 					submit: true
 				});
-				if (attempt?.id === targetId) {
-					if (inputText === text) inputText = '';
+				if (attemptId === targetId) {
+					if (inputText === submittedText) inputText = '';
 					sendFeedback = res.takeover_notice ?? 'Raw input sent to terminal pane.';
 					void loadTerminal(targetId, true);
 				}
 			}
 		} catch (err) {
-			if (attempt?.id === targetId) {
+			if (attemptId === targetId) {
 				sendFeedback = err instanceof Error ? err.message : String(err);
 			}
 		} finally {
-			if (attempt?.id === targetId) sending = false;
+			// Always reset sending flag cleanly even if attempt switched mid-flight (P1 #6).
+			sending = false;
 		}
 	}
 
 	async function sendRawKey(key: string) {
-		if (!attempt || sending) return;
-		const targetId = attempt.id;
+		const targetId = attemptId;
+		if (!targetId || !matchedResp?.live || sending) return;
 		sending = true;
 		sendFeedback = null;
 		try {
 			const res = await factoryApi.sendStageInput(targetId, { text: '', submit: false, key });
-			if (attempt?.id === targetId) {
+			if (attemptId === targetId) {
 				sendFeedback = res.takeover_notice ?? `Sent key ${key}.`;
 				void loadTerminal(targetId, true);
 			}
 		} catch (err) {
-			if (attempt?.id === targetId) {
+			if (attemptId === targetId) {
 				sendFeedback = err instanceof Error ? err.message : String(err);
 			}
 		} finally {
-			if (attempt?.id === targetId) sending = false;
+			sending = false;
+		}
+	}
+
+	async function handleSelectedHandback() {
+		const targetId = attemptId;
+		if (!targetId || handbackBusy) return;
+		handbackBusy = true;
+		try {
+			await missionStore.handbackStage(targetId);
+		} finally {
+			handbackBusy = false;
 		}
 	}
 </script>
@@ -151,11 +195,11 @@
 			<h3 class="text-xs font-semibold uppercase tracking-wider text-ctp-text">
 				Terminal Output
 			</h3>
-			{#if termResp?.live}
+			{#if matchedResp?.live}
 				<span class="inline-flex items-center gap-1 rounded-full bg-ctp-green/18 border border-ctp-green/45 px-2 py-0.2 text-[10px] font-semibold text-ctp-status-green">
 					● Live
 				</span>
-			{:else if termResp?.ansi}
+			{:else if matchedResp?.ansi}
 				<span class="rounded-full bg-ctp-surface0 border border-ctp-surface1 px-2 py-0.2 text-[10px] text-ctp-subtext0">
 					Archived
 				</span>
@@ -163,7 +207,7 @@
 		</div>
 
 		<div class="flex flex-wrap items-center gap-1.5 text-[11px]">
-			{#if isLiveAttempt}
+			{#if isLiveCandidate}
 				<label class="flex items-center gap-1 text-ctp-subtext0 cursor-pointer mr-1">
 					<input type="checkbox" bind:checked={autoTail} class="accent-ctp-lavender" />
 					Auto-tail
@@ -171,7 +215,7 @@
 			{/if}
 			<button
 				type="button"
-				disabled={!termResp?.ansi}
+				disabled={!matchedResp?.ansi}
 				onclick={() => void copyTerminal('plain')}
 				class="rounded border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2 py-0.5 text-ctp-subtext1 cursor-pointer disabled:opacity-45"
 			>
@@ -179,7 +223,7 @@
 			</button>
 			<button
 				type="button"
-				disabled={!termResp?.ansi}
+				disabled={!matchedResp?.ansi}
 				onclick={() => void copyTerminal('ansi')}
 				class="rounded border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2 py-0.5 text-ctp-subtext1 cursor-pointer disabled:opacity-45"
 				title="Copy raw terminal text including ANSI color escape codes"
@@ -188,14 +232,31 @@
 			</button>
 			<button
 				type="button"
-				disabled={!attempt || loading}
-				onclick={() => attempt && void loadTerminal(attempt.id, false)}
+				disabled={!attemptId || loading}
+				onclick={() => attemptId && void loadTerminal(attemptId, false)}
 				class="rounded border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2 py-0.5 text-ctp-subtext1 cursor-pointer disabled:opacity-45"
 			>
 				{loading ? '…' : 'Refresh'}
 			</button>
 		</div>
 	</div>
+
+	<!-- Explicit Selected-Attempt Human Takeover Handback Bar (P1 #8) -->
+	{#if attempt && attempt.status === 'paused_for_takeover'}
+		<div class="shrink-0 border-b border-ctp-mauve/45 bg-ctp-mauve/12 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+			<span class="text-ctp-mauve font-medium">
+				Human Takeover active on {formatFriendlyStageName(attempt.stage_id, attempt.stage_label)} #{attempt.attempt_no}
+			</span>
+			<button
+				type="button"
+				disabled={handbackBusy || !missionStore.canMutate}
+				onclick={() => void handleSelectedHandback()}
+				class="rounded bg-ctp-mauve px-2.5 py-1 text-[11px] font-semibold text-ctp-crust cursor-pointer disabled:opacity-45"
+			>
+				{handbackBusy ? 'Handing back…' : 'Hand Back This Stage'}
+			</button>
+		</div>
+	{/if}
 
 	<!-- Colored ANSI Scrollback Area (strictly Svelte text nodes, zero @html XSS!) -->
 	<pre
@@ -207,7 +268,7 @@
 				>{sp.text}</span>{/each}{/if}</pre>
 
 	<!-- Dual-Mode Live Terminal Composer (`fb-5451490a`: Steer vs Send raw input) -->
-	{#if isLiveAttempt && termResp?.live && !missionStore.staticMode}
+	{#if isLiveCandidate && matchedResp?.live && !missionStore.staticMode}
 		<form onsubmit={handleSendComposer} class="shrink-0 border-t border-ctp-surface0 bg-ctp-mantle p-2.5 space-y-2 text-xs">
 			<div class="flex flex-wrap items-center justify-between gap-2">
 				<div class="inline-flex rounded-md border border-ctp-surface1 bg-ctp-base p-0.5 text-[11px]">
@@ -249,9 +310,9 @@
 				{/if}
 			</div>
 
-			{#if composerMode === 'raw' && termResp.harness_kind === 'pi'}
+			{#if composerMode === 'raw' && matchedResp.harness_kind === 'pi'}
 				<p class="text-[10.5px] text-ctp-mauve">
-					Heads up: sending raw PTY input to a live Pi pane triggers <strong>Human Takeover</strong> (pausing auto-advance until you click Hand Back). Use <strong>Steer (Safe)</strong> to guide Pi without taking over.
+					Sending raw PTY input activates <strong>Human Takeover</strong> immediately before delivery (pausing auto-advance until you click Hand Back). Use <strong>Steer (Safe)</strong> to guide Pi without taking over.
 				</p>
 			{/if}
 

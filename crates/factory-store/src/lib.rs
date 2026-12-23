@@ -5745,6 +5745,94 @@ impl FactoryStore {
         collect_rows(rows)
     }
 
+    /// Atomically establish a durable `PausedForTakeover` lease on `attempt_id` (plus its owning
+    /// Change if Change-scoped, and Run) BEFORE delivering raw PTY input to a live Pi pane so no
+    /// concurrent auto-advance or completed-stage cleanup can race the operator (PR 2 P0 #1).
+    pub fn mark_attempt_paused_for_takeover_atomic(
+        &self,
+        run_id: &str,
+        attempt_id: &str,
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        self.with_write_tx(|tx| {
+            struct TakeoverTarget {
+                change_id: Option<String>,
+                status: String,
+                verdict: Option<String>,
+                exited: Option<i64>,
+                mux_handle_json: Option<String>,
+            }
+            let row: Option<TakeoverTarget> = tx
+                .query_row(
+                    "SELECT change_id, status, verdict, process_exited_at_ms, mux_handle_json
+                     FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
+                    params![attempt_id, run_id],
+                    |r| {
+                        Ok(TakeoverTarget {
+                            change_id: r.get(0)?,
+                            status: r.get(1)?,
+                            verdict: r.get(2)?,
+                            exited: r.get(3)?,
+                            mux_handle_json: r.get(4)?,
+                        })
+                    },
+                )
+                .optional()?;
+            let Some(t) = row else {
+                return Err(StoreError::NotFound {
+                    entity: "stage_attempt",
+                    id: attempt_id.to_string(),
+                });
+            };
+            if t.exited.is_some()
+                || t.verdict.is_some()
+                || t.mux_handle_json.is_none()
+                || matches!(t.status.as_str(), "succeeded" | "failed" | "aborted")
+            {
+                return Err(StoreError::TransitionConflict(format!(
+                    "stage attempt `{attempt_id}` is already completed or closed (`status={}`, `verdict={:?}`)",
+                    t.status, t.verdict
+                )));
+            }
+            let run_status: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM runs WHERE id = ?1",
+                    params![run_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if matches!(
+                run_status.as_deref(),
+                None | Some("completed" | "failed" | "cancelled")
+            ) {
+                return Err(StoreError::TransitionConflict(format!(
+                    "run `{run_id}` is already terminal"
+                )));
+            }
+            tx.execute(
+                "UPDATE stage_attempts SET status = 'paused_for_takeover' WHERE id = ?1 AND run_id = ?2",
+                params![attempt_id, run_id],
+            )?;
+            if let Some(ref cid) = t.change_id {
+                tx.execute(
+                    "UPDATE changes SET status = 'paused_for_takeover', updated_at_ms = ?1
+                     WHERE id = ?2 AND run_id = ?3
+                       AND status NOT IN ('merged', 'superseded', 'cancelled')",
+                    params![now_ms, cid, run_id],
+                )?;
+            }
+            tx.execute(
+                "UPDATE runs
+                 SET status = 'paused_for_takeover',
+                     intervention_reason = NULL,
+                     updated_at_ms = ?1
+                 WHERE id = ?2",
+                params![now_ms, run_id],
+            )?;
+            Ok(())
+        })
+    }
+
     /// List persisted telemetry events for a single stage attempt (ordered chronologically).
     pub fn list_attempt_telemetry_events(
         &self,
@@ -5760,6 +5848,34 @@ impl FactoryStore {
             out.push(serde_json::from_str(&raw)?);
         }
         Ok(out)
+    }
+
+    /// List at most the most recent `limit` telemetry events for `attempt_id` in chronological order,
+    /// returning `(events, truncated)` without loading unbounded event history (PR 2 P1 #3).
+    pub fn list_attempt_telemetry_events_tail(
+        &self,
+        attempt_id: &str,
+        limit: usize,
+    ) -> StoreResult<(Vec<HarnessEvent>, bool)> {
+        let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        let mut stmt = self.conn.prepare(
+            "SELECT event_json FROM telemetry_events
+             WHERE attempt_id = ?1
+             ORDER BY ts_ms DESC, id DESC
+             LIMIT ?2",
+        )?;
+        let mut rows = stmt.query(params![attempt_id, fetch_limit])?;
+        let mut rev_out = Vec::with_capacity(limit.min(1024));
+        while let Some(row) = rows.next()? {
+            let raw: String = row.get(0)?;
+            rev_out.push(serde_json::from_str(&raw)?);
+        }
+        let truncated = rev_out.len() > limit;
+        if truncated {
+            rev_out.truncate(limit);
+        }
+        rev_out.reverse();
+        Ok((rev_out, truncated))
     }
 
     /// Atomically persist a pre-spawn launch intent (`Project` if new, `Repository` if new,

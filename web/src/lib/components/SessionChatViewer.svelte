@@ -5,6 +5,7 @@
 		StageAttempt,
 		StageSessionTranscriptResponse
 	} from '$lib/generated';
+	import { parseSafeMarkdownBlocks } from '$lib/markdown-blocks';
 	import { missionStore } from '$lib/store.svelte';
 	import { formatFriendlyStageName } from '$lib/task-display';
 
@@ -22,6 +23,16 @@
 		{ kind: 'steering', label: 'Steering', activeCls: 'border-ctp-mauve/60 bg-ctp-mauve/18 text-ctp-mauve' }
 	];
 
+	const attemptId = $derived(attempt?.id ?? null);
+	const isLiveAttempt = $derived(
+		Boolean(
+			attempt &&
+				(attempt.status === 'running' ||
+					attempt.status === 'waiting_for_human' ||
+					attempt.status === 'paused_for_takeover')
+		)
+	);
+
 	let activeKinds = $state<Set<SessionEntryKind>>(
 		new Set(['output', 'thinking', 'tool', 'skill', 'input', 'steering'])
 	);
@@ -31,15 +42,6 @@
 	let loading = $state(false);
 	let errorMsg = $state<string | null>(null);
 	let reqSeq = 0;
-
-	const isLiveAttempt = $derived(
-		Boolean(
-			attempt &&
-				(attempt.status === 'running' ||
-					attempt.status === 'waiting_for_human' ||
-					attempt.status === 'paused_for_takeover')
-		)
-	);
 
 	async function loadTranscript(targetId: string, silent = false) {
 		if (missionStore.staticMode) {
@@ -67,33 +69,43 @@
 		errorMsg = null;
 		try {
 			const res = await factoryApi.getStageSessionTranscript(targetId);
-			if (mySeq !== reqSeq || attempt?.id !== targetId) return;
+			if (mySeq !== reqSeq || attemptId !== targetId) return;
 			transcript = res;
 		} catch (err) {
-			if (mySeq !== reqSeq || attempt?.id !== targetId) return;
+			if (mySeq !== reqSeq || attemptId !== targetId) return;
 			errorMsg = err instanceof Error ? err.message : String(err);
 		} finally {
 			if (mySeq === reqSeq) loading = false;
 		}
 	}
 
+	// Depend ONLY on stable `attemptId` so same-ID SSE snapshot refreshes never reset or flicker state!
 	$effect(() => {
-		const id = attempt?.id ?? null;
-		if (!id) {
-			transcript = null;
-			errorMsg = null;
-			return;
-		}
+		const id = attemptId;
+		transcript = null;
+		errorMsg = null;
+		if (!id) return;
 		void loadTranscript(id, false);
 	});
 
+	// Single-flight sequential polling: schedule next fetch ONLY after the prior fetch settles (P1 #7).
 	$effect(() => {
-		const id = attempt?.id ?? null;
+		const id = attemptId;
 		if (!id || !isLiveAttempt || !autoRefresh || missionStore.staticMode) return;
-		const timer = setInterval(() => {
-			void loadTranscript(id, true);
-		}, 3000);
-		return () => clearInterval(timer);
+		let cancelled = false;
+		let timer: ReturnType<typeof setTimeout> | null = null;
+		const tick = async () => {
+			if (cancelled) return;
+			await loadTranscript(id, true);
+			if (!cancelled) {
+				timer = setTimeout(() => void tick(), 3000);
+			}
+		};
+		timer = setTimeout(() => void tick(), 3000);
+		return () => {
+			cancelled = true;
+			if (timer) clearTimeout(timer);
+		};
 	});
 
 	function toggleKind(kind: SessionEntryKind) {
@@ -107,6 +119,10 @@
 		activeKinds = new Set(['output', 'thinking', 'tool', 'skill', 'input', 'steering']);
 	}
 
+	const matchedTranscript = $derived(
+		transcript && transcript.attempt_id === attemptId ? transcript : null
+	);
+
 	const countsByKind = $derived.by(() => {
 		const counts: Record<SessionEntryKind, number> = {
 			thinking: 0,
@@ -116,7 +132,7 @@
 			input: 0,
 			steering: 0
 		};
-		for (const e of transcript?.entries ?? []) {
+		for (const e of matchedTranscript?.entries ?? []) {
 			counts[e.kind] = (counts[e.kind] ?? 0) + 1;
 		}
 		return counts;
@@ -124,7 +140,7 @@
 
 	const filteredEntries = $derived.by(() => {
 		const q = searchQuery.trim().toLowerCase();
-		return (transcript?.entries ?? []).filter((e) => {
+		return (matchedTranscript?.entries ?? []).filter((e) => {
 			if (!activeKinds.has(e.kind)) return false;
 			if (!q) return true;
 			return (
@@ -180,9 +196,9 @@
 						{formatFriendlyStageName(attempt.stage_id, attempt.stage_label)} #{attempt.attempt_no}
 					</span>
 				{/if}
-				{#if transcript}
+				{#if matchedTranscript}
 					<span class="rounded bg-ctp-surface0 px-1.5 py-0.5 font-mono text-[9.5px] text-ctp-overlay1">
-						{transcript.source === 'pi_session_jsonl' ? 'Pi JSONL' : 'Events'}
+						{matchedTranscript.source === 'pi_session_jsonl' ? 'Pi JSONL' : 'Events'}
 					</span>
 				{/if}
 			</div>
@@ -196,8 +212,8 @@
 				{/if}
 				<button
 					type="button"
-					disabled={!attempt || loading}
-					onclick={() => attempt && void loadTranscript(attempt.id, false)}
+					disabled={!attemptId || loading}
+					onclick={() => attemptId && void loadTranscript(attemptId, false)}
 					class="rounded border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2 py-0.5 text-ctp-subtext1 cursor-pointer disabled:opacity-45"
 				>
 					{loading ? 'Loading…' : 'Refresh'}
@@ -241,10 +257,10 @@
 				placeholder="Filter transcript text, tool names, skills…"
 				class="flex-1 min-w-[180px] rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1 text-xs text-ctp-text placeholder:text-ctp-overlay0"
 			/>
-			{#if (transcript?.loaded_skills?.length ?? 0) > 0}
+			{#if (matchedTranscript?.loaded_skills?.length ?? 0) > 0}
 				<div class="flex flex-wrap items-center gap-1 text-[10px]">
 					<span class="text-ctp-overlay1">Skills:</span>
-					{#each transcript!.loaded_skills as sk (sk)}
+					{#each matchedTranscript!.loaded_skills as sk (sk)}
 						<span class="rounded border border-ctp-teal/40 bg-ctp-teal/12 px-1.5 py-0.2 font-mono text-ctp-teal">
 							{sk}
 						</span>
@@ -269,9 +285,9 @@
 					: 'No session messages match the current filters.'}
 			</p>
 		{:else}
-			{#if transcript?.truncated}
+			{#if matchedTranscript?.truncated}
 				<div class="rounded border border-ctp-yellow/40 bg-ctp-yellow/10 px-2.5 py-1.5 text-[11px] text-ctp-status-yellow">
-					Transcript truncated to the bounded display window for performance.
+					Showing the most recent session activity window (earlier history truncated).
 				</div>
 			{/if}
 			{#each filteredEntries as entry (entry.id)}
@@ -302,6 +318,37 @@
 							</summary>
 							<pre class="mt-1.5 overflow-x-auto whitespace-pre-wrap break-words rounded bg-ctp-crust/80 p-2 font-mono text-[11px] text-ctp-subtext1 max-h-72 overflow-y-auto">{entry.body}</pre>
 						</details>
+					{:else if entry.kind === 'output'}
+						<!-- Safe structured Markdown rendering via Svelte text nodes (zero @html XSS!) -->
+						<div class="space-y-1.5 text-ctp-text leading-relaxed">
+							{#each parseSafeMarkdownBlocks(entry.body) as block}
+								{#if block.kind === 'heading'}
+									<div class="font-semibold text-ctp-lavender {block.level === 1 ? 'text-sm' : 'text-xs'}">
+										{#each block.inlines as seg}
+											{#if seg.kind === 'code'}<code class="rounded bg-ctp-surface0 px-1 font-mono text-[11px]">{seg.text}</code>{:else if seg.kind === 'bold'}<strong>{seg.text}</strong>{:else}{seg.text}{/if}
+										{/each}
+									</div>
+								{:else if block.kind === 'code'}
+									<pre class="overflow-x-auto rounded bg-ctp-crust p-2 font-mono text-[11px] text-ctp-subtext1">{block.code}</pre>
+								{:else if block.kind === 'list'}
+									<ul class="list-disc pl-4 space-y-0.5">
+										{#each block.items as item}
+											<li>
+												{#each item as seg}
+													{#if seg.kind === 'code'}<code class="rounded bg-ctp-surface0 px-1 font-mono text-[11px]">{seg.text}</code>{:else if seg.kind === 'bold'}<strong>{seg.text}</strong>{:else}{seg.text}{/if}
+												{/each}
+											</li>
+										{/each}
+									</ul>
+								{:else}
+									<p class="whitespace-pre-wrap break-words">
+										{#each block.inlines as seg}
+											{#if seg.kind === 'code'}<code class="rounded bg-ctp-surface0 px-1 font-mono text-[11px]">{seg.text}</code>{:else if seg.kind === 'bold'}<strong>{seg.text}</strong>{:else}{seg.text}{/if}
+										{/each}
+									</p>
+								{/if}
+							{/each}
+						</div>
 					{:else}
 						<div class="whitespace-pre-wrap break-words text-ctp-text leading-relaxed">
 							{entry.body}
