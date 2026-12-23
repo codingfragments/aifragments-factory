@@ -1941,7 +1941,20 @@ impl FactoryEngine {
                     ),
                 })?
         } else {
-            FEATURE_SDLC_V2_YAML.to_string()
+            // Honor Project's configured default Workflow v2 playbook when neither explicit nor
+            // requirement-preferred workflow is specified (falling back to `feature-sdlc-v2`).
+            let project_wf = with_store(store, |s| {
+                Ok(s.list_projects()?
+                    .into_iter()
+                    .find(|p| p.id == existing_req.project_id)
+                    .map(|p| p.workflow_id))
+            })?;
+            project_wf
+                .as_deref()
+                .filter(|wf| *wf != "default-sdlc-v1")
+                .and_then(load_builtin_workflow_yaml)
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| FEATURE_SDLC_V2_YAML.to_string())
         };
 
         let effective_workflow_yaml =

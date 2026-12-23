@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
+	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import ActiveHarnessTestsStrip from '$lib/components/ActiveHarnessTestsStrip.svelte';
 	import HarnessModelsPanel from '$lib/components/HarnessModelsPanel.svelte';
@@ -654,7 +655,19 @@
 
 	<!-- PILLAR 0: PROJECTS & REPOSITORY SETTINGS -->
 	{#if activeTab === 'projects'}
-		<ProjectSettingsPanel />
+		<ProjectSettingsPanel
+			initialProjectId={page.url.searchParams.get('project')}
+			onSelectProject={(projectId) => {
+				const url = new URL(page.url);
+				url.searchParams.set('tab', 'projects');
+				url.searchParams.set('project', projectId);
+				void goto(url.pathname + url.search, {
+					replaceState: true,
+					noScroll: true,
+					keepFocus: true
+				});
+			}}
+		/>
 
 	<!-- PILLAR 1: PERSONAS (FULL CRUD) -->
 	{:else if activeTab === 'personas'}

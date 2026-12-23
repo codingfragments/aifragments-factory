@@ -1,7 +1,13 @@
 <script lang="ts">
-	import type { Project, Repository } from '$lib/generated';
+	import type { Project, Repository, UpdateProjectRequest, UpdateRepositorySettingsRequest } from '$lib/generated';
 	import { isWorkflowExecutableHarness } from '$lib/harnesses';
 	import { missionStore } from '$lib/store.svelte';
+
+	interface Props {
+		initialProjectId?: string | null;
+		onSelectProject?: (projectId: string) => void;
+	}
+	let { initialProjectId = null, onSelectProject }: Props = $props();
 
 	const projects = $derived(missionStore.snapshot.projects ?? []);
 	const repositories = $derived(missionStore.snapshot.repositories ?? []);
@@ -12,6 +18,7 @@
 	let selectedProjectId = $state<string>('');
 	let nameDraft = $state('');
 	let workflowIdDraft = $state('feature-sdlc-v2');
+	let memoryRootDraft = $state('');
 	let defaultHarnessDraft = $state('');
 	let trustPiDraft = $state(false);
 	let trustWorkflowsDraft = $state(false);
@@ -19,8 +26,10 @@
 	let savingProject = $state(false);
 	let projectError = $state<string | null>(null);
 
-	// Track which project snapshot was loaded into the form so SSE updates don't clobber edits unless switching projects.
-	let loadedProjectKey = $state<string>('');
+	// Track which project ID + snapshot baseline was seeded into the form so background SSE
+	// refreshes NEVER clobber dirty unsaved edits!
+	let loadedProjectId = $state<string>('');
+	let loadedBaseline = $state<string>('');
 
 	const selectedProject = $derived<Project | undefined>(
 		projects.find((p) => p.id === selectedProjectId) ?? projects[0]
@@ -29,29 +38,54 @@
 		selectedProject ? repositories.filter((r) => r.project_id === selectedProject.id) : []
 	);
 
+	function projectSignature(p: Project): string {
+		return JSON.stringify([
+			p.id,
+			p.name,
+			p.workflow_id,
+			p.memory_root,
+			p.default_harness_id ?? null,
+			p.trust_project_pi,
+			p.trust_project_workflows,
+			p.strict_arch_blocking
+		]);
+	}
+
 	function loadDraftFromProject(p: Project) {
 		nameDraft = p.name;
 		workflowIdDraft = p.workflow_id;
+		memoryRootDraft = p.memory_root;
 		defaultHarnessDraft = p.default_harness_id ?? '';
 		trustPiDraft = p.trust_project_pi;
 		trustWorkflowsDraft = p.trust_project_workflows;
 		strictArchDraft = p.strict_arch_blocking;
 		projectError = null;
-		loadedProjectKey = `${p.id}:${p.name}:${p.workflow_id}:${p.default_harness_id ?? ''}:${p.trust_project_pi}:${p.trust_project_workflows}:${p.strict_arch_blocking}`;
+		loadedProjectId = p.id;
+		loadedBaseline = projectSignature(p);
 	}
 
+	function selectProject(projectId: string) {
+		selectedProjectId = projectId;
+		onSelectProject?.(projectId);
+	}
+
+	// Honor deep-link `?project=<id>` when arriving from the Board swimlane "Settings →" link.
+	let lastHandledInitialId = $state<string | null>(null);
 	$effect(() => {
-		if (projects.length > 0 && !projects.some((p) => p.id === selectedProjectId)) {
-			selectedProjectId = projects[0].id;
+		const target = initialProjectId?.trim() || null;
+		if (target && target !== lastHandledInitialId && projects.some((p) => p.id === target)) {
+			lastHandledInitialId = target;
+			selectedProjectId = target;
 		}
 	});
 
 	$effect(() => {
-		const p = selectedProject;
-		if (!p) return;
-		const key = `${p.id}:${p.name}:${p.workflow_id}:${p.default_harness_id ?? ''}:${p.trust_project_pi}:${p.trust_project_workflows}:${p.strict_arch_blocking}`;
-		if (key !== loadedProjectKey) {
-			loadDraftFromProject(p);
+		if (projects.length > 0 && !projects.some((p) => p.id === selectedProjectId)) {
+			const preferred =
+				initialProjectId && projects.some((p) => p.id === initialProjectId)
+					? initialProjectId
+					: projects[0].id;
+			selectedProjectId = preferred;
 		}
 	});
 
@@ -60,12 +94,27 @@
 			selectedProject &&
 				(nameDraft.trim() !== selectedProject.name ||
 					workflowIdDraft !== selectedProject.workflow_id ||
+					memoryRootDraft.trim() !== selectedProject.memory_root ||
 					(defaultHarnessDraft || null) !== (selectedProject.default_harness_id ?? null) ||
 					trustPiDraft !== selectedProject.trust_project_pi ||
 					trustWorkflowsDraft !== selectedProject.trust_project_workflows ||
 					strictArchDraft !== selectedProject.strict_arch_blocking)
 		)
 	);
+
+	// Re-seed form ONLY when switching projects or when there are NO dirty local edits!
+	$effect(() => {
+		const p = selectedProject;
+		if (!p) return;
+		const sig = projectSignature(p);
+		if (p.id !== loadedProjectId) {
+			loadDraftFromProject(p);
+			return;
+		}
+		if (sig !== loadedBaseline && !hasProjectChanges) {
+			loadDraftFromProject(p);
+		}
+	});
 
 	async function saveProjectSettings(ev: SubmitEvent) {
 		ev.preventDefault();
@@ -75,18 +124,31 @@
 			projectError = 'Project display name cannot be empty.';
 			return;
 		}
+		if (!memoryRootDraft.trim()) {
+			projectError = 'Memory root path cannot be empty.';
+			return;
+		}
 		savingProject = true;
 		try {
-			const res = await missionStore.updateProjectSettings(selectedProject.id, {
+			const payload: UpdateProjectRequest = {
 				name: nameDraft.trim(),
 				workflow_id: workflowIdDraft,
 				default_harness_id: defaultHarnessDraft.trim() ? defaultHarnessDraft.trim() : null,
 				trust_project_pi: trustPiDraft,
 				trust_project_workflows: trustWorkflowsDraft,
 				strict_arch_blocking: strictArchDraft
-			});
+			};
+			if (memoryRootDraft.trim() !== selectedProject.memory_root) {
+				payload.memory_root = memoryRootDraft.trim();
+			}
+			const res = await missionStore.updateProjectSettings(selectedProject.id, payload);
 			if (!res.ok) {
 				projectError = res.error ?? 'Failed to save project settings.';
+				return;
+			}
+			const refreshed = missionStore.snapshot.projects.find((p) => p.id === selectedProject.id);
+			if (refreshed) {
+				loadDraftFromProject(refreshed);
 			}
 		} finally {
 			savingProject = false;
@@ -119,13 +181,25 @@
 			.split('\n')
 			.map((l) => l.trim())
 			.filter(Boolean);
+		const prevPaths = editingRepo.in_repo_memory_paths ?? [];
+		const pathsChanged =
+			paths.length !== prevPaths.length || paths.some((p, i) => p !== prevPaths[i]);
+		const payload: UpdateRepositorySettingsRequest = {
+			arch_role: repoRoleDraft.trim()
+		};
+		if (repoBranchDraft.trim() !== editingRepo.default_branch) {
+			payload.default_branch = repoBranchDraft.trim();
+		}
+		if (pathsChanged) {
+			payload.in_repo_memory_paths = paths;
+		}
 		savingRepo = true;
 		try {
-			const res = await missionStore.updateRepositorySettings(selectedProject.id, editingRepo.id, {
-				default_branch: repoBranchDraft.trim(),
-				arch_role: repoRoleDraft.trim(),
-				in_repo_memory_paths: paths
-			});
+			const res = await missionStore.updateRepositorySettings(
+				selectedProject.id,
+				editingRepo.id,
+				payload
+			);
 			if (!res.ok) {
 				repoError = res.error ?? 'Failed to save repository settings.';
 				return;
@@ -155,7 +229,7 @@
 						{@const rCount = repositories.filter((r) => r.project_id === p.id).length}
 						<button
 							type="button"
-							onclick={() => (selectedProjectId = p.id)}
+							onclick={() => selectProject(p.id)}
 							class="w-full text-left rounded-lg border p-2.5 space-y-1 transition cursor-pointer {active
 								? 'border-ctp-lavender bg-ctp-lavender/12'
 								: 'border-ctp-surface0 bg-ctp-base hover:border-ctp-surface1'}"
@@ -311,9 +385,18 @@
 								</div>
 							</label>
 
-							<div class="pt-1 border-t border-ctp-surface0 font-mono text-[11px] text-ctp-overlay1">
-								memory_root: <span class="text-ctp-subtext1">{selectedProject.memory_root}</span>
-							</div>
+							<label class="space-y-1 block pt-1.5 border-t border-ctp-surface0">
+								<span class="text-[11px] font-medium text-ctp-subtext1">Memory Root Path</span>
+								<input
+									type="text"
+									required
+									bind:value={memoryRootDraft}
+									class="w-full rounded-md border border-ctp-surface1 bg-ctp-mantle px-2.5 py-1.5 font-mono text-[11px] text-ctp-text"
+								/>
+								<p class="text-[10px] text-ctp-overlay1">
+									Absolute directory storing this project's durable memory docs; strictly validated and re-indexed in FTS5 on change.
+								</p>
+							</label>
 						</div>
 					</form>
 
@@ -394,6 +477,9 @@
 						bind:value={repoBranchDraft}
 						class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono"
 					/>
+					<p class="text-[10px] text-ctp-overlay1">
+						Locked while active Runs or pending stacked restacks reference this repo.
+					</p>
 				</label>
 				<label class="space-y-1 block">
 					<span class="text-ctp-subtext1">Architecture Role</span>

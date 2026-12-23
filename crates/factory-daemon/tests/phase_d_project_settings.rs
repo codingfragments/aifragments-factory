@@ -77,7 +77,7 @@ impl MultiplexerAdapter for NoopMux {
 }
 
 fn init_git_repo_with_develop(dir: &std::path::Path) {
-    std::fs::create_dir_all(dir).unwrap();
+    std::fs::create_dir_all(dir.join("docs/adr")).unwrap();
     let run = |args: &[&str]| {
         assert!(
             Command::new("git")
@@ -92,10 +92,28 @@ fn init_git_repo_with_develop(dir: &std::path::Path) {
     run(&["init", "-b", "main"]);
     run(&["config", "user.email", "test@example.test"]);
     run(&["config", "user.name", "Test"]);
-    std::fs::write(dir.join("AGENTS.md"), "# Agent Guidelines\n").unwrap();
+    std::fs::write(
+        dir.join("AGENTS.md"),
+        "# Agent Guidelines\nMAIN_ONLY_MARKER\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("docs/adr/001.md"), "# ADR 001\nMAIN_ADR_MARKER\n").unwrap();
     run(&["add", "."]);
     run(&["commit", "-m", "initial"]);
-    run(&["branch", "develop"]);
+    run(&["checkout", "-b", "develop"]);
+    std::fs::write(
+        dir.join("AGENTS.md"),
+        "# Agent Guidelines\nDEVELOP_ONLY_MARKER\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("docs/adr/001.md"),
+        "# ADR 001\nDEVELOP_ADR_MARKER\n",
+    )
+    .unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-m", "develop docs"]);
+    run(&["checkout", "main"]);
 }
 
 async fn json_body<T: serde::de::DeserializeOwned>(resp: axum::response::Response) -> T {
@@ -324,10 +342,13 @@ async fn phase_d_project_and_repository_settings_crud_validation_and_auth() {
     assert_eq!(cleared.project.default_harness_id, None);
     assert!(cleared.project.trust_project_pi);
 
-    // 4. Repository settings: reject missing branch & path traversal (400), accept valid branch/role/paths (200)!
+    // 4. Repository settings: reject missing branch, path traversal, and `.` segments (400)
+    // WITHOUT mutating SQLite; accept trailing-slash directories & re-sync FTS5 on branch switch!
     for bad_repo_body in [
         r#"{"default_branch":"does-not-exist"}"#,
         r#"{"in_repo_memory_paths":["../outside.md"]}"#,
+        r#"{"in_repo_memory_paths":["./AGENTS.md"]}"#,
+        r#"{"in_repo_memory_paths":["."]}"#,
         r#"{"in_repo_memory_paths":["/etc/passwd"]}"#,
     ] {
         let r = app
@@ -342,17 +363,29 @@ async fn phase_d_project_and_repository_settings_crud_validation_and_auth() {
             .unwrap();
         assert_eq!(r.status(), StatusCode::BAD_REQUEST, "body={bad_repo_body}");
     }
+    // Verify SQLite stayed completely untouched after every rejected payload.
+    {
+        let store = state.store.lock().unwrap();
+        let repo_before = store
+            .list_repositories()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == repo_id)
+            .unwrap();
+        assert_eq!(repo_before.default_branch, "main");
+        assert!(repo_before.in_repo_memory_paths.is_empty());
+    }
 
-    let r_repo_ok = app
+    // Trailing slash directory path `docs/adr/` normalizes to `docs/adr` and indexes main's docs into FTS5!
+    let r_repo_main = app
         .clone()
         .oneshot(
             Request::put(format!("/api/projects/{project_id}/repositories/{repo_id}"))
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::json!({
-                        "default_branch": "develop",
                         "arch_role": "backend-api",
-                        "in_repo_memory_paths": ["AGENTS.md", "AGENTS.md"]
+                        "in_repo_memory_paths": ["AGENTS.md", "docs/adr/", "AGENTS.md"]
                     })
                     .to_string(),
                 ))
@@ -360,11 +393,173 @@ async fn phase_d_project_and_repository_settings_crud_validation_and_auth() {
         )
         .await
         .unwrap();
-    assert_eq!(r_repo_ok.status(), StatusCode::OK);
-    let repo_upd: UpdateRepositorySettingsResponse = json_body(r_repo_ok).await;
+    assert_eq!(r_repo_main.status(), StatusCode::OK);
+    let repo_main_upd: UpdateRepositorySettingsResponse = json_body(r_repo_main).await;
+    assert_eq!(
+        repo_main_upd.repository.in_repo_memory_paths,
+        vec!["AGENTS.md", "docs/adr"]
+    );
+    {
+        let store = state.store.lock().unwrap();
+        let docs = store.list_memory_docs().unwrap();
+        assert!(
+            docs.iter().any(|d| d.body.contains("MAIN_ADR_MARKER")),
+            "expected docs/adr/001.md from main branch to be indexed into FTS5"
+        );
+    }
+
+    // Switching `default_branch` to `develop` re-syncs in-repo memory docs from `develop`!
+    let r_repo_dev = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/api/projects/{project_id}/repositories/{repo_id}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"default_branch":"develop"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_repo_dev.status(), StatusCode::OK);
+    let repo_upd: UpdateRepositorySettingsResponse = json_body(r_repo_dev).await;
     assert_eq!(repo_upd.repository.default_branch, "develop");
     assert_eq!(repo_upd.repository.arch_role, "backend-api");
-    assert_eq!(repo_upd.repository.in_repo_memory_paths, vec!["AGENTS.md"]);
+    {
+        let store = state.store.lock().unwrap();
+        let docs = store.list_memory_docs().unwrap();
+        assert!(
+            docs.iter().any(|d| d.body.contains("DEVELOP_ADR_MARKER")),
+            "expected switching default_branch to develop to re-index develop branch memory docs"
+        );
+    }
+
+    // 5. Project `memory_root` editing: rejects invalid/relative paths with 400 without mutating SQLite,
+    // and indexes docs from a valid new absolute directory into FTS5!
+    let bad_mem = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/api/projects/{project_id}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"memory_root":"relative/path"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_mem.status(), StatusCode::BAD_REQUEST);
+
+    let new_mem_root = tmp.join("custom-memory-root");
+    std::fs::create_dir_all(new_mem_root.join("projects/delta")).unwrap();
+    std::fs::write(
+        new_mem_root.join("projects/delta/contracts.md"),
+        "---\nid: custom-mem-doc\nlayer: project\n---\nCUSTOM_ROOT_MARKER\n",
+    )
+    .unwrap();
+    let r_mem_ok = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/api/projects/{project_id}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "memory_root": new_mem_root.to_string_lossy().to_string()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_mem_ok.status(), StatusCode::OK);
+    let mem_upd: UpdateProjectResponse = json_body(r_mem_ok).await;
+    assert_eq!(
+        mem_upd.project.memory_root,
+        new_mem_root.to_string_lossy().as_ref()
+    );
+    {
+        let store = state.store.lock().unwrap();
+        let docs = store.list_memory_docs().unwrap();
+        assert!(
+            docs.iter().any(|d| d.body.contains("CUSTOM_ROOT_MARKER")),
+            "expected updated project memory_root docs to be indexed into FTS5"
+        );
+    }
+
+    // 6. Project's configured `workflow_id` (`bugfix-fast-v2`) is honored when starting a queued
+    // requirement with no explicit/preferred workflow, AND active runs block `default_branch` changes (409)!
+    let r_queue = app
+        .clone()
+        .oneshot(
+            Request::post("/api/requirements")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "project_id": project_id,
+                        "title": "Honor project workflow default",
+                        "description": "Queued without preferred_workflow_id",
+                        "target_repo_ids": [repo_id],
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_queue.status(), StatusCode::OK);
+    let queued: CreateRequirementResponse = json_body(r_queue).await;
+
+    let r_start = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/requirements/{}/start", queued.requirement.id))
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_start.status(), StatusCode::OK);
+    let started: StartRequirementResponse = json_body(r_start).await;
+    {
+        let store = state.store.lock().unwrap();
+        let run = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == started.run_id)
+            .unwrap();
+        assert_eq!(
+            run.workflow_id, "bugfix-fast-v2",
+            "starting a queued requirement without explicit/preferred workflow must honor project.workflow_id"
+        );
+    }
+
+    // While the run is active on `repo_id`, changing `default_branch` must return 409 Conflict!
+    let r_branch_conflict = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/api/projects/{project_id}/repositories/{repo_id}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"default_branch":"main"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r_branch_conflict.status(),
+        StatusCode::CONFLICT,
+        "changing default_branch while an active Run references the repository must return 409 Conflict"
+    );
+    // Changing `arch_role` alone while a Run is active remains allowed!
+    let r_role_ok = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/api/projects/{project_id}/repositories/{repo_id}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"arch_role":"core-service"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_role_ok.status(), StatusCode::OK);
 
     // Cross-project mismatch returns 404.
     let r_wrong_proj = app

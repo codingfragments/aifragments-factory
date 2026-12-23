@@ -1625,6 +1625,28 @@ async fn post_start_requirement(
         ));
     }
 
+    // Unified workflow precedence: explicit `workflow_yaml` -> Project's configured v2 `workflow_id`
+    // (when non-legacy) -> legacy default.
+    let effective_workflow_yaml = if req.workflow_yaml.is_some() {
+        req.workflow_yaml
+    } else {
+        let proj_wf_id = {
+            let store = state
+                .store
+                .lock()
+                .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+            store
+                .list_projects()?
+                .into_iter()
+                .find(|p| p.id == req.project_id)
+                .map(|p| p.workflow_id)
+        };
+        proj_wf_id
+            .as_deref()
+            .filter(|wf| !wf.trim().is_empty() && wf.trim() != "default-sdlc-v1")
+            .and_then(|wf| state.resolve_workflow_yaml_by_id(wf.trim()))
+    };
+
     let started = state
         .engine
         .start_requirement(
@@ -1635,7 +1657,7 @@ async fn post_start_requirement(
                 description: req.description,
                 target_repo_ids: req.target_repo_ids,
                 work_kind: req.work_kind,
-                workflow_yaml: req.workflow_yaml,
+                workflow_yaml: effective_workflow_yaml,
                 harness_id: req_harness_id,
                 node_id: req_node_id,
                 node_group_id: req_node_group_id,
@@ -3068,14 +3090,24 @@ async fn post_start_queued_requirement(
             .ok_or_else(|| ApiError::BadRequest(format!("unknown workflow `{trimmed}`")))?;
         (Some(yaml), None)
     } else {
-        let pref = {
+        let (pref, proj_wf_id) = {
             let store = state
                 .store
                 .lock()
                 .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-            store
-                .get_requirement(&requirement_id)?
-                .and_then(|r| r.preferred_workflow_id)
+            let req_row = store.get_requirement(&requirement_id)?;
+            let pref = req_row
+                .as_ref()
+                .and_then(|r| r.preferred_workflow_id.clone());
+            let pwf = req_row.and_then(|r| {
+                store
+                    .list_projects()
+                    .ok()?
+                    .into_iter()
+                    .find(|p| p.id == r.project_id)
+                    .map(|p| p.workflow_id)
+            });
+            (pref, pwf)
         };
         if let Some(ref wf_id) = pref {
             let trimmed = wf_id.trim();
@@ -3086,8 +3118,13 @@ async fn post_start_queued_requirement(
             })?;
             (Some(yaml), Some(pref))
         } else {
+            let project_default_yaml = proj_wf_id
+                .as_deref()
+                .filter(|wf| !wf.trim().is_empty() && wf.trim() != "default-sdlc-v1")
+                .and_then(|wf| state.resolve_workflow_yaml_by_id(wf.trim()));
             (
-                state.resolve_workflow_yaml_by_id("feature-sdlc-v2"),
+                project_default_yaml
+                    .or_else(|| state.resolve_workflow_yaml_by_id("feature-sdlc-v2")),
                 Some(None),
             )
         }
@@ -5405,6 +5442,42 @@ async fn put_update_project(
         }
     }
 
+    let _mem_guard = if req.memory_root.is_some() {
+        Some(state.memory_sync_lock.write().await)
+    } else {
+        None
+    };
+
+    if let Some(ref raw_mem) = req.memory_root {
+        let mem = raw_mem.trim();
+        if mem.is_empty()
+            || !StdPath::new(mem).is_absolute()
+            || StdPath::new(mem)
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(ApiError::BadRequest(
+                "memory_root must be an absolute path without `..` traversal".into(),
+            ));
+        }
+        let owner_hints = {
+            let store = state
+                .store
+                .lock()
+                .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+            let mut all_projects = store.list_projects()?;
+            let all_repos = store.list_repositories()?;
+            let target = all_projects
+                .iter_mut()
+                .find(|p| p.id == project_id)
+                .ok_or_else(|| ApiError::NotFound(format!("project `{project_id}`")))?;
+            target.memory_root = mem.to_string();
+            AppState::collect_owner_hints_for_root(&all_projects, &all_repos, StdPath::new(mem))
+        };
+        let _ = AppState::validate_and_scan_memory_root_strict(StdPath::new(mem), &owner_hints)
+            .map_err(|e| ApiError::BadRequest(format!("invalid memory_root `{mem}`: {e}")))?;
+    }
+
     let updated = {
         let store = state
             .store
@@ -5418,6 +5491,10 @@ async fn put_update_project(
                 other => other.into(),
             })?
     };
+
+    if _mem_guard.is_some() && !state.demo_mode {
+        state.sync_all_memory_roots_with_held_lock()?;
+    }
 
     state.broadcast(DaemonSseEvent::StateUpdated {
         reason: "project_settings_updated".into(),
@@ -5438,8 +5515,13 @@ async fn put_update_repository_settings(
     validate_safe_id(&repo_id, "repo_id")?;
     let Json(mut req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
 
-    // Look up existing repo BEFORE validating local git default_branch so invalid branch names
-    // or non-existent branches in a real local git checkout are caught cleanly!
+    let affects_memory = req.default_branch.is_some() || req.in_repo_memory_paths.is_some();
+    let _mem_guard = if affects_memory {
+        Some(state.memory_sync_lock.write().await)
+    } else {
+        None
+    };
+
     let existing = {
         let store = state
             .store
@@ -5464,7 +5546,66 @@ async fn put_update_repository_settings(
         req.default_branch = Some(validated_branch);
     }
 
-    let memory_paths_changed = req.in_repo_memory_paths.is_some();
+    let effective_branch = req
+        .default_branch
+        .as_deref()
+        .unwrap_or(&existing.default_branch);
+    let normalized_candidate_paths: Option<Vec<String>> = if let Some(ref raw_paths) =
+        req.in_repo_memory_paths
+    {
+        let mut deduped = Vec::with_capacity(raw_paths.len());
+        for p in raw_paths {
+            let s = p.trim();
+            if s.is_empty() {
+                continue;
+            }
+            let norm = s.trim_end_matches(['/', '\\']);
+            if norm.is_empty()
+                || norm.len() > 300
+                || norm.starts_with('/')
+                || norm.starts_with('\\')
+                || norm.chars().any(|c| c.is_control())
+                || norm
+                    .split(['/', '\\'])
+                    .any(|seg| seg == "." || seg == ".." || seg.is_empty())
+            {
+                return Err(ApiError::BadRequest(format!(
+                    "in_repo_memory_paths entry `{s}` must be a clean relative path without `.` or `..`"
+                )));
+            }
+            if !deduped.iter().any(|e| e == norm) {
+                deduped.push(norm.to_string());
+            }
+        }
+        Some(deduped)
+    } else {
+        None
+    };
+    let effective_paths = normalized_candidate_paths
+        .as_deref()
+        .unwrap_or(&existing.in_repo_memory_paths);
+    if affects_memory
+        && !effective_paths.is_empty()
+        && !existing.local_path.trim().is_empty()
+        && StdPath::new(&existing.local_path).is_dir()
+    {
+        let _ = factory_memory::scan_in_repo_memory_paths_at_default_branch(
+            StdPath::new(&existing.local_path),
+            &existing.id,
+            effective_branch,
+            effective_paths,
+        )
+        .map_err(|e| {
+            ApiError::BadRequest(format!(
+                "invalid in_repo_memory_paths for repository `{}` on branch `{effective_branch}`: {e}",
+                existing.slug
+            ))
+        })?;
+    }
+    if let Some(norm_paths) = normalized_candidate_paths {
+        req.in_repo_memory_paths = Some(norm_paths);
+    }
+
     let updated = {
         let store = state
             .store
@@ -5473,14 +5614,14 @@ async fn put_update_repository_settings(
         store
             .update_repository_settings(&project_id, &repo_id, &req)
             .map_err(|err| match err {
-                factory_store::StoreError::CorruptRecord(msg)
-                | factory_store::StoreError::TransitionConflict(msg) => ApiError::BadRequest(msg),
+                factory_store::StoreError::CorruptRecord(msg) => ApiError::BadRequest(msg),
+                factory_store::StoreError::TransitionConflict(msg) => ApiError::Conflict(msg),
                 other => other.into(),
             })?
     };
 
-    if memory_paths_changed && !state.demo_mode {
-        let _ = state.sync_all_memory_roots();
+    if affects_memory && !state.demo_mode {
+        state.sync_all_memory_roots_with_held_lock()?;
     }
 
     state.broadcast(DaemonSseEvent::StateUpdated {

@@ -456,6 +456,12 @@ impl AppState {
         self.sync_all_memory_roots_inner()
     }
 
+    /// Reconcile all configured memory roots & in-repo memory paths while the caller already holds
+    /// an exclusive `memory_sync_lock.write().await` guard (Phase D atomic settings updates).
+    pub fn sync_all_memory_roots_with_held_lock(&self) -> ApiResult<usize> {
+        self.sync_all_memory_roots_inner()
+    }
+
     /// Synchronous startup/test helper (acquires blocking write lock when no promotions are active).
     pub fn sync_all_memory_roots(&self) -> ApiResult<usize> {
         let _write_guard = self

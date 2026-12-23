@@ -591,6 +591,23 @@ impl FactoryStore {
                     .map_err(StoreError::CorruptRecord)?;
                 project.workflow_id = wf.to_string();
             }
+            if let Some(ref raw_mem) = req.memory_root {
+                let mem = raw_mem.trim();
+                if mem.is_empty()
+                    || mem.len() > 512
+                    || mem.chars().any(|c| c.is_control())
+                    || !std::path::Path::new(mem).is_absolute()
+                    || std::path::Path::new(mem)
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(StoreError::CorruptRecord(
+                        "project.memory_root must be an absolute path without `..` traversal"
+                            .into(),
+                    ));
+                }
+                project.memory_root = mem.to_string();
+            }
             if let Some(v) = req.trust_project_pi {
                 project.trust_project_pi = v;
             }
@@ -618,15 +635,17 @@ impl FactoryStore {
                 "UPDATE projects
                  SET name = ?2,
                      workflow_id = ?3,
-                     trust_project_pi = ?4,
-                     trust_project_workflows = ?5,
-                     strict_arch_blocking = ?6,
-                     default_harness_id = ?7
+                     memory_root = ?4,
+                     trust_project_pi = ?5,
+                     trust_project_workflows = ?6,
+                     strict_arch_blocking = ?7,
+                     default_harness_id = ?8
                  WHERE id = ?1",
                 params![
                     project.id,
                     project.name,
                     project.workflow_id,
+                    project.memory_root,
                     i64::from(project.trust_project_pi),
                     i64::from(project.trust_project_workflows),
                     i64::from(project.strict_arch_blocking),
@@ -639,6 +658,9 @@ impl FactoryStore {
 
     /// Atomically update a Repository's settings (`default_branch`, `arch_role`, and
     /// `in_repo_memory_paths`) scoped strictly to `project_id` (Phase D).
+    ///
+    /// Rejects `default_branch` changes while this repository is referenced by any non-terminal
+    /// Run or pending stacked restack so crash-recovery targets can never be redirected mid-flight.
     pub fn update_repository_settings(
         &self,
         project_id: &str,
@@ -669,6 +691,38 @@ impl FactoryStore {
                         "invalid repository default_branch `{branch}`"
                     )));
                 }
+                if branch != repo.default_branch {
+                    let active_runs: Vec<String> = self
+                        .list_runs()?
+                        .into_iter()
+                        .filter(|r| {
+                            !matches!(
+                                r.status,
+                                RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
+                            ) && r.workspace.repos.iter().any(|wt| wt.repo_id == repo.id)
+                        })
+                        .map(|r| r.id)
+                        .collect();
+                    if !active_runs.is_empty() {
+                        return Err(StoreError::TransitionConflict(format!(
+                            "cannot change default_branch on repository `{}` while active run(s) reference it: {}",
+                            repo.slug,
+                            active_runs.join(", ")
+                        )));
+                    }
+                    let pending_restacks: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM change_repo_prs
+                         WHERE repo_id = ?1 AND restack_state != 'idle'",
+                        params![repo.id],
+                        |r| r.get(0),
+                    )?;
+                    if pending_restacks > 0 {
+                        return Err(StoreError::TransitionConflict(format!(
+                            "cannot change default_branch on repository `{}` while {pending_restacks} pending restack(s) are in flight",
+                            repo.slug
+                        )));
+                    }
+                }
                 repo.default_branch = branch.to_string();
             }
             if let Some(ref raw_role) = req.arch_role {
@@ -687,18 +741,22 @@ impl FactoryStore {
                     if s.is_empty() {
                         continue;
                     }
-                    if s.len() > 300
-                        || s.starts_with('/')
-                        || s.starts_with('\\')
-                        || s.chars().any(|c| c.is_control())
-                        || s.split(['/', '\\']).any(|seg| seg == ".." || seg.is_empty())
+                    let normalized = s.trim_end_matches(['/', '\\']);
+                    if normalized.is_empty()
+                        || normalized.len() > 300
+                        || normalized.starts_with('/')
+                        || normalized.starts_with('\\')
+                        || normalized.chars().any(|c| c.is_control())
+                        || normalized
+                            .split(['/', '\\'])
+                            .any(|seg| seg == "." || seg == ".." || seg.is_empty())
                     {
                         return Err(StoreError::CorruptRecord(format!(
-                            "in_repo_memory_paths entry `{s}` must be a clean relative path without `..`"
+                            "in_repo_memory_paths entry `{s}` must be a clean relative path without `.` or `..`"
                         )));
                     }
-                    if !deduped.iter().any(|e| e == s) {
-                        deduped.push(s.to_string());
+                    if !deduped.iter().any(|e| e == normalized) {
+                        deduped.push(normalized.to_string());
                     }
                 }
                 repo.in_repo_memory_paths = deduped;
