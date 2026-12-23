@@ -126,14 +126,17 @@ export function reconcileProjectSnapshotUpdate(
 	baseline: ProjectSettingsDraft,
 	draft: ProjectSettingsDraft,
 	remote: ProjectSettingsDraft,
-	locallyTouchedFields: ReadonlySet<ProjectDraftField> = new Set()
+	locallyTouchedFields: ReadonlySet<ProjectDraftField> = new Set(),
+	isSaving = false
 ): {
 	baseline: ProjectSettingsDraft;
 	draft: ProjectSettingsDraft;
 	conflictedFields: ProjectDraftField[];
+	locallyTouched: Set<ProjectDraftField>;
 } {
 	const nextBaseline: ProjectSettingsDraft = { ...baseline };
 	const nextDraft: ProjectSettingsDraft = { ...draft };
+	const nextTouched = new Set(locallyTouchedFields);
 	const conflictedFields: ProjectDraftField[] = [];
 
 	for (const field of ALL_FIELDS) {
@@ -148,12 +151,18 @@ export function reconcileProjectSnapshotUpdate(
 				conflictedFields.push(field);
 			}
 		}
+		// Outside an in-flight save, once a field converges to match its reconciled baseline,
+		// drop stale local ownership so future remote SSE updates adopt cleanly without false conflict!
+		if (!isSaving && !isFieldDirty(nextBaseline, nextDraft, field)) {
+			nextTouched.delete(field);
+		}
 	}
 
 	return {
 		baseline: nextBaseline,
 		draft: nextDraft,
-		conflictedFields
+		conflictedFields,
+		locallyTouched: nextTouched
 	};
 }
 

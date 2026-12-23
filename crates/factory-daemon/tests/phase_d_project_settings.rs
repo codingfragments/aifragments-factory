@@ -1373,6 +1373,44 @@ async fn phase_d_missing_git_ref_custom_root_nesting_registration_overlap_and_ro
         "rejected overlapping registration must not create nested directory inside canonical memory root"
     );
 
+    // 1b. P1 #2 (r5): Registration with an unresolved `..` traversal through a nonexistent parent
+    // (`<work_root>/staging/../memory/projects/unowned`) must be rejected BEFORE touching disk!
+    let staging_dir = work_root.join("staging");
+    let traversed_target = work_root.join("memory/projects/unowned");
+    let traversed_raw = format!("{}/../memory/projects/unowned", staging_dir.display());
+    let r_traversed_reg = app
+        .clone()
+        .oneshot(
+            Request::post("/api/projects")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&CreateProjectRequest {
+                        slug: "bad-traversed".into(),
+                        name: "Bad Traversed".into(),
+                        memory_root: Some(traversed_raw),
+                        trust_project_pi: false,
+                        strict_arch_blocking: false,
+                        default_harness_id: None,
+                        repositories: vec![CreateRepositoryInput {
+                            slug: "a".into(),
+                            local_path: repo_a_dir.to_string_lossy().into_owned(),
+                            git_url: None,
+                            rel_path: None,
+                            default_branch: "main".into(),
+                            arch_role: "service".into(),
+                            in_repo_memory_paths: vec![],
+                        }],
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_traversed_reg.status(), StatusCode::BAD_REQUEST);
+    assert!(!staging_dir.exists());
+    assert!(!traversed_target.exists());
+
     // Register sole project with a valid disjoint custom memory root and Repo A (indexed AGENTS.md) + Repo B.
     let r_proj = app
         .clone()
@@ -1519,6 +1557,71 @@ async fn phase_d_missing_git_ref_custom_root_nesting_registration_overlap_and_ro
         r_non_git.status(),
         StatusCode::BAD_REQUEST,
         "existing non-Git directory on an indexed repo must fail strict preflight"
+    );
+
+    // Replace Repo A with a plain directory INSIDE an enclosing Git checkout (with a `main` branch)!
+    // Ancestor Git discovery MUST be blocked so PUT returns 400 and retains Repo A's indexed doc!
+    let enclosing_git = tmp.join("enclosing-git");
+    init_git_repo_with_develop(&enclosing_git);
+    let nested_plain = enclosing_git.join("plain-subdir");
+    std::fs::create_dir_all(&nested_plain).unwrap();
+    {
+        let store = state.store.lock().unwrap();
+        let mut ra = store
+            .list_repositories()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.slug == "repo-a")
+            .unwrap();
+        ra.local_path = nested_plain.to_string_lossy().into_owned();
+        store.upsert_repository(&ra).unwrap();
+    }
+    let r_enclosing = app
+        .clone()
+        .oneshot(
+            Request::put(format!(
+                "/api/projects/{project_id}/repositories/{repo_b_id}"
+            ))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"default_branch":"develop"}"#))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r_enclosing.status(),
+        StatusCode::BAD_REQUEST,
+        "plain directory inside an enclosing Git checkout must NOT satisfy strict repo root check"
+    );
+    {
+        let store = state.store.lock().unwrap();
+        let docs = store.list_memory_docs().unwrap();
+        assert!(
+            docs.iter().any(|d| d.body.contains("MAIN_ONLY_MARKER")),
+            "indexed doc for repo-a must still be intact after enclosing-git rejection"
+        );
+    }
+
+    // P2 #2 (r5): Changing `default_branch` on Repo B (which has NO `in_repo_memory_paths`) must
+    // ALSO reject a non-Git local directory with 400!
+    std::fs::remove_dir_all(&repo_b_dir).unwrap();
+    std::fs::create_dir_all(&repo_b_dir).unwrap();
+    let r_repo_b_non_git = app
+        .clone()
+        .oneshot(
+            Request::put(format!(
+                "/api/projects/{project_id}/repositories/{repo_b_id}"
+            ))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"default_branch":"develop"}"#))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r_repo_b_non_git.status(),
+        StatusCode::BAD_REQUEST,
+        "default_branch PUT against a non-Git local checkout must return 400 even without memory paths"
     );
 
     // 4. P1 #4: Compensation failure during `rollback_newly_created` (e.g. failed branch delete)

@@ -1445,9 +1445,13 @@ async fn post_create_project(
                 .to_string_lossy()
                 .into_owned()
         });
-    if !StdPath::new(&memory_root).is_absolute() {
+    if !StdPath::new(&memory_root).is_absolute()
+        || StdPath::new(&memory_root)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
         return Err(ApiError::BadRequest(
-            "memory_root must be an absolute path".into(),
+            "memory_root must be an absolute path without `..` traversal".into(),
         ));
     }
 
@@ -5591,6 +5595,13 @@ async fn put_update_repository_settings(
     }
 
     if let Some(ref raw_branch) = req.default_branch {
+        if has_local_checkout && !is_local_git_repo_root(StdPath::new(&existing.local_path)).await?
+        {
+            return Err(ApiError::BadRequest(format!(
+                "repository `{}` local checkout `{}` is not a git repository root",
+                existing.slug, existing.local_path
+            )));
+        }
         let validated_branch = validate_local_git_default_branch(
             &existing.slug,
             StdPath::new(&existing.local_path),

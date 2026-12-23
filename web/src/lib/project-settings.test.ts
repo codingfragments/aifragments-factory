@@ -139,6 +139,37 @@ describe('project-settings draft reconciliation (Phase D)', () => {
 		).toEqual([]);
 	});
 
+	it('prunes local ownership when SSE converges onto the local edit so later remote updates adopt cleanly', () => {
+		const baseline = draftFromProject(makeProject({ name: 'Delta' }));
+		const draft = { ...baseline, name: 'Shared Target Name' };
+
+		// Step 1: Remote SSE independently converges to 'Shared Target Name'.
+		const remoteMatch = draftFromProject(makeProject({ name: 'Shared Target Name' }));
+		const r1 = reconcileProjectSnapshotUpdate(
+			baseline,
+			draft,
+			remoteMatch,
+			new Set(['name']),
+			false
+		);
+		expect(r1.conflictedFields).toEqual([]);
+		expect(r1.locallyTouched.has('name')).toBe(false);
+		expect(getDirtyProjectFields(r1.baseline, r1.draft)).toEqual([]);
+
+		// Step 2: Later remote SSE changes name again — must adopt cleanly without false conflict!
+		const remoteNext = draftFromProject(makeProject({ name: 'Later Remote Name' }));
+		const r2 = reconcileProjectSnapshotUpdate(
+			r1.baseline,
+			r1.draft,
+			remoteNext,
+			r1.locallyTouched,
+			false
+		);
+		expect(r2.conflictedFields).toEqual([]);
+		expect(r2.draft.name).toBe('Later Remote Name');
+		expect(getDirtyProjectFields(r2.baseline, r2.draft)).toEqual([]);
+	});
+
 	it('emits null for default_harness_id when cleared back to inherit Global Default', () => {
 		const baseline = draftFromProject(makeProject({ default_harness_id: 'pi-gw' }));
 		const draft = { ...baseline, default_harness_id: '' };

@@ -510,6 +510,18 @@ impl AppState {
             }
         }
 
+        for root in &roots {
+            if root
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(ApiError::BadRequest(format!(
+                    "memory root `{}` must not contain `..` traversal components",
+                    root.display()
+                )));
+            }
+        }
+
         let normalized_roots: Vec<(PathBuf, PathBuf)> = roots
             .iter()
             .map(|r| (r.clone(), Self::normalize_path_for_overlap_check(r)))

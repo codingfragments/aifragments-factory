@@ -142,10 +142,12 @@
 				baseline,
 				draft,
 				draftFromProject(p),
-				locallyTouched
+				locallyTouched,
+				savingProject
 			);
 			baseline = reconciled.baseline;
 			draft = reconciled.draft;
+			locallyTouched = reconciled.locallyTouched;
 			const merged = new Set([...conflictedFields, ...reconciled.conflictedFields]);
 			conflictedFields = filterActiveConflicts(
 				Array.from(merged),

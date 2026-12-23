@@ -198,6 +198,13 @@ fn scan_in_repo_memory_paths_at_default_branch_impl(
     }
     let canonical_root = fs::canonicalize(repo_root)?;
 
+    if require_resolvable_ref && !is_exact_git_repo_root(&canonical_root)? {
+        return Err(MemoryError::InvalidMemoryRoot(format!(
+            "repository `{}` is not a git repository root (ancestor discovery is not allowed)",
+            repo_root.display()
+        )));
+    }
+
     let target_ref = resolve_default_branch_ref(&canonical_root, default_branch)?;
     let Some(git_ref) = target_ref else {
         if require_resolvable_ref {
@@ -315,6 +322,56 @@ fn scan_in_repo_memory_paths_at_default_branch_impl(
     let mut out: Vec<MemoryDoc> = docs_by_id.into_values().collect();
     out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     Ok(out)
+}
+
+/// Verify that `canonical_root` ITSELF is a Git repository root (normal checkout, linked worktree,
+/// or bare repository) — strictly refusing plain subdirectories inside an enclosing Git checkout!
+fn is_exact_git_repo_root(canonical_root: &Path) -> MemoryResult<bool> {
+    let mut cmd = Command::new("git");
+    cmd.args(["rev-parse", "--show-toplevel"])
+        .current_dir(canonical_root);
+    if let Some(parent) = canonical_root.parent() {
+        cmd.env("GIT_CEILING_DIRECTORIES", parent);
+    }
+    let top = cmd.output()?;
+    if top.status.success() {
+        let toplevel = String::from_utf8_lossy(&top.stdout).trim().to_string();
+        if !toplevel.is_empty()
+            && let Ok(canon_top) = fs::canonicalize(&toplevel)
+            && canon_top == canonical_root
+        {
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+
+    // Check bare repository rooted directly at `canonical_root`.
+    let mut bare_cmd = Command::new("git");
+    bare_cmd
+        .args(["rev-parse", "--is-bare-repository", "--git-dir"])
+        .current_dir(canonical_root);
+    if let Some(parent) = canonical_root.parent() {
+        bare_cmd.env("GIT_CEILING_DIRECTORIES", parent);
+    }
+    let bare = bare_cmd.output()?;
+    if !bare.status.success() {
+        return Ok(false);
+    }
+    let stdout = String::from_utf8_lossy(&bare.stdout);
+    let mut lines = stdout.lines();
+    let is_bare = lines.next().map(str::trim) == Some("true");
+    let git_dir = lines.next().map(str::trim).unwrap_or("");
+    if is_bare && !git_dir.is_empty() {
+        let resolved = if Path::new(git_dir).is_absolute() {
+            PathBuf::from(git_dir)
+        } else {
+            canonical_root.join(git_dir)
+        };
+        if let Ok(canon_git) = fs::canonicalize(resolved) {
+            return Ok(canon_git == canonical_root);
+        }
+    }
+    Ok(false)
 }
 
 fn resolve_default_branch_ref(
