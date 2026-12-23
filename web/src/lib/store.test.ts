@@ -186,7 +186,8 @@ describe('FactoryMissionStore mode isolation, SSE reconnect resync & static gate
 		vi.stubGlobal('EventSource', FakeEventSource);
 
 		const store = new FactoryMissionStore();
-		// Static Demo initially holds openai/gpt-6.3-astra fixture for run-atlas-checkout
+		store.enableStaticDemoMode();
+		// Static Demo holds openai/gpt-6.3-astra fixture for run-atlas-checkout
 		expect(store.runEvents['run-atlas-checkout']).toHaveLength(2);
 
 		await store.connectLive();
@@ -523,17 +524,92 @@ describe('FactoryMissionStore mode isolation, SSE reconnect resync & static gate
 		expect(reverted.revert_commit_sha).toBeTruthy();
 	});
 
-	it('P1-3 & P1-8: reports revert_conflict truthfully and restores workflow catalog on automatic static fallback', async () => {
-		// 1. Automatic fallback on unreachable daemon restores STATIC_DEMO_WORKFLOWS (P1-8)
-		vi.stubGlobal(
-			'fetch',
-			vi.fn(() => Promise.reject(new Error('ECONNREFUSED')))
-		);
-		const fallbackStore = new FactoryMissionStore();
-		await fallbackStore.connectLive();
-		expect(fallbackStore.staticMode).toBe(true);
-		expect(fallbackStore.workflowsLoaded).toBe(true);
-		expect(fallbackStore.workflows.length).toBe(10);
+	it('P1-3 & P1-8: reports revert_conflict truthfully, stays in live reconnecting mode on unreachable daemon (never hijacks to Static Demo), and auto-recovers', async () => {
+		vi.useFakeTimers();
+		try {
+			// 1. Unreachable daemon MUST stay in live reconnecting mode (NOT auto-switch to Static Demo!)
+			let reachable = false;
+			const liveSnap = createStaticDemoSnapshot();
+			liveSnap.demo_mode = false;
+			const conflictEvent = {
+				...liveSnap.memory_awareness_events[0],
+				status: 'revert_conflict' as const
+			};
+
+			vi.stubGlobal(
+				'fetch',
+				vi.fn((input: string) => {
+					if (!reachable) {
+						return Promise.reject(new Error('ECONNREFUSED'));
+					}
+					if (input.endsWith('/api/state')) {
+						return Promise.resolve(
+							new Response(JSON.stringify(liveSnap), {
+								status: 200,
+								headers: { 'content-type': 'application/json' }
+							})
+						);
+					}
+					if (input.endsWith('/api/workflows')) {
+						return Promise.resolve(
+							new Response(JSON.stringify({ workflows: [] }), {
+								status: 200,
+								headers: { 'content-type': 'application/json' }
+							})
+						);
+					}
+					if (input.endsWith('/api/harness-tests')) {
+						return Promise.resolve(
+							new Response(JSON.stringify({ sessions: [] }), {
+								status: 200,
+								headers: { 'content-type': 'application/json' }
+							})
+						);
+					}
+					if (input.endsWith('/api/memory/awareness/aware-mv-01/revert')) {
+						return Promise.resolve(
+							new Response(JSON.stringify({ ok: true, event: conflictEvent }), {
+								status: 200,
+								headers: { 'content-type': 'application/json' }
+							})
+						);
+					}
+					return Promise.resolve(new Response('{}', { status: 200 }));
+				})
+			);
+
+			const fallbackStore = new FactoryMissionStore();
+			await fallbackStore.connectLive();
+			expect(fallbackStore.staticMode).toBe(false);
+			expect(fallbackStore.connected).toBe(false);
+			expect(fallbackStore.reconnecting).toBe(true);
+			expect(fallbackStore.snapshot.runs).toHaveLength(0);
+
+			// Once daemon comes back, automatic backoff reconnect recovers without manual clicks!
+			reachable = true;
+			await vi.advanceTimersByTimeAsync(1100);
+			expect(fallbackStore.staticMode).toBe(false);
+			expect(fallbackStore.connected).toBe(true);
+			expect(fallbackStore.reconnecting).toBe(false);
+			expect(fallbackStore.snapshot.runs.length).toBe(liveSnap.runs.length);
+			fallbackStore.disconnectSse();
+
+			// Explicit enableStaticDemoMode still restores STATIC_DEMO_WORKFLOWS cleanly!
+			fallbackStore.enableStaticDemoMode();
+			expect(fallbackStore.staticMode).toBe(true);
+			expect(fallbackStore.reconnecting).toBe(false);
+			expect(fallbackStore.workflowsLoaded).toBe(true);
+			expect(fallbackStore.workflows.length).toBe(10);
+			expect(fallbackStore.notice?.title).toBe('Static Demo Mode active');
+
+			// P2 #7: Switching back to Live dismisses the Static Demo notice cleanly!
+			await fallbackStore.connectLive();
+			expect(fallbackStore.staticMode).toBe(false);
+			expect(fallbackStore.notice).toBeNull();
+			fallbackStore.disconnectSse();
+		} finally {
+			vi.useRealTimers();
+		}
 
 		// 2. Live revert_conflict returns false and surfaces warn notice instead of success (P1-3)
 		const liveSnap = createStaticDemoSnapshot();
@@ -784,7 +860,8 @@ describe('Harness profiles & model catalog mode isolation (P0 #4 / P0 #5)', () =
 		vi.stubGlobal('EventSource', FakeEventSource);
 
 		const store = new FactoryMissionStore();
-		// Initially in demo mode: fixture catalog has 3 builtin models
+		store.enableStaticDemoMode();
+		// In Static Demo mode: fixture catalog has 3 builtin models
 		expect(store.harnessCatalogs['pi-plain']?.models).toHaveLength(3);
 
 		await store.connectLive();
@@ -1487,5 +1564,238 @@ describe('Harness profiles & model catalog mode isolation (P0 #4 / P0 #5)', () =
 		});
 		expect(store.notice?.tone).toBe('warn');
 		expect(store.notice?.detail).toContain('optional initial prompt');
+	});
+
+	it('P1 #3 / #4 / #5: delayed refresh never masks SSE disconnect, disconnectSse aborts pending connectLive, and reconnect clears mutatingHarnessIds', async () => {
+		const liveSnap = createStaticDemoSnapshot();
+		liveSnap.demo_mode = false;
+
+		// 1. P1 #3: In-flight refreshState() resolving AFTER SSE error MUST NOT restore connected=true!
+		let resolveRefresh!: (r: Response) => void;
+		let stateCalls = 0;
+		vi.stubGlobal('EventSource', FakeEventSource);
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((input: string) => {
+				if (input.endsWith('/api/state')) {
+					stateCalls += 1;
+					if (stateCalls === 1) {
+						return Promise.resolve(
+							new Response(JSON.stringify(liveSnap), {
+								status: 200,
+								headers: { 'content-type': 'application/json' }
+							})
+						);
+					}
+					return new Promise<Response>((res) => {
+						resolveRefresh = res;
+					});
+				}
+				return Promise.resolve(
+					new Response(JSON.stringify({ workflows: [], sessions: [] }), {
+						status: 200,
+						headers: { 'content-type': 'application/json' }
+					})
+				);
+			})
+		);
+
+		const store = new FactoryMissionStore();
+		await store.connectLive();
+		expect(store.connected).toBe(true);
+
+		const pendingRefresh = store.refreshState();
+		const es = FakeEventSource.instances[FakeEventSource.instances.length - 1]!;
+		es.onerror?.();
+		expect(store.connected).toBe(false);
+		expect(store.reconnecting).toBe(true);
+
+		resolveRefresh(
+			new Response(JSON.stringify(liveSnap), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			})
+		);
+		await pendingRefresh;
+		expect(store.connected).toBe(false);
+		expect(store.reconnecting).toBe(true);
+
+		// 2. P1 #5: Reconnecting while a harness is mid-mutation MUST clear mutatingHarnessIds!
+		store.mutatingHarnessIds = { 'pi-plain': true };
+		expect(store.isHarnessMutating('pi-plain')).toBe(true);
+		stateCalls = 0;
+		await store.connectLive({ isRetry: true });
+		expect(store.isHarnessMutating('pi-plain')).toBe(false);
+		store.disconnectSse();
+
+		// 3. P1 #4: Public disconnectSse() during pending connectLive() MUST NOT open SSE on resolve or schedule retry on reject!
+		FakeEventSource.instances = [];
+		let resolvePending!: (r: Response) => void;
+		let rejectPending!: (err: unknown) => void;
+		let callMode: 'resolve' | 'reject' = 'resolve';
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(
+				() =>
+					new Promise<Response>((res, rej) => {
+						if (callMode === 'resolve') resolvePending = res;
+						else rejectPending = rej;
+					})
+			)
+		);
+
+		const store2 = new FactoryMissionStore();
+		const pRes = store2.connectLive();
+		store2.disconnectSse();
+		resolvePending(
+			new Response(JSON.stringify(liveSnap), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			})
+		);
+		await pRes;
+		expect(FakeEventSource.instances).toHaveLength(0);
+		expect(store2.connected).toBe(false);
+
+		callMode = 'reject';
+		const pRej = store2.connectLive();
+		store2.disconnectSse();
+		rejectPending(new Error('ECONNREFUSED'));
+		await pRej;
+		expect(store2.reconnecting).toBe(false);
+		expect(FakeEventSource.instances).toHaveLength(0);
+	});
+
+	it('P1 #1: pre-promotion follower refreshState() settling after leader snapshot + promotion is discarded and never broadcast', async () => {
+		// Minimal browser-like multi-tab harness on globalThis so FactoryMissionStore runs SharedLiveTransport with Web Locks!
+		const channels = new Map<string, Set<{ postMessage: (d: unknown) => void; onmessage: ((ev: { data: unknown }) => void) | null; close: () => void }>>();
+		class TestBC {
+			name: string;
+			onmessage: ((ev: { data: unknown }) => void) | null = null;
+			closed = false;
+			constructor(name: string) {
+				this.name = name;
+				let set = channels.get(name);
+				if (!set) {
+					set = new Set();
+					channels.set(name, set);
+				}
+				set.add(this);
+			}
+			postMessage(data: unknown) {
+				if (this.closed) return;
+				for (const peer of channels.get(this.name) ?? []) {
+					if (peer !== this) peer.onmessage?.({ data });
+				}
+			}
+			close() {
+				this.closed = true;
+				channels.get(this.name)?.delete(this);
+			}
+		}
+		const held = new Set<string>();
+		const queue: Array<() => Promise<void>> = [];
+		const pump = (name: string) => {
+			if (held.has(name) || queue.length === 0) return;
+			const next = queue.shift()!;
+			held.add(name);
+			void next().finally(() => {
+				held.delete(name);
+				pump(name);
+			});
+		};
+		const fakeLocks = {
+			request(name: string, _opts: unknown, cb: () => Promise<void>) {
+				return new Promise<void>((resolve) => {
+					queue.push(async () => {
+						await cb();
+						resolve();
+					});
+					pump(name);
+				});
+			}
+		};
+
+		vi.stubGlobal('window', {
+			addEventListener: () => {},
+			removeEventListener: () => {}
+		});
+		vi.stubGlobal('navigator', { locks: fakeLocks });
+		vi.stubGlobal('BroadcastChannel', TestBC);
+		vi.stubGlobal('EventSource', FakeEventSource);
+
+		const snapV1 = createStaticDemoSnapshot();
+		snapV1.demo_mode = false;
+		snapV1.default_harness_id = 'v1-stale';
+
+		const snapV2 = createStaticDemoSnapshot();
+		snapV2.demo_mode = false;
+		snapV2.default_harness_id = 'v2-fresh';
+
+		const snapV3 = createStaticDemoSnapshot();
+		snapV3.demo_mode = false;
+		snapV3.default_harness_id = 'v3-leader-promoted';
+
+		let resolveSlowFollowerRefresh: ((r: Response) => void) | null = null;
+		let deferNextStateFetch = false;
+		let currentSnap = snapV1;
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((input: string) => {
+				if (input.endsWith('/api/state')) {
+					if (deferNextStateFetch) {
+						deferNextStateFetch = false;
+						return new Promise<Response>((res) => {
+							resolveSlowFollowerRefresh = res;
+						});
+					}
+					return Promise.resolve(
+						new Response(JSON.stringify(currentSnap), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				return Promise.resolve(
+					new Response(JSON.stringify({ workflows: [], sessions: [] }), {
+						status: 200,
+						headers: { 'content-type': 'application/json' }
+					})
+				);
+			})
+		);
+
+		const leaderA = new FactoryMissionStore();
+		const followerB = new FactoryMissionStore();
+		await leaderA.connectLive();
+		await followerB.connectLive();
+
+		// 1. Follower B starts slow refreshState() (will resolve later with stale V1)
+		deferNextStateFetch = true;
+		const slowRefresh = followerB.refreshState();
+		expect(resolveSlowFollowerRefresh).not.toBeNull();
+
+		// 2. Leader A fetches & broadcasts fresher V2 -> Follower B applies V2 (invalidating slowRefresh!)
+		currentSnap = snapV2;
+		await leaderA.refreshState();
+		expect(followerB.snapshot.default_harness_id).toBe('v2-fresh');
+
+		// 3. Leader A disconnects -> Follower B promotes to leader before onopen!
+		currentSnap = snapV3;
+		leaderA.disconnectSse();
+		await Promise.resolve();
+		await Promise.resolve();
+
+		// 4. Follower B's pre-promotion stale V1 response settles -> MUST be discarded!
+		resolveSlowFollowerRefresh!(
+			new Response(JSON.stringify(snapV1), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			})
+		);
+		await slowRefresh;
+		expect(followerB.snapshot.default_harness_id).not.toBe('v1-stale');
+
+		followerB.disconnectSse();
 	});
 });
