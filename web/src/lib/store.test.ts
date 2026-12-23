@@ -1665,4 +1665,137 @@ describe('Harness profiles & model catalog mode isolation (P0 #4 / P0 #5)', () =
 		expect(store2.reconnecting).toBe(false);
 		expect(FakeEventSource.instances).toHaveLength(0);
 	});
+
+	it('P1 #1: pre-promotion follower refreshState() settling after leader snapshot + promotion is discarded and never broadcast', async () => {
+		// Minimal browser-like multi-tab harness on globalThis so FactoryMissionStore runs SharedLiveTransport with Web Locks!
+		const channels = new Map<string, Set<{ postMessage: (d: unknown) => void; onmessage: ((ev: { data: unknown }) => void) | null; close: () => void }>>();
+		class TestBC {
+			name: string;
+			onmessage: ((ev: { data: unknown }) => void) | null = null;
+			closed = false;
+			constructor(name: string) {
+				this.name = name;
+				let set = channels.get(name);
+				if (!set) {
+					set = new Set();
+					channels.set(name, set);
+				}
+				set.add(this);
+			}
+			postMessage(data: unknown) {
+				if (this.closed) return;
+				for (const peer of channels.get(this.name) ?? []) {
+					if (peer !== this) peer.onmessage?.({ data });
+				}
+			}
+			close() {
+				this.closed = true;
+				channels.get(this.name)?.delete(this);
+			}
+		}
+		const held = new Set<string>();
+		const queue: Array<() => Promise<void>> = [];
+		const pump = (name: string) => {
+			if (held.has(name) || queue.length === 0) return;
+			const next = queue.shift()!;
+			held.add(name);
+			void next().finally(() => {
+				held.delete(name);
+				pump(name);
+			});
+		};
+		const fakeLocks = {
+			request(name: string, _opts: unknown, cb: () => Promise<void>) {
+				return new Promise<void>((resolve) => {
+					queue.push(async () => {
+						await cb();
+						resolve();
+					});
+					pump(name);
+				});
+			}
+		};
+
+		vi.stubGlobal('window', {
+			addEventListener: () => {},
+			removeEventListener: () => {}
+		});
+		vi.stubGlobal('navigator', { locks: fakeLocks });
+		vi.stubGlobal('BroadcastChannel', TestBC);
+		vi.stubGlobal('EventSource', FakeEventSource);
+
+		const snapV1 = createStaticDemoSnapshot();
+		snapV1.demo_mode = false;
+		snapV1.default_harness_id = 'v1-stale';
+
+		const snapV2 = createStaticDemoSnapshot();
+		snapV2.demo_mode = false;
+		snapV2.default_harness_id = 'v2-fresh';
+
+		const snapV3 = createStaticDemoSnapshot();
+		snapV3.demo_mode = false;
+		snapV3.default_harness_id = 'v3-leader-promoted';
+
+		let resolveSlowFollowerRefresh: ((r: Response) => void) | null = null;
+		let deferNextStateFetch = false;
+		let currentSnap = snapV1;
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((input: string) => {
+				if (input.endsWith('/api/state')) {
+					if (deferNextStateFetch) {
+						deferNextStateFetch = false;
+						return new Promise<Response>((res) => {
+							resolveSlowFollowerRefresh = res;
+						});
+					}
+					return Promise.resolve(
+						new Response(JSON.stringify(currentSnap), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				return Promise.resolve(
+					new Response(JSON.stringify({ workflows: [], sessions: [] }), {
+						status: 200,
+						headers: { 'content-type': 'application/json' }
+					})
+				);
+			})
+		);
+
+		const leaderA = new FactoryMissionStore();
+		const followerB = new FactoryMissionStore();
+		await leaderA.connectLive();
+		await followerB.connectLive();
+
+		// 1. Follower B starts slow refreshState() (will resolve later with stale V1)
+		deferNextStateFetch = true;
+		const slowRefresh = followerB.refreshState();
+		expect(resolveSlowFollowerRefresh).not.toBeNull();
+
+		// 2. Leader A fetches & broadcasts fresher V2 -> Follower B applies V2 (invalidating slowRefresh!)
+		currentSnap = snapV2;
+		await leaderA.refreshState();
+		expect(followerB.snapshot.default_harness_id).toBe('v2-fresh');
+
+		// 3. Leader A disconnects -> Follower B promotes to leader before onopen!
+		currentSnap = snapV3;
+		leaderA.disconnectSse();
+		await Promise.resolve();
+		await Promise.resolve();
+
+		// 4. Follower B's pre-promotion stale V1 response settles -> MUST be discarded!
+		resolveSlowFollowerRefresh!(
+			new Response(JSON.stringify(snapV1), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			})
+		);
+		await slowRefresh;
+		expect(followerB.snapshot.default_harness_id).not.toBe('v1-stale');
+
+		followerB.disconnectSse();
+	});
 });

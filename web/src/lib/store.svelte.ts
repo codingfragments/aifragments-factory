@@ -437,15 +437,17 @@ export class FactoryMissionStore {
 		if (this.staticMode) return;
 		const gen = this.modeGeneration;
 		const refGen = ++this.refreshGeneration;
+		const startedAsLeader = Boolean(this.liveTransport?.isLeader);
 		const signal = this.modeAbortController?.signal;
 		try {
 			const snap = await factoryApi.getState(DEFAULT_API_BASE, signal);
 			if (gen !== this.modeGeneration || refGen !== this.refreshGeneration) {
 				return;
 			}
-			// P1 #1: Leader broadcasts directly; follower applies locally and asks leader to broadcast
-			// its own authoritative refresh so stale follower snapshots can NEVER regress leader/peers!
-			this.applyLiveSnapshot(snap, true);
+			// P1 #1: Broadcast ONLY if this request was initiated AND completed as the authoritative
+			// leader (a pre-promotion follower refresh can NEVER regress leader or peers!).
+			const canBroadcast = startedAsLeader && Boolean(this.liveTransport?.isLeader);
+			this.applyLiveSnapshot(snap, canBroadcast);
 			if (this.liveTransport && !this.liveTransport.isLeader) {
 				this.liveTransport.requestLeaderRefresh();
 			}
@@ -486,6 +488,14 @@ export class FactoryMissionStore {
 	private subscribeSse(gen: number): void {
 		this.teardownLiveTransport();
 		const transport = new SharedLiveTransport(DEFAULT_API_BASE, {
+			onLeadershipChange: (isLeader) => {
+				if (gen !== this.modeGeneration) return;
+				// P1 #1: Invalidate any pre-promotion follower refreshState() immediately on leadership change!
+				this.refreshGeneration += 1;
+				if (isLeader && !this.staticMode && this.connected) {
+					void this.refreshState();
+				}
+			},
 			onSseOpen: (isLeader) => {
 				if (gen !== this.modeGeneration) {
 					transport.stop();
@@ -548,7 +558,9 @@ export class FactoryMissionStore {
 			},
 			onRemoteSnapshot: (snap) => {
 				if (gen !== this.modeGeneration || this.staticMode) return;
-				// P1 #3: Apply follower snapshot without falsely flipping `connected` when disconnected!
+				// P1 #1 & #3: Invalidate any older in-flight follower refreshState() and apply without
+				// falsely flipping `connected` when disconnected!
+				this.refreshGeneration += 1;
 				this.applyLiveSnapshot(snap, false);
 			},
 			onLeaderRefreshRequested: () => {
