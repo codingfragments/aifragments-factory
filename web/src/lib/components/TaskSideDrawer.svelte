@@ -61,6 +61,9 @@
 	const requirement = $derived(
 		run ? missionStore.snapshot.requirements.find((req) => req.id === run.requirement_id) : undefined
 	);
+	const isArchivedRun = $derived(
+		run != null && (run.archived_at_ms != null || requirement?.status === 'archived')
+	);
 	const project = $derived(
 		requirement
 			? missionStore.snapshot.projects.find((p) => p.id === requirement.project_id)
@@ -411,7 +414,7 @@
 	async function handleArchiveToggle() {
 		if (!run || archivingRun) return;
 		const targetId = run.id;
-		const shouldUnarchive = run.archived_at_ms != null;
+		const shouldUnarchive = isArchivedRun;
 		archivingRun = true;
 		try {
 			await missionStore.archiveRun(targetId, shouldUnarchive);
@@ -462,7 +465,7 @@
 						>
 							{formatRunStatus(run.status)}
 						</span>
-						{#if run.archived_at_ms != null}
+						{#if isArchivedRun}
 							<span
 								class="inline-flex items-center rounded border border-ctp-surface2 bg-ctp-surface0 px-1.5 py-0.2 text-[9.5px] font-medium text-ctp-subtext0"
 							>
@@ -517,7 +520,7 @@
 						onclick={() => void handleArchiveToggle()}
 						class="rounded-md border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2.5 py-1 text-ctp-subtext1 hover:text-ctp-text disabled:opacity-50 cursor-pointer"
 					>
-						{run.archived_at_ms != null ? 'Restore to DONE' : 'Archive'}
+						{isArchivedRun ? 'Restore to DONE' : 'Archive'}
 					</button>
 					{#if onResubmit}
 						<button

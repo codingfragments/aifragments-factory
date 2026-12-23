@@ -237,7 +237,18 @@ async fn pr3_done_archive_unarchive_guards_and_resubmit_parent_run_lineage() {
     )
     .await;
 
-    // 2. Active run CANNOT be archived (`409 Conflict`) and CANNOT be resubmitted (`409 Conflict`)!
+    // 2. Active run CANNOT be archived (`409`), CANNOT be restored (`409`, unchanged updated_at_ms),
+    //    and CANNOT be resubmitted (`409 Conflict`)!
+    let updated_before = {
+        let store = state.store.lock().unwrap();
+        store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == parent.run_id)
+            .unwrap()
+            .updated_at_ms
+    };
     let r_arch_active = app
         .clone()
         .oneshot(
@@ -249,6 +260,56 @@ async fn pr3_done_archive_unarchive_guards_and_resubmit_parent_run_lineage() {
         .await
         .unwrap();
     assert_eq!(r_arch_active.status(), StatusCode::CONFLICT);
+
+    let r_unarch_active = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/runs/{}/archive", parent.run_id))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"unarchive":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_unarch_active.status(), StatusCode::CONFLICT);
+    {
+        let store = state.store.lock().unwrap();
+        let after = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == parent.run_id)
+            .unwrap();
+        assert_eq!(after.updated_at_ms, updated_before);
+    }
+
+    // Explicit blank `parent_run_id` returns 400 BadRequest (never silently starts unrelated Run!)
+    let r_blank_parent = app
+        .clone()
+        .oneshot(
+            Request::post("/api/requirements/start")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&StartRequirementRequest {
+                        project_id: proj_a.project.id.clone(),
+                        title: "Blank parent".into(),
+                        description: "Blank parent id".into(),
+                        target_repo_ids: vec![proj_a.repositories[0].id.clone()],
+                        work_kind: Some(RequirementWorkKind::Story),
+                        workflow_yaml: None,
+                        workflow_id: Some("default-sdlc-v1".into()),
+                        harness_id: None,
+                        node_id: None,
+                        node_group_id: None,
+                        parent_run_id: Some("   ".into()),
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_blank_parent.status(), StatusCode::BAD_REQUEST);
 
     let r_resub_active = app
         .clone()
@@ -387,7 +448,7 @@ async fn pr3_done_archive_unarchive_guards_and_resubmit_parent_run_lineage() {
         .unwrap();
     assert_eq!(r_cross_proj.status(), StatusCode::BAD_REQUEST);
 
-    // 6. Valid Resubmit in same project persists `parent_run_id` immutably!
+    // 6. Valid Resubmit in same project using Workflow v2 (`feature-sdlc-v2`) persists `parent_run_id` immutably!
     let r_child = app
         .clone()
         .oneshot(
@@ -402,7 +463,7 @@ async fn pr3_done_archive_unarchive_guards_and_resubmit_parent_run_lineage() {
                         target_repo_ids: vec![proj_a.repositories[0].id.clone()],
                         work_kind: Some(RequirementWorkKind::Story),
                         workflow_yaml: None,
-                        workflow_id: Some("default-sdlc-v1".into()),
+                        workflow_id: Some("feature-sdlc-v2".into()),
                         harness_id: None,
                         node_id: None,
                         node_group_id: None,
@@ -433,9 +494,68 @@ async fn pr3_done_archive_unarchive_guards_and_resubmit_parent_run_lineage() {
         Some(parent.run_id.as_str())
     );
 
-    // 7. Portability export + import round-trips BOTH `archived_at_ms` and `parent_run_id` even
-    //    when child runs appear before parent runs in export order!
-    let export_bundle = {
+    // 6b. Restoring an aborted Run whose Requirement was archived restores BOTH `runs.archived_at_ms`
+    //     and `requirements.status = Completed` so the Run re-appears in the Board DONE column!
+    let r_abort_child = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/runs/{}/abort", child.run_id))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"reason":"abort_test"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_abort_child.status(), StatusCode::OK);
+    {
+        let store = state.store.lock().unwrap();
+        let req = store
+            .list_requirements()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == child.requirement_id)
+            .unwrap();
+        assert_eq!(req.status, RequirementStatus::Archived);
+    }
+    let r_restore_aborted = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/runs/{}/archive", child.run_id))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"unarchive":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_restore_aborted.status(), StatusCode::OK);
+    {
+        let store = state.store.lock().unwrap();
+        let req = store
+            .list_requirements()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == child.requirement_id)
+            .unwrap();
+        assert_eq!(req.status, RequirementStatus::Completed);
+    }
+
+    // 7. Re-archive parent BEFORE export, force child BEFORE parent in `bundle.data.runs`, and
+    //    verify BOTH `archived_at_ms` AND `parent_run_id` round-trip faithfully!
+    let r_rearch = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/runs/{}/archive", parent.run_id))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"unarchive":false}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_rearch.status(), StatusCode::OK);
+    let rearch_resp: ArchiveRunResponse = json_body(r_rearch).await;
+    let expected_archived_at = rearch_resp.run.archived_at_ms.expect("archived_at_ms set");
+
+    let mut export_bundle = {
         let store = state.store.lock().unwrap();
         store
             .export_bundle(&ExportBundleOptions {
@@ -445,18 +565,178 @@ async fn pr3_done_archive_unarchive_guards_and_resubmit_parent_run_lineage() {
             })
             .unwrap()
     };
+    // Explicitly order child BEFORE parent in the bundle!
+    export_bundle
+        .data
+        .runs
+        .sort_by_key(|r| if r.id == child.run_id { 0 } else { 1 });
+    assert_eq!(export_bundle.data.runs[0].id, child.run_id);
+
     let dest = FactoryStore::open(tmp.join("dest.db")).unwrap();
     dest.import_bundle(&export_bundle, &ImportBundleOptions::default())
         .unwrap();
-    let imported_child = dest
-        .list_runs()
-        .unwrap()
-        .into_iter()
-        .find(|r| r.id == child.run_id)
-        .unwrap();
+    let dest_runs = dest.list_runs().unwrap();
+    let imported_parent = dest_runs.iter().find(|r| r.id == parent.run_id).unwrap();
+    let imported_child = dest_runs.iter().find(|r| r.id == child.run_id).unwrap();
+    assert_eq!(imported_parent.archived_at_ms, Some(expected_archived_at));
     assert_eq!(
         imported_child.parent_run_id.as_deref(),
         Some(parent.run_id.as_str())
+    );
+
+    // 8. Portability security & invariant guards (P0 + P1):
+    //    (a) Merge mode CANNOT overwrite an already-established `parent_run_id`!
+    let mut tamper_bundle = export_bundle.clone();
+    let mut fake_parent = imported_parent.clone();
+    fake_parent.id = "run-other-parent".into();
+    fake_parent.parent_run_id = None;
+    tamper_bundle.data.runs.push(fake_parent);
+    for r in &mut tamper_bundle.data.runs {
+        if r.id == child.run_id {
+            r.parent_run_id = Some("run-other-parent".into());
+        }
+    }
+    assert!(
+        dest.import_bundle(&tamper_bundle, &ImportBundleOptions::default())
+            .is_err(),
+        "Merge import MUST reject overwriting established parent_run_id"
+    );
+
+    //    (b) 2-run lineage cycle MUST be rejected in BOTH dry-run and real import with rollback!
+    let mut cycle_bundle = export_bundle.clone();
+    for r in &mut cycle_bundle.data.runs {
+        if r.id == parent.run_id {
+            r.parent_run_id = Some(child.run_id.clone());
+        }
+    }
+    let dry_dest = FactoryStore::open(tmp.join("dest-cycle.db")).unwrap();
+    assert!(
+        dry_dest
+            .import_bundle(
+                &cycle_bundle,
+                &ImportBundleOptions {
+                    dry_run: true,
+                    ..Default::default()
+                }
+            )
+            .is_err(),
+        "dry-run MUST reject 2-run lineage cycle"
+    );
+    assert!(
+        dry_dest
+            .import_bundle(&cycle_bundle, &ImportBundleOptions::default())
+            .is_err(),
+        "live import MUST reject 2-run lineage cycle"
+    );
+    assert!(
+        dry_dest.list_runs().unwrap().is_empty(),
+        "rejected cycle import MUST roll back cleanly"
+    );
+
+    //    (c) Linking imported historical child to a LIVE destination parent MUST be rejected!
+    let live_dest = FactoryStore::open(tmp.join("dest-live.db")).unwrap();
+    // Seed project + req + LIVE running parent in `live_dest`
+    let mut live_seed = export_bundle.clone();
+    live_seed.data.runs.retain(|r| r.id == parent.run_id);
+    live_seed.data.plans.retain(|p| p.run_id == parent.run_id);
+    live_seed.data.changes.retain(|c| c.run_id == parent.run_id);
+    live_seed
+        .data
+        .change_repo_prs
+        .retain(|p| p.run_id == parent.run_id);
+    live_seed
+        .data
+        .stage_attempts
+        .retain(|a| a.run_id == parent.run_id);
+    live_seed.data.gates.retain(|g| g.run_id == parent.run_id);
+    live_seed
+        .data
+        .task_memory_entries
+        .retain(|m| m.run_id == parent.run_id);
+    live_seed
+        .data
+        .telemetry_events
+        .retain(|e| e.run_id == parent.run_id);
+    live_dest
+        .import_bundle(&live_seed, &ImportBundleOptions::default())
+        .unwrap();
+    let mut live_parent_row = live_dest
+        .list_runs()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == parent.run_id)
+        .unwrap();
+    live_parent_row.status = RunStatus::Running;
+    live_dest.upsert_run(&live_parent_row).unwrap();
+    let mut child_only_bundle = export_bundle.clone();
+    child_only_bundle.data.runs.retain(|r| r.id == child.run_id);
+    child_only_bundle
+        .data
+        .plans
+        .retain(|p| p.run_id == child.run_id);
+    child_only_bundle
+        .data
+        .changes
+        .retain(|c| c.run_id == child.run_id);
+    child_only_bundle
+        .data
+        .change_repo_prs
+        .retain(|p| p.run_id == child.run_id);
+    child_only_bundle
+        .data
+        .stage_attempts
+        .retain(|a| a.run_id == child.run_id);
+    child_only_bundle
+        .data
+        .gates
+        .retain(|g| g.run_id == child.run_id);
+    child_only_bundle
+        .data
+        .task_memory_entries
+        .retain(|m| m.run_id == child.run_id);
+    child_only_bundle
+        .data
+        .telemetry_events
+        .retain(|e| e.run_id == child.run_id);
+    assert!(
+        live_dest
+            .import_bundle(&child_only_bundle, &ImportBundleOptions::default())
+            .is_err(),
+        "import MUST reject linking historical child to live destination parent"
+    );
+
+    //    (d) Cross-project `parent_run_id` inside bundle MUST be rejected!
+    let mut xproj_bundle = export_bundle.clone();
+    let beta_req = Requirement {
+        id: "req-beta-1".into(),
+        project_id: proj_b.project.id.clone(),
+        slug: "beta-1".into(),
+        title: "Beta".into(),
+        description: "Beta".into(),
+        target_repo_ids: vec![proj_b.repositories[0].id.clone()],
+        workflow_family: "feature-sdlc".into(),
+        status: RequirementStatus::Completed,
+        external_ref: None,
+        work_kind: RequirementWorkKind::Story,
+        priority: RequirementPriority::Normal,
+        labels: Vec::new(),
+        preferred_workflow_id: None,
+        preferred_harness_id: None,
+        external_metadata_json: None,
+        created_at_ms: 10,
+    };
+    xproj_bundle.data.requirements.push(beta_req);
+    let mut beta_run = imported_child.clone();
+    beta_run.id = "run-beta-child".into();
+    beta_run.requirement_id = "req-beta-1".into();
+    beta_run.parent_run_id = Some(parent.run_id.clone());
+    xproj_bundle.data.runs.push(beta_run);
+    let xproj_dest = FactoryStore::open(tmp.join("dest-xproj.db")).unwrap();
+    assert!(
+        xproj_dest
+            .import_bundle(&xproj_bundle, &ImportBundleOptions::default())
+            .is_err(),
+        "import MUST reject cross-project parent_run_id"
     );
 
     let _ = std::fs::remove_dir_all(&tmp);

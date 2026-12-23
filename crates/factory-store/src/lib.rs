@@ -3074,7 +3074,7 @@ impl FactoryStore {
                workspace_materialized = excluded.workspace_materialized,
                pr_set_json = excluded.pr_set_json,
                archived_at_ms = excluded.archived_at_ms,
-               parent_run_id = COALESCE(excluded.parent_run_id, runs.parent_run_id),
+               parent_run_id = COALESCE(runs.parent_run_id, excluded.parent_run_id),
                updated_at_ms = excluded.updated_at_ms",
             params![
                 run.id,
@@ -3100,8 +3100,13 @@ impl FactoryStore {
     }
 
     /// Atomically archive or unarchive a Run inside a `BEGIN IMMEDIATE` transaction (PR 3 / #28).
-    /// Archiving (`archived_at_ms.is_some()`) is strictly permitted ONLY for terminal Runs
-    /// (`Completed`, `Failed`, `Cancelled`); active Runs return `RunArchiveOutcome::NotTerminal`.
+    /// BOTH archiving (`archived_at_ms.is_some()`) and restoring (`archived_at_ms.is_none()`) are
+    /// strictly permitted ONLY for terminal Runs (`Completed`, `Failed`, `Cancelled`); active Runs
+    /// return `RunArchiveOutcome::NotTerminal` without mutating any timestamps.
+    ///
+    /// When restoring (`archived_at_ms.is_none()`) a terminal Run whose Requirement was previously
+    /// archived (e.g. via `abortRun` / `archiveRequirement`), the Requirement status is atomically
+    /// restored from `archived` to `completed` so the Run becomes immediately visible in DONE!
     pub fn set_run_archived_at_atomic(
         &self,
         run_id: &str,
@@ -3109,29 +3114,33 @@ impl FactoryStore {
         updated_at_ms: i64,
     ) -> StoreResult<RunArchiveOutcome> {
         self.with_write_tx(|tx| {
-            let status_opt: Option<String> = tx
+            let row_opt: Option<(String, String)> = tx
                 .query_row(
-                    "SELECT status FROM runs WHERE id = ?1",
+                    "SELECT status, requirement_id FROM runs WHERE id = ?1",
                     params![run_id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            let Some(status_s) = status_opt else {
+            let Some((status_s, requirement_id)) = row_opt else {
                 return Ok(RunArchiveOutcome::NotFound);
             };
             let status: RunStatus = decode_enum("runs.status", &status_s)?;
-            if archived_at_ms.is_some()
-                && !matches!(
-                    status,
-                    RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
-                )
-            {
+            if !matches!(
+                status,
+                RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
+            ) {
                 return Ok(RunArchiveOutcome::NotTerminal { status });
             }
             tx.execute(
                 "UPDATE runs SET archived_at_ms = ?1, updated_at_ms = ?2 WHERE id = ?3",
                 params![archived_at_ms, updated_at_ms, run_id],
             )?;
+            if archived_at_ms.is_none() {
+                tx.execute(
+                    "UPDATE requirements SET status = 'completed' WHERE id = ?1 AND status = 'archived'",
+                    params![requirement_id],
+                )?;
+            }
             let run = tx.query_row(
                 "SELECT id, requirement_id, workflow_id, workflow_yaml, harness_id, node_id, node_group_id, status, current_stage,
                         intervention_reason, workspace_json, workspace_materialized, pr_set_json, archived_at_ms, parent_run_id,

@@ -585,12 +585,22 @@ export class FactoryMissionStore {
 		if (this.staticMode) {
 			const run = this.snapshot.runs.find((r) => r.id === runId);
 			if (!run) return false;
-			if (!unarchive && run.status !== 'completed' && run.status !== 'failed' && run.status !== 'cancelled') {
-				this.showNotice('error', 'Cannot archive active run (Demo)', `Run status is ${run.status}`);
+			if (run.status !== 'completed' && run.status !== 'failed' && run.status !== 'cancelled') {
+				this.showNotice(
+					'error',
+					`Cannot ${unarchive ? 'restore' : 'archive'} active run (Demo)`,
+					`Run status is ${run.status}`
+				);
 				return false;
 			}
 			run.archived_at_ms = unarchive ? undefined : Date.now();
 			run.updated_at_ms = Date.now();
+			if (unarchive) {
+				const req = this.snapshot.requirements.find((r) => r.id === run.requirement_id);
+				if (req && req.status === 'archived') {
+					req.status = 'completed';
+				}
+			}
 			this.showNotice(
 				'success',
 				unarchive ? 'Run restored to DONE column (Demo)' : 'Run archived from DONE column (Demo)'

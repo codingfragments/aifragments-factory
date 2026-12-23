@@ -121,6 +121,8 @@
 	let resubmitParentRunId = $state<string | null>(null);
 	let resubmitParentTitle = $state<string | null>(null);
 	let resubmitNotes = $state('');
+	let resubmitMissingRepos = $state<string[]>([]);
+	let resubmitUnavailableWorkflowId = $state<string | null>(null);
 
 	const newReqProjectDefaultHarness = $derived(
 		missionStore.snapshot.projects.find((p) => p.id === selectedProjectId)?.default_harness_id ??
@@ -348,6 +350,20 @@
 			Boolean(selectedWorkflowSpec && selectedWorkflowSpec.stages.length > 0)
 	);
 
+	function closeNewRequirementModal() {
+		newReqOpen = false;
+		if (resubmitParentRunId) {
+			newReqTitle = '';
+			newReqDescription = '';
+			resubmitParentRunId = null;
+			resubmitParentTitle = null;
+			resubmitNotes = '';
+			resubmitMissingRepos = [];
+			resubmitUnavailableWorkflowId = null;
+		}
+		newReqError = null;
+	}
+
 	function openNewRequirementModal() {
 		const firstProj = missionStore.snapshot.projects[0];
 		selectedProjectId = firstProj?.id ?? '';
@@ -358,9 +374,13 @@
 		newWorkflowOverrideId = null;
 		selectedHarnessOverrideId = '';
 		selectedTargetNodeRef = '';
+		newReqTitle = '';
+		newReqDescription = '';
 		resubmitParentRunId = null;
 		resubmitParentTitle = null;
 		resubmitNotes = '';
+		resubmitMissingRepos = [];
+		resubmitUnavailableWorkflowId = null;
 		newReqError = null;
 		newReqOpen = true;
 	}
@@ -375,17 +395,25 @@
 		const projRepoIds = missionStore.snapshot.repositories
 			.filter((r) => r.project_id === projId)
 			.map((r) => r.id);
-		const preferredRepos =
+		const originalRepos =
 			parentReq && parentReq.target_repo_ids.length > 0
-				? parentReq.target_repo_ids.filter((id) => projRepoIds.includes(id))
-				: parentRun.workspace.repos
-						.map((w) => w.repo_id)
-						.filter((id) => projRepoIds.includes(id));
+				? parentReq.target_repo_ids
+				: parentRun.workspace.repos.map((w) => w.repo_id);
+		const preferredRepos = originalRepos.filter((id) => projRepoIds.includes(id));
+		const missingRepos = originalRepos.filter((id) => !projRepoIds.includes(id));
+
+		const wfAvailable =
+			parentRun.workflow_id === 'default-sdlc-v1' ||
+			missionStore.workflows.some((w) => w.id === parentRun.workflow_id);
 
 		selectedProjectId = projId;
-		selectedRepoIds = preferredRepos.length > 0 ? preferredRepos : projRepoIds;
+		// PR 3 P1 #5: NEVER silently broaden scope to all project repos if original targets are missing!
+		selectedRepoIds = preferredRepos;
+		resubmitMissingRepos = missingRepos;
 		selectedWorkKind = parentReq?.work_kind ?? 'story';
-		newWorkflowOverrideId = parentRun.workflow_id || null;
+		// PR 3 P1 #6: Surface unavailable custom/file-based predecessor workflows explicitly!
+		newWorkflowOverrideId = wfAvailable ? parentRun.workflow_id : null;
+		resubmitUnavailableWorkflowId = wfAvailable ? null : parentRun.workflow_id;
 		selectedHarnessOverrideId = parentRun.harness_id || '';
 		selectedTargetNodeRef = '';
 		newReqTitle = parentReq?.title ?? parentRun.id;
@@ -414,6 +442,10 @@
 	async function handleStartRequirement(e: SubmitEvent) {
 		e.preventDefault();
 		if (!selectedProjectId || selectedRepoIds.length === 0) return;
+		if (resubmitUnavailableWorkflowId && !newWorkflowOverrideId) {
+			newReqError = `Predecessor workflow "${resubmitUnavailableWorkflowId}" is not in the active workflow catalog. Select a replacement workflow above before resubmitting.`;
+			return;
+		}
 		if (newSelection.unresolvedProjectDefaultId && !newWorkflowOverrideId) {
 			newReqError = `Project default workflow "${newSelection.unresolvedProjectDefaultId}" is not in the catalog. Select an explicit replacement workflow before starting.`;
 			return;
@@ -464,6 +496,8 @@
 				resubmitParentRunId = null;
 				resubmitParentTitle = null;
 				resubmitNotes = '';
+				resubmitMissingRepos = [];
+				resubmitUnavailableWorkflowId = null;
 				await goto(`/runs/${runId}`);
 			} else {
 				newReqError =
@@ -676,6 +710,9 @@
 								hasConflict: card.hasConflict
 							})}
 							{@const isSelected = activeDrawerRunId === card.run.id}
+							{@const cardChildren = missionStore.snapshot.runs.filter(
+								(r) => r.parent_run_id === card.run.id
+							)}
 							<div
 								class="rounded-lg border p-2.5 space-y-2 transition {isSelected
 									? 'border-ctp-lavender bg-ctp-base ring-1 ring-ctp-lavender/40 shadow-sm'
@@ -727,7 +764,7 @@
 										</div>
 									</div>
 
-									{#if summary.attentionBadge || card.run.parent_run_id || card.run.archived_at_ms != null}
+									{#if summary.attentionBadge || card.run.parent_run_id || isRunArchived(card.run)}
 										<div class="flex flex-wrap items-center gap-1">
 											{#if summary.attentionBadge}
 												<span
@@ -738,15 +775,7 @@
 													{summary.attentionBadge.label}
 												</span>
 											{/if}
-											{#if card.run.parent_run_id}
-												<span
-													class="inline-flex items-center rounded border border-ctp-lavender/40 bg-ctp-lavender/12 px-1.5 py-0.5 text-[9.5px] font-medium text-ctp-lavender"
-													title={`Follow-up of ${card.run.parent_run_id}`}
-												>
-													↻ Follow-up
-												</span>
-											{/if}
-											{#if card.run.archived_at_ms != null}
+											{#if isRunArchived(card.run)}
 												<span
 													class="inline-flex items-center rounded border border-ctp-surface2 bg-ctp-surface0 px-1.5 py-0.5 text-[9.5px] font-medium text-ctp-subtext0"
 												>
@@ -756,6 +785,31 @@
 										</div>
 									{/if}
 								</button>
+
+								{#if card.run.parent_run_id || cardChildren.length > 0}
+									<div class="flex flex-wrap items-center gap-1 pt-0.5">
+										{#if card.run.parent_run_id}
+											<button
+												type="button"
+												onclick={() => openTaskDrawer(card.run.parent_run_id!)}
+												class="inline-flex items-center rounded border border-ctp-lavender/40 bg-ctp-lavender/12 hover:bg-ctp-lavender/20 px-1.5 py-0.5 text-[9.5px] font-medium text-ctp-lavender cursor-pointer"
+												title={`Inspect predecessor run ${card.run.parent_run_id}`}
+											>
+												← Predecessor
+											</button>
+										{/if}
+										{#if cardChildren.length > 0}
+											<button
+												type="button"
+												onclick={() => openTaskDrawer(cardChildren[0].id)}
+												class="inline-flex items-center rounded border border-ctp-sapphire/40 bg-ctp-sapphire/12 hover:bg-ctp-sapphire/20 px-1.5 py-0.5 text-[9.5px] font-medium text-ctp-sapphire cursor-pointer"
+												title={`Inspect follow-up run ${cardChildren[0].id}`}
+											>
+												→ {cardChildren.length} follow-up{cardChildren.length === 1 ? '' : 's'}
+											</button>
+										{/if}
+									</div>
+								{/if}
 
 								<div class="flex flex-wrap items-center justify-between gap-1 pt-1 border-t border-ctp-surface0">
 									<button
@@ -767,17 +821,17 @@
 									</button>
 									<div class="flex items-center gap-1.5">
 										{#if (card.run.status === 'completed' || card.run.status === 'failed' || card.run.status === 'cancelled') && missionStore.canMutate}
+											{@const cardArchived = isRunArchived(card.run)}
 											<button
 												type="button"
 												disabled={archivingRunIds.has(card.run.id)}
-												onclick={() =>
-													void toggleArchiveRun(card.run.id, card.run.archived_at_ms != null)}
+												onclick={() => void toggleArchiveRun(card.run.id, cardArchived)}
 												class="rounded border border-ctp-surface1 bg-ctp-mantle hover:bg-ctp-surface0 px-1.5 py-0.5 text-[10px] text-ctp-subtext1 hover:text-ctp-text disabled:opacity-40 cursor-pointer"
-												title={card.run.archived_at_ms != null
+												title={cardArchived
 													? 'Restore this run to the active DONE column'
 													: 'Archive this finished run from the Board'}
 											>
-												{card.run.archived_at_ms != null ? 'Restore' : 'Archive'}
+												{cardArchived ? 'Restore' : 'Archive'}
 											</button>
 											<button
 												type="button"
@@ -845,7 +899,7 @@
 				</div>
 				<button
 					type="button"
-					onclick={() => (newReqOpen = false)}
+					onclick={closeNewRequirementModal}
 					class="text-ctp-subtext0 hover:text-ctp-text cursor-pointer"
 				>
 					✕
@@ -858,6 +912,23 @@
 						class="rounded-md border border-ctp-red/50 bg-ctp-red/15 px-3 py-2 text-xs text-ctp-status-red"
 					>
 						{newReqError}
+					</div>
+				{/if}
+				{#if resubmitUnavailableWorkflowId && !newWorkflowOverrideId}
+					<div
+						class="rounded-md border border-ctp-yellow/50 bg-ctp-yellow/15 px-3 py-2 text-xs text-ctp-status-yellow"
+					>
+						Predecessor workflow <code class="font-mono">{resubmitUnavailableWorkflowId}</code> is not in
+						the active workflow catalog. Select an explicit replacement workflow below before resubmitting.
+					</div>
+				{/if}
+				{#if resubmitMissingRepos.length > 0}
+					<div
+						class="rounded-md border border-ctp-yellow/50 bg-ctp-yellow/15 px-3 py-2 text-xs text-ctp-status-yellow"
+					>
+						Original repository target{resubmitMissingRepos.length === 1 ? '' : 's'} no longer registered in
+						this project (<code class="font-mono">{resubmitMissingRepos.join(', ')}</code>). Confirm or select
+						your replacement target repositories below.
 					</div>
 				{/if}
 				<label class="space-y-1 block">
@@ -1112,7 +1183,7 @@
 				<div class="flex justify-end gap-2 pt-2">
 					<button
 						type="button"
-						onclick={() => (newReqOpen = false)}
+						onclick={closeNewRequirementModal}
 						class="rounded-md border border-ctp-surface1 px-3 py-1.5 text-ctp-subtext1 hover:bg-ctp-surface0 cursor-pointer"
 					>
 						Cancel

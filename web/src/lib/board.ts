@@ -97,7 +97,7 @@ export function fallbackColumnForStageId(stageId: string): SemanticBoardColumn {
 }
 
 export function resolveRunColumn(run: Run, latestAttempt?: StageAttempt): SemanticBoardColumn {
-	if (run.status === 'completed') {
+	if (run.status === 'completed' || run.status === 'failed' || run.status === 'cancelled') {
 		return 'done';
 	}
 	if (latestAttempt) {

@@ -1988,14 +1988,20 @@ async fn post_start_requirement(
         ));
     }
 
-    let req_parent_run_id = req
-        .parent_run_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
+    let req_parent_run_id = match req.parent_run_id {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(ApiError::BadRequest(
+                    "parent_run_id must not be empty".into(),
+                ));
+            }
+            validate_safe_id(trimmed, "parent_run_id")?;
+            Some(trimmed.to_owned())
+        }
+    };
     if let Some(ref pid) = req_parent_run_id {
-        validate_safe_id(pid, "parent_run_id")?;
         let store = state
             .store
             .lock()
@@ -3439,7 +3445,8 @@ async fn post_archive_run(
         }
         factory_store::RunArchiveOutcome::NotTerminal { status } => {
             return Err(ApiError::Conflict(format!(
-                "run `{run_id}` cannot be archived while active (status={status:?}); complete or abort it first"
+                "run `{run_id}` cannot be {} while active (status={status:?}); complete or abort it first",
+                if unarchive { "restored" } else { "archived" }
             )));
         }
     };

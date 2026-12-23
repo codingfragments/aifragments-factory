@@ -2667,7 +2667,25 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                     let resolved_cfg_dir =
                         lifecycle::resolve_data_root(global_config_dir.as_deref());
                     let (workflow_id, workflow_yaml) = match workflow.as_deref() {
-                        None => (Some(parent_run.workflow_id.clone()), None),
+                        None => {
+                            if parent_run.workflow_id == "default-sdlc-v1" {
+                                (Some("default-sdlc-v1".to_string()), None)
+                            } else {
+                                let catalog = client.workflows().await?;
+                                if catalog
+                                    .workflows
+                                    .iter()
+                                    .any(|w| w.id == parent_run.workflow_id)
+                                {
+                                    (Some(parent_run.workflow_id.clone()), None)
+                                } else {
+                                    return Err(Box::new(CliError::Message(format!(
+                                        "predecessor workflow `{}` is not in the daemon's active workflow catalog (e.g. it was started from a custom YAML file); pass `--workflow <id|path>` to explicitly select a workflow for resubmission",
+                                        parent_run.workflow_id
+                                    ))));
+                                }
+                            }
+                        }
                         Some(raw) if raw.trim() == "default-sdlc-v1" => {
                             (Some("default-sdlc-v1".to_string()), None)
                         }
