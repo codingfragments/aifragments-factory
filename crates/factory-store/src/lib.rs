@@ -1855,8 +1855,9 @@ impl FactoryStore {
 
             if matches!(
                 run_status.as_deref(),
-                None | Some("completed" | "failed" | "cancelled" | "needs_intervention")
-            ) {
+                None | Some("completed" | "failed" | "cancelled")
+            ) || (run_status.as_deref() == Some("needs_intervention") && change_id.is_none())
+            {
                 // P1 #1: Release demonstrably pre-spawn reservation so ineligible Runs never leak capacity!
                 tx.execute(
                     "UPDATE stage_attempts
@@ -2158,7 +2159,10 @@ impl FactoryStore {
                        AND a.admitted_at_ms IS NULL
                        AND a.mux_handle_json IS NULL
                        AND COALESCE(a.transition_reason, '') != 'manual_m0_launch'
-                       AND r.status IN ('queued', 'running', 'waiting_for_external', 'waiting_for_human')
+                       AND (
+                         r.status IN ('queued', 'running', 'waiting_for_external', 'waiting_for_human')
+                         OR (r.status = 'needs_intervention' AND a.change_id IS NOT NULL)
+                       )
                        AND (
                          a.change_id IS NULL
                          OR (
@@ -4679,11 +4683,16 @@ impl FactoryStore {
             "SELECT a.run_id, a.id
              FROM stage_attempts a
              JOIN runs r ON r.id = a.run_id
+             LEFT JOIN changes c ON c.id = a.change_id
              WHERE a.verdict IS NOT NULL
                AND a.consumed_at_ms IS NULL
                AND COALESCE(a.transition_reason, '') != 'manual_m0_launch'
                AND a.status NOT IN ('paused_for_takeover', 'needs_intervention')
-               AND r.status NOT IN ('paused_for_takeover', 'needs_intervention', 'cancelled')
+               AND r.status NOT IN ('paused_for_takeover', 'cancelled')
+               AND (
+                 (a.change_id IS NULL AND r.status != 'needs_intervention')
+                 OR (a.change_id IS NOT NULL AND c.status NOT IN ('paused_for_takeover', 'needs_intervention', 'merged', 'superseded', 'cancelled'))
+               )
                AND a.id = (
                    SELECT a2.id FROM stage_attempts a2
                    WHERE a2.run_id = a.run_id

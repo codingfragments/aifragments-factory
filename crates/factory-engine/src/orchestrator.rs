@@ -8341,7 +8341,11 @@ impl FactoryEngine {
                 Some(serde_json::Value::Object(p)) => {
                     let transition_ok = match p.get("transition") {
                         None => true,
-                        Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+                        // Mirror ECMAScript `String.prototype.trim()` (which strips U+FEFF BOM in
+                        // addition to Unicode whitespace, matching `factory-bridge.ts:288`!).
+                        Some(serde_json::Value::String(s)) => !s
+                            .trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}')
+                            .is_empty(),
                         _ => false,
                     };
                     p.get("verdict").and_then(|v| v.as_str()).is_some()
@@ -9583,16 +9587,14 @@ impl FactoryEngine {
                 std::collections::BTreeMap::new();
             for a in &attempts {
                 if a.stage_id == CONTROLLER_RECOVER_STAGE_ID {
-                    let is_active_or_unconfirmed = matches!(
-                        a.status,
-                        StageAttemptStatus::Queued
-                            | StageAttemptStatus::Running
-                            | StageAttemptStatus::WaitingForHuman
-                            | StageAttemptStatus::PausedForTakeover
-                    ) || (a.status
-                        == StageAttemptStatus::NeedsIntervention
-                        && !s.is_attempt_process_exited(&a.id)?);
-                    if is_active_or_unconfirmed {
+                    // Block ANY scope whose controller attempt is STILL unconsumed and NOT
+                    // retirable by `retire_dead_controller_if_blocking_tx` (which includes
+                    // Queued/Running/WaitingForHuman/PausedForTakeover, non-exited NeedsIntervention,
+                    // AND unconsumed Succeeded/Failed controllers!).
+                    let is_unconsumed = s.is_attempt_current_and_unconsumed(run_id, &a.id)?;
+                    let is_retirable_dead = a.status == StageAttemptStatus::NeedsIntervention
+                        && s.is_attempt_process_exited(&a.id)?;
+                    if is_unconsumed && !is_retirable_dead {
                         blocked_scopes.insert(a.change_id.clone());
                     }
                     continue;

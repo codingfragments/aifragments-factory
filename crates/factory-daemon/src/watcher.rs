@@ -727,11 +727,29 @@ async fn advance_dag_attempt_serialized(
         match (att, run) {
             (Some(a), Some(r)) => {
                 let is_manual_m0 = a.transition_reason.as_deref() == Some("manual_m0_launch");
+                let change_blocked = match a.change_id.as_deref() {
+                    Some(cid) => store
+                        .list_changes(Some(run_id), None)
+                        .map_err(|e| e.to_string())?
+                        .into_iter()
+                        .find(|c| c.id == cid)
+                        .is_some_and(|c| {
+                            matches!(
+                                c.status,
+                                ChangeStatus::PausedForTakeover
+                                    | ChangeStatus::NeedsIntervention
+                                    | ChangeStatus::Merged
+                                    | ChangeStatus::Superseded
+                                    | ChangeStatus::Cancelled
+                            )
+                        }),
+                    None => r.status == RunStatus::NeedsIntervention,
+                };
                 let is_blocked = has_invalid_artifact_event
+                    || change_blocked
                     || a.status == StageAttemptStatus::PausedForTakeover
                     || a.status == StageAttemptStatus::NeedsIntervention
                     || r.status == RunStatus::PausedForTakeover
-                    || r.status == RunStatus::NeedsIntervention
                     || r.status == RunStatus::Cancelled;
                 let is_ctrl = a.stage_id == CONTROLLER_RECOVER_STAGE_ID;
                 let verify_id = if is_ctrl {

@@ -1054,5 +1054,197 @@ async fn pr0_regression_bounds_abort_parity_schema_roundtrip_and_guards() {
         "malformed pendingCompletion: {{}} in bridge-cursor.json MUST fail closed and veto teardown"
     );
 
+    // 8b. P0 #1 (r4): U+FEFF BOM-only `pendingCompletion.transition` matches JS String.trim() and vetoes teardown!
+    std::fs::write(
+        tk_stage_dir.join("bridge-cursor.json"),
+        serde_json::json!({
+            "inboxOffset": 0,
+            "lastProcessedSeq": 0,
+            "initialPromptSent": true,
+            "takeoverActive": false,
+            "stageCompleted": false,
+            "completedVerdict": null,
+            "pendingCompletion": {
+                "verdict": "pass",
+                "transition": "\u{FEFF}",
+                "summary": "bom transition",
+                "ts_ms": 1000
+            },
+            "cumulativeCostUsd": 0.0,
+            "budgetExhausted": false,
+            "aborted": false,
+            "modelIndex": 0,
+            "failoverExhausted": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let r_bom_cursor = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/runs/{}/intervene", tk_started.run_id))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"action":"retry_stage"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        r_bom_cursor.status().is_client_error(),
+        "U+FEFF BOM-only pendingCompletion.transition MUST fail closed to match JS String.trim()"
+    );
+
+    // 9. P1 #4 (r4): Two-Change concurrent intervention — recovering Change B spawns a real mux
+    //    handle while sibling Change A & aggregate Run remain in NeedsIntervention, and a second
+    //    operator intervention cleanly selects and recovers sibling Change A!
+    {
+        let store = state.store.lock().unwrap();
+        let mut r_mc = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == run_id)
+            .unwrap();
+        r_mc.id = "run-two-change".into();
+        r_mc.status = RunStatus::NeedsIntervention;
+        r_mc.intervention_reason = Some("Change B stuck".into());
+        store.upsert_run(&r_mc).unwrap();
+
+        let plan_mc = Plan {
+            id: "plan-two-change".into(),
+            run_id: r_mc.id.clone(),
+            version: 1,
+            implicit: false,
+            status: PlanStatus::Active,
+            summary: "Two-change plan".into(),
+            plan_yaml: sample_plan.clone(),
+            delivery_override_json: None,
+            created_at_ms: now_ms + 500,
+            approved_at_ms: Some(now_ms + 500),
+        };
+        store.upsert_plan(&plan_mc).unwrap();
+
+        for (idx, (cid, slug, started)) in [
+            ("ch-a", "change-a", now_ms + 510),
+            ("ch-b", "change-b", now_ms + 520),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            store
+                .upsert_change(&Change {
+                    id: cid.into(),
+                    run_id: r_mc.id.clone(),
+                    plan_id: plan_mc.id.clone(),
+                    slug: slug.into(),
+                    title: format!("Change {}", idx + 1),
+                    target_repos: vec![repo_id.clone()],
+                    depends_on: vec![],
+                    acceptance_criteria: vec![],
+                    status: ChangeStatus::NeedsIntervention,
+                    workspace: r_mc.workspace.clone(),
+                    branch_strategy: BranchStrategy::RebaseOnMain,
+                    current_stage: Some("plan".into()),
+                    review_cycle_count: 0,
+                    created_at_ms: started,
+                    updated_at_ms: started,
+                    merged_at_ms: None,
+                })
+                .unwrap();
+            store
+                .upsert_stage_attempt(&StageAttempt {
+                    id: format!("att-mc-{cid}"),
+                    run_id: r_mc.id.clone(),
+                    change_id: Some(cid.into()),
+                    stage_id: "plan".into(),
+                    stage_kind: StageKind::Harness,
+                    board_column: SemanticBoardColumn::Plan,
+                    stage_label: Some("Plan".into()),
+                    attempt_no: 1,
+                    parent_attempt_id: None,
+                    transition_reason: Some("initial".into()),
+                    node_id: Some(NodeId::local()),
+                    harness_id: Some("pi-plain".into()),
+                    persona_id: Some("staff-architect".into()),
+                    mux_handle: None,
+                    last_event_offset: 0,
+                    status: StageAttemptStatus::NeedsIntervention,
+                    verdict: None,
+                    outcome_transition: None,
+                    intervention_reason: Some(format!("Stuck on {cid}")),
+                    started_at_ms: started,
+                    ended_at_ms: Some(started + 5),
+                })
+                .unwrap();
+            store
+                .mark_attempt_process_exited_only(&format!("att-mc-{cid}"), started + 5)
+                .unwrap();
+        }
+    }
+    // First intervention spawns controller for newer Change B -> MUST receive real mux_handle
+    // while sibling Change A & aggregate Run STAY NeedsIntervention!
+    let r_mc_1 = app
+        .clone()
+        .oneshot(
+            Request::post("/api/runs/run-two-change/intervene")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"action":"spawn_controller"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_mc_1.status(), StatusCode::OK);
+    let mc1_resp: InterveneRunResponse = json_body(r_mc_1).await;
+    let ctrl_b_id = mc1_resp
+        .attempt_id
+        .expect("Change B controller must launch");
+    {
+        let store = state.store.lock().unwrap();
+        let ctrl_b = store
+            .list_stage_attempts(Some("run-two-change"))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == ctrl_b_id)
+            .unwrap();
+        assert_eq!(ctrl_b.change_id.as_deref(), Some("ch-b"));
+        assert!(
+            ctrl_b.mux_handle.is_some(),
+            "Change B controller MUST actually spawn with a mux handle while sibling Change A keeps Run in NeedsIntervention"
+        );
+        let run_mc = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == "run-two-change")
+            .unwrap();
+        assert_eq!(run_mc.status, RunStatus::NeedsIntervention);
+        assert_eq!(run_mc.intervention_reason.as_deref(), Some("Stuck on ch-a"));
+    }
+    // Second intervention MUST skip Change B (active controller) and cleanly launch recovery for sibling Change A!
+    let r_mc_2 = app
+        .clone()
+        .oneshot(
+            Request::post("/api/runs/run-two-change/intervene")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"action":"retry_stage"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_mc_2.status(), StatusCode::OK);
+    let mc2_resp: InterveneRunResponse = json_body(r_mc_2).await;
+    let retry_a_id = mc2_resp.attempt_id.expect("Change A retry must launch");
+    {
+        let store = state.store.lock().unwrap();
+        let retry_a = store
+            .list_stage_attempts(Some("run-two-change"))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == retry_a_id)
+            .unwrap();
+        assert_eq!(retry_a.change_id.as_deref(), Some("ch-a"));
+        assert!(retry_a.mux_handle.is_some());
+    }
+
     let _ = std::fs::remove_dir_all(&tmp);
 }
