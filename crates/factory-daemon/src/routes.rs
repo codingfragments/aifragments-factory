@@ -67,6 +67,22 @@ pub fn api_router(state: Arc<AppState>) -> Router {
             post(post_copy_host_catalog),
         )
         .route("/api/nodes/{id}/harnesses", put(put_node_harnesses))
+        .route(
+            "/api/node-groups",
+            get(get_node_groups).post(post_create_node_group),
+        )
+        .route(
+            "/api/node-groups/{id}",
+            put(put_update_node_group).delete(delete_node_group),
+        )
+        .route(
+            "/api/harness-rules",
+            get(get_harness_rules).post(post_create_harness_rule),
+        )
+        .route(
+            "/api/harness-rules/{id}",
+            put(put_update_harness_rule).delete(delete_harness_rule),
+        )
         .route("/api/projects/{id}/harness", put(put_project_harness))
         .route(
             "/api/harness-tests",
@@ -567,6 +583,7 @@ async fn post_launch_stage(
         workflow_yaml: DEFAULT_WORKFLOW_YAML.into(),
         harness_id: resolved_harness_profile.id.clone(),
         node_id: NodeId::local(),
+        node_group_id: None,
         status: RunStatus::Queued,
         current_stage: stage_id.clone(),
         workspace: workspace.clone(),
@@ -669,6 +686,7 @@ async fn post_launch_stage(
         trust_project_pi: effective_trust,
         harness_profile: Some(resolved_harness_profile),
         harness_type_config: Some(resolved_harness_type_cfg),
+        memory_skills: vec![],
     };
 
     let prep_result: ApiResult<(String, SpawnSpec)> = async {
@@ -1578,6 +1596,29 @@ async fn post_start_requirement(
     if let Some(ref hid) = req_harness_id {
         validate_safe_id(hid, "harness_id")?;
     }
+    let req_node_id = req
+        .node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(ref nid) = req_node_id {
+        validate_safe_id(nid, "node_id")?;
+    }
+    let req_node_group_id = req
+        .node_group_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(ref gid) = req_node_group_id {
+        validate_safe_id(gid, "node_group_id")?;
+    }
+    if req_node_id.is_some() && req_node_group_id.is_some() {
+        return Err(ApiError::BadRequest(
+            "specify at most one of `node_id` or `node_group_id`".into(),
+        ));
+    }
 
     let started = state
         .engine
@@ -1591,6 +1632,8 @@ async fn post_start_requirement(
                 work_kind: req.work_kind,
                 workflow_yaml: req.workflow_yaml,
                 harness_id: req_harness_id,
+                node_id: req_node_id,
+                node_group_id: req_node_group_id,
             },
         )
         .await?;
@@ -4550,6 +4593,12 @@ async fn delete_harness(
                     node_ids.join(", ")
                 )));
             }
+            HarnessProfileDeleteOutcome::SoleHarnessOnNodeGroups { group_ids } => {
+                return Err(ApiError::Conflict(format!(
+                    "cannot delete harness profile `{harness_id}`: it is the sole advertised harness on node group(s): {} (reconfigure those groups first)",
+                    group_ids.join(", ")
+                )));
+            }
         }
         if let Some(dir) = cfg_dir
             && let Err(err) = crate::config_dir::remove_harness_profile_yaml(&dir, &harness_id)
@@ -4958,6 +5007,268 @@ async fn put_node_harnesses(
     }))
 }
 
+async fn get_node_groups(State(state): State<Arc<AppState>>) -> ApiResult<Json<Vec<NodeGroup>>> {
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+    Ok(Json(store.list_node_groups()?))
+}
+
+fn validate_node_group_refs(store: &FactoryStore, group: &NodeGroup) -> ApiResult<()> {
+    let nodes = store.list_nodes()?;
+    for nid in &group.node_ids {
+        if !nodes.iter().any(|n| &n.id == nid) {
+            return Err(ApiError::BadRequest(format!(
+                "unknown node `{}` in node_group.node_ids",
+                nid.as_str()
+            )));
+        }
+    }
+    let profiles = store.list_harness_profiles()?;
+    for hid in &group.provided_harnesses {
+        if hid != DEFAULT_HARNESS_ID && !profiles.iter().any(|p| &p.id == hid) {
+            return Err(ApiError::BadRequest(format!(
+                "unknown harness profile `{hid}` in node_group.provided_harnesses"
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn post_create_node_group(
+    State(state): State<Arc<AppState>>,
+    payload: Result<Json<NodeGroup>, JsonRejection>,
+) -> ApiResult<Json<NodeGroupActionResponse>> {
+    let Json(raw) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+    let group = validate_and_normalize_node_group(raw).map_err(ApiError::BadRequest)?;
+    {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        if store.get_node_group(&group.id)?.is_some() {
+            return Err(ApiError::Conflict(format!(
+                "node group `{}` already exists",
+                group.id
+            )));
+        }
+        validate_node_group_refs(&store, &group)?;
+        store.upsert_node_group(&group)?;
+    }
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "node_group_created".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    Ok(Json(NodeGroupActionResponse {
+        ok: true,
+        node_group: group,
+    }))
+}
+
+async fn put_update_node_group(
+    State(state): State<Arc<AppState>>,
+    Path(group_id): Path<String>,
+    payload: Result<Json<NodeGroup>, JsonRejection>,
+) -> ApiResult<Json<NodeGroupActionResponse>> {
+    validate_safe_id(&group_id, "group_id")?;
+    let Json(raw) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+    let group = validate_and_normalize_node_group(raw).map_err(ApiError::BadRequest)?;
+    if group.id != group_id {
+        return Err(ApiError::BadRequest(format!(
+            "node_group id in path (`{group_id}`) must match body (`{}`)",
+            group.id
+        )));
+    }
+    {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        if store.get_node_group(&group_id)?.is_none() {
+            return Err(ApiError::NotFound(format!("node group `{group_id}`")));
+        }
+        validate_node_group_refs(&store, &group)?;
+        store.upsert_node_group(&group)?;
+    }
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "node_group_updated".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    Ok(Json(NodeGroupActionResponse {
+        ok: true,
+        node_group: group,
+    }))
+}
+
+async fn delete_node_group(
+    State(state): State<Arc<AppState>>,
+    Path(group_id): Path<String>,
+) -> ApiResult<Json<DeleteNodeGroupResponse>> {
+    validate_safe_id(&group_id, "group_id")?;
+    let deleted = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store
+            .delete_node_group(&group_id)
+            .map_err(|err| match err {
+                factory_store::StoreError::TransitionConflict(msg) => ApiError::Conflict(msg),
+                other => other.into(),
+            })?
+    };
+    if !deleted {
+        return Err(ApiError::NotFound(format!("node group `{group_id}`")));
+    }
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "node_group_deleted".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    Ok(Json(DeleteNodeGroupResponse {
+        ok: true,
+        id: group_id,
+    }))
+}
+
+async fn get_harness_rules(
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<Json<Vec<HarnessFallbackRule>>> {
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+    Ok(Json(store.list_harness_fallback_rules()?))
+}
+
+fn validate_harness_rule_refs(store: &FactoryStore, rule: &HarnessFallbackRule) -> ApiResult<()> {
+    if rule.persona_id != "*" && store.get_persona(&rule.persona_id)?.is_none() {
+        return Err(ApiError::BadRequest(format!(
+            "unknown persona `{}` in harness_fallback_rule",
+            rule.persona_id
+        )));
+    }
+    let profiles = store.list_harness_profiles()?;
+    let find_prof = |hid: &str| {
+        profiles.iter().find(|p| p.id == hid).cloned().or_else(|| {
+            if hid == DEFAULT_HARNESS_ID {
+                Some(builtin_pi_plain_profile())
+            } else {
+                None
+            }
+        })
+    };
+    if let Some(ref from_h) = rule.from_harness_id
+        && find_prof(from_h).is_none()
+    {
+        return Err(ApiError::BadRequest(format!(
+            "unknown from_harness_id `{from_h}` in harness_fallback_rule"
+        )));
+    }
+    for target in &rule.target_harness_ids {
+        let Some(prof) = find_prof(target) else {
+            return Err(ApiError::BadRequest(format!(
+                "unknown target harness `{target}` in harness_fallback_rule"
+            )));
+        };
+        if prof.kind != HarnessKind::Pi {
+            return Err(ApiError::BadRequest(format!(
+                "target harness `{target}` uses non-Pi kind `{:?}` which cannot execute workflow stages",
+                prof.kind
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn post_create_harness_rule(
+    State(state): State<Arc<AppState>>,
+    payload: Result<Json<HarnessFallbackRule>, JsonRejection>,
+) -> ApiResult<Json<HarnessFallbackRuleActionResponse>> {
+    let Json(raw) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+    let rule = validate_and_normalize_harness_fallback_rule(raw).map_err(ApiError::BadRequest)?;
+    {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        if store.get_harness_fallback_rule(&rule.id)?.is_some() {
+            return Err(ApiError::Conflict(format!(
+                "harness fallback rule `{}` already exists",
+                rule.id
+            )));
+        }
+        validate_harness_rule_refs(&store, &rule)?;
+        store.upsert_harness_fallback_rule(&rule)?;
+    }
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "harness_rule_created".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    Ok(Json(HarnessFallbackRuleActionResponse { ok: true, rule }))
+}
+
+async fn put_update_harness_rule(
+    State(state): State<Arc<AppState>>,
+    Path(rule_id): Path<String>,
+    payload: Result<Json<HarnessFallbackRule>, JsonRejection>,
+) -> ApiResult<Json<HarnessFallbackRuleActionResponse>> {
+    validate_safe_id(&rule_id, "rule_id")?;
+    let Json(raw) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+    let rule = validate_and_normalize_harness_fallback_rule(raw).map_err(ApiError::BadRequest)?;
+    if rule.id != rule_id {
+        return Err(ApiError::BadRequest(format!(
+            "rule id in path (`{rule_id}`) must match body (`{}`)",
+            rule.id
+        )));
+    }
+    {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        if store.get_harness_fallback_rule(&rule_id)?.is_none() {
+            return Err(ApiError::NotFound(format!(
+                "harness fallback rule `{rule_id}`"
+            )));
+        }
+        validate_harness_rule_refs(&store, &rule)?;
+        store.upsert_harness_fallback_rule(&rule)?;
+    }
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "harness_rule_updated".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    Ok(Json(HarnessFallbackRuleActionResponse { ok: true, rule }))
+}
+
+async fn delete_harness_rule(
+    State(state): State<Arc<AppState>>,
+    Path(rule_id): Path<String>,
+) -> ApiResult<Json<DeleteHarnessFallbackRuleResponse>> {
+    validate_safe_id(&rule_id, "rule_id")?;
+    let deleted = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store.delete_harness_fallback_rule(&rule_id)?
+    };
+    if !deleted {
+        return Err(ApiError::NotFound(format!(
+            "harness fallback rule `{rule_id}`"
+        )));
+    }
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "harness_rule_deleted".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    Ok(Json(DeleteHarnessFallbackRuleResponse {
+        ok: true,
+        id: rule_id,
+    }))
+}
+
 async fn get_harness_types(
     State(state): State<Arc<AppState>>,
 ) -> ApiResult<Json<Vec<HarnessTypeConfig>>> {
@@ -5305,6 +5616,7 @@ async fn post_start_harness_test(
         trust_project_pi,
         harness_profile: Some(profile.clone()),
         harness_type_config: Some(type_cfg.clone()),
+        memory_skills: vec![],
     };
 
     let effective_caps =

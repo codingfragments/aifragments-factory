@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
 use factory_domain::{
-    MemoryDoc, MemoryLayer, MemorySourceKind, StageMemoryReadRule, TaskMemoryEntry,
-    TaskMemoryScopeKind,
+    MemoryDoc, MemoryInjectedSkill, MemoryLayer, MemorySourceKind, StageMemoryReadRule,
+    TaskMemoryEntry, TaskMemoryScopeKind,
 };
 use serde::{Deserialize, Serialize};
 
@@ -489,9 +489,372 @@ fn append_bounded_section(
     }
 }
 
+/// Maximum number of Memory-Injected Skills materialized per stage launch.
+pub const DEFAULT_MAX_MEMORY_SKILLS: usize = 8;
+/// Maximum byte length per Memory-Injected Skill file.
+pub const DEFAULT_MAX_MEMORY_SKILL_BYTES: usize = 16 * 1024;
+
+fn memory_skill_layer_priority(layer: MemoryLayer) -> u8 {
+    match layer {
+        MemoryLayer::Persona => 5,
+        MemoryLayer::WorkflowType => 4,
+        MemoryLayer::Repository => 3,
+        MemoryLayer::Project => 2,
+        MemoryLayer::Global => 1,
+        MemoryLayer::Task => 0,
+    }
+}
+
+fn skill_path_tail_with_project<'a>(
+    segments: &'a [&'a str],
+    project_slug: Option<&str>,
+) -> Option<&'a [&'a str]> {
+    if segments.is_empty()
+        || segments
+            .iter()
+            .any(|seg| seg.is_empty() || *seg == "." || *seg == "..")
+    {
+        return None;
+    }
+    match segments {
+        ["skills", rest @ ..] if !rest.is_empty() => Some(rest),
+        ["global", "skills", rest @ ..] if !rest.is_empty() => Some(rest),
+        ["projects", _, "skills", rest @ ..] if !rest.is_empty() => Some(rest),
+        // Qualified `repos/<project_slug>/<repo_slug>/skills/...` (when project_slug is known,
+        // `first` MUST equal `project_slug` so nested legacy docs like `repos/api/docs/skills/review.md`
+        // are NEVER misclassified as qualified skills!):
+        ["repos", first, _, "skills", rest @ ..]
+            if !rest.is_empty() && project_slug.is_none_or(|ps| ps == *first) =>
+        {
+            Some(rest)
+        }
+        // Legacy `repos/<repo_slug>/skills/...` ONLY when `segments[1]` is NOT the known qualified
+        // `project_slug` (otherwise `repos/<project>/skills/README.md` is ordinary memory inside a
+        // repository legitimately named `skills`!).
+        ["repos", first, "skills", rest @ ..]
+            if !rest.is_empty() && project_slug.is_none_or(|ps| ps != *first) =>
+        {
+            Some(rest)
+        }
+        ["workflows", _, "skills", rest @ ..] if !rest.is_empty() => Some(rest),
+        ["personas", _, "skills", rest @ ..] if !rest.is_empty() => Some(rest),
+        _ => None,
+    }
+}
+
+/// Resolve a portable Memory-Injected Skill slug from a `MemoryDoc`'s `rel_path`, supporting BOTH
+/// production `MemoryRepository::scan_all` paths (rooted at the memory repository root):
+/// - `global/skills/<slug>.md` or `global/skills/<slug>/SKILL.md`
+/// - `projects/<proj>/skills/<slug>.md` or `projects/<proj>/skills/<slug>/SKILL.md`
+/// - `repos/<proj>/<repo>/skills/<slug>.md` or `repos/<repo>/skills/<slug>.md` (and `.../SKILL.md`)
+/// - `workflows/<wf>/skills/<slug>.md` (and `.../SKILL.md`)
+/// - `personas/<persona>/skills/<slug>.md` (and `.../SKILL.md`)
+/// - bare/in-repo `skills/<slug>.md` or `skills/<slug>/SKILL.md`
+pub fn extract_skill_slug_from_rel_path(rel_path: &str) -> Option<String> {
+    extract_skill_slug_for_project(rel_path, None)
+}
+
+pub fn extract_skill_slug_for_project(
+    rel_path: &str,
+    project_slug: Option<&str>,
+) -> Option<String> {
+    let norm = rel_path.replace('\\', "/");
+    let trimmed = norm.trim_start_matches("./").trim_start_matches('/');
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    let tail = skill_path_tail_with_project(&segments, project_slug)?;
+
+    let raw_slug = match tail {
+        [file] => file.strip_suffix(".md")?,
+        [dir, file] if file.eq_ignore_ascii_case("SKILL.md") => dir,
+        _ => return None,
+    };
+    let clean: String = raw_slug
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let clean = clean.trim_matches('-').to_string();
+    if clean.is_empty() || clean.len() > 64 {
+        return None;
+    }
+    Some(clean)
+}
+
+/// Returns `true` for ANY document residing under a recognized Factory Memory `skills/` location,
+/// independent of slug validity or secret checks — guaranteeing rejected/overlong/malformed skill
+/// files NEVER fall back into ordinary `memory-slice.md` or `persona-memory.md`!
+pub fn is_memory_skill_doc(doc: &MemoryDoc) -> bool {
+    is_memory_skill_doc_for_project(doc, None)
+}
+
+/// Project-aware variant of `is_memory_skill_doc` that accurately distinguishes ordinary memory
+/// inside a qualified repository named `skills` (`repos/<project_slug>/skills/README.md`) from a
+/// genuine skill (`repos/<project_slug>/skills/skills/review.md`).
+pub fn is_memory_skill_doc_for_project(doc: &MemoryDoc, project_slug: Option<&str>) -> bool {
+    let norm = doc.rel_path.replace('\\', "/");
+    let trimmed = norm.trim_start_matches("./").trim_start_matches('/');
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    skill_path_tail_with_project(&segments, project_slug).is_some()
+}
+
+fn content_contains_secret_literal(content: &str) -> bool {
+    content.lines().any(factory_domain::looks_like_secret_value)
+}
+
+/// Extract portable Memory-Injected Skills matching the stage's canonical v2 ownership context
+/// (`MemorySliceContextV2` via `doc_matches_v2_rule`) and optional `allowed_layers` from
+/// `stage.memory.read` (Phase C).
+///
+/// - Higher-specificity layers override lower-specificity layers with the same slug
+///   (`Persona > WorkflowType > Repository > Project > Global`).
+/// - Rejects any doc whose content contains obvious secret literals so credentials never leak
+///   out of Git-backed Memory.
+pub fn extract_memory_injected_skills(
+    all_docs: &[MemoryDoc],
+    ctx: &MemorySliceContextV2,
+    allowed_layers: Option<&[MemoryLayer]>,
+    max_skills: usize,
+    max_bytes_per_skill: usize,
+) -> Vec<MemoryInjectedSkill> {
+    let mut best_by_slug: std::collections::BTreeMap<String, (u8, MemoryInjectedSkill)> =
+        std::collections::BTreeMap::new();
+
+    for doc in all_docs {
+        if let Some(allowed) = allowed_layers
+            && !allowed.contains(&doc.layer)
+        {
+            continue;
+        }
+        if !doc_matches_v2_rule(doc, doc.layer, ctx) {
+            continue;
+        }
+        let Some(slug) = extract_skill_slug_for_project(&doc.rel_path, Some(&ctx.project.slug))
+        else {
+            continue;
+        };
+        let trimmed = doc.body.trim();
+        if trimmed.is_empty() || content_contains_secret_literal(trimmed) {
+            continue;
+        }
+        let prio = memory_skill_layer_priority(doc.layer);
+        let replace = best_by_slug
+            .get(&slug)
+            .is_none_or(|(prev_prio, prev_skill)| {
+                prio > *prev_prio || (prio == *prev_prio && doc.id < prev_skill.doc_id)
+            });
+        if replace {
+            let mut body = trimmed.to_string();
+            if body.len() > max_bytes_per_skill {
+                let mut end = max_bytes_per_skill;
+                while end > 0 && !body.is_char_boundary(end) {
+                    end -= 1;
+                }
+                body.truncate(end);
+            }
+            best_by_slug.insert(
+                slug.clone(),
+                (
+                    prio,
+                    MemoryInjectedSkill {
+                        slug,
+                        doc_id: doc.id.clone(),
+                        layer: doc.layer,
+                        content: body,
+                    },
+                ),
+            );
+        }
+    }
+
+    let mut ranked: Vec<(u8, MemoryInjectedSkill)> = best_by_slug.into_values().collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.slug.cmp(&b.1.slug)));
+    ranked
+        .into_iter()
+        .take(max_skills)
+        .map(|(_, s)| s)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extract_memory_injected_skills_supports_scanner_layouts_ownership_stage_scopes_and_secret_filter()
+     {
+        let mk = |id: &str, layer: MemoryLayer, scope: &str, rel: &str, body: &str| MemoryDoc {
+            id: id.into(),
+            layer,
+            source_kind: MemorySourceKind::FactoryRepo,
+            scope_id: scope.into(),
+            rel_path: rel.into(),
+            title: id.into(),
+            body: body.into(),
+            content_sha256: "0".repeat(64),
+            updated_at_ms: 1,
+        };
+        let docs = vec![
+            mk(
+                "d1",
+                MemoryLayer::Global,
+                "global",
+                "global/skills/tdd/SKILL.md",
+                "# Global TDD",
+            ),
+            mk(
+                "d2",
+                MemoryLayer::Persona,
+                "careful-implementer",
+                "personas/careful-implementer/skills/tdd.md",
+                "# Persona TDD",
+            ),
+            mk(
+                "d3",
+                MemoryLayer::Project,
+                "proj-alpha",
+                "projects/alpha/skills/review.md",
+                "# Project Review",
+            ),
+            // Ownership collision check: another repo whose stable ID happens to equal our repo's slug!
+            mk(
+                "d4-foreign",
+                MemoryLayer::Repository,
+                "repo-a",
+                "repos/other/repo-a/skills/foreign.md",
+                "# Foreign repo skill",
+            ),
+            mk(
+                "d4-owned",
+                MemoryLayer::Repository,
+                "repo-id-owned",
+                "repos/alpha/repo-a/skills/owned-skill/SKILL.md",
+                "# Owned repo skill",
+            ),
+            mk(
+                "d5",
+                MemoryLayer::Global,
+                "global",
+                "global/skills/leaked.md",
+                "api_key=sk-live-secret12345",
+            ),
+            mk(
+                "d6",
+                MemoryLayer::Global,
+                "global",
+                "global/notes/not-a-skill.md",
+                "# Ignore",
+            ),
+        ];
+        let ctx = MemorySliceContextV2 {
+            run_id: "run-test".into(),
+            project: ScopeRef::new("proj-alpha", "alpha"),
+            repos: vec![ScopeRef::new("repo-id-owned", "repo-a")],
+            workflow_family: "feature-sdlc".into(),
+            persona_id: Some("careful-implementer".into()),
+            change_id: None,
+        };
+        // Full scope (no stage.memory.read restriction)
+        let skills = extract_memory_injected_skills(
+            &docs,
+            &ctx,
+            None,
+            DEFAULT_MAX_MEMORY_SKILLS,
+            DEFAULT_MAX_MEMORY_SKILL_BYTES,
+        );
+        assert_eq!(skills.len(), 3);
+        assert_eq!(skills[0].slug, "tdd");
+        assert_eq!(skills[0].layer, MemoryLayer::Persona);
+        assert_eq!(skills[1].slug, "owned-skill");
+        assert_eq!(skills[1].layer, MemoryLayer::Repository);
+        assert_eq!(skills[2].slug, "review");
+        assert_eq!(skills[2].layer, MemoryLayer::Project);
+        assert!(!skills.iter().any(|s| s.slug == "foreign"));
+        assert!(!skills.iter().any(|s| s.slug == "leaked"));
+
+        // Restricted stage.memory.read (Repository only!) excludes Persona/Project/Global skills!
+        let repo_only = [MemoryLayer::Repository];
+        let scoped = extract_memory_injected_skills(
+            &docs,
+            &ctx,
+            Some(&repo_only),
+            DEFAULT_MAX_MEMORY_SKILLS,
+            DEFAULT_MAX_MEMORY_SKILL_BYTES,
+        );
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].slug, "owned-skill");
+
+        // Overlong (65-char) slug skill is STILL recognized by `is_memory_skill_doc` (excluded from
+        // ordinary memory slices!) while rejected from skill extraction!
+        let overlong = mk(
+            "d-overlong",
+            MemoryLayer::Global,
+            "global",
+            &format!("global/skills/{}.md", "a".repeat(65)),
+            "api_key=sk-live-overlong-secret",
+        );
+        assert!(is_memory_skill_doc(&overlong));
+        assert!(extract_skill_slug_from_rel_path(&overlong.rel_path).is_none());
+
+        // Qualified repository named `skills`: ordinary memory (`repos/alpha/skills/README.md`)
+        // MUST stay ordinary memory, while genuine skill (`repos/alpha/skills/skills/review.md`)
+        // MUST be recognized as a skill!
+        let ordinary_in_skills_repo = mk(
+            "d-ord-skills-repo",
+            MemoryLayer::Repository,
+            "repo-id-skills",
+            "repos/alpha/skills/README.md",
+            "# Ordinary repo README",
+        );
+        let genuine_in_skills_repo = mk(
+            "d-skill-in-skills-repo",
+            MemoryLayer::Repository,
+            "repo-id-skills",
+            "repos/alpha/skills/skills/review.md",
+            "# Genuine skill in skills repo",
+        );
+        assert!(!is_memory_skill_doc_for_project(
+            &ordinary_in_skills_repo,
+            Some("alpha")
+        ));
+        assert!(is_memory_skill_doc_for_project(
+            &genuine_in_skills_repo,
+            Some("alpha")
+        ));
+        assert_eq!(
+            extract_skill_slug_for_project(&ordinary_in_skills_repo.rel_path, Some("alpha")),
+            None
+        );
+        assert_eq!(
+            extract_skill_slug_for_project(&genuine_in_skills_repo.rel_path, Some("alpha"))
+                .as_deref(),
+            Some("review")
+        );
+
+        // Nested ordinary doc in a legacy repo (`repos/api/docs/skills/review.md` for project `alpha`)
+        // MUST NOT be misclassified as a qualified skill!
+        let nested_legacy_doc = mk(
+            "d-nested-legacy",
+            MemoryLayer::Repository,
+            "repo-id-api",
+            "repos/api/docs/skills/review.md",
+            "# Nested ordinary doc",
+        );
+        assert!(!is_memory_skill_doc_for_project(
+            &nested_legacy_doc,
+            Some("alpha")
+        ));
+        assert_eq!(
+            extract_skill_slug_for_project(&nested_legacy_doc.rel_path, Some("alpha")),
+            None
+        );
+    }
 
     #[test]
     fn parse_task_key_accepts_optional_task_prefix_for_initiative_and_change() {

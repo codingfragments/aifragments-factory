@@ -297,6 +297,105 @@ pub struct Node {
     pub health: NodeHealth,
 }
 
+/// Logical fleet grouping of worker `Node`s sharing a harness allowlist policy (Phase C).
+///
+/// Effective harnesses on a Node within a NodeGroup are the intersection of
+/// `NodeGroup.provided_harnesses` (empty = all) and `Node.provided_harnesses` (empty = all).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct NodeGroup {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub node_ids: Vec<NodeId>,
+    /// Allowlist of harness profile IDs permitted by this NodeGroup (empty = all profiles).
+    #[serde(default)]
+    pub provided_harnesses: Vec<String>,
+}
+
+pub fn validate_and_normalize_node_group(mut group: NodeGroup) -> Result<NodeGroup, String> {
+    group.id = group.id.trim().to_string();
+    crate::persona::validate_safe_domain_id(&group.id, "node_group.id")?;
+    group.name = group.name.trim().to_string();
+    if group.name.is_empty() || group.name.len() > 120 {
+        return Err("node_group.name must be 1..=120 non-empty characters".into());
+    }
+    group.description = group.description.trim().to_string();
+    if group.description.len() > 1_000 {
+        return Err("node_group.description exceeds 1000 characters".into());
+    }
+    let mut norm_nodes = Vec::with_capacity(group.node_ids.len());
+    for raw in group.node_ids {
+        let nid = raw.0.trim().to_string();
+        if nid.is_empty() {
+            continue;
+        }
+        crate::persona::validate_safe_domain_id(&nid, "node_group.node_ids[]")?;
+        if !norm_nodes.iter().any(|n: &NodeId| n.0 == nid) {
+            norm_nodes.push(NodeId(nid));
+        }
+    }
+    group.node_ids = norm_nodes;
+
+    let mut norm_harnesses = Vec::with_capacity(group.provided_harnesses.len());
+    for raw in group.provided_harnesses {
+        let hid = raw.trim().to_string();
+        if hid.is_empty() {
+            continue;
+        }
+        crate::persona::validate_safe_domain_id(&hid, "node_group.provided_harnesses[]")?;
+        if !norm_harnesses.iter().any(|h| h == &hid) {
+            norm_harnesses.push(hid);
+        }
+    }
+    group.provided_harnesses = norm_harnesses;
+    Ok(group)
+}
+
+/// Effective harness allowlist resulting from intersecting an optional `NodeGroup` allowlist
+/// with a concrete `Node` allowlist (`All` = unrestricted; `Only(vec)` = strict subset, where
+/// `Only([])` represents a disjoint empty intersection permitting ZERO harnesses!).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffectiveHarnessAllowlist {
+    All,
+    Only(Vec<String>),
+}
+
+impl EffectiveHarnessAllowlist {
+    pub fn compute(node: Option<&Node>, group: Option<&NodeGroup>) -> Self {
+        let node_list = node
+            .map(|n| n.provided_harnesses.as_slice())
+            .filter(|l| !l.is_empty());
+        let group_list = group
+            .map(|g| g.provided_harnesses.as_slice())
+            .filter(|l| !l.is_empty());
+        match (node_list, group_list) {
+            (None, None) => Self::All,
+            (Some(n), None) => Self::Only(n.to_vec()),
+            (None, Some(g)) => Self::Only(g.to_vec()),
+            (Some(n), Some(g)) => {
+                let mut inter: Vec<String> = n
+                    .iter()
+                    .filter(|h| g.iter().any(|gh| gh == *h))
+                    .cloned()
+                    .collect();
+                inter.sort();
+                inter.dedup();
+                Self::Only(inter)
+            }
+        }
+    }
+
+    pub fn allows(&self, harness_id: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(list) => list.iter().any(|h| h == harness_id),
+        }
+    }
+}
+
 /// Explicit per-(Node, Project) root directory mapping (RFC-006 §3.2, Tier 2 resolution).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]

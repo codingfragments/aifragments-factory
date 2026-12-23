@@ -5,4 +5,12 @@ export type StartRequirementRequest = { project_id: string, title: string, descr
 /**
  * Optional per-Run harness override (defaults to Project default -> Factory Global Default).
  */
-harness_id?: string, };
+harness_id?: string, 
+/**
+ * Optional explicit worker Node ID to pin this Run onto (mutually exclusive with `node_group_id`).
+ */
+node_id?: string, 
+/**
+ * Optional NodeGroup ID from which to select and pin one compatible concrete Node for this Run.
+ */
+node_group_id?: string, };

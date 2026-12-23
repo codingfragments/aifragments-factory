@@ -270,6 +270,8 @@ async fn phase_b_declined_persona_and_missing_models_inject_harness_selection_ga
                         work_kind: Some(RequirementWorkKind::Bug),
                         workflow_yaml: Some(factory_engine::BUGFIX_FAST_V2_YAML.into()),
                         harness_id: Some("pi-gw".into()),
+                        node_id: None,
+                        node_group_id: None,
                     })
                     .unwrap(),
                 ))
@@ -511,6 +513,8 @@ async fn phase_b_declined_persona_and_missing_models_inject_harness_selection_ga
                         work_kind: Some(RequirementWorkKind::Bug),
                         workflow_yaml: Some(factory_engine::BUGFIX_FAST_V2_YAML.into()),
                         harness_id: Some("pi-gw".into()),
+                        node_id: None,
+                        node_group_id: None,
                     })
                     .unwrap(),
                 ))
@@ -580,6 +584,8 @@ async fn phase_b_declined_persona_and_missing_models_inject_harness_selection_ga
                         work_kind: Some(RequirementWorkKind::Bug),
                         workflow_yaml: Some(serde_yaml::to_string(&wf_nomodels).unwrap()),
                         harness_id: Some("pi-nomodels".into()),
+                        node_id: None,
+                        node_group_id: None,
                     })
                     .unwrap(),
                 ))
@@ -687,6 +693,8 @@ async fn phase_b_declined_persona_and_missing_models_inject_harness_selection_ga
                         work_kind: Some(RequirementWorkKind::Bug),
                         workflow_yaml: Some(serde_yaml::to_string(&wf_node_unsupported).unwrap()),
                         harness_id: Some("pi-plain".into()),
+                        node_id: None,
+                        node_group_id: None,
                     })
                     .unwrap(),
                 ))
@@ -736,6 +744,8 @@ async fn phase_b_declined_persona_and_missing_models_inject_harness_selection_ga
                         work_kind: Some(RequirementWorkKind::Bug),
                         workflow_yaml: Some(factory_engine::BUGFIX_FAST_V2_YAML.into()),
                         harness_id: Some("pi-plain".into()),
+                        node_id: None,
+                        node_group_id: None,
                     })
                     .unwrap(),
                 ))
@@ -825,6 +835,7 @@ async fn phase_b_declined_persona_and_missing_models_inject_harness_selection_ga
             workflow_yaml: dag_wf_yaml,
             harness_id: "pi-decline-impl".into(),
             node_id: NodeId::local(),
+            node_group_id: None,
             status: RunStatus::Running,
             current_stage: "execute_changes".into(),
             workspace: ws.clone(),

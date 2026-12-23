@@ -37,12 +37,22 @@
 
 	function liveCompatibleHarnessesForGate(personaId: string, nodeId: string): string[] {
 		const node = missionStore.snapshot.nodes.find((n) => n.id === nodeId);
+		const group = run?.node_group_id
+			? (missionStore.snapshot.node_groups ?? []).find((g) => g.id === run.node_group_id)
+			: undefined;
 		const persona = missionStore.snapshot.personas.find((p) => p.id === personaId);
 		const profiles = missionStore.snapshot.harness_profiles ?? [];
 		return profiles
 			.filter((hp) => {
 				if (!isWorkflowExecutableHarness(hp)) return false;
 				if (node && !nodeProvidesHarness(node, hp.id)) return false;
+				if (
+					group &&
+					group.provided_harnesses.length > 0 &&
+					!group.provided_harnesses.includes(hp.id)
+				) {
+					return false;
+				}
 				if ((hp.declined_personas ?? []).includes(personaId)) return false;
 				if (persona) {
 					const { models } = resolveModelsForPersonaOnHarness(hp, persona);

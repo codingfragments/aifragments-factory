@@ -76,6 +76,7 @@ pub enum HarnessProfileDeleteOutcome {
     ReferencedByProjects { project_ids: Vec<String> },
     ReferencedByActiveRuns { run_ids: Vec<String> },
     SoleHarnessOnNodes { node_ids: Vec<String> },
+    SoleHarnessOnNodeGroups { group_ids: Vec<String> },
 }
 
 /// Result of attempting to delete a persona atomically.
@@ -152,6 +153,11 @@ const MIGRATIONS: &[MigrationSpec] = &[
     MigrationSpec {
         version: 12,
         sql: include_str!("../migrations/0012_global_default_and_run_binding.sql"),
+        requires_fk_rebuild: false,
+    },
+    MigrationSpec {
+        version: 13,
+        sql: include_str!("../migrations/0013_node_groups_and_fallback_rules.sql"),
         requires_fk_rebuild: false,
     },
 ];
@@ -925,6 +931,21 @@ impl FactoryStore {
             });
         }
 
+        // Same safety invariant for NodeGroups: never turn a restricted group (`[id]`) into unrestricted (`[]`).
+        let node_groups = self.list_node_groups()?;
+        let sole_groups: Vec<String> = node_groups
+            .iter()
+            .filter(|g| g.provided_harnesses.len() == 1 && g.provided_harnesses[0] == id)
+            .map(|g| g.id.clone())
+            .collect();
+        if !sole_groups.is_empty() {
+            tx.commit()?;
+            return Ok(HarnessProfileDeleteOutcome::SoleHarnessOnNodeGroups {
+                group_ids: sole_groups,
+            });
+        }
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
         tx.execute("DELETE FROM harness_profiles WHERE id = ?1", params![id])?;
         // Clean deleted harness ID out of multi-harness Nodes' `provided_harnesses_json`.
         for node in nodes {
@@ -941,8 +962,157 @@ impl FactoryStore {
                 )?;
             }
         }
+        // Clean deleted harness ID out of multi-harness NodeGroups.
+        for mut group in node_groups {
+            if group.provided_harnesses.iter().any(|h| h == id) {
+                group.provided_harnesses.retain(|h| h != id);
+                let json = serde_json::to_string(&group)?;
+                tx.execute(
+                    "UPDATE node_groups SET group_json = ?2, updated_at_ms = ?3 WHERE id = ?1",
+                    params![group.id, json, now_ms],
+                )?;
+            }
+        }
+        // Clean deleted harness ID out of HarnessFallbackRules (delete rule if no targets remain or `from` matches).
+        for mut rule in self.list_harness_fallback_rules()? {
+            if rule.from_harness_id.as_deref() == Some(id) {
+                tx.execute(
+                    "DELETE FROM harness_fallback_rules WHERE id = ?1",
+                    params![rule.id],
+                )?;
+            } else if rule.target_harness_ids.iter().any(|h| h == id) {
+                rule.target_harness_ids.retain(|h| h != id);
+                if rule.target_harness_ids.is_empty() {
+                    tx.execute(
+                        "DELETE FROM harness_fallback_rules WHERE id = ?1",
+                        params![rule.id],
+                    )?;
+                } else {
+                    let json = serde_json::to_string(&rule)?;
+                    tx.execute(
+                        "UPDATE harness_fallback_rules SET rule_json = ?2, updated_at_ms = ?3 WHERE id = ?1",
+                        params![rule.id, json, now_ms],
+                    )?;
+                }
+            }
+        }
         tx.commit()?;
         Ok(HarnessProfileDeleteOutcome::Deleted)
+    }
+
+    // ---- Phase C: NodeGroups & Declarative Harness Fallback Rules ----
+
+    pub fn list_node_groups(&self) -> StoreResult<Vec<NodeGroup>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT group_json FROM node_groups ORDER BY id ASC")?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let raw: String = row.get(0)?;
+            out.push(serde_json::from_str(&raw)?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_node_group(&self, id: &str) -> StoreResult<Option<NodeGroup>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT group_json FROM node_groups WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        raw.map(|s| serde_json::from_str(&s).map_err(StoreError::from))
+            .transpose()
+    }
+
+    pub fn upsert_node_group(&self, group: &NodeGroup) -> StoreResult<()> {
+        let normalized =
+            validate_and_normalize_node_group(group.clone()).map_err(StoreError::CorruptRecord)?;
+        let json = serde_json::to_string(&normalized)?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.conn.execute(
+            "INSERT INTO node_groups (id, name, group_json, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               group_json = excluded.group_json,
+               updated_at_ms = excluded.updated_at_ms",
+            params![normalized.id, normalized.name, json, now_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_node_group(&self, id: &str) -> StoreResult<bool> {
+        let tx = self.begin_tx(TransactionBehavior::Immediate)?;
+        let active_runs: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM runs
+             WHERE node_group_id = ?1
+               AND status NOT IN ('completed', 'failed', 'cancelled')",
+            params![id],
+            |r| r.get(0),
+        )?;
+        if active_runs > 0 {
+            return Err(StoreError::TransitionConflict(format!(
+                "cannot delete node group `{id}` while {active_runs} active run(s) remain bound to it"
+            )));
+        }
+        let rows = tx.execute("DELETE FROM node_groups WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(rows > 0)
+    }
+
+    pub fn list_harness_fallback_rules(&self) -> StoreResult<Vec<HarnessFallbackRule>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT rule_json FROM harness_fallback_rules ORDER BY priority ASC, id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let raw: String = row.get(0)?;
+            out.push(serde_json::from_str(&raw)?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_harness_fallback_rule(&self, id: &str) -> StoreResult<Option<HarnessFallbackRule>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT rule_json FROM harness_fallback_rules WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        raw.map(|s| serde_json::from_str(&s).map_err(StoreError::from))
+            .transpose()
+    }
+
+    pub fn upsert_harness_fallback_rule(&self, rule: &HarnessFallbackRule) -> StoreResult<()> {
+        let normalized = validate_and_normalize_harness_fallback_rule(rule.clone())
+            .map_err(StoreError::CorruptRecord)?;
+        let json = serde_json::to_string(&normalized)?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.conn.execute(
+            "INSERT INTO harness_fallback_rules (id, priority, rule_json, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+               priority = excluded.priority,
+               rule_json = excluded.rule_json,
+               updated_at_ms = excluded.updated_at_ms",
+            params![normalized.id, normalized.priority, json, now_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_harness_fallback_rule(&self, id: &str) -> StoreResult<bool> {
+        let rows = self.conn.execute(
+            "DELETE FROM harness_fallback_rules WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(rows > 0)
     }
 
     /// Read the active Global Factory Default Harness Profile ID (defaults to `pi-plain`).
@@ -1119,8 +1289,9 @@ impl FactoryStore {
     }
 
     /// Revalidate inside an active write transaction that `run.harness_id`, `attempt.harness_id`,
-    /// AND every explicit outer/nested `stage.harness` override in `run.workflow_yaml` still exist
-    /// and remain workflow-executable (`HarnessKind::Pi`).
+    /// every explicit outer/nested `stage.harness` override in `run.workflow_yaml`, AND any
+    /// bound `run.node_group_id` (existence, member node inclusion, and harness allowlist) remain
+    /// valid, preventing concurrent DELETE from stripping a Run's policy or leaving dangling bindings.
     pub(crate) fn verify_run_workflow_harnesses_exist(
         &self,
         run: &Run,
@@ -1132,6 +1303,30 @@ impl FactoryStore {
         }
         for stage_h in Self::collect_workflow_yaml_harness_overrides(&run.workflow_yaml) {
             self.verify_workflow_harness_exists(&stage_h)?;
+        }
+        if let Some(ref gid) = run.node_group_id {
+            let group = self.get_node_group(gid)?.ok_or_else(|| {
+                StoreError::TransitionConflict(format!(
+                    "node group `{gid}` was deleted concurrently before run creation"
+                ))
+            })?;
+            if !group.node_ids.iter().any(|n| n == &run.node_id) {
+                return Err(StoreError::TransitionConflict(format!(
+                    "node `{}` is no longer a member of node group `{gid}`",
+                    run.node_id.as_str()
+                )));
+            }
+            if !group.provided_harnesses.is_empty()
+                && !group
+                    .provided_harnesses
+                    .iter()
+                    .any(|h| h == &run.harness_id)
+            {
+                return Err(StoreError::TransitionConflict(format!(
+                    "node group `{gid}` no longer allows harness `{}`",
+                    run.harness_id
+                )));
+            }
         }
         Ok(())
     }
@@ -2144,6 +2339,15 @@ impl FactoryStore {
             });
         }
         tx.execute("DELETE FROM personas WHERE id = ?1", params![id])?;
+        // Prune persona-specific HarnessFallbackRules (strictly preserving `"*"` wildcard rules).
+        for rule in self.list_harness_fallback_rules()? {
+            if rule.persona_id == id {
+                tx.execute(
+                    "DELETE FROM harness_fallback_rules WHERE id = ?1",
+                    params![rule.id],
+                )?;
+            }
+        }
         tx.commit()?;
         Ok(PersonaDeleteOutcome::Deleted)
     }
@@ -2487,15 +2691,16 @@ impl FactoryStore {
         let pr_set_json = serde_json::to_string(&run.pr_set)?;
         self.conn.execute(
             "INSERT INTO runs (
-                id, requirement_id, workflow_id, workflow_yaml, harness_id, node_id, status, current_stage,
+                id, requirement_id, workflow_id, workflow_yaml, harness_id, node_id, node_group_id, status, current_stage,
                 workspace_json, workspace_materialized, pr_set_json, created_at_ms, updated_at_ms
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(id) DO UPDATE SET
                workflow_id = excluded.workflow_id,
                workflow_yaml = excluded.workflow_yaml,
                harness_id = excluded.harness_id,
                node_id = excluded.node_id,
+               node_group_id = excluded.node_group_id,
                status = excluded.status,
                current_stage = excluded.current_stage,
                workspace_json = excluded.workspace_json,
@@ -2509,6 +2714,7 @@ impl FactoryStore {
                 run.workflow_yaml,
                 run.harness_id,
                 run.node_id.as_str(),
+                run.node_group_id,
                 status,
                 run.current_stage,
                 workspace_json,
@@ -2635,7 +2841,7 @@ impl FactoryStore {
 
     pub fn list_runs(&self) -> StoreResult<Vec<Run>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, requirement_id, workflow_id, workflow_yaml, harness_id, node_id, status, current_stage,
+            "SELECT id, requirement_id, workflow_id, workflow_yaml, harness_id, node_id, node_group_id, status, current_stage,
                     workspace_json, workspace_materialized, pr_set_json, created_at_ms, updated_at_ms
              FROM runs ORDER BY updated_at_ms DESC, id ASC",
         )?;
@@ -2643,10 +2849,11 @@ impl FactoryStore {
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
             let node_s: String = row.get(5)?;
-            let status_s: String = row.get(6)?;
-            let workspace_s: String = row.get(8)?;
-            let materialized_i: i64 = row.get(9)?;
-            let pr_set_s: String = row.get(10)?;
+            let node_group_id: Option<String> = row.get(6)?;
+            let status_s: String = row.get(7)?;
+            let workspace_s: String = row.get(9)?;
+            let materialized_i: i64 = row.get(10)?;
+            let pr_set_s: String = row.get(11)?;
             out.push(Run {
                 id: row.get(0)?,
                 requirement_id: row.get(1)?,
@@ -2654,13 +2861,14 @@ impl FactoryStore {
                 workflow_yaml: row.get(3)?,
                 harness_id: row.get(4)?,
                 node_id: NodeId(node_s),
+                node_group_id,
                 status: decode_enum("runs.status", &status_s)?,
-                current_stage: row.get(7)?,
+                current_stage: row.get(8)?,
                 workspace: serde_json::from_str(&workspace_s)?,
                 workspace_materialized: materialized_i != 0,
                 pr_set: serde_json::from_str(&pr_set_s)?,
-                created_at_ms: row.get(11)?,
-                updated_at_ms: row.get(12)?,
+                created_at_ms: row.get(12)?,
+                updated_at_ms: row.get(13)?,
             });
         }
         Ok(out)
@@ -3593,8 +3801,8 @@ impl FactoryStore {
                 ],
             )?;
             tx.execute(
-                "INSERT INTO runs (id, requirement_id, workflow_id, workflow_yaml, harness_id, node_id, status, current_stage, workspace_json, pr_set_json, created_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                "INSERT INTO runs (id, requirement_id, workflow_id, workflow_yaml, harness_id, node_id, node_group_id, status, current_stage, workspace_json, pr_set_json, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     run.id,
                     run.requirement_id,
@@ -3602,6 +3810,7 @@ impl FactoryStore {
                     run.workflow_yaml,
                     run.harness_id,
                     run.node_id.as_str(),
+                    run.node_group_id,
                     run_status,
                     run.current_stage,
                     ws_json,
@@ -5447,6 +5656,7 @@ impl FactoryStore {
             projects: self.list_projects()?,
             repositories: self.list_repositories()?,
             nodes: self.list_nodes()?,
+            node_groups: self.list_node_groups()?,
             requirements: self.list_requirements()?,
             runs,
             plans: self.list_plans(None)?,
@@ -5460,6 +5670,7 @@ impl FactoryStore {
             personas: self.list_personas()?,
             harness_types: self.list_harness_types()?,
             harness_profiles: self.list_harness_profiles()?,
+            harness_fallback_rules: self.list_harness_fallback_rules()?,
             memory_docs: self.list_memory_docs()?,
             memory_proposals: self.list_memory_proposals()?,
             memory_awareness_events: self.list_memory_awareness_events()?,
@@ -5893,6 +6104,7 @@ mod tests {
             workflow_yaml: "id: wf\nversion: 2\nworkflow_family: test\nstages: []\n".into(),
             harness_id: DEFAULT_HARNESS_ID.into(),
             node_id: NodeId::local(),
+            node_group_id: None,
             status: RunStatus::WaitingForHuman,
             current_stage: "plan_signoff".into(),
             workspace: RequirementWorkspace::new(
@@ -6581,6 +6793,7 @@ mod tests {
             workflow_yaml: DEFAULT_WORKFLOW_YAML.into(),
             harness_id: DEFAULT_HARNESS_ID.into(),
             node_id: NodeId::local(),
+            node_group_id: None,
             status: RunStatus::Queued,
             current_stage: "discover".into(),
             workspace: RequirementWorkspace {
@@ -7456,6 +7669,7 @@ mod tests {
             workflow_yaml: "id: wf\nversion: 2\nworkflow_family: test\nstages: []\n".into(),
             harness_id: DEFAULT_HARNESS_ID.into(),
             node_id: NodeId::local(),
+            node_group_id: None,
             status: RunStatus::Running,
             current_stage: "implement".into(),
             workspace: RequirementWorkspace::new(

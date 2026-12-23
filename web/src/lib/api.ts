@@ -10,7 +10,9 @@ import type {
 	CreateRequirementRequest,
 	CreateRequirementResponse,
 	CreateRunCommentRequest,
+	DeleteHarnessFallbackRuleResponse,
 	DeleteHarnessProfileResponse,
+	DeleteNodeGroupResponse,
 	DeletePersonaResponse,
 	FactorySettings,
 	FactorySnapshot,
@@ -20,6 +22,8 @@ import type {
 	HandbackRequest,
 	HarnessCatalogSnapshot,
 	HarnessEvent,
+	HarnessFallbackRule,
+	HarnessFallbackRuleActionResponse,
 	HarnessKind,
 	HarnessProfile,
 	HarnessProfileActionResponse,
@@ -39,6 +43,8 @@ import type {
 	MemoryAwarenessActionResponse,
 	MemoryProposalDecisionResponse,
 	MemorySearchResponse,
+	NodeGroup,
+	NodeGroupActionResponse,
 	PatchRequirementRequest,
 	PersonaActionResponse,
 	PlanConcurrencyReport,
@@ -764,6 +770,90 @@ export const factoryApi = {
 			body: JSON.stringify(body),
 			signal
 		});
+	},
+
+	async createNodeGroup(
+		group: NodeGroup,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<NodeGroupActionResponse> {
+		return fetchJson<NodeGroupActionResponse>(`${base}/api/node-groups`, {
+			method: 'POST',
+			body: JSON.stringify(group),
+			signal
+		});
+	},
+
+	async updateNodeGroup(
+		groupId: string,
+		group: NodeGroup,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<NodeGroupActionResponse> {
+		return fetchJson<NodeGroupActionResponse>(
+			`${base}/api/node-groups/${encodeURIComponent(groupId)}`,
+			{
+				method: 'PUT',
+				body: JSON.stringify(group),
+				signal
+			}
+		);
+	},
+
+	async deleteNodeGroup(
+		groupId: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<DeleteNodeGroupResponse> {
+		return fetchJson<DeleteNodeGroupResponse>(
+			`${base}/api/node-groups/${encodeURIComponent(groupId)}`,
+			{
+				method: 'DELETE',
+				signal
+			}
+		);
+	},
+
+	async createHarnessRule(
+		rule: HarnessFallbackRule,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<HarnessFallbackRuleActionResponse> {
+		return fetchJson<HarnessFallbackRuleActionResponse>(`${base}/api/harness-rules`, {
+			method: 'POST',
+			body: JSON.stringify(rule),
+			signal
+		});
+	},
+
+	async updateHarnessRule(
+		ruleId: string,
+		rule: HarnessFallbackRule,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<HarnessFallbackRuleActionResponse> {
+		return fetchJson<HarnessFallbackRuleActionResponse>(
+			`${base}/api/harness-rules/${encodeURIComponent(ruleId)}`,
+			{
+				method: 'PUT',
+				body: JSON.stringify(rule),
+				signal
+			}
+		);
+	},
+
+	async deleteHarnessRule(
+		ruleId: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<DeleteHarnessFallbackRuleResponse> {
+		return fetchJson<DeleteHarnessFallbackRuleResponse>(
+			`${base}/api/harness-rules/${encodeURIComponent(ruleId)}`,
+			{
+				method: 'DELETE',
+				signal
+			}
+		);
 	},
 
 	async listHarnessTests(

@@ -1340,6 +1340,14 @@ impl App {
             && !self.snapshot.harness_profiles.is_empty()
         {
             let node = self.snapshot.nodes.iter().find(|n| &n.id == node_id);
+            let run_group = self
+                .snapshot
+                .runs
+                .iter()
+                .find(|r| r.id == gate.run_id)
+                .and_then(|r| r.node_group_id.as_deref())
+                .and_then(|gid| self.snapshot.node_groups.iter().find(|g| g.id == gid));
+            let allowlist = EffectiveHarnessAllowlist::compute(node, run_group);
             let persona = self.snapshot.personas.iter().find(|p| &p.id == persona_id);
             let mut live: Vec<String> = self
                 .snapshot
@@ -1347,10 +1355,7 @@ impl App {
                 .iter()
                 .filter(|hp| {
                     hp.kind == HarnessKind::Pi
-                        && node.is_none_or(|n| {
-                            n.provided_harnesses.is_empty()
-                                || n.provided_harnesses.iter().any(|h| h == &hp.id)
-                        })
+                        && allowlist.allows(&hp.id)
                         && hp.supports_persona(persona_id)
                         && persona.is_none_or(|p| !hp.effective_models_for_persona(p).is_empty())
                 })

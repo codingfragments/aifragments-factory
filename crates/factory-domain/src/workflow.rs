@@ -501,6 +501,11 @@ pub struct Run {
     /// Concrete worker Node pinned to this workflow instance (Run) for its entire lifetime.
     #[serde(default = "NodeId::local")]
     pub node_id: NodeId,
+    /// Optional NodeGroup ID from which `node_id` was admitted; when set, the group's
+    /// `provided_harnesses` allowlist remains enforced alongside `node_id`'s allowlist for the
+    /// entire lifetime of the Run (Phase C).
+    #[serde(default)]
+    pub node_group_id: Option<String>,
     pub status: RunStatus,
     pub current_stage: String,
     pub workspace: RequirementWorkspace,

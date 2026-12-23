@@ -2360,6 +2360,8 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                             work_kind: args.kind.map(Into::into),
                             workflow_yaml,
                             harness_id: args.harness,
+                            node_id: None,
+                            node_group_id: None,
                         })
                         .await?;
                     if json {
@@ -3252,6 +3254,8 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                                 delivery_override: None,
                                 skip_enqueue: args.skip_enqueue,
                                 harness_id: args.harness,
+                                node_id: None,
+                                node_group_id: None,
                             },
                         )
                         .await?;

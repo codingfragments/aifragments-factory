@@ -3,8 +3,8 @@ use ts_rs::TS;
 
 use crate::gates::GateType;
 use crate::harness::{
-    HarnessAgentDirMode, HarnessCatalogSnapshot, HarnessEvent, HarnessKind, HarnessProfile,
-    HarnessTypeConfig, MuxHandle,
+    HarnessAgentDirMode, HarnessCatalogSnapshot, HarnessEvent, HarnessFallbackRule, HarnessKind,
+    HarnessProfile, HarnessTypeConfig, MuxHandle,
 };
 use crate::ids::{HarnessTier, NodeId};
 use crate::memory::{
@@ -14,7 +14,7 @@ use crate::memory::{
 use crate::persona::ResolvedPersona;
 use crate::workflow::{ArtifactRecord, DeliveryConfig, WorkflowSpecV2};
 use crate::workspace::{
-    ExternalRequirementRef, Node, NodeHealth, Project, Repository, Requirement,
+    ExternalRequirementRef, Node, NodeGroup, NodeHealth, Project, Repository, Requirement,
     RequirementPriority, RequirementStatus, RequirementWorkKind, RequirementWorkspace, RunComment,
 };
 
@@ -229,6 +229,14 @@ pub struct StartRequirementRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub harness_id: Option<String>,
+    /// Optional explicit worker Node ID to pin this Run onto (mutually exclusive with `node_group_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub node_id: Option<String>,
+    /// Optional NodeGroup ID from which to select and pin one compatible concrete Node for this Run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub node_group_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -419,6 +427,14 @@ pub struct StartQueuedRequirementRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub harness_id: Option<String>,
+    /// Optional explicit worker Node ID to pin this Run onto (mutually exclusive with `node_group_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub node_id: Option<String>,
+    /// Optional NodeGroup ID from which to select and pin one compatible concrete Node for this Run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub node_group_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -787,4 +803,32 @@ pub struct UpdateDefaultHarnessRequest {
 pub struct UpdateDefaultHarnessResponse {
     pub ok: bool,
     pub default_harness_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct NodeGroupActionResponse {
+    pub ok: bool,
+    pub node_group: NodeGroup,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct DeleteNodeGroupResponse {
+    pub ok: bool,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HarnessFallbackRuleActionResponse {
+    pub ok: bool,
+    pub rule: HarnessFallbackRule,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct DeleteHarnessFallbackRuleResponse {
+    pub ok: bool,
+    pub id: String,
 }

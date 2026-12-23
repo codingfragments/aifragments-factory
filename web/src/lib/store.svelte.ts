@@ -20,6 +20,7 @@ import type {
 	FocusOutcome,
 	HarnessCatalogSnapshot,
 	HarnessEvent,
+	HarnessFallbackRule,
 	HarnessKind,
 	HarnessProfile,
 	HarnessTestSession,
@@ -27,6 +28,7 @@ import type {
 	JsonValue,
 	LaunchStageRequest,
 	MemoryDoc,
+	NodeGroup,
 	RefreshHarnessCatalogRequest,
 	RefreshHarnessCatalogResponse,
 	ResolvedPersona,
@@ -1568,6 +1570,129 @@ export class FactoryMissionStore {
 			if (gen !== this.modeGeneration) return { ok: false };
 			const error = err instanceof Error ? err.message : String(err);
 			this.showNotice('error', 'Failed to update default harness', error);
+			return { ok: false, error };
+		}
+	}
+
+	async saveNodeGroup(
+		group: NodeGroup,
+		isEdit: boolean
+	): Promise<{ ok: boolean; error?: string }> {
+		if (!this.canMutate) return { ok: false, error: 'Daemon not connected.' };
+		if (this.staticMode) {
+			const list = [...(this.snapshot.node_groups ?? [])];
+			const idx = list.findIndex((g) => g.id === group.id);
+			const next = deepClonePlain(group);
+			if (idx >= 0) list[idx] = next;
+			else list.push(next);
+			this.snapshot.node_groups = list;
+			this.showNotice('success', `Saved node group ${group.id} (Demo)`);
+			return { ok: true };
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			if (isEdit) {
+				await factoryApi.updateNodeGroup(group.id, group, DEFAULT_API_BASE, signal);
+			} else {
+				await factoryApi.createNodeGroup(group, DEFAULT_API_BASE, signal);
+			}
+			if (gen !== this.modeGeneration) return { ok: false };
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return { ok: false };
+			this.showNotice('success', `Saved node group ${group.id}`);
+			return { ok: true };
+		} catch (err) {
+			if (gen !== this.modeGeneration) return { ok: false };
+			const error = err instanceof Error ? err.message : String(err);
+			this.showNotice('error', 'Failed to save node group', error);
+			return { ok: false, error };
+		}
+	}
+
+	async deleteNodeGroup(groupId: string): Promise<{ ok: boolean; error?: string }> {
+		if (!this.canMutate) return { ok: false, error: 'Daemon not connected.' };
+		if (this.staticMode) {
+			this.snapshot.node_groups = (this.snapshot.node_groups ?? []).filter((g) => g.id !== groupId);
+			this.showNotice('info', `Deleted node group ${groupId} (Demo)`);
+			return { ok: true };
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			await factoryApi.deleteNodeGroup(groupId, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return { ok: false };
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return { ok: false };
+			this.showNotice('info', `Deleted node group ${groupId}`);
+			return { ok: true };
+		} catch (err) {
+			if (gen !== this.modeGeneration) return { ok: false };
+			const error = err instanceof Error ? err.message : String(err);
+			this.showNotice('error', 'Failed to delete node group', error);
+			return { ok: false, error };
+		}
+	}
+
+	async saveHarnessRule(
+		rule: HarnessFallbackRule,
+		isEdit: boolean
+	): Promise<{ ok: boolean; error?: string }> {
+		if (!this.canMutate) return { ok: false, error: 'Daemon not connected.' };
+		if (this.staticMode) {
+			const list = [...(this.snapshot.harness_fallback_rules ?? [])];
+			const idx = list.findIndex((r) => r.id === rule.id);
+			const next = deepClonePlain(rule);
+			if (idx >= 0) list[idx] = next;
+			else list.push(next);
+			list.sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id));
+			this.snapshot.harness_fallback_rules = list;
+			this.showNotice('success', `Saved fallback rule ${rule.id} (Demo)`);
+			return { ok: true };
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			if (isEdit) {
+				await factoryApi.updateHarnessRule(rule.id, rule, DEFAULT_API_BASE, signal);
+			} else {
+				await factoryApi.createHarnessRule(rule, DEFAULT_API_BASE, signal);
+			}
+			if (gen !== this.modeGeneration) return { ok: false };
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return { ok: false };
+			this.showNotice('success', `Saved fallback rule ${rule.id}`);
+			return { ok: true };
+		} catch (err) {
+			if (gen !== this.modeGeneration) return { ok: false };
+			const error = err instanceof Error ? err.message : String(err);
+			this.showNotice('error', 'Failed to save fallback rule', error);
+			return { ok: false, error };
+		}
+	}
+
+	async deleteHarnessRule(ruleId: string): Promise<{ ok: boolean; error?: string }> {
+		if (!this.canMutate) return { ok: false, error: 'Daemon not connected.' };
+		if (this.staticMode) {
+			this.snapshot.harness_fallback_rules = (this.snapshot.harness_fallback_rules ?? []).filter(
+				(r) => r.id !== ruleId
+			);
+			this.showNotice('info', `Deleted fallback rule ${ruleId} (Demo)`);
+			return { ok: true };
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			await factoryApi.deleteHarnessRule(ruleId, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return { ok: false };
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return { ok: false };
+			this.showNotice('info', `Deleted fallback rule ${ruleId}`);
+			return { ok: true };
+		} catch (err) {
+			if (gen !== this.modeGeneration) return { ok: false };
+			const error = err instanceof Error ? err.message : String(err);
+			this.showNotice('error', 'Failed to delete fallback rule', error);
 			return { ok: false, error };
 		}
 	}

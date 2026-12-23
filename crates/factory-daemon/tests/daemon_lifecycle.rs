@@ -249,6 +249,7 @@ fn failed_bind_does_not_mutate_existing_queued_launch_intent_in_live_db() {
             workflow_yaml: DEFAULT_WORKFLOW_YAML.into(),
             harness_id: DEFAULT_HARNESS_ID.into(),
             node_id: NodeId::local(),
+            node_group_id: None,
             status: RunStatus::Queued,
             current_stage: "discover".into(),
             workspace: ws,

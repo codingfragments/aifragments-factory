@@ -419,6 +419,18 @@ impl HarnessAdapter for PiHarnessAdapter {
             .write_file_atomic(&system_prompt_path, combined.as_bytes())
             .await?;
 
+        // Materialize portable Memory-Injected Skills into ephemeral `<stage_dir>/memory-skills/<slug>/SKILL.md`
+        // (Phase C) so Pi loads them natively via `--skill` without mixing portable knowledge into
+        // machine-local harness installs.
+        for mem_skill in &cfg.memory_skills {
+            validate_safe_rel_path(&mem_skill.slug)?;
+            let skill_dir = stage_dir.join("memory-skills").join(&mem_skill.slug);
+            transport.ensure_dir(&skill_dir).await?;
+            transport
+                .write_file_atomic(&skill_dir.join("SKILL.md"), mem_skill.content.as_bytes())
+                .await?;
+        }
+
         Ok(PreparedLaunch {
             agent_dir: agent_dir.to_string_lossy().into_owned(),
             session_dir: session_dir.to_string_lossy().into_owned(),
@@ -516,6 +528,18 @@ impl HarnessAdapter for PiHarnessAdapter {
                 Path::new(&cfg.bundle_dir)
                     .join("skills")
                     .join(skill)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        for mem_skill in &cfg.memory_skills {
+            validate_safe_rel_path(&mem_skill.slug)?;
+            command.push("--skill".into());
+            command.push(
+                Path::new(&cfg.stage_dir)
+                    .join("memory-skills")
+                    .join(&mem_skill.slug)
+                    .join("SKILL.md")
                     .to_string_lossy()
                     .into_owned(),
             );
@@ -625,6 +649,7 @@ mod tests {
             trust_project_pi: trust,
             harness_profile: None,
             harness_type_config: None,
+            memory_skills: vec![],
         }
     }
 

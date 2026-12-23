@@ -12,7 +12,13 @@ harness_id: string,
 /**
  * Concrete worker Node pinned to this workflow instance (Run) for its entire lifetime.
  */
-node_id: NodeId, status: RunStatus, current_stage: string, workspace: RequirementWorkspace, 
+node_id: NodeId, 
+/**
+ * Optional NodeGroup ID from which `node_id` was admitted; when set, the group's
+ * `provided_harnesses` allowlist remains enforced alongside `node_id`'s allowlist for the
+ * entire lifetime of the Run (Phase C).
+ */
+node_group_id: string | null, status: RunStatus, current_stage: string, workspace: RequirementWorkspace, 
 /**
  * True once the outer git worktrees in `workspace` have been materialized on disk;
  * `false` while parked at an initial `kind: human` stage (`enqueue`) before any harness starts (RFC-006 §2.1).
