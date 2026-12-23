@@ -3282,6 +3282,12 @@ impl FactoryStore {
                     "attempt `{attempt_id}` exited without an authentic completion verdict and cannot be re-ingested; use Retry Stage instead"
                 )));
             };
+            if let Some(cid) = change_id.as_deref() {
+                Self::assert_change_recoverable_tx(tx, run_id, cid)?;
+                Self::retire_dead_controller_if_blocking_tx(tx, run_id, Some(cid), updated_at_ms)?;
+            } else {
+                Self::retire_dead_controller_if_blocking_tx(tx, run_id, None, updated_at_ms)?;
+            }
             let latest = Self::latest_workflow_attempt_id_tx(tx, run_id, change_id.as_deref())?;
             if latest.as_deref() != Some(attempt_id) {
                 return Err(StoreError::TransitionConflict(format!(
@@ -3300,7 +3306,6 @@ impl FactoryStore {
                 )));
             };
             if let Some(cid) = change_id.as_deref() {
-                Self::assert_change_recoverable_tx(tx, run_id, cid)?;
                 tx.execute(
                     "UPDATE changes SET status = 'running', updated_at_ms = ?1
                      WHERE id = ?2 AND run_id = ?3 AND status = 'needs_intervention'",
@@ -3314,10 +3319,204 @@ impl FactoryStore {
                  WHERE id = ?3 AND run_id = ?4",
                 params![restored_status, updated_at_ms, attempt_id, run_id],
             )?;
+            if change_id.is_some() {
+                self.recompute_run_status_and_reason_for_changes_tx(tx, run_id, None, updated_at_ms)?;
+            } else {
+                tx.execute(
+                    "UPDATE runs SET status = 'running', intervention_reason = NULL, updated_at_ms = ?1
+                     WHERE id = ?2",
+                    params![updated_at_ms, run_id],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// If the latest attempt in `(run_id, change_id)` is a crashed/exited unconsumed
+    /// `factory-controller-recover` attempt (`status == 'needs_intervention'` AND
+    /// `process_exited_at_ms IS NOT NULL`), retire it atomically (`consumed_at_ms = now_ms`) so the
+    /// operator can recover its parent stuck workflow stage without being permanently blocked
+    /// (PR 0 P1 #3). Refuses to retire a live or ambiguous (non-exited) controller attempt!
+    fn retire_dead_controller_if_blocking_tx(
+        tx: &Connection,
+        run_id: &str,
+        change_id: Option<&str>,
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        struct TopAttempt {
+            id: String,
+            stage_id: String,
+            status: String,
+            consumed_at_ms: Option<i64>,
+            process_exited_at_ms: Option<i64>,
+        }
+        let top: Option<TopAttempt> = match change_id {
+            None => tx
+                .query_row(
+                    "SELECT id, stage_id, status, consumed_at_ms, process_exited_at_ms
+                     FROM stage_attempts
+                     WHERE run_id = ?1 AND change_id IS NULL
+                       AND NOT (stage_id = 'factory-controller-recover' AND consumed_at_ms IS NOT NULL)
+                     ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
+                    params![run_id],
+                    |r| {
+                        Ok(TopAttempt {
+                            id: r.get(0)?,
+                            stage_id: r.get(1)?,
+                            status: r.get(2)?,
+                            consumed_at_ms: r.get(3)?,
+                            process_exited_at_ms: r.get(4)?,
+                        })
+                    },
+                )
+                .optional()?,
+            Some(cid) => tx
+                .query_row(
+                    "SELECT id, stage_id, status, consumed_at_ms, process_exited_at_ms
+                     FROM stage_attempts
+                     WHERE run_id = ?1 AND change_id = ?2
+                       AND NOT (stage_id = 'factory-controller-recover' AND consumed_at_ms IS NOT NULL)
+                     ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
+                    params![run_id, cid],
+                    |r| {
+                        Ok(TopAttempt {
+                            id: r.get(0)?,
+                            stage_id: r.get(1)?,
+                            status: r.get(2)?,
+                            consumed_at_ms: r.get(3)?,
+                            process_exited_at_ms: r.get(4)?,
+                        })
+                    },
+                )
+                .optional()?,
+        };
+        if let Some(t) = top
+            && t.stage_id == CONTROLLER_RECOVER_STAGE_ID
+            && t.consumed_at_ms.is_none()
+        {
+            if t.status == "needs_intervention" && t.process_exited_at_ms.is_some() {
+                tx.execute(
+                    "UPDATE stage_attempts
+                     SET consumed_at_ms = ?1
+                     WHERE id = ?2 AND run_id = ?3 AND consumed_at_ms IS NULL",
+                    params![now_ms, t.id, run_id],
+                )?;
+            } else {
+                return Err(StoreError::TransitionConflict(format!(
+                    "controller attempt `{}` is still active or unconfirmed (`status={}`, `exited={:?}`); wait for exit or terminate it before recovering its parent",
+                    t.id, t.status, t.process_exited_at_ms
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Recompute aggregate `runs.status` and remaining `runs.intervention_reason` across ALL
+    /// Changes of `run_id` inside an active write transaction so recovering one Change NEVER hides
+    /// a sibling Change still in `NeedsIntervention` (PR 0 P1 #4)!
+    fn recompute_run_status_and_reason_for_changes_tx(
+        &self,
+        tx: &Connection,
+        run_id: &str,
+        current_stage: Option<&str>,
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        let changes = self.list_changes(Some(run_id), None)?;
+        let agg = aggregate_run_status_from_changes(&changes);
+        let agg_s = encode_enum(&agg)?;
+        let remaining_reason: Option<String> = if agg == RunStatus::NeedsIntervention {
+            tx.query_row(
+                "SELECT a.intervention_reason
+                 FROM stage_attempts a
+                 JOIN changes c ON c.id = a.change_id
+                 WHERE a.run_id = ?1
+                   AND c.status = 'needs_intervention'
+                   AND a.intervention_reason IS NOT NULL
+                 ORDER BY a.started_at_ms DESC, a.rowid DESC LIMIT 1",
+                params![run_id],
+                |r| r.get(0),
+            )
+            .optional()?
+        } else {
+            None
+        };
+        if let Some(st) = current_stage {
             tx.execute(
-                "UPDATE runs SET status = 'running', intervention_reason = NULL, updated_at_ms = ?1
-                 WHERE id = ?2",
-                params![updated_at_ms, run_id],
+                "UPDATE runs
+                 SET status = ?1,
+                     current_stage = ?2,
+                     intervention_reason = ?3,
+                     updated_at_ms = ?4
+                 WHERE id = ?5",
+                params![agg_s, st, remaining_reason, now_ms, run_id],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE runs
+                 SET status = ?1,
+                     intervention_reason = ?2,
+                     updated_at_ms = ?3
+                 WHERE id = ?4",
+                params![agg_s, remaining_reason, now_ms, run_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Atomically escalate a completed workflow stage attempt into `NeedsIntervention` (keeping
+    /// `stage_attempts.status = 'needs_intervention'` and recording `intervention_reason` on BOTH
+    /// attempt and Run so both automatic `factory-controller` and manual operator recovery have a
+    /// valid recoverable target — PR 0 P1 #1).
+    pub fn transition_completed_attempt_to_intervention(
+        &self,
+        run_id: &str,
+        attempt_id: &str,
+        change_id: Option<&str>,
+        reason: &str,
+        mark_consumed: bool,
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        let trimmed = reason.trim();
+        self.with_write_tx(|tx| {
+            verify_consumable_parent_attempt(tx, run_id, attempt_id)?;
+            if mark_consumed {
+                tx.execute(
+                    "UPDATE stage_attempts
+                     SET status = 'needs_intervention',
+                         intervention_reason = ?1,
+                         consumed_at_ms = ?2
+                     WHERE id = ?3 AND run_id = ?4",
+                    params![trimmed, now_ms, attempt_id, run_id],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE stage_attempts
+                     SET status = 'needs_intervention',
+                         intervention_reason = ?1
+                     WHERE id = ?2 AND run_id = ?3",
+                    params![trimmed, attempt_id, run_id],
+                )?;
+            }
+            if let Some(cid) = change_id {
+                tx.execute(
+                    "UPDATE changes SET status = 'needs_intervention', updated_at_ms = ?1
+                     WHERE id = ?2 AND run_id = ?3
+                       AND status NOT IN ('merged', 'superseded', 'cancelled', 'paused_for_takeover')",
+                    params![now_ms, cid, run_id],
+                )?;
+            }
+            tx.execute(
+                "UPDATE runs
+                 SET status = 'needs_intervention',
+                     intervention_reason = ?1,
+                     updated_at_ms = ?2
+                 WHERE id = ?3",
+                params![trimmed, now_ms, run_id],
+            )?;
+            tx.execute(
+                "UPDATE requirements SET status = 'waiting_for_human'
+                 WHERE id = (SELECT requirement_id FROM runs WHERE id = ?1)",
+                params![run_id],
             )?;
             Ok(())
         })
@@ -3498,6 +3697,7 @@ impl FactoryStore {
                     "run `{run_id}` / attempt `{stuck_attempt_id}` is not in `needs_intervention`"
                 )));
             }
+            Self::retire_dead_controller_if_blocking_tx(tx, run_id, change_id.as_deref(), now_ms)?;
             let latest = Self::latest_workflow_attempt_id_tx(tx, run_id, change_id.as_deref())?;
             if latest.as_deref() != Some(stuck_attempt_id) {
                 return Err(StoreError::TransitionConflict(format!(
@@ -3517,15 +3717,24 @@ impl FactoryStore {
                 "UPDATE stage_attempts SET recovery_context_json = ?1 WHERE id = ?2",
                 params![recovery_json, controller_attempt.id],
             )?;
-            tx.execute(
-                "UPDATE runs
-                 SET status = 'running',
-                     current_stage = ?1,
-                     intervention_reason = NULL,
-                     updated_at_ms = ?2
-                 WHERE id = ?3",
-                params![controller_attempt.stage_id, now_ms, run_id],
-            )?;
+            if change_id.is_some() {
+                self.recompute_run_status_and_reason_for_changes_tx(
+                    tx,
+                    run_id,
+                    Some(&controller_attempt.stage_id),
+                    now_ms,
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE runs
+                     SET status = 'running',
+                         current_stage = ?1,
+                         intervention_reason = NULL,
+                         updated_at_ms = ?2
+                     WHERE id = ?3",
+                    params![controller_attempt.stage_id, now_ms, run_id],
+                )?;
+            }
             Ok(())
         })
     }
@@ -3617,14 +3826,18 @@ impl FactoryStore {
                  WHERE id = ?3 AND run_id = ?4",
                 params![restored_status, now_ms, stuck_attempt_id, run_id],
             )?;
-            tx.execute(
-                "UPDATE runs
-                 SET status = 'running',
-                     intervention_reason = NULL,
-                     updated_at_ms = ?1
-                 WHERE id = ?2",
-                params![now_ms, run_id],
-            )?;
+            if change_id.is_some() {
+                self.recompute_run_status_and_reason_for_changes_tx(tx, run_id, None, now_ms)?;
+            } else {
+                tx.execute(
+                    "UPDATE runs
+                     SET status = 'running',
+                         intervention_reason = NULL,
+                         updated_at_ms = ?1
+                     WHERE id = ?2",
+                    params![now_ms, run_id],
+                )?;
+            }
             Ok(())
         })
     }
@@ -3673,15 +3886,24 @@ impl FactoryStore {
                 "UPDATE stage_attempts SET recovery_context_json = ?1 WHERE id = ?2",
                 params![recovery_json, retry_attempt.id],
             )?;
-            tx.execute(
-                "UPDATE runs
-                 SET status = 'running',
-                     current_stage = ?1,
-                     intervention_reason = NULL,
-                     updated_at_ms = ?2
-                 WHERE id = ?3",
-                params![retry_attempt.stage_id, now_ms, run_id],
-            )?;
+            if retry_attempt.change_id.is_some() {
+                self.recompute_run_status_and_reason_for_changes_tx(
+                    tx,
+                    run_id,
+                    Some(&retry_attempt.stage_id),
+                    now_ms,
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE runs
+                     SET status = 'running',
+                         current_stage = ?1,
+                         intervention_reason = NULL,
+                         updated_at_ms = ?2
+                     WHERE id = ?3",
+                    params![retry_attempt.stage_id, now_ms, run_id],
+                )?;
+            }
             Ok(())
         })
     }
@@ -3775,6 +3997,7 @@ impl FactoryStore {
                     "run `{run_id}` / attempt `{stuck_attempt_id}` is not in `needs_intervention`"
                 )));
             }
+            Self::retire_dead_controller_if_blocking_tx(tx, run_id, change_id.as_deref(), now_ms)?;
             let latest = Self::latest_workflow_attempt_id_tx(tx, run_id, change_id.as_deref())?;
             if latest.as_deref() != Some(stuck_attempt_id) {
                 return Err(StoreError::TransitionConflict(format!(
@@ -3800,15 +4023,24 @@ impl FactoryStore {
                 "UPDATE stage_attempts SET recovery_context_json = ?1 WHERE id = ?2",
                 params![recovery_json, retry_attempt.id],
             )?;
-            tx.execute(
-                "UPDATE runs
-                 SET status = 'running',
-                     current_stage = ?1,
-                     intervention_reason = NULL,
-                     updated_at_ms = ?2
-                 WHERE id = ?3",
-                params![retry_attempt.stage_id, now_ms, run_id],
-            )?;
+            if change_id.is_some() {
+                self.recompute_run_status_and_reason_for_changes_tx(
+                    tx,
+                    run_id,
+                    Some(&retry_attempt.stage_id),
+                    now_ms,
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE runs
+                     SET status = 'running',
+                         current_stage = ?1,
+                         intervention_reason = NULL,
+                         updated_at_ms = ?2
+                     WHERE id = ?3",
+                    params![retry_attempt.stage_id, now_ms, run_id],
+                )?;
+            }
             Ok(())
         })
     }
@@ -5313,12 +5545,13 @@ impl FactoryStore {
                 )));
             }
 
-            // Ensure the gated attempt is still the latest attempt AND succeeded/passed/consumed (P0).
-            let latest_att_id: String = tx.query_row(
-                "SELECT id FROM stage_attempts WHERE run_id = ?1 ORDER BY started_at_ms DESC, rowid DESC LIMIT 1",
-                params![run_id],
-                |r| r.get(0),
-            )?;
+            // Ensure the gated attempt is still the latest workflow attempt (ignoring already-consumed
+            // offside `factory-controller-recover` rows — PR 0 P1 #7) AND succeeded/passed/consumed (P0).
+            let latest_att_id = Self::latest_workflow_attempt_id_tx(tx, run_id, None)?
+                .ok_or_else(|| StoreError::NotFound {
+                    entity: "stage_attempt",
+                    id: g_att.clone(),
+                })?;
             if latest_att_id != g_att {
                 return Err(StoreError::TransitionConflict(format!(
                     "gate `{gate_id}` belongs to stale attempt `{g_att}` (latest is `{latest_att_id}`)"

@@ -754,7 +754,12 @@ async fn advance_dag_attempt_serialized(
         return Ok(false);
     }
 
-    let (llm_arch, docs_diff, mem_props) =
+    // P0 #4: When a `factory-controller-recover` attempt completes, DO NOT read broken parent
+    // completion artifacts beforehand! Controller `retry_stage` and `needs_human` must succeed
+    // regardless of parent artifact corruption, and `reingest` verifies POST-REPAIR artifacts!
+    let (llm_arch, docs_diff, mem_props) = if is_controller_attempt {
+        (None, None, None)
+    } else {
         match read_verified_completion_artifacts(state, &verification_attempt_id).await {
             Ok(vals) => vals,
             Err(reason) => {
@@ -781,7 +786,8 @@ async fn advance_dag_attempt_serialized(
                 }
                 return Err(reason);
             }
-        };
+        }
+    };
 
     match state
         .engine
@@ -808,13 +814,13 @@ async fn advance_dag_attempt_serialized(
                 reason: "dag_stage_advanced".into(),
                 ts_ms: chrono::Utc::now().timestamp_millis(),
             });
-            // P1 #14: Auto-spawn bounded `factory-controller` ONLY on explicitly classified
-            // unroutable stage transition escalations (never for intentional `$needs_intervention`,
-            // exhausted cycle caps, or controller attempts themselves!).
+            // P1 #1: Typed escalation strictly for unrecognized workflow transition keys
+            // (never for intentional `$needs_intervention`, exhausted cycle caps, or controllers!).
             if !is_controller_attempt
-                && let factory_engine::DagDecision::EscalateUnroutableBlocker { ref reason, .. } =
-                    outcome.decision
-                && reason.contains("unknown transition")
+                && matches!(
+                    outcome.decision,
+                    factory_engine::DagDecision::EscalateRecoverableTransition { .. }
+                )
                 && let Ok(Some(_)) = state
                     .engine
                     .spawn_controller_recovery_for_stuck_attempt(

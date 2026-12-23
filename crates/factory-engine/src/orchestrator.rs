@@ -1113,7 +1113,8 @@ impl FactoryEngine {
                 })
             }
             DagDecision::EscalateRetryExhausted { .. }
-            | DagDecision::EscalateUnroutableBlocker { .. } => {
+            | DagDecision::EscalateUnroutableBlocker { .. }
+            | DagDecision::EscalateRecoverableTransition { .. } => {
                 with_store(store, |s| {
                     Ok(s.transition_completed_attempt_terminal(
                         &run.id,
@@ -2698,31 +2699,38 @@ impl FactoryEngine {
                     docs_summary: None,
                 })
             }
-            V2TransitionTarget::NeedsIntervention { reason } => {
+            V2TransitionTarget::NeedsIntervention {
+                reason,
+                auto_recoverable,
+            } => {
+                // P1 #1: Mark stage_attempts.status = 'needs_intervention' atomically (keeping
+                // unrecognized transitions unconsumed so both auto-controller & manual operator
+                // recovery have an eligible target, while intentional `$needs_intervention`/caps
+                // are marked consumed + NeedsIntervention for operator Retry/SpawnController!).
                 with_store(store, |s| {
-                    s.transition_completed_attempt_terminal(
+                    s.transition_completed_attempt_to_intervention(
                         &run.id,
                         &completed_attempt.id,
-                        RunStatus::NeedsIntervention,
-                        RequirementStatus::WaitingForHuman,
-                        None,
-                        &[],
-                        &[],
-                        now_ms,
-                    )?;
-                    s.record_intervention_reason(
-                        &run.id,
-                        Some(&completed_attempt.id),
+                        completed_attempt.change_id.as_deref(),
                         &reason,
+                        !auto_recoverable,
                         now_ms,
                     )?;
                     Ok(())
                 })?;
-                Ok(StageAdvanceOutcome {
-                    decision: DagDecision::EscalateUnroutableBlocker {
+                let decision = if auto_recoverable {
+                    DagDecision::EscalateRecoverableTransition {
                         stage_id: completed_attempt.stage_id.clone(),
                         reason,
-                    },
+                    }
+                } else {
+                    DagDecision::EscalateUnroutableBlocker {
+                        stage_id: completed_attempt.stage_id.clone(),
+                        reason,
+                    }
+                };
+                Ok(StageAdvanceOutcome {
+                    decision,
                     launched_attempt: None,
                     opened_gate: None,
                     arch_report: None,
@@ -3739,7 +3747,7 @@ impl FactoryEngine {
                     docs_summary: None,
                 })
             }
-            V2TransitionTarget::NeedsIntervention { reason } => {
+            V2TransitionTarget::NeedsIntervention { reason, .. } => {
                 with_store(store, |s| {
                     s.consume_human_stage_decision_and_transition_atomic(
                         run_id,
@@ -3755,6 +3763,7 @@ impl FactoryEngine {
                         &[],
                         now_ms,
                     )?;
+                    s.record_intervention_reason(run_id, Some(&gated_attempt.id), &reason, now_ms)?;
                     Ok(())
                 })?;
                 Ok(StageAdvanceOutcome {
@@ -7471,19 +7480,17 @@ impl FactoryEngine {
         let mut ingested_draft_plan: Option<(String, String)> = None;
         let mut next_serialized_conflict: Option<(StageAttempt, Option<GateRecord>)> = None;
 
-        // 1. P1 #3 + PR 0 P1 #13: Replay-idempotent `plan.yaml` ingestion (fail-closed if present
-        //    on disk but unreadable, symlinked, truncated >256 KiB, or invalid UTF-8!).
+        // 1. P1 #3 + PR 0 P1 #2: Replay-idempotent `plan.yaml` ingestion. Preserve transport &
+        //    containment errors (`SymlinkNotAllowed`, I/O) as `EngineError::Transport` so they are
+        //    NEVER misclassified as auto-recoverable `InvalidPlanYaml`!
         let plan_yaml_path = artifacts_root.join("plan.yaml");
         if self.transport.path_exists(&plan_yaml_path).await? {
             let (bytes, truncated) = self
                 .transport
                 .read_bounded_contained_file(&artifacts_root, "plan.yaml", 256 * 1024)
-                .await
-                .map_err(|e| {
-                    EngineError::InvalidPlanYaml(format!("failed reading plan.yaml: {e}"))
-                })?
+                .await?
                 .ok_or_else(|| {
-                    EngineError::InvalidPlanYaml(
+                    EngineError::InvalidState(
                         "plan.yaml could not be read as a regular contained file".into(),
                     )
                 })?;
@@ -7691,34 +7698,7 @@ impl FactoryEngine {
                     "pr-result.json exceeded maximum size (256 KiB)".into(),
                 ));
             }
-            #[derive(serde::Deserialize)]
-            #[serde(untagged)]
-            enum PrResultFile {
-                List(Vec<PrResultEntry>),
-                Wrapped { prs: Vec<PrResultEntry> },
-            }
-            #[derive(serde::Deserialize)]
-            struct PrResultEntry {
-                repo_id: String,
-                branch: String,
-                base_branch: String,
-                pr_number: u32,
-                #[serde(default)]
-                pr_url: Option<String>,
-                head_sha: String,
-                #[serde(default)]
-                merge_order: u32,
-                #[serde(default)]
-                parent_change_id: Option<String>,
-                #[serde(default)]
-                branch_point_sha: Option<String>,
-            }
-            let parsed: PrResultFile = serde_json::from_slice(&bytes)
-                .map_err(|e| EngineError::InvalidState(format!("malformed pr-result.json: {e}")))?;
-            let entries = match parsed {
-                PrResultFile::List(v) => v,
-                PrResultFile::Wrapped { prs } => prs,
-            };
+            let entries = parse_pr_result_json(&bytes)?;
             let topology = load_optional_topology(project)?;
             with_store(store, |s| {
                 let change = s
@@ -8291,14 +8271,21 @@ impl FactoryEngine {
             Ok(())
         })?;
 
+        // P0 #1: Strict `bridge-cursor.json` validation mirroring `factory-bridge.ts` (`takeoverActive`,
+        // propagating transport errors fail-closed instead of `.unwrap_or(false)`!).
         let stage_dir = self.work_root.join("stages").join(&stuck_attempt.id);
         let cursor_path = stage_dir.join("bridge-cursor.json");
-        if self
+        let cursor_exists = self
             .transport
             .path_exists(&cursor_path)
             .await
-            .unwrap_or(false)
-        {
+            .map_err(|e| {
+                EngineError::InvalidState(format!(
+                    "refusing teardown of `{}`: failed probing bridge-cursor.json ({e})",
+                    stuck_attempt.id
+                ))
+            })?;
+        if cursor_exists {
             let cursor_bytes = self
                 .transport
                 .read_bounded_contained_file(&stage_dir, "bridge-cursor.json", 64 * 1024)
@@ -8327,9 +8314,52 @@ impl FactoryEngine {
                     stuck_attempt.id
                 ))
             })?;
-            if val.get("takeover_active").and_then(|v| v.as_bool()) == Some(true) {
+            let obj = val.as_object().ok_or_else(|| {
+                EngineError::InvalidState(format!(
+                    "refusing teardown of `{}`: bridge-cursor.json must be a JSON object",
+                    stuck_attempt.id
+                ))
+            })?;
+            let is_non_neg_int = |k: &str| obj.get(k).and_then(|v| v.as_u64()).is_some();
+            let is_bool = |k: &str| obj.get(k).and_then(|v| v.as_bool()).is_some();
+            let is_non_neg_num = |k: &str| {
+                obj.get(k)
+                    .and_then(|v| v.as_f64())
+                    .is_some_and(|n| n.is_finite() && n >= 0.0)
+            };
+            let completed_verdict_ok = matches!(
+                obj.get("completedVerdict"),
+                None | Some(serde_json::Value::Null) | Some(serde_json::Value::String(_))
+            );
+            let pending_completion_ok = matches!(
+                obj.get("pendingCompletion"),
+                None | Some(serde_json::Value::Null) | Some(serde_json::Value::Object(_))
+            );
+            let aborted_ok = match obj.get("aborted") {
+                None | Some(serde_json::Value::Null) => true,
+                Some(v) => v.is_boolean(),
+            };
+            if !is_non_neg_int("inboxOffset")
+                || !is_non_neg_int("lastProcessedSeq")
+                || !is_bool("initialPromptSent")
+                || !is_bool("takeoverActive")
+                || !is_bool("stageCompleted")
+                || !completed_verdict_ok
+                || !pending_completion_ok
+                || !is_non_neg_num("cumulativeCostUsd")
+                || !is_bool("budgetExhausted")
+                || !aborted_ok
+                || !is_non_neg_int("modelIndex")
+                || !is_bool("failoverExhausted")
+            {
                 return Err(EngineError::InvalidState(format!(
-                    "refusing teardown of `{}`: Human Takeover is active in bridge-cursor.json",
+                    "refusing teardown of `{}`: bridge-cursor.json failed strict schema validation",
+                    stuck_attempt.id
+                )));
+            }
+            if obj["takeoverActive"].as_bool() == Some(true) {
+                return Err(EngineError::InvalidState(format!(
+                    "refusing teardown of `{}`: Human Takeover is active (`takeoverActive: true`) in bridge-cursor.json",
                     stuck_attempt.id
                 )));
             }
@@ -8648,24 +8678,41 @@ impl FactoryEngine {
         let is_pass = controller_attempt.verdict == Some(StageVerdict::Pass);
 
         if is_pass && transition == "reingest" {
+            // P0 #2 & P0 #3: Pre-check authentic verdict + strictly collect ALL declared outputs
+            // and verify EVERY repaired file's SHA-256 against controller ArtifactRecords BEFORE
+            // writing a single byte to the stuck stage's artifacts directory!
             let declared_outputs: std::collections::BTreeSet<String> =
-                parse_and_validate_workflow_v2(&run.workflow_yaml)
-                    .ok()
-                    .and_then(|wf| {
-                        find_stage_v2(
-                            &wf,
-                            &stuck_attempt.stage_id,
-                            stuck_attempt.change_id.is_some(),
-                        )
+                if !is_legacy_v1_yaml(&run.workflow_yaml) {
+                    parse_and_validate_workflow_v2(&run.workflow_yaml)
                         .ok()
-                        .map(|st| {
-                            st.outputs
-                                .iter()
-                                .map(|o| o.trim().trim_start_matches("artifacts/").to_string())
-                                .collect()
+                        .and_then(|wf| {
+                            find_stage_v2(
+                                &wf,
+                                &stuck_attempt.stage_id,
+                                stuck_attempt.change_id.is_some(),
+                            )
+                            .ok()
+                            .map(|st| {
+                                st.outputs
+                                    .iter()
+                                    .map(|o| o.trim().trim_start_matches("artifacts/").to_string())
+                                    .collect()
+                            })
                         })
-                    })
-                    .unwrap_or_default();
+                        .unwrap_or_default()
+                } else {
+                    parse_and_validate_workflow(&run.workflow_yaml)
+                        .ok()
+                        .and_then(|wf| {
+                            find_stage(&wf, &stuck_attempt.stage_id).ok().map(|st| {
+                                st.outputs
+                                    .iter()
+                                    .map(|o| o.trim().trim_start_matches("artifacts/").to_string())
+                                    .collect()
+                            })
+                        })
+                        .unwrap_or_default()
+                };
 
             let ctrl_artifacts_dir = self
                 .work_root
@@ -8687,130 +8734,119 @@ impl FactoryEngine {
                         .collect())
                 })?;
 
-            let mut repaired_records: Vec<ArtifactRecord> = Vec::new();
+            let mut staged_repairs: Vec<(String, Vec<u8>, ArtifactRecord)> = Vec::new();
             let mut repair_err: Option<String> = None;
 
-            if self
-                .transport
-                .path_exists(&ctrl_artifacts_dir)
-                .await
-                .unwrap_or(false)
-            {
-                match self.transport.list_dir(&ctrl_artifacts_dir).await {
+            if stuck_attempt.verdict.is_none() {
+                repair_err = Some(format!(
+                    "stuck attempt `{}` has no authentic completion verdict; retry_stage is required instead of reingest",
+                    stuck_attempt.id
+                ));
+            }
+
+            if repair_err.is_none() {
+                match self.transport.path_exists(&ctrl_artifacts_dir).await {
                     Err(e) => {
                         repair_err = Some(format!(
-                            "failed listing controller artifacts directory: {e}"
+                            "failed probing controller artifacts directory: {e}"
                         ));
                     }
-                    Ok(entries) => {
-                        if let Ok(meta) = std::fs::symlink_metadata(&stuck_artifacts_dir)
-                            && meta.file_type().is_symlink()
-                        {
+                    Ok(false) => {}
+                    Ok(true) => match self.transport.list_dir(&ctrl_artifacts_dir).await {
+                        Err(e) => {
                             repair_err = Some(format!(
-                                "refusing repair write: destination `{}` is a symlink",
-                                stuck_artifacts_dir.display()
+                                "failed listing controller artifacts directory: {e}"
                             ));
                         }
-                        if repair_err.is_none()
-                            && !entries.is_empty()
-                            && let Err(e) = self.transport.ensure_dir(&stuck_artifacts_dir).await
-                        {
-                            repair_err =
-                                Some(format!("failed ensuring destination artifacts dir: {e}"));
-                        }
-                        for entry in entries {
-                            if repair_err.is_some() {
-                                break;
-                            }
-                            if entry.contains('/')
-                                || entry.contains('\\')
-                                || entry == "."
-                                || entry == ".."
-                            {
-                                repair_err = Some(format!(
-                                    "rejected unsafe controller artifact filename `{entry}`"
-                                ));
-                                break;
-                            }
-                            if !declared_outputs.is_empty() && !declared_outputs.contains(&entry) {
-                                repair_err = Some(format!(
-                                    "controller emitted undeclared artifact `{entry}` (allowed outputs for stage `{}`: {:?})",
-                                    stuck_attempt.stage_id, declared_outputs
-                                ));
-                                break;
-                            }
-                            match self
-                                .transport
-                                .read_bounded_contained_file(
-                                    &ctrl_artifacts_dir,
-                                    &entry,
-                                    512 * 1024,
-                                )
-                                .await
-                            {
-                                Ok(Some((bytes, false))) => {
-                                    let actual_sha = factory_memory::sha256_hex(&bytes);
-                                    let rel_path = format!("artifacts/{entry}");
-                                    if let Some(rec) = ctrl_records.get(&rel_path)
-                                        && rec.sha256 != actual_sha
-                                    {
+                        Ok(entries) => {
+                            for entry in entries {
+                                if entry.contains('/')
+                                    || entry.contains('\\')
+                                    || entry == "."
+                                    || entry == ".."
+                                {
+                                    repair_err = Some(format!(
+                                        "rejected unsafe controller artifact filename `{entry}`"
+                                    ));
+                                    break;
+                                }
+                                if !declared_outputs.contains(&entry) {
+                                    repair_err = Some(format!(
+                                        "controller emitted undeclared artifact `{entry}` (declared outputs for stage `{}`: {:?})",
+                                        stuck_attempt.stage_id, declared_outputs
+                                    ));
+                                    break;
+                                }
+                                let rel_path = format!("artifacts/{entry}");
+                                let Some(rec) = ctrl_records.get(&rel_path) else {
+                                    repair_err = Some(format!(
+                                        "controller artifact `{rel_path}` has no recorded ArtifactEmitted digest; refusing unverified repair"
+                                    ));
+                                    break;
+                                };
+                                match self
+                                    .transport
+                                    .read_bounded_contained_file(
+                                        &ctrl_artifacts_dir,
+                                        &entry,
+                                        512 * 1024,
+                                    )
+                                    .await
+                                {
+                                    Ok(Some((bytes, false))) => {
+                                        let actual_sha = factory_memory::sha256_hex(&bytes);
+                                        if rec.sha256 != actual_sha {
+                                            repair_err = Some(format!(
+                                                "controller artifact `{rel_path}` SHA-256 mismatch (recorded {}, on-disk {actual_sha})",
+                                                rec.sha256
+                                            ));
+                                            break;
+                                        }
+                                        let mime = if entry.ends_with(".json") {
+                                            "application/json"
+                                        } else if entry.ends_with(".yaml")
+                                            || entry.ends_with(".yml")
+                                        {
+                                            "application/yaml"
+                                        } else {
+                                            "text/markdown"
+                                        };
+                                        staged_repairs.push((
+                                            entry.clone(),
+                                            bytes,
+                                            ArtifactRecord {
+                                                id: format!("art-{}", Uuid::new_v4().simple()),
+                                                attempt_id: stuck_attempt.id.clone(),
+                                                name: entry,
+                                                sha256: actual_sha,
+                                                rel_path,
+                                                mime_type: mime.into(),
+                                                created_at_ms: now_ms,
+                                            },
+                                        ));
+                                    }
+                                    Ok(Some((_, true))) => {
                                         repair_err = Some(format!(
-                                            "controller artifact `{rel_path}` SHA-256 mismatch (recorded {}, on-disk {actual_sha})",
-                                            rec.sha256
+                                            "controller artifact `{entry}` exceeded maximum repair size (512 KiB)"
                                         ));
                                         break;
                                     }
-                                    if let Err(e) = self
-                                        .transport
-                                        .write_file_atomic(
-                                            &stuck_artifacts_dir.join(&entry),
-                                            &bytes,
-                                        )
-                                        .await
-                                    {
+                                    Ok(None) => {
                                         repair_err = Some(format!(
-                                            "failed writing repaired artifact `{entry}`: {e}"
+                                            "controller artifact `{entry}` is not a regular contained file"
                                         ));
                                         break;
                                     }
-                                    let mime = if entry.ends_with(".json") {
-                                        "application/json"
-                                    } else if entry.ends_with(".yaml") || entry.ends_with(".yml") {
-                                        "application/yaml"
-                                    } else {
-                                        "text/markdown"
-                                    };
-                                    repaired_records.push(ArtifactRecord {
-                                        id: format!("art-{}", Uuid::new_v4().simple()),
-                                        attempt_id: stuck_attempt.id.clone(),
-                                        name: entry.clone(),
-                                        sha256: actual_sha,
-                                        rel_path,
-                                        mime_type: mime.into(),
-                                        created_at_ms: now_ms,
-                                    });
-                                }
-                                Ok(Some((_, true))) => {
-                                    repair_err = Some(format!(
-                                        "controller artifact `{entry}` exceeded maximum repair size (512 KiB)"
-                                    ));
-                                    break;
-                                }
-                                Ok(None) => {
-                                    repair_err = Some(format!(
-                                        "controller artifact `{entry}` is not a regular contained file"
-                                    ));
-                                    break;
-                                }
-                                Err(e) => {
-                                    repair_err = Some(format!(
-                                        "failed reading controller artifact `{entry}`: {e}"
-                                    ));
-                                    break;
+                                    Err(e) => {
+                                        repair_err = Some(format!(
+                                            "failed reading controller artifact `{entry}`: {e}"
+                                        ));
+                                        break;
+                                    }
                                 }
                             }
                         }
-                    }
+                    },
                 }
             }
 
@@ -8842,6 +8878,93 @@ impl FactoryEngine {
                 });
             }
 
+            let mut originals_backup: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+            let mut write_err: Option<String> = None;
+            if !staged_repairs.is_empty() {
+                if let Err(e) = self.transport.ensure_dir(&stuck_artifacts_dir).await {
+                    write_err = Some(format!("failed ensuring destination artifacts dir: {e}"));
+                }
+                for (entry, _, _) in &staged_repairs {
+                    if write_err.is_some() {
+                        break;
+                    }
+                    match self
+                        .transport
+                        .read_bounded_contained_file(&stuck_artifacts_dir, entry, 512 * 1024)
+                        .await
+                    {
+                        Ok(Some((prev_bytes, false))) => {
+                            originals_backup.push((entry.clone(), Some(prev_bytes)));
+                        }
+                        Ok(Some((_, true))) => {
+                            write_err = Some(format!(
+                                "existing destination artifact `{entry}` exceeded backup bound"
+                            ));
+                        }
+                        Ok(None) => {
+                            originals_backup.push((entry.clone(), None));
+                        }
+                        Err(e) => {
+                            write_err = Some(format!(
+                                "destination containment check failed for `{entry}`: {e}"
+                            ));
+                        }
+                    }
+                }
+                if write_err.is_none() {
+                    for (entry, bytes, _) in &staged_repairs {
+                        if let Err(e) = self
+                            .transport
+                            .write_file_atomic(&stuck_artifacts_dir.join(entry), bytes)
+                            .await
+                        {
+                            write_err =
+                                Some(format!("failed writing repaired artifact `{entry}`: {e}"));
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if let Some(w_err) = write_err {
+                for (entry, prev) in &originals_backup {
+                    if let Some(orig_bytes) = prev {
+                        let _ = self
+                            .transport
+                            .write_file_atomic(&stuck_artifacts_dir.join(entry), orig_bytes)
+                            .await;
+                    }
+                }
+                let diag = format!(
+                    "Controller repair write failed for stage `{}`: {w_err}",
+                    stuck_attempt.stage_id
+                );
+                with_store(store, |s| {
+                    s.commit_controller_diagnosis_atomic(
+                        &run.id,
+                        &controller_attempt.id,
+                        &stuck_attempt.stage_id,
+                        stuck_attempt.change_id.as_deref(),
+                        &diag,
+                        now_ms,
+                    )?;
+                    Ok(())
+                })?;
+                return Ok(StageAdvanceOutcome {
+                    decision: DagDecision::EscalateUnroutableBlocker {
+                        stage_id: stuck_attempt.stage_id.clone(),
+                        reason: diag,
+                    },
+                    launched_attempt: None,
+                    opened_gate: None,
+                    arch_report: None,
+                    docs_summary: None,
+                });
+            }
+
+            let repaired_records: Vec<ArtifactRecord> =
+                staged_repairs.into_iter().map(|(_, _, rec)| rec).collect();
+
             match with_store(store, |s| {
                 s.commit_controller_reingest_atomic(
                     &run.id,
@@ -8854,6 +8977,14 @@ impl FactoryEngine {
             }) {
                 Ok(()) => {}
                 Err(err) => {
+                    for (entry, prev) in &originals_backup {
+                        if let Some(orig_bytes) = prev {
+                            let _ = self
+                                .transport
+                                .write_file_atomic(&stuck_artifacts_dir.join(entry), orig_bytes)
+                                .await;
+                        }
+                    }
                     let diag = format!(
                         "Controller requested re-ingest (`{controller_summary}`), but stage `{}` is not eligible: {err}",
                         stuck_attempt.stage_id
@@ -8882,13 +9013,55 @@ impl FactoryEngine {
                 }
             }
 
+            // P0 #4: Verify and read EFFECTIVE POST-REPAIR completion inputs AFTER repair commit!
+            let (post_llm_arch, post_docs_diff, post_mem_props) = match self
+                .read_verified_completion_inputs_on_transport(store, &stuck_attempt.id)
+                .await
+            {
+                Ok(inputs) => inputs,
+                Err(err) => {
+                    let diag = format!(
+                        "Controller repaired artifacts (`{controller_summary}`), but post-repair completion input verification failed: {err}"
+                    );
+                    with_store(store, |s| {
+                        s.escalate_run_if_attempt_current_unconsumed(
+                            &run.id,
+                            &stuck_attempt.id,
+                            Some(&diag),
+                            now_ms,
+                        )?;
+                        s.record_intervention_reason(
+                            &run.id,
+                            Some(&controller_attempt.id),
+                            &diag,
+                            now_ms,
+                        )?;
+                        Ok(())
+                    })?;
+                    return Ok(StageAdvanceOutcome {
+                        decision: DagDecision::EscalateUnroutableBlocker {
+                            stage_id: stuck_attempt.stage_id.clone(),
+                            reason: diag,
+                        },
+                        launched_attempt: None,
+                        opened_gate: None,
+                        arch_report: None,
+                        docs_summary: None,
+                    });
+                }
+            };
+
+            let eff_arch = post_llm_arch.or(llm_arch_report);
+            let eff_docs = post_docs_diff.as_deref().or(docs_diff_artifact);
+            let eff_mem = post_mem_props.as_deref().or(memory_proposals_json);
+
             match Box::pin(self.advance_after_stage_completion(
                 store,
                 &run.id,
                 &stuck_attempt.id,
-                llm_arch_report,
-                docs_diff_artifact,
-                memory_proposals_json,
+                eff_arch,
+                eff_docs,
+                eff_mem,
             ))
             .await
             {
@@ -8925,7 +9098,6 @@ impl FactoryEngine {
                 }
             }
         }
-
         if is_pass && transition == "retry_stage" {
             let (next_attempt_no, max_retries, persona, stage_label, board_column, base_prompt) =
                 match self.prepare_retry_stage_metadata(
@@ -9023,7 +9195,9 @@ impl FactoryEngine {
                 parent_attempt_id: Some(stuck_attempt.id.clone()),
                 transition_reason: Some("controller_retry".into()),
                 node_id: Some(run.node_id.clone()),
-                harness_id: Some(run.harness_id.clone()),
+                // P1 #6: Leave attempt-level harness override unset so normal stage-resolution
+                // precedence (`stage.harness -> run.harness_id -> project -> global`) applies!
+                harness_id: None,
                 persona_id: Some(persona.id.clone()),
                 mux_handle: None,
                 last_event_offset: 0,
@@ -9098,6 +9272,106 @@ impl FactoryEngine {
         })
     }
 
+    /// SHA-256 verify and read post-repair completion artifacts (`arch-check.json`, `docs-diff.md`,
+    /// `memory-proposals.json`) via `self.transport` after controller repair publication (PR 0 P0 #4).
+    async fn read_verified_completion_inputs_on_transport(
+        &self,
+        store: &Mutex<FactoryStore>,
+        attempt_id: &str,
+    ) -> EngineResult<(Option<ArchCheckReport>, Option<String>, Option<String>)> {
+        const MAX_CHECK_ARTIFACT_BYTES: usize = 256 * 1024;
+        let records: Vec<ArtifactRecord> = with_store(store, |s| {
+            Ok(s.list_artifacts()?
+                .into_iter()
+                .filter(|a| a.attempt_id == attempt_id)
+                .collect())
+        })?;
+        let artifacts_dir = self
+            .work_root
+            .join("stages")
+            .join(attempt_id)
+            .join("artifacts");
+
+        async fn read_one(
+            transport: &dyn NodeTransport,
+            records: &[ArtifactRecord],
+            artifacts_dir: &Path,
+            filename: &str,
+            max_bytes: usize,
+        ) -> EngineResult<Option<Vec<u8>>> {
+            let rel = format!("artifacts/{filename}");
+            let rec_opt = records.iter().find(|r| r.rel_path == rel);
+            match transport
+                .read_bounded_contained_file(artifacts_dir, filename, max_bytes)
+                .await?
+            {
+                Some((bytes, false)) if !bytes.is_empty() => {
+                    if let Some(rec) = rec_opt {
+                        let actual = factory_memory::sha256_hex(&bytes);
+                        if actual != rec.sha256 {
+                            return Err(EngineError::InvalidState(format!(
+                                "post-repair artifact `{rel}` SHA-256 mismatch (recorded {}, on-disk {actual})",
+                                rec.sha256
+                            )));
+                        }
+                    }
+                    Ok(Some(bytes))
+                }
+                Some((_, true)) => Err(EngineError::InvalidState(format!(
+                    "{filename} exceeded {max_bytes}-byte bound"
+                ))),
+                _ => {
+                    if rec_opt.is_some() {
+                        Err(EngineError::InvalidState(format!(
+                            "registered artifact `{rel}` missing on disk"
+                        )))
+                    } else {
+                        Ok(None)
+                    }
+                }
+            }
+        }
+
+        let llm_arch = match read_one(
+            self.transport.as_ref(),
+            &records,
+            &artifacts_dir,
+            "arch-check.json",
+            MAX_CHECK_ARTIFACT_BYTES,
+        )
+        .await?
+        {
+            Some(bytes) => Some(serde_json::from_slice(&bytes).map_err(|e| {
+                EngineError::InvalidState(format!("malformed arch-check.json: {e}"))
+            })?),
+            None => None,
+        };
+        let docs_diff = read_one(
+            self.transport.as_ref(),
+            &records,
+            &artifacts_dir,
+            "docs-diff.md",
+            MAX_CHECK_ARTIFACT_BYTES,
+        )
+        .await?
+        .map(|b| String::from_utf8_lossy(&b).into_owned());
+        let mem_props = match read_one(
+            self.transport.as_ref(),
+            &records,
+            &artifacts_dir,
+            "memory-proposals.json",
+            MAX_CHECK_ARTIFACT_BYTES,
+        )
+        .await?
+        {
+            Some(bytes) => Some(String::from_utf8(bytes).map_err(|e| {
+                EngineError::InvalidState(format!("non-UTF-8 memory-proposals.json: {e}"))
+            })?),
+            None => None,
+        };
+        Ok((llm_arch, docs_diff, mem_props))
+    }
+
     #[allow(clippy::type_complexity)]
     fn prepare_retry_stage_metadata(
         &self,
@@ -9161,6 +9435,13 @@ impl FactoryEngine {
                     prompt,
                 )
             } else {
+                let legacy_max_retries = parse_and_validate_workflow(&run.workflow_yaml)
+                    .ok()
+                    .and_then(|wf| {
+                        find_stage(&wf, &stuck_attempt.stage_id)
+                            .ok()
+                            .map(|st| st.max_retries.saturating_add(1))
+                    });
                 let pid = stuck_attempt.persona_id.clone().ok_or_else(|| {
                     EngineError::InvalidState(format!(
                         "stage `{}` has no persona to retry",
@@ -9174,7 +9455,7 @@ impl FactoryEngine {
                 );
                 (
                     pid,
-                    None,
+                    legacy_max_retries,
                     stuck_attempt.stage_label.clone(),
                     stuck_attempt.board_column,
                     prompt,
@@ -9302,7 +9583,8 @@ impl FactoryEngine {
                     parent_attempt_id: Some(stuck_attempt.id.clone()),
                     transition_reason: Some("operator_retry".into()),
                     node_id: Some(run.node_id.clone()),
-                    harness_id: Some(run.harness_id.clone()),
+                    // P1 #6: Preserve stage-specific harness selection precedence on operator retry!
+                    harness_id: None,
                     persona_id: Some(persona.id.clone()),
                     mux_handle: None,
                     last_event_offset: 0,
@@ -9901,6 +10183,40 @@ fn build_v2_stage_prompt_fallback(
             req.slug, req.title, req.description
         ),
     }
+}
+
+/// Production `pr-result.json` entry contract shared between ingestion and schema tests (PR 0 P2).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct PrResultEntryJson {
+    pub repo_id: String,
+    pub branch: String,
+    pub base_branch: String,
+    pub pr_number: u32,
+    #[serde(default)]
+    pub pr_url: Option<String>,
+    pub head_sha: String,
+    #[serde(default)]
+    pub merge_order: u32,
+    #[serde(default)]
+    pub parent_change_id: Option<String>,
+    #[serde(default)]
+    pub branch_point_sha: Option<String>,
+}
+
+/// Parse a `pr-result.json` artifact (either a JSON array or `{"prs": [...]}`).
+pub fn parse_pr_result_json(bytes: &[u8]) -> EngineResult<Vec<PrResultEntryJson>> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum PrResultFile {
+        List(Vec<PrResultEntryJson>),
+        Wrapped { prs: Vec<PrResultEntryJson> },
+    }
+    let parsed: PrResultFile = serde_json::from_slice(bytes)
+        .map_err(|e| EngineError::InvalidState(format!("malformed pr-result.json: {e}")))?;
+    Ok(match parsed {
+        PrResultFile::List(v) => v,
+        PrResultFile::Wrapped { prs } => prs,
+    })
 }
 
 /// Render a canonical, parser-verified `plan.yaml` example using actual repository slugs (PR 0 P1 #12).

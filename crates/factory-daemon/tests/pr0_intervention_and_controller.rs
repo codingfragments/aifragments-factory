@@ -334,13 +334,21 @@ async fn pr0_plan_schema_prompt_auto_controller_reingest_and_operator_intervene(
     assert!(ctrl_prompt.contains("requirement_id: todoapp"));
     assert!(ctrl_prompt.contains("transition=\"reingest\""));
 
-    // 4. Controller repairs `plan.yaml` and calls `StageCompleted(verdict="pass", transition="reingest")`!
+    // 4. Controller emits a digest-verified `plan.yaml` via `ArtifactEmitted` and calls `StageCompleted(verdict="pass", transition="reingest")`!
     let fixed_plan_yaml = "plan_version: 1\nsummary: Repaired TodoApp multi-change plan\nchanges:\n  - id: change-1-foundation\n    title: Foundation & DB\n    target_repos: [\"todoapp\"]\n    depends_on: []\n    acceptance_criteria: [\"tests pass\"]\n";
     let ctrl_fixed_path = ctrl_stage_dir.join("artifacts/plan.yaml");
     std::fs::create_dir_all(ctrl_fixed_path.parent().unwrap()).unwrap();
     std::fs::write(&ctrl_fixed_path, fixed_plan_yaml).unwrap();
+    let fixed_sha = factory_memory::sha256_hex(fixed_plan_yaml.as_bytes());
     let ctrl_ev = format!(
-        "{}\n",
+        "{}\n{}\n",
+        serde_json::to_string(&HarnessEvent::ArtifactEmitted {
+            name: "plan.yaml".into(),
+            rel_path: "artifacts/plan.yaml".into(),
+            sha256: fixed_sha,
+            ts_ms: now_ms + 95,
+        })
+        .unwrap(),
         serde_json::to_string(&HarnessEvent::StageCompleted {
             verdict: StageVerdict::Pass,
             transition: Some("reingest".into()),
@@ -541,8 +549,11 @@ async fn pr0_regression_bounds_abort_parity_schema_roundtrip_and_guards() {
     assert_eq!(parsed_plan.changes[0].target_repos, vec!["todoapp"]);
 
     let sample_pr = factory_engine::render_canonical_pr_result_example("repo-123");
-    let parsed_pr: serde_json::Value = serde_json::from_str(&sample_pr).unwrap();
-    assert_eq!(parsed_pr[0]["repo_id"], "repo-123");
+    let parsed_pr = factory_engine::parse_pr_result_json(sample_pr.as_bytes()).expect(
+        "canonical pr-result.json prompt example must pass production parse_pr_result_json",
+    );
+    assert_eq!(parsed_pr.len(), 1);
+    assert_eq!(parsed_pr[0].repo_id, "repo-123");
 
     // 2. P2 #1: Reserved stage ID `factory-controller-recover` is rejected in workflow YAML!
     let colliding_yaml =
@@ -833,6 +844,179 @@ async fn pr0_regression_bounds_abort_parity_schema_roundtrip_and_guards() {
             .unwrap();
         assert_eq!(req.status, RequirementStatus::Archived);
     }
+
+    // 6. P0 #1 (r2): Takeover active in `bridge-cursor.json` (`takeoverActive: true`) MUST veto
+    //    operator retry teardown EVEN BEFORE SQLite has projected takeover!
+    let r_tk = app
+        .clone()
+        .oneshot(
+            Request::post("/api/requirements/start")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&StartRequirementRequest {
+                        project_id: project_id.clone(),
+                        title: "Takeover cursor veto test".into(),
+                        description: "Verify takeoverActive: true vetoes teardown".into(),
+                        target_repo_ids: vec![repo_id.clone()],
+                        work_kind: Some(RequirementWorkKind::Story),
+                        workflow_yaml: Some(PLAN_ONLY_V2_YAML.to_string()),
+                        workflow_id: None,
+                        harness_id: None,
+                        node_id: None,
+                        node_group_id: None,
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let tk_started: StartRequirementResponse = json_body(r_tk).await;
+    {
+        let store = state.store.lock().unwrap();
+        store
+            .escalate_run_if_attempt_current_unconsumed(
+                &tk_started.run_id,
+                &tk_started.attempt_id,
+                Some("stuck for takeover veto test"),
+                now_ms + 300,
+            )
+            .unwrap();
+    }
+    let tk_stage_dir = work_root.join("stages").join(&tk_started.attempt_id);
+    std::fs::write(
+        tk_stage_dir.join("bridge-cursor.json"),
+        serde_json::json!({
+            "inboxOffset": 0,
+            "lastProcessedSeq": 0,
+            "initialPromptSent": true,
+            "takeoverActive": true,
+            "stageCompleted": false,
+            "completedVerdict": null,
+            "pendingCompletion": null,
+            "cumulativeCostUsd": 0.0,
+            "budgetExhausted": false,
+            "aborted": false,
+            "modelIndex": 0,
+            "failoverExhausted": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let r_tk_retry = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/runs/{}/intervene", tk_started.run_id))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"action":"retry_stage"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        r_tk_retry.status().is_client_error(),
+        "takeoverActive: true in bridge-cursor.json MUST veto teardown & retry publication"
+    );
+    {
+        let store = state.store.lock().unwrap();
+        assert_eq!(
+            store
+                .list_stage_attempts(Some(&tk_started.run_id))
+                .unwrap()
+                .len(),
+            1,
+            "no retry attempt may be published when bridge-cursor.json vetoes teardown"
+        );
+        assert!(
+            !store
+                .is_attempt_process_exited(&tk_started.attempt_id)
+                .unwrap()
+        );
+    }
+
+    // 7. P1 #1 & P1 #3 (r2): Unrecognized transition key auto-spawns controller; if controller
+    //    crashes & exits, operator `retry_stage` cleanly retires the dead controller & launches attempt #2!
+    let r_unr = app
+        .clone()
+        .oneshot(
+            Request::post("/api/requirements/start")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&StartRequirementRequest {
+                        project_id: project_id.clone(),
+                        title: "Unrecognized transition + crashed controller".into(),
+                        description:
+                            "Exercise EscalateRecoverableTransition & crashed controller recovery"
+                                .into(),
+                        target_repo_ids: vec![repo_id.clone()],
+                        work_kind: Some(RequirementWorkKind::Story),
+                        workflow_yaml: Some(PLAN_ONLY_V2_YAML.to_string()),
+                        workflow_id: None,
+                        harness_id: None,
+                        node_id: None,
+                        node_group_id: None,
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let unr_started: StartRequirementResponse = json_body(r_unr).await;
+    let unr_dir = work_root.join("stages").join(&unr_started.attempt_id);
+    std::fs::write(
+        unr_dir.join("events.jsonl"),
+        format!(
+            "{}\n",
+            serde_json::to_string(&HarnessEvent::StageCompleted {
+                verdict: StageVerdict::Pass,
+                transition: Some("nonexistent_transition_key".into()),
+                summary: "wrong key".into(),
+                ts_ms: now_ms + 400,
+            })
+            .unwrap()
+        ),
+    )
+    .unwrap();
+    watcher::reconcile_stage_dir(&state, &unr_started.attempt_id, false)
+        .await
+        .unwrap();
+
+    let dead_ctrl_id = {
+        let store = state.store.lock().unwrap();
+        store
+            .list_stage_attempts(Some(&unr_started.run_id))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.stage_id == CONTROLLER_RECOVER_STAGE_ID)
+            .expect("unrecognized transition key must auto-spawn factory-controller")
+            .id
+    };
+    // Simulate the controller crashing unexpectedly before completing!
+    {
+        let store = state.store.lock().unwrap();
+        store
+            .mark_attempt_process_exited_atomic(&unr_started.run_id, &dead_ctrl_id, now_ms + 450)
+            .unwrap();
+    }
+    // Operator invokes `retry_stage` -> must retire the crashed controller and launch plan #2!
+    let r_after_ctrl_crash = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/runs/{}/intervene", unr_started.run_id))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"action":"retry_stage","note":"use transition=pass"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r_after_ctrl_crash.status(),
+        StatusCode::OK,
+        "operator retry_stage must cleanly retire a crashed/exited controller instead of permanently blocking"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

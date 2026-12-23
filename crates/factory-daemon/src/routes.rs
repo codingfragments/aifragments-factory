@@ -3127,18 +3127,27 @@ async fn post_intervene_run(
 
     let note = req.note.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
-    // P0 #7: Route `InterveneAction::Abort` through the exact same durable abort implementation
-    // as `POST /api/runs/{id}/abort` (with takeover veto preserved)!
+    // P0 #7 & P1 #5: Validate closure reason BEFORE dispatching any abort commands, route
+    // through `abort_run_holding_lock` with takeover veto, and surface any dispatch warnings!
     if req.action == InterveneAction::Abort {
-        let abort_reason = note.unwrap_or("operator_intervention_abort");
-        let _closed = abort_run_holding_lock(&state, &run_id, abort_reason, true).await?;
+        let abort_reason = validate_close_reason(note, "aborted")?
+            .unwrap_or_else(|| "operator_intervention_abort".to_string());
+        let closed = abort_run_holding_lock(&state, &run_id, &abort_reason, true).await?;
+        let message = if closed.dispatch_failures.is_empty() {
+            "Run aborted and archived cleanly by operator intervention".into()
+        } else {
+            format!(
+                "Run aborted and archived, with harness stop warning(s): {}",
+                closed.dispatch_failures.join("; ")
+            )
+        };
         return Ok(Json(InterveneRunResponse {
             ok: true,
             run_id,
             action: InterveneAction::Abort,
             attempt_id: None,
             gate_id: None,
-            message: "Run aborted and archived cleanly by operator intervention".into(),
+            message,
         }));
     }
 

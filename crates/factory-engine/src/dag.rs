@@ -36,6 +36,12 @@ pub enum DagDecision {
         stage_id: String,
         reason: String,
     },
+    /// Typed escalation strictly for unrecognized workflow transition keys emitted by a harness
+    /// stage — eligible for bounded automatic `factory-controller` recovery (PR 0 P1 #1).
+    EscalateRecoverableTransition {
+        stage_id: String,
+        reason: String,
+    },
     EscalateNeedsHuman {
         stage_id: String,
     },

@@ -1617,31 +1617,119 @@ function validatePlanYamlStructure(raw: string): string | null {
   if (!hasSummary || !summaryNonEmpty) {
     errors.push("top-level `summary` must be a non-empty string");
   }
+function parseYamlFlowValue(src: string, start: number): { value: unknown; next: number } | null {
+  let i = start;
+  const skipWs = () => {
+    while (i < src.length && /\s/.test(src[i])) i++;
+  };
+  skipWs();
+  if (i >= src.length) return null;
+  const ch = src[i];
+  if (ch === "[") {
+    i++;
+    const arr: unknown[] = [];
+    skipWs();
+    if (src[i] === "]") return { value: arr, next: i + 1 };
+    while (i < src.length) {
+      const item = parseYamlFlowValue(src, i);
+      if (!item) return null;
+      arr.push(item.value);
+      i = item.next;
+      skipWs();
+      if (src[i] === ",") {
+        i++;
+        skipWs();
+        if (src[i] === "]") return { value: arr, next: i + 1 };
+      } else if (src[i] === "]") {
+        return { value: arr, next: i + 1 };
+      } else {
+        return null;
+      }
+    }
+    return null;
+  }
+  if (ch === "{") {
+    i++;
+    const obj: Record<string, unknown> = {};
+    skipWs();
+    if (src[i] === "}") return { value: obj, next: i + 1 };
+    while (i < src.length) {
+      skipWs();
+      const keyRes = parseYamlFlowValue(src, i);
+      if (!keyRes || typeof keyRes.value !== "string") return null;
+      i = keyRes.next;
+      skipWs();
+      if (src[i] !== ":") return null;
+      i++;
+      const valRes = parseYamlFlowValue(src, i);
+      if (!valRes) return null;
+      obj[keyRes.value] = valRes.value;
+      i = valRes.next;
+      skipWs();
+      if (src[i] === ",") {
+        i++;
+        skipWs();
+        if (src[i] === "}") return { value: obj, next: i + 1 };
+      } else if (src[i] === "}") {
+        return { value: obj, next: i + 1 };
+      } else {
+        return null;
+      }
+    }
+    return null;
+  }
+  if (ch === '"' || ch === "'") {
+    const quote = ch;
+    i++;
+    let out = "";
+    while (i < src.length) {
+      if (quote === '"' && src[i] === "\\" && i + 1 < src.length) {
+        out += src[i + 1];
+        i += 2;
+        continue;
+      }
+      if (src[i] === quote) {
+        return { value: out, next: i + 1 };
+      }
+      out += src[i++];
+    }
+    return null;
+  }
+  // Unquoted scalar up to flow delimiter `,`, `]`, `}`, or `:`
+  let raw = "";
+  while (i < src.length && ![",", "]", "}", ":"].includes(src[i])) {
+    raw += src[i++];
+  }
+  const t = raw.trim();
+  if (!t) return null;
+  if (/^-?\d+$/.test(t)) return { value: Number.parseInt(t, 10), next: i };
+  if (t === "true") return { value: true, next: i };
+  if (t === "false") return { value: false, next: i };
+  if (t === "null" || t === "~") return { value: null, next: i };
+  return { value: t, next: i };
+}
+
   if (changesLineIdx === -1) {
     errors.push("top-level `changes:` list is required");
     return formatPlanSchemaError(errors);
   }
 
-  // Handle inline flow `changes: [...]`
+  // Handle inline flow `changes: [...]` (supporting both strict JSON and unquoted YAML flow syntax!)
   if (changesInlineValue.startsWith("[")) {
-    if (changesInlineValue === "[]") {
-      errors.push("top-level `changes` must be a non-empty list");
+    const parsedFlow = parseYamlFlowValue(changesInlineValue, 0);
+    if (!parsedFlow || !Array.isArray(parsedFlow.value)) {
+      errors.push("top-level `changes` flow list could not be parsed");
       return formatPlanSchemaError(errors);
     }
-    try {
-      const parsedChanges = JSON.parse(changesInlineValue);
-      return validateParsedPlanObject({
-        plan_version: planVersion ?? 0,
-        summary: summaryNonEmpty ? "ok" : "",
-        changes: parsedChanges,
-      });
-    } catch {
-      // Unquoted flow YAML list — allow coordinator's serde_yaml to perform full parse if top-level keys passed.
-      return errors.length > 0 ? formatPlanSchemaError(errors) : null;
-    }
+    return validateParsedPlanObject({
+      plan_version: planVersion ?? 0,
+      summary: summaryNonEmpty ? "ok" : "",
+      changes: parsedFlow.value,
+    });
   }
 
-  // Split block `changes:` into individual Change item line slices based on the first `- ` indent!
+  // Split block `changes:` into individual Change item line slices based on the first `- ` indent
+  // (supporting both indented `  - id:` and indentless `- id:` YAML sequences!).
   const changeBlocks: string[][] = [];
   let itemIndent: number | null = null;
   let currentBlock: string[] | null = null;
@@ -1676,20 +1764,35 @@ function validatePlanYamlStructure(raw: string): string | null {
     return formatPlanSchemaError(errors);
   }
 
-  // Validate EVERY individual Change block for non-empty `id`, `title`, and non-empty `target_repos`!
+  // Validate EVERY individual Change block strictly at its direct-property indentation (so nested
+  // sub-object fields NEVER masquerade as Change `id`/`title`/`target_repos`!).
   changeBlocks.forEach((block, idx) => {
+    const firstDash = block[0].match(/^(\s*)-\s*(.*)$/);
+    // Handle flow-mapping Change entry `- {id: c1, title: T, target_repos: [r]}`
+    if (firstDash && firstDash[2].trim().startsWith("{")) {
+      const flowRes = parseYamlFlowValue(firstDash[2].trim(), 0);
+      const subErr = validateParsedPlanObject({
+        plan_version: 1,
+        summary: "ok",
+        changes: flowRes ? [flowRes.value] : [],
+      });
+      if (subErr) {
+        errors.push(`changes[${idx}] invalid flow mapping`);
+      }
+      return;
+    }
+
     let hasId = false;
     let hasTitle = false;
     let targetRepos: string[] | null = null;
-    const baseIndent = itemIndent ?? 0;
+    let entryPropIndent: number | null = null;
 
     for (let li = 0; li < block.length; li++) {
       let line = block[li];
       if (li === 0) {
-        // Normalize leading `- key: val` to `  key: val` at the entry's property indent
-        const firstDash = line.match(/^(\s*)-\s+(.*)$/);
-        if (firstDash) {
-          line = `${" ".repeat(firstDash[1].length + 2)}${firstDash[2]}`;
+        const dm = line.match(/^(\s*-\s+)(.*)$/);
+        if (dm && dm[2].trim().length > 0) {
+          line = `${" ".repeat(dm[1].length)}${dm[2]}`;
         } else {
           continue;
         }
@@ -1697,8 +1800,11 @@ function validatePlanYamlStructure(raw: string): string | null {
       const keyMatch = line.match(/^(\s+)([A-Za-z0-9_-]+)\s*:\s*(.*)$/);
       if (!keyMatch) continue;
       const keyIndent = keyMatch[1].length;
-      // Only inspect direct properties of the Change object (not nested sub-objects)
-      if (keyIndent < baseIndent + 1) continue;
+      if (entryPropIndent === null) {
+        entryPropIndent = keyIndent;
+      }
+      // Strictly match ONLY direct properties of THIS Change mapping (ignore deeper nested objects!)
+      if (keyIndent !== entryPropIndent) continue;
       const k = keyMatch[2];
       const v = keyMatch[3].replace(/\s+#.*$/, "").trim();
       if (k === "id" && stripYamlScalarQuotes(v).length > 0) {
@@ -1717,11 +1823,13 @@ function validatePlanYamlStructure(raw: string): string | null {
             const sub = block[j];
             if (/^\s*(#.*)?$/.test(sub)) continue;
             const subIndent = sub.match(/^(\s*)/)?.[1].length ?? 0;
-            if (subIndent <= keyIndent) break;
-            const itemMatch = sub.match(/^\s*-\s+(.+)$/);
-            if (itemMatch) {
-              const cleaned = stripYamlScalarQuotes(itemMatch[1].replace(/\s+#.*$/, ""));
+            const itemMatch = sub.match(/^(\s*)-\s+(.+)$/);
+            // Support both indented (`    - repo`) AND indentless (`  - repo`) sequences under `target_repos:`!
+            if (itemMatch && subIndent >= keyIndent) {
+              const cleaned = stripYamlScalarQuotes(itemMatch[2].replace(/\s+#.*$/, ""));
               if (cleaned.length > 0) collected.push(cleaned);
+            } else if (subIndent <= keyIndent) {
+              break;
             }
           }
           targetRepos = collected;
@@ -1739,7 +1847,23 @@ function validatePlanYamlStructure(raw: string): string | null {
   return errors.length > 0 ? formatPlanSchemaError(errors) : null;
 }
 
-function readContainedRegularPlanYaml(artifactsDir: string): { present: boolean; content?: string; error?: string } {
+function readContainedRegularPlanYaml(
+  artifactsDir: string
+): { present: boolean; content?: string; error?: string } {
+  // Reject symlinked artifacts root BEFORE resolving or opening any file inside it!
+  let dirStat: fs.Stats;
+  try {
+    dirStat = fs.lstatSync(artifactsDir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return { present: false };
+    }
+    return { present: true, error: `Failed inspecting artifacts directory: ${String(err)}` };
+  }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    return { present: true, error: "stage artifacts directory must be a real non-symlink directory" };
+  }
+
   const planYamlPath = path.join(artifactsDir, "plan.yaml");
   let lstat: fs.Stats;
   try {
@@ -1753,21 +1877,47 @@ function readContainedRegularPlanYaml(artifactsDir: string): { present: boolean;
   if (lstat.isSymbolicLink() || !lstat.isFile()) {
     return { present: true, error: "artifacts/plan.yaml must be a regular non-symlink file" };
   }
-  if (lstat.size > MAX_PLAN_YAML_BYTES) {
-    return {
-      present: true,
-      error: `artifacts/plan.yaml exceeds maximum size (${MAX_PLAN_YAML_BYTES} bytes)`,
-    };
+
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+  let fd: number;
+  try {
+    fd = fs.openSync(planYamlPath, flags);
+  } catch (err) {
+    return { present: true, error: `Failed opening artifacts/plan.yaml safely: ${String(err)}` };
   }
   try {
-    const realRoot = fs.realpathSync(artifactsDir);
-    const realFile = fs.realpathSync(planYamlPath);
-    if (realFile !== path.join(realRoot, "plan.yaml")) {
-      return { present: true, error: "artifacts/plan.yaml resolves outside stage artifacts directory" };
+    const fstat = fs.fstatSync(fd);
+    if (!fstat.isFile()) {
+      return { present: true, error: "artifacts/plan.yaml is not a regular file" };
     }
-    return { present: true, content: fs.readFileSync(realFile, "utf8") };
+    if (fstat.size > MAX_PLAN_YAML_BYTES) {
+      return {
+        present: true,
+        error: `artifacts/plan.yaml exceeds maximum size (${MAX_PLAN_YAML_BYTES} bytes)`,
+      };
+    }
+    const buf = Buffer.allocUnsafe(MAX_PLAN_YAML_BYTES + 1);
+    let total = 0;
+    while (total < buf.length) {
+      const n = fs.readSync(fd, buf, total, buf.length - total, total);
+      if (n === 0) break;
+      total += n;
+    }
+    if (total > MAX_PLAN_YAML_BYTES) {
+      return {
+        present: true,
+        error: `artifacts/plan.yaml exceeded maximum size (${MAX_PLAN_YAML_BYTES} bytes) while reading`,
+      };
+    }
+    return { present: true, content: buf.subarray(0, total).toString("utf8") };
   } catch (err) {
     return { present: true, error: `Failed reading artifacts/plan.yaml: ${String(err)}` };
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // ignore close error
+    }
   }
 }
 
