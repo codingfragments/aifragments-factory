@@ -805,7 +805,15 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
-    // Ordered merge path MUST also fail closed with zero `merge_pr` calls on partial normalized evidence!
+    // Ordered merge path MUST also fail closed with zero `merge_pr` calls on partial normalized evidence
+    // even when PR #101's persisted state is already `Approved` (proving `check_active_merge_policy_and_checks`
+    // is what blocks it, not `self.state == Open`)!
+    {
+        let s = app_state.store.lock().unwrap();
+        let mut approved_pr = s.get_change_repo_pr("pr-101").unwrap().unwrap();
+        approved_pr.state = ChangePrState::Approved;
+        s.upsert_change_repo_pr(&approved_pr).unwrap();
+    }
     let ordered_res = app_state
         .engine
         .execute_ordered_change_merge(&app_state.store, &run.id, &ch1.id, now_ms)
@@ -813,6 +821,12 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
         .unwrap();
     assert!(!ordered_res);
     assert!(mock_state.lock().unwrap().recorded_merge_modes.is_empty());
+    {
+        let s = app_state.store.lock().unwrap();
+        let mut open_pr = s.get_change_repo_pr("pr-101").unwrap().unwrap();
+        open_pr.state = ChangePrState::Open;
+        s.upsert_change_repo_pr(&open_pr).unwrap();
+    }
     {
         let mut st_g = mock_state.lock().unwrap();
         st_g.review_status = Some(PrReviewStatus::None);
