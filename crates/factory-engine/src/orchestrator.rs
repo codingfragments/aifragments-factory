@@ -4626,24 +4626,35 @@ impl FactoryEngine {
 
             let resp = plugin
                 .merge_pr(&PrMergeRequest {
-                    repo_path,
+                    repo_path: repo_path.clone(),
                     pr_number: pr_num,
                     merge_mode: effective_merge_mode,
                     expected_head_sha: expected_head.clone(),
                     config: serde_json::json!({}),
                 })
                 .await?;
-            // P0 #5: Require explicit matching base branch, head SHA, non-pending status, & merge commit SHA!
-            if !resp.merged
-                || resp.pending
-                || resp.merge_commit_sha.is_none()
-                || resp.merged_into_branch.as_deref() != Some(default_branch)
-                || resp.head_sha.as_deref() != Some(expected_head.as_str())
-            {
+            // P0 #1b & P0 #5: Shared strict confirmation (rejects whitespace SHAs and revalidates
+            // `already_merged_externally` via a fresh poll + RFC-004 §5.2 validator!).
+            let Some(repo_ref) = repo else {
                 return Ok(false);
-            }
+            };
+            let Ok((confirmed_merge_sha, _)) =
+                Self::confirm_merge_response_and_revalidate_external(
+                    plugin.as_ref(),
+                    &pr,
+                    repo_ref,
+                    parent_state,
+                    &repo_path,
+                    pr_num,
+                    expected_head,
+                    &resp,
+                )
+                .await
+            else {
+                return Ok(false);
+            };
             pr.state = ChangePrState::Merged;
-            pr.merge_commit_sha = resp.merge_commit_sha;
+            pr.merge_commit_sha = Some(confirmed_merge_sha);
             pr.updated_at_ms = now_ms;
             with_store(store, |s| {
                 s.upsert_change_repo_pr(&pr)?;
@@ -4903,6 +4914,7 @@ impl FactoryEngine {
                     store,
                     run_id,
                     Some(&new_control_keys),
+                    Some(&before_queued_ids),
                     now_ms,
                 )
                 .await?;
@@ -4911,27 +4923,31 @@ impl FactoryEngine {
         Ok(outcome)
     }
 
-    /// Strict fail-closed check of CI greenness + per-repo `RepoApprovalPolicy` (P1 #10).
+    /// Strict fail-closed check of CI greenness + per-repo `RepoApprovalPolicy` (P0 #1a / P1 #10).
+    /// Falls back to the legacy aggregate boolean ONLY when BOTH `checks_green` and `review_status`
+    /// are absent (`None`). When either normalized field is provided, missing fields fail closed!
     fn check_active_merge_policy_and_checks(
         repo: &Repository,
         pr_number: u32,
         live: &factory_plugins::PrPollResponse,
     ) -> EngineResult<()> {
-        let checks_green = match live.checks_green {
-            Some(v) => v,
-            None => live.approved_and_green_for_head_and_base,
-        };
+        if live.checks_green.is_none() && live.review_status.is_none() {
+            if live.approved_and_green_for_head_and_base {
+                return Ok(());
+            }
+            return Err(EngineError::InvalidState(format!(
+                "PR #{pr_number} does not satisfy legacy approval/CI eligibility"
+            )));
+        }
+
+        let checks_green = live.checks_green.unwrap_or(false);
         if !checks_green {
             return Err(EngineError::InvalidState(format!(
                 "PR #{pr_number} cannot be merged because CI checks are failing, pending, or unverifiable"
             )));
         }
 
-        let review_status = match live.review_status {
-            Some(st) => st,
-            None if live.approved_and_green_for_head_and_base => PrReviewStatus::Approved,
-            None => PrReviewStatus::Unknown,
-        };
+        let review_status = live.review_status.unwrap_or(PrReviewStatus::Unknown);
 
         match (repo.approval_policy, review_status) {
             (_, PrReviewStatus::ChangesRequested) => Err(EngineError::InvalidState(format!(
@@ -4954,6 +4970,59 @@ impl FactoryEngine {
                 PrReviewStatus::Approved | PrReviewStatus::None,
             )
             | (RepoApprovalPolicy::RequireApproved, PrReviewStatus::Approved) => Ok(()),
+        }
+    }
+
+    /// Shared strict merge-response verifier used by BOTH `execute_ordered_change_merge` and
+    /// `active_merge_pr` (P0 #1b): rejects pending merges, whitespace SHAs, and mismatched
+    /// head/base, and re-polls + validates `already_merged_externally` under RFC-004 §5.2!
+    #[allow(clippy::too_many_arguments)]
+    async fn confirm_merge_response_and_revalidate_external(
+        plugin: &dyn PrSensorPlugin,
+        pr: &ChangeRepoPr,
+        repo: &Repository,
+        parent_pr_state: Option<ChangePrState>,
+        repo_path: &str,
+        pr_number: u32,
+        expected_sha: &str,
+        resp: &factory_plugins::PrMergeResponse,
+    ) -> EngineResult<(String, bool)> {
+        if resp.pending {
+            return Err(EngineError::InvalidState(format!(
+                "remote queued/deferred merge for PR #{pr_number} instead of confirming final merge"
+            )));
+        }
+        let confirmed_sha = resp
+            .merge_commit_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if !resp.merged
+            || confirmed_sha.is_none()
+            || resp.merged_into_branch.as_deref() != Some(repo.default_branch.as_str())
+            || resp.head_sha.as_deref() != Some(expected_sha)
+        {
+            return Err(EngineError::InvalidState(format!(
+                "PR #{pr_number} merge did not confirm expected head `{expected_sha}` into `{}` with a non-empty merge commit SHA",
+                repo.default_branch
+            )));
+        }
+        if resp.already_merged_externally {
+            let verify_live = plugin
+                .poll_pr(&PrPollRequest {
+                    change_id: pr.change_id.clone(),
+                    repo_id: pr.repo_id.clone(),
+                    repo_path: repo_path.to_string(),
+                    pr_number,
+                    cursor_json: pr.cursor_json.clone(),
+                    config: serde_json::json!({}),
+                })
+                .await?;
+            let validated_sha =
+                Self::validate_live_external_merge_for_pr(pr, repo, parent_pr_state, &verify_live)?;
+            Ok((validated_sha, true))
+        } else {
+            Ok((confirmed_sha.unwrap().to_string(), false))
         }
     }
 
@@ -5620,48 +5689,20 @@ impl FactoryEngine {
                     config: serde_json::json!({}),
                 })
                 .await?;
-            if resp.pending {
-                return Err(EngineError::InvalidState(format!(
-                    "remote queued/deferred merge for PR #{pr_number} instead of confirming final merge"
-                )));
-            }
-            let confirmed_sha = resp
-                .merge_commit_sha
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if !resp.merged
-                || confirmed_sha.is_none()
-                || resp.merged_into_branch.as_deref() != Some(repo.default_branch.as_str())
-                || resp.head_sha.as_deref() != Some(expected_sha)
-            {
-                return Err(EngineError::InvalidState(format!(
-                    "PR #{pr_number} merge did not confirm expected head `{expected_sha}` into `{}`",
-                    repo.default_branch
-                )));
-            }
-            if resp.already_merged_externally {
-                let verify_live = plugin
-                    .poll_pr(&PrPollRequest {
-                        change_id: change.id.clone(),
-                        repo_id: pr.repo_id.clone(),
-                        repo_path,
-                        pr_number,
-                        cursor_json: pr.cursor_json.clone(),
-                        config: serde_json::json!({}),
-                    })
-                    .await?;
-                merge_commit_sha = Self::validate_live_external_merge_for_pr(
+            let (confirmed_sha, was_external) =
+                Self::confirm_merge_response_and_revalidate_external(
+                    plugin.as_ref(),
                     &pr,
                     &repo,
                     parent_pr_state,
-                    &verify_live,
-                )?;
-                already_merged_externally = true;
-            } else {
-                already_merged_externally = false;
-                merge_commit_sha = confirmed_sha.unwrap().to_string();
-            }
+                    &repo_path,
+                    pr_number,
+                    expected_sha,
+                    &resp,
+                )
+                .await?;
+            already_merged_externally = was_external;
+            merge_commit_sha = confirmed_sha;
         }
 
         let before_idle_children: std::collections::BTreeMap<
@@ -5788,8 +5829,10 @@ impl FactoryEngine {
         run_id: &str,
         now_ms: i64,
     ) -> EngineResult<usize> {
-        self.reconcile_selected_v2_control_actions_for_run(store, run_id, None, now_ms)
-            .await
+        Box::pin(
+            self.reconcile_selected_v2_control_actions_for_run(store, run_id, None, None, now_ms),
+        )
+        .await
     }
 
     async fn reconcile_selected_v2_control_actions_for_run(
@@ -5797,6 +5840,7 @@ impl FactoryEngine {
         store: &Mutex<FactoryStore>,
         run_id: &str,
         only_keys: Option<&std::collections::BTreeSet<String>>,
+        skip_queued_ids: Option<&std::collections::BTreeSet<String>>,
         now_ms: i64,
     ) -> EngineResult<usize> {
         let (workflow_opt, actions) = with_store(store, |s| {
@@ -5982,9 +6026,13 @@ impl FactoryEngine {
                                     store, run_id, cid, now_ms,
                                 )
                                 .await?;
-                                self.advance_change_loop_after_merge(
-                                    store, run_id, &workflow, now_ms,
-                                )
+                                Box::pin(self.advance_change_loop_after_merge_scoped(
+                                    store,
+                                    run_id,
+                                    &workflow,
+                                    skip_queued_ids,
+                                    now_ms,
+                                ))
                                 .await?;
                                 clear_intent = true;
                             }
@@ -6016,8 +6064,14 @@ impl FactoryEngine {
                         )
                         .await?;
                     }
-                    self.advance_change_loop_after_merge(store, run_id, &workflow, now_ms)
-                        .await?;
+                    Box::pin(self.advance_change_loop_after_merge_scoped(
+                        store,
+                        run_id,
+                        &workflow,
+                        skip_queued_ids,
+                        now_ms,
+                    ))
+                    .await?;
                     clear_intent = true;
                 }
                 "cancel_run" => {
@@ -7441,6 +7495,29 @@ impl FactoryEngine {
         workflow: &WorkflowSpecV2,
         now_ms: i64,
     ) -> EngineResult<StageAdvanceOutcome> {
+        Box::pin(self.schedule_ready_changes_in_loop_scoped(
+            store,
+            project,
+            requirement,
+            run,
+            workflow,
+            None,
+            now_ms,
+        ))
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn schedule_ready_changes_in_loop_scoped(
+        &self,
+        store: &Mutex<FactoryStore>,
+        project: &Project,
+        requirement: &Requirement,
+        run: &Run,
+        workflow: &WorkflowSpecV2,
+        skip_queued_ids: Option<&std::collections::BTreeSet<String>>,
+        now_ms: i64,
+    ) -> EngineResult<StageAdvanceOutcome> {
         self.assert_run_pinned_to_transport(run)?;
         let (plan_to_activate, materialized_changes, fanout_attempts) = self
             .prepare_change_loop_entry(
@@ -7479,10 +7556,10 @@ impl FactoryEngine {
             Ok(())
         })?;
 
-        // P1 #3: Dispatch through canonical FIFO draining so older parked attempts ALWAYS take
-        // precedence over newly materialized Changes (never jumping the queue!).
+        // P1 #3 & P1 #5: Dispatch through canonical FIFO draining while respecting any targeted
+        // skip-set so targeted wait evaluation never launches pre-existing unrelated queued siblings!
         let launched = self
-            .drain_eligible_queued_attempts_for_run(store, &run.id)
+            .drain_eligible_queued_attempts_for_run_scoped(store, &run.id, skip_queued_ids)
             .await?;
         let first_launched = launched.into_iter().next();
 
@@ -7633,10 +7710,22 @@ impl FactoryEngine {
         store: &Mutex<FactoryStore>,
         run_id: &str,
     ) -> EngineResult<Vec<StageAttempt>> {
+        self.drain_eligible_queued_attempts_for_run_scoped(store, run_id, None)
+            .await
+    }
+
+    async fn drain_eligible_queued_attempts_for_run_scoped(
+        &self,
+        store: &Mutex<FactoryStore>,
+        run_id: &str,
+        skip_queued_ids: Option<&std::collections::BTreeSet<String>>,
+    ) -> EngineResult<Vec<StageAttempt>> {
         let queued: Vec<StageAttempt> = with_store(store, |s| {
             Ok(s.list_eligible_queued_harness_attempts_fifo()?
                 .into_iter()
-                .filter(|a| a.run_id == run_id)
+                .filter(|a| {
+                    a.run_id == run_id && skip_queued_ids.is_none_or(|skip| !skip.contains(&a.id))
+                })
                 .collect())
         })?;
         let mut launched = Vec::new();
@@ -7657,11 +7746,24 @@ impl FactoryEngine {
         Ok(launched)
     }
 
+    #[allow(dead_code)]
     async fn advance_change_loop_after_merge(
         &self,
         store: &Mutex<FactoryStore>,
         run_id: &str,
         workflow: &WorkflowSpecV2,
+        now_ms: i64,
+    ) -> EngineResult<()> {
+        self.advance_change_loop_after_merge_scoped(store, run_id, workflow, None, now_ms)
+            .await
+    }
+
+    async fn advance_change_loop_after_merge_scoped(
+        &self,
+        store: &Mutex<FactoryStore>,
+        run_id: &str,
+        workflow: &WorkflowSpecV2,
+        skip_queued_ids: Option<&std::collections::BTreeSet<String>>,
         now_ms: i64,
     ) -> EngineResult<()> {
         let (all_merged, ctx_opt) = with_store(store, |s| {
@@ -7827,17 +7929,18 @@ impl FactoryEngine {
         }
 
         if let Some(((project, requirement), run)) = ctx_opt {
-            // P1 #1: Propagate scheduling errors so callers NEVER clear `post_merge` on failure!
-            let _ = self
-                .schedule_ready_changes_in_loop(
-                    store,
-                    &project,
-                    &requirement,
-                    &run,
-                    workflow,
-                    now_ms,
-                )
-                .await?;
+            // P1 #1 & P1 #5: Propagate scheduling errors and preserve targeted skip-set so
+            // pre-existing unrelated queued sibling attempts are never launched during targeted wait eval!
+            let _ = Box::pin(self.schedule_ready_changes_in_loop_scoped(
+                store,
+                &project,
+                &requirement,
+                &run,
+                workflow,
+                skip_queued_ids,
+                now_ms,
+            ))
+            .await?;
         }
         Ok(())
     }

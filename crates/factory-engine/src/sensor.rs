@@ -432,23 +432,19 @@ pub fn evaluate_poll_batch_in_store_on_node(
         if resp.live_state == Some(ChangePrState::ClosedWithoutMerge) {
             live_closed_pr_ids.insert(pr_row.id.clone());
         }
-        // P0 #1 / P1 #10: Honor per-repo `approval_policy` whenever the plugin provides normalized
-        // `checks_green` / `review_status` evidence (falling back to the legacy aggregate boolean
-        // ONLY when both normalized fields are absent, never letting it override `RequireApproved`!).
+        // P0 #1a / P1 #10: Fall back to the legacy aggregate boolean ONLY when BOTH normalized
+        // fields (`review_status` and `checks_green`) are absent (`None`). Whenever either
+        // normalized field is supplied, any missing normalized field fails closed!
         let policy_verified = {
             let repo_policy = repos_by_id
                 .get(&pr_row.repo_id)
                 .map(|r| r.approval_policy)
                 .unwrap_or_default();
-            if resp.review_status.is_some() || resp.checks_green.is_some() {
-                let checks_ok = resp
-                    .checks_green
-                    .unwrap_or(resp.approved_and_green_for_head_and_base);
-                let review_st = match resp.review_status {
-                    Some(st) => st,
-                    None if resp.approved_and_green_for_head_and_base => PrReviewStatus::Approved,
-                    None => PrReviewStatus::Unknown,
-                };
+            if resp.review_status.is_none() && resp.checks_green.is_none() {
+                resp.approved_and_green_for_head_and_base
+            } else {
+                let checks_ok = resp.checks_green.unwrap_or(false);
+                let review_st = resp.review_status.unwrap_or(PrReviewStatus::Unknown);
                 let review_ok = matches!(
                     (repo_policy, review_st),
                     (
@@ -460,8 +456,6 @@ pub fn evaluate_poll_batch_in_store_on_node(
                     )
                 );
                 checks_ok && review_ok
-            } else {
-                resp.approved_and_green_for_head_and_base
             }
         };
         approved_verified_by_pr_id.insert(pr_row.id.clone(), policy_verified);

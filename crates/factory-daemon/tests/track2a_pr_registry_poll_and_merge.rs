@@ -85,11 +85,14 @@ struct MockPrState {
     base_branch: String,
     state: ChangePrState,
     title: String,
-    checks_green: bool,
+    checks_green: Option<bool>,
     checks_summary: PrChecksSummary,
-    review_status: PrReviewStatus,
+    review_status: Option<PrReviewStatus>,
+    force_legacy_approved: bool,
     poll_calls: u32,
     fail_next_poll: bool,
+    whitespace_merge_sha: bool,
+    simulate_external_merge_race: bool,
     recorded_merge_modes: Vec<MergeMode>,
 }
 
@@ -116,14 +119,13 @@ impl PrSensorPlugin for ProgrammablePrPlugin {
                 message: "simulated GitHub API timeout".into(),
             });
         }
-        let approved_and_green =
-            st.checks_green && matches!(st.review_status, PrReviewStatus::Approved);
-        // Simulate GitHub plugin behavior for already-merged solo PRs (legacy aggregate `true`
-        // even when `review_status == None`), proving `RequireApproved` rejects it authoritatively!
-        let legacy_agg = approved_and_green
+        let approved_and_green = st.checks_green == Some(true)
+            && matches!(st.review_status, Some(PrReviewStatus::Approved));
+        let legacy_agg = st.force_legacy_approved
+            || approved_and_green
             || (st.state == ChangePrState::Merged
-                && st.checks_green
-                && st.review_status == PrReviewStatus::None);
+                && st.checks_green == Some(true)
+                && st.review_status == Some(PrReviewStatus::None));
         let events = if st.state == ChangePrState::Merged {
             vec![ExternalEvent::PrMerged {
                 change_id: req.change_id.clone(),
@@ -147,8 +149,8 @@ impl PrSensorPlugin for ProgrammablePrPlugin {
             approved_and_green_for_head_and_base: legacy_agg,
             pr_title: Some(st.title.clone()),
             checks_summary: Some(st.checks_summary.clone()),
-            checks_green: Some(st.checks_green),
-            review_status: Some(st.review_status),
+            checks_green: st.checks_green,
+            review_status: st.review_status,
         })
     }
     async fn retarget_base(&self, _req: &PrRetargetBaseRequest) -> PluginResult<()> {
@@ -156,6 +158,31 @@ impl PrSensorPlugin for ProgrammablePrPlugin {
     }
     async fn merge_pr(&self, req: &PrMergeRequest) -> PluginResult<PrMergeResponse> {
         let mut st = self.state.lock().unwrap();
+        if st.whitespace_merge_sha {
+            st.whitespace_merge_sha = false;
+            return Ok(PrMergeResponse {
+                merged: true,
+                already_merged_externally: false,
+                pending: false,
+                merge_commit_sha: Some("   ".into()),
+                merged_into_branch: Some(st.base_branch.clone()),
+                head_sha: Some(req.expected_head_sha.clone()),
+            });
+        }
+        if st.simulate_external_merge_race {
+            st.simulate_external_merge_race = false;
+            // Remote was merged externally with unverified review_status -> fresh poll MUST fail validation!
+            st.state = ChangePrState::Merged;
+            st.review_status = Some(PrReviewStatus::Unknown);
+            return Ok(PrMergeResponse {
+                merged: true,
+                already_merged_externally: true,
+                pending: false,
+                merge_commit_sha: Some("race-merge-sha".into()),
+                merged_into_branch: Some(st.base_branch.clone()),
+                head_sha: Some(req.expected_head_sha.clone()),
+            });
+        }
         st.recorded_merge_modes.push(req.merge_mode);
         st.state = ChangePrState::Merged;
         Ok(PrMergeResponse {
@@ -239,16 +266,19 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
         base_branch: "main".into(),
         state: ChangePrState::Open,
         title: "feat: ship Track 2A PR Registry".into(),
-        checks_green: true,
+        checks_green: Some(true),
         checks_summary: PrChecksSummary {
             passed: 4,
             failed: 0,
             pending: 0,
             total: 4,
         },
-        review_status: PrReviewStatus::None, // Solo repo: no required-review rule!
+        review_status: Some(PrReviewStatus::None), // Solo repo: no required-review rule!
+        force_legacy_approved: false,
         poll_calls: 0,
         fail_next_poll: false,
+        whitespace_merge_sha: false,
+        simulate_external_merge_race: false,
         recorded_merge_modes: vec![],
     }));
     let pr_plugin: Arc<dyn PrSensorPlugin> = Arc::new(ProgrammablePrPlugin {
@@ -750,8 +780,9 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
         s.upsert_change(&ch_back).unwrap();
     }
 
-    // 4f. Guardrail: `PrReviewStatus::Unknown` fails closed on Active Merge (409 — P1 #10)!
-    mock_state.lock().unwrap().review_status = PrReviewStatus::Unknown;
+    // 4f. Guardrail: `PrReviewStatus::Unknown` AND missing `review_status: None` with
+    //     `checks_green: Some(true)` + legacy `approved_and_green: true` BOTH fail closed (409 — P0 #1a)!
+    mock_state.lock().unwrap().review_status = Some(PrReviewStatus::Unknown);
     let (st, _) = send_json(
         &app,
         "POST",
@@ -760,7 +791,25 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
-    mock_state.lock().unwrap().review_status = PrReviewStatus::None;
+    {
+        let mut st_g = mock_state.lock().unwrap();
+        st_g.review_status = None;
+        st_g.checks_green = Some(true);
+        st_g.force_legacy_approved = true;
+    }
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/prs/pr-101/merge",
+        Some(serde_json::json!({ "expected_head_sha": "sha-head-101" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    {
+        let mut st_g = mock_state.lock().unwrap();
+        st_g.review_status = Some(PrReviewStatus::None);
+        st_g.force_legacy_approved = false;
+    }
 
     // 4g. Guardrail: Remote-node ownership mismatch rejects Poll & Merge BEFORE calling plugin (409 — P0 #4)!
     let calls_before_remote = mock_state.lock().unwrap().poll_calls;
@@ -819,7 +868,7 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
     }
 
     // 5. Guardrail: Failing CI checks return 409 Conflict!
-    mock_state.lock().unwrap().checks_green = false;
+    mock_state.lock().unwrap().checks_green = Some(false);
     let (st, _) = send_json(
         &app,
         "POST",
@@ -828,7 +877,7 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
-    mock_state.lock().unwrap().checks_green = true;
+    mock_state.lock().unwrap().checks_green = Some(true);
 
     // 6. Guardrail: Strict `require_approved` policy rejects `review_status == None` on BOTH
     //    Active Merge AND external-merge detection even when legacy `approved_and_green == true` (P0 #1)!
@@ -980,6 +1029,63 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
             .unwrap();
     }
 
+    // 7b. Guardrail: Whitespace `merge_commit_sha` AND unverified `already_merged_externally` race
+    //     both fail closed without marking PR #101 Merged (409 — P0 #1b)!
+    mock_state.lock().unwrap().whitespace_merge_sha = true;
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/prs/pr-101/merge",
+        Some(serde_json::json!({ "expected_head_sha": "sha-head-101" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    mock_state.lock().unwrap().simulate_external_merge_race = true;
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/prs/pr-101/merge",
+        Some(serde_json::json!({ "expected_head_sha": "sha-head-101" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    {
+        let mut st_g = mock_state.lock().unwrap();
+        st_g.state = ChangePrState::Open;
+        st_g.review_status = Some(PrReviewStatus::None);
+    }
+
+    // 7c. Seed a pre-existing eligible `Queued` sibling harness attempt on `ch-2` to prove P1 #5
+    //     nested scheduling isolation (targeted merge of `ch-1` MUST NOT launch `att-sibling-queued`)!
+    {
+        let s = app_state.store.lock().unwrap();
+        s.upsert_stage_attempt(&StageAttempt {
+            id: "att-sibling-queued".into(),
+            run_id: run.id.clone(),
+            change_id: Some(ch2.id.clone()),
+            stage_id: "implement".into(),
+            stage_kind: StageKind::Harness,
+            board_column: SemanticBoardColumn::Implement,
+            stage_label: Some("Implement Sibling".into()),
+            attempt_no: 1,
+            persona_id: Some("careful-implementer".into()),
+            harness_id: Some("pi-plain".into()),
+            node_id: Some(NodeId::local()),
+            status: StageAttemptStatus::Queued,
+            mux_handle: None,
+            last_event_offset: 0,
+            verdict: None,
+            outcome_transition: None,
+            transition_reason: None,
+            intervention_reason: None,
+            parent_attempt_id: None,
+            started_at_ms: now_ms - 500,
+            ended_at_ms: None,
+        })
+        .unwrap();
+    }
+
     // 8. Happy path: Solo-repo Active Merge succeeds with workflow's `MergeMode::Rebase`,
     //    marks PR #101 Merged, consumes pending ExternalWait immediately, and marks Change 1 Merged!
     let (st, body) = send_json(
@@ -1033,6 +1139,15 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
                 .iter()
                 .any(|e| e.mem_key == "control/pending_action/sibling_unrelated")
         );
+        // P1 #5: Pre-existing queued sibling attempt on `ch-2` remained Queued (never drained by targeted merge)!
+        let sib_after = s
+            .list_stage_attempts(Some(&run.id))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == "att-sibling-queued")
+            .unwrap();
+        assert_eq!(sib_after.status, StageAttemptStatus::Queued);
+        assert!(sib_after.mux_handle.is_none());
     }
 
     // 9. Demo-mode isolation: daemon in demo_mode rejects live PR poll & merge with 409 (P2 #3)!
