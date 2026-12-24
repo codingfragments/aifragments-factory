@@ -6177,14 +6177,54 @@ async fn delete_project(
     let mut created_tombstones: Vec<std::path::PathBuf> = Vec::new();
     let mut stage_tombstone =
         |dir: std::path::PathBuf, scope_kind: &'static str| -> Result<(), ApiError> {
-            let is_real_dir = std::fs::symlink_metadata(&dir)
-                .map(|m| !m.file_type().is_symlink() && m.is_dir())
-                .unwrap_or(false);
-            if !is_real_dir {
+            let meta = match std::fs::symlink_metadata(&dir) {
+                Ok(m) => m,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(err) => {
+                    for p in created_tombstones.drain(..) {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    return Err(ApiError::Internal(format!(
+                        "failed inspecting memory scope directory `{}`: {err}",
+                        dir.display()
+                    )));
+                }
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Ok(());
             }
             let marker_path = dir.join(factory_memory::RETIRED_MEMORY_SCOPE_MARKER);
-            let existed = std::fs::symlink_metadata(&marker_path).is_ok();
+            let existed = match std::fs::symlink_metadata(&marker_path) {
+                Ok(m) => {
+                    // Never downgrade an existing `project_qualified` marker to `legacy_repo`!
+                    if scope_kind == "legacy_repo"
+                        && !m.file_type().is_symlink()
+                        && m.is_file()
+                        && let Ok(existing_raw) = std::fs::read_to_string(&marker_path)
+                        && serde_json::from_str::<serde_json::Value>(&existing_raw)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("scope_kind")
+                                    .and_then(|k| k.as_str())
+                                    .map(|k| k == "project_qualified")
+                            })
+                            .unwrap_or(false)
+                    {
+                        return Ok(());
+                    }
+                    true
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(err) => {
+                    for p in created_tombstones.drain(..) {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    return Err(ApiError::Internal(format!(
+                        "failed inspecting retired memory tombstone `{}`: {err}",
+                        marker_path.display()
+                    )));
+                }
+            };
             let marker_body = serde_json::json!({
                 "scope_kind": scope_kind,
                 "retired_project_id": pre_project.id,

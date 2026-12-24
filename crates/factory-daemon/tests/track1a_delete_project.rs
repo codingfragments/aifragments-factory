@@ -762,7 +762,148 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
                 .any(|p| p.id == p_ro.project.id),
             "project MUST remain intact in SQLite when tombstone write fails"
         );
+
+        // (d) Inaccessible parent `projects/` directory (metadata PermissionDenied, NOT NotFound)
+        //     MUST ALSO fail DELETE before committing SQLite deletion!
+        let ro_parent = root_ro.join("projects");
+        std::fs::set_permissions(&ro_parent, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let r_inacc = app
+            .clone()
+            .oneshot(
+                Request::delete(format!("/api/projects/{}", p_ro.project.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        std::fs::set_permissions(&ro_parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            r_inacc.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "inaccessible parent directory metadata error MUST fail DELETE rather than failing open"
+        );
+        assert!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .list_projects()
+                .unwrap()
+                .iter()
+                .any(|p| p.id == p_ro.project.id)
+        );
     }
+
+    // (e) P1 #3b sequential delete: deleting project `seqalpha` (with `repos/seqalpha/r1/notes.md`),
+    //     then deleting another project whose repo slug is `seqalpha` on the SAME root MUST NOT
+    //     downgrade `repos/seqalpha/.factory-retired` from `project_qualified` to `legacy_repo`!
+    let root_seq = tmp.join("mem-root-seq");
+    std::fs::create_dir_all(root_seq.join("repos/seqalpha/r1")).unwrap();
+    std::fs::write(
+        root_seq.join("repos/seqalpha/r1/notes.md"),
+        "# Old SeqAlpha\n",
+    )
+    .unwrap();
+    let src_s1 = tmp.join("src-s1");
+    let src_s2 = tmp.join("src-s2");
+    init_git_repo(&src_s1);
+    init_git_repo(&src_s2);
+    let p_s1: CreateProjectResponse = json_body(
+        app.clone()
+            .oneshot(
+                Request::post("/api/projects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&CreateProjectRequest {
+                            slug: "seqalpha".into(),
+                            name: "SeqAlpha".into(),
+                            memory_root: Some(root_seq.to_string_lossy().into_owned()),
+                            trust_project_pi: false,
+                            strict_arch_blocking: false,
+                            default_harness_id: None,
+                            repositories: vec![CreateRepositoryInput {
+                                slug: "r1".into(),
+                                local_path: src_s1.to_string_lossy().into_owned(),
+                                git_url: None,
+                                rel_path: None,
+                                default_branch: "main".into(),
+                                arch_role: "web".into(),
+                                in_repo_memory_paths: vec![],
+                            }],
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        app.clone()
+            .oneshot(
+                Request::delete(format!("/api/projects/{}", p_s1.project.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let p_s2: CreateProjectResponse = json_body(
+        app.clone()
+            .oneshot(
+                Request::post("/api/projects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&CreateProjectRequest {
+                            slug: "seqbeta".into(),
+                            name: "SeqBeta".into(),
+                            memory_root: Some(root_seq.to_string_lossy().into_owned()),
+                            trust_project_pi: false,
+                            strict_arch_blocking: false,
+                            default_harness_id: None,
+                            repositories: vec![CreateRepositoryInput {
+                                slug: "seqalpha".into(),
+                                local_path: src_s2.to_string_lossy().into_owned(),
+                                git_url: None,
+                                rel_path: None,
+                                default_branch: "main".into(),
+                                arch_role: "api".into(),
+                                in_repo_memory_paths: vec![],
+                            }],
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        app.clone()
+            .oneshot(
+                Request::delete(format!("/api/projects/{}", p_s2.project.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let marker_after = std::fs::read_to_string(
+        root_seq
+            .join("repos/seqalpha")
+            .join(factory_memory::RETIRED_MEMORY_SCOPE_MARKER),
+    )
+    .unwrap();
+    assert!(
+        marker_after.contains("project_qualified"),
+        "later repo-slug deletion MUST NOT downgrade existing project_qualified marker: {marker_after}"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
