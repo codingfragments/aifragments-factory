@@ -615,4 +615,58 @@ impl FactoryClient {
             .await?;
         Self::decode_json(resp).await
     }
+
+    pub async fn list_prs(
+        &self,
+        project_id: Option<&str>,
+        state: Option<&str>,
+        include_superseded: bool,
+    ) -> CliResult<ListPrsResponse> {
+        let mut url = self.endpoint(&["api", "prs"])?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            if let Some(p) = project_id {
+                pairs.append_pair("project_id", p);
+            }
+            if let Some(s) = state {
+                pairs.append_pair("state", s);
+            }
+            if include_superseded {
+                pairs.append_pair("include_superseded", "true");
+            }
+        }
+        let resp = self.http.get(url).send().await?;
+        Self::decode_json(resp).await
+    }
+
+    pub async fn poll_single_pr(&self, pr_id: &str) -> CliResult<PollPrResponse> {
+        Self::check_id(pr_id)?;
+        let resp = self
+            .http
+            .post(self.endpoint(&["api", "prs", pr_id, "poll"])?)
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
+    pub async fn poll_prs(&self, req: &PollPrRequest) -> CliResult<PollPrResponse> {
+        let resp = self
+            .http
+            .post(self.endpoint(&["api", "prs", "poll"])?)
+            .json(req)
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
+    pub async fn merge_pr(&self, pr_id: &str, req: &MergePrRequest) -> CliResult<MergePrResponse> {
+        Self::check_id(pr_id)?;
+        let resp = self
+            .http
+            .post(self.endpoint(&["api", "prs", pr_id, "merge"])?)
+            .json(req)
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
 }

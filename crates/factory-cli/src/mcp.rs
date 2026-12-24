@@ -536,6 +536,7 @@ mod tests {
                     default_branch: "main".into(),
                     arch_role: "api".into(),
                     in_repo_memory_paths: vec![],
+                    approval_policy: Default::default(),
                 }],
             )
             .unwrap();

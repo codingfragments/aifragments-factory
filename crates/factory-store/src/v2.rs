@@ -287,6 +287,11 @@ impl FactoryStore {
     pub fn upsert_change_repo_pr(&self, pr: &ChangeRepoPr) -> StoreResult<()> {
         let restack_s = encode_enum(&pr.restack_state)?;
         let state_s = encode_enum(&pr.state)?;
+        let checks_summary_json = pr
+            .checks_summary
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         self.with_write_tx(|tx| {
             let existing: Option<(String, String, String, String)> = tx
                 .query_row(
@@ -306,16 +311,21 @@ impl FactoryStore {
             tx.execute(
                 "INSERT INTO change_repo_prs (
                     id, run_id, plan_id, change_id, repo_id, repo_slug, branch, base_branch,
-                    merge_order, pr_number, pr_url, expected_head_sha, remote_head_sha,
+                    merge_order, pr_number, pr_url, pr_title, checks_summary_json,
+                    last_polled_at_ms, last_poll_error, expected_head_sha, remote_head_sha,
                     pre_push_remote_sha, pending_push_head_sha, parent_change_id, branch_point_sha,
                     restack_state, merge_commit_sha, state, cursor_json, updated_at_ms
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
                  ON CONFLICT(id) DO UPDATE SET
                     base_branch = excluded.base_branch,
                     merge_order = excluded.merge_order,
                     pr_number = COALESCE(excluded.pr_number, change_repo_prs.pr_number),
                     pr_url = COALESCE(excluded.pr_url, change_repo_prs.pr_url),
+                    pr_title = COALESCE(excluded.pr_title, change_repo_prs.pr_title),
+                    checks_summary_json = COALESCE(excluded.checks_summary_json, change_repo_prs.checks_summary_json),
+                    last_polled_at_ms = COALESCE(excluded.last_polled_at_ms, change_repo_prs.last_polled_at_ms),
+                    last_poll_error = excluded.last_poll_error,
                     expected_head_sha = excluded.expected_head_sha,
                     remote_head_sha = excluded.remote_head_sha,
                     pre_push_remote_sha = excluded.pre_push_remote_sha,
@@ -339,6 +349,10 @@ impl FactoryStore {
                     pr.merge_order,
                     pr.pr_number,
                     pr.pr_url,
+                    pr.pr_title,
+                    checks_summary_json,
+                    pr.last_polled_at_ms,
+                    pr.last_poll_error,
                     pr.expected_head_sha,
                     pr.remote_head_sha,
                     pr.pre_push_remote_sha,
@@ -356,78 +370,46 @@ impl FactoryStore {
         })
     }
 
+    pub fn get_change_repo_pr(&self, pr_id: &str) -> StoreResult<Option<ChangeRepoPr>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, run_id, plan_id, change_id, repo_id, repo_slug, branch, base_branch,
+                    merge_order, pr_number, pr_url, pr_title, checks_summary_json,
+                    last_polled_at_ms, last_poll_error, expected_head_sha, remote_head_sha,
+                    pre_push_remote_sha, pending_push_head_sha, parent_change_id, branch_point_sha,
+                    restack_state, merge_commit_sha, state, cursor_json, updated_at_ms
+             FROM change_repo_prs WHERE id = ?1",
+        )?;
+        let raw = stmt
+            .query_row(params![pr_id], map_change_repo_pr_row)
+            .optional()?;
+        raw.map(decode_change_repo_pr_row).transpose()
+    }
+
     pub fn list_change_repo_prs(&self, change_id: Option<&str>) -> StoreResult<Vec<ChangeRepoPr>> {
         let sql = if change_id.is_some() {
             "SELECT id, run_id, plan_id, change_id, repo_id, repo_slug, branch, base_branch,
-                    merge_order, pr_number, pr_url, expected_head_sha, remote_head_sha,
+                    merge_order, pr_number, pr_url, pr_title, checks_summary_json,
+                    last_polled_at_ms, last_poll_error, expected_head_sha, remote_head_sha,
                     pre_push_remote_sha, pending_push_head_sha, parent_change_id, branch_point_sha,
                     restack_state, merge_commit_sha, state, cursor_json, updated_at_ms
              FROM change_repo_prs WHERE change_id = ?1 ORDER BY merge_order ASC, repo_slug ASC"
         } else {
             "SELECT id, run_id, plan_id, change_id, repo_id, repo_slug, branch, base_branch,
-                    merge_order, pr_number, pr_url, expected_head_sha, remote_head_sha,
+                    merge_order, pr_number, pr_url, pr_title, checks_summary_json,
+                    last_polled_at_ms, last_poll_error, expected_head_sha, remote_head_sha,
                     pre_push_remote_sha, pending_push_head_sha, parent_change_id, branch_point_sha,
                     restack_state, merge_commit_sha, state, cursor_json, updated_at_ms
              FROM change_repo_prs ORDER BY merge_order ASC, repo_slug ASC, id ASC"
         };
         let mut stmt = self.conn.prepare(sql)?;
-        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<ChangeRepoPrRow> {
-            Ok(ChangeRepoPrRow {
-                id: row.get(0)?,
-                run_id: row.get(1)?,
-                plan_id: row.get(2)?,
-                change_id: row.get(3)?,
-                repo_id: row.get(4)?,
-                repo_slug: row.get(5)?,
-                branch: row.get(6)?,
-                base_branch: row.get(7)?,
-                merge_order: row.get(8)?,
-                pr_number: row.get(9)?,
-                pr_url: row.get(10)?,
-                expected_head_sha: row.get(11)?,
-                remote_head_sha: row.get(12)?,
-                pre_push_remote_sha: row.get(13)?,
-                pending_push_head_sha: row.get(14)?,
-                parent_change_id: row.get(15)?,
-                branch_point_sha: row.get(16)?,
-                restack_state: row.get(17)?,
-                merge_commit_sha: row.get(18)?,
-                state: row.get(19)?,
-                cursor_json: row.get(20)?,
-                updated_at_ms: row.get(21)?,
-            })
-        };
         let raw = if let Some(cid) = change_id {
-            collect_rows(stmt.query_map(params![cid], map_row)?)?
+            collect_rows(stmt.query_map(params![cid], map_change_repo_pr_row)?)?
         } else {
-            collect_rows(stmt.query_map([], map_row)?)?
+            collect_rows(stmt.query_map([], map_change_repo_pr_row)?)?
         };
         let mut out = Vec::with_capacity(raw.len());
         for r in raw {
-            out.push(ChangeRepoPr {
-                id: r.id,
-                run_id: r.run_id,
-                plan_id: r.plan_id,
-                change_id: r.change_id,
-                repo_id: r.repo_id,
-                repo_slug: r.repo_slug,
-                branch: r.branch,
-                base_branch: r.base_branch,
-                merge_order: r.merge_order,
-                pr_number: r.pr_number,
-                pr_url: r.pr_url,
-                expected_head_sha: r.expected_head_sha,
-                remote_head_sha: r.remote_head_sha,
-                pre_push_remote_sha: r.pre_push_remote_sha,
-                pending_push_head_sha: r.pending_push_head_sha,
-                parent_change_id: r.parent_change_id,
-                branch_point_sha: r.branch_point_sha,
-                restack_state: decode_enum("change_repo_prs.restack_state", &r.restack_state)?,
-                merge_commit_sha: r.merge_commit_sha,
-                state: decode_enum("change_repo_prs.state", &r.state)?,
-                cursor_json: r.cursor_json,
-                updated_at_ms: r.updated_at_ms,
-            });
+            out.push(decode_change_repo_pr_row(r)?);
         }
         Ok(out)
     }
@@ -3347,6 +3329,73 @@ struct PlanRow {
     approved_at_ms: Option<i64>,
 }
 
+fn map_change_repo_pr_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChangeRepoPrRow> {
+    Ok(ChangeRepoPrRow {
+        id: row.get(0)?,
+        run_id: row.get(1)?,
+        plan_id: row.get(2)?,
+        change_id: row.get(3)?,
+        repo_id: row.get(4)?,
+        repo_slug: row.get(5)?,
+        branch: row.get(6)?,
+        base_branch: row.get(7)?,
+        merge_order: row.get(8)?,
+        pr_number: row.get(9)?,
+        pr_url: row.get(10)?,
+        pr_title: row.get(11)?,
+        checks_summary_json: row.get(12)?,
+        last_polled_at_ms: row.get(13)?,
+        last_poll_error: row.get(14)?,
+        expected_head_sha: row.get(15)?,
+        remote_head_sha: row.get(16)?,
+        pre_push_remote_sha: row.get(17)?,
+        pending_push_head_sha: row.get(18)?,
+        parent_change_id: row.get(19)?,
+        branch_point_sha: row.get(20)?,
+        restack_state: row.get(21)?,
+        merge_commit_sha: row.get(22)?,
+        state: row.get(23)?,
+        cursor_json: row.get(24)?,
+        updated_at_ms: row.get(25)?,
+    })
+}
+
+fn decode_change_repo_pr_row(r: ChangeRepoPrRow) -> StoreResult<ChangeRepoPr> {
+    let checks_summary = r
+        .checks_summary_json
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()?;
+    Ok(ChangeRepoPr {
+        id: r.id,
+        run_id: r.run_id,
+        plan_id: r.plan_id,
+        change_id: r.change_id,
+        repo_id: r.repo_id,
+        repo_slug: r.repo_slug,
+        branch: r.branch,
+        base_branch: r.base_branch,
+        merge_order: r.merge_order,
+        pr_number: r.pr_number,
+        pr_url: r.pr_url,
+        pr_title: r.pr_title,
+        checks_summary,
+        last_polled_at_ms: r.last_polled_at_ms,
+        last_poll_error: r.last_poll_error,
+        expected_head_sha: r.expected_head_sha,
+        remote_head_sha: r.remote_head_sha,
+        pre_push_remote_sha: r.pre_push_remote_sha,
+        pending_push_head_sha: r.pending_push_head_sha,
+        parent_change_id: r.parent_change_id,
+        branch_point_sha: r.branch_point_sha,
+        restack_state: decode_enum("change_repo_prs.restack_state", &r.restack_state)?,
+        merge_commit_sha: r.merge_commit_sha,
+        state: decode_enum("change_repo_prs.state", &r.state)?,
+        cursor_json: r.cursor_json,
+        updated_at_ms: r.updated_at_ms,
+    })
+}
+
 struct ChangeRepoPrRow {
     id: String,
     run_id: String,
@@ -3359,6 +3408,10 @@ struct ChangeRepoPrRow {
     merge_order: u32,
     pr_number: Option<u32>,
     pr_url: Option<String>,
+    pr_title: Option<String>,
+    checks_summary_json: Option<String>,
+    last_polled_at_ms: Option<i64>,
+    last_poll_error: Option<String>,
     expected_head_sha: Option<String>,
     remote_head_sha: Option<String>,
     pre_push_remote_sha: Option<String>,

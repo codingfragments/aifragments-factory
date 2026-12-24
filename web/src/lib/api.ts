@@ -43,16 +43,21 @@ import type {
 	LaunchStageRequest,
 	LaunchStageResponse,
 	ListHarnessTestsResponse,
+	ListPrsResponse,
 	ListRequirementsResponse,
 	ListRunCommentsResponse,
 	MemoryAwarenessActionResponse,
 	MemoryProposalDecisionResponse,
 	MemorySearchResponse,
+	MergePrRequest,
+	MergePrResponse,
 	NodeGroup,
 	NodeGroupActionResponse,
 	PatchRequirementRequest,
 	PersonaActionResponse,
 	PlanConcurrencyReport,
+	PollPrRequest,
+	PollPrResponse,
 	PromoteFeedbackRequest,
 	PromoteFeedbackResponse,
 	RefreshHarnessCatalogRequest,
@@ -1047,6 +1052,58 @@ export const factoryApi = {
 	): Promise<StageSendInputResponse> {
 		return fetchJson<StageSendInputResponse>(
 			`${base}/api/stages/${encodeURIComponent(attemptId)}/input`,
+			{
+				method: 'POST',
+				body: JSON.stringify(payload),
+				signal
+			}
+		);
+	},
+
+	async listPrs(
+		params: { projectId?: string; state?: string; includeSuperseded?: boolean } = {},
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<ListPrsResponse> {
+		const qs = new URLSearchParams();
+		if (params.projectId && params.projectId !== 'all') qs.set('project_id', params.projectId);
+		if (params.state && params.state !== 'all') qs.set('state', params.state);
+		if (params.includeSuperseded) qs.set('include_superseded', 'true');
+		const suffix = qs.toString() ? `?${qs.toString()}` : '';
+		return fetchJson<ListPrsResponse>(`${base}/api/prs${suffix}`, { signal });
+	},
+
+	async pollSinglePr(
+		prId: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<PollPrResponse> {
+		return fetchJson<PollPrResponse>(
+			`${base}/api/prs/${encodeURIComponent(prId)}/poll`,
+			{ method: 'POST', signal }
+		);
+	},
+
+	async pollPrs(
+		payload: PollPrRequest = {},
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<PollPrResponse> {
+		return fetchJson<PollPrResponse>(`${base}/api/prs/poll`, {
+			method: 'POST',
+			body: JSON.stringify(payload),
+			signal
+		});
+	},
+
+	async mergePr(
+		prId: string,
+		payload: MergePrRequest,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<MergePrResponse> {
+		return fetchJson<MergePrResponse>(
+			`${base}/api/prs/${encodeURIComponent(prId)}/merge`,
 			{
 				method: 'POST',
 				body: JSON.stringify(payload),

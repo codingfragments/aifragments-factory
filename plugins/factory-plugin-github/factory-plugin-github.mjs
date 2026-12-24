@@ -628,7 +628,7 @@ function handlePoll(params) {
 			'view',
 			String(pr_number),
 			'--json',
-			'state,baseRefName,headRefOid,mergeCommit,mergedBy,reviewDecision,reviews,comments,statusCheckRollup'
+			'title,state,baseRefName,headRefOid,mergeCommit,mergedBy,reviewDecision,reviews,comments,statusCheckRollup'
 		],
 		repo_path
 	);
@@ -636,6 +636,7 @@ function handlePoll(params) {
 	const nowMs = Date.now();
 	const headSha = pr.headRefOid || '';
 	const baseBranch = pr.baseRefName || '';
+	const prTitle = typeof pr.title === 'string' && pr.title.trim() ? pr.title.trim() : null;
 	const events = [];
 
 	if (pr.state === 'MERGED' && pr.mergeCommit?.oid) {
@@ -721,6 +722,8 @@ function handlePoll(params) {
 	// Strict check-outcome evaluation (CANCELLED / unrecognized conclusions are NEVER treated as green — P1 #11!)
 	const checks = pr.statusCheckRollup || [];
 	const failedChecks = [];
+	let passedChecksCount = 0;
+	let pendingChecksCount = 0;
 	let pendingChecks = false;
 	let allChecksAcceptable = true;
 
@@ -730,14 +733,34 @@ function handlePoll(params) {
 		const conclusion = (ck.conclusion || ck.state || '').toUpperCase();
 		if (PENDING_STATES.has(status) || PENDING_STATES.has(conclusion)) {
 			pendingChecks = true;
+			pendingChecksCount += 1;
 			allChecksAcceptable = false;
 		} else if (FAILED_CONCLUSIONS.has(conclusion)) {
 			failedChecks.push(name);
 			allChecksAcceptable = false;
 		} else if (!ACCEPTABLE_CONCLUSIONS.has(conclusion)) {
+			pendingChecksCount += 1;
 			allChecksAcceptable = false;
+		} else {
+			passedChecksCount += 1;
 		}
 	}
+
+	const checksSummary = {
+		passed: passedChecksCount,
+		failed: failedChecks.length,
+		pending: pendingChecksCount,
+		total: checks.length
+	};
+
+	const reviewStatus =
+		pr.reviewDecision === 'APPROVED'
+			? 'approved'
+			: pr.reviewDecision === 'CHANGES_REQUESTED'
+				? 'changes_requested'
+				: pr.reviewDecision === 'REVIEW_REQUIRED'
+					? 'review_required'
+					: 'none';
 
 	if (pr.state === 'OPEN' && failedChecks.length > 0) {
 		events.push({
@@ -798,7 +821,11 @@ function handlePoll(params) {
 		live_head_sha: headSha || null,
 		live_base_branch: baseBranch || null,
 		live_state: liveState,
-		approved_and_green_for_head_and_base: checksGreenAndApproved
+		approved_and_green_for_head_and_base: checksGreenAndApproved,
+		pr_title: prTitle,
+		checks_summary: checksSummary,
+		checks_green: checksGreen,
+		review_status: reviewStatus
 	};
 }
 

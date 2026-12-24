@@ -12,10 +12,12 @@ use crate::memory::{
     MemoryProposalStatus,
 };
 use crate::persona::ResolvedPersona;
-use crate::workflow::{ArtifactRecord, DeliveryConfig, Run, WorkflowSpecV2};
+use crate::plan::{ChangePrState, ChangeRepoPr, ChangeStatus};
+use crate::workflow::{ArtifactRecord, DeliveryConfig, MergeMode, Run, RunStatus, WorkflowSpecV2};
 use crate::workspace::{
-    ExternalRequirementRef, Node, NodeGroup, NodeHealth, Project, Repository, Requirement,
-    RequirementPriority, RequirementStatus, RequirementWorkKind, RequirementWorkspace, RunComment,
+    ExternalRequirementRef, Node, NodeGroup, NodeHealth, Project, RepoApprovalPolicy, Repository,
+    Requirement, RequirementPriority, RequirementStatus, RequirementWorkKind, RequirementWorkspace,
+    RunComment,
 };
 
 /// Normalized SSE event pushed over `GET /api/events`.
@@ -923,6 +925,9 @@ pub struct UpdateRepositorySettingsRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub in_repo_memory_paths: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub approval_policy: Option<RepoApprovalPolicy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1052,4 +1057,80 @@ pub struct StageSendInputResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub takeover_notice: Option<String>,
+}
+
+// ---- Track 2A: PR Registry (#32), On-Demand Poll Now & Head-SHA-Pinned Active Merge ----
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PrRegistryEntry {
+    pub pr: ChangeRepoPr,
+    pub project_id: String,
+    pub project_name: String,
+    pub run_title: String,
+    pub run_status: RunStatus,
+    pub change_title: String,
+    pub change_slug: String,
+    pub change_status: ChangeStatus,
+    pub plan_version: u32,
+    pub is_active_plan: bool,
+    pub default_merge_mode: MergeMode,
+    pub repo_approval_policy: RepoApprovalPolicy,
+    #[serde(default)]
+    pub parent_pr_id: Option<String>,
+    #[serde(default)]
+    pub parent_pr_number: Option<u32>,
+    #[serde(default)]
+    pub parent_pr_state: Option<ChangePrState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ListPrsResponse {
+    pub prs: Vec<PrRegistryEntry>,
+    pub pr_plugin_active: bool,
+    #[serde(default)]
+    pub pr_plugin_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PollPrRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub run_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PollPrResponse {
+    pub ok: bool,
+    pub polled_count: u32,
+    pub advanced_runs: u32,
+    pub prs: Vec<ChangeRepoPr>,
+    #[serde(default)]
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MergePrRequest {
+    pub expected_head_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub merge_mode: Option<MergeMode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MergePrResponse {
+    pub ok: bool,
+    pub pr: ChangeRepoPr,
+    pub change_merged: bool,
+    pub run_advanced: bool,
+    pub restacks_triggered: u32,
+    pub already_merged_externally: bool,
 }

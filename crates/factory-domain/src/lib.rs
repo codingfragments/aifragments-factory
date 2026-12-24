@@ -657,6 +657,15 @@ mod tests {
         DeleteProjectResponse::export_all_to(&out_dir).expect("export DeleteProjectResponse");
         StageSendInputRequest::export_all_to(&out_dir).expect("export StageSendInputRequest");
         StageSendInputResponse::export_all_to(&out_dir).expect("export StageSendInputResponse");
+        RepoApprovalPolicy::export_all_to(&out_dir).expect("export RepoApprovalPolicy");
+        PrChecksSummary::export_all_to(&out_dir).expect("export PrChecksSummary");
+        PrReviewStatus::export_all_to(&out_dir).expect("export PrReviewStatus");
+        PrRegistryEntry::export_all_to(&out_dir).expect("export PrRegistryEntry");
+        ListPrsResponse::export_all_to(&out_dir).expect("export ListPrsResponse");
+        PollPrRequest::export_all_to(&out_dir).expect("export PollPrRequest");
+        PollPrResponse::export_all_to(&out_dir).expect("export PollPrResponse");
+        MergePrRequest::export_all_to(&out_dir).expect("export MergePrRequest");
+        MergePrResponse::export_all_to(&out_dir).expect("export MergePrResponse");
 
         let mut stems = vec![
             "ArchCheckReport",
@@ -860,6 +869,15 @@ mod tests {
             "StageTerminalResponse",
             "StageSendInputRequest",
             "StageSendInputResponse",
+            "RepoApprovalPolicy",
+            "PrChecksSummary",
+            "PrReviewStatus",
+            "PrRegistryEntry",
+            "ListPrsResponse",
+            "PollPrRequest",
+            "PollPrResponse",
+            "MergePrRequest",
+            "MergePrResponse",
             "WorkflowCatalogResponse",
             "PatchRequirementRequest",
             "PersonaActionResponse",
@@ -949,6 +967,10 @@ mod tests {
             state: ChangePrState::Approved,
             cursor_json: "{}".into(),
             updated_at_ms: 1,
+            pr_title: None,
+            checks_summary: None,
+            last_polled_at_ms: None,
+            last_poll_error: None,
         };
         // Non-final base / unmerged parent / non-idle / missing approval / ChecksFailed MUST fail!
         assert!(!pr.is_merge_eligible(

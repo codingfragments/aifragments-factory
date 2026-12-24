@@ -37,6 +37,7 @@ function makeRepo(overrides: Partial<Repository> = {}): Repository {
 		default_branch: 'main',
 		arch_role: 'service',
 		in_repo_memory_paths: ['AGENTS.md'],
+		approval_policy: 'allow_green_without_review_rule',
 		...overrides
 	};
 }
@@ -190,17 +191,28 @@ describe('project-settings draft reconciliation (Phase D)', () => {
 			buildDirtyRepoPatch(repo, {
 				default_branch: 'main',
 				arch_role: 'service',
-				in_repo_memory_paths: ['AGENTS.md']
+				in_repo_memory_paths: ['AGENTS.md'],
+				approval_policy: 'allow_green_without_review_rule'
 			})
 		).toEqual({});
 
 		const branchOnlyPatch = buildDirtyRepoPatch(repo, {
 			default_branch: 'develop',
 			arch_role: 'service',
-			in_repo_memory_paths: ['AGENTS.md']
+			in_repo_memory_paths: ['AGENTS.md'],
+			approval_policy: 'allow_green_without_review_rule'
 		});
 		expect(branchOnlyPatch).toEqual({ default_branch: 'develop' });
 		expect('arch_role' in branchOnlyPatch).toBe(false);
 		expect('in_repo_memory_paths' in branchOnlyPatch).toBe(false);
+		expect('approval_policy' in branchOnlyPatch).toBe(false);
+
+		const policyOnlyPatch = buildDirtyRepoPatch(repo, {
+			default_branch: 'main',
+			arch_role: 'service',
+			in_repo_memory_paths: ['AGENTS.md'],
+			approval_policy: 'require_approved'
+		});
+		expect(policyOnlyPatch).toEqual({ approval_policy: 'require_approved' });
 	});
 });

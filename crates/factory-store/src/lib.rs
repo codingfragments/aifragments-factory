@@ -195,6 +195,13 @@ const MIGRATIONS: &[MigrationSpec] = &[
         sql: include_str!("../migrations/0015_run_archive_and_lineage.sql"),
         requires_fk_rebuild: false,
     },
+    MigrationSpec {
+        version: 16,
+        sql: include_str!(
+            "../migrations/0016_track2a_pr_registry_metadata_and_approval_policy.sql"
+        ),
+        requires_fk_rebuild: false,
+    },
 ];
 
 /// RAII guard restoring `PRAGMA foreign_keys = ON` after an outside-transaction table-rebuild migration.
@@ -833,13 +840,18 @@ impl FactoryStore {
                 }
                 repo.in_repo_memory_paths = deduped;
             }
+            if let Some(policy) = req.approval_policy {
+                repo.approval_policy = policy;
+            }
 
             let in_repo_json = serde_json::to_string(&repo.in_repo_memory_paths)?;
+            let approval_policy_s = encode_enum(&repo.approval_policy)?;
             tx.execute(
                 "UPDATE repositories
                  SET default_branch = ?3,
                      arch_role = ?4,
-                     in_repo_memory_paths_json = ?5
+                     in_repo_memory_paths_json = ?5,
+                     approval_policy = ?6
                  WHERE id = ?1 AND project_id = ?2",
                 params![
                     repo.id,
@@ -847,6 +859,7 @@ impl FactoryStore {
                     repo.default_branch,
                     repo.arch_role,
                     in_repo_json,
+                    approval_policy_s,
                 ],
             )?;
             if let Some(docs) = synced_memory_docs {
@@ -1057,9 +1070,10 @@ impl FactoryStore {
             validate_portable_rel_path(rel)?;
         }
         let in_repo_json = serde_json::to_string(&repo.in_repo_memory_paths)?;
+        let approval_policy_s = encode_enum(&repo.approval_policy)?;
         self.conn.execute(
-            "INSERT INTO repositories (id, project_id, slug, git_url, rel_path, local_path, default_branch, arch_role, in_repo_memory_paths_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO repositories (id, project_id, slug, git_url, rel_path, local_path, default_branch, arch_role, in_repo_memory_paths_json, approval_policy)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(id) DO UPDATE SET
                project_id = excluded.project_id,
                slug = excluded.slug,
@@ -1068,7 +1082,8 @@ impl FactoryStore {
                local_path = excluded.local_path,
                default_branch = excluded.default_branch,
                arch_role = excluded.arch_role,
-               in_repo_memory_paths_json = excluded.in_repo_memory_paths_json",
+               in_repo_memory_paths_json = excluded.in_repo_memory_paths_json,
+               approval_policy = excluded.approval_policy",
             params![
                 repo.id,
                 repo.project_id,
@@ -1079,6 +1094,7 @@ impl FactoryStore {
                 repo.default_branch,
                 repo.arch_role,
                 in_repo_json,
+                approval_policy_s,
             ],
         )?;
         Ok(())
@@ -1086,7 +1102,7 @@ impl FactoryStore {
 
     pub fn list_repositories(&self) -> StoreResult<Vec<Repository>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, project_id, slug, git_url, rel_path, local_path, default_branch, arch_role, in_repo_memory_paths_json
+            "SELECT id, project_id, slug, git_url, rel_path, local_path, default_branch, arch_role, in_repo_memory_paths_json, approval_policy
              FROM repositories ORDER BY project_id ASC, slug ASC",
         )?;
         let raw = collect_rows(stmt.query_map([], |row| {
@@ -1100,6 +1116,7 @@ impl FactoryStore {
                 row.get::<_, String>(6)?,
                 row.get::<_, String>(7)?,
                 row.get::<_, String>(8)?,
+                row.get::<_, String>(9)?,
             ))
         })?)?;
         let mut out = Vec::with_capacity(raw.len());
@@ -1113,6 +1130,7 @@ impl FactoryStore {
             default_branch,
             arch_role,
             paths_s,
+            approval_policy_s,
         ) in raw
         {
             out.push(Repository {
@@ -1125,6 +1143,7 @@ impl FactoryStore {
                 default_branch,
                 arch_role,
                 in_repo_memory_paths: serde_json::from_str(&paths_s)?,
+                approval_policy: decode_enum("repositories.approval_policy", &approval_policy_s)?,
             });
         }
         Ok(out)
@@ -9253,6 +9272,10 @@ mod tests {
             state: ChangePrState::Open,
             cursor_json: "{}".into(),
             updated_at_ms: 130,
+            pr_title: None,
+            checks_summary: None,
+            last_polled_at_ms: None,
+            last_poll_error: None,
         };
         store.upsert_change_repo_pr(&pr1).unwrap();
         let pr2_ok = ChangeRepoPr {

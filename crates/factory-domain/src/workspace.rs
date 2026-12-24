@@ -247,6 +247,21 @@ pub struct Project {
     pub created_at_ms: i64,
 }
 
+/// Per-repository review approval policy for explicit Active Merge (`POST /api/prs/{id}/merge`)
+/// and future Auto-Merge Queue runs (Track 2A).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum RepoApprovalPolicy {
+    /// Allow merge when CI checks are green and `review_status` is `approved` or `none`
+    /// (supports solo/personal repos where GitHub forbids self-approval while still blocking
+    /// `changes_requested`, `review_required`, and failing/pending CI).
+    #[default]
+    AllowGreenWithoutReviewRule,
+    /// Strictly require an explicit `approved` review in addition to green CI checks.
+    RequireApproved,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct Repository {
@@ -271,6 +286,9 @@ pub struct Repository {
     /// read-only into FTS5 and editable strictly inside an open Change PR worktree (RFC-004 §8.2).
     #[serde(default)]
     pub in_repo_memory_paths: Vec<String>,
+    /// Per-repository PR review approval requirement for Active Merge (Track 2A).
+    #[serde(default)]
+    pub approval_policy: RepoApprovalPolicy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

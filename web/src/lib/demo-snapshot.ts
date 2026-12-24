@@ -49,7 +49,8 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				local_path: '/workspace/aifragments-factory',
 				default_branch: 'main',
 				arch_role: 'monorepo-core',
-				in_repo_memory_paths: []
+				in_repo_memory_paths: [],
+				approval_policy: 'allow_green_without_review_rule'
 			},
 			{
 				id: 'repo-atlas-api',
@@ -60,7 +61,8 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				local_path: '/workspace/atlas/api',
 				default_branch: 'main',
 				arch_role: 'backend-api',
-				in_repo_memory_paths: []
+				in_repo_memory_paths: [],
+				approval_policy: 'allow_green_without_review_rule'
 			},
 			{
 				id: 'repo-atlas-sdk',
@@ -71,7 +73,8 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				local_path: '/workspace/atlas/sdk',
 				default_branch: 'main',
 				arch_role: 'client-sdk',
-				in_repo_memory_paths: []
+				in_repo_memory_paths: [],
+				approval_policy: 'allow_green_without_review_rule'
 			},
 			{
 				id: 'repo-atlas-web',
@@ -82,7 +85,8 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				local_path: '/workspace/atlas/web',
 				default_branch: 'main',
 				arch_role: 'frontend-web',
-				in_repo_memory_paths: []
+				in_repo_memory_paths: [],
+				approval_policy: 'allow_green_without_review_rule'
 			}
 		],
 		nodes: [
@@ -729,6 +733,10 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				merge_order: 0,
 				pr_number: 101,
 				pr_url: 'https://github.com/atlas-commerce/api/pull/101',
+				pr_title: 'feat(api): add idempotent payment intent gateway endpoint',
+				checks_summary: { passed: 5, failed: 0, pending: 0, total: 5 },
+				last_polled_at_ms: BASE + 40_000,
+				last_poll_error: null,
 				expected_head_sha: '9f8e7d6c5b4a32109f8e7d6c5b4a32109f8e7d6c',
 				remote_head_sha: '9f8e7d6c5b4a32109f8e7d6c5b4a32109f8e7d6c',
 				pre_push_remote_sha: null,
@@ -753,6 +761,10 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				merge_order: 1,
 				pr_number: 102,
 				pr_url: 'https://github.com/atlas-commerce/sdk/pull/102',
+				pr_title: 'feat(sdk): expose typed payment gateway client with retries',
+				checks_summary: { passed: 4, failed: 0, pending: 0, total: 4 },
+				last_polled_at_ms: BASE + 58_000,
+				last_poll_error: null,
 				expected_head_sha: '4c3b2a109f8e7d6c5b4a32109f8e7d6c5b4a3210',
 				remote_head_sha: '4c3b2a109f8e7d6c5b4a32109f8e7d6c5b4a3210',
 				pre_push_remote_sha: null,
@@ -777,6 +789,10 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				merge_order: 1,
 				pr_number: null,
 				pr_url: null,
+				pr_title: null,
+				checks_summary: null,
+				last_polled_at_ms: null,
+				last_poll_error: null,
 				expected_head_sha: null,
 				remote_head_sha: null,
 				pre_push_remote_sha: null,

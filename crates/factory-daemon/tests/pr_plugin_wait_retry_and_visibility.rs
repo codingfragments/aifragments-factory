@@ -109,6 +109,10 @@ impl PrSensorPlugin for ToggleablePrPlugin {
             live_base_branch: Some("main".into()),
             live_state: Some(ChangePrState::Merged),
             approved_and_green_for_head_and_base: approved,
+            pr_title: None,
+            checks_summary: None,
+            checks_green: None,
+            review_status: None,
         })
     }
     async fn retarget_base(&self, _req: &PrRetargetBaseRequest) -> PluginResult<()> {
@@ -400,6 +404,10 @@ async fn external_pr_plugin_surfaces_in_snapshot_and_wait_stage_retry_recovers_p
                 state: ChangePrState::Open,
                 cursor_json: "{}".into(),
                 updated_at_ms: now_ms,
+                pr_title: None,
+                checks_summary: None,
+                last_polled_at_ms: None,
+                last_poll_error: None,
             })
             .unwrap();
         store
@@ -564,6 +572,10 @@ impl PrSensorPlugin for ScriptedPrPlugin {
                 live_base_branch: Some("main".into()),
                 live_state: Some(ChangePrState::ClosedWithoutMerge),
                 approved_and_green_for_head_and_base: false,
+                pr_title: None,
+                checks_summary: None,
+                checks_green: None,
+                review_status: None,
             }),
             ScriptedPrMode::OmittedLiveStateNoEvents => Ok(PrPollResponse {
                 events: vec![],
@@ -572,6 +584,10 @@ impl PrSensorPlugin for ScriptedPrPlugin {
                 live_base_branch: Some("main".into()),
                 live_state: None,
                 approved_and_green_for_head_and_base: false,
+                pr_title: None,
+                checks_summary: None,
+                checks_green: None,
+                review_status: None,
             }),
             ScriptedPrMode::MergedUnapproved | ScriptedPrMode::MergedApproved => {
                 let approved = matches!(mode, ScriptedPrMode::MergedApproved);
@@ -591,6 +607,10 @@ impl PrSensorPlugin for ScriptedPrPlugin {
                     live_base_branch: Some("main".into()),
                     live_state: Some(ChangePrState::Merged),
                     approved_and_green_for_head_and_base: approved,
+                    pr_title: None,
+                    checks_summary: None,
+                    checks_green: None,
+                    review_status: None,
                 })
             }
         }
@@ -820,6 +840,10 @@ async fn closed_pr_retry_re_escalates_stacked_merged_parent_stays_merged_and_con
                 state: ChangePrState::Merged,
                 cursor_json: "{}".into(),
                 updated_at_ms: now_ms,
+                pr_title: None,
+                checks_summary: None,
+                last_polled_at_ms: None,
+                last_poll_error: None,
             })
             .unwrap();
         store
@@ -846,6 +870,10 @@ async fn closed_pr_retry_re_escalates_stacked_merged_parent_stays_merged_and_con
                 state: ChangePrState::Open,
                 cursor_json: "{}".into(),
                 updated_at_ms: now_ms,
+                pr_title: None,
+                checks_summary: None,
+                last_polled_at_ms: None,
+                last_poll_error: None,
             })
             .unwrap();
         store

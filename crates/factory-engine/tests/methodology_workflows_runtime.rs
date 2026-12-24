@@ -286,6 +286,7 @@ fn setup_env(tag: &str) -> TestEnv {
             default_branch: "main".into(),
             arch_role: "api-service".into(),
             in_repo_memory_paths: vec![],
+            approval_policy: Default::default(),
         })
         .unwrap();
 
@@ -1159,6 +1160,10 @@ changes:
             state: ChangePrState::Open,
             cursor_json: "{}".into(),
             updated_at_ms: 3000,
+            pr_title: None,
+            checks_summary: None,
+            last_polled_at_ms: None,
+            last_poll_error: None,
         })
         .unwrap();
         let ctx_json = serde_json::to_string(&conflict_ctx).unwrap();

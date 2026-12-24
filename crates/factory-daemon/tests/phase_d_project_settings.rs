@@ -1227,6 +1227,7 @@ async fn phase_d_nested_roots_cross_repo_preflight_and_queued_branch_rollback_re
         default_branch: "main".into(),
         arch_role: "service".into(),
         in_repo_memory_paths: vec![],
+        approval_policy: Default::default(),
     };
     // First start attempt materializes `factory/queued-retry-slug` from `main`.
     let (ws_first, created_first) = wt_mgr
@@ -1283,6 +1284,7 @@ async fn phase_d_nested_roots_cross_repo_preflight_and_queued_branch_rollback_re
         default_branch: "develop".into(),
         arch_role: "service".into(),
         in_repo_memory_paths: vec![],
+        approval_policy: Default::default(),
     };
     let (ws_retry, _) = wt_mgr
         .prepare_workspace_tracked(

@@ -1,5 +1,5 @@
 <script lang="ts">
-	import type { Project, Repository } from '$lib/generated';
+	import type { Project, RepoApprovalPolicy, Repository } from '$lib/generated';
 	import { isWorkflowExecutableHarness } from '$lib/harnesses';
 	import ProjectConfigExplorer from './ProjectConfigExplorer.svelte';
 	import {
@@ -209,6 +209,7 @@
 	let repoBranchDraft = $state('');
 	let repoRoleDraft = $state('');
 	let repoMemoryPathsText = $state('');
+	let repoApprovalPolicyDraft = $state<RepoApprovalPolicy>('allow_green_without_review_rule');
 	let savingRepo = $state(false);
 	let repoError = $state<string | null>(null);
 	let deleteConfirmSlug = $state('');
@@ -257,7 +258,8 @@
 			? buildDirtyRepoPatch(editingRepo, {
 					default_branch: repoBranchDraft,
 					arch_role: repoRoleDraft,
-					in_repo_memory_paths: parseMemoryPaths(repoMemoryPathsText)
+					in_repo_memory_paths: parseMemoryPaths(repoMemoryPathsText),
+					approval_policy: repoApprovalPolicyDraft
 				})
 			: {}
 	);
@@ -270,6 +272,7 @@
 		repoBranchDraft = repo.default_branch;
 		repoRoleDraft = repo.arch_role;
 		repoMemoryPathsText = (repo.in_repo_memory_paths ?? []).join('\n');
+		repoApprovalPolicyDraft = repo.approval_policy ?? 'allow_green_without_review_rule';
 		repoError = null;
 		savingRepo = false;
 		repoDialogEl?.showModal();
@@ -381,6 +384,12 @@
 						>
 							Effective Config Explorer
 						</button>
+						<a
+							href="/prs?project={encodeURIComponent(selectedProject.id)}"
+							class="ml-auto rounded-md border border-ctp-blue/40 bg-ctp-blue/10 hover:bg-ctp-blue/20 px-3 py-1.5 font-medium text-ctp-blue"
+						>
+							Project PRs →
+						</a>
 					</div>
 
 					{#if projectViewMode === 'explorer'}
@@ -561,6 +570,11 @@
 											<span class="rounded border border-ctp-surface1 bg-ctp-mantle px-1.5 py-0.2 font-mono text-[10px] text-ctp-subtext0">
 												role: {repo.arch_role}
 											</span>
+											<span class="rounded border border-ctp-surface1 bg-ctp-mantle px-1.5 py-0.2 font-mono text-[10px] text-ctp-subtext0">
+												merge: {repo.approval_policy === 'require_approved'
+													? 'require APPROVED'
+													: 'green CI (solo-safe)'}
+											</span>
 										</div>
 										<div class="font-mono text-[10px] text-ctp-overlay1 truncate">
 											{repo.local_path}
@@ -679,6 +693,20 @@
 					/>
 				</label>
 			</div>
+			<label class="space-y-1 block">
+				<span class="text-ctp-subtext1">Active Merge Approval Policy</span>
+				<select
+					bind:value={repoApprovalPolicyDraft}
+					class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 text-xs text-ctp-text"
+				>
+					<option value="allow_green_without_review_rule">
+						Allow green CI without review rule (Solo / Default)
+					</option>
+					<option value="require_approved">
+						Strictly require explicit APPROVED review + green CI
+					</option>
+				</select>
+			</label>
 			<label class="space-y-1 block">
 				<span class="text-ctp-subtext1">In-Repo Memory Paths (read-only relative paths, one per line)</span>
 				<textarea

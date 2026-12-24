@@ -397,6 +397,16 @@ Custom Workflow v2 YAML (`version: 2`) exposes three primary configuration level
   - **Task Side Drawer:** Inline **Operator Comments** composer, inline-confirmed **Abort Run** for active runs, and 1-click Copy pills (Run ID, Branch, Worktree).
   - **Intake Column:** **Edit** modal on queued Requirement cards backed by `PATCH /api/requirements/{id}` (edit title, Markdown description, work kind, priority, labels, target repositories, preferred workflow/harness, or archive the queued requirement).
 
+### 3.10 PR Registry, On-Demand Poll Now & Head-SHA-Pinned Active Merge (`#32` / Track 2A)
+- **Dedicated `/prs` PR Registry:**
+  - Reachable from the left sidebar (**PRs**, with live open active-plan PR badge) or **Factory Hub → Projects → Project PRs →**.
+  - Lists all factory-created pull requests grouped by Project with stacked parent→child tree indentation, PR state & CI check rollup pills (`passed/total`), generic `https://` external links, 1-click Copy pills (branch, head SHA), status/search/project filters, and an opt-in **Include superseded plans** toggle.
+- **On-Demand Scan / Poll Now:**
+  - `POST /api/prs/{id}/poll` and `POST /api/prs/poll` (or **↻ Poll** / **↻ Poll All Open PRs** in `/prs` and `factory pr poll`) bypass the 90-second watcher poll backoff under per-Run locking, immediately refreshing PR title/CI/state and advancing any waiting Run.
+- **Head-SHA-Pinned Active Merge & Per-Repo Approval Policy:**
+  - `POST /api/prs/{id}/merge` (or **Merge** in `/prs` and `factory pr merge <id> [--mode squash|merge|rebase]`) pins `expected_head_sha` end-to-end (`409 Conflict` on drift), enforces Human Takeover precedence and strict parent→child stack order, honors the workflow's effective `delivery.merge_mode` (or explicit override), and immediately advances the Change/Run and stacked child restacks upon merge.
+  - Per-repository **Active Merge Approval Policy** (`allow_green_without_review_rule` default for solo/personal repos vs. `require_approved` for strict team repos) is configurable under **Factory Hub → Projects → Edit Repo…**.
+
 ---
 
 ## 4. Regenerating Documentation Screenshots (Contributors)

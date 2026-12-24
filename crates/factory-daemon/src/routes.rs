@@ -146,6 +146,10 @@ pub fn api_router(state: Arc<AppState>) -> Router {
         .route("/api/runs/{run_id}/abort", post(post_abort_run))
         .route("/api/runs/{run_id}/archive", post(post_archive_run))
         .route("/api/runs/{run_id}/intervene", post(post_intervene_run))
+        .route("/api/prs", get(get_prs))
+        .route("/api/prs/poll", post(post_poll_prs))
+        .route("/api/prs/{id}/poll", post(post_poll_single_pr))
+        .route("/api/prs/{id}/merge", post(post_merge_pr))
         .route("/api/artifacts/{id}/content", get(get_artifact_content))
         .route("/api/memory/search", get(get_memory_search))
         .route(
@@ -584,6 +588,7 @@ async fn post_launch_stage(
         default_branch: detected_default_branch,
         arch_role: "workspace".into(),
         in_repo_memory_paths: vec![],
+        approval_policy: Default::default(),
     };
     let req_record = Requirement {
         id: req_id.clone(),
@@ -1888,6 +1893,7 @@ async fn post_create_project(
                 repo.arch_role.trim().to_string()
             },
             in_repo_memory_paths: repo.in_repo_memory_paths,
+            approval_policy: Default::default(),
         });
     }
 
@@ -7309,4 +7315,381 @@ async fn post_stop_harness_test(
         ok: true,
         session: updated,
     }))
+}
+
+// ---- Track 2A: PR Registry (#32), Scan / Poll Now & Head-SHA-Pinned Active Merge ----
+
+#[derive(Debug, Default, Deserialize)]
+struct ListPrsQuery {
+    project_id: Option<String>,
+    state: Option<String>,
+    #[serde(default)]
+    include_superseded: bool,
+}
+
+async fn get_prs(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ListPrsQuery>,
+) -> ApiResult<Json<ListPrsResponse>> {
+    if let Some(ref pid) = query.project_id
+        && !pid.trim().is_empty()
+    {
+        validate_safe_id(pid.trim(), "project_id")?;
+    }
+    let filter_state: Option<ChangePrState> = match query.state.as_deref().map(str::trim) {
+        None | Some("") | Some("all") => None,
+        Some(raw) => Some(
+            serde_json::from_str::<ChangePrState>(&format!("\"{raw}\""))
+                .map_err(|_| ApiError::BadRequest(format!("unknown PR state filter `{raw}`")))?,
+        ),
+    };
+
+    let (pr_plugin_id, pr_plugin_active) = match state.engine.pr_plugin_info() {
+        Some(rec) => (Some(rec.id), true),
+        None => (None, false),
+    };
+
+    let entries = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let projects = store.list_projects()?;
+        let repos = store.list_repositories()?;
+        let requirements = store.list_requirements()?;
+        let runs = store.list_runs()?;
+        let plans = store.list_plans(None)?;
+        let changes = store.list_changes(None, None)?;
+        let all_prs = store.list_change_repo_prs(None)?;
+
+        let mut active_plan_by_run: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        for run in &runs {
+            let mut r_plans: Vec<&Plan> = plans.iter().filter(|p| p.run_id == run.id).collect();
+            r_plans.sort_by_key(|a| std::cmp::Reverse(a.version));
+            if let Some(ap) = r_plans
+                .iter()
+                .find(|p| p.status == PlanStatus::Active)
+                .or_else(|| r_plans.first())
+            {
+                active_plan_by_run.insert(run.id.clone(), ap.id.clone());
+            }
+        }
+
+        let mut out = Vec::new();
+        for pr in &all_prs {
+            let is_active_plan =
+                active_plan_by_run.get(&pr.run_id).map(String::as_str) == Some(pr.plan_id.as_str());
+            if !query.include_superseded && !is_active_plan {
+                continue;
+            }
+            if let Some(want_state) = filter_state
+                && pr.state != want_state
+            {
+                continue;
+            }
+            let Some(run) = runs.iter().find(|r| r.id == pr.run_id) else {
+                continue;
+            };
+            let req = requirements.iter().find(|r| r.id == run.requirement_id);
+            let proj = req.and_then(|rq| projects.iter().find(|p| p.id == rq.project_id));
+            let project_id = proj
+                .map(|p| p.id.clone())
+                .or_else(|| req.map(|rq| rq.project_id.clone()))
+                .unwrap_or_default();
+            if let Some(ref want_pid) = query.project_id
+                && !want_pid.trim().is_empty()
+                && project_id != want_pid.trim()
+            {
+                continue;
+            }
+            let project_name = proj
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| "Unknown project".to_string());
+            let change = changes.iter().find(|c| c.id == pr.change_id);
+            let plan = plans.iter().find(|p| p.id == pr.plan_id);
+            let repo = repos.iter().find(|r| r.id == pr.repo_id);
+            let default_merge_mode =
+                factory_engine::parse_and_validate_workflow_v2(&run.workflow_yaml)
+                    .ok()
+                    .map(|wf| wf.delivery.merge_mode)
+                    .unwrap_or(MergeMode::Squash);
+
+            let parent_pr = pr.parent_change_id.as_deref().and_then(|parent_cid| {
+                all_prs.iter().find(|other| {
+                    other.plan_id == pr.plan_id
+                        && other.change_id == parent_cid
+                        && other.repo_id == pr.repo_id
+                })
+            });
+
+            out.push(PrRegistryEntry {
+                pr: pr.clone(),
+                project_id,
+                project_name,
+                run_title: req
+                    .map(|r| r.title.clone())
+                    .unwrap_or_else(|| run.id.clone()),
+                run_status: run.status,
+                change_title: change
+                    .map(|c| c.title.clone())
+                    .unwrap_or_else(|| pr.change_id.clone()),
+                change_slug: change
+                    .map(|c| c.slug.clone())
+                    .unwrap_or_else(|| pr.change_id.clone()),
+                change_status: change.map(|c| c.status).unwrap_or(ChangeStatus::Queued),
+                plan_version: plan.map(|p| p.version).unwrap_or(1),
+                is_active_plan,
+                default_merge_mode,
+                repo_approval_policy: repo.map(|r| r.approval_policy).unwrap_or_default(),
+                parent_pr_id: parent_pr.map(|p| p.id.clone()),
+                parent_pr_number: parent_pr.and_then(|p| p.pr_number),
+                parent_pr_state: parent_pr.map(|p| p.state),
+            });
+        }
+        out
+    };
+
+    Ok(Json(ListPrsResponse {
+        prs: entries,
+        pr_plugin_active,
+        pr_plugin_id,
+    }))
+}
+
+async fn post_poll_single_pr(
+    State(state): State<Arc<AppState>>,
+    Path(pr_id): Path<String>,
+) -> ApiResult<Json<PollPrResponse>> {
+    validate_safe_id(&pr_id, "pr_id")?;
+    let run_id = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store
+            .get_change_repo_pr(&pr_id)?
+            .ok_or_else(|| ApiError::NotFound(format!("PR `{pr_id}`")))?
+            .run_id
+    };
+
+    let run_lock = state.run_lock(&run_id)?;
+    let _run_guard = run_lock.lock().await;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    let result = state
+        .engine
+        .poll_single_pr_now(&state.store, &pr_id, now_ms)
+        .await;
+
+    // Broadcast even on poll failure so `last_poll_error` & `last_polled_at_ms` appear in the UI!
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "pr_polled".into(),
+        ts_ms: now_ms,
+    });
+
+    let (pr, advanced) = result.map_err(|err| match err {
+        factory_engine::EngineError::NotFound { entity, id } => {
+            ApiError::NotFound(format!("{entity} `{id}`"))
+        }
+        factory_engine::EngineError::InvalidState(msg) => ApiError::Conflict(msg),
+        other => ApiError::Internal(other.to_string()),
+    })?;
+
+    Ok(Json(PollPrResponse {
+        ok: true,
+        polled_count: 1,
+        advanced_runs: u32::from(advanced),
+        prs: vec![pr],
+        errors: Vec::new(),
+    }))
+}
+
+async fn post_poll_prs(
+    State(state): State<Arc<AppState>>,
+    body: axum::body::Bytes,
+) -> ApiResult<Json<PollPrResponse>> {
+    let req: PollPrRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        PollPrRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|err| ApiError::BadRequest(format!("invalid PollPrRequest JSON: {err}")))?
+    };
+    if let Some(ref pid) = req.project_id
+        && !pid.trim().is_empty()
+    {
+        validate_safe_id(pid.trim(), "project_id")?;
+    }
+    if let Some(ref rid) = req.run_id
+        && !rid.trim().is_empty()
+    {
+        validate_safe_id(rid.trim(), "run_id")?;
+    }
+    if state.engine.pr_plugin_info().is_none() {
+        return Err(ApiError::Conflict(
+            "no PR sensor plugin is configured (start factoryd with --pr-plugin)".into(),
+        ));
+    }
+
+    // Collect open active-plan PRs grouped by run_id so we lock each run cleanly once.
+    let targets: Vec<(String, String)> = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let requirements = store.list_requirements()?;
+        let runs = store.list_runs()?;
+        let plans = store.list_plans(None)?;
+        let all_prs = store.list_change_repo_prs(None)?;
+
+        let mut active_plan_by_run: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        for run in &runs {
+            let mut r_plans: Vec<&Plan> = plans.iter().filter(|p| p.run_id == run.id).collect();
+            r_plans.sort_by_key(|a| std::cmp::Reverse(a.version));
+            if let Some(ap) = r_plans
+                .iter()
+                .find(|p| p.status == PlanStatus::Active)
+                .or_else(|| r_plans.first())
+            {
+                active_plan_by_run.insert(run.id.clone(), ap.id.clone());
+            }
+        }
+
+        let mut list = Vec::new();
+        for pr in all_prs {
+            if pr.pr_number.is_none()
+                || matches!(
+                    pr.state,
+                    ChangePrState::Merged | ChangePrState::ClosedWithoutMerge
+                )
+            {
+                continue;
+            }
+            if active_plan_by_run.get(&pr.run_id).map(String::as_str) != Some(pr.plan_id.as_str()) {
+                continue;
+            }
+            if let Some(ref want_rid) = req.run_id
+                && !want_rid.trim().is_empty()
+                && pr.run_id != want_rid.trim()
+            {
+                continue;
+            }
+            if let Some(ref want_pid) = req.project_id
+                && !want_pid.trim().is_empty()
+            {
+                let proj_id = runs
+                    .iter()
+                    .find(|r| r.id == pr.run_id)
+                    .and_then(|r| requirements.iter().find(|rq| rq.id == r.requirement_id))
+                    .map(|rq| rq.project_id.as_str());
+                if proj_id != Some(want_pid.trim()) {
+                    continue;
+                }
+            }
+            list.push((pr.run_id, pr.id));
+        }
+        list
+    };
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let mut polled_prs = Vec::new();
+    let mut advanced_run_ids = std::collections::BTreeSet::new();
+    let mut errors = Vec::new();
+
+    for (run_id, pr_id) in targets {
+        let run_lock = state.run_lock(&run_id)?;
+        let _run_guard = run_lock.lock().await;
+        match state
+            .engine
+            .poll_single_pr_now(&state.store, &pr_id, now_ms)
+            .await
+        {
+            Ok((pr, advanced)) => {
+                if advanced {
+                    advanced_run_ids.insert(run_id);
+                }
+                polled_prs.push(pr);
+            }
+            Err(err) => {
+                errors.push(format!("{pr_id}: {err}"));
+            }
+        }
+    }
+
+    if !polled_prs.is_empty() || !errors.is_empty() {
+        state.broadcast(DaemonSseEvent::StateUpdated {
+            reason: "prs_polled".into(),
+            ts_ms: now_ms,
+        });
+    }
+
+    Ok(Json(PollPrResponse {
+        ok: errors.is_empty(),
+        polled_count: polled_prs.len() as u32,
+        advanced_runs: advanced_run_ids.len() as u32,
+        prs: polled_prs,
+        errors,
+    }))
+}
+
+async fn post_merge_pr(
+    State(state): State<Arc<AppState>>,
+    Path(pr_id): Path<String>,
+    payload: Result<Json<MergePrRequest>, JsonRejection>,
+) -> ApiResult<Json<MergePrResponse>> {
+    validate_safe_id(&pr_id, "pr_id")?;
+    let Json(req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+    if req.expected_head_sha.trim().is_empty() {
+        return Err(ApiError::BadRequest(
+            "expected_head_sha must be a non-empty commit SHA".into(),
+        ));
+    }
+
+    let run_id = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store
+            .get_change_repo_pr(&pr_id)?
+            .ok_or_else(|| ApiError::NotFound(format!("PR `{pr_id}`")))?
+            .run_id
+    };
+
+    let run_lock = state.run_lock(&run_id)?;
+    let _run_guard = run_lock.lock().await;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    let result = state
+        .engine
+        .active_merge_pr(
+            &state.store,
+            &pr_id,
+            &req.expected_head_sha,
+            req.merge_mode,
+            now_ms,
+        )
+        .await;
+
+    // Broadcast even on 409 conflict (e.g. head SHA drift) because the pre-merge live poll
+    // refreshed PR metadata (`remote_head_sha`, `checks_summary`, `state`)!
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: if result.is_ok() {
+            "pr_merged".into()
+        } else {
+            "pr_polled".into()
+        },
+        ts_ms: now_ms,
+    });
+
+    let resp = result.map_err(|err| match err {
+        factory_engine::EngineError::NotFound { entity, id } => {
+            ApiError::NotFound(format!("{entity} `{id}`"))
+        }
+        factory_engine::EngineError::InvalidState(msg) => ApiError::Conflict(msg),
+        other => ApiError::Internal(other.to_string()),
+    })?;
+
+    Ok(Json(resp))
 }

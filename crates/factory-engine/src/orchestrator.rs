@@ -4613,11 +4613,22 @@ impl FactoryEngine {
                 return Ok(false);
             }
 
+            // Resolve effective MergeMode from the Run's pinned Workflow v2 delivery config (Track 2A).
+            let effective_merge_mode = with_store(store, |s| {
+                let run_now = s.list_runs()?.into_iter().find(|r| r.id == run_id);
+                let mode = run_now
+                    .as_ref()
+                    .and_then(|r| parse_and_validate_workflow_v2(&r.workflow_yaml).ok())
+                    .map(|wf| wf.delivery.merge_mode)
+                    .unwrap_or(MergeMode::Squash);
+                Ok(mode)
+            })?;
+
             let resp = plugin
                 .merge_pr(&PrMergeRequest {
                     repo_path,
                     pr_number: pr_num,
-                    merge_mode: MergeMode::Squash,
+                    merge_mode: effective_merge_mode,
                     expected_head_sha: expected_head.clone(),
                     config: serde_json::json!({}),
                 })
@@ -4666,6 +4677,19 @@ impl FactoryEngine {
         run_id: &str,
         now_ms: i64,
     ) -> EngineResult<usize> {
+        self.poll_external_waits_for_run_with_options(store, run_id, now_ms, false)
+            .await
+    }
+
+    /// Poll all pending external waits for `run_id`, optionally bypassing `poll_interval_secs`
+    /// backoff when triggered explicitly by an operator (`POST /api/prs/{id}/poll` — Track 2A).
+    pub async fn poll_external_waits_for_run_with_options(
+        &self,
+        store: &Mutex<FactoryStore>,
+        run_id: &str,
+        now_ms: i64,
+        bypass_backoff: bool,
+    ) -> EngineResult<usize> {
         let Some(ref plugin) = self.pr_plugin else {
             return Ok(0);
         };
@@ -4705,13 +4729,14 @@ impl FactoryEngine {
             }
 
             // P1 #1: Enforce the pinned stage's `poll_interval_secs` BEFORE invoking the external
-            // plugin (recording `now_ms` before the call so unsuccessful polls also back off cleanly!).
+            // plugin (unless `bypass_backoff` was explicitly requested via Poll Now!).
             if poll_interval_ms > 0 {
                 let mut guard = self
                     .wait_last_polled_ms
                     .lock()
                     .map_err(|_| EngineError::InvalidState("poll tracker mutex poisoned".into()))?;
-                if let Some(&last_ms) = guard.get(&w.id)
+                if !bypass_backoff
+                    && let Some(&last_ms) = guard.get(&w.id)
                     && now_ms.saturating_sub(last_ms) < poll_interval_ms
                 {
                     continue;
@@ -4756,6 +4781,632 @@ impl FactoryEngine {
             }
         }
         Ok(triggered)
+    }
+
+    /// On-demand Scan / Poll Now for a single `ChangeRepoPr` (Track 2A — invoked under `run_lock`!).
+    /// Bypasses watcher `poll_interval_secs` backoff: if the Change currently owns an active pending
+    /// `ExternalWait` on an advanceable active-Plan Run, runs full sensor evaluation immediately;
+    /// otherwise polls the PR directly and refreshes its metadata (`pr_title`, `checks_summary`,
+    /// `state`, `remote_head_sha`, `base_branch`, `merge_commit_sha`, `last_polled_at_ms`).
+    pub async fn poll_single_pr_now(
+        &self,
+        store: &Mutex<FactoryStore>,
+        pr_id: &str,
+        now_ms: i64,
+    ) -> EngineResult<(ChangeRepoPr, bool)> {
+        let Some(ref plugin) = self.pr_plugin else {
+            return Err(EngineError::InvalidState(
+                "no PR sensor plugin is configured (start factoryd with --pr-plugin)".into(),
+            ));
+        };
+
+        let (pr, change, repo, has_active_wait_for_change, is_local_node) =
+            with_store(store, |s| {
+                let pr = s
+                    .get_change_repo_pr(pr_id)?
+                    .ok_or_else(|| EngineError::NotFound {
+                        entity: "change_repo_pr",
+                        id: pr_id.to_string(),
+                    })?;
+                let change = s
+                    .list_changes(Some(&pr.run_id), None)?
+                    .into_iter()
+                    .find(|c| c.id == pr.change_id)
+                    .ok_or_else(|| EngineError::NotFound {
+                        entity: "change",
+                        id: pr.change_id.clone(),
+                    })?;
+                let repo = s
+                    .list_repositories()?
+                    .into_iter()
+                    .find(|r| r.id == pr.repo_id);
+                let active_plan_id = s.get_active_plan(&pr.run_id)?.map(|p| p.id);
+                let is_active_plan = active_plan_id.as_deref() == Some(pr.plan_id.as_str());
+                let run = s.list_runs()?.into_iter().find(|r| r.id == pr.run_id);
+                let pinned_node_id = run
+                    .as_ref()
+                    .map(|r| r.node_id.clone())
+                    .unwrap_or_else(NodeId::local);
+                let is_local = s
+                    .list_nodes()?
+                    .into_iter()
+                    .find(|n| n.id == pinned_node_id)
+                    .map(|n| n.transport_kind == TransportKind::Local)
+                    .unwrap_or_else(|| pinned_node_id == NodeId::local());
+                let advanceable = s.is_run_advanceable(&pr.run_id)?;
+                let pending_waits = s.list_external_waits(Some(&pr.run_id), true)?;
+                let attempts = s.list_stage_attempts(Some(&pr.run_id))?;
+                let has_wait = is_active_plan
+                    && advanceable
+                    && pending_waits.iter().any(|w| {
+                        attempts
+                            .iter()
+                            .find(|a| a.id == w.attempt_id)
+                            .is_some_and(|a| a.change_id.as_deref() == Some(pr.change_id.as_str()))
+                    });
+                Ok((pr, change, repo, has_wait, is_local))
+            })?;
+
+        let Some(pr_number) = pr.pr_number else {
+            return Err(EngineError::InvalidState(format!(
+                "PR record `{pr_id}` does not have a remote pr_number yet"
+            )));
+        };
+
+        if has_active_wait_for_change && pr.state != ChangePrState::Merged {
+            let triggered = self
+                .poll_external_waits_for_run_with_options(store, &pr.run_id, now_ms, true)
+                .await?;
+            let refreshed = with_store(store, |s| {
+                s.get_change_repo_pr(pr_id)?
+                    .ok_or_else(|| EngineError::NotFound {
+                        entity: "change_repo_pr",
+                        id: pr_id.to_string(),
+                    })
+            })?;
+            return Ok((refreshed, triggered > 0));
+        }
+
+        // Direct read-only metadata/state refresh when no active wait is parked on this Change.
+        let repo_path = crate::repo_resolver::resolve_change_pr_repo_path(
+            &change,
+            &pr.repo_id,
+            repo.as_ref(),
+            is_local_node,
+        )?;
+        let resp = match plugin
+            .poll_pr(&PrPollRequest {
+                change_id: change.id.clone(),
+                repo_id: pr.repo_id.clone(),
+                repo_path,
+                pr_number,
+                cursor_json: pr.cursor_json.clone(),
+                config: serde_json::json!({}),
+            })
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                let mut failed = pr.clone();
+                failed.last_polled_at_ms = Some(now_ms);
+                failed.last_poll_error = Some(err.to_string());
+                failed.updated_at_ms = now_ms;
+                let _ = with_store(store, |s| {
+                    s.upsert_change_repo_pr(&failed)?;
+                    Ok(())
+                });
+                return Err(err.into());
+            }
+        };
+
+        let updated = with_store(store, |s| {
+            let mut cur = s
+                .get_change_repo_pr(pr_id)?
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "change_repo_pr",
+                    id: pr_id.to_string(),
+                })?;
+            cur.cursor_json = resp.next_cursor_json.clone();
+            if let Some(ref title) = resp.pr_title {
+                cur.pr_title = Some(title.clone());
+            }
+            if let Some(ref checks) = resp.checks_summary {
+                cur.checks_summary = Some(checks.clone());
+            }
+            if let Some(ref head) = resp.live_head_sha {
+                cur.remote_head_sha = Some(head.clone());
+            }
+            if let Some(ref base) = resp.live_base_branch {
+                cur.base_branch = base.clone();
+            }
+            if let Some(st) = resp.live_state {
+                // Only transition into Merged from direct refresh when we also have a verified merge SHA!
+                if st == ChangePrState::Merged {
+                    if let Some(merge_sha) = resp.events.iter().find_map(|ev| match ev {
+                        ExternalEvent::PrMerged {
+                            merge_commit_sha, ..
+                        } => Some(merge_commit_sha.clone()),
+                        _ => None,
+                    }) {
+                        cur.state = ChangePrState::Merged;
+                        cur.merge_commit_sha = Some(merge_sha);
+                    }
+                } else if cur.state != ChangePrState::Merged {
+                    cur.state = st;
+                }
+            }
+            cur.last_polled_at_ms = Some(now_ms);
+            cur.last_poll_error = None;
+            cur.updated_at_ms = now_ms;
+            s.upsert_change_repo_pr(&cur)?;
+            Ok(cur)
+        })?;
+        Ok((updated, false))
+    }
+
+    /// Head-SHA-pinned 1-click Active Merge (`POST /api/prs/{id}/merge` — Track 2A).
+    /// Invoked strictly under `state.run_lock(&pr.run_id)`.
+    ///
+    /// Enforces:
+    /// 1. Active PR plugin + valid `pr_number` + non-empty `expected_head_sha`.
+    /// 2. Active Plan, advanceable Run, non-terminal/non-superseded Change.
+    /// 3. Zero `PausedForTakeover` on Run, Change, or any StageAttempt (Human Agency Always Wins).
+    /// 4. Strict parent-before-child stack order (`restack_state == Idle`, parent PR `Merged`).
+    /// 5. Fresh live `pr.poll` confirming exact head SHA (`409` on drift!), base branch ==
+    ///    `repo.default_branch`, green CI checks, and `repo.approval_policy` compliance.
+    /// 6. Executes `plugin.merge_pr` with resolved `MergeMode`, confirms merge commit SHA, and if
+    ///    all target repos of the Change are now merged, advances the Change/Run & triggers
+    ///    stacked child restacks immediately!
+    pub async fn active_merge_pr(
+        &self,
+        store: &Mutex<FactoryStore>,
+        pr_id: &str,
+        expected_head_sha: &str,
+        merge_mode_override: Option<MergeMode>,
+        now_ms: i64,
+    ) -> EngineResult<MergePrResponse> {
+        let Some(ref plugin) = self.pr_plugin else {
+            return Err(EngineError::InvalidState(
+                "no PR sensor plugin is configured (start factoryd with --pr-plugin)".into(),
+            ));
+        };
+        let expected_sha = expected_head_sha.trim();
+        if expected_sha.is_empty() {
+            return Err(EngineError::InvalidState(
+                "expected_head_sha is required for head-SHA-pinned Active Merge".into(),
+            ));
+        }
+
+        let (pr, run, change, repo, parent_pr, effective_merge_mode, is_local_node) = with_store(
+            store,
+            |s| {
+                let pr = s
+                    .get_change_repo_pr(pr_id)?
+                    .ok_or_else(|| EngineError::NotFound {
+                        entity: "change_repo_pr",
+                        id: pr_id.to_string(),
+                    })?;
+                let run = s
+                    .list_runs()?
+                    .into_iter()
+                    .find(|r| r.id == pr.run_id)
+                    .ok_or_else(|| EngineError::NotFound {
+                        entity: "run",
+                        id: pr.run_id.clone(),
+                    })?;
+                if !s.is_run_advanceable(&run.id)? {
+                    return Err(EngineError::InvalidState(format!(
+                        "run `{}` is in terminal status `{:?}` and cannot be merged",
+                        run.id, run.status
+                    )));
+                }
+                let active_plan_id = s.get_active_plan(&run.id)?.map(|p| p.id);
+                if active_plan_id.as_deref() != Some(pr.plan_id.as_str()) {
+                    return Err(EngineError::InvalidState(format!(
+                        "PR `{pr_id}` belongs to superseded plan `{}` (active plan is `{:?}`)",
+                        pr.plan_id, active_plan_id
+                    )));
+                }
+                let change = s
+                    .list_changes(Some(&run.id), None)?
+                    .into_iter()
+                    .find(|c| c.id == pr.change_id)
+                    .ok_or_else(|| EngineError::NotFound {
+                        entity: "change",
+                        id: pr.change_id.clone(),
+                    })?;
+                if matches!(
+                    change.status,
+                    ChangeStatus::Superseded | ChangeStatus::Cancelled
+                ) {
+                    return Err(EngineError::InvalidState(format!(
+                        "change `{}` is `{:?}` and cannot be merged",
+                        change.id, change.status
+                    )));
+                }
+
+                // Human Agency Always Wins: check Run, Change, and ALL StageAttempts for takeover!
+                let any_att_paused = s.list_stage_attempts(Some(&run.id))?.into_iter().any(|a| {
+                    a.status == StageAttemptStatus::PausedForTakeover
+                        && (a.change_id.is_none()
+                            || a.change_id.as_deref() == Some(change.id.as_str()))
+                });
+                if run.status == RunStatus::PausedForTakeover
+                    || change.status == ChangeStatus::PausedForTakeover
+                    || any_att_paused
+                {
+                    return Err(EngineError::InvalidState(
+                    "Active Merge is blocked while Human Takeover (PausedForTakeover) is active — hand back to Factory first".into(),
+                ));
+                }
+
+                let repo = s
+                    .list_repositories()?
+                    .into_iter()
+                    .find(|r| r.id == pr.repo_id)
+                    .ok_or_else(|| EngineError::NotFound {
+                        entity: "repository",
+                        id: pr.repo_id.clone(),
+                    })?;
+
+                let parent_pr = if let Some(ref parent_cid) = pr.parent_change_id {
+                    s.list_change_repo_prs(Some(parent_cid))?
+                        .into_iter()
+                        .find(|p| p.repo_id == pr.repo_id && p.plan_id == pr.plan_id)
+                } else {
+                    None
+                };
+
+                let wf_merge_mode = parse_and_validate_workflow_v2(&run.workflow_yaml)
+                    .ok()
+                    .map(|wf| wf.delivery.merge_mode)
+                    .unwrap_or(MergeMode::Squash);
+                let effective_mode = merge_mode_override.unwrap_or(wf_merge_mode);
+
+                let is_local = s
+                    .list_nodes()?
+                    .into_iter()
+                    .find(|n| n.id == run.node_id)
+                    .map(|n| n.transport_kind == TransportKind::Local)
+                    .unwrap_or_else(|| run.node_id == NodeId::local());
+
+                Ok((pr, run, change, repo, parent_pr, effective_mode, is_local))
+            },
+        )?;
+
+        let Some(pr_number) = pr.pr_number else {
+            return Err(EngineError::InvalidState(format!(
+                "PR `{pr_id}` has no remote pr_number yet"
+            )));
+        };
+        if pr.state == ChangePrState::Merged {
+            return Err(EngineError::InvalidState(format!(
+                "PR #{pr_number} (`{pr_id}`) is already merged"
+            )));
+        }
+        if pr.restack_state != RestackState::Idle {
+            return Err(EngineError::InvalidState(format!(
+                "PR #{pr_number} cannot be merged while restack_state is `{:?}`",
+                pr.restack_state
+            )));
+        }
+        if let Some(ref parent_cid) = pr.parent_change_id {
+            let parent_merged = parent_pr
+                .as_ref()
+                .is_some_and(|p| p.state == ChangePrState::Merged);
+            if !parent_merged {
+                let parent_desc = parent_pr
+                    .as_ref()
+                    .and_then(|p| p.pr_number.map(|n| format!("PR #{n}")))
+                    .unwrap_or_else(|| format!("parent change `{parent_cid}`"));
+                return Err(EngineError::InvalidState(format!(
+                    "stacked PR #{pr_number} must wait until {parent_desc} is merged first (parent -> child order)"
+                )));
+            }
+        }
+        if let Some(ref recorded_sha) = pr.expected_head_sha
+            && !recorded_sha.is_empty()
+            && recorded_sha != expected_sha
+        {
+            return Err(EngineError::InvalidState(format!(
+                "head SHA mismatch: requested `{expected_sha}` does not match Factory recorded head `{recorded_sha}` — refresh and retry"
+            )));
+        }
+
+        let repo_path = crate::repo_resolver::resolve_change_pr_repo_path(
+            &change,
+            &pr.repo_id,
+            Some(&repo),
+            is_local_node,
+        )?;
+
+        // Fresh LIVE poll immediately before mutating!
+        let live = plugin
+            .poll_pr(&PrPollRequest {
+                change_id: change.id.clone(),
+                repo_id: pr.repo_id.clone(),
+                repo_path: repo_path.clone(),
+                pr_number,
+                cursor_json: pr.cursor_json.clone(),
+                config: serde_json::json!({}),
+            })
+            .await?;
+
+        // Persist refreshed poll metadata unconditionally so the UI always sees fresh head/CI/title!
+        let mut refreshed_pr = with_store(store, |s| {
+            let mut cur = s
+                .get_change_repo_pr(pr_id)?
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "change_repo_pr",
+                    id: pr_id.to_string(),
+                })?;
+            cur.cursor_json = live.next_cursor_json.clone();
+            if let Some(ref title) = live.pr_title {
+                cur.pr_title = Some(title.clone());
+            }
+            if let Some(ref checks) = live.checks_summary {
+                cur.checks_summary = Some(checks.clone());
+            }
+            if let Some(ref head) = live.live_head_sha {
+                cur.remote_head_sha = Some(head.clone());
+            }
+            if let Some(ref base) = live.live_base_branch {
+                cur.base_branch = base.clone();
+            }
+            if let Some(st) = live.live_state
+                && st != ChangePrState::Merged
+                && cur.state != ChangePrState::Merged
+            {
+                cur.state = st;
+            }
+            cur.last_polled_at_ms = Some(now_ms);
+            cur.last_poll_error = None;
+            cur.updated_at_ms = now_ms;
+            s.upsert_change_repo_pr(&cur)?;
+            Ok(cur)
+        })?;
+
+        let live_head = live.live_head_sha.as_deref().unwrap_or("");
+        if live_head != expected_sha {
+            return Err(EngineError::InvalidState(format!(
+                "remote head SHA drifted: expected `{expected_sha}`, live remote head is `{live_head}` — poll refreshed, review new commits before merging"
+            )));
+        }
+        let live_base = live.live_base_branch.as_deref().unwrap_or("");
+        if live_base != repo.default_branch {
+            return Err(EngineError::InvalidState(format!(
+                "PR #{pr_number} currently targets `{live_base}` instead of repository default branch `{}` — retarget/restack before merging",
+                repo.default_branch
+            )));
+        }
+
+        // Check CI checks & per-repo RepoApprovalPolicy (Locked Decision #2)!
+        let checks_green = live
+            .checks_green
+            .unwrap_or(live.approved_and_green_for_head_and_base);
+        let review_status = live.review_status.unwrap_or_else(|| {
+            if live.approved_and_green_for_head_and_base {
+                PrReviewStatus::Approved
+            } else if live.live_state == Some(ChangePrState::ChangesRequested) {
+                PrReviewStatus::ChangesRequested
+            } else {
+                PrReviewStatus::None
+            }
+        });
+
+        let already_merged_externally;
+        let merge_commit_sha: String;
+
+        if live.live_state == Some(ChangePrState::Merged) {
+            let ext_sha = live
+                .events
+                .iter()
+                .find_map(|ev| match ev {
+                    ExternalEvent::PrMerged {
+                        merge_commit_sha, ..
+                    } => Some(merge_commit_sha.clone()),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    EngineError::InvalidState(format!(
+                        "PR #{pr_number} reports MERGED but did not return a verified merge_commit_sha"
+                    ))
+                })?;
+            already_merged_externally = true;
+            merge_commit_sha = ext_sha;
+        } else {
+            if live.live_state == Some(ChangePrState::ClosedWithoutMerge) {
+                return Err(EngineError::InvalidState(format!(
+                    "PR #{pr_number} is closed without merge"
+                )));
+            }
+            if !checks_green {
+                return Err(EngineError::InvalidState(format!(
+                    "PR #{pr_number} cannot be merged because CI checks are failing or still pending"
+                )));
+            }
+            match (repo.approval_policy, review_status) {
+                (_, PrReviewStatus::ChangesRequested) => {
+                    return Err(EngineError::InvalidState(format!(
+                        "PR #{pr_number} is blocked by CHANGES_REQUESTED review"
+                    )));
+                }
+                (_, PrReviewStatus::ReviewRequired) => {
+                    return Err(EngineError::InvalidState(format!(
+                        "PR #{pr_number} requires an approving review by branch protection (REVIEW_REQUIRED)"
+                    )));
+                }
+                (RepoApprovalPolicy::RequireApproved, PrReviewStatus::None) => {
+                    return Err(EngineError::InvalidState(format!(
+                        "repository `{}` approval_policy requires an explicit APPROVED review before merging PR #{pr_number}",
+                        repo.slug
+                    )));
+                }
+                (
+                    RepoApprovalPolicy::AllowGreenWithoutReviewRule,
+                    PrReviewStatus::Approved | PrReviewStatus::None,
+                )
+                | (RepoApprovalPolicy::RequireApproved, PrReviewStatus::Approved) => {}
+            }
+
+            // Re-check takeover & active-plan ownership IMMEDIATELY before mutating remote!
+            let still_safe = with_store(store, |s| {
+                let run_now = s.list_runs()?.into_iter().find(|r| r.id == run.id);
+                let active_plan_id = s.get_active_plan(&run.id)?.map(|p| p.id);
+                let ch_now = s
+                    .list_changes(Some(&run.id), None)?
+                    .into_iter()
+                    .find(|c| c.id == change.id);
+                let any_att_paused = s.list_stage_attempts(Some(&run.id))?.into_iter().any(|a| {
+                    a.status == StageAttemptStatus::PausedForTakeover
+                        && (a.change_id.is_none()
+                            || a.change_id.as_deref() == Some(change.id.as_str()))
+                });
+                Ok(run_now.as_ref().is_some_and(|r| {
+                    r.status != RunStatus::PausedForTakeover
+                        && !matches!(
+                            r.status,
+                            RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
+                        )
+                }) && ch_now.as_ref().is_some_and(|c| {
+                    c.status != ChangeStatus::PausedForTakeover
+                        && active_plan_id.as_deref() == Some(c.plan_id.as_str())
+                }) && !any_att_paused)
+            })?;
+            if !still_safe {
+                return Err(EngineError::InvalidState(
+                    "Active Merge aborted because Run/Plan/Takeover state changed before merge execution".into(),
+                ));
+            }
+
+            let resp = plugin
+                .merge_pr(&PrMergeRequest {
+                    repo_path,
+                    pr_number,
+                    merge_mode: effective_merge_mode,
+                    expected_head_sha: expected_sha.to_string(),
+                    config: serde_json::json!({}),
+                })
+                .await?;
+            if resp.pending {
+                return Err(EngineError::InvalidState(format!(
+                    "remote queued/deferred merge for PR #{pr_number} instead of confirming final merge"
+                )));
+            }
+            if !resp.merged
+                || resp.merge_commit_sha.is_none()
+                || resp.merged_into_branch.as_deref() != Some(repo.default_branch.as_str())
+                || resp.head_sha.as_deref() != Some(expected_sha)
+            {
+                return Err(EngineError::InvalidState(format!(
+                    "PR #{pr_number} merge did not confirm expected head `{expected_sha}` into `{}`",
+                    repo.default_branch
+                )));
+            }
+            already_merged_externally = resp.already_merged_externally;
+            merge_commit_sha = resp.merge_commit_sha.unwrap_or_default();
+        }
+
+        // Persist confirmed Merged state!
+        refreshed_pr.state = ChangePrState::Merged;
+        refreshed_pr.merge_commit_sha = Some(merge_commit_sha);
+        refreshed_pr.last_polled_at_ms = Some(now_ms);
+        refreshed_pr.last_poll_error = None;
+        refreshed_pr.updated_at_ms = now_ms;
+        with_store(store, |s| {
+            s.upsert_change_repo_pr(&refreshed_pr)?;
+            Ok(())
+        })?;
+
+        // Check whether ALL target_repos of this Change are now Merged!
+        let (all_change_repos_merged, has_pending_wait) = with_store(store, |s| {
+            let prs = s.list_change_repo_prs(Some(&change.id))?;
+            let all_merged = !change.target_repos.is_empty()
+                && change.target_repos.iter().all(|rid| {
+                    prs.iter()
+                        .any(|p| p.repo_id == *rid && p.state == ChangePrState::Merged)
+                });
+            let pending_waits = s.list_external_waits(Some(&run.id), true)?;
+            let attempts = s.list_stage_attempts(Some(&run.id))?;
+            let has_wait = pending_waits.iter().any(|w| {
+                attempts
+                    .iter()
+                    .find(|a| a.id == w.attempt_id)
+                    .is_some_and(|a| a.change_id.as_deref() == Some(change.id.as_str()))
+            });
+            Ok((all_merged, has_wait))
+        })?;
+
+        let mut run_advanced = false;
+        let mut restacks_triggered = 0u32;
+
+        if all_change_repos_merged {
+            if has_pending_wait {
+                // Immediately consume the pending wait & run post_merge + child restacks + next Change!
+                let triggered = self
+                    .poll_external_waits_for_run_with_options(store, &run.id, now_ms, true)
+                    .await?;
+                run_advanced = triggered > 0;
+            } else {
+                // No pending wait (e.g. merged prior to wait or during human confirm): mark Change Merged
+                // and run restack + loop advancement directly!
+                with_store(store, |s| {
+                    if let Some(mut ch) = s
+                        .list_changes(Some(&run.id), None)?
+                        .into_iter()
+                        .find(|c| c.id == change.id)
+                    {
+                        ch.status = ChangeStatus::Merged;
+                        ch.merged_at_ms = Some(now_ms);
+                        ch.updated_at_ms = now_ms;
+                        s.upsert_change(&ch)?;
+                    }
+                    Ok(())
+                })?;
+                if let Ok(wf) = parse_and_validate_workflow_v2(&run.workflow_yaml) {
+                    let _ = self
+                        .restack_dependent_changes_after_parent_merge(
+                            store, &run.id, &change.id, now_ms,
+                        )
+                        .await;
+                    let _ = self
+                        .advance_change_loop_after_merge(store, &run.id, &wf, now_ms)
+                        .await;
+                    run_advanced = true;
+                }
+            }
+
+            // Count same-Plan stacked child PRs now in a restack state or updated from this parent
+            restacks_triggered = with_store(store, |s| {
+                let count = s
+                    .list_change_repo_prs(None)?
+                    .into_iter()
+                    .filter(|p| {
+                        p.plan_id == pr.plan_id
+                            && p.parent_change_id.as_deref() == Some(change.id.as_str())
+                            && p.restack_state != RestackState::Idle
+                    })
+                    .count() as u32;
+                Ok(count)
+            })?;
+        }
+
+        let final_pr = with_store(store, |s| {
+            s.get_change_repo_pr(pr_id)?
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "change_repo_pr",
+                    id: pr_id.to_string(),
+                })
+        })?;
+
+        Ok(MergePrResponse {
+            ok: true,
+            pr: final_pr,
+            change_merged: all_change_repos_merged,
+            run_advanced,
+            restacks_triggered,
+            already_merged_externally,
+        })
     }
 
     /// Execute any durable `control/pending_action/*` intents committed atomically alongside a
@@ -8007,6 +8658,10 @@ impl FactoryEngine {
                         state: ChangePrState::Open,
                         cursor_json: preserved_cursor,
                         updated_at_ms: now_ms,
+                        pr_title: None,
+                        checks_summary: None,
+                        last_polled_at_ms: None,
+                        last_poll_error: None,
                     });
 
                     if needs_immediate_restack {

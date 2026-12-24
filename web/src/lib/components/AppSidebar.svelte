@@ -3,6 +3,7 @@
 	import { page } from '$app/state';
 	import { buildAttentionInbox, buildSidebarActiveRuns } from '$lib/attention';
 	import { resolveHubTab } from '$lib/hub';
+	import { countOpenActivePlanPrs } from '$lib/prs';
 	import { missionStore } from '$lib/store.svelte';
 	import { themeStore } from '$lib/theme.svelte';
 
@@ -35,6 +36,7 @@
 
 	const attentionItems = $derived(buildAttentionInbox(missionStore.snapshot));
 	const activeRuns = $derived(buildSidebarActiveRuns(missionStore.snapshot));
+	const openPrCount = $derived(countOpenActivePlanPrs(missionStore.snapshot));
 	const openFeedbackCount = $derived(
 		missionStore.snapshot.feedback_items.filter(
 			(f) => f.status !== 'done' && f.status !== 'dismissed'
@@ -158,6 +160,22 @@
 				{#if missionStore.snapshot.runs.length > 0}
 					<span class="ml-auto font-mono text-[10px] text-ctp-overlay1">
 						{missionStore.snapshot.runs.length}
+					</span>
+				{/if}
+			</a>
+			<a
+				href="/prs"
+				aria-current={currentPath === '/prs' ? 'page' : undefined}
+				onclick={() => isMobile && closeMobile()}
+				class="flex items-center gap-2.5 rounded-md px-2.5 py-2 transition {currentPath === '/prs'
+					? 'bg-ctp-lavender/18 text-ctp-lavender font-semibold border border-ctp-lavender/35'
+					: 'text-ctp-subtext1 hover:bg-ctp-base hover:text-ctp-text border border-transparent'}"
+			>
+				<span class="shrink-0 w-4 text-center font-mono text-sm" aria-hidden="true">⑂</span>
+				<span class="truncate">PRs</span>
+				{#if openPrCount > 0}
+					<span class="ml-auto rounded bg-ctp-blue/15 px-1.5 py-0.2 font-mono text-[10px] text-ctp-blue">
+						{openPrCount}
 					</span>
 				{/if}
 			</a>
@@ -444,6 +462,22 @@
 					: 'text-ctp-subtext1 hover:bg-ctp-base hover:text-ctp-text border border-transparent'}"
 			>
 				<span class="font-mono text-sm" aria-hidden="true">☰</span>
+			</a>
+			<a
+				href="/prs"
+				aria-label={`PR Registry (${openPrCount} open)`}
+				aria-current={currentPath === '/prs' ? 'page' : undefined}
+				title={`PR Registry (${openPrCount} open)`}
+				class="w-full flex items-center justify-center rounded-md py-2 transition relative {currentPath === '/prs'
+					? 'bg-ctp-lavender/18 text-ctp-lavender border border-ctp-lavender/35'
+					: 'text-ctp-subtext1 hover:bg-ctp-base hover:text-ctp-text border border-transparent'}"
+			>
+				<span class="font-mono text-sm" aria-hidden="true">⑂</span>
+				{#if openPrCount > 0}
+					<span class="absolute top-0.5 right-0.5 rounded-full bg-ctp-blue/25 px-1 text-[9px] font-mono text-ctp-blue">
+						{openPrCount}
+					</span>
+				{/if}
 			</a>
 			<button
 				type="button"

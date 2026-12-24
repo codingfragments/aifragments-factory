@@ -136,6 +136,28 @@ pub enum ChangePrState {
     ClosedWithoutMerge,
 }
 
+/// Vendor-neutral CI check rollup summary captured during `pr.poll` (Track 2A).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PrChecksSummary {
+    pub passed: u32,
+    pub failed: u32,
+    pub pending: u32,
+    pub total: u32,
+}
+
+/// Vendor-neutral PR review status normalized by external PR plugins (Track 2A).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum PrReviewStatus {
+    Approved,
+    ChangesRequested,
+    ReviewRequired,
+    #[default]
+    None,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
@@ -166,6 +188,19 @@ pub struct ChangeRepoPr {
     pub pr_number: Option<u32>,
     #[serde(default)]
     pub pr_url: Option<String>,
+    /// Optional PR title fetched via `pr.poll` (vendor-neutral, Track 2A).
+    #[serde(default)]
+    pub pr_title: Option<String>,
+    /// Optional CI check counts fetched via `pr.poll` (vendor-neutral, Track 2A).
+    #[serde(default)]
+    pub checks_summary: Option<PrChecksSummary>,
+    /// Timestamp of the last completed or attempted PR poll (Track 2A).
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub last_polled_at_ms: Option<i64>,
+    /// Last poll error string if the most recent `pr.poll` failed (cleared on next clean poll).
+    #[serde(default)]
+    pub last_poll_error: Option<String>,
     #[serde(default)]
     pub expected_head_sha: Option<String>,
     #[serde(default)]

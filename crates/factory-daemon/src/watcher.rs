@@ -1850,6 +1850,7 @@ mod tests {
                     default_branch: "main".into(),
                     arch_role: "service".into(),
                     in_repo_memory_paths: vec![],
+                    approval_policy: Default::default(),
                 }],
             )
             .unwrap();

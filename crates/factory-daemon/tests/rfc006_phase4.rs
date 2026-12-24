@@ -235,6 +235,7 @@ async fn rfc006_phase4_security_concurrency_dry_run_and_trusted_discovery() {
                 default_branch: "main".into(),
                 arch_role: "backend".into(),
                 in_repo_memory_paths: vec![],
+                approval_policy: Default::default(),
             }],
         )
         .unwrap();

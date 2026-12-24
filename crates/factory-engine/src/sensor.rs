@@ -194,7 +194,7 @@ pub async fn poll_and_evaluate_external_wait_on_node(
             is_local_node,
         )?;
 
-        let resp = plugin
+        let resp = match plugin
             .poll_pr(&PrPollRequest {
                 change_id: change.id.clone(),
                 repo_id: pr.repo_id.clone(),
@@ -203,7 +203,22 @@ pub async fn poll_and_evaluate_external_wait_on_node(
                 cursor_json: pr.cursor_json.clone(),
                 config: sensor_cfg.clone(),
             })
-            .await?;
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                // Record durable poll failure metadata on the PR row without masking the error!
+                if let Ok(s) = store.lock()
+                    && let Ok(Some(mut failed_pr)) = s.get_change_repo_pr(&pr.id)
+                {
+                    failed_pr.last_polled_at_ms = Some(now_ms);
+                    failed_pr.last_poll_error = Some(err.to_string());
+                    failed_pr.updated_at_ms = now_ms;
+                    let _ = s.upsert_change_repo_pr(&failed_pr);
+                }
+                return Err(err.into());
+            }
+        };
         poll_results.push((pr.id.clone(), resp));
     }
 
@@ -392,6 +407,14 @@ pub fn evaluate_poll_batch_in_store_on_node(
             continue;
         };
         pr_row.cursor_json = resp.next_cursor_json.clone();
+        if let Some(ref title) = resp.pr_title {
+            pr_row.pr_title = Some(title.clone());
+        }
+        if let Some(ref checks) = resp.checks_summary {
+            pr_row.checks_summary = Some(checks.clone());
+        }
+        pr_row.last_polled_at_ms = Some(now_ms);
+        pr_row.last_poll_error = None;
         if let Some(ref base) = resp.live_base_branch {
             pr_row.base_branch = base.clone();
             live_base_by_pr_id.insert(pr_row.id.clone(), base.clone());

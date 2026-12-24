@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use factory_domain::{ChangePrState, ExternalEvent, MergeMode, RequirementPriority};
+use factory_domain::{
+    ChangePrState, ExternalEvent, MergeMode, PrChecksSummary, PrReviewStatus, RequirementPriority,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -76,6 +78,18 @@ pub struct PrPollResponse {
     pub live_state: Option<ChangePrState>,
     #[serde(default)]
     pub approved_and_green_for_head_and_base: bool,
+    /// Optional human-readable PR title (Track 2A, vendor-neutral).
+    #[serde(default)]
+    pub pr_title: Option<String>,
+    /// Optional normalized CI check counts (Track 2A, vendor-neutral).
+    #[serde(default)]
+    pub checks_summary: Option<PrChecksSummary>,
+    /// Optional boolean indicating all observed CI checks are green with zero pending/failed checks.
+    #[serde(default)]
+    pub checks_green: Option<bool>,
+    /// Optional normalized review decision status for per-repo Active Merge policy evaluation.
+    #[serde(default)]
+    pub review_status: Option<PrReviewStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
