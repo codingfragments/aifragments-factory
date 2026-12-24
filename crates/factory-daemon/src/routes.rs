@@ -6181,7 +6181,7 @@ async fn delete_project(
         for (p, prev) in entries.drain(..).rev() {
             match prev {
                 Some(bytes) => {
-                    let _ = std::fs::write(p, bytes);
+                    let _ = crate::config_dir::write_file_atomic(&p, &bytes);
                 }
                 None => {
                     let _ = std::fs::remove_file(p);
@@ -6189,84 +6189,86 @@ async fn delete_project(
             }
         }
     };
-    let mut stage_tombstone =
-        |dir: std::path::PathBuf, scope_kind: &'static str| -> Result<(), ApiError> {
-            let meta = match std::fs::symlink_metadata(&dir) {
-                Ok(m) => m,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(err) => {
-                    rollback_tombstones(&mut staged_tombstones);
-                    return Err(ApiError::Internal(format!(
-                        "failed inspecting memory scope directory `{}`: {err}",
-                        dir.display()
-                    )));
-                }
-            };
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Ok(());
+    let mut stage_tombstone = |dir: std::path::PathBuf,
+                               scope_kind: &'static str|
+     -> Result<(), ApiError> {
+        let meta = match std::fs::symlink_metadata(&dir) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                rollback_tombstones(&mut staged_tombstones);
+                return Err(ApiError::Internal(format!(
+                    "failed inspecting memory scope directory `{}`: {err}",
+                    dir.display()
+                )));
             }
-            let marker_path = dir.join(factory_memory::RETIRED_MEMORY_SCOPE_MARKER);
-            let prev_bytes: Option<Vec<u8>> = match std::fs::symlink_metadata(&marker_path) {
-                Ok(m) => {
-                    if m.file_type().is_symlink() || !m.is_file() {
-                        rollback_tombstones(&mut staged_tombstones);
-                        return Err(ApiError::Internal(format!(
-                            "retired memory tombstone `{}` is not a regular file",
-                            marker_path.display()
-                        )));
-                    }
-                    // Fail closed on unreadable existing markers (e.g. 0o200) so we NEVER
-                    // downgrade an unreadable `project_qualified` marker and can restore bytes on rollback!
-                    let bytes = match std::fs::read(&marker_path) {
-                        Ok(b) => b,
-                        Err(err) => {
-                            rollback_tombstones(&mut staged_tombstones);
-                            return Err(ApiError::Internal(format!(
-                                "failed reading existing retired memory tombstone `{}`: {err}",
-                                marker_path.display()
-                            )));
-                        }
-                    };
-                    if scope_kind == "legacy_repo"
-                        && serde_json::from_slice::<serde_json::Value>(&bytes)
-                            .ok()
-                            .and_then(|v| {
-                                v.get("scope_kind")
-                                    .and_then(|k| k.as_str())
-                                    .map(|k| k == "project_qualified")
-                            })
-                            .unwrap_or(false)
-                    {
-                        return Ok(());
-                    }
-                    Some(bytes)
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-                Err(err) => {
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Ok(());
+        }
+        let marker_path = dir.join(factory_memory::RETIRED_MEMORY_SCOPE_MARKER);
+        let prev_bytes: Option<Vec<u8>> = match std::fs::symlink_metadata(&marker_path) {
+            Ok(m) => {
+                if m.file_type().is_symlink() || !m.is_file() {
                     rollback_tombstones(&mut staged_tombstones);
                     return Err(ApiError::Internal(format!(
-                        "failed inspecting retired memory tombstone `{}`: {err}",
+                        "retired memory tombstone `{}` is not a regular file",
                         marker_path.display()
                     )));
                 }
-            };
-            let marker_body = serde_json::json!({
-                "scope_kind": scope_kind,
-                "retired_project_id": pre_project.id,
-                "retired_project_slug": pre_project.slug,
-                "retired_at_ms": now_ms,
-            })
-            .to_string();
-            if let Err(err) = std::fs::write(&marker_path, &marker_body) {
+                // Fail closed on unreadable existing markers (e.g. 0o200) so we NEVER
+                // downgrade an unreadable `project_qualified` marker and can restore bytes on rollback!
+                let bytes = match std::fs::read(&marker_path) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        rollback_tombstones(&mut staged_tombstones);
+                        return Err(ApiError::Internal(format!(
+                            "failed reading existing retired memory tombstone `{}`: {err}",
+                            marker_path.display()
+                        )));
+                    }
+                };
+                if scope_kind == "legacy_repo"
+                    && serde_json::from_slice::<serde_json::Value>(&bytes)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("scope_kind")
+                                .and_then(|k| k.as_str())
+                                .map(|k| k == "project_qualified")
+                        })
+                        .unwrap_or(false)
+                {
+                    return Ok(());
+                }
+                Some(bytes)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
                 rollback_tombstones(&mut staged_tombstones);
                 return Err(ApiError::Internal(format!(
-                    "failed writing retired memory tombstone at `{}`: {err}",
+                    "failed inspecting retired memory tombstone `{}`: {err}",
                     marker_path.display()
                 )));
             }
-            staged_tombstones.push((marker_path, prev_bytes));
-            Ok(())
         };
+        let marker_body = serde_json::json!({
+            "scope_kind": scope_kind,
+            "retired_project_id": pre_project.id,
+            "retired_project_slug": pre_project.slug,
+            "retired_at_ms": now_ms,
+        })
+        .to_string();
+        if let Err(err) = crate::config_dir::write_file_atomic(&marker_path, marker_body.as_bytes())
+        {
+            rollback_tombstones(&mut staged_tombstones);
+            return Err(ApiError::Internal(format!(
+                "failed writing retired memory tombstone at `{}`: {err}",
+                marker_path.display()
+            )));
+        }
+        staged_tombstones.push((marker_path, prev_bytes));
+        Ok(())
+    };
 
     if !same_root_surviving_proj_slugs.contains(&pre_project.slug) {
         stage_tombstone(mem_root.join("projects").join(&pre_project.slug), "project")?;

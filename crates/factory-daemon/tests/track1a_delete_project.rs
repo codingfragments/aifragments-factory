@@ -917,10 +917,12 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
         std::fs::create_dir_all(&proj_rb_dir).unwrap();
         std::fs::create_dir_all(&repo_rb_dir).unwrap();
         let prev_proj_marker = r#"{"scope_kind":"project","sentinel":"keep_exact_previous_bytes"}"#;
+        let prev_repo_marker =
+            r#"{"scope_kind":"project_qualified","sentinel":"untouched_0o200_bytes"}"#;
         let proj_marker_path = proj_rb_dir.join(factory_memory::RETIRED_MEMORY_SCOPE_MARKER);
         let repo_marker_path = repo_rb_dir.join(factory_memory::RETIRED_MEMORY_SCOPE_MARKER);
         std::fs::write(&proj_marker_path, prev_proj_marker).unwrap();
-        std::fs::write(&repo_marker_path, r#"{"scope_kind":"project_qualified"}"#).unwrap();
+        std::fs::write(&repo_marker_path, prev_repo_marker).unwrap();
 
         let src_rb = tmp.join("src-rb");
         init_git_repo(&src_rb);
@@ -979,11 +981,10 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
             prev_proj_marker,
             "earlier overwritten marker MUST be restored byte-for-byte on rollback"
         );
-        assert!(
-            std::fs::read_to_string(&repo_marker_path)
-                .unwrap()
-                .contains("project_qualified"),
-            "write-only 0o200 marker MUST NOT be overwritten or downgraded"
+        assert_eq!(
+            std::fs::read_to_string(&repo_marker_path).unwrap(),
+            prev_repo_marker,
+            "write-only 0o200 marker MUST remain byte-for-byte untouched"
         );
     }
 
