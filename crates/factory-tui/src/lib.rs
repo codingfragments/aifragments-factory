@@ -989,6 +989,7 @@ mod tests {
             preferred_harness_id: None,
             external_metadata_json: None,
             created_at_ms: 100,
+            preferred_workflow_params: Default::default(),
         });
         snap.requirements.push(Requirement {
             id: "req-q-proj2".into(),
@@ -1007,6 +1008,7 @@ mod tests {
             preferred_harness_id: None,
             external_metadata_json: None,
             created_at_ms: 50,
+            preferred_workflow_params: Default::default(),
         });
 
         let mut app = App::new(
@@ -1050,6 +1052,7 @@ mod tests {
                 preferred_harness_id: None,
                 external_metadata_json: None,
                 created_at_ms: 1000 - i,
+                preferred_workflow_params: Default::default(),
             });
         }
         let mut ov_app = App::new(

@@ -6,6 +6,102 @@
     "summary": "Full multi-PR feature pipeline with interactive discovery, human sign-offs, PR review wait, and closing docs.",
     "description": "End-to-end feature delivery playbook spanning triage, codebase discovery, interactive architecture discussion (ask/brief/grill), versioned multi-Change planning with human plan sign-off, sequential per-Change implementation, adversarial test/cross-architecture/living-docs verification, pre-PR human approval, zero-token external PR review polling, head-bound merge confirmation, conflict resolution with semantic merge-verifier auditing, and closing documentation plus memory distillation.",
     "best_use": "Standard single- or multi-repo product features that benefit from upfront architectural alignment and clean sequential rebase-on-main PRs.",
+    "parameters": {
+      "auto_merge_when_green": {
+        "type": "bool",
+        "label": "Auto-merge when green",
+        "description": "Opt-in automatic merge once CI checks and approval policy pass (default off).",
+        "options": [],
+        "default": false,
+        "binds": "auto_merge_when_green"
+      },
+      "auto_push_pr": {
+        "type": "bool",
+        "label": "Auto-push PR (skip Pre-PR Sign-Off gate)",
+        "description": "When true, skips the human pr_signoff gate after test_review passes.",
+        "options": [],
+        "default": false
+      },
+      "branch_strategy": {
+        "type": "enum",
+        "label": "Branch Strategy",
+        "description": "Rebase each Change on main sequentially, or stack Change N+1 immediately after Change N opens its PR.",
+        "options": [
+          "rebase_on_main",
+          "stacked"
+        ],
+        "default": "rebase_on_main",
+        "binds": "branch_strategy"
+      },
+      "delivery_mode": {
+        "type": "enum",
+        "label": "Delivery Mode",
+        "description": "Override how each repository delivers verified Changes (auto detects git remote & PR plugin).",
+        "options": [
+          "auto",
+          "remote_pr",
+          "local_merge",
+          "local_branch"
+        ],
+        "default": "auto",
+        "binds": "delivery_mode"
+      },
+      "merge_mode": {
+        "type": "enum",
+        "label": "Merge Mode",
+        "description": "Git integration strategy used when merging PRs or local branches.",
+        "options": [
+          "squash",
+          "merge",
+          "rebase"
+        ],
+        "default": "squash",
+        "binds": "merge_mode"
+      },
+      "skip_plan_signoff": {
+        "type": "bool",
+        "label": "Skip Plan Sign-Off gate",
+        "description": "When true, starts Change execution immediately after plan generation without waiting for human sign-off.",
+        "options": [],
+        "default": false
+      }
+    },
+    "presets": {
+      "autopush-stacked": {
+        "label": "Autopush & Stack Changes",
+        "description": "Skip pre-PR signoff and immediately stack Change N+1 on top of Change N after push_pr.",
+        "values": {
+          "auto_merge_when_green": false,
+          "auto_push_pr": true,
+          "branch_strategy": "stacked"
+        }
+      },
+      "local-branch": {
+        "label": "Local Only (Keep Verified Branch)",
+        "description": "Run locally without GitHub and keep verified Change branches ready without modifying default_branch.",
+        "values": {
+          "auto_push_pr": true,
+          "delivery_mode": "local_branch"
+        }
+      },
+      "local-merge": {
+        "label": "Local Only (Merge to Default Branch)",
+        "description": "Run locally without GitHub and merge verified Changes straight into the local default branch.",
+        "values": {
+          "auto_push_pr": true,
+          "delivery_mode": "local_merge"
+        }
+      },
+      "wait-per-pr": {
+        "label": "Conservative (Wait for Merge)",
+        "description": "Rebase each Change on main, confirm pre-PR signoff, and wait for merge before starting the next Change.",
+        "values": {
+          "auto_merge_when_green": false,
+          "auto_push_pr": false,
+          "branch_strategy": "rebase_on_main"
+        }
+      }
+    },
     "memory_defaults": {
       "task_max_bytes": 8192
     },
@@ -29,7 +125,8 @@
         "verifier_persona": "merge-verifier",
         "require_test_review": true
       },
-      "merge_mode": "squash"
+      "merge_mode": "squash",
+      "auto_merge_when_green": false
     },
     "task_memory": {
       "initiative": [
@@ -292,6 +389,7 @@
         "board_column": "plan",
         "persona": null,
         "harness": null,
+        "when": "param.skip_plan_signoff == false",
         "prompt": null,
         "max_retries": null,
         "max_cycles": 4,
@@ -458,6 +556,7 @@
             "board_column": "pr_and_merge",
             "persona": null,
             "harness": null,
+            "when": "param.auto_push_pr == false",
             "prompt": null,
             "max_retries": null,
             "max_cycles": 5,
@@ -801,6 +900,64 @@
     "summary": "Streamlined bug reproduction, targeted fix, regression test, and PR loop for a single Change.",
     "description": "Low-ceremony bugfix playbook running as an implicit singleton Change without upfront multi-PR planning or pre-PR gate friction. Reproduces the defect, implements a minimal fix with a regression test, verifies with automated tests and cross-architecture checks, opens the PR, polls external review/CI at zero token cost, and confirms merge against the exact reviewed head SHA.",
     "best_use": "Urgent production bugs, regressions, and narrow well-scoped defects that need a single fast PR.",
+    "parameters": {
+      "auto_merge_when_green": {
+        "type": "bool",
+        "label": "Auto-merge when green",
+        "description": "Opt-in automatic merge once CI checks and approval policy pass (default off).",
+        "options": [],
+        "default": false,
+        "binds": "auto_merge_when_green"
+      },
+      "delivery_mode": {
+        "type": "enum",
+        "label": "Delivery Mode",
+        "description": "Override how each repository delivers the verified fix (auto detects git remote & PR plugin).",
+        "options": [
+          "auto",
+          "remote_pr",
+          "local_merge",
+          "local_branch"
+        ],
+        "default": "auto",
+        "binds": "delivery_mode"
+      },
+      "merge_mode": {
+        "type": "enum",
+        "label": "Merge Mode",
+        "description": "Git integration strategy used when merging the fix.",
+        "options": [
+          "squash",
+          "merge",
+          "rebase"
+        ],
+        "default": "squash",
+        "binds": "merge_mode"
+      }
+    },
+    "presets": {
+      "local-branch": {
+        "label": "Local Only (Keep Verified Branch)",
+        "description": "Keep the verified bugfix branch locally without modifying default_branch.",
+        "values": {
+          "delivery_mode": "local_branch"
+        }
+      },
+      "local-merge": {
+        "label": "Local Only (Merge to Default Branch)",
+        "description": "Verify locally and merge directly into the local default branch without GitHub.",
+        "values": {
+          "delivery_mode": "local_merge"
+        }
+      },
+      "remote-pr": {
+        "label": "Remote PR (Standard)",
+        "description": "Open a PR via the configured PR plugin and wait for review/CI.",
+        "values": {
+          "delivery_mode": "remote_pr"
+        }
+      }
+    },
     "memory_defaults": {
       "task_max_bytes": 8192
     },
@@ -824,7 +981,8 @@
         "verifier_persona": "merge-verifier",
         "require_test_review": true
       },
-      "merge_mode": "squash"
+      "merge_mode": "squash",
+      "auto_merge_when_green": false
     },
     "task_memory": {
       "initiative": [],
@@ -1037,6 +1195,8 @@
     "summary": "Stacked multi-PR refactor with squash-safe restacking, merge-verifier audits, and strict Cross-Arch checks.",
     "description": "Architecture-focused refactoring playbook that decomposes large structural changes into a linear stack of small, reviewable PRs. Each Change branches off its predecessor immediately after push_pr so human reviews stay unblocked; when a parent squash-merges into main, the coordinator automatically runs squash-safe rebase --onto, retargets the child PR base, and routes any conflicts through careful-implementer followed by semantic merge-verifier auditing.",
     "best_use": "Large multi-PR refactors, module extractions, or cross-repo migrations where stacked PRs keep human review velocity high.",
+    "parameters": {},
+    "presets": {},
     "memory_defaults": {
       "task_max_bytes": 8192
     },
@@ -1060,7 +1220,8 @@
         "verifier_persona": "merge-verifier",
         "require_test_review": true
       },
-      "merge_mode": "squash"
+      "merge_mode": "squash",
+      "auto_merge_when_green": false
     },
     "task_memory": {
       "initiative": [],
@@ -1511,6 +1672,8 @@
     "summary": "Read-only exploration, interactive briefing/grill, and ADR/memory distillation with zero PRs.",
     "description": "Time-bounded technical investigation playbook that explores repositories, synthesizes trade-offs via interactive ask/brief/grill gates, seeks human sign-off on recorded decisions, and distills findings into durable ADRs and Factory Memory proposals without creating branches or pull requests.",
     "best_use": "Technical spikes, feasibility studies, RFC prep, and architecture investigations before committing to code changes.",
+    "parameters": {},
+    "presets": {},
     "memory_defaults": {
       "task_max_bytes": 8192
     },
@@ -1534,7 +1697,8 @@
         "verifier_persona": "merge-verifier",
         "require_test_review": true
       },
-      "merge_mode": "squash"
+      "merge_mode": "squash",
+      "auto_merge_when_green": false
     },
     "task_memory": {
       "initiative": [],
@@ -1683,6 +1847,8 @@
     "summary": "Focused stale-doc audit, documentation updates, sign-off, and docs-only PR loop.",
     "description": "Lightweight documentation maintenance playbook running as an implicit singleton Change. Audits target repositories for drift against current code and contracts, drafts cohesive documentation updates with docs-curator, gathers human sign-off on the diff, and manages the PR through external review wait to merge.",
     "best_use": "Documentation refreshes, README/manual catch-up passes, onboarding guide updates, and post-release doc alignment.",
+    "parameters": {},
+    "presets": {},
     "memory_defaults": {
       "task_max_bytes": 8192
     },
@@ -1706,7 +1872,8 @@
         "verifier_persona": "merge-verifier",
         "require_test_review": true
       },
-      "merge_mode": "squash"
+      "merge_mode": "squash",
+      "auto_merge_when_green": false
     },
     "task_memory": {
       "initiative": [],
@@ -1885,6 +2052,8 @@
     "summary": "GSD spec-driven parallel waves with discuss-phase, dependency DAG fan-out, and UAT sign-off.",
     "description": "Get-Shit-Done (GSD) context-engineered delivery playbook built to prevent context rot. Locks down gray areas in an interactive discuss-phase (context.md), decomposes work into atomic Changes grouped into dependency waves via plan.yaml, fans out independent Changes concurrently using execution: dependency_dag in isolated git worktrees with tight 6 KiB task memory budgets, verifies each Change goal-backwards against acceptance criteria, gates on human UAT, and compounds lessons into durable Factory Memory.",
     "best_use": "Medium-to-large greenfield features or milestone phases with multiple independent workstreams that benefit from parallel wave execution.",
+    "parameters": {},
+    "presets": {},
     "memory_defaults": {
       "task_max_bytes": 6144
     },
@@ -1908,7 +2077,8 @@
         "verifier_persona": "merge-verifier",
         "require_test_review": true
       },
-      "merge_mode": "squash"
+      "merge_mode": "squash",
+      "auto_merge_when_green": false
     },
     "task_memory": {
       "initiative": [
@@ -2630,6 +2800,8 @@
     "summary": "Superpowers brainstorm, strict test-first writer/implementer isolation, and two-stage spec + quality review.",
     "description": "High-assurance engineering playbook combining Obra Superpowers discipline with strict Test-First isolation. Starts with interactive brainstorming and micro-planning before touching code, then enforces three separated execution contexts per Change: (1) test-verifier authors failing tests strictly from the spec, (2) careful-implementer writes production code to make them pass without weakening assertions, and (3) a two-stage verification gate checks Spec Compliance first and cross-model Adversarial Code Quality + Cross-Architecture second.",
     "best_use": "Security-sensitive code, core domain invariants, public APIs, and bug-prone modules where strict TDD and independent two-stage review matter most.",
+    "parameters": {},
+    "presets": {},
     "memory_defaults": {
       "task_max_bytes": 8192
     },
@@ -2653,7 +2825,8 @@
         "verifier_persona": "merge-verifier",
         "require_test_review": true
       },
-      "merge_mode": "squash"
+      "merge_mode": "squash",
+      "auto_merge_when_green": false
     },
     "task_memory": {
       "initiative": [
@@ -3419,6 +3592,8 @@
     "summary": "OpenSpec brownfield delta-spec workflow that updates living specs inside PRs and archives truth on merge.",
     "description": "Brownfield spec-driven workflow modeled on OpenSpec (Discover Living Specs -> Author Spec Delta -> Human Delta Sign-Off -> Apply Changes with In-Repo Spec Updates -> Archive Spec Delta). Designed for mature, multi-repo codebases where existing behavior is sacred: every requirement is authored as an explicit diff against current specs and topology rules, applied cleanly across isolated Changes, and archived back into durable Factory Memory once merged.",
     "best_use": "Day-to-day feature evolution in mature production or multi-repo codebases where existing behavior and living documentation must stay accurate.",
+    "parameters": {},
+    "presets": {},
     "memory_defaults": {
       "task_max_bytes": 8192
     },
@@ -3442,7 +3617,8 @@
         "verifier_persona": "merge-verifier",
         "require_test_review": true
       },
-      "merge_mode": "squash"
+      "merge_mode": "squash",
+      "auto_merge_when_green": false
     },
     "task_memory": {
       "initiative": [
@@ -4059,6 +4235,8 @@
     "summary": "Bounded autonomous fresh-context loop iterating against a deterministic test/build oracle with zero inner human gates.",
     "description": "Ralph-Wiggum-style autonomous iteration playbook built for verifiable batch work. After upfront checklist planning and a single human plan approval, each Change runs in a fresh isolated worktree iterating between careful-implementer and test-verifier (deterministic test/build/typecheck oracle) with zero inner human sign-off gates until green or bounded retry/budget limits trigger intervention, then opens PRs and polls CI/review automatically.",
     "best_use": "Mechanical migrations, SDK/dependency upgrades, lint or strict-typing sweeps, test backfills, and batch refactors with an unambiguous compiler/test oracle.",
+    "parameters": {},
+    "presets": {},
     "memory_defaults": {
       "task_max_bytes": 6144
     },
@@ -4082,7 +4260,8 @@
         "verifier_persona": "merge-verifier",
         "require_test_review": true
       },
-      "merge_mode": "squash"
+      "merge_mode": "squash",
+      "auto_merge_when_green": false
     },
     "task_memory": {
       "initiative": [
@@ -4660,6 +4839,8 @@
     "summary": "BMAD multi-role agile handoffs (Analyst -> PM PRD -> Architect -> SM Story Sharding -> Dev -> QA).",
     "description": "Structured agile delivery playbook modeled on BMAD-METHOD. Separates upstream product and architectural specification from story execution through distinct role phases—Analyst Brief, interactive PM PRD, Architecture Spec, human Spec Sign-Off, Scrum Master Story Sharding into plan.yaml, human Backlog Sign-Off, sequential fresh-context Story Dev and adversarial QA verification per Change, PR review wait, and a closing retrospective/documentation distillation stage. Uses protected built-in personas out of the box and can be customized with dedicated bmad-* personas at any time.",
     "best_use": "Ambiguous, high-stakes product initiatives or cross-team epics where PRD, architecture, and story sharding each merit separate rigor and human sign-off.",
+    "parameters": {},
+    "presets": {},
     "memory_defaults": {
       "task_max_bytes": 8192
     },
@@ -4683,7 +4864,8 @@
         "verifier_persona": "merge-verifier",
         "require_test_review": true
       },
-      "merge_mode": "squash"
+      "merge_mode": "squash",
+      "auto_merge_when_green": false
     },
     "task_memory": {
       "initiative": [

@@ -2455,6 +2455,8 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                             node_id: None,
                             node_group_id: None,
                             parent_run_id: None,
+                            workflow_preset: None,
+                            workflow_params: None,
                         })
                         .await?;
                     if json {
@@ -2777,6 +2779,8 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                             node_id: None,
                             node_group_id: None,
                             parent_run_id: Some(parent_run.id.clone()),
+                            workflow_preset: None,
+                            workflow_params: None,
                         })
                         .await?;
                     if json {
@@ -3569,6 +3573,8 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                                 harness_id: args.harness,
                                 node_id: None,
                                 node_group_id: None,
+                                workflow_preset: None,
+                                workflow_params: None,
                             },
                         )
                         .await?;

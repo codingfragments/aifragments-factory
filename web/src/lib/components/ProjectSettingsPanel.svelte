@@ -1,5 +1,10 @@
 <script lang="ts">
-	import type { Project, RepoApprovalPolicy, Repository } from '$lib/generated';
+	import type {
+		Project,
+		RepoApprovalPolicy,
+		Repository,
+		RepositoryDeliveryMode
+	} from '$lib/generated';
 	import { isWorkflowExecutableHarness } from '$lib/harnesses';
 	import ProjectConfigExplorer from './ProjectConfigExplorer.svelte';
 	import {
@@ -210,6 +215,7 @@
 	let repoRoleDraft = $state('');
 	let repoMemoryPathsText = $state('');
 	let repoApprovalPolicyDraft = $state<RepoApprovalPolicy>('allow_green_without_review_rule');
+	let repoDeliveryModeDraft = $state<RepositoryDeliveryMode>('auto');
 	let savingRepo = $state(false);
 	let repoError = $state<string | null>(null);
 	let deleteConfirmSlug = $state('');
@@ -259,7 +265,8 @@
 					default_branch: repoBranchDraft,
 					arch_role: repoRoleDraft,
 					in_repo_memory_paths: parseMemoryPaths(repoMemoryPathsText),
-					approval_policy: repoApprovalPolicyDraft
+					approval_policy: repoApprovalPolicyDraft,
+					delivery_mode: repoDeliveryModeDraft
 				})
 			: {}
 	);
@@ -273,6 +280,7 @@
 		repoRoleDraft = repo.arch_role;
 		repoMemoryPathsText = (repo.in_repo_memory_paths ?? []).join('\n');
 		repoApprovalPolicyDraft = repo.approval_policy ?? 'allow_green_without_review_rule';
+		repoDeliveryModeDraft = repo.delivery_mode ?? 'auto';
 		repoError = null;
 		savingRepo = false;
 		repoDialogEl?.showModal();
@@ -575,6 +583,9 @@
 													? 'require APPROVED'
 													: 'green CI (solo-safe)'}
 											</span>
+											<span class="rounded border border-ctp-sky/40 bg-ctp-sky/10 px-1.5 py-0.2 font-mono text-[10px] text-ctp-sky">
+												delivery: {repo.delivery_mode ?? 'auto'}
+											</span>
 										</div>
 										<div class="font-mono text-[10px] text-ctp-overlay1 truncate">
 											{repo.local_path}
@@ -693,20 +704,34 @@
 					/>
 				</label>
 			</div>
-			<label class="space-y-1 block">
-				<span class="text-ctp-subtext1">Active Merge Approval Policy</span>
-				<select
-					bind:value={repoApprovalPolicyDraft}
-					class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 text-xs text-ctp-text"
-				>
-					<option value="allow_green_without_review_rule">
-						Allow green CI without review rule (Solo / Default)
-					</option>
-					<option value="require_approved">
-						Strictly require explicit APPROVED review + green CI
-					</option>
-				</select>
-			</label>
+			<div class="grid sm:grid-cols-2 gap-3">
+				<label class="space-y-1 block">
+					<span class="text-ctp-subtext1">Delivery Mode (Local / Remote PR)</span>
+					<select
+						bind:value={repoDeliveryModeDraft}
+						class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 text-xs text-ctp-text"
+					>
+						<option value="auto">Auto (detect remote + PR plugin)</option>
+						<option value="remote_pr">Remote PR (push_pr → PR plugin)</option>
+						<option value="local_merge">Local Merge (merge into default_branch)</option>
+						<option value="local_branch">Local Branch (keep verified branch only)</option>
+					</select>
+				</label>
+				<label class="space-y-1 block">
+					<span class="text-ctp-subtext1">Active Merge Approval Policy</span>
+					<select
+						bind:value={repoApprovalPolicyDraft}
+						class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 text-xs text-ctp-text"
+					>
+						<option value="allow_green_without_review_rule">
+							Allow green CI without review rule (Solo / Default)
+						</option>
+						<option value="require_approved">
+							Strictly require explicit APPROVED review + green CI
+						</option>
+					</select>
+				</label>
+			</div>
 			<label class="space-y-1 block">
 				<span class="text-ctp-subtext1">In-Repo Memory Paths (read-only relative paths, one per line)</span>
 				<textarea

@@ -224,6 +224,7 @@ async fn rfc006_phase4_security_concurrency_dry_run_and_trusted_discovery() {
                 strict_arch_blocking: false,
                 default_harness_id: None,
                 created_at_ms: 1,
+                workflow_param_defaults: Default::default(),
             },
             &[Repository {
                 id: "repo-api".into(),
@@ -236,6 +237,7 @@ async fn rfc006_phase4_security_concurrency_dry_run_and_trusted_discovery() {
                 arch_role: "backend".into(),
                 in_repo_memory_paths: vec![],
                 approval_policy: Default::default(),
+                delivery_mode: Default::default(),
             }],
         )
         .unwrap();

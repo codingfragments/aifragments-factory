@@ -3,8 +3,13 @@ import type { NodeId } from "./NodeId";
 import type { PrSetEntry } from "./PrSetEntry";
 import type { RequirementWorkspace } from "./RequirementWorkspace";
 import type { RunStatus } from "./RunStatus";
+import type { WorkflowParamValue } from "./WorkflowParamValue";
 
 export type Run = { id: string, requirement_id: string, workflow_id: string, workflow_yaml: string, 
+/**
+ * Resolved workflow parameter values pinned immutably on this Run at start time (Track 2B).
+ */
+workflow_params: { [key in string]?: WorkflowParamValue }, 
 /**
  * Harness profile pinned to this workflow instance (Run) at instantiation.
  */

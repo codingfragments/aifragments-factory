@@ -2457,6 +2457,9 @@ export class FactoryMissionStore {
 			if (payload.approval_policy !== undefined) {
 				cur.approval_policy = payload.approval_policy;
 			}
+			if (payload.delivery_mode !== undefined) {
+				cur.delivery_mode = payload.delivery_mode;
+			}
 			list[idx] = cur;
 			this.snapshot.repositories = list;
 			this.showNotice('success', `Saved repository ${cur.slug} (Demo)`);

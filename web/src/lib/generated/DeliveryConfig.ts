@@ -4,6 +4,16 @@ import type { ConflictPolicyConfig } from "./ConflictPolicyConfig";
 import type { MergeMode } from "./MergeMode";
 import type { PlanInvalidationPolicy } from "./PlanInvalidationPolicy";
 import type { RebaseOnMainConfig } from "./RebaseOnMainConfig";
+import type { RepositoryDeliveryMode } from "./RepositoryDeliveryMode";
 import type { StackedDeliveryConfig } from "./StackedDeliveryConfig";
 
-export type DeliveryConfig = { branch_strategy: BranchStrategy, on_plan_invalidated: PlanInvalidationPolicy, max_plan_revisions: number, stacked: StackedDeliveryConfig, rebase_on_main: RebaseOnMainConfig, conflict_policy: ConflictPolicyConfig, merge_mode: MergeMode, };
+export type DeliveryConfig = { branch_strategy: BranchStrategy, on_plan_invalidated: PlanInvalidationPolicy, max_plan_revisions: number, stacked: StackedDeliveryConfig, rebase_on_main: RebaseOnMainConfig, conflict_policy: ConflictPolicyConfig, merge_mode: MergeMode, 
+/**
+ * Optional workflow-level delivery mode override (`auto` / `remote_pr` / `local_merge` / `local_branch`).
+ * When `None` or `Some(Auto)`, each repository's configured `Repository.delivery_mode` governs.
+ */
+delivery_mode?: RepositoryDeliveryMode, 
+/**
+ * Opt-in Auto-Merge Stack When Green flag (default `false`; wired in Track 2B/2C).
+ */
+auto_merge_when_green: boolean, };

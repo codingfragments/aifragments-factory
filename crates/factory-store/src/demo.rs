@@ -410,6 +410,7 @@ fn seed_projects_and_repos(store: &FactoryStore) -> StoreResult<()> {
         strict_arch_blocking: false,
         default_harness_id: None,
         created_at_ms: BASE_TS,
+        workflow_param_defaults: Default::default(),
     })?;
 
     store.upsert_project(&Project {
@@ -423,6 +424,7 @@ fn seed_projects_and_repos(store: &FactoryStore) -> StoreResult<()> {
         strict_arch_blocking: false,
         default_harness_id: None,
         created_at_ms: BASE_TS + 1_000,
+        workflow_param_defaults: Default::default(),
     })?;
 
     let repos = vec![
@@ -437,6 +439,7 @@ fn seed_projects_and_repos(store: &FactoryStore) -> StoreResult<()> {
             arch_role: "monorepo-core".into(),
             in_repo_memory_paths: vec!["AGENTS.md".into()],
             approval_policy: Default::default(),
+            delivery_mode: Default::default(),
         },
         Repository {
             id: "repo-atlas-api".into(),
@@ -449,6 +452,7 @@ fn seed_projects_and_repos(store: &FactoryStore) -> StoreResult<()> {
             arch_role: "backend-api".into(),
             in_repo_memory_paths: vec![],
             approval_policy: Default::default(),
+            delivery_mode: Default::default(),
         },
         Repository {
             id: "repo-atlas-sdk".into(),
@@ -461,6 +465,7 @@ fn seed_projects_and_repos(store: &FactoryStore) -> StoreResult<()> {
             arch_role: "client-sdk".into(),
             in_repo_memory_paths: vec![],
             approval_policy: Default::default(),
+            delivery_mode: Default::default(),
         },
         Repository {
             id: "repo-atlas-web".into(),
@@ -473,6 +478,7 @@ fn seed_projects_and_repos(store: &FactoryStore) -> StoreResult<()> {
             arch_role: "frontend-web".into(),
             in_repo_memory_paths: vec![],
             approval_policy: Default::default(),
+            delivery_mode: Default::default(),
         },
     ];
 
@@ -525,6 +531,7 @@ fn seed_requirements_and_runs(store: &FactoryStore) -> StoreResult<()> {
         preferred_harness_id: None,
         external_metadata_json: None,
         created_at_ms: BASE_TS + 2_000,
+        preferred_workflow_params: Default::default(),
     })?;
 
     let atlas_ws = RequirementWorkspace::new(
@@ -601,6 +608,7 @@ fn seed_requirements_and_runs(store: &FactoryStore) -> StoreResult<()> {
         parent_run_id: None,
         created_at_ms: BASE_TS + 2_100,
         updated_at_ms: BASE_TS + 48_000,
+        workflow_params: Default::default(),
     })?;
 
     let atlas_attempts = vec![
@@ -1160,6 +1168,7 @@ fn seed_atlas_stacked_v2_run(store: &FactoryStore) -> StoreResult<()> {
         preferred_harness_id: None,
         external_metadata_json: None,
         created_at_ms: BASE_TS + 30_000,
+        preferred_workflow_params: Default::default(),
     })?;
 
     let ws = RequirementWorkspace::new(
@@ -1273,6 +1282,7 @@ stages:
         parent_run_id: None,
         created_at_ms: BASE_TS + 30_100,
         updated_at_ms: BASE_TS + 62_000,
+        workflow_params: Default::default(),
     })?;
 
     store.upsert_plan(&Plan {
@@ -1478,6 +1488,7 @@ stages:
         checks_summary: None,
         last_polled_at_ms: None,
         last_poll_error: None,
+        delivery_mode: Default::default(),
     })?;
     store.upsert_change_repo_pr(&ChangeRepoPr {
         id: "pr-gw-sdk".into(),
@@ -1506,6 +1517,7 @@ stages:
         checks_summary: None,
         last_polled_at_ms: None,
         last_poll_error: None,
+        delivery_mode: Default::default(),
     })?;
     store.upsert_change_repo_pr(&ChangeRepoPr {
         id: "pr-gw-web-sdk".into(),
@@ -1534,6 +1546,7 @@ stages:
         checks_summary: None,
         last_polled_at_ms: None,
         last_poll_error: None,
+        delivery_mode: Default::default(),
     })?;
 
     for att in [
@@ -1891,6 +1904,7 @@ fn seed_simple_run(
         preferred_harness_id: None,
         external_metadata_json: None,
         created_at_ms,
+        preferred_workflow_params: Default::default(),
     })?;
 
     let ws = RequirementWorkspace::new(
@@ -1923,6 +1937,7 @@ fn seed_simple_run(
         parent_run_id: None,
         created_at_ms,
         updated_at_ms: created_at_ms + 5_000,
+        workflow_params: Default::default(),
     })?;
 
     store.upsert_stage_attempt(&StageAttempt {

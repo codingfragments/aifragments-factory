@@ -14,7 +14,12 @@ export type WorkflowStageSpecV2 = { id: string, label: string | null, kind: Stag
  * Optional stage-level target Harness Profile ID (highest precedence over Project & Persona;
  * must be provided by the Run's pinned Node per the Run-to-Node Pinning Invariant).
  */
-harness: string | null, prompt: string | null, max_retries: number | null, max_cycles: number | null, interactive_tools: Array<string>, checks: Array<string>, outputs: Array<string>, artifact_inputs: Array<string>, review_artifacts: Array<string>, allow_plan_edit: boolean, require_human_confirm: boolean, memory: StageMemoryConfig | null, sensor: SensorConfig | null, source: string | null, execution: ChangeExecutionMode | null, 
+harness: string | null, 
+/**
+ * Optional declarative parameter guard (`param.<key> == <literal>` or `param.<key> != <literal>`).
+ * Stages whose guard evaluates false at Run-start compilation are pruned and bypassed (Track 2B).
+ */
+when?: string, prompt: string | null, max_retries: number | null, max_cycles: number | null, interactive_tools: Array<string>, checks: Array<string>, outputs: Array<string>, artifact_inputs: Array<string>, review_artifacts: Array<string>, allow_plan_edit: boolean, require_human_confirm: boolean, memory: StageMemoryConfig | null, sensor: SensorConfig | null, source: string | null, execution: ChangeExecutionMode | null, 
 /**
  * Optional per-Plan active Change concurrency ceiling on `change_loop` stages (RFC-006 §5.1).
  */

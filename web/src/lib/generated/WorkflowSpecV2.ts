@@ -2,6 +2,8 @@
 import type { DeliveryConfig } from "./DeliveryConfig";
 import type { MemoryDefaultsConfig } from "./MemoryDefaultsConfig";
 import type { TaskMemoryConfig } from "./TaskMemoryConfig";
+import type { WorkflowParamSpec } from "./WorkflowParamSpec";
+import type { WorkflowPresetSpec } from "./WorkflowPresetSpec";
 import type { WorkflowStageSpecV2 } from "./WorkflowStageSpecV2";
 
 /**
@@ -19,4 +21,12 @@ description: string | null,
 /**
  * Concise guidance on when this workflow is the best choice.
  */
-best_use: string | null, memory_defaults: MemoryDefaultsConfig, delivery: DeliveryConfig, task_memory: TaskMemoryConfig, stages: Array<WorkflowStageSpecV2>, };
+best_use: string | null, 
+/**
+ * Optional typed parameter schema configurable per Project or at Run start (`fb-0960371b`).
+ */
+parameters: { [key in string]?: WorkflowParamSpec }, 
+/**
+ * Optional named parameter presets (`autopush-stacked`, `wait-per-pr`, `local-merge`, etc.).
+ */
+presets: { [key in string]?: WorkflowPresetSpec }, memory_defaults: MemoryDefaultsConfig, delivery: DeliveryConfig, task_memory: TaskMemoryConfig, stages: Array<WorkflowStageSpecV2>, };

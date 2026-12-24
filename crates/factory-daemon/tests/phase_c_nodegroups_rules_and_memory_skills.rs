@@ -379,6 +379,8 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
                         node_id: Some("local".into()),
                         node_group_id: Some("local-pool".into()),
                         parent_run_id: None,
+                        workflow_preset: None,
+                        workflow_params: None,
                     })
                     .unwrap(),
                 ))
@@ -407,6 +409,8 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
                         node_id: None,
                         node_group_id: Some("local-pool".into()),
                         parent_run_id: None,
+                        workflow_preset: None,
+                        workflow_params: None,
                     })
                     .unwrap(),
                 ))
@@ -435,6 +439,8 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
                         node_id: None,
                         node_group_id: Some("local-pool".into()),
                         parent_run_id: None,
+                        workflow_preset: None,
+                        workflow_params: None,
                     })
                     .unwrap(),
                 ))
@@ -564,6 +570,8 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
                         node_id: None,
                         node_group_id: None,
                         parent_run_id: None,
+                        workflow_preset: None,
+                        workflow_params: None,
                     })
                     .unwrap(),
                 ))
@@ -626,6 +634,8 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
                         node_id: None,
                         node_group_id: None,
                         parent_run_id: None,
+                        workflow_preset: None,
+                        workflow_params: None,
                     })
                     .unwrap(),
                 ))
@@ -704,6 +714,8 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
                         node_id: None,
                         node_group_id: Some("strict-gw-group".into()),
                         parent_run_id: None,
+                        workflow_preset: None,
+                        workflow_params: None,
                     })
                     .unwrap(),
                 ))
@@ -779,6 +791,8 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
                             node_id: None,
                             node_group_id: Some("local-pool".into()),
                             parent_run_id: None,
+                            workflow_preset: None,
+                            workflow_params: None,
                         })
                         .unwrap(),
                     ))
@@ -805,6 +819,8 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
                             node_id: Some("local".into()),
                             node_group_id: None,
                             parent_run_id: None,
+                            workflow_preset: None,
+                            workflow_params: None,
                         })
                         .unwrap(),
                     ))
@@ -850,6 +866,7 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
             preferred_harness_id: None,
             external_metadata_json: None,
             created_at_ms: 9000,
+            preferred_workflow_params: Default::default(),
         };
         let run_g = Run {
             id: "run-deleted-ng".into(),
@@ -869,6 +886,7 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
             parent_run_id: None,
             created_at_ms: 9000,
             updated_at_ms: 9000,
+            workflow_params: Default::default(),
         };
         let att_g = StageAttempt {
             id: "att-deleted-ng".into(),
@@ -945,6 +963,8 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
                         node_id: None,
                         node_group_id: None,
                         parent_run_id: None,
+                        workflow_preset: None,
+                        workflow_params: None,
                     })
                     .unwrap(),
                 ))

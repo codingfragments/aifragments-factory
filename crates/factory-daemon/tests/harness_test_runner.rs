@@ -611,6 +611,7 @@ async fn harness_test_enforces_persisted_project_trust_policy() {
                 strict_arch_blocking: false,
                 default_harness_id: None,
                 created_at_ms: 1,
+                workflow_param_defaults: Default::default(),
             })
             .unwrap();
         store
@@ -625,6 +626,7 @@ async fn harness_test_enforces_persisted_project_trust_policy() {
                 arch_role: "app".into(),
                 in_repo_memory_paths: vec![],
                 approval_policy: Default::default(),
+                delivery_mode: Default::default(),
             })
             .unwrap();
 
@@ -640,6 +642,7 @@ async fn harness_test_enforces_persisted_project_trust_policy() {
                 strict_arch_blocking: false,
                 default_harness_id: None,
                 created_at_ms: 2,
+                workflow_param_defaults: Default::default(),
             })
             .unwrap();
         store
@@ -654,6 +657,7 @@ async fn harness_test_enforces_persisted_project_trust_policy() {
                 arch_role: "app".into(),
                 in_repo_memory_paths: vec![],
                 approval_policy: Default::default(),
+                delivery_mode: Default::default(),
             })
             .unwrap();
     }

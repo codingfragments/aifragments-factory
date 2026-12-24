@@ -19,6 +19,71 @@ description: >-
   polling, head-bound merge confirmation, conflict resolution with semantic merge-verifier auditing, and closing
   documentation plus memory distillation.
 best_use: Standard single- or multi-repo product features that benefit from upfront architectural alignment and clean sequential rebase-on-main PRs.
+parameters:
+  delivery_mode:
+    type: enum
+    label: Delivery Mode
+    description: Override how each repository delivers verified Changes (auto detects git remote & PR plugin).
+    options: [auto, remote_pr, local_merge, local_branch]
+    default: auto
+    binds: delivery_mode
+  branch_strategy:
+    type: enum
+    label: Branch Strategy
+    description: Rebase each Change on main sequentially, or stack Change N+1 immediately after Change N opens its PR.
+    options: [rebase_on_main, stacked]
+    default: rebase_on_main
+    binds: branch_strategy
+  merge_mode:
+    type: enum
+    label: Merge Mode
+    description: Git integration strategy used when merging PRs or local branches.
+    options: [squash, merge, rebase]
+    default: squash
+    binds: merge_mode
+  auto_push_pr:
+    type: bool
+    label: Auto-push PR (skip Pre-PR Sign-Off gate)
+    description: When true, skips the human pr_signoff gate after test_review passes.
+    default: false
+  skip_plan_signoff:
+    type: bool
+    label: Skip Plan Sign-Off gate
+    description: When true, starts Change execution immediately after plan generation without waiting for human sign-off.
+    default: false
+  auto_merge_when_green:
+    type: bool
+    label: Auto-merge when green
+    description: Opt-in automatic merge once CI checks and approval policy pass (default off).
+    default: false
+    binds: auto_merge_when_green
+presets:
+  wait-per-pr:
+    label: Conservative (Wait for Merge)
+    description: Rebase each Change on main, confirm pre-PR signoff, and wait for merge before starting the next Change.
+    values:
+      branch_strategy: rebase_on_main
+      auto_push_pr: false
+      auto_merge_when_green: false
+  autopush-stacked:
+    label: Autopush & Stack Changes
+    description: Skip pre-PR signoff and immediately stack Change N+1 on top of Change N after push_pr.
+    values:
+      branch_strategy: stacked
+      auto_push_pr: true
+      auto_merge_when_green: false
+  local-merge:
+    label: Local Only (Merge to Default Branch)
+    description: Run locally without GitHub and merge verified Changes straight into the local default branch.
+    values:
+      delivery_mode: local_merge
+      auto_push_pr: true
+  local-branch:
+    label: Local Only (Keep Verified Branch)
+    description: Run locally without GitHub and keep verified Change branches ready without modifying default_branch.
+    values:
+      delivery_mode: local_branch
+      auto_push_pr: true
 memory_defaults:
   task_max_bytes: 8192
 delivery:
@@ -113,6 +178,7 @@ stages:
     label: "Plan Sign-Off"
     kind: human
     board_column: plan
+    when: "param.skip_plan_signoff == false"
     max_cycles: 4
     review_artifacts: [plan.md, plan.yaml]
     allow_plan_edit: true
@@ -165,6 +231,7 @@ stages:
         label: "Pre-PR Sign-Off"
         kind: human
         board_column: pr_and_merge
+        when: "param.auto_push_pr == false"
         max_cycles: 5
         review_artifacts: [review.md, engine-arch-check.json, docs-diff.md]
         transitions:
@@ -270,6 +337,43 @@ description: >-
   and cross-architecture checks, opens the PR, polls external review/CI at zero token cost, and confirms merge against
   the exact reviewed head SHA.
 best_use: Urgent production bugs, regressions, and narrow well-scoped defects that need a single fast PR.
+parameters:
+  delivery_mode:
+    type: enum
+    label: Delivery Mode
+    description: Override how each repository delivers the verified fix (auto detects git remote & PR plugin).
+    options: [auto, remote_pr, local_merge, local_branch]
+    default: auto
+    binds: delivery_mode
+  merge_mode:
+    type: enum
+    label: Merge Mode
+    description: Git integration strategy used when merging the fix.
+    options: [squash, merge, rebase]
+    default: squash
+    binds: merge_mode
+  auto_merge_when_green:
+    type: bool
+    label: Auto-merge when green
+    description: Opt-in automatic merge once CI checks and approval policy pass (default off).
+    default: false
+    binds: auto_merge_when_green
+presets:
+  remote-pr:
+    label: Remote PR (Standard)
+    description: Open a PR via the configured PR plugin and wait for review/CI.
+    values:
+      delivery_mode: remote_pr
+  local-merge:
+    label: Local Only (Merge to Default Branch)
+    description: Verify locally and merge directly into the local default branch without GitHub.
+    values:
+      delivery_mode: local_merge
+  local-branch:
+    label: Local Only (Keep Verified Branch)
+    description: Keep the verified bugfix branch locally without modifying default_branch.
+    values:
+      delivery_mode: local_branch
 stages:
   - id: reproduce
     label: "Reproduce Bug"
@@ -2028,6 +2132,7 @@ pub fn adapt_v1_to_v2(v1: &WorkflowSpec) -> WorkflowSpecV2 {
             count_external_waits_toward_cap: false,
             stages: vec![],
             transitions,
+            when: None,
         });
 
         if let Some(ref gate_after) = s.gate_after {
@@ -2068,6 +2173,7 @@ pub fn adapt_v1_to_v2(v1: &WorkflowSpec) -> WorkflowSpecV2 {
                 count_external_waits_toward_cap: false,
                 stages: vec![],
                 transitions: gate_transitions,
+                when: None,
             });
         }
     }
@@ -2085,6 +2191,8 @@ pub fn adapt_v1_to_v2(v1: &WorkflowSpec) -> WorkflowSpecV2 {
             "Backwards-compatible single-PR runs or validating legacy versionless M1a workflow YAML files."
                 .into(),
         ),
+        parameters: Default::default(),
+        presets: Default::default(),
         memory_defaults: MemoryDefaultsConfig::default(),
         delivery: DeliveryConfig::default(),
         task_memory: TaskMemoryConfig::default(),
@@ -2142,6 +2250,8 @@ pub fn validate_workflow_v2(spec: &WorkflowSpecV2) -> EngineResult<()> {
     }
 
     let (init_keys, change_keys) = validate_task_memory_config(&spec.id, &spec.task_memory)?;
+
+    validate_workflow_parameters_and_presets(spec)?;
 
     validate_stage_scope(
         &spec.id,
@@ -2627,9 +2737,566 @@ fn validate_stage_scope(
     Ok(())
 }
 
+/// Result of compiling a Workflow v2 playbook with resolved parameters & preset (Track 2B / `fb-0960371b`).
+#[derive(Debug, Clone)]
+pub struct CompiledWorkflowV2 {
+    pub spec: WorkflowSpecV2,
+    pub resolved_params: BTreeMap<String, WorkflowParamValue>,
+    pub compiled_yaml: String,
+    pub skipped_stage_ids: Vec<String>,
+}
+
+const VALID_PARAM_BINDINGS: &[&str] = &[
+    "branch_strategy",
+    "merge_mode",
+    "delivery_mode",
+    "auto_merge_when_green",
+    "start_next_after",
+];
+
+fn is_valid_param_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes[0].is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
+}
+
+fn validate_param_value(
+    workflow_id: &str,
+    key: &str,
+    spec: &WorkflowParamSpec,
+    val: &WorkflowParamValue,
+) -> EngineResult<()> {
+    match (spec.param_type, val) {
+        (WorkflowParamType::Bool, WorkflowParamValue::Bool(_)) => Ok(()),
+        (WorkflowParamType::Int, WorkflowParamValue::Int(_)) => Ok(()),
+        (WorkflowParamType::String, WorkflowParamValue::String(s)) => {
+            if s.len() > 256 || s.chars().any(|c| c.is_control()) {
+                return Err(EngineError::InvalidWorkflow {
+                    workflow_id: workflow_id.into(),
+                    reason: format!(
+                        "parameter `{key}` string value must be <= 256 non-control chars"
+                    ),
+                });
+            }
+            Ok(())
+        }
+        (WorkflowParamType::Enum, WorkflowParamValue::String(s)) => {
+            if !spec.options.iter().any(|opt| opt == s) {
+                return Err(EngineError::InvalidWorkflow {
+                    workflow_id: workflow_id.into(),
+                    reason: format!(
+                        "parameter `{key}` value `{s}` is not in allowed options {:?}",
+                        spec.options
+                    ),
+                });
+            }
+            Ok(())
+        }
+        _ => Err(EngineError::InvalidWorkflow {
+            workflow_id: workflow_id.into(),
+            reason: format!(
+                "parameter `{key}` expected type `{:?}`, got `{val:?}`",
+                spec.param_type
+            ),
+        }),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedWhenExpr {
+    param_key: String,
+    negate: bool,
+    literal: String,
+}
+
+fn parse_stage_when_expr(expr: &str) -> Result<ParsedWhenExpr, String> {
+    let trimmed = expr.trim();
+    let (lhs, negate, rhs) = if let Some((l, r)) = trimmed.split_once("==") {
+        (l.trim(), false, r.trim())
+    } else if let Some((l, r)) = trimmed.split_once("!=") {
+        (l.trim(), true, r.trim())
+    } else {
+        return Err(format!(
+            "when expression `{expr}` must have form `param.<key> == <value>` or `param.<key> != <value>`"
+        ));
+    };
+    let Some(key) = lhs.strip_prefix("param.") else {
+        return Err(format!(
+            "when expression `{expr}` left-hand side `{lhs}` must start with `param.`"
+        ));
+    };
+    if !is_valid_param_key(key) {
+        return Err(format!(
+            "when expression `{expr}` references invalid parameter key `{key}`"
+        ));
+    }
+    let unquoted = rhs
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .or_else(|| rhs.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+        .unwrap_or(rhs);
+    if unquoted.is_empty() {
+        return Err(format!(
+            "when expression `{expr}` has empty right-hand literal"
+        ));
+    }
+    Ok(ParsedWhenExpr {
+        param_key: key.to_string(),
+        negate,
+        literal: unquoted.to_string(),
+    })
+}
+
+fn eval_stage_when_expr(
+    expr: &ParsedWhenExpr,
+    resolved: &BTreeMap<String, WorkflowParamValue>,
+) -> bool {
+    let actual = resolved
+        .get(&expr.param_key)
+        .map(WorkflowParamValue::display_literal)
+        .unwrap_or_default();
+    let eq = actual == expr.literal;
+    if expr.negate { !eq } else { eq }
+}
+
+fn validate_workflow_parameters_and_presets(spec: &WorkflowSpecV2) -> EngineResult<()> {
+    for (key, pspec) in &spec.parameters {
+        if !is_valid_param_key(key) {
+            return Err(EngineError::InvalidWorkflow {
+                workflow_id: spec.id.clone(),
+                reason: format!("parameter key `{key}` must match ^[a-z][a-z0-9_]{{0,63}}$"),
+            });
+        }
+        if pspec.label.trim().is_empty() {
+            return Err(EngineError::InvalidWorkflow {
+                workflow_id: spec.id.clone(),
+                reason: format!("parameter `{key}` must have a non-empty label"),
+            });
+        }
+        if pspec.param_type == WorkflowParamType::Enum && pspec.options.is_empty() {
+            return Err(EngineError::InvalidWorkflow {
+                workflow_id: spec.id.clone(),
+                reason: format!("enum parameter `{key}` must declare at least one option"),
+            });
+        }
+        validate_param_value(&spec.id, key, pspec, &pspec.default)?;
+        if let Some(ref bind) = pspec.binds
+            && !VALID_PARAM_BINDINGS.contains(&bind.as_str())
+        {
+            return Err(EngineError::InvalidWorkflow {
+                workflow_id: spec.id.clone(),
+                reason: format!(
+                    "parameter `{key}` has unknown binding `{bind}` (allowed: {})",
+                    VALID_PARAM_BINDINGS.join(", ")
+                ),
+            });
+        }
+    }
+
+    for (preset_id, preset) in &spec.presets {
+        if preset_id.trim().is_empty() || preset.label.trim().is_empty() {
+            return Err(EngineError::InvalidWorkflow {
+                workflow_id: spec.id.clone(),
+                reason: format!("preset `{preset_id}` must have non-empty id and label"),
+            });
+        }
+        for (pkey, pval) in &preset.values {
+            let Some(pspec) = spec.parameters.get(pkey) else {
+                return Err(EngineError::InvalidWorkflow {
+                    workflow_id: spec.id.clone(),
+                    reason: format!(
+                        "preset `{preset_id}` references undeclared parameter `{pkey}`"
+                    ),
+                });
+            };
+            validate_param_value(&spec.id, pkey, pspec, pval)?;
+        }
+    }
+
+    let validate_when_list = |stages: &[WorkflowStageSpecV2]| -> EngineResult<()> {
+        for st in stages {
+            if let Some(ref expr_s) = st.when {
+                if st.kind == StageKind::ChangeLoop {
+                    return Err(EngineError::InvalidWorkflow {
+                        workflow_id: spec.id.clone(),
+                        reason: format!(
+                            "change_loop stage `{}` cannot declare a `when:` guard",
+                            st.id
+                        ),
+                    });
+                }
+                let parsed = parse_stage_when_expr(expr_s).map_err(|reason| {
+                    EngineError::InvalidWorkflow {
+                        workflow_id: spec.id.clone(),
+                        reason: format!("stage `{}` invalid `when`: {reason}", st.id),
+                    }
+                })?;
+                if !spec.parameters.contains_key(&parsed.param_key) {
+                    return Err(EngineError::InvalidWorkflow {
+                        workflow_id: spec.id.clone(),
+                        reason: format!(
+                            "stage `{}` `when:` references undeclared parameter `{}`",
+                            st.id, parsed.param_key
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(())
+    };
+
+    validate_when_list(&spec.stages)?;
+    for st in &spec.stages {
+        if st.kind == StageKind::ChangeLoop {
+            validate_when_list(&st.stages)?;
+        }
+    }
+    Ok(())
+}
+
+fn canonical_forward_bypass_target(stage: &WorkflowStageSpecV2) -> Option<String> {
+    for key in ["pass", "approve", "start", "continue"] {
+        if let Some(target) = stage.transitions.get(key)
+            && target != &stage.id
+        {
+            return Some(target.clone());
+        }
+    }
+    stage
+        .transitions
+        .values()
+        .find(|t| *t != &stage.id)
+        .cloned()
+}
+
+fn prune_stages_by_when(
+    workflow_id: &str,
+    stages: &mut Vec<WorkflowStageSpecV2>,
+    resolved: &BTreeMap<String, WorkflowParamValue>,
+    skipped_out: &mut Vec<String>,
+) -> EngineResult<()> {
+    let mut bypass: BTreeMap<String, String> = BTreeMap::new();
+    for st in stages.iter() {
+        if let Some(ref expr_s) = st.when {
+            let parsed =
+                parse_stage_when_expr(expr_s).map_err(|reason| EngineError::InvalidWorkflow {
+                    workflow_id: workflow_id.into(),
+                    reason,
+                })?;
+            if !eval_stage_when_expr(&parsed, resolved) {
+                let target = canonical_forward_bypass_target(st).ok_or_else(|| {
+                    EngineError::InvalidWorkflow {
+                        workflow_id: workflow_id.into(),
+                        reason: format!(
+                            "skipped stage `{}` has no forward transition target to bypass to",
+                            st.id
+                        ),
+                    }
+                })?;
+                bypass.insert(st.id.clone(), target);
+                skipped_out.push(st.id.clone());
+            }
+        }
+    }
+
+    if bypass.is_empty() {
+        for st in stages.iter_mut() {
+            st.when = None;
+        }
+        return Ok(());
+    }
+
+    let resolve_target = |initial: &str| -> String {
+        let mut cur = initial.to_string();
+        let mut hops = 0usize;
+        while let Some(next) = bypass.get(&cur) {
+            if hops >= 32 {
+                break;
+            }
+            cur = next.clone();
+            hops += 1;
+        }
+        cur
+    };
+
+    stages.retain(|st| !bypass.contains_key(&st.id));
+    for st in stages.iter_mut() {
+        st.when = None;
+        for target in st.transitions.values_mut() {
+            *target = resolve_target(target);
+        }
+    }
+    Ok(())
+}
+
+fn interpolate_prompt_params(
+    prompt: &str,
+    resolved: &BTreeMap<String, WorkflowParamValue>,
+) -> String {
+    let mut out = prompt.to_string();
+    for (k, v) in resolved {
+        let needle = format!("{{{{param.{k}}}}}");
+        if out.contains(&needle) {
+            out = out.replace(&needle, &v.display_literal());
+        }
+    }
+    out
+}
+
+/// Compile a Workflow v2 playbook against 3-layer parameter resolution
+/// (`workflow defaults` -> `project defaults` -> `requirement defaults` -> `preset` -> `run overrides`),
+/// applying `DeliveryConfig` bindings, pruning false `when:` stages with transition splicing,
+/// and interpolating `{{param.<key>}}` inside stage prompts (Track 2B / `fb-0960371b`).
+pub fn compile_workflow_with_params(
+    base: &WorkflowSpecV2,
+    project_defaults: &BTreeMap<String, WorkflowParamValue>,
+    requirement_defaults: &BTreeMap<String, WorkflowParamValue>,
+    preset_name: Option<&str>,
+    run_overrides: &BTreeMap<String, WorkflowParamValue>,
+) -> EngineResult<CompiledWorkflowV2> {
+    validate_workflow_v2(base)?;
+
+    let mut resolved: BTreeMap<String, WorkflowParamValue> = base
+        .parameters
+        .iter()
+        .map(|(k, spec)| (k.clone(), spec.default.clone()))
+        .collect();
+
+    for (k, v) in project_defaults {
+        if let Some(pspec) = base.parameters.get(k) {
+            validate_param_value(&base.id, k, pspec, v)?;
+            resolved.insert(k.clone(), v.clone());
+        }
+    }
+    for (k, v) in requirement_defaults {
+        if let Some(pspec) = base.parameters.get(k) {
+            validate_param_value(&base.id, k, pspec, v)?;
+            resolved.insert(k.clone(), v.clone());
+        }
+    }
+
+    if let Some(raw_preset) = preset_name.map(str::trim).filter(|s| !s.is_empty()) {
+        let preset = base
+            .presets
+            .get(raw_preset)
+            .ok_or_else(|| EngineError::InvalidWorkflow {
+                workflow_id: base.id.clone(),
+                reason: format!(
+                    "unknown workflow preset `{raw_preset}` for workflow `{}`",
+                    base.id
+                ),
+            })?;
+        for (k, v) in &preset.values {
+            let pspec = base
+                .parameters
+                .get(k)
+                .ok_or_else(|| EngineError::InvalidWorkflow {
+                    workflow_id: base.id.clone(),
+                    reason: format!("preset `{raw_preset}` references unknown parameter `{k}`"),
+                })?;
+            validate_param_value(&base.id, k, pspec, v)?;
+            resolved.insert(k.clone(), v.clone());
+        }
+    }
+
+    for (k, v) in run_overrides {
+        let pspec = base
+            .parameters
+            .get(k)
+            .ok_or_else(|| EngineError::InvalidWorkflow {
+                workflow_id: base.id.clone(),
+                reason: format!("unknown parameter `{k}` for workflow `{}`", base.id),
+            })?;
+        validate_param_value(&base.id, k, pspec, v)?;
+        resolved.insert(k.clone(), v.clone());
+    }
+
+    let mut compiled = base.clone();
+
+    for (k, pspec) in &base.parameters {
+        let Some(ref bind) = pspec.binds else {
+            continue;
+        };
+        let Some(val) = resolved.get(k) else {
+            continue;
+        };
+        match bind.as_str() {
+            "branch_strategy" => {
+                let lit = val.display_literal();
+                compiled.delivery.branch_strategy = serde_json::from_str(&format!("\"{lit}\""))
+                    .map_err(|_| EngineError::InvalidWorkflow {
+                        workflow_id: base.id.clone(),
+                        reason: format!("invalid branch_strategy value `{lit}`"),
+                    })?;
+            }
+            "merge_mode" => {
+                let lit = val.display_literal();
+                compiled.delivery.merge_mode = serde_json::from_str(&format!("\"{lit}\""))
+                    .map_err(|_| EngineError::InvalidWorkflow {
+                        workflow_id: base.id.clone(),
+                        reason: format!("invalid merge_mode value `{lit}`"),
+                    })?;
+            }
+            "delivery_mode" => {
+                let lit = val.display_literal();
+                let parsed: RepositoryDeliveryMode = serde_json::from_str(&format!("\"{lit}\""))
+                    .map_err(|_| EngineError::InvalidWorkflow {
+                        workflow_id: base.id.clone(),
+                        reason: format!("invalid delivery_mode value `{lit}`"),
+                    })?;
+                compiled.delivery.delivery_mode = Some(parsed);
+            }
+            "auto_merge_when_green" => {
+                if let WorkflowParamValue::Bool(b) = val {
+                    compiled.delivery.auto_merge_when_green = *b;
+                }
+            }
+            "start_next_after" => {
+                compiled.delivery.stacked.start_next_after = val.display_literal();
+            }
+            _ => {}
+        }
+    }
+
+    let mut skipped_stage_ids = Vec::new();
+    prune_stages_by_when(
+        &base.id,
+        &mut compiled.stages,
+        &resolved,
+        &mut skipped_stage_ids,
+    )?;
+    for st in &mut compiled.stages {
+        if st.kind == StageKind::ChangeLoop {
+            prune_stages_by_when(&base.id, &mut st.stages, &resolved, &mut skipped_stage_ids)?;
+        }
+    }
+
+    for st in &mut compiled.stages {
+        if let Some(ref p) = st.prompt {
+            st.prompt = Some(interpolate_prompt_params(p, &resolved));
+        }
+        for inner in &mut st.stages {
+            if let Some(ref p) = inner.prompt {
+                inner.prompt = Some(interpolate_prompt_params(p, &resolved));
+            }
+        }
+    }
+
+    validate_workflow_v2(&compiled)?;
+    let compiled_yaml =
+        serde_yaml::to_string(&compiled).map_err(|e| EngineError::InvalidWorkflow {
+            workflow_id: base.id.clone(),
+            reason: format!("failed to serialize compiled workflow YAML: {e}"),
+        })?;
+
+    Ok(CompiledWorkflowV2 {
+        spec: compiled,
+        resolved_params: resolved,
+        compiled_yaml,
+        skipped_stage_ids,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workflow_parameter_compiler_merges_three_layers_prunes_when_guards_and_interpolates_prompts()
+    {
+        let base = parse_and_validate_workflow_v2(FEATURE_SDLC_V2_YAML).unwrap();
+        assert!(base.parameters.contains_key("branch_strategy"));
+        assert!(base.presets.contains_key("autopush-stacked"));
+
+        let default_res = compile_workflow_with_params(
+            &base,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(default_res.skipped_stage_ids.is_empty());
+        assert_eq!(
+            default_res.spec.delivery.branch_strategy,
+            BranchStrategy::RebaseOnMain
+        );
+
+        let stacked = compile_workflow_with_params(
+            &base,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            Some("autopush-stacked"),
+            &BTreeMap::from([(
+                "skip_plan_signoff".to_string(),
+                WorkflowParamValue::Bool(true),
+            )]),
+        )
+        .unwrap();
+        assert_eq!(
+            stacked.spec.delivery.branch_strategy,
+            BranchStrategy::Stacked
+        );
+        assert!(
+            stacked
+                .skipped_stage_ids
+                .contains(&"pr_signoff".to_string())
+        );
+        assert!(
+            stacked
+                .skipped_stage_ids
+                .contains(&"plan_signoff".to_string())
+        );
+        let plan_st = stacked.spec.stages.iter().find(|s| s.id == "plan").unwrap();
+        assert_eq!(
+            plan_st.transitions.get("pass").map(String::as_str),
+            Some("execute_changes")
+        );
+        let loop_st = stacked
+            .spec
+            .stages
+            .iter()
+            .find(|s| s.kind == StageKind::ChangeLoop)
+            .unwrap();
+        assert!(!loop_st.stages.iter().any(|s| s.id == "pr_signoff"));
+        let tr = loop_st
+            .stages
+            .iter()
+            .find(|s| s.id == "test_review")
+            .unwrap();
+        assert_eq!(
+            tr.transitions.get("pass").map(String::as_str),
+            Some("push_pr")
+        );
+
+        assert!(
+            compile_workflow_with_params(
+                &base,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                None,
+                &BTreeMap::from([("bogus_key".into(), WorkflowParamValue::Bool(true))]),
+            )
+            .is_err()
+        );
+        assert!(
+            compile_workflow_with_params(
+                &base,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                None,
+                &BTreeMap::from([(
+                    "delivery_mode".into(),
+                    WorkflowParamValue::String("ftp_upload".into())
+                )]),
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn builtin_workflows_web_fixture_matches_rust_catalog_exactly() {

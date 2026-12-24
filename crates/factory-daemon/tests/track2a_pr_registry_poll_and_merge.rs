@@ -308,6 +308,7 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
         strict_arch_blocking: false,
         default_harness_id: None,
         created_at_ms: now_ms,
+        workflow_param_defaults: Default::default(),
     };
     let repo = Repository {
         id: "repo-api".into(),
@@ -320,6 +321,7 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
         arch_role: "service".into(),
         in_repo_memory_paths: vec![],
         approval_policy: RepoApprovalPolicy::AllowGreenWithoutReviewRule,
+        delivery_mode: Default::default(),
     };
     let req = Requirement {
         id: "req-1".into(),
@@ -338,6 +340,7 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
         preferred_harness_id: None,
         external_metadata_json: None,
         created_at_ms: now_ms,
+        preferred_workflow_params: Default::default(),
     };
     // Canonical Workflow v2 YAML customized to `merge_mode: rebase` + `branch_strategy: stacked`
     // so we prove Active Merge & engine honor workflow `delivery.merge_mode` (never hardcoding Squash)!
@@ -385,6 +388,7 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
         parent_run_id: None,
         created_at_ms: now_ms,
         updated_at_ms: now_ms,
+        workflow_params: Default::default(),
     };
     // Superseded Plan v1 + Active Plan v2
     let plan_old = Plan {
@@ -493,6 +497,7 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
         state: ChangePrState::ClosedWithoutMerge,
         cursor_json: "{}".into(),
         updated_at_ms: now_ms - 10_000,
+        delivery_mode: Default::default(),
     };
     let pr1 = ChangeRepoPr {
         id: "pr-101".into(),
@@ -521,6 +526,7 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
         state: ChangePrState::Open,
         cursor_json: "{}".into(),
         updated_at_ms: now_ms,
+        delivery_mode: Default::default(),
     };
     let pr2 = ChangeRepoPr {
         id: "pr-102".into(),
@@ -549,6 +555,7 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
         state: ChangePrState::Open,
         cursor_json: "{}".into(),
         updated_at_ms: now_ms + 1,
+        delivery_mode: Default::default(),
     };
     let att1 = StageAttempt {
         id: "att-wait-1".into(),

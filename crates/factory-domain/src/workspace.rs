@@ -1,10 +1,11 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use ts_rs::TS;
 
 use crate::ids::{MuxKind, NodeId, TransportKind};
+use crate::workflow::{RepositoryDeliveryMode, WorkflowParamValue};
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum WorkspaceError {
@@ -243,6 +244,10 @@ pub struct Project {
     /// falling back to Persona preferences when `None`).
     #[serde(default)]
     pub default_harness_id: Option<String>,
+    /// Optional project-level default Workflow v2 parameter values (merged over workflow defaults,
+    /// overridden by Requirement/Run parameters — Track 2B / `fb-0960371b`).
+    #[serde(default)]
+    pub workflow_param_defaults: BTreeMap<String, WorkflowParamValue>,
     #[ts(type = "number")]
     pub created_at_ms: i64,
 }
@@ -289,6 +294,9 @@ pub struct Repository {
     /// Per-repository PR review approval requirement for Active Merge (Track 2A).
     #[serde(default)]
     pub approval_policy: RepoApprovalPolicy,
+    /// Per-repository delivery mode (`auto` | `remote_pr` | `local_merge` | `local_branch` — Track 2B / `fb-1bbd62e1`).
+    #[serde(default)]
+    pub delivery_mode: RepositoryDeliveryMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -609,6 +617,9 @@ pub struct Requirement {
     pub labels: Vec<String>,
     #[serde(default)]
     pub preferred_workflow_id: Option<String>,
+    /// Optional preferred Workflow v2 parameter overrides for this Requirement (Track 2B).
+    #[serde(default)]
+    pub preferred_workflow_params: BTreeMap<String, WorkflowParamValue>,
     #[serde(default)]
     pub preferred_harness_id: Option<String>,
     #[serde(default)]

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -13,7 +15,10 @@ use crate::memory::{
 };
 use crate::persona::ResolvedPersona;
 use crate::plan::{ChangePrState, ChangeRepoPr, ChangeStatus};
-use crate::workflow::{ArtifactRecord, DeliveryConfig, MergeMode, Run, RunStatus, WorkflowSpecV2};
+use crate::workflow::{
+    ArtifactRecord, DeliveryConfig, DeliveryMode, MergeMode, RepositoryDeliveryMode, Run,
+    RunStatus, WorkflowParamValue, WorkflowSpecV2,
+};
 use crate::workspace::{
     ExternalRequirementRef, Node, NodeGroup, NodeHealth, Project, RepoApprovalPolicy, Repository,
     Requirement, RequirementPriority, RequirementStatus, RequirementWorkKind, RequirementWorkspace,
@@ -244,6 +249,14 @@ pub struct StartRequirementRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub workflow_id: Option<String>,
+    /// Optional named workflow preset applied ahead of `workflow_params` (Track 2B / `fb-0960371b`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workflow_preset: Option<String>,
+    /// Optional explicit Workflow v2 parameter overrides (merged over workflow defaults -> project defaults -> preset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workflow_params: Option<BTreeMap<String, WorkflowParamValue>>,
     /// Optional per-Run harness override (defaults to Project default -> Factory Global Default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -372,6 +385,9 @@ pub struct PatchRequirementRequest {
     )]
     #[ts(optional)]
     pub preferred_workflow_id: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub preferred_workflow_params: Option<BTreeMap<String, WorkflowParamValue>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -461,6 +477,12 @@ pub struct StartQueuedRequirementRequest {
     pub workflow_id: Option<String>,
     #[serde(default)]
     pub workflow_yaml: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workflow_preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workflow_params: Option<BTreeMap<String, WorkflowParamValue>>,
     #[serde(default)]
     pub delivery_override: Option<DeliveryConfig>,
     #[serde(default)]
@@ -904,6 +926,9 @@ pub struct UpdateProjectRequest {
     )]
     #[ts(optional)]
     pub default_harness_id: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workflow_param_defaults: Option<BTreeMap<String, WorkflowParamValue>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -928,6 +953,9 @@ pub struct UpdateRepositorySettingsRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub approval_policy: Option<RepoApprovalPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub delivery_mode: Option<RepositoryDeliveryMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1133,4 +1161,26 @@ pub struct MergePrResponse {
     pub run_advanced: bool,
     pub restacks_triggered: u32,
     pub already_merged_externally: bool,
+}
+
+// ---- Track 2B: Effective Per-Repository Delivery Mode Preview (`fb-1bbd62e1`) ----
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct EffectiveRepoDeliveryInfo {
+    pub repo_id: String,
+    pub repo_slug: String,
+    pub configured_mode: RepositoryDeliveryMode,
+    pub resolved_mode: DeliveryMode,
+    pub has_git_remote: bool,
+    pub pr_plugin_active: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ResolveEffectiveDeliveryResponse {
+    pub project_id: String,
+    pub pr_plugin_active: bool,
+    pub repositories: Vec<EffectiveRepoDeliveryInfo>,
 }

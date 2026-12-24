@@ -666,6 +666,16 @@ mod tests {
         PollPrResponse::export_all_to(&out_dir).expect("export PollPrResponse");
         MergePrRequest::export_all_to(&out_dir).expect("export MergePrRequest");
         MergePrResponse::export_all_to(&out_dir).expect("export MergePrResponse");
+        RepositoryDeliveryMode::export_all_to(&out_dir).expect("export RepositoryDeliveryMode");
+        DeliveryMode::export_all_to(&out_dir).expect("export DeliveryMode");
+        WorkflowParamType::export_all_to(&out_dir).expect("export WorkflowParamType");
+        WorkflowParamValue::export_all_to(&out_dir).expect("export WorkflowParamValue");
+        WorkflowParamSpec::export_all_to(&out_dir).expect("export WorkflowParamSpec");
+        WorkflowPresetSpec::export_all_to(&out_dir).expect("export WorkflowPresetSpec");
+        EffectiveRepoDeliveryInfo::export_all_to(&out_dir)
+            .expect("export EffectiveRepoDeliveryInfo");
+        ResolveEffectiveDeliveryResponse::export_all_to(&out_dir)
+            .expect("export ResolveEffectiveDeliveryResponse");
 
         let mut stems = vec![
             "ArchCheckReport",
@@ -878,6 +888,14 @@ mod tests {
             "PollPrResponse",
             "MergePrRequest",
             "MergePrResponse",
+            "RepositoryDeliveryMode",
+            "DeliveryMode",
+            "WorkflowParamType",
+            "WorkflowParamValue",
+            "WorkflowParamSpec",
+            "WorkflowPresetSpec",
+            "EffectiveRepoDeliveryInfo",
+            "ResolveEffectiveDeliveryResponse",
             "WorkflowCatalogResponse",
             "PatchRequirementRequest",
             "PersonaActionResponse",
@@ -971,6 +989,7 @@ mod tests {
             checks_summary: None,
             last_polled_at_ms: None,
             last_poll_error: None,
+            delivery_mode: Default::default(),
         };
         // Non-final base / unmerged parent / non-idle / missing approval / ChecksFailed MUST fail!
         assert!(!pr.is_merge_eligible(

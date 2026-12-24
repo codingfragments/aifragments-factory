@@ -24,6 +24,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				trust_project_workflows: false,
 				strict_arch_blocking: false,
 				default_harness_id: null,
+				workflow_param_defaults: {},
 				created_at_ms: BASE
 			},
 			{
@@ -36,6 +37,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				trust_project_workflows: false,
 				strict_arch_blocking: false,
 				default_harness_id: null,
+				workflow_param_defaults: {},
 				created_at_ms: BASE + 1_000
 			}
 		],
@@ -50,7 +52,8 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				default_branch: 'main',
 				arch_role: 'monorepo-core',
 				in_repo_memory_paths: [],
-				approval_policy: 'allow_green_without_review_rule'
+				approval_policy: 'allow_green_without_review_rule',
+				delivery_mode: 'auto'
 			},
 			{
 				id: 'repo-atlas-api',
@@ -62,7 +65,8 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				default_branch: 'main',
 				arch_role: 'backend-api',
 				in_repo_memory_paths: [],
-				approval_policy: 'allow_green_without_review_rule'
+				approval_policy: 'allow_green_without_review_rule',
+				delivery_mode: 'auto'
 			},
 			{
 				id: 'repo-atlas-sdk',
@@ -74,7 +78,8 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				default_branch: 'main',
 				arch_role: 'client-sdk',
 				in_repo_memory_paths: [],
-				approval_policy: 'allow_green_without_review_rule'
+				approval_policy: 'allow_green_without_review_rule',
+				delivery_mode: 'auto'
 			},
 			{
 				id: 'repo-atlas-web',
@@ -86,7 +91,8 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				default_branch: 'main',
 				arch_role: 'frontend-web',
 				in_repo_memory_paths: [],
-				approval_policy: 'allow_green_without_review_rule'
+				approval_policy: 'allow_green_without_review_rule',
+				delivery_mode: 'auto'
 			}
 		],
 		nodes: [
@@ -146,6 +152,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				priority: 'normal',
 				labels: [],
 				preferred_workflow_id: null,
+				preferred_workflow_params: {},
 				preferred_harness_id: null,
 				external_metadata_json: null,
 				created_at_ms: BASE + 2_000
@@ -164,6 +171,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				priority: 'normal',
 				labels: [],
 				preferred_workflow_id: null,
+				preferred_workflow_params: {},
 				preferred_harness_id: null,
 				external_metadata_json: null,
 				created_at_ms: BASE + 12_000
@@ -182,6 +190,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				priority: 'normal',
 				labels: [],
 				preferred_workflow_id: null,
+				preferred_workflow_params: {},
 				preferred_harness_id: null,
 				external_metadata_json: null,
 				created_at_ms: BASE + 20_000
@@ -200,6 +209,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				priority: 'normal',
 				labels: [],
 				preferred_workflow_id: null,
+				preferred_workflow_params: {},
 				preferred_harness_id: null,
 				external_metadata_json: null,
 				created_at_ms: BASE + 22_000
@@ -218,6 +228,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				priority: 'normal',
 				labels: [],
 				preferred_workflow_id: null,
+				preferred_workflow_params: {},
 				preferred_harness_id: null,
 				external_metadata_json: null,
 				created_at_ms: BASE + 25_000
@@ -237,6 +248,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				priority: 'high',
 				labels: ['stacked-pr'],
 				preferred_workflow_id: 'refactor-stacked-v2',
+				preferred_workflow_params: {},
 				preferred_harness_id: null,
 				external_metadata_json: null,
 				created_at_ms: BASE + 30_000
@@ -255,6 +267,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				priority: 'normal',
 				labels: [],
 				preferred_workflow_id: null,
+				preferred_workflow_params: {},
 				preferred_harness_id: null,
 				external_metadata_json: null,
 				created_at_ms: BASE + 5_000
@@ -274,6 +287,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				priority: 'high',
 				labels: ['billing', 'reliability, p1'],
 				preferred_workflow_id: null,
+				preferred_workflow_params: {},
 				preferred_harness_id: null,
 				external_metadata_json: null,
 				created_at_ms: BASE + 35_000
@@ -285,6 +299,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				requirement_id: 'req-atlas-checkout',
 				workflow_id: 'default-sdlc-v1',
 				workflow_yaml: 'id: default-sdlc-v1\n',
+				workflow_params: {},
 				harness_id: 'pi-plain',
 				node_id: 'local',
 				node_group_id: null,
@@ -355,6 +370,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				requirement_id: 'req-m2-ssh',
 				workflow_id: 'default-sdlc-v1',
 				workflow_yaml: 'id: default-sdlc-v1\n',
+				workflow_params: {},
 				harness_id: 'pi-plain',
 				node_id: 'local',
 				node_group_id: null,
@@ -383,6 +399,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				requirement_id: 'req-m2-herder',
 				workflow_id: 'default-sdlc-v1',
 				workflow_yaml: 'id: default-sdlc-v1\n',
+				workflow_params: {},
 				harness_id: 'pi-plain',
 				node_id: 'local',
 				node_group_id: null,
@@ -411,6 +428,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				requirement_id: 'req-m2-plugins',
 				workflow_id: 'default-sdlc-v1',
 				workflow_yaml: 'id: default-sdlc-v1\n',
+				workflow_params: {},
 				harness_id: 'pi-plain',
 				node_id: 'local',
 				node_group_id: null,
@@ -439,6 +457,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				requirement_id: 'req-m1b-tui',
 				workflow_id: 'default-sdlc-v1',
 				workflow_yaml: 'id: default-sdlc-v1\n',
+				workflow_params: {},
 				harness_id: 'pi-plain',
 				node_id: 'local',
 				node_group_id: null,
@@ -467,6 +486,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				requirement_id: 'req-m0-domain',
 				workflow_id: 'default-sdlc-v1',
 				workflow_yaml: 'id: default-sdlc-v1\n',
+				workflow_params: {},
 				harness_id: 'pi-plain',
 				node_id: 'local',
 				node_group_id: null,
@@ -495,6 +515,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				requirement_id: 'req-atlas-stacked-v2',
 				workflow_id: 'refactor-stacked-v2',
 				workflow_yaml: 'id: refactor-stacked-v2\nversion: 2\nworkflow_family: refactor-stacked\n',
+				workflow_params: {},
 				harness_id: 'pi-plain',
 				node_id: 'local',
 				node_group_id: null,
@@ -728,6 +749,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				change_id: 'ch-gw-v2-api',
 				repo_id: 'repo-atlas-api',
 				repo_slug: 'api',
+				delivery_mode: 'remote_pr',
 				branch: 'factory/gw-ch01-a1b2c3',
 				base_branch: 'main',
 				merge_order: 0,
@@ -756,6 +778,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				change_id: 'ch-gw-v2-sdk',
 				repo_id: 'repo-atlas-sdk',
 				repo_slug: 'sdk',
+				delivery_mode: 'remote_pr',
 				branch: 'factory/gw-ch02-sdk-d4e5f6',
 				base_branch: 'main',
 				merge_order: 1,
@@ -784,6 +807,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				change_id: 'ch-gw-v2-web',
 				repo_id: 'repo-atlas-sdk',
 				repo_slug: 'sdk',
+				delivery_mode: 'remote_pr',
 				branch: 'factory/gw-ch03-web-7a8b9c',
 				base_branch: 'factory/gw-ch02-sdk-d4e5f6',
 				merge_order: 1,

@@ -3,6 +3,7 @@ pub mod bundles;
 pub mod checks;
 pub mod dag;
 pub mod error;
+pub mod local_delivery;
 pub mod orchestrator;
 pub mod plan_v2;
 pub mod repo_resolver;
@@ -23,6 +24,11 @@ pub use dag::{
     parse_and_validate_workflow, validate_workflow,
 };
 pub use error::{EngineError, EngineResult};
+pub use local_delivery::{
+    LOCAL_MERGE_GATE_STAGE_ID, LocalMergeBlockKind, LocalRepoDeliveryOutcome,
+    deliver_single_local_repo, detect_repo_has_git_remote, integration_branch_for_run,
+    resolve_effective_repo_delivery_mode,
+};
 pub use orchestrator::{
     FactoryEngine, GateAdvanceFailure, PrResultEntryJson, StageAdvanceOutcome,
     StartRequirementInput, StartedRun, parse_pr_result_json, render_canonical_arch_check_example,
@@ -55,10 +61,11 @@ pub use v2_runtime::{
     resolve_transition_target_from_key, stage_requires_concurrency_review,
 };
 pub use workflow_v2::{
-    BMAD_AGILE_V2_YAML, BUGFIX_FAST_V2_YAML, BUILTIN_WORKFLOW_YAMLS, DOC_SYNC_V2_YAML,
-    FEATURE_SDLC_V2_YAML, GSD_WAVES_V2_YAML, OPENSPEC_BROWNFIELD_V2_YAML, RALPH_ORACLE_V2_YAML,
-    REFACTOR_STACKED_V2_YAML, RESEARCH_SPIKE_V2_YAML, SUPERPOWERS_TDD_V2_YAML, adapt_v1_to_v2,
-    builtin_workflow_catalog, is_legacy_v1_yaml, load_builtin_workflow_yaml,
+    BMAD_AGILE_V2_YAML, BUGFIX_FAST_V2_YAML, BUILTIN_WORKFLOW_YAMLS, CompiledWorkflowV2,
+    DOC_SYNC_V2_YAML, FEATURE_SDLC_V2_YAML, GSD_WAVES_V2_YAML, OPENSPEC_BROWNFIELD_V2_YAML,
+    RALPH_ORACLE_V2_YAML, REFACTOR_STACKED_V2_YAML, RESEARCH_SPIKE_V2_YAML,
+    SUPERPOWERS_TDD_V2_YAML, adapt_v1_to_v2, builtin_workflow_catalog,
+    compile_workflow_with_params, is_legacy_v1_yaml, load_builtin_workflow_yaml,
     load_workflows_from_dir, load_workflows_with_paths, parse_and_validate_workflow_v2,
     referenced_persona_ids, validate_workflow_v2, workflow_needs_implicit_singleton_change,
 };
@@ -254,6 +261,7 @@ mod tests {
             arch_role: "backend".into(),
             in_repo_memory_paths: vec![],
             approval_policy: Default::default(),
+            delivery_mode: Default::default(),
         };
         let sdk_repo = Repository {
             id: "r-sdk".into(),
@@ -266,6 +274,7 @@ mod tests {
             arch_role: "client".into(),
             in_repo_memory_paths: vec![],
             approval_policy: Default::default(),
+            delivery_mode: Default::default(),
         };
 
         // P1 #4: Duplicate repo inputs fail BEFORE creating any worktree
@@ -298,6 +307,7 @@ mod tests {
             arch_role: "bad".into(),
             in_repo_memory_paths: vec![],
             approval_policy: Default::default(),
+            delivery_mode: Default::default(),
         };
         assert!(
             mgr.prepare_workspace(
@@ -618,6 +628,7 @@ stages:
                 strict_arch_blocking: false,
                 default_harness_id: None,
                 created_at_ms: 1,
+                workflow_param_defaults: Default::default(),
             })
             .unwrap();
         store_inner
@@ -632,6 +643,7 @@ stages:
                 arch_role: "monorepo-core".into(),
                 in_repo_memory_paths: vec![],
                 approval_policy: Default::default(),
+                delivery_mode: Default::default(),
             })
             .unwrap();
         let store = std::sync::Mutex::new(store_inner);
@@ -657,6 +669,8 @@ stages:
                     target_repo_ids: vec!["repo-factory".into()],
                     work_kind: None,
                     workflow_yaml: None,
+                    workflow_preset: None,
+                    workflow_params: Default::default(),
                     harness_id: None,
                     node_id: None,
                     node_group_id: None,
@@ -910,6 +924,8 @@ stages:
                     target_repo_ids: vec!["repo-factory".into()],
                     work_kind: None,
                     workflow_yaml: None,
+                    workflow_preset: None,
+                    workflow_params: Default::default(),
                     harness_id: None,
                     node_id: None,
                     node_group_id: None,
@@ -945,6 +961,8 @@ stages:
                         target_repo_ids: vec!["repo-factory".into()],
                         work_kind: None,
                         workflow_yaml: None,
+                        workflow_preset: None,
+                        workflow_params: Default::default(),
                         harness_id: None,
                         node_id: None,
                         node_group_id: None,

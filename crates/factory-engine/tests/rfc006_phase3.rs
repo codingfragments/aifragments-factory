@@ -21,6 +21,7 @@ fn sample_repos() -> Vec<Repository> {
             arch_role: "api".into(),
             in_repo_memory_paths: vec![],
             approval_policy: Default::default(),
+            delivery_mode: Default::default(),
         },
         Repository {
             id: "repo-web".into(),
@@ -33,6 +34,7 @@ fn sample_repos() -> Vec<Repository> {
             arch_role: "web".into(),
             in_repo_memory_paths: vec![],
             approval_policy: Default::default(),
+            delivery_mode: Default::default(),
         },
     ]
 }
@@ -324,6 +326,7 @@ stages:
                 strict_arch_blocking: false,
                 default_harness_id: None,
                 created_at_ms: 1,
+                workflow_param_defaults: Default::default(),
             },
             &sample_repos(),
         )
@@ -347,6 +350,7 @@ stages:
             preferred_harness_id: None,
             external_metadata_json: None,
             created_at_ms: 1,
+            preferred_workflow_params: Default::default(),
         })
         .unwrap();
         s.upsert_run(&Run {
@@ -367,6 +371,7 @@ stages:
             parent_run_id: None,
             created_at_ms: 1,
             updated_at_ms: 1,
+            workflow_params: Default::default(),
         })
         .unwrap();
         let overlapping_plan_yaml = r#"plan_version: 1
@@ -543,6 +548,7 @@ changes:
             preferred_harness_id: None,
             external_metadata_json: None,
             created_at_ms: 40,
+            preferred_workflow_params: Default::default(),
         })
         .unwrap();
         s.upsert_run(&Run {
@@ -563,6 +569,7 @@ changes:
             parent_run_id: None,
             created_at_ms: 40,
             updated_at_ms: 40,
+            workflow_params: Default::default(),
         })
         .unwrap();
         s.upsert_stage_attempt(&StageAttempt {
@@ -1292,6 +1299,7 @@ stages:
                 strict_arch_blocking: false,
                 default_harness_id: None,
                 created_at_ms: 1,
+                workflow_param_defaults: Default::default(),
             },
             &[Repository {
                 id: "repo-fifo".into(),
@@ -1304,6 +1312,7 @@ stages:
                 arch_role: "backend".into(),
                 in_repo_memory_paths: vec![],
                 approval_policy: Default::default(),
+                delivery_mode: Default::default(),
             }],
         )
         .unwrap();
@@ -1324,6 +1333,7 @@ stages:
             preferred_harness_id: None,
             external_metadata_json: None,
             created_at_ms: 1,
+            preferred_workflow_params: Default::default(),
         })
         .unwrap();
         s.upsert_run(&Run {
@@ -1344,6 +1354,7 @@ stages:
             parent_run_id: None,
             created_at_ms: 1,
             updated_at_ms: 1,
+            workflow_params: Default::default(),
         })
         .unwrap();
         s.upsert_plan(&Plan {
@@ -1447,6 +1458,7 @@ stages:
             preferred_harness_id: None,
             external_metadata_json: None,
             created_at_ms: 5,
+            preferred_workflow_params: Default::default(),
         })
         .unwrap();
         s.upsert_run(&Run {
@@ -1467,6 +1479,7 @@ stages:
             parent_run_id: None,
             created_at_ms: 5,
             updated_at_ms: 5,
+            workflow_params: Default::default(),
         })
         .unwrap();
         s.upsert_stage_attempt(&StageAttempt {
@@ -1726,6 +1739,7 @@ stages:
                 preferred_harness_id: None,
                 external_metadata_json: None,
                 created_at_ms: started,
+                preferred_workflow_params: Default::default(),
             })
             .unwrap();
             s.upsert_run(&Run {
@@ -1746,6 +1760,7 @@ stages:
                 parent_run_id: None,
                 created_at_ms: started,
                 updated_at_ms: started,
+                workflow_params: Default::default(),
             })
             .unwrap();
             s.upsert_stage_attempt(&StageAttempt {
@@ -2114,6 +2129,7 @@ stages:
                 strict_arch_blocking: false,
                 default_harness_id: None,
                 created_at_ms: 1,
+                workflow_param_defaults: Default::default(),
             },
             &[Repository {
                 id: "repo-p5".into(),
@@ -2126,6 +2142,7 @@ stages:
                 arch_role: "backend".into(),
                 in_repo_memory_paths: vec![],
                 approval_policy: Default::default(),
+                delivery_mode: Default::default(),
             }],
         )
         .unwrap();
@@ -2162,6 +2179,7 @@ stages:
                 preferred_harness_id: None,
                 external_metadata_json: None,
                 created_at_ms: 10,
+                preferred_workflow_params: Default::default(),
             })
             .unwrap();
             s.upsert_run(&Run {
@@ -2182,6 +2200,7 @@ stages:
                 parent_run_id: None,
                 created_at_ms: 10,
                 updated_at_ms: 10,
+                workflow_params: Default::default(),
             })
             .unwrap();
             s.upsert_stage_attempt(&StageAttempt {
@@ -2387,6 +2406,7 @@ stages:
                 preferred_harness_id: None,
                 external_metadata_json: None,
                 created_at_ms: 100,
+                preferred_workflow_params: Default::default(),
             })
             .unwrap();
             s.upsert_run(&Run {
@@ -2407,6 +2427,7 @@ stages:
                 parent_run_id: None,
                 created_at_ms: 100,
                 updated_at_ms: 100,
+                workflow_params: Default::default(),
             })
             .unwrap();
             s.upsert_plan(&Plan {
@@ -2711,6 +2732,7 @@ stages:
                 strict_arch_blocking: false,
                 default_harness_id: None,
                 created_at_ms: 1,
+                workflow_param_defaults: Default::default(),
             },
             &[Repository {
                 id: "repo-p6".into(),
@@ -2723,6 +2745,7 @@ stages:
                 arch_role: "backend".into(),
                 in_repo_memory_paths: vec![],
                 approval_policy: Default::default(),
+                delivery_mode: Default::default(),
             }],
         )
         .unwrap();
@@ -2743,6 +2766,7 @@ stages:
             preferred_harness_id: None,
             external_metadata_json: None,
             created_at_ms: 1,
+            preferred_workflow_params: Default::default(),
         })
         .unwrap();
         s.upsert_run(&Run {
@@ -2763,6 +2787,7 @@ stages:
             parent_run_id: None,
             created_at_ms: 1,
             updated_at_ms: 1,
+            workflow_params: Default::default(),
         })
         .unwrap();
         s.upsert_plan(&Plan {
@@ -3050,6 +3075,7 @@ stages:
                 strict_arch_blocking: false,
                 default_harness_id: None,
                 created_at_ms: 1,
+                workflow_param_defaults: Default::default(),
             },
             &[Repository {
                 id: "repo-exit".into(),
@@ -3062,6 +3088,7 @@ stages:
                 arch_role: "backend".into(),
                 in_repo_memory_paths: vec![],
                 approval_policy: Default::default(),
+                delivery_mode: Default::default(),
             }],
         )
         .unwrap();
@@ -3086,6 +3113,7 @@ stages:
                 preferred_harness_id: None,
                 external_metadata_json: None,
                 created_at_ms: started,
+                preferred_workflow_params: Default::default(),
             })
             .unwrap();
             s.upsert_run(&Run {
@@ -3106,6 +3134,7 @@ stages:
                 parent_run_id: None,
                 created_at_ms: started,
                 updated_at_ms: started,
+                workflow_params: Default::default(),
             })
             .unwrap();
             s.upsert_stage_attempt(&StageAttempt {
@@ -3333,6 +3362,7 @@ stages:
                 strict_arch_blocking: false,
                 default_harness_id: None,
                 created_at_ms: 1,
+                workflow_param_defaults: Default::default(),
             },
             &[Repository {
                 id: "repo-drop".into(),
@@ -3345,6 +3375,7 @@ stages:
                 arch_role: "backend".into(),
                 in_repo_memory_paths: vec![],
                 approval_policy: Default::default(),
+                delivery_mode: Default::default(),
             }],
         )
         .unwrap();
@@ -3365,6 +3396,7 @@ stages:
             preferred_harness_id: None,
             external_metadata_json: None,
             created_at_ms: 1,
+            preferred_workflow_params: Default::default(),
         })
         .unwrap();
         s.upsert_run(&Run {
@@ -3385,6 +3417,7 @@ stages:
             parent_run_id: None,
             created_at_ms: 1,
             updated_at_ms: 1,
+            workflow_params: Default::default(),
         })
         .unwrap();
         s.upsert_stage_attempt(&StageAttempt {
@@ -3988,6 +4021,7 @@ stages:
             preferred_harness_id: None,
             external_metadata_json: None,
             created_at_ms: 100,
+            preferred_workflow_params: Default::default(),
         })
         .unwrap();
         s.upsert_run(&Run {
@@ -4008,6 +4042,7 @@ stages:
             parent_run_id: None,
             created_at_ms: 100,
             updated_at_ms: 100,
+            workflow_params: Default::default(),
         })
         .unwrap();
         s.upsert_plan(&Plan {
@@ -4157,6 +4192,7 @@ changes:
             preferred_harness_id: None,
             external_metadata_json: None,
             created_at_ms: 200,
+            preferred_workflow_params: Default::default(),
         })
         .unwrap();
         s.upsert_run(&Run {
@@ -4177,6 +4213,7 @@ changes:
             parent_run_id: None,
             created_at_ms: 200,
             updated_at_ms: 200,
+            workflow_params: Default::default(),
         })
         .unwrap();
         s.upsert_plan(&Plan {
@@ -4399,6 +4436,7 @@ stages:
             preferred_harness_id: None,
             external_metadata_json: None,
             created_at_ms: 300,
+            preferred_workflow_params: Default::default(),
         })
         .unwrap();
         s.upsert_run(&Run {
@@ -4419,6 +4457,7 @@ stages:
             parent_run_id: None,
             created_at_ms: 300,
             updated_at_ms: 300,
+            workflow_params: Default::default(),
         })
         .unwrap();
         // Existing Active Plan has overlapping migrations (previously acknowledged)

@@ -4,19 +4,29 @@
 	import { factoryApi } from '$lib/api';
 	import { buildProjectSwimlanes, KANBAN_COLUMNS } from '$lib/board';
 	import TaskSideDrawer from '$lib/components/TaskSideDrawer.svelte';
+	import WorkflowParamsPicker from '$lib/components/WorkflowParamsPicker.svelte';
 	import WorkflowStepsDag from '$lib/components/WorkflowStepsDag.svelte';
 	import { isWorkflowExecutableHarness, resolveQueuedStartHarnessId } from '$lib/harnesses';
 	import type {
+		EffectiveRepoDeliveryInfo,
 		PatchRequirementRequest,
+		RepositoryDeliveryMode,
 		Requirement,
 		RequirementPriority,
-		RequirementWorkKind
+		RequirementWorkKind,
+		WorkflowParamValue
 	} from '$lib/generated';
 	import {
 		getWorkflowDisplayMeta,
 		LEGACY_V1_WORKFLOW_META,
 		summarizeWorkflowStages
 	} from '$lib/hub';
+	import { isPrPluginActiveInSnapshot } from '$lib/prs';
+	import {
+		previewCompiledWorkflow,
+		resolveEffectiveRepoDeliveryFallback,
+		resolveWorkflowParams
+	} from '$lib/workflow-params';
 	import {
 		buildDirtyRequirementPatch,
 		createRequirementEditBaseline,
@@ -333,9 +343,17 @@
 	let startQueuedReq = $state<Requirement | null>(null);
 	let queuedRepoIds = $state<string[]>([]);
 	let queuedWorkflowOverrideId = $state<string | null>(null);
+	let queuedWorkflowPresetId = $state<string | null>(null);
+	let queuedWorkflowParamOverrides = $state<Record<string, WorkflowParamValue>>({});
 	let startingQueuedModal = $state(false);
 	let startQueuedError = $state<string | null>(null);
 	let backlogErrors = $state<Record<string, string>>({});
+
+	// Track 2B (`fb-0960371b` & `fb-1bbd62e1`): Workflow parameters/presets + live per-repo DeliveryMode preview
+	let newWorkflowPresetId = $state<string | null>(null);
+	let newWorkflowParamOverrides = $state<Record<string, WorkflowParamValue>>({});
+	let liveEffectiveDeliveryByRepo = $state<Record<string, EffectiveRepoDeliveryInfo>>({});
+	const prPluginActive = $derived(isPrPluginActiveInSnapshot(missionStore.snapshot));
 
 	const catalogReady = $derived(
 		missionStore.staticMode ||
@@ -380,6 +398,20 @@
 			: null
 	);
 	const queuedWorkflowSpec = $derived(queuedSelection?.effectiveSpec ?? null);
+	const queuedResolvedParams = $derived(
+		queuedWorkflowSpec
+			? resolveWorkflowParams(
+					queuedWorkflowSpec,
+					queuedProject?.workflow_param_defaults ?? {},
+					startQueuedReq?.preferred_workflow_params ?? {},
+					queuedWorkflowPresetId,
+					queuedWorkflowParamOverrides
+				)
+			: {}
+	);
+	const queuedCompiledPreview = $derived(
+		queuedWorkflowSpec ? previewCompiledWorkflow(queuedWorkflowSpec, queuedResolvedParams) : null
+	);
 
 	function selectWorkKind(kind: RequirementWorkKind) {
 		selectedWorkKind = kind;
@@ -392,6 +424,8 @@
 			.map((r) => r.id);
 		queuedRepoIds = req.target_repo_ids.length > 0 ? [...req.target_repo_ids] : projRepos;
 		queuedWorkflowOverrideId = null;
+		queuedWorkflowPresetId = null;
+		queuedWorkflowParamOverrides = {};
 		queuedHarnessOverrideId = req.preferred_harness_id ?? '';
 		startQueuedError = null;
 	}
@@ -436,6 +470,11 @@
 				target_repo_ids: queuedRepoIds,
 				workflow_id: useDaemonStoredPref ? null : queuedSelection.effectiveId,
 				workflow_yaml: useDaemonStoredPref ? null : JSON.stringify(queuedWorkflowSpec),
+				workflow_preset: queuedWorkflowPresetId ?? undefined,
+				workflow_params:
+					Object.keys(queuedWorkflowParamOverrides).length > 0
+						? queuedWorkflowParamOverrides
+						: undefined,
 				delivery_override: null,
 				skip_enqueue: false,
 				harness_id: resolveQueuedStartHarnessId(
@@ -513,6 +552,66 @@
 		missionStore.snapshot.repositories.filter((r) => r.project_id === selectedProjectId)
 	);
 	const selectedWorkflowSpec = $derived(newSelection.effectiveSpec);
+	const newResolvedParams = $derived(
+		selectedWorkflowSpec
+			? resolveWorkflowParams(
+					selectedWorkflowSpec,
+					selectedProject?.workflow_param_defaults ?? {},
+					{},
+					newWorkflowPresetId,
+					newWorkflowParamOverrides
+				)
+			: {}
+	);
+	const newCompiledPreview = $derived(
+		selectedWorkflowSpec ? previewCompiledWorkflow(selectedWorkflowSpec, newResolvedParams) : null
+	);
+
+	// Reset param overrides cleanly whenever the active workflow ID changes in the New Task modal
+	let lastNewWfId = $state<string>('');
+	$effect(() => {
+		const id = selectedWorkflowId;
+		if (id !== lastNewWfId) {
+			lastNewWfId = id;
+			newWorkflowPresetId = null;
+			newWorkflowParamOverrides = {};
+		}
+	});
+
+	// Fetch live per-repository effective DeliveryMode whenever Start New Task / Start Queued modal is open!
+	$effect(() => {
+		const pid = startQueuedReq?.project_id ?? (newReqOpen ? selectedProjectId : '');
+		if (!pid || missionStore.staticMode || !missionStore.connected) return;
+		const wfDelRaw = startQueuedReq
+			? queuedCompiledPreview?.spec.delivery.delivery_mode
+			: newCompiledPreview?.spec.delivery.delivery_mode;
+		const wfDel = (wfDelRaw ?? 'auto') as RepositoryDeliveryMode;
+		const ac = new AbortController();
+		void factoryApi
+			.getProjectEffectiveDelivery(pid, wfDel, undefined, ac.signal)
+			.then((resp) => {
+				const map: Record<string, EffectiveRepoDeliveryInfo> = {};
+				for (const item of resp.repositories) map[item.repo_id] = item;
+				liveEffectiveDeliveryByRepo = map;
+			})
+			.catch(() => {
+				// fallback badges stay active
+			});
+		return () => ac.abort();
+	});
+
+	function effectiveDeliveryLabelForRepo(
+		repo: (typeof missionStore.snapshot.repositories)[number],
+		wfDeliveryMode: RepositoryDeliveryMode | null | undefined
+	): string {
+		const live = liveEffectiveDeliveryByRepo[repo.id];
+		const mode =
+			live?.resolved_mode ??
+			resolveEffectiveRepoDeliveryFallback(repo, wfDeliveryMode, prPluginActive);
+		if (mode === 'local_merge') return 'local merge';
+		if (mode === 'local_branch') return 'local branch';
+		return 'remote PR';
+	}
 	const selectedWorkflowMeta = $derived(
 		selectedWorkflowId === 'default-sdlc-v1'
 			? LEGACY_V1_WORKFLOW_META
@@ -670,6 +769,11 @@
 				work_kind: selectedWorkKind,
 				workflow_yaml: workflowYaml,
 				workflow_id: selectedWorkflowId,
+				workflow_preset: newWorkflowPresetId ?? undefined,
+				workflow_params:
+					Object.keys(newWorkflowParamOverrides).length > 0
+						? newWorkflowParamOverrides
+						: undefined,
 				harness_id: selectedHarnessOverrideId || undefined,
 				node_id: chosenNodeId,
 				node_group_id: chosenNodeGroupId,
@@ -1257,8 +1361,21 @@
 									{selectedWorkflowMeta.bestUse}
 								</p>
 							{/if}
-							{#if selectedWorkflowSpec}
-								<WorkflowStepsDag workflow={selectedWorkflowSpec} compact={true} />
+							{#if selectedWorkflowSpec && newCompiledPreview}
+								<WorkflowParamsPicker
+									workflow={selectedWorkflowSpec}
+									values={newResolvedParams}
+									activePresetId={newWorkflowPresetId}
+									skippedStageIds={newCompiledPreview.skippedStageIds}
+									onSelectPreset={(pid) => {
+										newWorkflowPresetId = newWorkflowPresetId === pid ? null : pid;
+										newWorkflowParamOverrides = {};
+									}}
+									onChangeParam={(k, v) => {
+										newWorkflowParamOverrides = { ...newWorkflowParamOverrides, [k]: v };
+									}}
+								/>
+								<WorkflowStepsDag workflow={newCompiledPreview.spec} compact={true} />
 							{/if}
 						</div>
 					{/if}
@@ -1644,9 +1761,22 @@
 						</select>
 					</label>
 
-					{#if queuedWorkflowSpec}
+					{#if queuedWorkflowSpec && queuedCompiledPreview}
+						<WorkflowParamsPicker
+							workflow={queuedWorkflowSpec}
+							values={queuedResolvedParams}
+							activePresetId={queuedWorkflowPresetId}
+							skippedStageIds={queuedCompiledPreview.skippedStageIds}
+							onSelectPreset={(pid) => {
+								queuedWorkflowPresetId = queuedWorkflowPresetId === pid ? null : pid;
+								queuedWorkflowParamOverrides = {};
+							}}
+							onChangeParam={(k, v) => {
+								queuedWorkflowParamOverrides = { ...queuedWorkflowParamOverrides, [k]: v };
+							}}
+						/>
 						<div class="rounded-lg border border-ctp-surface1 bg-ctp-base/90 p-3">
-							<WorkflowStepsDag workflow={queuedWorkflowSpec} compact={true} />
+							<WorkflowStepsDag workflow={queuedCompiledPreview.spec} compact={true} />
 						</div>
 					{/if}
 				</div>
@@ -1673,6 +1803,10 @@
 					<div class="grid sm:grid-cols-2 gap-1.5">
 						{#each queuedProjectRepos as repo (repo.id)}
 							{@const checked = queuedRepoIds.includes(repo.id)}
+							{@const delLabel = effectiveDeliveryLabelForRepo(
+								repo,
+								queuedCompiledPreview?.spec.delivery.delivery_mode
+							)}
 							<button
 								type="button"
 								onclick={() => toggleQueuedRepo(repo.id)}
@@ -1680,7 +1814,12 @@
 									? 'border-ctp-lavender bg-ctp-lavender/18 text-ctp-text'
 									: 'border-ctp-surface1 bg-ctp-base text-ctp-subtext0'}"
 							>
-								<div class="font-mono font-medium">{checked ? '☑' : '☐'} {repo.slug}</div>
+								<div class="flex items-center justify-between gap-1 font-mono font-medium">
+									<span>{checked ? '☑' : '☐'} {repo.slug}</span>
+									<span class="rounded bg-ctp-mantle/80 px-1.5 py-0.2 text-[9px] text-ctp-sky">
+										{delLabel}
+									</span>
+								</div>
 								<div class="text-[10px] text-ctp-overlay1 truncate">{repo.local_path}</div>
 							</button>
 						{/each}

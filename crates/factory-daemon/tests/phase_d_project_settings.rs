@@ -762,6 +762,8 @@ async fn phase_d_memory_root_safety_workflow_precedence_and_branch_concurrency()
                         node_id: None,
                         node_group_id: None,
                         parent_run_id: None,
+                        workflow_preset: None,
+                        workflow_params: None,
                     })
                     .unwrap(),
                 ))
@@ -800,6 +802,8 @@ async fn phase_d_memory_root_safety_workflow_precedence_and_branch_concurrency()
                         node_id: None,
                         node_group_id: None,
                         parent_run_id: None,
+                        workflow_preset: None,
+                        workflow_params: None,
                     })
                     .unwrap(),
                 ))
@@ -919,6 +923,8 @@ async fn phase_d_memory_root_safety_workflow_precedence_and_branch_concurrency()
                         node_id: None,
                         node_group_id: None,
                         parent_run_id: None,
+                        workflow_preset: None,
+                        workflow_params: None,
                     })
                     .unwrap(),
                 ))
@@ -1228,6 +1234,7 @@ async fn phase_d_nested_roots_cross_repo_preflight_and_queued_branch_rollback_re
         arch_role: "service".into(),
         in_repo_memory_paths: vec![],
         approval_policy: Default::default(),
+        delivery_mode: Default::default(),
     };
     // First start attempt materializes `factory/queued-retry-slug` from `main`.
     let (ws_first, created_first) = wt_mgr
@@ -1285,6 +1292,7 @@ async fn phase_d_nested_roots_cross_repo_preflight_and_queued_branch_rollback_re
         arch_role: "service".into(),
         in_repo_memory_paths: vec![],
         approval_policy: Default::default(),
+        delivery_mode: Default::default(),
     };
     let (ws_retry, _) = wt_mgr
         .prepare_workspace_tracked(

@@ -62,7 +62,9 @@ import type {
 	PromoteFeedbackResponse,
 	RefreshHarnessCatalogRequest,
 	RefreshHarnessCatalogResponse,
+	RepositoryDeliveryMode,
 	Requirement,
+	ResolveEffectiveDeliveryResponse,
 	ResolvedPersona,
 	ResolveGateRequest,
 	ResolveGateResponse,
@@ -1109,6 +1111,22 @@ export const factoryApi = {
 				body: JSON.stringify(payload),
 				signal
 			}
+		);
+	},
+
+	async getProjectEffectiveDelivery(
+		projectId: string,
+		workflowDeliveryMode?: RepositoryDeliveryMode,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<ResolveEffectiveDeliveryResponse> {
+		const qs =
+			workflowDeliveryMode && workflowDeliveryMode !== 'auto'
+				? `?workflow_delivery_mode=${encodeURIComponent(workflowDeliveryMode)}`
+				: '';
+		return fetchJson<ResolveEffectiveDeliveryResponse>(
+			`${base}/api/projects/${encodeURIComponent(projectId)}/effective-delivery${qs}`,
+			{ signal }
 		);
 	}
 };

@@ -202,6 +202,11 @@ const MIGRATIONS: &[MigrationSpec] = &[
         ),
         requires_fk_rebuild: false,
     },
+    MigrationSpec {
+        version: 17,
+        sql: include_str!("../migrations/0017_track2b_workflow_params_and_local_delivery.sql"),
+        requires_fk_rebuild: false,
+    },
 ];
 
 /// RAII guard restoring `PRAGMA foreign_keys = ON` after an outside-transaction table-rebuild migration.
@@ -521,9 +526,10 @@ impl FactoryStore {
     // ---- Projects & Repositories ----
 
     pub fn upsert_project(&self, project: &Project) -> StoreResult<()> {
+        let params_json = serde_json::to_string(&project.workflow_param_defaults)?;
         self.conn.execute(
-            "INSERT INTO projects (id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, default_harness_id, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "INSERT INTO projects (id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, default_harness_id, workflow_param_defaults_json, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(id) DO UPDATE SET
                slug = excluded.slug,
                name = excluded.name,
@@ -532,7 +538,8 @@ impl FactoryStore {
                trust_project_pi = excluded.trust_project_pi,
                trust_project_workflows = excluded.trust_project_workflows,
                strict_arch_blocking = excluded.strict_arch_blocking,
-               default_harness_id = excluded.default_harness_id",
+               default_harness_id = excluded.default_harness_id,
+               workflow_param_defaults_json = excluded.workflow_param_defaults_json",
             params![
                 project.id,
                 project.slug,
@@ -543,6 +550,7 @@ impl FactoryStore {
                 bool_to_i64(project.trust_project_workflows),
                 bool_to_i64(project.strict_arch_blocking),
                 project.default_harness_id,
+                params_json,
                 project.created_at_ms,
             ],
         )?;
@@ -551,24 +559,54 @@ impl FactoryStore {
 
     pub fn list_projects(&self) -> StoreResult<Vec<Project>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, default_harness_id, created_at_ms
+            "SELECT id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, default_harness_id, workflow_param_defaults_json, created_at_ms
              FROM projects ORDER BY created_at_ms ASC, id ASC",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(Project {
-                id: row.get(0)?,
-                slug: row.get(1)?,
-                name: row.get(2)?,
-                workflow_id: row.get(3)?,
-                memory_root: row.get(4)?,
-                trust_project_pi: row.get::<_, i64>(5)? != 0,
-                trust_project_workflows: row.get::<_, i64>(6)? != 0,
-                strict_arch_blocking: row.get::<_, i64>(7)? != 0,
-                default_harness_id: row.get(8)?,
-                created_at_ms: row.get(9)?,
-            })
-        })?;
-        collect_rows(rows)
+        let raw = collect_rows(stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)? != 0,
+                row.get::<_, i64>(6)? != 0,
+                row.get::<_, i64>(7)? != 0,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, i64>(10)?,
+            ))
+        })?)?;
+        let mut out = Vec::with_capacity(raw.len());
+        for (
+            id,
+            slug,
+            name,
+            workflow_id,
+            memory_root,
+            trust_project_pi,
+            trust_project_workflows,
+            strict_arch_blocking,
+            default_harness_id,
+            params_s,
+            created_at_ms,
+        ) in raw
+        {
+            out.push(Project {
+                id,
+                slug,
+                name,
+                workflow_id,
+                memory_root,
+                trust_project_pi,
+                trust_project_workflows,
+                strict_arch_blocking,
+                default_harness_id,
+                workflow_param_defaults: serde_json::from_str(&params_s)?,
+                created_at_ms,
+            });
+        }
+        Ok(out)
     }
 
     pub fn update_project_default_harness(
@@ -704,7 +742,11 @@ impl FactoryStore {
                 }
                 project.default_harness_id = normalized;
             }
+            if let Some(ref param_defaults) = req.workflow_param_defaults {
+                project.workflow_param_defaults = param_defaults.clone();
+            }
 
+            let params_json = serde_json::to_string(&project.workflow_param_defaults)?;
             tx.execute(
                 "UPDATE projects
                  SET name = ?2,
@@ -713,7 +755,8 @@ impl FactoryStore {
                      trust_project_pi = ?5,
                      trust_project_workflows = ?6,
                      strict_arch_blocking = ?7,
-                     default_harness_id = ?8
+                     default_harness_id = ?8,
+                     workflow_param_defaults_json = ?9
                  WHERE id = ?1",
                 params![
                     project.id,
@@ -724,6 +767,7 @@ impl FactoryStore {
                     i64::from(project.trust_project_workflows),
                     i64::from(project.strict_arch_blocking),
                     project.default_harness_id,
+                    params_json,
                 ],
             )?;
             if let Some(docs) = synced_memory_docs {
@@ -843,15 +887,20 @@ impl FactoryStore {
             if let Some(policy) = req.approval_policy {
                 repo.approval_policy = policy;
             }
+            if let Some(mode) = req.delivery_mode {
+                repo.delivery_mode = mode;
+            }
 
             let in_repo_json = serde_json::to_string(&repo.in_repo_memory_paths)?;
             let approval_policy_s = encode_enum(&repo.approval_policy)?;
+            let delivery_mode_s = encode_enum(&repo.delivery_mode)?;
             tx.execute(
                 "UPDATE repositories
                  SET default_branch = ?3,
                      arch_role = ?4,
                      in_repo_memory_paths_json = ?5,
-                     approval_policy = ?6
+                     approval_policy = ?6,
+                     delivery_mode = ?7
                  WHERE id = ?1 AND project_id = ?2",
                 params![
                     repo.id,
@@ -860,6 +909,7 @@ impl FactoryStore {
                     repo.arch_role,
                     in_repo_json,
                     approval_policy_s,
+                    delivery_mode_s,
                 ],
             )?;
             if let Some(docs) = synced_memory_docs {
@@ -1071,9 +1121,10 @@ impl FactoryStore {
         }
         let in_repo_json = serde_json::to_string(&repo.in_repo_memory_paths)?;
         let approval_policy_s = encode_enum(&repo.approval_policy)?;
+        let delivery_mode_s = encode_enum(&repo.delivery_mode)?;
         self.conn.execute(
-            "INSERT INTO repositories (id, project_id, slug, git_url, rel_path, local_path, default_branch, arch_role, in_repo_memory_paths_json, approval_policy)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "INSERT INTO repositories (id, project_id, slug, git_url, rel_path, local_path, default_branch, arch_role, in_repo_memory_paths_json, approval_policy, delivery_mode)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(id) DO UPDATE SET
                project_id = excluded.project_id,
                slug = excluded.slug,
@@ -1083,7 +1134,8 @@ impl FactoryStore {
                default_branch = excluded.default_branch,
                arch_role = excluded.arch_role,
                in_repo_memory_paths_json = excluded.in_repo_memory_paths_json,
-               approval_policy = excluded.approval_policy",
+               approval_policy = excluded.approval_policy,
+               delivery_mode = excluded.delivery_mode",
             params![
                 repo.id,
                 repo.project_id,
@@ -1095,6 +1147,7 @@ impl FactoryStore {
                 repo.arch_role,
                 in_repo_json,
                 approval_policy_s,
+                delivery_mode_s,
             ],
         )?;
         Ok(())
@@ -1102,7 +1155,7 @@ impl FactoryStore {
 
     pub fn list_repositories(&self) -> StoreResult<Vec<Repository>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, project_id, slug, git_url, rel_path, local_path, default_branch, arch_role, in_repo_memory_paths_json, approval_policy
+            "SELECT id, project_id, slug, git_url, rel_path, local_path, default_branch, arch_role, in_repo_memory_paths_json, approval_policy, delivery_mode
              FROM repositories ORDER BY project_id ASC, slug ASC",
         )?;
         let raw = collect_rows(stmt.query_map([], |row| {
@@ -1117,6 +1170,7 @@ impl FactoryStore {
                 row.get::<_, String>(7)?,
                 row.get::<_, String>(8)?,
                 row.get::<_, String>(9)?,
+                row.get::<_, String>(10)?,
             ))
         })?)?;
         let mut out = Vec::with_capacity(raw.len());
@@ -1131,6 +1185,7 @@ impl FactoryStore {
             arch_role,
             paths_s,
             approval_policy_s,
+            delivery_mode_s,
         ) in raw
         {
             out.push(Repository {
@@ -1144,6 +1199,7 @@ impl FactoryStore {
                 arch_role,
                 in_repo_memory_paths: serde_json::from_str(&paths_s)?,
                 approval_policy: decode_enum("repositories.approval_policy", &approval_policy_s)?,
+                delivery_mode: decode_enum("repositories.delivery_mode", &delivery_mode_s)?,
             });
         }
         Ok(out)
@@ -2994,6 +3050,7 @@ impl FactoryStore {
         let priority = encode_enum(&req.priority)?;
         let work_kind = encode_enum(&req.work_kind)?;
         let labels_json = serde_json::to_string(&req.labels)?;
+        let pref_params_json = serde_json::to_string(&req.preferred_workflow_params)?;
         let (source_plugin, external_id, external_key, external_url) = match &req.external_ref {
             Some(er) => (
                 Some(er.source_plugin.as_str()),
@@ -3007,10 +3064,10 @@ impl FactoryStore {
             "INSERT INTO requirements (
                 id, project_id, slug, title, description, target_repos_json, workflow_family,
                 status, source_plugin, external_id, external_key, external_url,
-                work_kind, priority, labels_json, preferred_workflow_id, preferred_harness_id,
-                external_metadata_json, created_at_ms
+                work_kind, priority, labels_json, preferred_workflow_id, preferred_workflow_params_json,
+                preferred_harness_id, external_metadata_json, created_at_ms
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
              ON CONFLICT(id) DO UPDATE SET
                project_id = excluded.project_id,
                slug = excluded.slug,
@@ -3027,6 +3084,7 @@ impl FactoryStore {
                priority = excluded.priority,
                labels_json = excluded.labels_json,
                preferred_workflow_id = excluded.preferred_workflow_id,
+               preferred_workflow_params_json = excluded.preferred_workflow_params_json,
                preferred_harness_id = excluded.preferred_harness_id,
                external_metadata_json = excluded.external_metadata_json",
             params![
@@ -3046,6 +3104,7 @@ impl FactoryStore {
                 priority,
                 labels_json,
                 req.preferred_workflow_id,
+                pref_params_json,
                 req.preferred_harness_id,
                 req.external_metadata_json,
                 req.created_at_ms,
@@ -3066,8 +3125,9 @@ impl FactoryStore {
         let priority_s: String = row.get(13)?;
         let labels_s: String = row.get(14)?;
         let preferred_workflow_id: Option<String> = row.get(15)?;
-        let preferred_harness_id: Option<String> = row.get(16)?;
-        let external_metadata_json: Option<String> = row.get(17)?;
+        let pref_params_s: String = row.get(16)?;
+        let preferred_harness_id: Option<String> = row.get(17)?;
+        let external_metadata_json: Option<String> = row.get(18)?;
         let external_ref = match (source_plugin, external_id) {
             (Some(sp), Some(eid)) => Some(ExternalRequirementRef {
                 source_plugin: sp,
@@ -3091,9 +3151,10 @@ impl FactoryStore {
             priority: decode_enum("requirements.priority", &priority_s)?,
             labels: serde_json::from_str(&labels_s)?,
             preferred_workflow_id,
+            preferred_workflow_params: serde_json::from_str(&pref_params_s)?,
             preferred_harness_id,
             external_metadata_json,
-            created_at_ms: row.get(18)?,
+            created_at_ms: row.get(19)?,
         })
     }
 
@@ -3101,8 +3162,8 @@ impl FactoryStore {
         let mut stmt = self.conn.prepare(
             "SELECT id, project_id, slug, title, description, target_repos_json, workflow_family,
                     status, source_plugin, external_id, external_key, external_url,
-                    work_kind, priority, labels_json, preferred_workflow_id, preferred_harness_id,
-                    external_metadata_json, created_at_ms
+                    work_kind, priority, labels_json, preferred_workflow_id, preferred_workflow_params_json,
+                    preferred_harness_id, external_metadata_json, created_at_ms
              FROM requirements WHERE id = ?1",
         )?;
         let mut rows = stmt.query(params![id])?;
@@ -3117,8 +3178,8 @@ impl FactoryStore {
         let mut stmt = self.conn.prepare(
             "SELECT id, project_id, slug, title, description, target_repos_json, workflow_family,
                     status, source_plugin, external_id, external_key, external_url,
-                    work_kind, priority, labels_json, preferred_workflow_id, preferred_harness_id,
-                    external_metadata_json, created_at_ms
+                    work_kind, priority, labels_json, preferred_workflow_id, preferred_workflow_params_json,
+                    preferred_harness_id, external_metadata_json, created_at_ms
              FROM requirements ORDER BY created_at_ms DESC, id ASC",
         )?;
         let mut rows = stmt.query([])?;
@@ -3232,6 +3293,9 @@ impl FactoryStore {
                     .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned);
             }
+            if let Some(ref pref_params) = patch.preferred_workflow_params {
+                req.preferred_workflow_params = pref_params.clone();
+            }
             if let Some(ref pref_h) = patch.preferred_harness_id {
                 req.preferred_harness_id = pref_h
                     .as_deref()
@@ -3278,18 +3342,20 @@ impl FactoryStore {
     pub fn upsert_run(&self, run: &Run) -> StoreResult<()> {
         run.workspace.validate()?;
         let status = encode_enum(&run.status)?;
+        let workflow_params_json = serde_json::to_string(&run.workflow_params)?;
         let workspace_json = serde_json::to_string(&run.workspace)?;
         let pr_set_json = serde_json::to_string(&run.pr_set)?;
         self.conn.execute(
             "INSERT INTO runs (
-                id, requirement_id, workflow_id, workflow_yaml, harness_id, node_id, node_group_id, status, current_stage,
+                id, requirement_id, workflow_id, workflow_yaml, workflow_params_json, harness_id, node_id, node_group_id, status, current_stage,
                 intervention_reason, workspace_json, workspace_materialized, pr_set_json, archived_at_ms, parent_run_id,
                 created_at_ms, updated_at_ms
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
              ON CONFLICT(id) DO UPDATE SET
                workflow_id = excluded.workflow_id,
                workflow_yaml = excluded.workflow_yaml,
+               workflow_params_json = excluded.workflow_params_json,
                harness_id = excluded.harness_id,
                node_id = excluded.node_id,
                node_group_id = excluded.node_group_id,
@@ -3307,6 +3373,7 @@ impl FactoryStore {
                 run.requirement_id,
                 run.workflow_id,
                 run.workflow_yaml,
+                workflow_params_json,
                 run.harness_id,
                 run.node_id.as_str(),
                 run.node_group_id,
@@ -3422,6 +3489,7 @@ impl FactoryStore {
                 parent_run_id: run.14,
                 created_at_ms: run.15,
                 updated_at_ms: run.16,
+                workflow_params: Default::default(),
             })))
         })
     }
@@ -4578,7 +4646,7 @@ impl FactoryStore {
 
     pub fn list_runs(&self) -> StoreResult<Vec<Run>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, requirement_id, workflow_id, workflow_yaml, harness_id, node_id, node_group_id, status, current_stage,
+            "SELECT id, requirement_id, workflow_id, workflow_yaml, workflow_params_json, harness_id, node_id, node_group_id, status, current_stage,
                     intervention_reason, workspace_json, workspace_materialized, pr_set_json, archived_at_ms, parent_run_id,
                     created_at_ms, updated_at_ms
              FROM runs ORDER BY updated_at_ms DESC, id ASC",
@@ -4586,33 +4654,35 @@ impl FactoryStore {
         let mut rows = stmt.query([])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
-            let node_s: String = row.get(5)?;
-            let node_group_id: Option<String> = row.get(6)?;
-            let status_s: String = row.get(7)?;
-            let intervention_reason: Option<String> = row.get(9)?;
-            let workspace_s: String = row.get(10)?;
-            let materialized_i: i64 = row.get(11)?;
-            let pr_set_s: String = row.get(12)?;
-            let archived_at_ms: Option<i64> = row.get(13)?;
-            let parent_run_id: Option<String> = row.get(14)?;
+            let workflow_params_s: String = row.get(4)?;
+            let node_s: String = row.get(6)?;
+            let node_group_id: Option<String> = row.get(7)?;
+            let status_s: String = row.get(8)?;
+            let intervention_reason: Option<String> = row.get(10)?;
+            let workspace_s: String = row.get(11)?;
+            let materialized_i: i64 = row.get(12)?;
+            let pr_set_s: String = row.get(13)?;
+            let archived_at_ms: Option<i64> = row.get(14)?;
+            let parent_run_id: Option<String> = row.get(15)?;
             out.push(Run {
                 id: row.get(0)?,
                 requirement_id: row.get(1)?,
                 workflow_id: row.get(2)?,
                 workflow_yaml: row.get(3)?,
-                harness_id: row.get(4)?,
+                workflow_params: serde_json::from_str(&workflow_params_s)?,
+                harness_id: row.get(5)?,
                 node_id: NodeId(node_s),
                 node_group_id,
                 status: decode_enum("runs.status", &status_s)?,
-                current_stage: row.get(8)?,
+                current_stage: row.get(9)?,
                 intervention_reason,
                 workspace: serde_json::from_str(&workspace_s)?,
                 workspace_materialized: materialized_i != 0,
                 pr_set: serde_json::from_str(&pr_set_s)?,
                 archived_at_ms,
                 parent_run_id,
-                created_at_ms: row.get(15)?,
-                updated_at_ms: row.get(16)?,
+                created_at_ms: row.get(16)?,
+                updated_at_ms: row.get(17)?,
             });
         }
         Ok(out)
@@ -5584,9 +5654,11 @@ impl FactoryStore {
         self.with_write_tx(|tx| {
             Self::verify_repo_default_branches_tx(tx, expected_repo_branches)?;
             self.verify_run_workflow_harnesses_exist(run, initial_attempt)?;
+            let req_pref_params = serde_json::to_string(&requirement.preferred_workflow_params)?;
+            let run_wf_params = serde_json::to_string(&run.workflow_params)?;
             tx.execute(
-                "INSERT INTO requirements (id, project_id, slug, title, description, target_repos_json, status, preferred_harness_id, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO requirements (id, project_id, slug, title, description, target_repos_json, status, preferred_workflow_params_json, preferred_harness_id, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     requirement.id,
                     requirement.project_id,
@@ -5595,18 +5667,20 @@ impl FactoryStore {
                     requirement.description,
                     req_repos,
                     req_status,
+                    req_pref_params,
                     requirement.preferred_harness_id,
                     requirement.created_at_ms,
                 ],
             )?;
             tx.execute(
-                "INSERT INTO runs (id, requirement_id, workflow_id, workflow_yaml, harness_id, node_id, node_group_id, status, current_stage, workspace_json, pr_set_json, archived_at_ms, parent_run_id, created_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                "INSERT INTO runs (id, requirement_id, workflow_id, workflow_yaml, workflow_params_json, harness_id, node_id, node_group_id, status, current_stage, workspace_json, pr_set_json, archived_at_ms, parent_run_id, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 params![
                     run.id,
                     run.requirement_id,
                     run.workflow_id,
                     run.workflow_yaml,
+                    run_wf_params,
                     run.harness_id,
                     run.node_id.as_str(),
                     run.node_group_id,
@@ -6426,6 +6500,7 @@ impl FactoryStore {
                             strict_arch_blocking: row.get::<_, i64>(7)? != 0,
                             default_harness_id: row.get(8)?,
                             created_at_ms: row.get(9)?,
+                            workflow_param_defaults: Default::default(),
                         })
                     },
                 )
@@ -8030,6 +8105,7 @@ mod tests {
             preferred_harness_id: None,
             external_metadata_json: None,
             created_at_ms: 1,
+            preferred_workflow_params: Default::default(),
         };
         store.upsert_requirement(&requirement).unwrap();
         let run = Run {
@@ -8060,6 +8136,7 @@ mod tests {
             parent_run_id: None,
             created_at_ms: 1,
             updated_at_ms: 1,
+            workflow_params: Default::default(),
         };
         store.upsert_run(&run).unwrap();
         let attempt = StageAttempt {
@@ -8750,6 +8827,7 @@ mod tests {
             parent_run_id: None,
             created_at_ms: 1,
             updated_at_ms: 1,
+            workflow_params: Default::default(),
         };
         assert!(matches!(
             store.upsert_run(&bad_run),
@@ -9276,6 +9354,7 @@ mod tests {
             checks_summary: None,
             last_polled_at_ms: None,
             last_poll_error: None,
+            delivery_mode: Default::default(),
         };
         store.upsert_change_repo_pr(&pr1).unwrap();
         let pr2_ok = ChangeRepoPr {
@@ -9516,6 +9595,7 @@ mod tests {
                 strict_arch_blocking: false,
                 default_harness_id: None,
                 created_at_ms: 1,
+                workflow_param_defaults: Default::default(),
             })
             .unwrap();
         let req = Requirement {
@@ -9540,6 +9620,7 @@ mod tests {
             preferred_harness_id: None,
             external_metadata_json: None,
             created_at_ms: 100,
+            preferred_workflow_params: Default::default(),
         };
         let (created, deduped, updated) = store
             .enqueue_or_upsert_requirement_atomic(&req, false)
@@ -9614,6 +9695,7 @@ mod tests {
             preferred_harness_id: None,
             external_metadata_json: None,
             created_at_ms: 1,
+            preferred_workflow_params: Default::default(),
         };
         store.upsert_requirement(&requirement).unwrap();
         let run = Run {
@@ -9644,6 +9726,7 @@ mod tests {
             parent_run_id: None,
             created_at_ms: 1,
             updated_at_ms: 1,
+            workflow_params: Default::default(),
         };
         store.upsert_run(&run).unwrap();
         store

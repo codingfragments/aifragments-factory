@@ -377,6 +377,7 @@ stages:
         checks_summary: None,
         last_polled_at_ms: None,
         last_poll_error: None,
+        delivery_mode: Default::default(),
     };
     assert!(
         select_ready_changes(
@@ -575,6 +576,7 @@ changes:
             checks_summary: None,
             last_polled_at_ms: None,
             last_poll_error: None,
+            delivery_mode: Default::default(),
         })
         .unwrap();
         s.upsert_change_repo_pr(&ChangeRepoPr {
@@ -604,6 +606,7 @@ changes:
             checks_summary: None,
             last_polled_at_ms: None,
             last_poll_error: None,
+            delivery_mode: Default::default(),
         })
         .unwrap();
         // Wait attempt #1 on ch-2
@@ -991,6 +994,7 @@ changes:
             checks_summary: None,
             last_polled_at_ms: None,
             last_poll_error: None,
+            delivery_mode: Default::default(),
         })
         .unwrap();
         s.upsert_change_repo_pr(&ChangeRepoPr {
@@ -1020,6 +1024,7 @@ changes:
             checks_summary: None,
             last_polled_at_ms: None,
             last_poll_error: None,
+            delivery_mode: Default::default(),
         })
         .unwrap();
         s.upsert_stage_attempt(&StageAttempt {
@@ -1486,6 +1491,7 @@ async fn acceptance_check_5_three_deep_squash_stack_crash_recovery_takeover_and_
             checks_summary: None,
             last_polled_at_ms: None,
             last_poll_error: None,
+            delivery_mode: Default::default(),
         })
         .unwrap();
         s.upsert_change_repo_pr(&ChangeRepoPr {
@@ -1515,6 +1521,7 @@ async fn acceptance_check_5_three_deep_squash_stack_crash_recovery_takeover_and_
             checks_summary: None,
             last_polled_at_ms: None,
             last_poll_error: None,
+            delivery_mode: Default::default(),
         })
         .unwrap();
         s.upsert_change_repo_pr(&ChangeRepoPr {
@@ -1544,6 +1551,7 @@ async fn acceptance_check_5_three_deep_squash_stack_crash_recovery_takeover_and_
             checks_summary: None,
             last_polled_at_ms: None,
             last_poll_error: None,
+            delivery_mode: Default::default(),
         })
         .unwrap();
     }

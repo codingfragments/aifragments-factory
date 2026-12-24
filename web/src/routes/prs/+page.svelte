@@ -319,6 +319,15 @@
 											<span class="rounded border border-ctp-surface1 bg-ctp-base px-1.5 py-0.2 font-mono text-ctp-subtext1">
 												{row.pr.repo_slug}
 											</span>
+											{#if row.pr.delivery_mode === 'local_merge'}
+												<span class="rounded border border-ctp-teal/50 bg-ctp-teal/15 px-1.5 py-0.2 font-mono text-ctp-teal">
+													local merge
+												</span>
+											{:else if row.pr.delivery_mode === 'local_branch'}
+												<span class="rounded border border-ctp-sky/50 bg-ctp-sky/15 px-1.5 py-0.2 font-mono text-ctp-sky">
+													local branch
+												</span>
+											{/if}
 											{#if row.pr.pr_number != null}
 												{#if safeExternalUrl}
 													<a
