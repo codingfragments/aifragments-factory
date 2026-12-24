@@ -44,19 +44,11 @@
 		memoryDocsRevision,
 		parsePersonaFormDraft,
 		personaToFormDraft,
+		resolveHubTab,
+		type HubTab,
 		type PersonaFormDraft
 	} from '$lib/hub';
 	import { missionStore } from '$lib/store.svelte';
-
-	type HubTab =
-		| 'projects'
-		| 'personas'
-		| 'harnesses'
-		| 'workflows'
-		| 'skills'
-		| 'memory'
-		| 'nodes'
-		| 'telemetry';
 
 	let nodeTestModalOpen = $state(false);
 	let nodeTestModalNodeId = $state<string | null>(null);
@@ -122,27 +114,17 @@
 			ngSaving = false;
 		}
 	}
-	const VALID_TABS: readonly HubTab[] = [
-		'projects',
-		'personas',
-		'harnesses',
-		'workflows',
-		'skills',
-		'memory',
-		'nodes',
-		'telemetry'
-	];
+	const activeTab = $derived<HubTab>(resolveHubTab(page.url.searchParams.get('tab')));
 
-	function initialTabFromUrl(): HubTab {
-		const raw = page.url.searchParams.get('tab');
-		if (raw === 'models') return 'harnesses';
-		if (raw && (VALID_TABS as readonly string[]).includes(raw)) {
-			return raw as HubTab;
-		}
-		return 'personas';
+	function selectHubTab(tab: HubTab) {
+		const url = new URL(page.url);
+		url.searchParams.set('tab', tab);
+		void goto(url.pathname + url.search, {
+			replaceState: true,
+			noScroll: true,
+			keepFocus: true
+		});
 	}
-
-	let activeTab = $state<HubTab>(initialTabFromUrl());
 
 	// ---- Persona CRUD state (native <dialog> + instance token) ----
 	let personaDialogEl = $state<HTMLDialogElement | null>(null);
@@ -639,7 +621,7 @@
 				type="button"
 				role="tab"
 				aria-selected={activeTab === tab.id}
-				onclick={() => (activeTab = tab.id as HubTab)}
+				onclick={() => selectHubTab(tab.id as HubTab)}
 				class="flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition cursor-pointer {activeTab === tab.id
 					? 'bg-ctp-lavender/20 text-ctp-lavender border border-ctp-lavender/50'
 					: 'text-ctp-subtext0 hover:text-ctp-text hover:bg-ctp-mantle border border-transparent'}"
@@ -727,7 +709,7 @@
 								</span>
 								<button
 									type="button"
-									onclick={() => (activeTab = 'harnesses')}
+									onclick={() => selectHubTab('harnesses')}
 									class="text-[10px] text-ctp-lavender hover:underline cursor-pointer"
 								>
 									Configure in Harnesses -&gt;

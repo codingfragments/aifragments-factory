@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { Project, Repository } from '$lib/generated';
 	import { isWorkflowExecutableHarness } from '$lib/harnesses';
+	import ProjectConfigExplorer from './ProjectConfigExplorer.svelte';
 	import {
 		applyLocalFieldEdit,
 		buildDirtyProjectPatch,
@@ -213,6 +214,7 @@
 	let deleteConfirmSlug = $state('');
 	let deletingProject = $state(false);
 	let deleteError = $state<string | null>(null);
+	let projectViewMode = $state<'settings' | 'explorer'>('settings');
 
 	// Track previous project ID so unrelated live SSE snapshot updates NEVER wipe the typed slug (P2 #7)!
 	let prevDeleteProjectId: string | null = null;
@@ -353,8 +355,37 @@
 				</div>
 			</aside>
 
-			<!-- Right: Selected Project Settings -->
+			<!-- Right: Selected Project Settings & Read-Only Config Explorer (#33) -->
 			{#if selectedProject}
+				<div class="space-y-4">
+					<div class="inline-flex rounded-lg border border-ctp-surface1 bg-ctp-mantle p-1 text-xs">
+						<button
+							type="button"
+							aria-pressed={projectViewMode === 'settings'}
+							onclick={() => (projectViewMode = 'settings')}
+							class="rounded-md px-3 py-1.5 font-medium transition cursor-pointer {projectViewMode ===
+							'settings'
+								? 'bg-ctp-lavender/20 text-ctp-lavender'
+								: 'text-ctp-subtext0 hover:text-ctp-text'}"
+						>
+							Settings &amp; Repositories
+						</button>
+						<button
+							type="button"
+							aria-pressed={projectViewMode === 'explorer'}
+							onclick={() => (projectViewMode = 'explorer')}
+							class="rounded-md px-3 py-1.5 font-medium transition cursor-pointer {projectViewMode ===
+							'explorer'
+								? 'bg-ctp-lavender/20 text-ctp-lavender'
+								: 'text-ctp-subtext0 hover:text-ctp-text'}"
+						>
+							Effective Config Explorer
+						</button>
+					</div>
+
+					{#if projectViewMode === 'explorer'}
+						<ProjectConfigExplorer projectId={selectedProject.id} />
+					{:else}
 				<section class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-4 space-y-5">
 					<form onsubmit={(ev) => void saveProjectSettings(ev)} class="space-y-4">
 						<div class="flex flex-wrap items-start justify-between gap-2 border-b border-ctp-surface0 pb-3">
@@ -593,6 +624,8 @@
 						</div>
 					</div>
 				</section>
+					{/if}
+				</div>
 			{/if}
 		</div>
 	{/if}

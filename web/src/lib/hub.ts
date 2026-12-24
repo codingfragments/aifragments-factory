@@ -16,6 +16,36 @@ import { deepClonePlain } from './harnesses';
 
 export type GovernanceTier = 'strict_pr' | 'approval_gate' | 'auto_with_awareness';
 
+export type HubTab =
+	| 'projects'
+	| 'personas'
+	| 'harnesses'
+	| 'workflows'
+	| 'skills'
+	| 'memory'
+	| 'nodes'
+	| 'telemetry';
+
+export const VALID_HUB_TABS: readonly HubTab[] = [
+	'projects',
+	'personas',
+	'harnesses',
+	'workflows',
+	'skills',
+	'memory',
+	'nodes',
+	'telemetry'
+];
+
+/** Canonical Hub `?tab=` resolver shared between `AppSidebar` and `/hub` (Track 1B P2). */
+export function resolveHubTab(raw: string | null | undefined): HubTab {
+	if (raw === 'models') return 'harnesses';
+	if (raw && (VALID_HUB_TABS as readonly string[]).includes(raw)) {
+		return raw as HubTab;
+	}
+	return 'personas';
+}
+
 /**
  * Mirrors `factory_domain::persona::BUILTIN_PERSONA_IDS`.
  * Built-in personas are required by built-in workflows and cannot be deleted.
