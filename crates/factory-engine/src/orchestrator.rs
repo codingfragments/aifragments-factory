@@ -4803,46 +4803,59 @@ impl FactoryEngine {
                 "no PR sensor plugin is configured (start factoryd with --pr-plugin)".into(),
             ));
         };
-        let (declared_transitions, run_pinned_node) = with_store(store, |s| {
-            let run = s
-                .list_runs()?
-                .into_iter()
-                .find(|r| r.id == run_id)
-                .ok_or_else(|| EngineError::NotFound {
-                    entity: "run",
-                    id: run_id.to_string(),
-                })?;
-            if &run.node_id != self.transport.node_id() {
-                return Err(EngineError::InvalidState(format!(
-                    "run `{run_id}` is pinned to node `{}` (this coordinator engine serves `{}`)",
-                    run.node_id.as_str(),
-                    self.transport.node_id().as_str()
-                )));
-            }
-            if !s.is_run_advanceable(run_id)? {
-                return Err(EngineError::InvalidState(format!(
-                    "run `{run_id}` is terminal and cannot advance"
-                )));
-            }
-            let wait = s
-                .list_external_waits(Some(run_id), true)?
-                .into_iter()
-                .find(|w| w.id == wait_id)
-                .ok_or_else(|| EngineError::NotFound {
-                    entity: "external_wait",
-                    id: wait_id.to_string(),
-                })?;
-            let att = s
-                .list_stage_attempts(Some(run_id))?
-                .into_iter()
-                .find(|a| a.id == wait.attempt_id);
-            let transitions = att.and_then(|a| {
-                let wf = parse_and_validate_workflow_v2(&run.workflow_yaml).ok()?;
-                let st = find_stage_v2(&wf, &a.stage_id, a.change_id.is_some()).ok()?;
-                Some(st.transitions.clone())
-            });
-            Ok((transitions, run.node_id))
-        })?;
+        let (declared_transitions, run_pinned_node, before_queued_ids, before_control_keys) =
+            with_store(store, |s| {
+                let run = s
+                    .list_runs()?
+                    .into_iter()
+                    .find(|r| r.id == run_id)
+                    .ok_or_else(|| EngineError::NotFound {
+                        entity: "run",
+                        id: run_id.to_string(),
+                    })?;
+                if &run.node_id != self.transport.node_id() {
+                    return Err(EngineError::InvalidState(format!(
+                        "run `{run_id}` is pinned to node `{}` (this coordinator engine serves `{}`)",
+                        run.node_id.as_str(),
+                        self.transport.node_id().as_str()
+                    )));
+                }
+                if !s.is_run_advanceable(run_id)? {
+                    return Err(EngineError::InvalidState(format!(
+                        "run `{run_id}` is terminal and cannot advance"
+                    )));
+                }
+                let wait = s
+                    .list_external_waits(Some(run_id), true)?
+                    .into_iter()
+                    .find(|w| w.id == wait_id && w.consumed_at_ms.is_none())
+                    .ok_or_else(|| EngineError::NotFound {
+                        entity: "external_wait",
+                        id: wait_id.to_string(),
+                    })?;
+                let att = s
+                    .list_stage_attempts(Some(run_id))?
+                    .into_iter()
+                    .find(|a| a.id == wait.attempt_id);
+                let transitions = att.and_then(|a| {
+                    let wf = parse_and_validate_workflow_v2(&run.workflow_yaml).ok()?;
+                    let st = find_stage_v2(&wf, &a.stage_id, a.change_id.is_some()).ok()?;
+                    Some(st.transitions.clone())
+                });
+                let before_queued: std::collections::BTreeSet<String> = s
+                    .list_queued_harness_attempts()?
+                    .into_iter()
+                    .filter(|a| a.run_id == run_id)
+                    .map(|a| a.id)
+                    .collect();
+                let before_controls: std::collections::BTreeSet<String> = s
+                    .list_task_memory_entries(run_id, None)?
+                    .into_iter()
+                    .filter(|e| e.mem_key.starts_with("control/pending_action"))
+                    .map(|e| e.mem_key)
+                    .collect();
+                Ok((transitions, run.node_id, before_queued, before_controls))
+            })?;
 
         if let Ok(mut guard) = self.wait_last_polled_ms.lock() {
             guard.insert(wait_id.to_string(), now_ms);
@@ -4863,17 +4876,37 @@ impl FactoryEngine {
             if let Ok(mut guard) = self.wait_last_polled_ms.lock() {
                 guard.remove(wait_id);
             }
-            let queued_for_run = with_store(store, |s| {
-                Ok(s.list_queued_harness_attempts()?
+            // P1 #5: Launch ONLY queued attempts & reconcile ONLY control intents newly produced
+            // by THIS wait transition (never touching unrelated sibling Changes!).
+            let (new_queued, new_control_keys) = with_store(store, |s| {
+                let nq = s
+                    .list_queued_harness_attempts()?
                     .into_iter()
-                    .filter(|a| a.run_id == run_id)
-                    .collect::<Vec<_>>())
+                    .filter(|a| a.run_id == run_id && !before_queued_ids.contains(&a.id))
+                    .collect::<Vec<_>>();
+                let nc: std::collections::BTreeSet<String> = s
+                    .list_task_memory_entries(run_id, None)?
+                    .into_iter()
+                    .filter(|e| {
+                        e.mem_key.starts_with("control/pending_action")
+                            && !before_control_keys.contains(&e.mem_key)
+                    })
+                    .map(|e| e.mem_key)
+                    .collect();
+                Ok((nq, nc))
             })?;
-            for qa in &queued_for_run {
+            for qa in &new_queued {
                 self.launch_queued_v2_attempt(store, run_id, &qa.id).await?;
             }
-            self.reconcile_pending_v2_control_actions_for_run(store, run_id, now_ms)
+            if !new_control_keys.is_empty() {
+                self.reconcile_selected_v2_control_actions_for_run(
+                    store,
+                    run_id,
+                    Some(&new_control_keys),
+                    now_ms,
+                )
                 .await?;
+            }
         }
         Ok(outcome)
     }
@@ -4983,17 +5016,18 @@ impl FactoryEngine {
                 "PR #{pr_number} externally merged head `{live_head}` does not match Factory expected head `{recorded_sha}`"
             )));
         }
-        let policy_ok = Self::check_active_merge_policy_and_checks(repo, pr_number, live).is_ok()
-            || live.approved_and_green_for_head_and_base;
+        // P0 #1 / P1 #10: Normalized `RepoApprovalPolicy` + CI checks are authoritative; never
+        // let the legacy aggregate boolean override an explicit `RequireApproved` rejection!
+        Self::check_active_merge_policy_and_checks(repo, pr_number, live)?;
         if !pr.is_final_external_merge(
             parent_pr_state,
             &repo.default_branch,
             merged_into,
             live_head,
-            policy_ok,
+            true,
         ) {
             return Err(EngineError::InvalidState(format!(
-                "PR #{pr_number} external merge failed RFC-004 §5.2 eligibility (parent={parent_pr_state:?}, restack={:?}, policy_ok={policy_ok})",
+                "PR #{pr_number} external merge failed RFC-004 §5.2 eligibility (parent={parent_pr_state:?}, restack={:?})",
                 pr.restack_state
             )));
         }
@@ -5064,12 +5098,14 @@ impl FactoryEngine {
                     pending_waits
                         .into_iter()
                         .find(|w| {
-                            attempts.iter().any(|a| {
-                                a.id == w.attempt_id
-                                    && a.stage_kind == StageKind::Wait
-                                    && a.status == StageAttemptStatus::WaitingForExternal
-                                    && a.change_id.as_deref() == Some(pr.change_id.as_str())
-                            })
+                            w.status == ExternalWaitStatus::Pending
+                                && w.consumed_at_ms.is_none()
+                                && attempts.iter().any(|a| {
+                                    a.id == w.attempt_id
+                                        && a.stage_kind == StageKind::Wait
+                                        && a.status == StageAttemptStatus::WaitingForExternal
+                                        && a.change_id.as_deref() == Some(pr.change_id.as_str())
+                                })
                         })
                         .map(|w| w.id)
                 } else {
@@ -5300,6 +5336,8 @@ impl FactoryEngine {
                             .into(),
                     ));
                 }
+                // P1 #4: Ignore historical consumed attempts (e.g. a previously recovered
+                // `NeedsIntervention` attempt retired via retry)!
                 let has_active_non_wait_attempt = attempts.iter().any(|a| {
                     a.change_id.as_deref() == Some(change.id.as_str())
                         && a.stage_kind != StageKind::Wait
@@ -5311,29 +5349,34 @@ impl FactoryEngine {
                                 | StageAttemptStatus::NeedsIntervention
                                 | StageAttemptStatus::PausedForTakeover
                         )
+                        && s.is_attempt_current_and_unconsumed(&run.id, &a.id)
+                            .unwrap_or(false)
                 });
                 if has_active_non_wait_attempt {
                     return Err(EngineError::InvalidState(
                     "Active Merge is blocked while an active stage attempt is still in flight for this Change".into(),
                 ));
                 }
+                // P0 #3: Require BOTH `ExternalWait.consumed_at_ms.is_none()` AND unconsumed wait attempt!
                 let active_wait_id = s
                 .list_external_waits(Some(&run.id), true)?
                 .into_iter()
                 .find(|w| {
-                    attempts.iter().any(|a| {
-                        a.id == w.attempt_id
-                            && a.stage_kind == StageKind::Wait
-                            && a.status == StageAttemptStatus::WaitingForExternal
-                            && a.change_id.as_deref() == Some(change.id.as_str())
-                    }) && s
-                        .is_attempt_current_and_unconsumed(&run.id, &w.attempt_id)
-                        .unwrap_or(false)
+                    w.status == ExternalWaitStatus::Pending
+                        && w.consumed_at_ms.is_none()
+                        && attempts.iter().any(|a| {
+                            a.id == w.attempt_id
+                                && a.stage_kind == StageKind::Wait
+                                && a.status == StageAttemptStatus::WaitingForExternal
+                                && a.change_id.as_deref() == Some(change.id.as_str())
+                        })
+                        && s.is_attempt_current_and_unconsumed(&run.id, &w.attempt_id)
+                            .unwrap_or(false)
                 })
                 .map(|w| w.id)
                 .ok_or_else(|| {
                     EngineError::InvalidState(format!(
-                        "change `{}` has no current pending PR review wait stage eligible for Active Merge",
+                        "change `{}` has no current unconsumed PR review wait stage eligible for Active Merge",
                         change.id
                     ))
                 })?;
@@ -5533,10 +5576,14 @@ impl FactoryEngine {
                         && (a.change_id.is_none()
                             || a.change_id.as_deref() == Some(change.id.as_str()))
                 });
-                let wait_still_pending = s
-                    .list_external_waits(Some(&run.id), true)?
-                    .iter()
-                    .any(|w| w.id == active_wait_id);
+                let wait_still_pending =
+                    s.list_external_waits(Some(&run.id), true)?.iter().any(|w| {
+                        w.id == active_wait_id
+                            && w.status == ExternalWaitStatus::Pending
+                            && w.consumed_at_ms.is_none()
+                            && s.is_attempt_current_and_unconsumed(&run.id, &w.attempt_id)
+                                .unwrap_or(false)
+                    });
                 let repo_unchanged = repo_now.as_ref().is_some_and(|r| {
                     r.default_branch == repo.default_branch
                         && r.approval_policy == repo.approval_policy
@@ -5566,7 +5613,7 @@ impl FactoryEngine {
 
             let resp = plugin
                 .merge_pr(&PrMergeRequest {
-                    repo_path,
+                    repo_path: repo_path.clone(),
                     pr_number,
                     merge_mode: effective_merge_mode,
                     expected_head_sha: expected_sha.to_string(),
@@ -5578,8 +5625,13 @@ impl FactoryEngine {
                     "remote queued/deferred merge for PR #{pr_number} instead of confirming final merge"
                 )));
             }
+            let confirmed_sha = resp
+                .merge_commit_sha
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             if !resp.merged
-                || resp.merge_commit_sha.is_none()
+                || confirmed_sha.is_none()
                 || resp.merged_into_branch.as_deref() != Some(repo.default_branch.as_str())
                 || resp.head_sha.as_deref() != Some(expected_sha)
             {
@@ -5588,24 +5640,51 @@ impl FactoryEngine {
                     repo.default_branch
                 )));
             }
-            already_merged_externally = resp.already_merged_externally;
-            merge_commit_sha = resp.merge_commit_sha.unwrap_or_default();
+            if resp.already_merged_externally {
+                let verify_live = plugin
+                    .poll_pr(&PrPollRequest {
+                        change_id: change.id.clone(),
+                        repo_id: pr.repo_id.clone(),
+                        repo_path,
+                        pr_number,
+                        cursor_json: pr.cursor_json.clone(),
+                        config: serde_json::json!({}),
+                    })
+                    .await?;
+                merge_commit_sha = Self::validate_live_external_merge_for_pr(
+                    &pr,
+                    &repo,
+                    parent_pr_state,
+                    &verify_live,
+                )?;
+                already_merged_externally = true;
+            } else {
+                already_merged_externally = false;
+                merge_commit_sha = confirmed_sha.unwrap().to_string();
+            }
         }
 
-        let eligible_direct_child_ids: std::collections::BTreeSet<String> =
-            with_store(store, |s| {
-                Ok(s.list_change_repo_prs(None)?
-                    .into_iter()
-                    .filter(|p| {
-                        p.run_id == run.id
-                            && p.plan_id == pr.plan_id
-                            && p.parent_change_id.as_deref() == Some(change.id.as_str())
-                            && p.state != ChangePrState::Merged
-                            && p.restack_state != RestackState::Conflict
-                    })
-                    .map(|p| p.id)
-                    .collect())
-            })?;
+        let before_idle_children: std::collections::BTreeMap<
+            String,
+            (RestackState, Option<String>, Option<String>),
+        > = with_store(store, |s| {
+            Ok(s.list_change_repo_prs(None)?
+                .into_iter()
+                .filter(|p| {
+                    p.run_id == run.id
+                        && p.plan_id == pr.plan_id
+                        && p.parent_change_id.as_deref() == Some(change.id.as_str())
+                        && p.state != ChangePrState::Merged
+                        && p.restack_state == RestackState::Idle
+                })
+                .map(|p| {
+                    (
+                        p.id,
+                        (p.restack_state, p.expected_head_sha, p.branch_point_sha),
+                    )
+                })
+                .collect())
+        })?;
 
         refreshed_pr.state = ChangePrState::Merged;
         refreshed_pr.merge_commit_sha = Some(merge_commit_sha);
@@ -5633,15 +5712,36 @@ impl FactoryEngine {
             let outcome = self
                 .poll_specific_external_wait_now(store, &run.id, &active_wait_id, now_ms)
                 .await?;
-            run_advanced = matches!(outcome, SensorEvaluationOutcome::TransitionTriggered { .. });
+            if !matches!(outcome, SensorEvaluationOutcome::TransitionTriggered { .. }) {
+                return Err(EngineError::InvalidState(format!(
+                    "PR #{pr_number} merged, but final wait `{active_wait_id}` did not advance cleanly ({outcome:?})"
+                )));
+            }
+            let wait_consumed = with_store(store, |s| {
+                Ok(s.list_external_waits(Some(&run.id), false)?
+                    .into_iter()
+                    .find(|w| w.id == active_wait_id)
+                    .is_some_and(|w| w.consumed_at_ms.is_some()))
+            })?;
+            if !wait_consumed {
+                return Err(EngineError::InvalidState(format!(
+                    "PR #{pr_number} merged, but wait `{active_wait_id}` was not durably consumed"
+                )));
+            }
+            run_advanced = true;
 
             restacks_triggered = with_store(store, |s| {
                 let count = s
                     .list_change_repo_prs(None)?
                     .into_iter()
                     .filter(|p| {
-                        eligible_direct_child_ids.contains(&p.id)
-                            && (p.updated_at_ms >= now_ms || p.restack_state != RestackState::Idle)
+                        before_idle_children.get(&p.id).is_some_and(|before| {
+                            (
+                                p.restack_state,
+                                p.expected_head_sha.as_ref(),
+                                p.branch_point_sha.as_ref(),
+                            ) != (before.0, before.1.as_ref(), before.2.as_ref())
+                        })
                     })
                     .count() as u32;
                 Ok(count)
@@ -5662,6 +5762,12 @@ impl FactoryEngine {
                 .is_some_and(|c| c.status == ChangeStatus::Merged);
             Ok((fp, cm))
         })?;
+        if all_change_repos_merged && !change_merged {
+            return Err(EngineError::InvalidState(format!(
+                "PR #{pr_number} merged, but change `{}` did not durably reach Merged status",
+                change.id
+            )));
+        }
 
         Ok(MergePrResponse {
             ok: true,
@@ -5682,6 +5788,17 @@ impl FactoryEngine {
         run_id: &str,
         now_ms: i64,
     ) -> EngineResult<usize> {
+        self.reconcile_selected_v2_control_actions_for_run(store, run_id, None, now_ms)
+            .await
+    }
+
+    async fn reconcile_selected_v2_control_actions_for_run(
+        &self,
+        store: &Mutex<FactoryStore>,
+        run_id: &str,
+        only_keys: Option<&std::collections::BTreeSet<String>>,
+        now_ms: i64,
+    ) -> EngineResult<usize> {
         let (workflow_opt, actions) = with_store(store, |s| {
             let run = s.list_runs()?.into_iter().find(|r| r.id == run_id);
             if run
@@ -5694,7 +5811,10 @@ impl FactoryEngine {
             let entries: Vec<TaskMemoryEntry> = s
                 .list_task_memory_entries(run_id, None)?
                 .into_iter()
-                .filter(|e| e.mem_key.starts_with("control/pending_action"))
+                .filter(|e| {
+                    e.mem_key.starts_with("control/pending_action")
+                        && only_keys.is_none_or(|allowed| allowed.contains(&e.mem_key))
+                })
                 .collect();
             Ok((wf, entries))
         })?;

@@ -123,17 +123,40 @@ export function buildPrRegistryRows(snapshot: FactorySnapshot): PrRegistryRow[] 
 		if (!att || !att.change_id) pendingGateRunIds.add(g.run_id);
 		else pendingGateChangeIds.add(att.change_id);
 	}
+
+	// P1 #6: Require a live pending, unconsumed `ExternalWait` owned by a `WaitingForExternal` wait attempt!
+	const latestWaitStartByChange = new Map<string, number>();
+	const changesWithPendingWait = new Set<string>();
+	for (const w of snapshot.external_waits ?? []) {
+		if (w.status !== 'pending' || w.consumed_at_ms != null) continue;
+		const att = attemptsById.get(w.attempt_id);
+		if (
+			att &&
+			att.change_id &&
+			att.stage_kind === 'wait' &&
+			att.status === 'waiting_for_external'
+		) {
+			changesWithPendingWait.add(att.change_id);
+			const prev = latestWaitStartByChange.get(att.change_id) ?? 0;
+			if (att.started_at_ms > prev) latestWaitStartByChange.set(att.change_id, att.started_at_ms);
+		}
+	}
+
+	// P1 #4: Ignore historical recovered/consumed `needs_intervention` attempts that ended before
+	// (or started earlier than) the current active wait attempt!
 	const activeNonWaitChangeIds = new Set<string>();
 	for (const att of snapshot.stage_attempts) {
-		if (
-			att.change_id &&
-			att.stage_kind !== 'wait' &&
-			(att.status === 'queued' ||
-				att.status === 'running' ||
-				att.status === 'waiting_for_human' ||
-				att.status === 'needs_intervention' ||
-				att.status === 'paused_for_takeover')
-		) {
+		if (!att.change_id || att.stage_kind === 'wait') continue;
+		const isLiveNonWait =
+			att.status === 'queued' ||
+			att.status === 'running' ||
+			att.status === 'waiting_for_human' ||
+			att.status === 'paused_for_takeover';
+		const waitStart = latestWaitStartByChange.get(att.change_id);
+		const isUnrecoveredIntervention =
+			att.status === 'needs_intervention' &&
+			(waitStart === undefined || att.started_at_ms > waitStart);
+		if (isLiveNonWait || isUnrecoveredIntervention) {
 			activeNonWaitChangeIds.add(att.change_id);
 		}
 	}
@@ -203,6 +226,8 @@ export function buildPrRegistryRows(snapshot: FactorySnapshot): PrRegistryRow[] 
 			blockedReason = 'Blocked by active Human Takeover (hand back first)';
 		} else if (changeStatus !== 'waiting_for_external') {
 			blockedReason = `Change is currently ${changeStatus} (must be in PR review wait)`;
+		} else if (!changesWithPendingWait.has(pr.change_id)) {
+			blockedReason = 'No pending unconsumed PR review wait is active for this Change';
 		} else if (pendingGateRunIds.has(pr.run_id) || pendingGateChangeIds.has(pr.change_id)) {
 			blockedReason = 'Blocked by a pending human gate';
 		} else if (activeNonWaitChangeIds.has(pr.change_id)) {

@@ -60,6 +60,28 @@ describe('PR Registry helpers (#32 / Track 2A)', () => {
 			)
 		).toBe(false);
 
+		// P1 #6: Consuming or removing the matching `external_wait` immediately invalidates `canActiveMerge` & confirmation!
+		const snapConsumedWait = structuredClone(snap);
+		snapConsumedWait.external_waits[0].consumed_at_ms = Date.now();
+		const sdkConsumedRow = buildPrRegistryRows(snapConsumedWait).find((r) => r.pr.id === 'pr-gw-sdk')!;
+		expect(sdkConsumedRow.canActiveMerge).toBe(false);
+		expect(isConfirmingMergeStillValid(pinned, sdkConsumedRow, true)).toBe(false);
+
+		// P1 #4: A historical recovered `needs_intervention` attempt older than the current wait MUST NOT block Active Merge!
+		const snapRecovered = structuredClone(snap);
+		const waitAtt = snapRecovered.stage_attempts.find((a) => a.id === 'att-gw-sdk-wait-1')!;
+		snapRecovered.stage_attempts.push({
+			...waitAtt,
+			id: 'att-historical-intervention',
+			stage_id: 'implement',
+			stage_kind: 'harness',
+			status: 'needs_intervention',
+			started_at_ms: waitAtt.started_at_ms - 5_000,
+			ended_at_ms: waitAtt.started_at_ms - 3_000
+		});
+		const sdkRecoveredRow = buildPrRegistryRows(snapRecovered).find((r) => r.pr.id === 'pr-gw-sdk')!;
+		expect(sdkRecoveredRow.canActiveMerge).toBe(true);
+
 		const childPr = rows.find((r) => r.pr.id === 'pr-gw-web-sdk')!;
 		expect(childPr.parentPrId).toBe('pr-gw-sdk');
 		expect(childPr.parentPrNumber).toBe(102);
@@ -102,6 +124,42 @@ describe('PR Registry helpers (#32 / Track 2A)', () => {
 		snap.stage_attempts = snap.stage_attempts.filter(
 			(a) => !(a.change_id === 'ch-gw-v2-web' && a.stage_kind !== 'wait')
 		);
+
+		// Seed a pending wait for `ch-gw-v2-web` too so gate & parent-order checks are exercised cleanly
+		snap.stage_attempts.push({
+			id: 'att-gw-web-wait-1',
+			run_id: 'run-atlas-stacked-v2',
+			change_id: 'ch-gw-v2-web',
+			stage_id: 'pr_review_wait',
+			stage_kind: 'wait',
+			board_column: 'pr_and_merge',
+			stage_label: 'Waiting on PR #103',
+			attempt_no: 1,
+			persona_id: null,
+			harness_id: null,
+			node_id: 'local',
+			status: 'waiting_for_external',
+			mux_handle: null,
+			last_event_offset: 0,
+			verdict: null,
+			outcome_transition: null,
+			transition_reason: null,
+			intervention_reason: undefined,
+			parent_attempt_id: null,
+			started_at_ms: 999_999,
+			ended_at_ms: null
+		});
+		snap.external_waits.push({
+			id: 'wait-gw-web-103',
+			run_id: 'run-atlas-stacked-v2',
+			attempt_id: 'att-gw-web-wait-1',
+			plugin_id: 'github',
+			status: 'pending',
+			sensor_config_json: '{}',
+			created_at_ms: 999_999,
+			resolved_at_ms: null,
+			consumed_at_ms: null
+		});
 
 		// Give stacked child PR a real pr_number & head SHA so parent-order blocker triggers cleanly
 		const child = snap.change_repo_prs.find((p) => p.id === 'pr-gw-web-sdk')!;

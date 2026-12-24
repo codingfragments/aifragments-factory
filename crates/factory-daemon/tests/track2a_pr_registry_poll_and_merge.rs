@@ -118,6 +118,12 @@ impl PrSensorPlugin for ProgrammablePrPlugin {
         }
         let approved_and_green =
             st.checks_green && matches!(st.review_status, PrReviewStatus::Approved);
+        // Simulate GitHub plugin behavior for already-merged solo PRs (legacy aggregate `true`
+        // even when `review_status == None`), proving `RequireApproved` rejects it authoritatively!
+        let legacy_agg = approved_and_green
+            || (st.state == ChangePrState::Merged
+                && st.checks_green
+                && st.review_status == PrReviewStatus::None);
         let events = if st.state == ChangePrState::Merged {
             vec![ExternalEvent::PrMerged {
                 change_id: req.change_id.clone(),
@@ -138,7 +144,7 @@ impl PrSensorPlugin for ProgrammablePrPlugin {
             live_head_sha: Some(st.head_sha.clone()),
             live_base_branch: Some(st.base_branch.clone()),
             live_state: Some(st.state),
-            approved_and_green_for_head_and_base: approved_and_green,
+            approved_and_green_for_head_and_base: legacy_agg,
             pr_title: Some(st.title.clone()),
             checks_summary: Some(st.checks_summary.clone()),
             checks_green: Some(st.checks_green),
@@ -824,7 +830,8 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
     assert_eq!(st, StatusCode::CONFLICT);
     mock_state.lock().unwrap().checks_green = true;
 
-    // 6. Guardrail: Strict `require_approved` policy rejects `review_status == None` (409)!
+    // 6. Guardrail: Strict `require_approved` policy rejects `review_status == None` on BOTH
+    //    Active Merge AND external-merge detection even when legacy `approved_and_green == true` (P0 #1)!
     let (st, _) = send_json(
         &app,
         "PUT",
@@ -841,6 +848,16 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
+    mock_state.lock().unwrap().state = ChangePrState::Merged;
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/prs/pr-101/merge",
+        Some(serde_json::json!({ "expected_head_sha": "sha-head-101" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    mock_state.lock().unwrap().state = ChangePrState::Open;
 
     // Switch back to default `allow_green_without_review_rule` (solo-repo policy)!
     let (st, _) = send_json(
@@ -851,6 +868,97 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+
+    // 6b. Guardrail: Inconsistent pending wait with `consumed_at_ms = Some(...)` blocks Active Merge
+    //     BEFORE invoking remote `merge_pr` (zero merge calls — P0 #3)!
+    {
+        let s = app_state.store.lock().unwrap();
+        s.upsert_external_wait(&ExternalWait {
+            id: "wait-1".into(),
+            run_id: run.id.clone(),
+            attempt_id: att1.id.clone(),
+            plugin_id: "github-pr-test".into(),
+            sensor_config_json: "{}".into(),
+            status: ExternalWaitStatus::Pending,
+            created_at_ms: now_ms,
+            resolved_at_ms: None,
+            consumed_at_ms: Some(now_ms + 1),
+        })
+        .unwrap();
+    }
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/prs/pr-101/merge",
+        Some(serde_json::json!({ "expected_head_sha": "sha-head-101" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert!(mock_state.lock().unwrap().recorded_merge_modes.is_empty());
+    {
+        // Insert a fresh unconsumed wait for `att1` so subsequent steps have a valid live wait
+        // (`upsert_external_wait` intentionally preserves non-null `consumed_at_ms` via COALESCE!)
+        let s = app_state.store.lock().unwrap();
+        s.upsert_external_wait(&ExternalWait {
+            id: "wait-1-live".into(),
+            run_id: run.id.clone(),
+            attempt_id: att1.id.clone(),
+            plugin_id: "github-pr-test".into(),
+            sensor_config_json: "{}".into(),
+            status: ExternalWaitStatus::Pending,
+            created_at_ms: now_ms + 2,
+            resolved_at_ms: None,
+            consumed_at_ms: None,
+        })
+        .unwrap();
+    }
+
+    // 6c. Historical consumed `NeedsIntervention` attempt on `ch-1` MUST NOT block Active Merge (P1 #4),
+    //     and an unrelated pre-existing sibling control intent MUST remain untouched by targeted wait eval (P1 #5)!
+    {
+        let s = app_state.store.lock().unwrap();
+        let old_int = StageAttempt {
+            id: "att-old-intervention".into(),
+            run_id: run.id.clone(),
+            change_id: Some(ch1.id.clone()),
+            stage_id: "implement".into(),
+            stage_kind: StageKind::Harness,
+            board_column: SemanticBoardColumn::Implement,
+            stage_label: Some("Implement".into()),
+            attempt_no: 1,
+            persona_id: Some("careful-implementer".into()),
+            harness_id: Some("pi-plain".into()),
+            node_id: Some(NodeId::local()),
+            status: StageAttemptStatus::NeedsIntervention,
+            mux_handle: None,
+            last_event_offset: 0,
+            verdict: None,
+            outcome_transition: None,
+            transition_reason: None,
+            intervention_reason: Some("old recovered issue".into()),
+            parent_attempt_id: None,
+            started_at_ms: now_ms - 5_000,
+            ended_at_ms: Some(now_ms - 4_000),
+        };
+        s.upsert_stage_attempt(&old_int).unwrap();
+        // Seed an unrelated pre-existing sibling control intent to verify P1 #5 isolation!
+        s.upsert_task_memory_entry(&TaskMemoryEntry {
+            id: "tm-sibling-intent".into(),
+            run_id: run.id.clone(),
+            change_id: None,
+            scope_kind: TaskMemoryScopeKind::Initiative,
+            mem_key: "control/pending_action/sibling_unrelated".into(),
+            content: r#"{"kind":"cancel_run"}"#.into(),
+            content_sha256: "deadbeef".into(),
+            revision: 1,
+            updated_at_ms: now_ms - 1_000,
+        })
+        .unwrap();
+        assert!(
+            !s.is_attempt_current_and_unconsumed(&run.id, &old_int.id)
+                .unwrap()
+        );
+    }
 
     // 7. Guardrail: PausedForTakeover blocks Active Merge (409)!
     {
@@ -900,7 +1008,7 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
             .list_external_waits(Some(&run.id), false)
             .unwrap()
             .into_iter()
-            .find(|w| w.id == "wait-1")
+            .find(|w| w.id == "wait-1-live")
             .unwrap();
         assert_eq!(wait_after.status, ExternalWaitStatus::Resolved);
         assert!(wait_after.consumed_at_ms.is_some());
@@ -911,6 +1019,20 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
             .find(|c| c.id == "ch-1")
             .unwrap();
         assert_eq!(ch1_after.status, ChangeStatus::Merged);
+        // P1 #5: Pre-existing unrelated sibling `cancel_run` control intent was NOT executed!
+        let run_after = s
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == run.id)
+            .unwrap();
+        assert_ne!(run_after.status, RunStatus::Cancelled);
+        assert!(
+            s.list_task_memory_entries(&run.id, None)
+                .unwrap()
+                .iter()
+                .any(|e| e.mem_key == "control/pending_action/sibling_unrelated")
+        );
     }
 
     // 9. Demo-mode isolation: daemon in demo_mode rejects live PR poll & merge with 409 (P2 #3)!

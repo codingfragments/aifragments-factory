@@ -7626,12 +7626,14 @@ async fn post_poll_prs(
                     continue;
                 };
                 let matched_wait = pending_waits.iter().find(|w| {
-                    attempts.iter().any(|a| {
-                        a.id == w.attempt_id
-                            && a.stage_kind == StageKind::Wait
-                            && a.status == StageAttemptStatus::WaitingForExternal
-                            && a.change_id.as_deref() == Some(pr.change_id.as_str())
-                    })
+                    w.status == ExternalWaitStatus::Pending
+                        && w.consumed_at_ms.is_none()
+                        && attempts.iter().any(|a| {
+                            a.id == w.attempt_id
+                                && a.stage_kind == StageKind::Wait
+                                && a.status == StageAttemptStatus::WaitingForExternal
+                                && a.change_id.as_deref() == Some(pr.change_id.as_str())
+                        })
                 });
                 if let Some(w) = matched_wait {
                     wait_to_prs.entry(w.id.clone()).or_default().push(pr_id);

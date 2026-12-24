@@ -432,8 +432,39 @@ pub fn evaluate_poll_batch_in_store_on_node(
         if resp.live_state == Some(ChangePrState::ClosedWithoutMerge) {
             live_closed_pr_ids.insert(pr_row.id.clone());
         }
-        approved_verified_by_pr_id
-            .insert(pr_row.id.clone(), resp.approved_and_green_for_head_and_base);
+        // P0 #1 / P1 #10: Honor per-repo `approval_policy` whenever the plugin provides normalized
+        // `checks_green` / `review_status` evidence (falling back to the legacy aggregate boolean
+        // ONLY when both normalized fields are absent, never letting it override `RequireApproved`!).
+        let policy_verified = {
+            let repo_policy = repos_by_id
+                .get(&pr_row.repo_id)
+                .map(|r| r.approval_policy)
+                .unwrap_or_default();
+            if resp.review_status.is_some() || resp.checks_green.is_some() {
+                let checks_ok = resp
+                    .checks_green
+                    .unwrap_or(resp.approved_and_green_for_head_and_base);
+                let review_st = match resp.review_status {
+                    Some(st) => st,
+                    None if resp.approved_and_green_for_head_and_base => PrReviewStatus::Approved,
+                    None => PrReviewStatus::Unknown,
+                };
+                let review_ok = matches!(
+                    (repo_policy, review_st),
+                    (
+                        RepoApprovalPolicy::AllowGreenWithoutReviewRule,
+                        PrReviewStatus::Approved | PrReviewStatus::None,
+                    ) | (
+                        RepoApprovalPolicy::RequireApproved,
+                        PrReviewStatus::Approved
+                    )
+                );
+                checks_ok && review_ok
+            } else {
+                resp.approved_and_green_for_head_and_base
+            }
+        };
+        approved_verified_by_pr_id.insert(pr_row.id.clone(), policy_verified);
         pr_row.updated_at_ms = now_ms;
         updated_pr_ids.insert(pr_row.id.clone());
 
