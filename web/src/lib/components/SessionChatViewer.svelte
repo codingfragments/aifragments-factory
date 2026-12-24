@@ -43,6 +43,11 @@
 	let errorMsg = $state<string | null>(null);
 	let reqSeq = 0;
 
+	let activeInFlight: { id: string; promise: Promise<void> } | null = null;
+	// Non-reactive loaded attempt tracker so `loadTranscript()` NEVER creates an accidental reactive
+	// dependency on `transcript` inside the polling `$effect` (prevents tight re-fetch loops — Track 1A P1 #1)!
+	let loadedTranscriptAttemptId: string | null = null;
+
 	async function loadTranscript(targetId: string, silent = false) {
 		if (missionStore.staticMode) {
 			transcript = {
@@ -61,6 +66,7 @@
 				],
 				truncated: false
 			};
+			loadedTranscriptAttemptId = targetId;
 			errorMsg = null;
 			return;
 		}
@@ -69,14 +75,15 @@
 		}
 		const mySeq = ++reqSeq;
 		// Anti-flicker (`fb-80ecbfd3`): only show loading skeleton when switching to a brand-new attempt
-		// with no loaded transcript yet — background refreshes update entries smoothly in place!
-		if (!silent && transcript?.attempt_id !== targetId) loading = true;
+		// with no loaded transcript yet — read non-reactive tracker so `$effect` never re-triggers!
+		if (!silent && loadedTranscriptAttemptId !== targetId) loading = true;
 		errorMsg = null;
 		const promise = (async () => {
 			try {
 				const res = await factoryApi.getStageSessionTranscript(targetId);
 				if (mySeq !== reqSeq || attemptId !== targetId) return;
 				transcript = res;
+				loadedTranscriptAttemptId = targetId;
 			} catch (err) {
 				if (mySeq !== reqSeq || attemptId !== targetId) return;
 				errorMsg = err instanceof Error ? err.message : String(err);
@@ -91,14 +98,13 @@
 		return promise;
 	}
 
-	let activeInFlight: { id: string; promise: Promise<void> } | null = null;
-
 	// Track last loaded attemptId so same-ID SSE updates NEVER flash or wipe the transcript (`fb-80ecbfd3`)!
 	let prevAttemptId: string | null = null;
 	$effect(() => {
 		const id = attemptId;
 		if (id !== prevAttemptId) {
 			prevAttemptId = id;
+			loadedTranscriptAttemptId = null;
 			transcript = null;
 			errorMsg = null;
 			activeInFlight = null;

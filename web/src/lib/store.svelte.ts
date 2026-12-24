@@ -421,30 +421,29 @@ export class FactoryMissionStore {
 		if (changed) {
 			this.lastLiveSnapshotJson = serialized;
 			this.snapshot = snap;
+			const validIds = new Set((snap.harness_profiles ?? []).map((h) => h.id));
+			const pruned: Record<string, HarnessCatalogSnapshot> = {};
+			for (const [k, v] of Object.entries(this.harnessCatalogs)) {
+				if (validIds.has(k)) {
+					pruned[k] = v;
+				}
+			}
+			// Invalidate any in-flight catalog GET/refresh/copy for profiles that disappeared!
+			for (const [k, seq] of this.harnessCatalogReadSeq.entries()) {
+				if (!validIds.has(k)) {
+					this.harnessCatalogReadSeq.set(k, seq + 1);
+				}
+			}
+			for (const [k, seq] of this.harnessCatalogMutationSeq.entries()) {
+				if (!validIds.has(k)) {
+					this.harnessCatalogMutationSeq.set(k, seq + 1);
+				}
+			}
+			this.harnessCatalogs = pruned;
 		}
 		this.hasLiveSnapshot = true;
-		if (!changed) {
-			return;
-		}
-		const validIds = new Set((snap.harness_profiles ?? []).map((h) => h.id));
-		const pruned: Record<string, HarnessCatalogSnapshot> = {};
-		for (const [k, v] of Object.entries(this.harnessCatalogs)) {
-			if (validIds.has(k)) {
-				pruned[k] = v;
-			}
-		}
-		// Invalidate any in-flight catalog GET/refresh/copy for profiles that disappeared!
-		for (const [k, seq] of this.harnessCatalogReadSeq.entries()) {
-			if (!validIds.has(k)) {
-				this.harnessCatalogReadSeq.set(k, seq + 1);
-			}
-		}
-		for (const [k, seq] of this.harnessCatalogMutationSeq.entries()) {
-			if (!validIds.has(k)) {
-				this.harnessCatalogMutationSeq.set(k, seq + 1);
-			}
-		}
-		this.harnessCatalogs = pruned;
+		// P1 #5: ALWAYS publish authoritative leader broadcasts independently from local DOM
+		// deduplication so stale newly-joined followers requesting catch-up ALWAYS receive the snapshot!
 		if (broadcastIfLeader && this.liveTransport?.isLeader) {
 			this.liveTransport.broadcastSnapshot(snap);
 		}
@@ -1788,6 +1787,7 @@ export class FactoryMissionStore {
 		try {
 			const res = await factoryApi.setDefaultHarness(harnessId, DEFAULT_API_BASE, signal);
 			if (gen !== this.modeGeneration) return { ok: false };
+			this.lastLiveSnapshotJson = null;
 			this.snapshot.default_harness_id = res.default_harness_id;
 			await this.refreshState();
 			if (gen !== this.modeGeneration) return { ok: false };
@@ -2003,6 +2003,7 @@ export class FactoryMissionStore {
 			const idx = list.findIndex((p) => p.id === res.project.id);
 			if (idx !== -1) {
 				list[idx] = res.project;
+				this.lastLiveSnapshotJson = null;
 				this.snapshot.projects = list;
 			}
 			await this.refreshState();
@@ -2042,10 +2043,24 @@ export class FactoryMissionStore {
 			const deletedRunIds = new Set(
 				this.snapshot.runs.filter((r) => projReqIds.has(r.requirement_id)).map((r) => r.id)
 			);
-			this.snapshot.projects = this.snapshot.projects.filter((p) => p.id !== projectId);
-			this.snapshot.repositories = this.snapshot.repositories.filter(
-				(r) => r.project_id !== projectId
+			const deletedAttemptIds = new Set(
+				this.snapshot.stage_attempts
+					.filter((a) => deletedRunIds.has(a.run_id))
+					.map((a) => a.id)
 			);
+			const deletedRepos = this.snapshot.repositories.filter((r) => r.project_id === projectId);
+			const deletedRepoIds = new Set(deletedRepos.map((r) => r.id));
+			const survivingProjects = this.snapshot.projects.filter((p) => p.id !== projectId);
+			const survivingRepos = this.snapshot.repositories.filter((r) => r.project_id !== projectId);
+			const survivingProjectKeys = new Set(
+				survivingProjects.flatMap((p) => [p.id, p.slug])
+			);
+			const survivingRepoKeys = new Set(
+				survivingRepos.flatMap((r) => [r.id, r.slug])
+			);
+
+			this.snapshot.projects = survivingProjects;
+			this.snapshot.repositories = survivingRepos;
 			this.snapshot.requirements = this.snapshot.requirements.filter(
 				(r) => r.project_id !== projectId
 			);
@@ -2053,15 +2068,49 @@ export class FactoryMissionStore {
 			this.snapshot.plans = this.snapshot.plans.filter((p) => !deletedRunIds.has(p.run_id));
 			this.snapshot.changes = this.snapshot.changes.filter((c) => !deletedRunIds.has(c.run_id));
 			this.snapshot.change_repo_prs = this.snapshot.change_repo_prs.filter(
-				(p) => !deletedRunIds.has(p.run_id)
+				(p) => !deletedRunIds.has(p.run_id) && !deletedRepoIds.has(p.repo_id)
 			);
 			this.snapshot.stage_attempts = this.snapshot.stage_attempts.filter(
 				(a) => !deletedRunIds.has(a.run_id)
+			);
+			this.snapshot.artifacts = this.snapshot.artifacts.filter(
+				(a) => !deletedAttemptIds.has(a.attempt_id)
 			);
 			this.snapshot.gates = this.snapshot.gates.filter((g) => !deletedRunIds.has(g.run_id));
 			this.snapshot.external_waits = this.snapshot.external_waits.filter(
 				(w) => !deletedRunIds.has(w.run_id)
 			);
+			this.snapshot.telemetry_summaries = this.snapshot.telemetry_summaries.filter(
+				(t) => !deletedRunIds.has(t.run_id)
+			);
+			this.snapshot.memory_proposals = this.snapshot.memory_proposals.filter(
+				(m) => !deletedRunIds.has(m.run_id)
+			);
+			this.snapshot.memory_awareness_events = this.snapshot.memory_awareness_events.filter(
+				(e) => !deletedRunIds.has(e.run_id)
+			);
+			this.snapshot.run_comments = this.snapshot.run_comments.filter(
+				(c) => !deletedRunIds.has(c.run_id) && !projReqIds.has(c.requirement_id)
+			);
+			this.snapshot.memory_docs = this.snapshot.memory_docs.filter((doc) => {
+				if (doc.layer === 'project') {
+					if (doc.scope_id === projectId) return false;
+					if (doc.scope_id === proj.slug && !survivingProjectKeys.has(proj.slug)) return false;
+				}
+				if (doc.layer === 'repository') {
+					if (deletedRepoIds.has(doc.scope_id)) return false;
+					for (const r of deletedRepos) {
+						if (doc.scope_id === `${proj.slug}/${r.slug}`) return false;
+						if (doc.scope_id === r.slug && !survivingRepoKeys.has(r.slug)) return false;
+					}
+				}
+				return true;
+			});
+			this.snapshot.feedback_items = this.snapshot.feedback_items.map((f) => ({
+				...f,
+				project_id: f.project_id === projectId ? null : f.project_id,
+				run_id: f.run_id && deletedRunIds.has(f.run_id) ? null : f.run_id
+			}));
 			this.showNotice('success', `Deleted project ${proj.name} (Demo)`);
 			return { ok: true };
 		}
@@ -2126,6 +2175,7 @@ export class FactoryMissionStore {
 			);
 			if (idx !== -1) {
 				list[idx] = res.repository;
+				this.lastLiveSnapshotJson = null;
 				this.snapshot.repositories = list;
 			}
 			await this.refreshState();

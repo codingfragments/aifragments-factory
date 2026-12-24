@@ -303,6 +303,89 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
                 created_at_ms: now_ms,
             })
             .unwrap();
+        // P1 #2: Seed an operator RunComment (no SQLite FK) to verify explicit cleanup!
+        store
+            .insert_run_comment(&RunComment {
+                id: "rc-delproj-1".into(),
+                run_id: started.run_id.clone(),
+                requirement_id: started.requirement_id.clone(),
+                stage_id: Some("discover".into()),
+                attempt_id: Some(started.attempt_id.clone()),
+                body: "Sensitive project comment that must not leak after delete".into(),
+                created_at_ms: now_ms,
+            })
+            .unwrap();
+    }
+
+    // P1 #3: Write real promoted Markdown files under the shared Factory `memory_root` for `delproj`!
+    let mem_root = std::path::PathBuf::from(&proj.project.memory_root);
+    let proj_mem_dir = mem_root.join("projects").join("delproj");
+    std::fs::create_dir_all(&proj_mem_dir).unwrap();
+    std::fs::write(proj_mem_dir.join("arch.md"), "# Delproj Arch\n").unwrap();
+
+    // P1 #4: Seed a surviving second project + canonical ID-scoped memory_doc & shared-slug doc
+    // that MUST survive deleting `delproj`!
+    let repo_dir_2 = tmp.join("source-repo-2");
+    init_git_repo(&repo_dir_2);
+    let surviving: CreateProjectResponse = json_body(
+        app.clone()
+            .oneshot(
+                Request::post("/api/projects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&CreateProjectRequest {
+                            slug: "surviving".into(),
+                            name: "Surviving".into(),
+                            memory_root: None,
+                            trust_project_pi: false,
+                            strict_arch_blocking: false,
+                            default_harness_id: None,
+                            repositories: vec![CreateRepositoryInput {
+                                slug: "app".into(),
+                                local_path: repo_dir_2.to_string_lossy().into_owned(),
+                                git_url: None,
+                                rel_path: None,
+                                default_branch: "main".into(),
+                                arch_role: "web".into(),
+                                in_repo_memory_paths: vec![],
+                            }],
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    {
+        let store = state.store.lock().unwrap();
+        store
+            .upsert_memory_doc(&MemoryDoc {
+                id: "mdoc-surviving-repo".into(),
+                layer: MemoryLayer::Repository,
+                scope_id: surviving.repositories[0].id.clone(),
+                source_kind: MemorySourceKind::FactoryRepo,
+                rel_path: "repos/surviving/app/conventions.md".into(),
+                title: "Surviving Repo Doc".into(),
+                body: "surviving_repo_body".into(),
+                content_sha256: "b".repeat(64),
+                updated_at_ms: now_ms,
+            })
+            .unwrap();
+        store
+            .upsert_memory_doc(&MemoryDoc {
+                id: "mdoc-shared-slug".into(),
+                layer: MemoryLayer::Repository,
+                scope_id: "app".into(),
+                source_kind: MemorySourceKind::FactoryRepo,
+                rel_path: "repos/app/legacy.md".into(),
+                title: "Shared Slug Doc".into(),
+                body: "shared_slug_survives".into(),
+                content_sha256: "c".repeat(64),
+                updated_at_ms: now_ms,
+            })
+            .unwrap();
     }
 
     let r_abort = app
@@ -334,7 +417,9 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
     assert_eq!(del_resp.deleted_requirements, 1);
     assert_eq!(del_resp.deleted_runs, 1);
 
-    // 4. Verify DB cleaned, FTS5 cleaned, feedback preserved with detached refs, and disk repo untouched!
+    // 4. Verify DB cleaned, `run_comments` cleaned, FTS5 cleaned, surviving project & shared-slug
+    //    docs preserved, feedback preserved with detached refs, retired tombstone written, and
+    //    creating a NEW project on the SAME shared memory_root succeeds!
     {
         let store = state.store.lock().unwrap();
         assert!(
@@ -344,13 +429,40 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
                 .iter()
                 .any(|p| p.id == project_id)
         );
-        assert!(store.list_repositories().unwrap().is_empty());
+        assert!(
+            store
+                .list_repositories()
+                .unwrap()
+                .iter()
+                .all(|r| r.project_id != project_id)
+        );
         assert!(store.list_runs().unwrap().is_empty());
+        assert!(
+            store
+                .list_run_comments(Some(&started.run_id))
+                .unwrap()
+                .is_empty(),
+            "deleted project's run_comments MUST be removed"
+        );
         assert!(
             store
                 .search_memory("delproj_unique_fts_keyword", 10)
                 .unwrap()
                 .is_empty()
+        );
+        assert!(
+            !store
+                .search_memory("surviving_repo_body", 10)
+                .unwrap()
+                .is_empty(),
+            "surviving project's canonical ID-scoped memory_doc MUST remain intact"
+        );
+        assert!(
+            !store
+                .search_memory("shared_slug_survives", 10)
+                .unwrap()
+                .is_empty(),
+            "surviving project's shared-slug repository memory_doc MUST remain intact"
         );
         let fb = store
             .list_feedback()
@@ -361,6 +473,65 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
         assert!(fb.project_id.is_none());
         assert!(fb.run_id.is_none());
     }
+    // Verify `/api/state` snapshot contains ZERO orphaned `run_comments`!
+    let snap: FactorySnapshot = json_body(
+        app.clone()
+            .oneshot(Request::get("/api/state").body(Body::empty()).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        snap.run_comments.is_empty(),
+        "GET /api/state MUST not publish orphaned run_comments from deleted project"
+    );
+    assert!(
+        proj_mem_dir
+            .join(factory_memory::RETIRED_MEMORY_SCOPE_MARKER)
+            .is_file(),
+        "retired project memory scope directory must receive .factory-retired tombstone"
+    );
+    assert!(
+        proj_mem_dir.join("arch.md").exists(),
+        "historical markdown file stays preserved on disk"
+    );
+    // Creating a third project on the SAME shared memory_root succeeds even with `projects/delproj/` on disk!
+    let repo_dir_3 = tmp.join("source-repo-3");
+    init_git_repo(&repo_dir_3);
+    let r_third = app
+        .clone()
+        .oneshot(
+            Request::post("/api/projects")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&CreateProjectRequest {
+                        slug: "third".into(),
+                        name: "Third".into(),
+                        memory_root: None,
+                        trust_project_pi: false,
+                        strict_arch_blocking: false,
+                        default_harness_id: None,
+                        repositories: vec![CreateRepositoryInput {
+                            slug: "svc".into(),
+                            local_path: repo_dir_3.to_string_lossy().into_owned(),
+                            git_url: None,
+                            rel_path: None,
+                            default_branch: "main".into(),
+                            arch_role: "api".into(),
+                            in_repo_memory_paths: vec![],
+                        }],
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r_third.status(),
+        StatusCode::OK,
+        "creating a new project on the shared memory_root after project deletion MUST succeed"
+    );
     assert!(
         repo_dir.join("README.md").exists(),
         "deleting a Project MUST NEVER touch the user's source git repository on disk"

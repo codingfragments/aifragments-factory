@@ -22,14 +22,10 @@
 
 	const swimlanes = $derived(buildProjectSwimlanes(boardSnapshot()));
 
-	// PR 1 (#29 / fb-2b6ad630): Derive active drawer Run strictly from current `?run=` URL param
-	// and live snapshot so navigating to an unknown `?run=` clears stale selection cleanly!
+	// PR 1 + Track 1A P1 #6: Pass the URL-requested `?run=` directly to TaskSideDrawer so transient
+	// snapshot frames where a run is briefly absent NEVER close the dialog or wipe user drafts!
 	const requestedDrawerRunId = $derived(page.url.searchParams.get('run')?.trim() || null);
-	const activeDrawerRunId = $derived(
-		requestedDrawerRunId && missionStore.snapshot.runs.some((r) => r.id === requestedDrawerRunId)
-			? requestedDrawerRunId
-			: null
-	);
+	const activeDrawerRunId = $derived(requestedDrawerRunId);
 
 	function openTaskDrawer(runId: string) {
 		const url = new URL(page.url);

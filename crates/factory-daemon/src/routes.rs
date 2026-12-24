@@ -6091,6 +6091,39 @@ async fn delete_project(
     validate_safe_id(&project_id, "project_id")?;
     let _sync_write = state.memory_sync_lock.write().await;
 
+    // Capture project memory root & repo slugs BEFORE deletion so we can non-destructively mark
+    // retired Factory memory namespaces (`.factory-retired`) after SQLite deletion succeeds (P1 #3).
+    let (pre_project, pre_repo_slugs, surviving_project_slugs, surviving_repo_slugs) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let projects = store.list_projects()?;
+        let repos = store.list_repositories()?;
+        let target = projects.iter().find(|p| p.id == project_id).cloned();
+        let target_repo_slugs: Vec<String> = repos
+            .iter()
+            .filter(|r| r.project_id == project_id)
+            .map(|r| r.slug.clone())
+            .collect();
+        let other_proj_slugs: std::collections::BTreeSet<String> = projects
+            .iter()
+            .filter(|p| p.id != project_id)
+            .map(|p| p.slug.clone())
+            .collect();
+        let other_repo_slugs: std::collections::BTreeSet<String> = repos
+            .iter()
+            .filter(|r| r.project_id != project_id)
+            .map(|r| r.slug.clone())
+            .collect();
+        (
+            target,
+            target_repo_slugs,
+            other_proj_slugs,
+            other_repo_slugs,
+        )
+    };
+
     let outcome = {
         let store = state
             .store
@@ -6115,6 +6148,40 @@ async fn delete_project(
             deleted_requirements,
             deleted_runs,
         } => {
+            // P1 #3: Non-destructively write `.factory-retired` markers inside retired Factory
+            // memory scope directories (NEVER touching user source git repos on disk!) so future
+            // strict memory scans & project creations cleanly skip retired namespaces!
+            if let Some(proj) = pre_project {
+                let mem_root = std::path::PathBuf::from(&proj.memory_root);
+                let marker_body = serde_json::json!({
+                    "retired_project_id": proj.id,
+                    "retired_project_slug": proj.slug,
+                    "retired_at_ms": chrono::Utc::now().timestamp_millis(),
+                })
+                .to_string();
+                let write_tombstone = |dir: std::path::PathBuf| {
+                    if std::fs::symlink_metadata(&dir)
+                        .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                        .unwrap_or(false)
+                    {
+                        let _ = std::fs::write(
+                            dir.join(factory_memory::RETIRED_MEMORY_SCOPE_MARKER),
+                            &marker_body,
+                        );
+                    }
+                };
+                if !surviving_project_slugs.contains(&proj.slug) {
+                    write_tombstone(mem_root.join("projects").join(&proj.slug));
+                    write_tombstone(mem_root.join("repos").join(&proj.slug));
+                }
+                for rslug in &pre_repo_slugs {
+                    if !surviving_repo_slugs.contains(rslug)
+                        && !surviving_project_slugs.contains(rslug)
+                    {
+                        write_tombstone(mem_root.join("repos").join(rslug));
+                    }
+                }
+            }
             state.broadcast(DaemonSseEvent::StateUpdated {
                 reason: "project_deleted".into(),
                 ts_ms: chrono::Utc::now().timestamp_millis(),

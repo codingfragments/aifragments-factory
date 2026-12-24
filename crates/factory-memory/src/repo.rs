@@ -11,6 +11,18 @@ use crate::error::{MemoryError, MemoryResult};
 /// Maximum single memory file size indexed or promoted (512 KiB).
 pub const MAX_MEMORY_FILE_BYTES: u64 = 512 * 1024;
 
+/// Non-destructive tombstone written inside a Factory memory scope directory (`projects/<slug>/` or
+/// `repos/<slug>/`) when a Project is deleted so historical Markdown stays on disk while strict
+/// ownership scanning cleanly skips retired namespaces (Track 1A P1 #3).
+pub const RETIRED_MEMORY_SCOPE_MARKER: &str = ".factory-retired";
+
+fn is_retired_memory_scope_dir(dir: &Path) -> bool {
+    let marker = dir.join(RETIRED_MEMORY_SCOPE_MARKER);
+    std::fs::symlink_metadata(&marker)
+        .map(|m| !m.file_type().is_symlink() && m.is_file())
+        .unwrap_or(false)
+}
+
 const ALLOWED_EXTENSIONS: &[&str] = &["md", "markdown", "yaml", "yml"];
 
 /// Stable entity-ownership hint used during Factory Memory scans so `scope_owner_id`
@@ -532,6 +544,9 @@ impl MemoryRepository {
                     .find(|h| !h.project_slug.is_empty() && h.project_slug == proj_slug)
                 {
                     Some(h) => h.project_id.as_str(),
+                    None if is_retired_memory_scope_dir(&sub) => {
+                        continue;
+                    }
                     None if strict_ownership => {
                         return Err(MemoryError::UnownedProjectScope { slug: proj_slug });
                     }
@@ -595,6 +610,9 @@ impl MemoryRepository {
                     .iter()
                     .filter(|h| !h.repo_slug.is_empty() && h.repo_slug == first_seg)
                     .collect();
+                if matching.is_empty() && is_retired_memory_scope_dir(&sub) {
+                    continue;
+                }
                 if strict_ownership && matching.is_empty() {
                     return Err(MemoryError::UnownedLegacyRepoScope { slug: first_seg });
                 }

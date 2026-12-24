@@ -1821,6 +1821,14 @@ describe('Harness profiles & model catalog mode isolation (P0 #4 / P0 #5)', () =
 		const deleted = await store.deleteProject(proj.id);
 		expect(deleted.ok).toBe(true);
 		expect(store.snapshot.projects.some((p) => p.id === proj.id)).toBe(false);
+		// P2 #9: Static demo deleteProject MUST clean ALL dependent records and detach feedback!
+		expect(store.snapshot.run_comments.some((c) => reqIds.has(c.requirement_id))).toBe(false);
+		expect(store.snapshot.feedback_items.some((f) => f.project_id === proj.id)).toBe(false);
+		expect(
+			store.snapshot.memory_docs.some(
+				(d) => d.layer === 'project' && (d.scope_id === proj.id || d.scope_id === proj.slug)
+			)
+		).toBe(false);
 
 		// Anti-flicker (`fb-80ecbfd3`): identical consecutive live snapshots skip object reassignment,
 		// and same-mode reconnect does NOT bump `snapshotGeneration`!
@@ -1856,5 +1864,110 @@ describe('Harness profiles & model catalog mode isolation (P0 #4 / P0 #5)', () =
 		await liveStore.connectLive({ isRetry: true });
 		expect(liveStore.snapshotGeneration).toBe(gen1);
 		liveStore.disconnectSse();
+
+		// P1 #5: Stale joining follower requesting refresh MUST receive leader broadcast EVEN when
+		// leader's own GET /api/state returns an unchanged snapshot!
+		const channels = new Map<
+			string,
+			Set<{
+				postMessage: (d: unknown) => void;
+				onmessage: ((ev: { data: unknown }) => void) | null;
+				close: () => void;
+			}>
+		>();
+		class CatchupBC {
+			name: string;
+			onmessage: ((ev: { data: unknown }) => void) | null = null;
+			closed = false;
+			constructor(name: string) {
+				this.name = name;
+				let set = channels.get(name);
+				if (!set) {
+					set = new Set();
+					channels.set(name, set);
+				}
+				set.add(this);
+			}
+			postMessage(data: unknown) {
+				if (this.closed) return;
+				for (const peer of channels.get(this.name) ?? []) {
+					if (peer !== this) peer.onmessage?.({ data });
+				}
+			}
+			close() {
+				this.closed = true;
+				channels.get(this.name)?.delete(this);
+			}
+		}
+		const held = new Set<string>();
+		const lockQ: Array<() => Promise<void>> = [];
+		const pump = (name: string) => {
+			if (held.has(name) || lockQ.length === 0) return;
+			const next = lockQ.shift()!;
+			held.add(name);
+			void next().finally(() => {
+				held.delete(name);
+				pump(name);
+			});
+		};
+		vi.stubGlobal('window', { addEventListener: () => {}, removeEventListener: () => {} });
+		vi.stubGlobal('navigator', {
+			locks: {
+				request(name: string, _opts: unknown, cb: () => Promise<void>) {
+					return new Promise<void>((res) => {
+						lockQ.push(async () => {
+							await cb();
+							res();
+						});
+						pump(name);
+					});
+				}
+			}
+		});
+		vi.stubGlobal('BroadcastChannel', CatchupBC);
+
+		const freshSnap = createStaticDemoSnapshot();
+		freshSnap.demo_mode = false;
+		freshSnap.default_harness_id = 'fresh-leader-val';
+
+		const staleSnap = createStaticDemoSnapshot();
+		staleSnap.demo_mode = false;
+		staleSnap.default_harness_id = 'stale-follower-val';
+
+		let stateFetchCount = 0;
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((input: string) => {
+				if (input.endsWith('/api/state')) {
+					stateFetchCount += 1;
+					// Fetch 1 (leader connect): freshSnap
+					// Fetch 2 (follower initial GET): staleSnap
+					// Fetch 3 (leader catch-up refresh, unchanged vs leader's freshSnap!): freshSnap
+					const body = stateFetchCount === 2 ? staleSnap : freshSnap;
+					return Promise.resolve(
+						new Response(JSON.stringify(body), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				return Promise.resolve(
+					new Response(JSON.stringify({ workflows: [], sessions: [] }), {
+						status: 200,
+						headers: { 'content-type': 'application/json' }
+					})
+				);
+			})
+		);
+
+		const leader = new FactoryMissionStore();
+		const staleFollower = new FactoryMissionStore();
+		await leader.connectLive();
+		await staleFollower.connectLive();
+		// Flush async leader catch-up refresh triggered by follower's `requestLeaderRefresh()`!
+		await new Promise((r) => setTimeout(r, 15));
+		expect(staleFollower.snapshot.default_harness_id).toBe('fresh-leader-val');
+		leader.disconnectSse();
+		staleFollower.disconnectSse();
 	});
 });

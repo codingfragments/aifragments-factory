@@ -41,7 +41,7 @@ export function isSafeMarkdownHref(raw: string): boolean {
 	if (trimmed.startsWith('https://') || trimmed.startsWith('http://')) {
 		return !/[\x00-\x1f\x7f\s]/.test(trimmed);
 	}
-	if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+	if (trimmed.startsWith('/') && !trimmed.startsWith('//') && !trimmed.includes('\\')) {
 		return !/[\x00-\x1f\x7f\s]/.test(trimmed);
 	}
 	if (trimmed.startsWith('#')) {

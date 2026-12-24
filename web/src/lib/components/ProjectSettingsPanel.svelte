@@ -214,10 +214,15 @@
 	let deletingProject = $state(false);
 	let deleteError = $state<string | null>(null);
 
+	// Track previous project ID so unrelated live SSE snapshot updates NEVER wipe the typed slug (P2 #7)!
+	let prevDeleteProjectId: string | null = null;
 	$effect(() => {
-		const _pid = selectedProject?.id;
-		deleteConfirmSlug = '';
-		deleteError = null;
+		const pid = selectedProjectId ?? null;
+		if (pid !== prevDeleteProjectId) {
+			prevDeleteProjectId = pid;
+			deleteConfirmSlug = '';
+			deleteError = null;
+		}
 	});
 
 	async function handleDeleteProject() {

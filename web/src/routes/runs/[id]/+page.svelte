@@ -65,15 +65,23 @@
 		const latestHarness = [...attempts].reverse().find((a) => a.stage_kind === 'harness');
 		return latestHarness ?? latestAttempt ?? null;
 	});
-	const latestSessionCandidate = $derived.by(() => {
-		const latestHarness = [...attempts].reverse().find((a) => a.stage_kind === 'harness');
-		return latestHarness ?? latestAttempt ?? null;
+	// P2 #11: Compare chronological position against the truly newest attempt so "Jump to latest"
+	// NEVER points backwards to an older finished harness when viewing a newer non-harness attempt!
+	const latestSessionCandidate = $derived.by(() => latestAttempt ?? null);
+	const hasNewerAttemptAvailable = $derived.by(() => {
+		if (!latestSessionCandidate || !selectedSessionAttempt) return false;
+		if (latestSessionCandidate.id === selectedSessionAttempt.id) return false;
+		const selIdx = attempts.findIndex((a) => a.id === selectedSessionAttempt.id);
+		const latIdx = attempts.findIndex((a) => a.id === latestSessionCandidate.id);
+		return latIdx > selIdx;
 	});
-	const hasNewerAttemptAvailable = $derived.by(() =>
+	const latestSessionCandidateIsActive = $derived.by(() =>
 		Boolean(
 			latestSessionCandidate &&
-				selectedSessionAttempt &&
-				latestSessionCandidate.id !== selectedSessionAttempt.id
+				(latestSessionCandidate.status === 'running' ||
+					latestSessionCandidate.status === 'waiting_for_human' ||
+					latestSessionCandidate.status === 'waiting_for_external' ||
+					latestSessionCandidate.status === 'paused_for_takeover')
 		)
 	);
 
@@ -1850,7 +1858,7 @@
 							}}
 							class="inline-flex items-center gap-1 rounded-full border border-ctp-blue/50 bg-ctp-blue/15 hover:bg-ctp-blue/25 px-2.5 py-0.5 text-[11px] font-medium text-ctp-blue cursor-pointer"
 						>
-							Newer stage active ({formatFriendlyStageName(latestSessionCandidate.stage_id, latestSessionCandidate.stage_label)}) → Jump to latest
+							{latestSessionCandidateIsActive ? 'Newer stage active' : 'Jump to latest stage'} ({formatFriendlyStageName(latestSessionCandidate.stage_id, latestSessionCandidate.stage_label)}) →
 						</button>
 					{/if}
 				</div>

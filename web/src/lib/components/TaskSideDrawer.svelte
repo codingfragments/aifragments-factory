@@ -199,12 +199,12 @@
 		}
 	});
 
-	// Native <dialog> modal lifecycle: only close when `runId` is explicitly cleared (`fb-80ecbfd3`),
-	// never closing on transient snapshot updates!
+	// Native <dialog> modal lifecycle: open when `runId` is selected, and ONLY close when `runId`
+	// is explicitly cleared — preserving drafts across transient snapshot frames (`fb-80ecbfd3` / P1 #6)!
 	$effect(() => {
 		const el = dialogEl;
 		if (!el) return;
-		if (run && !el.open) {
+		if (runId && !el.open) {
 			el.showModal();
 		} else if (!runId && el.open) {
 			el.close();
@@ -1285,5 +1285,24 @@
 				</dl>
 			</details>
 		</div>
+	{:else if runId}
+		<header class="shrink-0 border-b border-ctp-surface0 px-4 py-3.5 flex items-center justify-between gap-2">
+			<div class="min-w-0">
+				<h2 class="text-sm font-semibold text-ctp-text truncate">Task {runId}</h2>
+				<p class="text-xs text-ctp-subtext0">
+					{missionStore.loading || missionStore.reconnecting
+						? 'Syncing latest task state…'
+						: 'This run is no longer in the current snapshot (archived or deleted).'}
+				</p>
+			</div>
+			<button
+				type="button"
+				onclick={onClose}
+				aria-label="Close task drawer"
+				class="shrink-0 rounded-md border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2 py-1 text-xs text-ctp-subtext0 hover:text-ctp-text cursor-pointer"
+			>
+				✕
+			</button>
+		</header>
 	{/if}
 </dialog>

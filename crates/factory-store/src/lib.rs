@@ -950,25 +950,64 @@ impl FactoryStore {
                  WHERE repo_id IN (SELECT id FROM repositories WHERE project_id = ?1)",
                 params![project_id],
             )?;
-
-            // Remove project- and repository-scoped memory_docs (triggers keep memory_fts in sync).
+            // P1 #2: `run_comments` has no foreign keys — explicitly delete all comments owned by
+            // this project's requirements or runs so deleted project comments never leak into `/api/state`!
             tx.execute(
-                "DELETE FROM memory_docs WHERE layer = 'project' AND scope_id IN (?1, ?2)",
-                params![project_id, proj_slug],
+                "DELETE FROM run_comments
+                 WHERE requirement_id IN (SELECT id FROM requirements WHERE project_id = ?1)
+                    OR run_id IN (
+                        SELECT r.id FROM runs r
+                        JOIN requirements req ON req.id = r.requirement_id
+                        WHERE req.project_id = ?1
+                    )",
+                params![project_id],
             )?;
-            for (repo_id, repo_slug) in &repos {
-                let qualified = format!("{proj_slug}/{repo_slug}");
+
+            // P1 #4: Remove project- and repository-scoped memory_docs without ever clobbering
+            // canonical ID-scoped or slug-scoped docs belonging to ANY surviving project/repository!
+            tx.execute(
+                "DELETE FROM memory_docs WHERE layer = 'project' AND scope_id = ?1",
+                params![project_id],
+            )?;
+            let other_project_uses_slug: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM projects WHERE id != ?1 AND (id = ?2 OR slug = ?2)",
+                params![project_id, proj_slug],
+                |r| r.get(0),
+            )?;
+            if other_project_uses_slug == 0 {
                 tx.execute(
-                    "DELETE FROM memory_docs WHERE layer = 'repository' AND scope_id IN (?1, ?2)",
-                    params![repo_id, qualified],
+                    "DELETE FROM memory_docs WHERE layer = 'project' AND scope_id = ?1",
+                    params![proj_slug],
                 )?;
-                // Delete unqualified `repo_slug` docs only when no OTHER project uses that slug!
-                let other_uses_slug: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM repositories WHERE project_id != ?1 AND slug = ?2",
+            }
+            for (repo_id, repo_slug) in &repos {
+                tx.execute(
+                    "DELETE FROM memory_docs WHERE layer = 'repository' AND scope_id = ?1",
+                    params![repo_id],
+                )?;
+                let qualified = format!("{proj_slug}/{repo_slug}");
+                let other_uses_qualified: i64 = tx.query_row(
+                    "SELECT COUNT(*)
+                     FROM repositories r
+                     JOIN projects p ON p.id = r.project_id
+                     WHERE p.id != ?1 AND (r.id = ?2 OR (p.slug || '/' || r.slug) = ?2)",
+                    params![project_id, qualified],
+                    |r| r.get(0),
+                )?;
+                if other_uses_qualified == 0 {
+                    tx.execute(
+                        "DELETE FROM memory_docs WHERE layer = 'repository' AND scope_id = ?1",
+                        params![qualified],
+                    )?;
+                }
+                // Delete unqualified `repo_slug` docs ONLY when no surviving repository uses `repo_slug`
+                // as EITHER its canonical `id` OR its `slug`!
+                let other_uses_slug_or_id: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM repositories WHERE project_id != ?1 AND (id = ?2 OR slug = ?2)",
                     params![project_id, repo_slug],
                     |r| r.get(0),
                 )?;
-                if other_uses_slug == 0 {
+                if other_uses_slug_or_id == 0 {
                     tx.execute(
                         "DELETE FROM memory_docs WHERE layer = 'repository' AND scope_id = ?1",
                         params![repo_slug],

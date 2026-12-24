@@ -93,6 +93,7 @@ describe('parseSafeMarkdownBlocks (XSS-safe universal renderer)', () => {
 		expect(isSafeMarkdownHref('javascript:alert(1)')).toBe(false);
 		expect(isSafeMarkdownHref('data:text/html,<script>')).toBe(false);
 		expect(isSafeMarkdownHref('//evil.example.com')).toBe(false);
+		expect(isSafeMarkdownHref('/\\evil.example.com')).toBe(false);
 	});
 
 	it('always terminates on fence metadata, four-backtick fences, and malformed headings (PR 2 P1 #13)', () => {
