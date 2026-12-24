@@ -5,7 +5,7 @@
 		StageAttempt,
 		StageSessionTranscriptResponse
 	} from '$lib/generated';
-	import { parseSafeMarkdownBlocks } from '$lib/markdown-blocks';
+	import MarkdownView from './MarkdownView.svelte';
 	import { missionStore } from '$lib/store.svelte';
 	import { formatFriendlyStageName } from '$lib/task-display';
 
@@ -43,6 +43,11 @@
 	let errorMsg = $state<string | null>(null);
 	let reqSeq = 0;
 
+	let activeInFlight: { id: string; promise: Promise<void> } | null = null;
+	// Non-reactive loaded attempt tracker so `loadTranscript()` NEVER creates an accidental reactive
+	// dependency on `transcript` inside the polling `$effect` (prevents tight re-fetch loops — Track 1A P1 #1)!
+	let loadedTranscriptAttemptId: string | null = null;
+
 	async function loadTranscript(targetId: string, silent = false) {
 		if (missionStore.staticMode) {
 			transcript = {
@@ -61,6 +66,7 @@
 				],
 				truncated: false
 			};
+			loadedTranscriptAttemptId = targetId;
 			errorMsg = null;
 			return;
 		}
@@ -68,13 +74,16 @@
 			return activeInFlight.promise;
 		}
 		const mySeq = ++reqSeq;
-		if (!silent) loading = true;
+		// Anti-flicker (`fb-80ecbfd3`): only show loading skeleton when switching to a brand-new attempt
+		// with no loaded transcript yet — read non-reactive tracker so `$effect` never re-triggers!
+		if (!silent && loadedTranscriptAttemptId !== targetId) loading = true;
 		errorMsg = null;
 		const promise = (async () => {
 			try {
 				const res = await factoryApi.getStageSessionTranscript(targetId);
 				if (mySeq !== reqSeq || attemptId !== targetId) return;
 				transcript = res;
+				loadedTranscriptAttemptId = targetId;
 			} catch (err) {
 				if (mySeq !== reqSeq || attemptId !== targetId) return;
 				errorMsg = err instanceof Error ? err.message : String(err);
@@ -89,14 +98,17 @@
 		return promise;
 	}
 
-	let activeInFlight: { id: string; promise: Promise<void> } | null = null;
-
-	// Depend ONLY on stable `attemptId` so same-ID SSE snapshot refreshes never reset or flicker state!
+	// Track last loaded attemptId so same-ID SSE updates NEVER flash or wipe the transcript (`fb-80ecbfd3`)!
+	let prevAttemptId: string | null = null;
 	$effect(() => {
-		const _id = attemptId;
-		transcript = null;
-		errorMsg = null;
-		activeInFlight = null;
+		const id = attemptId;
+		if (id !== prevAttemptId) {
+			prevAttemptId = id;
+			loadedTranscriptAttemptId = null;
+			transcript = null;
+			errorMsg = null;
+			activeInFlight = null;
+		}
 	});
 
 	// Truly single-flight initial + sequential polling: initial fetch settles BEFORE the first poll
@@ -331,36 +343,13 @@
 							<pre class="mt-1.5 overflow-x-auto whitespace-pre-wrap break-words rounded bg-ctp-crust/80 p-2 font-mono text-[11px] text-ctp-subtext1 max-h-72 overflow-y-auto">{entry.body}</pre>
 						</details>
 					{:else if entry.kind === 'output'}
-						<!-- Safe structured Markdown rendering via Svelte text nodes (zero @html XSS!) -->
-						<div class="space-y-1.5 text-ctp-text leading-relaxed">
-							{#each parseSafeMarkdownBlocks(entry.body) as block}
-								{#if block.kind === 'heading'}
-									<div class="font-semibold text-ctp-lavender {block.level === 1 ? 'text-sm' : 'text-xs'}">
-										{#each block.inlines as seg}
-											{#if seg.kind === 'code'}<code class="rounded bg-ctp-surface0 px-1 font-mono text-[11px]">{seg.text}</code>{:else if seg.kind === 'bold'}<strong>{seg.text}</strong>{:else}{seg.text}{/if}
-										{/each}
-									</div>
-								{:else if block.kind === 'code'}
-									<pre class="overflow-x-auto rounded bg-ctp-crust p-2 font-mono text-[11px] text-ctp-subtext1">{block.code}</pre>
-								{:else if block.kind === 'list'}
-									<ul class="list-disc pl-4 space-y-0.5">
-										{#each block.items as item}
-											<li>
-												{#each item as seg}
-													{#if seg.kind === 'code'}<code class="rounded bg-ctp-surface0 px-1 font-mono text-[11px]">{seg.text}</code>{:else if seg.kind === 'bold'}<strong>{seg.text}</strong>{:else}{seg.text}{/if}
-												{/each}
-											</li>
-										{/each}
-									</ul>
-								{:else}
-									<p class="whitespace-pre-wrap break-words">
-										{#each block.inlines as seg}
-											{#if seg.kind === 'code'}<code class="rounded bg-ctp-surface0 px-1 font-mono text-[11px]">{seg.text}</code>{:else if seg.kind === 'bold'}<strong>{seg.text}</strong>{:else}{seg.text}{/if}
-										{/each}
-									</p>
-								{/if}
-							{/each}
-						</div>
+						<MarkdownView
+							content={entry.body}
+							title={entry.title}
+							subtitle={entry.meta ?? ''}
+							compact
+							allowPopup
+						/>
 					{:else}
 						<div class="whitespace-pre-wrap break-words text-ctp-text leading-relaxed">
 							{entry.body}

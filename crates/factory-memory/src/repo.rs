@@ -11,6 +11,40 @@ use crate::error::{MemoryError, MemoryResult};
 /// Maximum single memory file size indexed or promoted (512 KiB).
 pub const MAX_MEMORY_FILE_BYTES: u64 = 512 * 1024;
 
+/// Non-destructive tombstone written inside a Factory memory scope directory (`projects/<slug>/` or
+/// `repos/<slug>/`) when a Project is deleted so historical Markdown stays on disk while strict
+/// ownership scanning cleanly skips retired namespaces (Track 1A P1 #3).
+pub const RETIRED_MEMORY_SCOPE_MARKER: &str = ".factory-retired";
+
+fn is_retired_memory_scope_dir(dir: &Path) -> bool {
+    let marker = dir.join(RETIRED_MEMORY_SCOPE_MARKER);
+    std::fs::symlink_metadata(&marker)
+        .map(|m| !m.file_type().is_symlink() && m.is_file())
+        .unwrap_or(false)
+}
+
+fn is_retired_project_qualified_repo_dir(dir: &Path) -> bool {
+    #[derive(serde::Deserialize)]
+    struct RetiredMarker {
+        #[serde(default)]
+        scope_kind: Option<String>,
+    }
+    let marker = dir.join(RETIRED_MEMORY_SCOPE_MARKER);
+    let Ok(meta) = std::fs::symlink_metadata(&marker) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 8192 {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(&marker) else {
+        return false;
+    };
+    serde_yaml::from_str::<RetiredMarker>(&raw)
+        .ok()
+        .and_then(|m| m.scope_kind)
+        .is_some_and(|k| k == "project_qualified")
+}
+
 const ALLOWED_EXTENSIONS: &[&str] = &["md", "markdown", "yaml", "yml"];
 
 /// Stable entity-ownership hint used during Factory Memory scans so `scope_owner_id`
@@ -532,6 +566,9 @@ impl MemoryRepository {
                     .find(|h| !h.project_slug.is_empty() && h.project_slug == proj_slug)
                 {
                     Some(h) => h.project_id.as_str(),
+                    None if is_retired_memory_scope_dir(&sub) => {
+                        continue;
+                    }
                     None if strict_ownership => {
                         return Err(MemoryError::UnownedProjectScope { slug: proj_slug });
                     }
@@ -590,11 +627,20 @@ impl MemoryRepository {
                     continue;
                 }
 
+                // P1 #3: Never let an unrelated surviving repository whose slug happens to match a
+                // deleted project's slug adopt a retired project-qualified `repos/<deleted_proj>/` tree!
+                if is_retired_project_qualified_repo_dir(&sub) {
+                    continue;
+                }
+
                 // Legacy `repos/<repo_slug>/` layout: in strict mode require STRICTLY ONE matching owner!
                 let matching: Vec<&RepoOwnerHint> = repo_owners
                     .iter()
                     .filter(|h| !h.repo_slug.is_empty() && h.repo_slug == first_seg)
                     .collect();
+                if matching.is_empty() && is_retired_memory_scope_dir(&sub) {
+                    continue;
+                }
                 if strict_ownership && matching.is_empty() {
                     return Err(MemoryError::UnownedLegacyRepoScope { slug: first_seg });
                 }

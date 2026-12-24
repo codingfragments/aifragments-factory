@@ -84,7 +84,10 @@ pub fn api_router(state: Arc<AppState>) -> Router {
             put(put_update_harness_rule).delete(delete_harness_rule),
         )
         .route("/api/projects/{id}/harness", put(put_project_harness))
-        .route("/api/projects/{id}", put(put_update_project))
+        .route(
+            "/api/projects/{id}",
+            put(put_update_project).delete(delete_project),
+        )
         .route(
             "/api/projects/{project_id}/repositories/{repo_id}",
             put(put_update_repository_settings),
@@ -6071,6 +6074,263 @@ async fn put_project_harness(
         ok: true,
         project: updated,
     }))
+}
+
+/// Delete a Project and its SQLite-owned records (`DELETE /api/projects/{id}`, Track 1A / `fb-047ebbda`).
+/// Loopback-only (`403` on scoped tokens), refuses `409 Conflict` if any non-terminal Runs exist,
+/// and NEVER deletes or modifies user source git repositories on disk.
+async fn delete_project(
+    State(state): State<Arc<AppState>>,
+    Path(project_id): Path<String>,
+) -> ApiResult<Json<DeleteProjectResponse>> {
+    if state.demo_mode {
+        return Err(ApiError::BadRequest(
+            "Deleting projects is disabled in --demo mode.".into(),
+        ));
+    }
+    validate_safe_id(&project_id, "project_id")?;
+    let _sync_write = state.memory_sync_lock.write().await;
+
+    // P1 #3: Scope surviving ownership STRICTLY to the deleted project's canonical `memory_root`,
+    // pre-check eligibility, and write `.factory-retired` tombstones fallibly BEFORE committing
+    // SQLite deletion (rolling back any newly created tombstones if SQLite deletion fails/conflicts)!
+    let canonical_root_key = |raw: &str| -> std::path::PathBuf {
+        let p = std::path::PathBuf::from(raw);
+        std::fs::canonicalize(&p).unwrap_or(p)
+    };
+    let (
+        pre_project,
+        pre_repo_slugs,
+        same_root_surviving_proj_slugs,
+        same_root_surviving_repo_slugs,
+    ) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let projects = store.list_projects()?;
+        let Some(target) = projects.iter().find(|p| p.id == project_id).cloned() else {
+            return Err(ApiError::NotFound(format!(
+                "project `{project_id}` not found"
+            )));
+        };
+        let target_reqs: std::collections::BTreeSet<String> = store
+            .list_requirements()?
+            .into_iter()
+            .filter(|r| r.project_id == project_id)
+            .map(|r| r.id)
+            .collect();
+        let active_run_ids: Vec<String> = store
+            .list_runs()?
+            .into_iter()
+            .filter(|r| {
+                target_reqs.contains(&r.requirement_id)
+                    && !matches!(
+                        r.status,
+                        RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
+                    )
+            })
+            .map(|r| r.id)
+            .collect();
+        if !active_run_ids.is_empty() {
+            return Err(ApiError::Conflict(format!(
+                "project `{project_id}` cannot be deleted while {} active run(s) remain ({}); abort or complete them first",
+                active_run_ids.len(),
+                active_run_ids.join(", ")
+            )));
+        }
+
+        let target_root_key = canonical_root_key(&target.memory_root);
+        let same_root_other_proj_ids: std::collections::BTreeSet<String> = projects
+            .iter()
+            .filter(|p| p.id != project_id && canonical_root_key(&p.memory_root) == target_root_key)
+            .map(|p| p.id.clone())
+            .collect();
+        let same_root_other_proj_slugs: std::collections::BTreeSet<String> = projects
+            .iter()
+            .filter(|p| same_root_other_proj_ids.contains(&p.id))
+            .map(|p| p.slug.clone())
+            .collect();
+        let repos = store.list_repositories()?;
+        let target_repo_slugs: Vec<String> = repos
+            .iter()
+            .filter(|r| r.project_id == project_id)
+            .map(|r| r.slug.clone())
+            .collect();
+        let same_root_other_repo_slugs: std::collections::BTreeSet<String> = repos
+            .iter()
+            .filter(|r| same_root_other_proj_ids.contains(&r.project_id))
+            .map(|r| r.slug.clone())
+            .collect();
+        (
+            target,
+            target_repo_slugs,
+            same_root_other_proj_slugs,
+            same_root_other_repo_slugs,
+        )
+    };
+
+    // Prepare non-destructive `.factory-retired` tombstones BEFORE committing SQLite deletion so
+    // any filesystem error aborts cleanly without leaving an unowned directory blocking strict scans!
+    let mem_root = std::path::PathBuf::from(&pre_project.memory_root);
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    // Track `(marker_path, previous_bytes)` so rollback removes newly created markers AND restores
+    // any overwritten existing markers byte-for-byte (P1 #3b & #3c)!
+    let mut staged_tombstones: Vec<(std::path::PathBuf, Option<Vec<u8>>)> = Vec::new();
+    let rollback_tombstones = |entries: &mut Vec<(std::path::PathBuf, Option<Vec<u8>>)>| {
+        for (p, prev) in entries.drain(..).rev() {
+            match prev {
+                Some(bytes) => {
+                    let _ = crate::config_dir::write_file_atomic(&p, &bytes);
+                }
+                None => {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+    };
+    let mut stage_tombstone = |dir: std::path::PathBuf,
+                               scope_kind: &'static str|
+     -> Result<(), ApiError> {
+        let meta = match std::fs::symlink_metadata(&dir) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                rollback_tombstones(&mut staged_tombstones);
+                return Err(ApiError::Internal(format!(
+                    "failed inspecting memory scope directory `{}`: {err}",
+                    dir.display()
+                )));
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Ok(());
+        }
+        let marker_path = dir.join(factory_memory::RETIRED_MEMORY_SCOPE_MARKER);
+        let prev_bytes: Option<Vec<u8>> = match std::fs::symlink_metadata(&marker_path) {
+            Ok(m) => {
+                if m.file_type().is_symlink() || !m.is_file() {
+                    rollback_tombstones(&mut staged_tombstones);
+                    return Err(ApiError::Internal(format!(
+                        "retired memory tombstone `{}` is not a regular file",
+                        marker_path.display()
+                    )));
+                }
+                // Fail closed on unreadable existing markers (e.g. 0o200) so we NEVER
+                // downgrade an unreadable `project_qualified` marker and can restore bytes on rollback!
+                let bytes = match std::fs::read(&marker_path) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        rollback_tombstones(&mut staged_tombstones);
+                        return Err(ApiError::Internal(format!(
+                            "failed reading existing retired memory tombstone `{}`: {err}",
+                            marker_path.display()
+                        )));
+                    }
+                };
+                if scope_kind == "legacy_repo"
+                    && serde_json::from_slice::<serde_json::Value>(&bytes)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("scope_kind")
+                                .and_then(|k| k.as_str())
+                                .map(|k| k == "project_qualified")
+                        })
+                        .unwrap_or(false)
+                {
+                    return Ok(());
+                }
+                Some(bytes)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                rollback_tombstones(&mut staged_tombstones);
+                return Err(ApiError::Internal(format!(
+                    "failed inspecting retired memory tombstone `{}`: {err}",
+                    marker_path.display()
+                )));
+            }
+        };
+        let marker_body = serde_json::json!({
+            "scope_kind": scope_kind,
+            "retired_project_id": pre_project.id,
+            "retired_project_slug": pre_project.slug,
+            "retired_at_ms": now_ms,
+        })
+        .to_string();
+        if let Err(err) = crate::config_dir::write_file_atomic(&marker_path, marker_body.as_bytes())
+        {
+            rollback_tombstones(&mut staged_tombstones);
+            return Err(ApiError::Internal(format!(
+                "failed writing retired memory tombstone at `{}`: {err}",
+                marker_path.display()
+            )));
+        }
+        staged_tombstones.push((marker_path, prev_bytes));
+        Ok(())
+    };
+
+    if !same_root_surviving_proj_slugs.contains(&pre_project.slug) {
+        stage_tombstone(mem_root.join("projects").join(&pre_project.slug), "project")?;
+        // Mark `repos/<proj_slug>/` specifically as `project_qualified` so an unrelated surviving
+        // repository whose slug equals `pre_project.slug` can NEVER recursively adopt it!
+        stage_tombstone(
+            mem_root.join("repos").join(&pre_project.slug),
+            "project_qualified",
+        )?;
+    }
+    for rslug in &pre_repo_slugs {
+        if !same_root_surviving_repo_slugs.contains(rslug)
+            && !same_root_surviving_proj_slugs.contains(rslug)
+            && rslug != &pre_project.slug
+        {
+            stage_tombstone(mem_root.join("repos").join(rslug), "legacy_repo")?;
+        }
+    }
+
+    let outcome = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store.delete_project_atomic(&project_id)
+    };
+
+    match outcome {
+        Ok(factory_store::ProjectDeleteOutcome::Deleted {
+            deleted_repositories,
+            deleted_requirements,
+            deleted_runs,
+        }) => {
+            state.broadcast(DaemonSseEvent::StateUpdated {
+                reason: "project_deleted".into(),
+                ts_ms: chrono::Utc::now().timestamp_millis(),
+            });
+            Ok(Json(DeleteProjectResponse {
+                ok: true,
+                project_id,
+                deleted_repositories,
+                deleted_requirements,
+                deleted_runs,
+            }))
+        }
+        other => {
+            rollback_tombstones(&mut staged_tombstones);
+            match other? {
+                factory_store::ProjectDeleteOutcome::NotFound => Err(ApiError::NotFound(format!(
+                    "project `{project_id}` not found"
+                ))),
+                factory_store::ProjectDeleteOutcome::HasActiveRuns { run_ids } => {
+                    Err(ApiError::Conflict(format!(
+                        "project `{project_id}` cannot be deleted while {} active run(s) remain ({}); abort or complete them first",
+                        run_ids.len(),
+                        run_ids.join(", ")
+                    )))
+                }
+                factory_store::ProjectDeleteOutcome::Deleted { .. } => unreachable!(),
+            }
+        }
+    }
 }
 
 async fn put_update_project(

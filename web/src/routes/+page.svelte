@@ -22,14 +22,10 @@
 
 	const swimlanes = $derived(buildProjectSwimlanes(boardSnapshot()));
 
-	// PR 1 (#29 / fb-2b6ad630): Derive active drawer Run strictly from current `?run=` URL param
-	// and live snapshot so navigating to an unknown `?run=` clears stale selection cleanly!
+	// PR 1 + Track 1A P1 #6: Pass the URL-requested `?run=` directly to TaskSideDrawer so transient
+	// snapshot frames where a run is briefly absent NEVER close the dialog or wipe user drafts!
 	const requestedDrawerRunId = $derived(page.url.searchParams.get('run')?.trim() || null);
-	const activeDrawerRunId = $derived(
-		requestedDrawerRunId && missionStore.snapshot.runs.some((r) => r.id === requestedDrawerRunId)
-			? requestedDrawerRunId
-			: null
-	);
+	const activeDrawerRunId = $derived(requestedDrawerRunId);
 
 	function openTaskDrawer(runId: string) {
 		const url = new URL(page.url);
@@ -536,7 +532,8 @@
 	}
 </script>
 
-<div class="space-y-6">
+<div class="flex items-start gap-4">
+<div class="min-w-0 flex-1 space-y-6">
 	<div class="flex flex-wrap items-center justify-between gap-4">
 		<div>
 			<h1 class="text-lg font-semibold text-ctp-text">Parallel Swimlane Board</h1>
@@ -625,7 +622,9 @@
 			</div>
 
 			<div
-				class="grid grid-cols-1 md:grid-cols-4 xl:grid-cols-7 divide-y md:divide-y-0 md:divide-x divide-ctp-surface0"
+				class="grid {activeDrawerRunId
+					? 'grid-cols-1 md:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-7'
+					: 'grid-cols-1 md:grid-cols-4 xl:grid-cols-7'} divide-y md:divide-y-0 md:divide-x divide-ctp-surface0"
 			>
 				{#each KANBAN_COLUMNS as col (col.id)}
 					{@const cards = lane.byColumn[col.id] ?? []}
@@ -822,7 +821,7 @@
 									>
 										Details →
 									</button>
-									<div class="flex items-center gap-1.5">
+									<div class="flex flex-wrap items-center gap-1.5">
 										{#if (card.run.status === 'completed' || card.run.status === 'failed' || card.run.status === 'cancelled') && missionStore.canMutate}
 											{@const cardArchived = isRunArchived(card.run)}
 											<button
@@ -875,12 +874,15 @@
 	{/each}
 </div>
 
-<TaskSideDrawer
-	runId={activeDrawerRunId}
-	onClose={closeTaskDrawer}
-	onSelectRun={openTaskDrawer}
-	onResubmit={openResubmitModal}
-/>
+{#if activeDrawerRunId}
+	<TaskSideDrawer
+		runId={activeDrawerRunId}
+		onClose={closeTaskDrawer}
+		onSelectRun={openTaskDrawer}
+		onResubmit={openResubmitModal}
+	/>
+{/if}
+</div>
 
 {#if newReqOpen}
 	<div class="fixed inset-0 z-50 flex items-center justify-center bg-ctp-crust/80 backdrop-blur-xs p-4">

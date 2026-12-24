@@ -7,8 +7,9 @@
 
 	interface Props {
 		attempt: StageAttempt | null;
+		fillHeight?: boolean;
 	}
-	let { attempt }: Props = $props();
+	let { attempt, fillHeight = false }: Props = $props();
 
 	const attemptId = $derived(attempt?.id ?? null);
 	const isLiveCandidate = $derived(
@@ -33,6 +34,26 @@
 	let handbackBusy = $state(false);
 	let sendFeedback = $state<string | null>(null);
 	let preEl: HTMLPreElement | undefined = $state();
+	let scrolledUp = $state(false);
+
+	function handlePreScroll() {
+		if (!preEl) return;
+		const distanceFromBottom = preEl.scrollHeight - preEl.scrollTop - preEl.clientHeight;
+		const isAwayFromBottom = distanceFromBottom > 32;
+		scrolledUp = isAwayFromBottom;
+		if (isAwayFromBottom && autoTail) {
+			autoTail = false;
+		}
+	}
+
+	function jumpToBottom() {
+		if (!preEl) return;
+		preEl.scrollTop = preEl.scrollHeight;
+		scrolledUp = false;
+		if (isLiveCandidate) {
+			autoTail = true;
+		}
+	}
 	let reqSeq = 0;
 
 	const matchedResp = $derived(
@@ -98,21 +119,36 @@
 		activeInFlight = null;
 	});
 
-	// Truly single-flight initial + sequential polling: initial fetch settles BEFORE the first poll
-	// timer is scheduled, and manual/post-send refreshes coalesce onto `activeInFlight` (P1 #7).
+	// Initial fetch depends ONLY on stable `attemptId` — toggling `autoTail` (e.g. when scrolling up)
+	// NEVER triggers an extra immediate capture that could overwrite the scrollback being read (P2)!
+	$effect(() => {
+		const id = attemptId;
+		if (!id) return;
+		void loadTerminal(id, false);
+	});
+
+	// Separate single-flight sequential polling loop: runs strictly while `shouldPoll` is true,
+	// waiting for any in-flight initial capture before scheduling the next 2s timer!
 	$effect(() => {
 		const id = attemptId;
 		const shouldPoll = isLiveCandidate && autoTail && !missionStore.staticMode;
-		if (!id) return;
+		if (!id || !shouldPoll) return;
 		let cancelled = false;
 		let timer: ReturnType<typeof setTimeout> | null = null;
-		const run = async (initial: boolean) => {
+		const scheduleNext = async () => {
+			if (activeInFlight && activeInFlight.id === id) {
+				await activeInFlight.promise;
+			}
 			if (cancelled) return;
-			await loadTerminal(id, !initial);
-			if (cancelled || !shouldPoll) return;
-			timer = setTimeout(() => void run(false), 2000);
+			timer = setTimeout(async () => {
+				if (cancelled) return;
+				await loadTerminal(id, true);
+				if (!cancelled) {
+					void scheduleNext();
+				}
+			}, 2000);
 		};
-		void run(true);
+		void scheduleNext();
 		return () => {
 			cancelled = true;
 			if (timer) clearTimeout(timer);
@@ -200,7 +236,11 @@
 	}
 </script>
 
-<div class="rounded-xl border border-ctp-surface0 bg-ctp-mantle flex flex-col min-h-[420px] max-h-[680px]">
+<div
+	class="rounded-xl border border-ctp-surface0 bg-ctp-mantle flex flex-col overflow-hidden {fillHeight
+		? 'h-full min-h-0 flex-1'
+		: 'min-h-[420px] max-h-[680px]'}"
+>
 	<!-- Header -->
 	<div class="shrink-0 border-b border-ctp-surface0 p-3 flex flex-wrap items-center justify-between gap-2">
 		<div class="flex items-center gap-2">
@@ -270,14 +310,28 @@
 		</div>
 	{/if}
 
-	<!-- Colored ANSI Scrollback Area (strictly Svelte text nodes, zero @html XSS!) -->
-	<pre
-		bind:this={preEl}
-		class="flex-1 overflow-auto bg-ctp-crust p-3 font-mono text-[11.5px] leading-relaxed text-ctp-text whitespace-pre-wrap break-words"
-	>{#if !attempt}<span class="text-ctp-overlay1 italic">Select a stage attempt to inspect terminal output.</span>{:else if errorMsg}<span class="text-ctp-status-red">Failed to capture terminal output: {errorMsg}</span>{:else if spans.length === 0}<span class="text-ctp-overlay1 italic">{loading ? 'Capturing terminal…' : 'No terminal output captured yet.'}</span>{:else}{#each spans as sp}<span
-					class="{sp.fgClass ?? ''} {sp.bold ? 'font-bold' : ''} {sp.dim ? 'opacity-65' : ''} {sp.italic ? 'italic' : ''} {sp.underline ? 'underline' : ''}"
+	<!-- Colored ANSI Scrollback Area (fixed dark Macchiato Crust `#181926` canvas + WCAG AA >= 4.5:1 ANSI colors, zero @html XSS!) -->
+	<div class="relative min-h-0 flex-1 flex flex-col">
+		<pre
+			bind:this={preEl}
+			onscroll={handlePreScroll}
+			aria-label="Scrollable terminal output"
+			class="min-h-0 flex-1 overflow-y-auto overflow-x-auto bg-[#181926] p-3 font-mono text-[12px] leading-relaxed text-[#cad3f5] whitespace-pre-wrap break-words"
+		>{#if !attempt}<span class="text-[#a5adcb] italic">Select a stage attempt to inspect terminal output.</span>{:else if errorMsg}<span class="text-[#ed8796]">Failed to capture terminal output: {errorMsg}</span>{:else if spans.length === 0}<span class="text-[#a5adcb] italic">{loading ? 'Capturing terminal…' : 'No terminal output captured yet.'}</span>{:else}{#each spans as sp}<span
+					class="{sp.bold ? 'font-bold' : ''} {sp.italic ? 'italic' : ''} {sp.underline ? 'underline' : ''}"
 					style="{sp.fgStyle ? `color:${sp.fgStyle};` : ''}{sp.bgStyle ? `background-color:${sp.bgStyle};` : ''}"
 				>{sp.text}</span>{/each}{/if}</pre>
+
+		{#if scrolledUp && spans.length > 0}
+			<button
+				type="button"
+				onclick={jumpToBottom}
+				class="absolute bottom-3 right-4 rounded-full border border-ctp-lavender/60 bg-ctp-mantle/95 hover:bg-ctp-surface0 px-3 py-1 text-[11px] font-medium text-ctp-lavender shadow-lg cursor-pointer"
+			>
+				↓ Jump to bottom
+			</button>
+		{/if}
+	</div>
 
 	<!-- Dual-Mode Live Terminal Composer (`fb-5451490a`: Steer vs Send raw input) -->
 	{#if isLiveCandidate && matchedResp?.live && !missionStore.staticMode}

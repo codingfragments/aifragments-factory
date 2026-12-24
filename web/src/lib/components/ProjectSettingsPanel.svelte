@@ -210,6 +210,38 @@
 	let repoMemoryPathsText = $state('');
 	let savingRepo = $state(false);
 	let repoError = $state<string | null>(null);
+	let deleteConfirmSlug = $state('');
+	let deletingProject = $state(false);
+	let deleteError = $state<string | null>(null);
+
+	// Track previous project ID so unrelated live SSE snapshot updates NEVER wipe the typed slug (P2 #7)!
+	let prevDeleteProjectId: string | null = null;
+	$effect(() => {
+		const pid = selectedProjectId ?? null;
+		if (pid !== prevDeleteProjectId) {
+			prevDeleteProjectId = pid;
+			deleteConfirmSlug = '';
+			deleteError = null;
+		}
+	});
+
+	async function handleDeleteProject() {
+		if (!selectedProject || deletingProject) return;
+		if (deleteConfirmSlug.trim() !== selectedProject.slug) return;
+		deletingProject = true;
+		deleteError = null;
+		const targetId = selectedProject.id;
+		try {
+			const res = await missionStore.deleteProject(targetId);
+			if (!res.ok) {
+				deleteError = res.error ?? 'Failed to delete project.';
+			} else {
+				deleteConfirmSlug = '';
+			}
+		} finally {
+			deletingProject = false;
+		}
+	}
 
 	function parseMemoryPaths(raw: string): string[] {
 		return raw
@@ -520,6 +552,44 @@
 							{:else}
 								<p class="text-xs italic text-ctp-overlay1">No repositories attached to this project.</p>
 							{/each}
+						</div>
+					</div>
+
+					<!-- Track 1A (`fb-047ebbda`): Guarded Project Deletion -->
+					<div class="rounded-xl border border-ctp-red/35 bg-ctp-mantle p-4 space-y-2.5">
+						<div>
+							<h3 class="text-xs font-semibold uppercase tracking-wider text-ctp-red">
+								Danger Zone — Delete Project
+							</h3>
+							<p class="text-[11px] text-ctp-subtext0 mt-0.5">
+								Removes this project and its finished Factory runs, plans, and indexed memory from SQLite.
+								Your source git repositories on disk are <strong>never</strong> deleted or modified.
+								Blocked if any active (non-terminal) Runs remain.
+							</p>
+						</div>
+						{#if deleteError}
+							<div class="rounded border border-ctp-red/50 bg-ctp-red/12 px-2.5 py-1.5 text-xs text-ctp-status-red">
+								{deleteError}
+							</div>
+						{/if}
+						<div class="flex flex-wrap items-center gap-2 text-xs">
+							<input
+								type="text"
+								bind:value={deleteConfirmSlug}
+								placeholder={`Type "${selectedProject.slug}" to confirm`}
+								aria-label="Confirm project slug to delete"
+								class="flex-1 min-w-[200px] rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-xs text-ctp-text"
+							/>
+							<button
+								type="button"
+								disabled={!missionStore.canMutate ||
+									deletingProject ||
+									deleteConfirmSlug.trim() !== selectedProject.slug}
+								onclick={() => void handleDeleteProject()}
+								class="rounded-md border border-ctp-red/50 bg-ctp-red/15 hover:bg-ctp-red/25 px-3 py-1.5 text-xs font-semibold text-ctp-status-red cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+							>
+								{deletingProject ? 'Deleting…' : 'Delete Project'}
+							</button>
 						</div>
 					</div>
 				</section>

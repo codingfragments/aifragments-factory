@@ -91,6 +91,20 @@ pub enum PersonaDeleteOutcome {
     InUse { attempt_count: usize },
 }
 
+/// Result of attempting to delete a Project atomically (Track 1A / `fb-047ebbda`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectDeleteOutcome {
+    Deleted {
+        deleted_repositories: u32,
+        deleted_requirements: u32,
+        deleted_runs: u32,
+    },
+    NotFound,
+    HasActiveRuns {
+        run_ids: Vec<String>,
+    },
+}
+
 /// Result of atomically archiving or unarchiving a terminal Run from the DONE column (PR 3 / #28).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunArchiveOutcome {
@@ -839,6 +853,199 @@ impl FactoryStore {
                 self.replace_synced_memory_docs_tx(tx, docs)?;
             }
             Ok(repo)
+        })
+    }
+
+    /// Atomically delete a Project and all of its SQLite-owned records (repositories, requirements,
+    /// terminal runs, plans, changes, attempts, artifacts, gates, waits, PR rows, tracker cursors,
+    /// and project/repo-scoped `memory_docs` FTS5 rows) inside a `BEGIN IMMEDIATE` transaction
+    /// (Track 1A / `fb-047ebbda`).
+    ///
+    /// Strictly refuses (`ProjectDeleteOutcome::HasActiveRuns`) while ANY non-terminal Run exists
+    /// for this project. Preserves `feedback_items` (nulling `project_id`) and NEVER deletes or
+    /// modifies user source git repositories on disk!
+    pub fn delete_project_atomic(&self, project_id: &str) -> StoreResult<ProjectDeleteOutcome> {
+        self.with_write_tx(|tx| {
+            let proj_slug: Option<String> = tx
+                .query_row(
+                    "SELECT slug FROM projects WHERE id = ?1",
+                    params![project_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(proj_slug) = proj_slug else {
+                return Ok(ProjectDeleteOutcome::NotFound);
+            };
+
+            let mut active_stmt = tx.prepare(
+                "SELECT r.id
+                 FROM runs r
+                 JOIN requirements req ON req.id = r.requirement_id
+                 WHERE req.project_id = ?1
+                   AND r.status NOT IN ('completed', 'failed', 'cancelled')
+                 ORDER BY r.created_at_ms DESC, r.id ASC",
+            )?;
+            let active_runs: Vec<String> = active_stmt
+                .query_map(params![project_id], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(active_stmt);
+            if !active_runs.is_empty() {
+                return Ok(ProjectDeleteOutcome::HasActiveRuns {
+                    run_ids: active_runs,
+                });
+            }
+
+            let mut repo_stmt =
+                tx.prepare("SELECT id, slug FROM repositories WHERE project_id = ?1")?;
+            let repos: Vec<(String, String)> = repo_stmt
+                .query_map(params![project_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(repo_stmt);
+
+            let deleted_repositories = repos.len() as u32;
+            let deleted_requirements: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM requirements WHERE project_id = ?1",
+                params![project_id],
+                |r| r.get(0),
+            )?;
+            let deleted_runs: i64 = tx.query_row(
+                "SELECT COUNT(*)
+                 FROM runs r
+                 JOIN requirements req ON req.id = r.requirement_id
+                 WHERE req.project_id = ?1",
+                params![project_id],
+                |r| r.get(0),
+            )?;
+
+            // Clear self-referential RESTRICT/parent FKs inside this project before cascading delete.
+            tx.execute(
+                "UPDATE stage_attempts
+                 SET parent_attempt_id = NULL
+                 WHERE run_id IN (
+                     SELECT r.id FROM runs r
+                     JOIN requirements req ON req.id = r.requirement_id
+                     WHERE req.project_id = ?1
+                 )",
+                params![project_id],
+            )?;
+            tx.execute(
+                "UPDATE runs
+                 SET parent_run_id = NULL
+                 WHERE requirement_id IN (SELECT id FROM requirements WHERE project_id = ?1)",
+                params![project_id],
+            )?;
+            tx.execute(
+                "UPDATE change_repo_prs
+                 SET parent_change_id = NULL
+                 WHERE repo_id IN (SELECT id FROM repositories WHERE project_id = ?1)",
+                params![project_id],
+            )?;
+            tx.execute(
+                "DELETE FROM external_event_ledger
+                 WHERE repo_id IN (SELECT id FROM repositories WHERE project_id = ?1)",
+                params![project_id],
+            )?;
+            tx.execute(
+                "DELETE FROM change_repo_prs
+                 WHERE repo_id IN (SELECT id FROM repositories WHERE project_id = ?1)",
+                params![project_id],
+            )?;
+            // P1 #2: `run_comments` has no foreign keys — explicitly delete all comments owned by
+            // this project's requirements or runs so deleted project comments never leak into `/api/state`!
+            tx.execute(
+                "DELETE FROM run_comments
+                 WHERE requirement_id IN (SELECT id FROM requirements WHERE project_id = ?1)
+                    OR run_id IN (
+                        SELECT r.id FROM runs r
+                        JOIN requirements req ON req.id = r.requirement_id
+                        WHERE req.project_id = ?1
+                    )",
+                params![project_id],
+            )?;
+
+            // P1 #4: Remove project- and repository-scoped memory_docs without ever clobbering
+            // canonical ID-scoped or slug-scoped docs belonging to ANY surviving project/repository!
+            tx.execute(
+                "DELETE FROM memory_docs WHERE layer = 'project' AND scope_id = ?1",
+                params![project_id],
+            )?;
+            let other_project_uses_slug: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM projects WHERE id != ?1 AND (id = ?2 OR slug = ?2)",
+                params![project_id, proj_slug],
+                |r| r.get(0),
+            )?;
+            if other_project_uses_slug == 0 {
+                tx.execute(
+                    "DELETE FROM memory_docs WHERE layer = 'project' AND scope_id = ?1",
+                    params![proj_slug],
+                )?;
+            }
+            for (repo_id, repo_slug) in &repos {
+                tx.execute(
+                    "DELETE FROM memory_docs WHERE layer = 'repository' AND scope_id = ?1",
+                    params![repo_id],
+                )?;
+                let qualified = format!("{proj_slug}/{repo_slug}");
+                let other_uses_qualified: i64 = tx.query_row(
+                    "SELECT COUNT(*)
+                     FROM repositories r
+                     JOIN projects p ON p.id = r.project_id
+                     WHERE p.id != ?1 AND (r.id = ?2 OR (p.slug || '/' || r.slug) = ?2)",
+                    params![project_id, qualified],
+                    |r| r.get(0),
+                )?;
+                if other_uses_qualified == 0 {
+                    tx.execute(
+                        "DELETE FROM memory_docs WHERE layer = 'repository' AND scope_id = ?1",
+                        params![qualified],
+                    )?;
+                }
+                // Delete unqualified `repo_slug` docs ONLY when no surviving repository uses `repo_slug`
+                // as EITHER its canonical `id` OR its `slug`!
+                let other_uses_slug_or_id: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM repositories WHERE project_id != ?1 AND (id = ?2 OR slug = ?2)",
+                    params![project_id, repo_slug],
+                    |r| r.get(0),
+                )?;
+                if other_uses_slug_or_id == 0 {
+                    tx.execute(
+                        "DELETE FROM memory_docs WHERE layer = 'repository' AND scope_id = ?1",
+                        params![repo_slug],
+                    )?;
+                }
+            }
+
+            // Preserve operator feedback items while detaching their project/run references.
+            tx.execute(
+                "UPDATE feedback_items
+                 SET project_id = CASE WHEN project_id = ?1 THEN NULL ELSE project_id END,
+                     run_id = CASE
+                         WHEN run_id IN (
+                             SELECT r.id FROM runs r
+                             JOIN requirements req ON req.id = r.requirement_id
+                             WHERE req.project_id = ?1
+                         ) THEN NULL
+                         ELSE run_id
+                     END
+                 WHERE project_id = ?1
+                    OR run_id IN (
+                        SELECT r.id FROM runs r
+                        JOIN requirements req ON req.id = r.requirement_id
+                        WHERE req.project_id = ?1
+                    )",
+                params![project_id],
+            )?;
+
+            // Cascade delete project -> repositories, requirements, runs, plans, changes, attempts,
+            // artifacts, gates, waits, telemetry_events, task_memory, proposals, awareness, comments,
+            // tracker_sync_cursors, project_node_roots, repo_node_paths.
+            tx.execute("DELETE FROM projects WHERE id = ?1", params![project_id])?;
+
+            Ok(ProjectDeleteOutcome::Deleted {
+                deleted_repositories,
+                deleted_requirements: deleted_requirements as u32,
+                deleted_runs: deleted_runs as u32,
+            })
         })
     }
 

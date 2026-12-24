@@ -15,6 +15,7 @@
 	} from '$lib/harnesses';
 	import { buildTaskDisplaySummary, formatFriendlyStageName } from '$lib/task-display';
 	import { getWorkKindMeta } from '$lib/workflow-dag';
+	import MarkdownView from './MarkdownView.svelte';
 	import type {
 		AskQuestion,
 		GateRecord,
@@ -32,7 +33,6 @@
 	}
 	let { runId, onClose, onSelectRun, onResubmit }: Props = $props();
 
-	let dialogEl: HTMLDialogElement | undefined = $state();
 	let archivingRun = $state(false);
 
 	const run = $derived(
@@ -198,26 +198,14 @@
 		}
 	});
 
-	// Native <dialog> modal lifecycle: guarantees keyboard focus trap, inert background, and native Escape!
-	$effect(() => {
-		const el = dialogEl;
-		if (!el) return;
-		if (run && !el.open) {
-			el.showModal();
-		} else if (!run && el.open) {
-			el.close();
+	function handleWindowKeydown(ev: KeyboardEvent) {
+		if (ev.key !== 'Escape' || !runId) return;
+		// Let nested modal `<dialog open>` (e.g. MarkdownPopupModal) consume Escape first!
+		if (typeof document !== 'undefined' && document.querySelector('dialog[open]')) {
+			return;
 		}
-	});
-
-	function handleDialogCancel(ev: Event) {
 		ev.preventDefault();
 		onClose();
-	}
-
-	function handleBackdropClick(ev: MouseEvent) {
-		if (ev.target === dialogEl) {
-			onClose();
-		}
 	}
 
 	function attemptLabel(att: StageAttempt): string {
@@ -432,13 +420,13 @@
 	}
 </script>
 
-<!-- Native modal <dialog> for guaranteed focus trap, inert background, and native Escape (#29) -->
-<dialog
-	bind:this={dialogEl}
-	oncancel={handleDialogCancel}
-	onclick={handleBackdropClick}
+<svelte:window onkeydown={handleWindowKeydown} />
+
+<!-- Docked side panel on desktop (shrinks Kanban board alongside it so full board remains visible & clickable!),
+     slide-over drawer on compact screens (#29) -->
+<aside
 	aria-label="Task summary drawer"
-	class="m-0 ml-auto h-dvh max-h-none w-full max-w-[500px] border-0 border-l border-ctp-surface1 bg-ctp-mantle p-0 text-ctp-text shadow-2xl backdrop:bg-ctp-crust/60 backdrop:backdrop-blur-[1px] open:flex open:flex-col"
+	class="fixed inset-y-0 right-0 z-40 w-full max-w-[460px] lg:static lg:z-auto lg:w-[430px] xl:w-[470px] lg:shrink-0 lg:sticky lg:top-[calc(var(--factory-header-height,64px)+0.75rem)] h-dvh lg:h-[calc(100dvh-var(--factory-header-height,64px)-1.5rem)] lg:max-h-[calc(100dvh-var(--factory-header-height,64px)-1.5rem)] lg:rounded-xl border-l lg:border border-ctp-surface1 bg-ctp-mantle p-0 text-ctp-text shadow-xl flex flex-col overflow-hidden"
 >
 	{#if run && display}
 		<!-- Sticky Drawer Header -->
@@ -949,9 +937,15 @@
 												</ul>
 											{/if}
 											{#if chunk.details}
-												<p class="mt-1.5 rounded bg-ctp-base/80 p-2 text-[10.5px] text-ctp-subtext1 whitespace-pre-wrap">
-													{chunk.details}
-												</p>
+												<div class="mt-1.5 rounded bg-ctp-base/80 p-2">
+													<MarkdownView
+														content={chunk.details}
+														title={chunk.title}
+														subtitle="Briefing Details"
+														compact
+														allowPopup
+													/>
+												</div>
 											{/if}
 											{#if chunk.remember.length > 0}
 												<div class="mt-1 text-[10px] text-ctp-lavender">
@@ -1131,9 +1125,16 @@
 					<h3 class="text-[11px] font-semibold uppercase tracking-wider text-ctp-overlay1">
 						Goal
 					</h3>
-					<p class="rounded-lg border border-ctp-surface0 bg-ctp-base/70 p-2.5 text-ctp-subtext1 whitespace-pre-wrap line-clamp-5">
-						{requirement.description}
-					</p>
+					<div class="rounded-lg border border-ctp-surface0 bg-ctp-base/70 p-2.5">
+						<MarkdownView
+							content={requirement.description}
+							title={requirement.title}
+							subtitle={`Requirement · ${requirement.slug}`}
+							compact
+							allowPopup
+							maxHeightClass="max-h-36"
+						/>
+					</div>
 				</section>
 			{/if}
 
@@ -1270,5 +1271,24 @@
 				</dl>
 			</details>
 		</div>
+	{:else if runId}
+		<header class="shrink-0 border-b border-ctp-surface0 px-4 py-3.5 flex items-center justify-between gap-2">
+			<div class="min-w-0">
+				<h2 class="text-sm font-semibold text-ctp-text truncate">Task {runId}</h2>
+				<p class="text-xs text-ctp-subtext0">
+					{missionStore.loading || missionStore.reconnecting
+						? 'Syncing latest task state…'
+						: 'This run is no longer in the current snapshot (archived or deleted).'}
+				</p>
+			</div>
+			<button
+				type="button"
+				onclick={onClose}
+				aria-label="Close task drawer"
+				class="shrink-0 rounded-md border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2 py-1 text-xs text-ctp-subtext0 hover:text-ctp-text cursor-pointer"
+			>
+				✕
+			</button>
+		</header>
 	{/if}
-</dialog>
+</aside>
