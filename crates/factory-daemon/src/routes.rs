@@ -6174,16 +6174,28 @@ async fn delete_project(
     // any filesystem error aborts cleanly without leaving an unowned directory blocking strict scans!
     let mem_root = std::path::PathBuf::from(&pre_project.memory_root);
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let mut created_tombstones: Vec<std::path::PathBuf> = Vec::new();
+    // Track `(marker_path, previous_bytes)` so rollback removes newly created markers AND restores
+    // any overwritten existing markers byte-for-byte (P1 #3b & #3c)!
+    let mut staged_tombstones: Vec<(std::path::PathBuf, Option<Vec<u8>>)> = Vec::new();
+    let rollback_tombstones = |entries: &mut Vec<(std::path::PathBuf, Option<Vec<u8>>)>| {
+        for (p, prev) in entries.drain(..).rev() {
+            match prev {
+                Some(bytes) => {
+                    let _ = std::fs::write(p, bytes);
+                }
+                None => {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+    };
     let mut stage_tombstone =
         |dir: std::path::PathBuf, scope_kind: &'static str| -> Result<(), ApiError> {
             let meta = match std::fs::symlink_metadata(&dir) {
                 Ok(m) => m,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
                 Err(err) => {
-                    for p in created_tombstones.drain(..) {
-                        let _ = std::fs::remove_file(p);
-                    }
+                    rollback_tombstones(&mut staged_tombstones);
                     return Err(ApiError::Internal(format!(
                         "failed inspecting memory scope directory `{}`: {err}",
                         dir.display()
@@ -6194,14 +6206,29 @@ async fn delete_project(
                 return Ok(());
             }
             let marker_path = dir.join(factory_memory::RETIRED_MEMORY_SCOPE_MARKER);
-            let existed = match std::fs::symlink_metadata(&marker_path) {
+            let prev_bytes: Option<Vec<u8>> = match std::fs::symlink_metadata(&marker_path) {
                 Ok(m) => {
-                    // Never downgrade an existing `project_qualified` marker to `legacy_repo`!
+                    if m.file_type().is_symlink() || !m.is_file() {
+                        rollback_tombstones(&mut staged_tombstones);
+                        return Err(ApiError::Internal(format!(
+                            "retired memory tombstone `{}` is not a regular file",
+                            marker_path.display()
+                        )));
+                    }
+                    // Fail closed on unreadable existing markers (e.g. 0o200) so we NEVER
+                    // downgrade an unreadable `project_qualified` marker and can restore bytes on rollback!
+                    let bytes = match std::fs::read(&marker_path) {
+                        Ok(b) => b,
+                        Err(err) => {
+                            rollback_tombstones(&mut staged_tombstones);
+                            return Err(ApiError::Internal(format!(
+                                "failed reading existing retired memory tombstone `{}`: {err}",
+                                marker_path.display()
+                            )));
+                        }
+                    };
                     if scope_kind == "legacy_repo"
-                        && !m.file_type().is_symlink()
-                        && m.is_file()
-                        && let Ok(existing_raw) = std::fs::read_to_string(&marker_path)
-                        && serde_json::from_str::<serde_json::Value>(&existing_raw)
+                        && serde_json::from_slice::<serde_json::Value>(&bytes)
                             .ok()
                             .and_then(|v| {
                                 v.get("scope_kind")
@@ -6212,13 +6239,11 @@ async fn delete_project(
                     {
                         return Ok(());
                     }
-                    true
+                    Some(bytes)
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
                 Err(err) => {
-                    for p in created_tombstones.drain(..) {
-                        let _ = std::fs::remove_file(p);
-                    }
+                    rollback_tombstones(&mut staged_tombstones);
                     return Err(ApiError::Internal(format!(
                         "failed inspecting retired memory tombstone `{}`: {err}",
                         marker_path.display()
@@ -6233,17 +6258,13 @@ async fn delete_project(
             })
             .to_string();
             if let Err(err) = std::fs::write(&marker_path, &marker_body) {
-                for p in created_tombstones.drain(..) {
-                    let _ = std::fs::remove_file(p);
-                }
+                rollback_tombstones(&mut staged_tombstones);
                 return Err(ApiError::Internal(format!(
                     "failed writing retired memory tombstone at `{}`: {err}",
                     marker_path.display()
                 )));
             }
-            if !existed {
-                created_tombstones.push(marker_path);
-            }
+            staged_tombstones.push((marker_path, prev_bytes));
             Ok(())
         };
 
@@ -6292,9 +6313,7 @@ async fn delete_project(
             }))
         }
         other => {
-            for p in created_tombstones {
-                let _ = std::fs::remove_file(p);
-            }
+            rollback_tombstones(&mut staged_tombstones);
             match other? {
                 factory_store::ProjectDeleteOutcome::NotFound => Err(ApiError::NotFound(format!(
                     "project `{project_id}` not found"

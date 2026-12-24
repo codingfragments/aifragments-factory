@@ -905,5 +905,87 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
         "later repo-slug deletion MUST NOT downgrade existing project_qualified marker: {marker_after}"
     );
 
+    // (f) P1 #3b/c r4: Write-only (`0o200`) existing marker MUST fail closed (never downgraded), AND
+    //     overwriting an earlier existing marker MUST roll back to its exact previous bytes if a
+    //     later stage fails!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let root_rb = tmp.join("mem-root-rb");
+        let proj_rb_dir = root_rb.join("projects/rbproj");
+        let repo_rb_dir = root_rb.join("repos/rbproj");
+        std::fs::create_dir_all(&proj_rb_dir).unwrap();
+        std::fs::create_dir_all(&repo_rb_dir).unwrap();
+        let prev_proj_marker = r#"{"scope_kind":"project","sentinel":"keep_exact_previous_bytes"}"#;
+        let proj_marker_path = proj_rb_dir.join(factory_memory::RETIRED_MEMORY_SCOPE_MARKER);
+        let repo_marker_path = repo_rb_dir.join(factory_memory::RETIRED_MEMORY_SCOPE_MARKER);
+        std::fs::write(&proj_marker_path, prev_proj_marker).unwrap();
+        std::fs::write(&repo_marker_path, r#"{"scope_kind":"project_qualified"}"#).unwrap();
+
+        let src_rb = tmp.join("src-rb");
+        init_git_repo(&src_rb);
+        let p_rb: CreateProjectResponse = json_body(
+            app.clone()
+                .oneshot(
+                    Request::post("/api/projects")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&CreateProjectRequest {
+                                slug: "rbproj".into(),
+                                name: "RollbackProj".into(),
+                                memory_root: Some(root_rb.to_string_lossy().into_owned()),
+                                trust_project_pi: false,
+                                strict_arch_blocking: false,
+                                default_harness_id: None,
+                                repositories: vec![CreateRepositoryInput {
+                                    slug: "rbrepo".into(),
+                                    local_path: src_rb.to_string_lossy().into_owned(),
+                                    git_url: None,
+                                    rel_path: None,
+                                    default_branch: "main".into(),
+                                    arch_role: "web".into(),
+                                    in_repo_memory_paths: vec![],
+                                }],
+                            })
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+
+        // Make second marker (`repos/rbproj/.factory-retired`) write-only (`0o200`):
+        // Stage 1 overwrites `projects/rbproj/.factory-retired`, Stage 2 fails reading `0o200`
+        // -> MUST return 500, keep project in SQLite, keep `0o200` marker untouched, AND restore
+        // `projects/rbproj/.factory-retired` back to `prev_proj_marker`!
+        std::fs::set_permissions(&repo_marker_path, std::fs::Permissions::from_mode(0o200))
+            .unwrap();
+        let r_rb = app
+            .clone()
+            .oneshot(
+                Request::delete(format!("/api/projects/{}", p_rb.project.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        std::fs::set_permissions(&repo_marker_path, std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        assert_eq!(r_rb.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            std::fs::read_to_string(&proj_marker_path).unwrap(),
+            prev_proj_marker,
+            "earlier overwritten marker MUST be restored byte-for-byte on rollback"
+        );
+        assert!(
+            std::fs::read_to_string(&repo_marker_path)
+                .unwrap()
+                .contains("project_qualified"),
+            "write-only 0o200 marker MUST NOT be overwritten or downgraded"
+        );
+    }
+
     let _ = std::fs::remove_dir_all(&tmp);
 }
