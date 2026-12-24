@@ -52,8 +52,9 @@ describe('queued requirement edit & async comment draft helpers (Track 1B PR 2)'
 	});
 
 	it('normalizes labels with exact Rust validation rules (dedup, max 32, max 64 bytes, no control chars)', () => {
-		const ok = normalizeRequirementLabels([' billing ', 'reliability, p1', 'billing']);
-		expect(ok).toEqual({ ok: true, labels: ['billing', 'reliability, p1'] });
+		const ok = normalizeRequirementLabels([' billing ', 'reliability, p1', 'billing', '\uFEFFbilling']);
+		// Rust `str::trim()` excludes U+FEFF, so "\uFEFFbilling" stays distinct from "billing"!
+		expect(ok).toEqual({ ok: true, labels: ['billing', 'reliability, p1', '\uFEFFbilling'] });
 
 		const badControl = normalizeRequirementLabels(['bad\nlabel']);
 		expect(badControl.ok).toBe(false);
@@ -62,6 +63,16 @@ describe('queued requirement edit & async comment draft helpers (Track 1B PR 2)'
 			Array.from({ length: 33 }, (_, i) => `lbl-${i}`)
 		);
 		expect(tooMany.ok).toBe(false);
+
+		// UTF-8 byte-length parity: 151 `é` chars = 302 UTF-8 bytes (> 300 byte limit!)
+		const snap = createStaticDemoSnapshot();
+		const q = snap.requirements.find((r) => r.status === 'queued')!;
+		const base = createRequirementEditBaseline(q);
+		const overUtf8Title = buildDirtyRequirementPatch(base, {
+			...base,
+			title: 'é'.repeat(151)
+		});
+		expect(overUtf8Title.ok).toBe(false);
 	});
 
 	it('preserves another run draft and mid-flight edits when an async drawer comment save resolves (P1 #3)', () => {
@@ -91,15 +102,31 @@ describe('queued requirement edit & async comment draft helpers (Track 1B PR 2)'
 		});
 		expect(bad.ok).toBe(false);
 
+		const badRepo = await missionStore.updateRequirement(queued.id, {
+			target_repo_ids: ['repo-does-not-exist']
+		});
+		expect(badRepo.ok).toBe(false);
+
+		const badHarness = await missionStore.updateRequirement(queued.id, {
+			preferred_harness_id: 'unknown-harness'
+		});
+		expect(badHarness.ok).toBe(false);
+
+		const atlasRepo = missionStore.snapshot.repositories.find(
+			(r) => r.project_id === queued.project_id
+		)!;
 		const good = await missionStore.updateRequirement(queued.id, {
 			title: 'Backoff & DLQ alerts',
 			labels: [' billing ', 'billing', 'reliability, p1'],
+			target_repo_ids: [atlasRepo.slug, atlasRepo.id],
 			preferred_harness_id: '   '
 		});
 		expect(good.ok).toBe(true);
 		if (good.ok) {
 			expect(good.requirement.title).toBe('Backoff & DLQ alerts');
 			expect(good.requirement.labels).toEqual(['billing', 'reliability, p1']);
+			// Slug + ID deduplicated to canonical ID matching Rust `patch_requirement`!
+			expect(good.requirement.target_repo_ids).toEqual([atlasRepo.id]);
 			expect(good.requirement.preferred_harness_id).toBeNull();
 		}
 	});

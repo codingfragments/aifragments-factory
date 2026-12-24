@@ -309,7 +309,7 @@
 								>
 									{row.isArchived ? 'Restore' : 'Archive'}
 								</button>
-							{:else if !row.isTerminal && missionStore.canMutate}
+							{:else if !row.isTerminal && !row.isArchived && missionStore.canMutate}
 								<button
 									type="button"
 									disabled={isBusy}

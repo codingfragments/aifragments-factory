@@ -23,6 +23,25 @@ export function utf8ByteLength(value: string): number {
 }
 
 /**
+ * Mirror Rust `str::trim()` (Unicode `White_Space`, including U+0085 and excluding U+FEFF).
+ */
+export function rustTrim(value: string): string {
+	return value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '');
+}
+
+/** Mirror `crates/factory-daemon/src/state.rs::validate_safe_id`. */
+export function isValidSafeId(value: string): boolean {
+	return (
+		value.length >= 1 &&
+		value.length <= 128 &&
+		/^[A-Za-z0-9._-]+$/.test(value) &&
+		value !== '.' &&
+		value !== '..' &&
+		!value.includes('..')
+	);
+}
+
+/**
  * Mirror `crates/factory-daemon/src/routes.rs::normalize_requirement_labels` 1:1
  * (max 32 labels, each trimmed 1..=64 UTF-8 bytes with no control characters, exact deduplication).
  */
@@ -34,7 +53,7 @@ export function normalizeRequirementLabels(
 	}
 	const out: string[] = [];
 	for (const raw of labels) {
-		const trimmed = raw.trim();
+		const trimmed = rustTrim(raw);
 		const hasControl = [...trimmed].some((ch) => {
 			const cp = ch.codePointAt(0) ?? 0;
 			return cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f);
@@ -50,7 +69,7 @@ export function normalizeRequirementLabels(
 }
 
 export function normalizeOptionalPreferenceId(raw: string | null | undefined): string | null {
-	const trimmed = (raw ?? '').trim();
+	const trimmed = rustTrim(raw ?? '');
 	return trimmed.length > 0 ? trimmed : null;
 }
 
@@ -94,10 +113,10 @@ export function buildDirtyRequirementPatch(
 	const patch: PatchRequirementRequest = {};
 	let hasChanges = false;
 
-	const baseTitle = baseline.title.trim();
-	const nextTitle = draft.title.trim();
+	const baseTitle = rustTrim(baseline.title);
+	const nextTitle = rustTrim(draft.title);
 	if (draft.title !== baseline.title && nextTitle !== baseTitle) {
-		if (!nextTitle || nextTitle.length > 300) {
+		if (!nextTitle || utf8ByteLength(nextTitle) > 300) {
 			return {
 				ok: false,
 				error: 'requirement title must be 1..=300 non-empty characters'
@@ -112,7 +131,7 @@ export function buildDirtyRequirementPatch(
 		};
 	}
 
-	const nextDesc = draft.description.trim();
+	const nextDesc = rustTrim(draft.description);
 	if (draft.description !== baseline.description) {
 		if (utf8ByteLength(nextDesc) > 65_536) {
 			return { ok: false, error: 'requirement description exceeds 65536 bytes' };

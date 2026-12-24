@@ -589,7 +589,7 @@
 							Resubmit ↻
 						</button>
 					{/if}
-				{:else if !isTerminalRun && missionStore.canMutate}
+				{:else if !isTerminalRun && !isArchivedRun && missionStore.canMutate}
 					<button
 						type="button"
 						disabled={abortingRun}

@@ -4,8 +4,10 @@ import { deepClonePlain } from './harnesses';
 import { isBuiltinPersonaId } from './hub';
 import { SharedLiveTransport } from './live-sync';
 import {
+	isValidSafeId,
 	normalizeOptionalPreferenceId,
 	normalizeRequirementLabels,
+	rustTrim,
 	utf8ByteLength
 } from './requirement-edit';
 import {
@@ -820,12 +822,12 @@ export class FactoryMissionStore {
 				return { ok: false, error };
 			}
 			if (patch.title !== undefined) {
-				const trimmed = patch.title.trim();
-				if (!trimmed || trimmed.length > 300) {
+				const trimmed = rustTrim(patch.title);
+				if (!trimmed || utf8ByteLength(trimmed) > 300) {
 					return { ok: false, error: 'requirement title must be 1..=300 non-empty characters' };
 				}
 			}
-			if (patch.description !== undefined && utf8ByteLength(patch.description.trim()) > 65_536) {
+			if (patch.description !== undefined && utf8ByteLength(rustTrim(patch.description)) > 65_536) {
 				return { ok: false, error: 'requirement description exceeds 65536 bytes' };
 			}
 			let normalizedLabels: string[] | undefined;
@@ -834,18 +836,65 @@ export class FactoryMissionStore {
 				if (!norm.ok) return norm;
 				normalizedLabels = norm.labels;
 			}
-			if (patch.title !== undefined) req.title = patch.title.trim();
-			if (patch.description !== undefined) req.description = patch.description.trim();
+			let resolvedRepoIds: string[] | undefined;
+			if (patch.target_repo_ids !== undefined) {
+				const projRepos = this.snapshot.repositories.filter(
+					(r) => r.project_id === req.project_id
+				);
+				const resolved: string[] = [];
+				for (const sel of patch.target_repo_ids) {
+					const found = projRepos.find((r) => r.id === sel || r.slug === sel);
+					if (!found) {
+						return {
+							ok: false,
+							error: `repository \`${sel}\` not found in project \`${req.project_id}\``
+						};
+					}
+					if (!resolved.includes(found.id)) {
+						resolved.push(found.id);
+					}
+				}
+				resolvedRepoIds = resolved;
+			}
+			let normalizedWfId: string | null | undefined;
+			if (patch.preferred_workflow_id !== undefined) {
+				normalizedWfId = normalizeOptionalPreferenceId(patch.preferred_workflow_id);
+				if (normalizedWfId !== null && !isValidSafeId(normalizedWfId)) {
+					return {
+						ok: false,
+						error: `invalid preferred_workflow_id \`${normalizedWfId}\``
+					};
+				}
+			}
+			let normalizedHarnessId: string | null | undefined;
+			if (patch.preferred_harness_id !== undefined) {
+				normalizedHarnessId = normalizeOptionalPreferenceId(patch.preferred_harness_id);
+				if (normalizedHarnessId !== null) {
+					if (!isValidSafeId(normalizedHarnessId)) {
+						return {
+							ok: false,
+							error: `invalid preferred_harness_id \`${normalizedHarnessId}\``
+						};
+					}
+					const exists =
+						normalizedHarnessId === 'pi-plain' ||
+						(this.snapshot.harness_profiles ?? []).some((h) => h.id === normalizedHarnessId);
+					if (!exists) {
+						return {
+							ok: false,
+							error: `unknown preferred_harness_id \`${normalizedHarnessId}\``
+						};
+					}
+				}
+			}
+			if (patch.title !== undefined) req.title = rustTrim(patch.title);
+			if (patch.description !== undefined) req.description = rustTrim(patch.description);
 			if (patch.work_kind !== undefined) req.work_kind = patch.work_kind;
 			if (patch.priority !== undefined) req.priority = patch.priority;
 			if (normalizedLabels !== undefined) req.labels = normalizedLabels;
-			if (patch.target_repo_ids !== undefined) req.target_repo_ids = [...patch.target_repo_ids];
-			if (patch.preferred_workflow_id !== undefined) {
-				req.preferred_workflow_id = normalizeOptionalPreferenceId(patch.preferred_workflow_id);
-			}
-			if (patch.preferred_harness_id !== undefined) {
-				req.preferred_harness_id = normalizeOptionalPreferenceId(patch.preferred_harness_id);
-			}
+			if (resolvedRepoIds !== undefined) req.target_repo_ids = resolvedRepoIds;
+			if (normalizedWfId !== undefined) req.preferred_workflow_id = normalizedWfId;
+			if (normalizedHarnessId !== undefined) req.preferred_harness_id = normalizedHarnessId;
 			if (patch.archive) {
 				req.status = 'archived';
 			}

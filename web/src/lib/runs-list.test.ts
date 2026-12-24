@@ -12,9 +12,15 @@ describe('runs-list helpers (Track 1B PR 2)', () => {
 	it('builds enriched rows, filters by status/project/workflow/query, and excludes archived runs from non-archived buckets', () => {
 		const snap = createStaticDemoSnapshot();
 
-		// Mark one terminal run as archived to verify bucket separation
+		// Seed a second completed (non-archived) run so BOTH archived AND terminal buckets are non-empty!
 		const doneRun = snap.runs.find((r) => r.status === 'completed')!;
-		doneRun.archived_at_ms = Date.now() - 10_000;
+		const archivedDoneRun = {
+			...doneRun,
+			id: 'run-archived-done',
+			archived_at_ms: Date.now() - 10_000,
+			updated_at_ms: doneRun.updated_at_ms - 5_000
+		};
+		snap.runs.push(archivedDoneRun);
 
 		const rows = buildRunListRows(snap);
 		const counts = countRunListStatusBuckets(rows, {
@@ -23,7 +29,8 @@ describe('runs-list helpers (Track 1B PR 2)', () => {
 			query: ''
 		});
 
-		expect(counts.archived).toBeGreaterThanOrEqual(1);
+		expect(counts.archived).toBe(1);
+		expect(counts.terminal).toBeGreaterThanOrEqual(1);
 		expect(counts.all).toBe(snap.runs.length - counts.archived);
 
 		const archivedOnly = filterAndSortRunRows(rows, {
@@ -33,7 +40,7 @@ describe('runs-list helpers (Track 1B PR 2)', () => {
 			status: 'archived',
 			sort: 'updated_desc'
 		});
-		expect(archivedOnly.some((r) => r.run.id === doneRun.id)).toBe(true);
+		expect(archivedOnly.some((r) => r.run.id === archivedDoneRun.id)).toBe(true);
 
 		const allNonArchived = filterAndSortRunRows(rows, {
 			projectId: 'all',
@@ -42,20 +49,35 @@ describe('runs-list helpers (Track 1B PR 2)', () => {
 			status: 'all',
 			sort: 'attention_first'
 		});
-		expect(allNonArchived.some((r) => r.run.id === doneRun.id)).toBe(false);
+		expect(allNonArchived.some((r) => r.run.id === archivedDoneRun.id)).toBe(false);
 		// Attention-needing runs must sort ahead of quiet active/terminal runs
 		expect(allNonArchived[0].needsAttention).toBe(true);
 
-		// Directly exercise active, attention, terminal, project, workflow, requirement-archived, created_desc, cost_desc!
+		// Directly exercise active, attention, terminal, project, workflow, requirement-archived, updated_desc, created_desc, cost_desc!
 		const reqArchivedRun = snap.runs.find(
 			(r) =>
 				r.id !== doneRun.id &&
+				r.id !== archivedDoneRun.id &&
 				r.status !== 'completed' &&
 				snap.requirements.find((req) => req.id === r.requirement_id)?.project_id !== 'proj-atlas'
 		)!;
 		const reqObj = snap.requirements.find((r) => r.id === reqArchivedRun.requirement_id)!;
 		reqObj.status = 'archived';
 		const rows2 = buildRunListRows(snap);
+
+		const updatedDesc = filterAndSortRunRows(rows2, {
+			projectId: 'all',
+			workflowId: 'all',
+			query: '',
+			status: 'all',
+			sort: 'updated_desc'
+		});
+		expect(updatedDesc.length).toBeGreaterThanOrEqual(2);
+		for (let i = 1; i < updatedDesc.length; i += 1) {
+			expect(updatedDesc[i - 1].run.updated_at_ms).toBeGreaterThanOrEqual(
+				updatedDesc[i].run.updated_at_ms
+			);
+		}
 
 		const archivedBucket = filterAndSortRunRows(rows2, {
 			projectId: 'all',
@@ -100,6 +122,8 @@ describe('runs-list helpers (Track 1B PR 2)', () => {
 			status: 'terminal',
 			sort: 'updated_desc'
 		});
+		expect(terminalBucket.length).toBeGreaterThan(0);
+		expect(terminalBucket.some((r) => r.run.id === doneRun.id)).toBe(true);
 		expect(terminalBucket.every((r) => r.isTerminal && !r.isArchived)).toBe(true);
 
 		const projFiltered = filterAndSortRunRows(rows2, {
@@ -219,13 +243,22 @@ describe('runs-list helpers (Track 1B PR 2)', () => {
 		expect(copy.extraBranches).toContain('feat/unique-copy-branch-42');
 		expect(copy.worktree).toBe(targetRun.workspace.active_cwd);
 
-		const filter: RunListFilterState = {
+		const baseFilter: Omit<RunListFilterState, 'query'> = {
 			projectId: 'all',
 			workflowId: 'all',
-			query: '#777',
 			status: 'all',
 			sort: 'updated_desc'
 		};
-		expect(filterAndSortRunRows(rows, filter).map((r) => r.run.id)).toEqual([targetRun.id]);
+		expect(filterAndSortRunRows(rows, { ...baseFilter, query: '#777' }).map((r) => r.run.id)).toEqual([
+			targetRun.id
+		]);
+		expect(
+			filterAndSortRunRows(rows, { ...baseFilter, query: 'unique-copy-branch-42' }).map(
+				(r) => r.run.id
+			)
+		).toEqual([targetRun.id]);
+		expect(
+			filterAndSortRunRows(rows, { ...baseFilter, query: targetRun.id }).map((r) => r.run.id)
+		).toEqual([targetRun.id]);
 	});
 });
