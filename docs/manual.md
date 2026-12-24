@@ -379,6 +379,14 @@ Custom Workflow v2 YAML (`version: 2`) exposes three primary configuration level
 - **Universal XSS-Safe Markdown Rendering & Popup Reader (`fb-a75b0677`):**
   - Requirement descriptions, briefing chunk details, Markdown stage artifacts (`*.md`), assistant session bubbles, and Hub Memory Docs render via structured Markdown (headings, GFM tables, blockquotes, task lists, code blocks, safe links) with a **⤢ Expand** popup reader modal (`Rendered` / `Raw` + Copy).
 
+### 3.8 Two-Level Left Sidebar Navigation & Effective Project Config Explorer (`#30`, `#33`)
+- **Two-Level Collapsible Left Sidebar (`#30`):**
+  - Replaces the top navigation bar with a full-height collapsible left sidebar (`236px` expanded ↔ `60px` icon rail, persisted in `localStorage`; native modal drawer on mobile viewports).
+  - Level 1 sections (**Board**, **Active Runs**, **Factory Hub**) expand to Level 2 active runs and all 8 Hub pillars (`/hub?tab=...`), with a persistent footer housing the **Attention Inbox** jump-list modal, Live/Demo switcher, theme toggle, and Feedback drawer trigger.
+- **Read-Only Effective Project Config Explorer (`#33`):**
+  - Available under **Factory Hub → Projects → Effective Config Explorer** for any selected Project.
+  - Displays the resolved effective workflow (including stage-level harness overrides), effective harness & online/offline worker node eligibility, applicable fallback rules, per-persona resolved model chains, merged 3-layer MCP allowlist (`harness_type − declined + profile + persona`), project-applicable memory counts & `in_repo_memory_paths`, and Coordinator plugin statuses, with a 1-click **Copy JSON** export.
+
 ---
 
 ## 4. Regenerating Documentation Screenshots (Contributors)

@@ -1,5 +1,5 @@
 import { runNeedsAttention } from './board';
-import type { FactorySnapshot, Run } from './generated';
+import type { ChangeRepoPr, FactorySnapshot, Run } from './generated';
 import { formatFriendlyStageName } from './task-display';
 
 export interface AttentionInboxItem {
@@ -32,9 +32,24 @@ function isTerminalStatus(status: Run['status']): boolean {
 }
 
 /**
+ * Mirror `board.ts`'s active-plan PR selection so superseded-plan PR conflicts never surface as
+ * stale current attention in the sidebar or Attention Inbox (Track 1B P1 #5).
+ */
+function activePlanPrsForRun(snapshot: FactorySnapshot, runId: string): ChangeRepoPr[] {
+	const runPlans = snapshot.plans
+		.filter((p) => p.run_id === runId)
+		.sort((a, b) => b.version - a.version);
+	const activePlan = runPlans.find((p) => p.status === 'active') ?? runPlans[0];
+	return activePlan
+		? snapshot.change_repo_prs.filter((p) => p.run_id === runId && p.plan_id === activePlan.id)
+		: snapshot.change_repo_prs.filter((p) => p.run_id === runId);
+}
+
+/**
  * Build the prioritized Attention Inbox list for the sidebar jump-list (`#30` / Track 1B).
- * Includes every non-terminal Run requiring operator action (NeedsIntervention, Human Takeover,
- * pending Gate, or stacked PR restack conflict), sorted by severity then recency.
+ * Includes every non-terminal, non-archived Run requiring operator action (NeedsIntervention,
+ * Human Takeover, pending Gate, or active-plan stacked PR restack conflict), sorted by severity
+ * then recency.
  */
 export function buildAttentionInbox(snapshot: FactorySnapshot): AttentionInboxItem[] {
 	const reqById = new Map(snapshot.requirements.map((r) => [r.id, r]));
@@ -42,14 +57,14 @@ export function buildAttentionInbox(snapshot: FactorySnapshot): AttentionInboxIt
 	const items: AttentionInboxItem[] = [];
 
 	for (const run of snapshot.runs) {
-		if (isTerminalStatus(run.status)) continue;
+		if (isTerminalStatus(run.status) || run.archived_at_ms != null) continue;
 		const req = reqById.get(run.requirement_id);
 		if (req?.status === 'archived') continue;
 		const proj = req ? projById.get(req.project_id) : undefined;
 		const pendingGates = snapshot.gates.filter(
 			(g) => g.run_id === run.id && g.status === 'pending'
 		);
-		const runPrs = snapshot.change_repo_prs.filter((p) => p.run_id === run.id);
+		const runPrs = activePlanPrsForRun(snapshot, run.id);
 		const hasConflict = runPrs.some((p) => p.restack_state === 'conflict');
 		if (!runNeedsAttention(run, pendingGates, runPrs)) continue;
 
@@ -134,7 +149,7 @@ export function buildSidebarActiveRuns(
 		const pendingGates = snapshot.gates.filter(
 			(g) => g.run_id === run.id && g.status === 'pending'
 		);
-		const runPrs = snapshot.change_repo_prs.filter((p) => p.run_id === run.id);
+		const runPrs = activePlanPrsForRun(snapshot, run.id);
 		const needsAttention = runNeedsAttention(run, pendingGates, runPrs);
 		const hasConflict = runPrs.some((p) => p.restack_state === 'conflict');
 		const attentionTone: 'red' | 'mauve' | 'yellow' | null = !needsAttention

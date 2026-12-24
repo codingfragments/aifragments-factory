@@ -44,19 +44,11 @@
 		memoryDocsRevision,
 		parsePersonaFormDraft,
 		personaToFormDraft,
+		resolveHubTab,
+		type HubTab,
 		type PersonaFormDraft
 	} from '$lib/hub';
 	import { missionStore } from '$lib/store.svelte';
-
-	type HubTab =
-		| 'projects'
-		| 'personas'
-		| 'harnesses'
-		| 'workflows'
-		| 'skills'
-		| 'memory'
-		| 'nodes'
-		| 'telemetry';
 
 	let nodeTestModalOpen = $state(false);
 	let nodeTestModalNodeId = $state<string | null>(null);
@@ -122,38 +114,9 @@
 			ngSaving = false;
 		}
 	}
-	const VALID_TABS: readonly HubTab[] = [
-		'projects',
-		'personas',
-		'harnesses',
-		'workflows',
-		'skills',
-		'memory',
-		'nodes',
-		'telemetry'
-	];
-
-	function resolveTabFromUrl(): HubTab {
-		const raw = page.url.searchParams.get('tab');
-		if (raw === 'models') return 'harnesses';
-		if (raw && (VALID_TABS as readonly string[]).includes(raw)) {
-			return raw as HubTab;
-		}
-		return 'personas';
-	}
-
-	let activeTab = $state<HubTab>(resolveTabFromUrl());
-
-	// Keep `activeTab` synced with sidebar Level 2 `/hub?tab=...` navigation (#30)!
-	$effect(() => {
-		const nextTab = resolveTabFromUrl();
-		if (nextTab !== activeTab) {
-			activeTab = nextTab;
-		}
-	});
+	const activeTab = $derived<HubTab>(resolveHubTab(page.url.searchParams.get('tab')));
 
 	function selectHubTab(tab: HubTab) {
-		activeTab = tab;
 		const url = new URL(page.url);
 		url.searchParams.set('tab', tab);
 		void goto(url.pathname + url.search, {
