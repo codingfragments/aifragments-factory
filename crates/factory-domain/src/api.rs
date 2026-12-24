@@ -213,6 +213,17 @@ pub struct CreateProjectResponse {
     pub repositories: Vec<Repository>,
 }
 
+/// Response for `DELETE /api/projects/{id}` (Track 1A / `fb-047ebbda`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct DeleteProjectResponse {
+    pub ok: bool,
+    pub project_id: String,
+    pub deleted_repositories: u32,
+    pub deleted_requirements: u32,
+    pub deleted_runs: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct StartRequirementRequest {

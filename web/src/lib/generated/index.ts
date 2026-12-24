@@ -44,6 +44,7 @@ export type * from './DeleteHarnessFallbackRuleResponse';
 export type * from './DeleteHarnessProfileResponse';
 export type * from './DeleteNodeGroupResponse';
 export type * from './DeletePersonaResponse';
+export type * from './DeleteProjectResponse';
 export type * from './DeliveryConfig';
 export type * from './ExportBundleData';
 export type * from './ExportBundleScope';

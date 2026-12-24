@@ -9,9 +9,10 @@
 		buildGrillGateResponse,
 		questionHasExplicitAnswer as sharedQuestionHasExplicitAnswer
 	} from '$lib/gate-answers';
-	import AnsiTerminalTail from '$lib/components/AnsiTerminalTail.svelte';
+	import MarkdownView from '$lib/components/MarkdownView.svelte';
 	import SessionChatViewer from '$lib/components/SessionChatViewer.svelte';
 	import TaskHistoryDag from '$lib/components/TaskHistoryDag.svelte';
+	import TerminalPopupModal from '$lib/components/TerminalPopupModal.svelte';
 	import { formatFriendlyStageName } from '$lib/task-display';
 	import {
 		isWorkflowExecutableHarness,
@@ -38,7 +39,23 @@
 	let intervening = $state<InterveneAction | null>(null);
 	let interveneError = $state<string | null>(null);
 	let selectedSessionAttemptId = $state<string>('');
-	let sessionPaneMode = $state<'split' | 'chat' | 'terminal'>('split');
+	let terminalPopupOpen = $state<boolean>(false);
+
+	// Anti-flicker (`fb-80ecbfd3`): pin the viewed attempt once initialized so background stage
+	// transitions NEVER yank the user out of what they are reading — show a "Jump to latest" pill instead!
+	let lastInitializedSessionRunId = $state<string>('');
+	$effect(() => {
+		const rid = runId;
+		if (rid !== lastInitializedSessionRunId) {
+			lastInitializedSessionRunId = rid;
+			selectedSessionAttemptId = '';
+			terminalPopupOpen = false;
+		}
+		if (!selectedSessionAttemptId && attempts.length > 0) {
+			const latestHarness = [...attempts].reverse().find((a) => a.stage_kind === 'harness');
+			selectedSessionAttemptId = (latestHarness ?? attempts[attempts.length - 1]).id;
+		}
+	});
 
 	const selectedSessionAttempt = $derived.by(() => {
 		if (selectedSessionAttemptId) {
@@ -48,6 +65,17 @@
 		const latestHarness = [...attempts].reverse().find((a) => a.stage_kind === 'harness');
 		return latestHarness ?? latestAttempt ?? null;
 	});
+	const latestSessionCandidate = $derived.by(() => {
+		const latestHarness = [...attempts].reverse().find((a) => a.stage_kind === 'harness');
+		return latestHarness ?? latestAttempt ?? null;
+	});
+	const hasNewerAttemptAvailable = $derived.by(() =>
+		Boolean(
+			latestSessionCandidate &&
+				selectedSessionAttempt &&
+				latestSessionCandidate.id !== selectedSessionAttempt.id
+		)
+	);
 
 	async function triggerIntervention(action: InterveneAction) {
 		if (!run || intervening) return;
@@ -220,66 +248,93 @@
 		}
 	}
 
+	// Anti-flicker (`fb-80ecbfd3`): Split active-run event loading from gate artifact/concurrency
+	// preloading so background SSE snapshot refreshes NEVER re-fetch events or already-loaded artifacts!
 	$effect(() => {
-		missionStore.setActiveRunId(runId || null);
-		if (runId && !missionStore.staticMode) {
-			void missionStore.loadRunEvents(runId);
-		}
-		// Pre-load artifacts linked to any pending StageApproval or HumanStageDecision gate
-		let needsStructuredConcurrency = false;
-		for (const g of pendingGates) {
-			if (g.request.type === 'stage_approval' || g.request.type === 'human_stage_decision') {
-				for (const artId of g.request.artifact_ids) {
-					void missionStore.loadArtifactContent(artId);
-					const artMeta = missionStore.snapshot.artifacts.find((a) => a.id === artId);
-					if (artMeta?.name === 'plan-concurrency-report.json') {
-						needsStructuredConcurrency = true;
-					}
-				}
-				if (
-					g.request.type === 'human_stage_decision' &&
-					(g.request.concurrency_review_required || g.request.allow_plan_edit)
-				) {
-					needsStructuredConcurrency = true;
-				}
-			}
-		}
-		// P1 #4 & P1 #5: Load full untruncated structured concurrency report keyed by `reqRunId`
-		// so large plans (>256 KiB artifact cap) render ALL structured findings and Run navigation
-		// never leaks stale reports or suppresses errors!
-		const reqRunId = runId;
-		if (needsStructuredConcurrency && reqRunId && !missionStore.staticMode) {
-			let cancelled = false;
-			factoryApi
-				.getRunConcurrencyReport(reqRunId)
-				.then((rep) => {
-					if (!cancelled) {
-						structuredConcurrencyByRun = { ...structuredConcurrencyByRun, [reqRunId]: rep };
-						structuredConcurrencyErrorByRun = {
-							...structuredConcurrencyErrorByRun,
-							[reqRunId]: null
-						};
-					}
-				})
-				.catch((err) => {
-					if (!cancelled) {
-						// Clear any stale cached report for this Run so the error banner is never suppressed!
-						structuredConcurrencyByRun = { ...structuredConcurrencyByRun, [reqRunId]: null };
-						structuredConcurrencyErrorByRun = {
-							...structuredConcurrencyErrorByRun,
-							[reqRunId]:
-								err instanceof Error
-									? err.message
-									: 'Failed to load structured concurrency report'
-						};
-					}
-				});
-			return () => {
-				cancelled = true;
-				missionStore.setActiveRunId(null);
-			};
+		const rid = runId;
+		const isStatic = missionStore.staticMode;
+		missionStore.setActiveRunId(rid || null);
+		if (rid && !isStatic) {
+			void missionStore.loadRunEvents(rid);
 		}
 		return () => missionStore.setActiveRunId(null);
+	});
+
+	const pendingGateArtifactIdsKey = $derived(
+		pendingGates
+			.flatMap((g) =>
+				g.request.type === 'stage_approval' || g.request.type === 'human_stage_decision'
+					? g.request.artifact_ids
+					: []
+			)
+			.sort()
+			.join(',')
+	);
+	const needsStructuredConcurrencyForRun = $derived(
+		pendingGates.some((g) => {
+			if (g.request.type === 'stage_approval') {
+				return g.request.artifact_ids.some(
+					(id) =>
+						missionStore.snapshot.artifacts.find((a) => a.id === id)?.name ===
+						'plan-concurrency-report.json'
+				);
+			}
+			if (g.request.type === 'human_stage_decision') {
+				return (
+					g.request.concurrency_review_required ||
+					g.request.allow_plan_edit ||
+					g.request.artifact_ids.some(
+						(id) =>
+							missionStore.snapshot.artifacts.find((a) => a.id === id)?.name ===
+							'plan-concurrency-report.json'
+					)
+				);
+			}
+			return false;
+		})
+	);
+
+	$effect(() => {
+		const idsKey = pendingGateArtifactIdsKey;
+		if (!idsKey) return;
+		for (const artId of idsKey.split(',')) {
+			if (artId && !missionStore.artifactContents[artId]) {
+				void missionStore.loadArtifactContent(artId);
+			}
+		}
+	});
+
+	$effect(() => {
+		const reqRunId = runId;
+		const needed = needsStructuredConcurrencyForRun;
+		if (!needed || !reqRunId || missionStore.staticMode) return;
+		let cancelled = false;
+		factoryApi
+			.getRunConcurrencyReport(reqRunId)
+			.then((rep) => {
+				if (!cancelled) {
+					structuredConcurrencyByRun = { ...structuredConcurrencyByRun, [reqRunId]: rep };
+					structuredConcurrencyErrorByRun = {
+						...structuredConcurrencyErrorByRun,
+						[reqRunId]: null
+					};
+				}
+			})
+			.catch((err) => {
+				if (!cancelled) {
+					structuredConcurrencyByRun = { ...structuredConcurrencyByRun, [reqRunId]: null };
+					structuredConcurrencyErrorByRun = {
+						...structuredConcurrencyErrorByRun,
+						[reqRunId]:
+							err instanceof Error
+								? err.message
+								: 'Failed to load structured concurrency report'
+					};
+				}
+			});
+		return () => {
+			cancelled = true;
+		};
 	});
 
 	function tryParseArchReport(raw: string | undefined): ArchCheckReport | null {
@@ -680,9 +735,12 @@
 
 				<div class="text-sm font-medium text-ctp-text">{requirement.title}</div>
 				{#if requirement.description.trim()}
-					<p class="whitespace-pre-wrap text-xs leading-relaxed text-ctp-subtext1">
-						{requirement.description}
-					</p>
+					<MarkdownView
+						content={requirement.description}
+						title={requirement.title}
+						subtitle={`Requirement · ${requirement.slug}`}
+						allowPopup
+					/>
 				{:else}
 					<p class="text-xs italic text-ctp-overlay1">No description was provided.</p>
 				{/if}
@@ -1059,7 +1117,15 @@
 											</ul>
 										{/if}
 										{#if chunk.details}
-											<p class="text-[11px] text-ctp-subtext0 whitespace-pre-wrap">{chunk.details}</p>
+											<div class="rounded bg-ctp-base/70 p-2">
+												<MarkdownView
+													content={chunk.details}
+													title={chunk.title}
+													subtitle="Briefing Details"
+													compact
+													allowPopup
+												/>
+											</div>
 										{/if}
 										{#if chunk.remember.length > 0}
 											<div class="text-[11px] text-ctp-green">
@@ -1240,8 +1306,21 @@
 														{/each}
 													</div>
 												{:else if loaded}
-													<pre
-														class="max-h-56 overflow-auto rounded bg-ctp-mantle p-2.5 font-mono text-[11px] text-ctp-subtext1 whitespace-pre-wrap">{loaded.content}</pre>
+													{#if art.name.endsWith('.md')}
+														<div class="rounded bg-ctp-mantle p-2.5">
+															<MarkdownView
+																content={loaded.content}
+																title={art.name}
+																subtitle={art.rel_path}
+																compact
+																allowPopup
+																maxHeightClass="max-h-56"
+															/>
+														</div>
+													{:else}
+														<pre
+															class="max-h-56 overflow-auto rounded bg-ctp-mantle p-2.5 font-mono text-[11px] text-ctp-subtext1 whitespace-pre-wrap">{loaded.content}</pre>
+													{/if}
 												{:else}
 													<div class="text-[11px] text-ctp-overlay1">Loading artifact content…</div>
 												{/if}
@@ -1411,8 +1490,21 @@
 														{/each}
 													</div>
 												{:else if loaded}
-													<pre
-														class="max-h-52 overflow-auto rounded bg-ctp-mantle p-2 font-mono text-[11px] text-ctp-subtext1 whitespace-pre-wrap">{loaded.content}</pre>
+													{#if art.name.endsWith('.md')}
+														<div class="rounded bg-ctp-mantle p-2">
+															<MarkdownView
+																content={loaded.content}
+																title={art.name}
+																subtitle={art.rel_path}
+																compact
+																allowPopup
+																maxHeightClass="max-h-52"
+															/>
+														</div>
+													{:else}
+														<pre
+															class="max-h-52 overflow-auto rounded bg-ctp-mantle p-2 font-mono text-[11px] text-ctp-subtext1 whitespace-pre-wrap">{loaded.content}</pre>
+													{/if}
 												{:else}
 													<div class="text-[11px] text-ctp-overlay1">Loading artifact…</div>
 												{/if}
@@ -1724,12 +1816,13 @@
 			{/if}
 		</div>
 
-		<!-- PR 2 (`fb-5451490a`): Full-Screen Chat Session Viewer + Colored ANSI Live Terminal Tail -->
+		<!-- PR 2 + Track 1A (`fb-5451490a`, `fb-46abeb9e`, `fb-80ecbfd3`): Clutter-free full-width
+		     Chat Session Viewer with on-demand Terminal Popup (zero background terminal polling!) -->
 		<section class="space-y-3" aria-label="Session History and Live Terminal">
 			<div class="flex flex-wrap items-center justify-between gap-2">
 				<div class="flex flex-wrap items-center gap-2 text-xs">
 					<h2 class="text-xs font-semibold uppercase tracking-wider text-ctp-subtext0">
-						Session &amp; Terminal
+						Session History
 					</h2>
 					{#if attempts.length > 0}
 						<label class="inline-flex items-center gap-1.5">
@@ -1749,52 +1842,41 @@
 							</select>
 						</label>
 					{/if}
+					{#if hasNewerAttemptAvailable && latestSessionCandidate}
+						<button
+							type="button"
+							onclick={() => {
+								selectedSessionAttemptId = latestSessionCandidate.id;
+							}}
+							class="inline-flex items-center gap-1 rounded-full border border-ctp-blue/50 bg-ctp-blue/15 hover:bg-ctp-blue/25 px-2.5 py-0.5 text-[11px] font-medium text-ctp-blue cursor-pointer"
+						>
+							Newer stage active ({formatFriendlyStageName(latestSessionCandidate.stage_id, latestSessionCandidate.stage_label)}) → Jump to latest
+						</button>
+					{/if}
 				</div>
 
-				<div class="inline-flex rounded-md border border-ctp-surface1 bg-ctp-mantle p-0.5 text-[11px]">
+				{#if selectedSessionAttempt}
+					{@const isSelectedLive =
+						selectedSessionAttempt.status === 'running' ||
+						selectedSessionAttempt.status === 'waiting_for_human' ||
+						selectedSessionAttempt.status === 'paused_for_takeover'}
 					<button
 						type="button"
-						aria-pressed={sessionPaneMode === 'split'}
-						onclick={() => (sessionPaneMode = 'split')}
-						class="rounded px-2.5 py-0.5 font-medium cursor-pointer {sessionPaneMode === 'split'
-							? 'bg-ctp-lavender/20 text-ctp-lavender'
-							: 'text-ctp-subtext0 hover:text-ctp-text'}"
+						onclick={() => (terminalPopupOpen = true)}
+						class="inline-flex items-center gap-1.5 rounded-md border border-ctp-surface1 bg-ctp-mantle hover:bg-ctp-surface0 px-3 py-1.5 text-xs font-medium text-ctp-text cursor-pointer"
 					>
-						Split View
+						<span class="font-mono text-ctp-green">&gt;_</span>
+						{isSelectedLive ? 'Open Live Terminal ⤢' : 'View Terminal Output ⤢'}
 					</button>
-					<button
-						type="button"
-						aria-pressed={sessionPaneMode === 'chat'}
-						onclick={() => (sessionPaneMode = 'chat')}
-						class="rounded px-2.5 py-0.5 font-medium cursor-pointer {sessionPaneMode === 'chat'
-							? 'bg-ctp-lavender/20 text-ctp-lavender'
-							: 'text-ctp-subtext0 hover:text-ctp-text'}"
-					>
-						Chat Only
-					</button>
-					<button
-						type="button"
-						aria-pressed={sessionPaneMode === 'terminal'}
-						onclick={() => (sessionPaneMode = 'terminal')}
-						class="rounded px-2.5 py-0.5 font-medium cursor-pointer {sessionPaneMode === 'terminal'
-							? 'bg-ctp-lavender/20 text-ctp-lavender'
-							: 'text-ctp-subtext0 hover:text-ctp-text'}"
-					>
-						Terminal Only
-					</button>
-				</div>
+				{/if}
 			</div>
 
-			{#key selectedSessionAttempt?.id ?? 'none'}
-				<div class="grid gap-4 {sessionPaneMode === 'split' ? 'xl:grid-cols-2' : 'grid-cols-1'}">
-					{#if sessionPaneMode !== 'terminal'}
-						<SessionChatViewer attempt={selectedSessionAttempt} />
-					{/if}
-					{#if sessionPaneMode !== 'chat'}
-						<AnsiTerminalTail attempt={selectedSessionAttempt} />
-					{/if}
-				</div>
-			{/key}
+			<SessionChatViewer attempt={selectedSessionAttempt} />
+			<TerminalPopupModal
+				open={terminalPopupOpen}
+				attempt={selectedSessionAttempt}
+				onClose={() => (terminalPopupOpen = false)}
+			/>
 		</section>
 
 		<div class="grid {historyView === 'list' ? 'lg:grid-cols-3' : 'lg:grid-cols-1'} gap-5">

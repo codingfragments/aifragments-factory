@@ -1798,4 +1798,63 @@ describe('Harness profiles & model catalog mode isolation (P0 #4 / P0 #5)', () =
 
 		followerB.disconnectSse();
 	});
+
+	it('Track 1A: deleteProject refuses active runs, deletes finished projects cleanly, and refreshState deduplicates unchanged snapshots', async () => {
+		const store = new FactoryMissionStore();
+		store.enableStaticDemoMode();
+
+		const proj = store.snapshot.projects[0];
+		// Active runs block deletion
+		const blocked = await store.deleteProject(proj.id);
+		expect(blocked.ok).toBe(false);
+		expect(store.snapshot.projects.some((p) => p.id === proj.id)).toBe(true);
+
+		// Mark all runs for this project terminal -> deletion succeeds cleanly!
+		const reqIds = new Set(
+			store.snapshot.requirements.filter((r) => r.project_id === proj.id).map((r) => r.id)
+		);
+		for (const r of store.snapshot.runs) {
+			if (reqIds.has(r.requirement_id)) {
+				r.status = 'completed';
+			}
+		}
+		const deleted = await store.deleteProject(proj.id);
+		expect(deleted.ok).toBe(true);
+		expect(store.snapshot.projects.some((p) => p.id === proj.id)).toBe(false);
+
+		// Anti-flicker (`fb-80ecbfd3`): identical consecutive live snapshots skip object reassignment,
+		// and same-mode reconnect does NOT bump `snapshotGeneration`!
+		const liveSnap = createStaticDemoSnapshot();
+		liveSnap.demo_mode = false;
+		vi.stubGlobal('EventSource', FakeEventSource);
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((input: string) => {
+				if (input.endsWith('/api/state')) {
+					return Promise.resolve(
+						new Response(JSON.stringify(liveSnap), {
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						})
+					);
+				}
+				return Promise.resolve(
+					new Response(JSON.stringify({ workflows: [], sessions: [] }), {
+						status: 200,
+						headers: { 'content-type': 'application/json' }
+					})
+				);
+			})
+		);
+
+		const liveStore = new FactoryMissionStore();
+		await liveStore.connectLive();
+		const snapRef1 = liveStore.snapshot;
+		const gen1 = liveStore.snapshotGeneration;
+		await liveStore.refreshState();
+		expect(liveStore.snapshot).toBe(snapRef1);
+		await liveStore.connectLive({ isRetry: true });
+		expect(liveStore.snapshotGeneration).toBe(gen1);
+		liveStore.disconnectSse();
+	});
 });

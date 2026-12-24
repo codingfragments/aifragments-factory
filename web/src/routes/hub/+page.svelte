@@ -5,6 +5,7 @@
 	import ActiveHarnessTestsStrip from '$lib/components/ActiveHarnessTestsStrip.svelte';
 	import HarnessModelsPanel from '$lib/components/HarnessModelsPanel.svelte';
 	import HarnessTestModal from '$lib/components/HarnessTestModal.svelte';
+	import MarkdownView from '$lib/components/MarkdownView.svelte';
 	import ProjectSettingsPanel from '$lib/components/ProjectSettingsPanel.svelte';
 	import WorkflowStepsDag from '$lib/components/WorkflowStepsDag.svelte';
 	import { resolveModelsForPersonaOnHarness } from '$lib/harnesses';
@@ -1637,7 +1638,14 @@
 								<div class="font-mono text-[11px] text-ctp-overlay1">
 									{doc.rel_path} · scope={doc.scope_id}
 								</div>
-								<p class="text-ctp-subtext1 leading-relaxed">{doc.body}</p>
+								<MarkdownView
+									content={doc.body}
+									title={doc.title}
+									subtitle={`${doc.layer} · ${doc.rel_path}`}
+									compact
+									allowPopup
+									maxHeightClass="max-h-48"
+								/>
 							</div>
 						{/each}
 					</div>

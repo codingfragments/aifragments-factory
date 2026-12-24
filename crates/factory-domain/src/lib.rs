@@ -654,6 +654,7 @@ mod tests {
         StageTerminalResponse::export_all_to(&out_dir).expect("export StageTerminalResponse");
         ArchiveRunRequest::export_all_to(&out_dir).expect("export ArchiveRunRequest");
         ArchiveRunResponse::export_all_to(&out_dir).expect("export ArchiveRunResponse");
+        DeleteProjectResponse::export_all_to(&out_dir).expect("export DeleteProjectResponse");
         StageSendInputRequest::export_all_to(&out_dir).expect("export StageSendInputRequest");
         StageSendInputResponse::export_all_to(&out_dir).expect("export StageSendInputResponse");
 
@@ -679,6 +680,7 @@ mod tests {
             "CreateRunCommentRequest",
             "CreateFeedbackRequest",
             "DeleteHarnessProfileResponse",
+            "DeleteProjectResponse",
             "CreateProjectRequest",
             "BranchStrategy",
             "Change",

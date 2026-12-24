@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { formatRunStatus, formatStageKind, stageKindBadgeClasses } from '$lib/board';
 	import DagViewport from '$lib/components/DagViewport.svelte';
+	import MarkdownView from '$lib/components/MarkdownView.svelte';
 	import {
 		buildRunTaskDag,
 		nextBulkLaneCollapseState,
@@ -108,7 +109,9 @@
 			activeArtifactId = firstId;
 		}
 		for (const art of node.artifacts) {
-			void missionStore.loadArtifactContent(art.id);
+			if (!missionStore.artifactContents[art.id]) {
+				void missionStore.loadArtifactContent(art.id);
+			}
 		}
 	});
 
@@ -813,8 +816,21 @@
 											{/each}
 										</div>
 									{:else if loaded}
-										<pre
-											class="max-h-64 overflow-auto rounded bg-ctp-base p-2.5 font-mono text-[11px] text-ctp-subtext1 whitespace-pre-wrap">{loaded.content}</pre>
+										{#if art.name.endsWith('.md')}
+											<div class="rounded bg-ctp-base p-2.5">
+												<MarkdownView
+													content={loaded.content}
+													title={art.name}
+													subtitle={art.rel_path}
+													compact
+													allowPopup
+													maxHeightClass="max-h-64"
+												/>
+											</div>
+										{:else}
+											<pre
+												class="max-h-64 overflow-auto rounded bg-ctp-base p-2.5 font-mono text-[11px] text-ctp-subtext1 whitespace-pre-wrap">{loaded.content}</pre>
+										{/if}
 									{:else}
 										<div class="text-xs text-ctp-overlay1">Loading artifact content…</div>
 									{/if}

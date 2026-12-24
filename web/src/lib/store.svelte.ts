@@ -192,6 +192,8 @@ export class FactoryMissionStore {
 	private reconnectAttempt = 0;
 	private reconnectWakeHandler: (() => void) | null = null;
 	private staticDemoNoticeId: number | null = null;
+	/** Serialized copy of the most recently applied live snapshot to suppress no-op Svelte re-renders (`fb-80ecbfd3`). */
+	private lastLiveSnapshotJson: string | null = null;
 	private noticeCounter = 1;
 	/** Monotonic token incremented on every mode switch to invalidate all in-flight live requests (P1-10). */
 	private modeGeneration = 0;
@@ -310,6 +312,7 @@ export class FactoryMissionStore {
 		this.connected = false;
 		this.reconnecting = false;
 		this.hasLiveSnapshot = false;
+		this.lastLiveSnapshotJson = null;
 		this.reconnectAttempt = 0;
 		this.loading = false;
 		this.lastError = null;
@@ -347,8 +350,10 @@ export class FactoryMissionStore {
 			this.lastError = null;
 		}
 		// Never leak static demo fixtures into live mode; on retry preserve the last real live snapshot!
-		if (wasStatic || !this.hasLiveSnapshot) {
+		const didResetMode = wasStatic || !this.hasLiveSnapshot;
+		if (didResetMode) {
 			this.hasLiveSnapshot = false;
+			this.lastLiveSnapshotJson = null;
 			this.snapshot = createEmptyLiveSnapshot();
 			this.runEvents = {};
 			this.harnessCatalogs = {};
@@ -370,7 +375,11 @@ export class FactoryMissionStore {
 			this.reconnectAttempt = 0;
 			this.lastError = null;
 			this.clearReconnectLoop();
-			this.snapshotGeneration += 1;
+			// Anti-flicker (`fb-80ecbfd3`): ONLY advance `snapshotGeneration` on actual mode/cold-start
+			// transitions — NEVER on same-mode live reconnects so open Hub dialogs/searches stay open!
+			if (didResetMode) {
+				this.snapshotGeneration += 1;
+			}
 			void this.loadWorkflowCatalog();
 			void this.loadAllHarnessCatalogs();
 			void this.loadHarnessTests();
@@ -407,8 +416,16 @@ export class FactoryMissionStore {
 	 * (`connected` / `reconnecting`), which is strictly owned by `connectLive` & SSE open/error (P1 #3).
 	 */
 	private applyLiveSnapshot(snap: FactorySnapshot, broadcastIfLeader: boolean): void {
-		this.snapshot = snap;
+		const serialized = JSON.stringify(snap);
+		const changed = serialized !== this.lastLiveSnapshotJson;
+		if (changed) {
+			this.lastLiveSnapshotJson = serialized;
+			this.snapshot = snap;
+		}
 		this.hasLiveSnapshot = true;
+		if (!changed) {
+			return;
+		}
 		const validIds = new Set((snap.harness_profiles ?? []).map((h) => h.id));
 		const pruned: Record<string, HarnessCatalogSnapshot> = {};
 		for (const [k, v] of Object.entries(this.harnessCatalogs)) {
@@ -1997,6 +2014,75 @@ export class FactoryMissionStore {
 			const error = err instanceof Error ? err.message : String(err);
 			this.showNotice('error', 'Failed to update project settings', error);
 			return { ok: false, error };
+		}
+	}
+
+	async deleteProject(projectId: string): Promise<{ ok: boolean; error?: string }> {
+		if (!this.canMutate) {
+			return { ok: false, error: 'Wait for daemon connection before deleting a project.' };
+		}
+		if (this.staticMode) {
+			const proj = this.snapshot.projects.find((p) => p.id === projectId);
+			if (!proj) return { ok: false, error: `project \`${projectId}\` not found` };
+			const projReqIds = new Set(
+				this.snapshot.requirements.filter((r) => r.project_id === projectId).map((r) => r.id)
+			);
+			const activeRuns = this.snapshot.runs.filter(
+				(r) =>
+					projReqIds.has(r.requirement_id) &&
+					r.status !== 'completed' &&
+					r.status !== 'failed' &&
+					r.status !== 'cancelled'
+			);
+			if (activeRuns.length > 0) {
+				const msg = `Cannot delete project while ${activeRuns.length} active run(s) remain; abort or complete them first.`;
+				this.showNotice('error', 'Cannot delete active project (Demo)', msg);
+				return { ok: false, error: msg };
+			}
+			const deletedRunIds = new Set(
+				this.snapshot.runs.filter((r) => projReqIds.has(r.requirement_id)).map((r) => r.id)
+			);
+			this.snapshot.projects = this.snapshot.projects.filter((p) => p.id !== projectId);
+			this.snapshot.repositories = this.snapshot.repositories.filter(
+				(r) => r.project_id !== projectId
+			);
+			this.snapshot.requirements = this.snapshot.requirements.filter(
+				(r) => r.project_id !== projectId
+			);
+			this.snapshot.runs = this.snapshot.runs.filter((r) => !deletedRunIds.has(r.id));
+			this.snapshot.plans = this.snapshot.plans.filter((p) => !deletedRunIds.has(p.run_id));
+			this.snapshot.changes = this.snapshot.changes.filter((c) => !deletedRunIds.has(c.run_id));
+			this.snapshot.change_repo_prs = this.snapshot.change_repo_prs.filter(
+				(p) => !deletedRunIds.has(p.run_id)
+			);
+			this.snapshot.stage_attempts = this.snapshot.stage_attempts.filter(
+				(a) => !deletedRunIds.has(a.run_id)
+			);
+			this.snapshot.gates = this.snapshot.gates.filter((g) => !deletedRunIds.has(g.run_id));
+			this.snapshot.external_waits = this.snapshot.external_waits.filter(
+				(w) => !deletedRunIds.has(w.run_id)
+			);
+			this.showNotice('success', `Deleted project ${proj.name} (Demo)`);
+			return { ok: true };
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			const res = await factoryApi.deleteProject(projectId, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return { ok: false };
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return { ok: false };
+			this.showNotice(
+				'success',
+				'Project deleted',
+				`Removed ${res.deleted_repositories} repo(s), ${res.deleted_requirements} requirement(s), and ${res.deleted_runs} run(s) from Factory (source git repos on disk untouched).`
+			);
+			return { ok: true };
+		} catch (err) {
+			if (gen !== this.modeGeneration) return { ok: false };
+			const msg = err instanceof Error ? err.message : String(err);
+			this.showNotice('error', 'Failed to delete project', msg);
+			return { ok: false, error: msg };
 		}
 	}
 

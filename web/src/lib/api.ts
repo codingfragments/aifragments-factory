@@ -16,6 +16,7 @@ import type {
 	DeleteHarnessProfileResponse,
 	DeleteNodeGroupResponse,
 	DeletePersonaResponse,
+	DeleteProjectResponse,
 	FactorySettings,
 	FactorySnapshot,
 	FeedbackItem,
@@ -795,6 +796,20 @@ export const factoryApi = {
 			{
 				method: 'PUT',
 				body: JSON.stringify(payload),
+				signal
+			}
+		);
+	},
+
+	async deleteProject(
+		projectId: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<DeleteProjectResponse> {
+		return fetchJson<DeleteProjectResponse>(
+			`${base}/api/projects/${encodeURIComponent(projectId)}`,
+			{
+				method: 'DELETE',
 				signal
 			}
 		);

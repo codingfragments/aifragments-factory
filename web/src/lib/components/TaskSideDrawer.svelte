@@ -15,6 +15,7 @@
 	} from '$lib/harnesses';
 	import { buildTaskDisplaySummary, formatFriendlyStageName } from '$lib/task-display';
 	import { getWorkKindMeta } from '$lib/workflow-dag';
+	import MarkdownView from './MarkdownView.svelte';
 	import type {
 		AskQuestion,
 		GateRecord,
@@ -198,13 +199,14 @@
 		}
 	});
 
-	// Native <dialog> modal lifecycle: guarantees keyboard focus trap, inert background, and native Escape!
+	// Native <dialog> modal lifecycle: only close when `runId` is explicitly cleared (`fb-80ecbfd3`),
+	// never closing on transient snapshot updates!
 	$effect(() => {
 		const el = dialogEl;
 		if (!el) return;
 		if (run && !el.open) {
 			el.showModal();
-		} else if (!run && el.open) {
+		} else if (!runId && el.open) {
 			el.close();
 		}
 	});
@@ -949,9 +951,15 @@
 												</ul>
 											{/if}
 											{#if chunk.details}
-												<p class="mt-1.5 rounded bg-ctp-base/80 p-2 text-[10.5px] text-ctp-subtext1 whitespace-pre-wrap">
-													{chunk.details}
-												</p>
+												<div class="mt-1.5 rounded bg-ctp-base/80 p-2">
+													<MarkdownView
+														content={chunk.details}
+														title={chunk.title}
+														subtitle="Briefing Details"
+														compact
+														allowPopup
+													/>
+												</div>
 											{/if}
 											{#if chunk.remember.length > 0}
 												<div class="mt-1 text-[10px] text-ctp-lavender">
@@ -1131,9 +1139,16 @@
 					<h3 class="text-[11px] font-semibold uppercase tracking-wider text-ctp-overlay1">
 						Goal
 					</h3>
-					<p class="rounded-lg border border-ctp-surface0 bg-ctp-base/70 p-2.5 text-ctp-subtext1 whitespace-pre-wrap line-clamp-5">
-						{requirement.description}
-					</p>
+					<div class="rounded-lg border border-ctp-surface0 bg-ctp-base/70 p-2.5">
+						<MarkdownView
+							content={requirement.description}
+							title={requirement.title}
+							subtitle={`Requirement · ${requirement.slug}`}
+							compact
+							allowPopup
+							maxHeightClass="max-h-36"
+						/>
+					</div>
 				</section>
 			{/if}
 

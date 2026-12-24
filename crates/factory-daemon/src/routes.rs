@@ -84,7 +84,10 @@ pub fn api_router(state: Arc<AppState>) -> Router {
             put(put_update_harness_rule).delete(delete_harness_rule),
         )
         .route("/api/projects/{id}/harness", put(put_project_harness))
-        .route("/api/projects/{id}", put(put_update_project))
+        .route(
+            "/api/projects/{id}",
+            put(put_update_project).delete(delete_project),
+        )
         .route(
             "/api/projects/{project_id}/repositories/{repo_id}",
             put(put_update_repository_settings),
@@ -6071,6 +6074,60 @@ async fn put_project_harness(
         ok: true,
         project: updated,
     }))
+}
+
+/// Delete a Project and its SQLite-owned records (`DELETE /api/projects/{id}`, Track 1A / `fb-047ebbda`).
+/// Loopback-only (`403` on scoped tokens), refuses `409 Conflict` if any non-terminal Runs exist,
+/// and NEVER deletes or modifies user source git repositories on disk.
+async fn delete_project(
+    State(state): State<Arc<AppState>>,
+    Path(project_id): Path<String>,
+) -> ApiResult<Json<DeleteProjectResponse>> {
+    if state.demo_mode {
+        return Err(ApiError::BadRequest(
+            "Deleting projects is disabled in --demo mode.".into(),
+        ));
+    }
+    validate_safe_id(&project_id, "project_id")?;
+    let _sync_write = state.memory_sync_lock.write().await;
+
+    let outcome = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store.delete_project_atomic(&project_id)?
+    };
+
+    match outcome {
+        factory_store::ProjectDeleteOutcome::NotFound => Err(ApiError::NotFound(format!(
+            "project `{project_id}` not found"
+        ))),
+        factory_store::ProjectDeleteOutcome::HasActiveRuns { run_ids } => {
+            Err(ApiError::Conflict(format!(
+                "project `{project_id}` cannot be deleted while {} active run(s) remain ({}); abort or complete them first",
+                run_ids.len(),
+                run_ids.join(", ")
+            )))
+        }
+        factory_store::ProjectDeleteOutcome::Deleted {
+            deleted_repositories,
+            deleted_requirements,
+            deleted_runs,
+        } => {
+            state.broadcast(DaemonSseEvent::StateUpdated {
+                reason: "project_deleted".into(),
+                ts_ms: chrono::Utc::now().timestamp_millis(),
+            });
+            Ok(Json(DeleteProjectResponse {
+                ok: true,
+                project_id,
+                deleted_repositories,
+                deleted_requirements,
+                deleted_runs,
+            }))
+        }
+    }
 }
 
 async fn put_update_project(

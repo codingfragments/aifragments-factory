@@ -370,6 +370,15 @@ Custom Workflow v2 YAML (`version: 2`) exposes three primary configuration level
   - Predecessor (`← Resubmitted from ...`) and follow-up (`→ Follow-up: ...`) links appear on Board cards, the Task Side Drawer, `/runs/{id}`, and the DAG header.
   - CLI: `factory run resubmit <run_id> [--title ...] [--notes ...] [--workflow ...] [--harness ...]`.
 
+### 3.7 Project Deletion, Universal Markdown Reader & On-Demand Terminal Popup (Track 1A)
+- **Guarded Project Deletion (`DELETE /api/projects/{id}`, loopback-only, `fb-047ebbda`):**
+  - Available under **Factory Hub → Projects → Danger Zone** (requires typing the project slug to confirm).
+  - Strictly refuses (`409 Conflict`) while any non-terminal Run exists for the project. Removes project-owned SQLite records and project/repo FTS5 `memory_docs` atomically, detaches/preserves `feedback_items`, and **never** modifies or deletes your source git repositories on disk.
+- **On-Demand Terminal Popup (`fb-46abeb9e`):**
+  - On `/runs/{id}`, the Chat Session Viewer spans the full width without inline terminal clutter; clicking **Open Live Terminal ⤢** / **View Terminal Output ⤢** opens the colored ANSI terminal in a modal dialog that polls `/api/stages/{id}/terminal` strictly while open.
+- **Universal XSS-Safe Markdown Rendering & Popup Reader (`fb-a75b0677`):**
+  - Requirement descriptions, briefing chunk details, Markdown stage artifacts (`*.md`), assistant session bubbles, and Hub Memory Docs render via structured Markdown (headings, GFM tables, blockquotes, task lists, code blocks, safe links) with a **⤢ Expand** popup reader modal (`Rendered` / `Raw` + Copy).
+
 ---
 
 ## 4. Regenerating Documentation Screenshots (Contributors)
