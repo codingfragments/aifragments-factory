@@ -254,6 +254,25 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				preferred_harness_id: null,
 				external_metadata_json: null,
 				created_at_ms: BASE + 5_000
+			},
+			{
+				id: 'req-atlas-queued-intake',
+				project_id: 'proj-atlas',
+				slug: 'webhook-retry-backoff',
+				title: 'Add exponential backoff and dead-letter alerting for Stripe webhooks',
+				description:
+					'Queued backlog item ready for operator triage and editing before starting a pipeline.',
+				target_repo_ids: [],
+				workflow_family: 'feature-sdlc',
+				status: 'queued',
+				external_ref: null,
+				work_kind: 'feature',
+				priority: 'high',
+				labels: ['billing', 'reliability, p1'],
+				preferred_workflow_id: null,
+				preferred_harness_id: null,
+				external_metadata_json: null,
+				created_at_ms: BASE + 35_000
 			}
 		],
 		runs: [

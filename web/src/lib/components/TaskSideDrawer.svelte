@@ -14,7 +14,10 @@
 		resolveModelsForPersonaOnHarness
 	} from '$lib/harnesses';
 	import { buildTaskDisplaySummary, formatFriendlyStageName } from '$lib/task-display';
+	import { reconcileCommentDraftAfterSave } from '$lib/requirement-edit';
+	import { extractRunQuickCopyTargets } from '$lib/runs-list';
 	import { getWorkKindMeta } from '$lib/workflow-dag';
+	import CopyPill from './CopyPill.svelte';
 	import MarkdownView from './MarkdownView.svelte';
 	import type {
 		AskQuestion,
@@ -34,6 +37,11 @@
 	let { runId, onClose, onSelectRun, onResubmit }: Props = $props();
 
 	let archivingRun = $state(false);
+	let confirmingAbort = $state(false);
+	let abortReason = $state('');
+	let abortingRun = $state(false);
+	let commentDraftByRun = $state<Record<string, string>>({});
+	let savingComment = $state(false);
 
 	const run = $derived(
 		runId ? missionStore.snapshot.runs.find((r) => r.id === runId) ?? null : null
@@ -106,6 +114,14 @@
 			? missionStore.snapshot.gates.filter((g) => g.run_id === run.id && g.status === 'pending')
 			: []
 	);
+	const runComments = $derived(
+		run
+			? (missionStore.snapshot.run_comments ?? [])
+					.filter((c) => c.run_id === run.id)
+					.sort((a, b) => a.created_at_ms - b.created_at_ms)
+			: []
+	);
+	const copyTargets = $derived(run ? extractRunQuickCopyTargets(run, changePrs) : null);
 	const runSummary = $derived(
 		run
 			? (missionStore.snapshot.telemetry_summaries ?? []).find((s) => s.run_id === run.id)
@@ -187,8 +203,62 @@
 			steerTextByAttempt = {};
 			steering = false;
 			selectedSteerAttemptId = '';
+			confirmingAbort = false;
+			abortReason = '';
 		}
 	});
+
+	// Auto-clear Drawer abort confirmation if SSE transitions the run to terminal/archived!
+	$effect(() => {
+		if ((isTerminalRun || isArchivedRun || !missionStore.canMutate) && confirmingAbort) {
+			confirmingAbort = false;
+			abortReason = '';
+		}
+	});
+
+	async function handleDrawerAbortRun() {
+		if (!run || isTerminalRun || isArchivedRun || !missionStore.canMutate || abortingRun) return;
+		const targetRunId = run.id;
+		abortingRun = true;
+		try {
+			const ok = await missionStore.abortRun(targetRunId, abortReason.trim() || undefined);
+			if (ok && run?.id === targetRunId) {
+				confirmingAbort = false;
+				abortReason = '';
+			}
+		} finally {
+			abortingRun = false;
+		}
+	}
+
+	async function handleDrawerAddComment(ev: SubmitEvent) {
+		ev.preventDefault();
+		if (!run || savingComment) return;
+		const targetRunId = run.id;
+		const submittedRaw = commentDraftByRun[targetRunId] ?? '';
+		const body = submittedRaw.trim();
+		if (!body) return;
+		const stageId = latestAttempt?.stage_id ?? null;
+		const attemptId = latestAttempt?.id ?? null;
+		savingComment = true;
+		try {
+			const saved = await missionStore.addRunComment(targetRunId, body, {
+				stageId,
+				attemptId
+			});
+			if (saved) {
+				// P1 #3: Clear ONLY `targetRunId`'s draft and ONLY if still unchanged — never erasing
+				// another run's draft or text edited while the request was in flight!
+				commentDraftByRun = reconcileCommentDraftAfterSave(
+					commentDraftByRun,
+					targetRunId,
+					submittedRaw
+				);
+			}
+		} finally {
+			savingComment = false;
+		}
+	}
 
 	$effect(() => {
 		if (steerableAttempts.length > 0 && !steerableAttempts.some((a) => a.id === selectedSteerAttemptId)) {
@@ -519,8 +589,66 @@
 							Resubmit ↻
 						</button>
 					{/if}
+				{:else if !isTerminalRun && !isArchivedRun && missionStore.canMutate}
+					<button
+						type="button"
+						disabled={abortingRun}
+						onclick={() => {
+							confirmingAbort = !confirmingAbort;
+							abortReason = '';
+						}}
+						class="rounded-md border border-ctp-red/50 bg-ctp-red/12 hover:bg-ctp-red/22 px-2.5 py-1 font-medium text-ctp-status-red cursor-pointer disabled:opacity-50"
+					>
+						Abort Run
+					</button>
 				{/if}
 			</div>
+
+			{#if copyTargets}
+				<div class="flex flex-wrap items-center gap-1.5">
+					<CopyPill label="run" value={copyTargets.runId} compact />
+					{#if copyTargets.branch}
+						<CopyPill label="branch" value={copyTargets.branch} compact />
+					{/if}
+					{#if copyTargets.worktree}
+						<CopyPill label="cwd" value={copyTargets.worktree} compact />
+					{/if}
+				</div>
+			{/if}
+
+			{#if confirmingAbort && !isTerminalRun && !isArchivedRun && missionStore.canMutate}
+				<div class="rounded-lg border border-ctp-red/50 bg-ctp-red/10 p-2.5 space-y-2 text-xs">
+					<div class="font-medium text-ctp-status-red">
+						Abort this Run and archive its task?
+					</div>
+					<input
+						type="text"
+						bind:value={abortReason}
+						placeholder="Optional reason…"
+						class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2 py-1 text-xs text-ctp-text placeholder:text-ctp-overlay0"
+					/>
+					<div class="flex items-center gap-2">
+						<button
+							type="button"
+							disabled={abortingRun}
+							onclick={() => void handleDrawerAbortRun()}
+							class="rounded bg-ctp-red/85 hover:bg-ctp-red px-2.5 py-1 text-[11px] font-semibold text-ctp-crust cursor-pointer disabled:opacity-50"
+						>
+							{abortingRun ? 'Aborting…' : 'Confirm Abort'}
+						</button>
+						<button
+							type="button"
+							onclick={() => {
+								confirmingAbort = false;
+								abortReason = '';
+							}}
+							class="rounded border border-ctp-surface1 bg-ctp-base px-2 py-1 text-[11px] text-ctp-subtext1 hover:text-ctp-text cursor-pointer"
+						>
+							Cancel
+						</button>
+					</div>
+				</div>
+			{/if}
 		</header>
 
 		<!-- Scrollable Drawer Body -->
@@ -1228,6 +1356,59 @@
 					</div>
 				</form>
 			{/if}
+
+			<!-- Inline Operator Comments (Track 1B PR 2) -->
+			<details class="rounded-lg border border-ctp-surface0 bg-ctp-base/60 p-3">
+				<summary class="cursor-pointer text-[11px] font-semibold uppercase tracking-wider text-ctp-overlay1 select-none flex items-center justify-between gap-2">
+					<span>Operator Comments ({runComments.length})</span>
+					<span class="font-normal normal-case text-[10px] text-ctp-subtext0">
+						Read by later stages
+					</span>
+				</summary>
+				<div class="mt-2.5 space-y-2.5">
+					{#if runComments.length > 0}
+						<ul class="space-y-1.5 max-h-48 overflow-y-auto">
+							{#each runComments as comment (comment.id)}
+								<li class="rounded border border-ctp-surface0 bg-ctp-mantle p-2 space-y-0.5">
+									<div class="flex flex-wrap items-center gap-1.5 text-[10px] text-ctp-overlay1 font-mono">
+										<span>{new Date(comment.created_at_ms).toLocaleTimeString()}</span>
+										{#if comment.stage_id}
+											<span class="rounded bg-ctp-surface0 px-1 py-0.2">{comment.stage_id}</span>
+										{/if}
+									</div>
+									<p class="whitespace-pre-wrap text-[11.5px] text-ctp-subtext1">{comment.body}</p>
+								</li>
+							{/each}
+						</ul>
+					{:else}
+						<p class="text-[11px] italic text-ctp-overlay1">No comments yet.</p>
+					{/if}
+					<form onsubmit={handleDrawerAddComment} class="space-y-1.5">
+						<textarea
+							rows="2"
+							maxlength="8192"
+							aria-label="Add operator comment for this run"
+							value={commentDraftByRun[run.id] ?? ''}
+							oninput={(e) => {
+								commentDraftByRun[run.id] = (e.currentTarget as HTMLTextAreaElement).value;
+							}}
+							placeholder="Add context or constraints for later stages…"
+							class="w-full rounded-md border border-ctp-surface1 bg-ctp-mantle p-2 text-[11.5px] text-ctp-text placeholder:text-ctp-overlay0"
+						></textarea>
+						<div class="flex justify-end">
+							<button
+								type="submit"
+								disabled={!missionStore.canMutate ||
+									savingComment ||
+									!(commentDraftByRun[run.id] ?? '').trim()}
+								class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-2.5 py-1 text-[11px] font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-45"
+							>
+								{savingComment ? 'Saving…' : 'Add Comment'}
+							</button>
+						</div>
+					</form>
+				</div>
+			</details>
 
 			<!-- Collapsible Technical Details -->
 			<details class="rounded-lg border border-ctp-surface0 bg-ctp-base/60 p-3">
