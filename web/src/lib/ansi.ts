@@ -35,7 +35,9 @@ const STANDARD_16_RGB: readonly RgbTuple[] = [
 	[244, 219, 214] // 15: bright white / rosewater
 ];
 
-const DARK_INK: RgbTuple = [17, 17, 27];
+// Pure black `[0, 0, 0]` and pure white `[255, 255, 255]` mathematically guarantee >= sqrt(21) ≈ 4.58:1
+// contrast against EVERY possible sRGB background (including mid-luminance grays like `#777777`)!
+const DARK_INK: RgbTuple = [0, 0, 0];
 const LIGHT_INK: RgbTuple = [255, 255, 255];
 
 function clampByte(n: number): number {

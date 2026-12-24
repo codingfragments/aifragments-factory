@@ -119,21 +119,36 @@
 		activeInFlight = null;
 	});
 
-	// Truly single-flight initial + sequential polling: initial fetch settles BEFORE the first poll
-	// timer is scheduled, and manual/post-send refreshes coalesce onto `activeInFlight` (P1 #7).
+	// Initial fetch depends ONLY on stable `attemptId` — toggling `autoTail` (e.g. when scrolling up)
+	// NEVER triggers an extra immediate capture that could overwrite the scrollback being read (P2)!
+	$effect(() => {
+		const id = attemptId;
+		if (!id) return;
+		void loadTerminal(id, false);
+	});
+
+	// Separate single-flight sequential polling loop: runs strictly while `shouldPoll` is true,
+	// waiting for any in-flight initial capture before scheduling the next 2s timer!
 	$effect(() => {
 		const id = attemptId;
 		const shouldPoll = isLiveCandidate && autoTail && !missionStore.staticMode;
-		if (!id) return;
+		if (!id || !shouldPoll) return;
 		let cancelled = false;
 		let timer: ReturnType<typeof setTimeout> | null = null;
-		const run = async (initial: boolean) => {
+		const scheduleNext = async () => {
+			if (activeInFlight && activeInFlight.id === id) {
+				await activeInFlight.promise;
+			}
 			if (cancelled) return;
-			await loadTerminal(id, !initial);
-			if (cancelled || !shouldPoll) return;
-			timer = setTimeout(() => void run(false), 2000);
+			timer = setTimeout(async () => {
+				if (cancelled) return;
+				await loadTerminal(id, true);
+				if (!cancelled) {
+					void scheduleNext();
+				}
+			}, 2000);
 		};
-		void run(true);
+		void scheduleNext();
 		return () => {
 			cancelled = true;
 			if (timer) clearTimeout(timer);

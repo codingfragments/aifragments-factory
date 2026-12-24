@@ -622,7 +622,9 @@
 			</div>
 
 			<div
-				class="grid grid-cols-1 md:grid-cols-4 xl:grid-cols-7 divide-y md:divide-y-0 md:divide-x divide-ctp-surface0"
+				class="grid {activeDrawerRunId
+					? 'grid-cols-1 md:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-7'
+					: 'grid-cols-1 md:grid-cols-4 xl:grid-cols-7'} divide-y md:divide-y-0 md:divide-x divide-ctp-surface0"
 			>
 				{#each KANBAN_COLUMNS as col (col.id)}
 					{@const cards = lane.byColumn[col.id] ?? []}
@@ -819,7 +821,7 @@
 									>
 										Details →
 									</button>
-									<div class="flex items-center gap-1.5">
+									<div class="flex flex-wrap items-center gap-1.5">
 										{#if (card.run.status === 'completed' || card.run.status === 'failed' || card.run.status === 'cancelled') && missionStore.canMutate}
 											{@const cardArchived = isRunArchived(card.run)}
 											<button

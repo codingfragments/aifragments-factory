@@ -59,7 +59,9 @@ describe('ansi SGR parser, stripper & WCAG AA contrast enforcement', () => {
 			'\x1b[38;2;255;255;180;48;2;250;250;250myellow on white\x1b[0m',
 			'\x1b[2;90mdim gray\x1b[0m',
 			'\x1b[7;30minverse black\x1b[0m',
-			'\x1b[7;37minverse white\x1b[0m'
+			'\x1b[7;37minverse white\x1b[0m',
+			'\x1b[48;2;119;119;119mmid-gray truecolor bg\x1b[0m',
+			'\x1b[48;5;132mmid-luminance xterm-256 bg\x1b[0m'
 		];
 		for (const raw of trickyCases) {
 			const spans = parseAnsiSpans(raw);
