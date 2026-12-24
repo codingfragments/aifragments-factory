@@ -532,7 +532,8 @@
 	}
 </script>
 
-<div class="space-y-6">
+<div class="flex items-start gap-4">
+<div class="min-w-0 flex-1 space-y-6">
 	<div class="flex flex-wrap items-center justify-between gap-4">
 		<div>
 			<h1 class="text-lg font-semibold text-ctp-text">Parallel Swimlane Board</h1>
@@ -871,12 +872,15 @@
 	{/each}
 </div>
 
-<TaskSideDrawer
-	runId={activeDrawerRunId}
-	onClose={closeTaskDrawer}
-	onSelectRun={openTaskDrawer}
-	onResubmit={openResubmitModal}
-/>
+{#if activeDrawerRunId}
+	<TaskSideDrawer
+		runId={activeDrawerRunId}
+		onClose={closeTaskDrawer}
+		onSelectRun={openTaskDrawer}
+		onResubmit={openResubmitModal}
+	/>
+{/if}
+</div>
 
 {#if newReqOpen}
 	<div class="fixed inset-0 z-50 flex items-center justify-center bg-ctp-crust/80 backdrop-blur-xs p-4">

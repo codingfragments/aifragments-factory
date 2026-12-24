@@ -40,7 +40,7 @@
 	oncancel={handleCancel}
 	onclick={handleBackdropClick}
 	aria-label="Stage terminal output"
-	class="m-auto w-[min(96vw,1080px)] max-h-[90vh] rounded-xl border border-ctp-surface1 bg-ctp-mantle p-0 text-ctp-text shadow-2xl backdrop:bg-ctp-crust/75 backdrop:backdrop-blur-[1px] open:flex open:flex-col"
+	class="m-auto w-[min(96vw,1120px)] h-[86vh] max-h-[86vh] rounded-xl border border-ctp-surface1 bg-ctp-mantle p-0 text-ctp-text shadow-2xl backdrop:bg-ctp-crust/75 backdrop:backdrop-blur-[1px] open:flex open:flex-col overflow-hidden"
 >
 	<header class="shrink-0 flex items-center justify-between gap-3 border-b border-ctp-surface0 px-4 py-3">
 		<div class="min-w-0">
@@ -53,7 +53,7 @@
 				{/if}
 			</h2>
 			<p class="text-[11px] text-ctp-subtext0">
-				Live polling & raw PTY nudging run only while this popup is open (`fb-46abeb9e`).
+				Scroll freely through output (auto-tail pauses when scrolled up). Polling runs only while this popup is open.
 			</p>
 		</div>
 		<button
@@ -66,10 +66,10 @@
 		</button>
 	</header>
 
-	<div class="flex-1 overflow-y-auto p-4">
+	<div class="min-h-0 flex-1 flex flex-col overflow-hidden p-4">
 		<!-- Mount AnsiTerminalTail ONLY while popup is open so zero terminal polling runs in background! -->
 		{#if open && attempt}
-			<AnsiTerminalTail {attempt} />
+			<AnsiTerminalTail {attempt} fillHeight />
 		{/if}
 	</div>
 </dialog>

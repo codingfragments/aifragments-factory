@@ -33,7 +33,6 @@
 	}
 	let { runId, onClose, onSelectRun, onResubmit }: Props = $props();
 
-	let dialogEl: HTMLDialogElement | undefined = $state();
 	let archivingRun = $state(false);
 
 	const run = $derived(
@@ -199,27 +198,14 @@
 		}
 	});
 
-	// Native <dialog> modal lifecycle: open when `runId` is selected, and ONLY close when `runId`
-	// is explicitly cleared — preserving drafts across transient snapshot frames (`fb-80ecbfd3` / P1 #6)!
-	$effect(() => {
-		const el = dialogEl;
-		if (!el) return;
-		if (runId && !el.open) {
-			el.showModal();
-		} else if (!runId && el.open) {
-			el.close();
+	function handleWindowKeydown(ev: KeyboardEvent) {
+		if (ev.key !== 'Escape' || !runId) return;
+		// Let nested modal `<dialog open>` (e.g. MarkdownPopupModal) consume Escape first!
+		if (typeof document !== 'undefined' && document.querySelector('dialog[open]')) {
+			return;
 		}
-	});
-
-	function handleDialogCancel(ev: Event) {
 		ev.preventDefault();
 		onClose();
-	}
-
-	function handleBackdropClick(ev: MouseEvent) {
-		if (ev.target === dialogEl) {
-			onClose();
-		}
 	}
 
 	function attemptLabel(att: StageAttempt): string {
@@ -434,13 +420,13 @@
 	}
 </script>
 
-<!-- Native modal <dialog> for guaranteed focus trap, inert background, and native Escape (#29) -->
-<dialog
-	bind:this={dialogEl}
-	oncancel={handleDialogCancel}
-	onclick={handleBackdropClick}
+<svelte:window onkeydown={handleWindowKeydown} />
+
+<!-- Docked side panel on desktop (shrinks Kanban board alongside it so full board remains visible & clickable!),
+     slide-over drawer on compact screens (#29) -->
+<aside
 	aria-label="Task summary drawer"
-	class="m-0 ml-auto h-dvh max-h-none w-full max-w-[500px] border-0 border-l border-ctp-surface1 bg-ctp-mantle p-0 text-ctp-text shadow-2xl backdrop:bg-ctp-crust/60 backdrop:backdrop-blur-[1px] open:flex open:flex-col"
+	class="fixed inset-y-0 right-0 z-40 w-full max-w-[460px] lg:static lg:z-auto lg:w-[430px] xl:w-[470px] lg:shrink-0 lg:sticky lg:top-4 h-dvh lg:h-[calc(100dvh-2rem)] lg:max-h-[calc(100dvh-2rem)] lg:rounded-xl border-l lg:border border-ctp-surface1 bg-ctp-mantle p-0 text-ctp-text shadow-xl flex flex-col overflow-hidden"
 >
 	{#if run && display}
 		<!-- Sticky Drawer Header -->
@@ -1305,4 +1291,4 @@
 			</button>
 		</header>
 	{/if}
-</dialog>
+</aside>
