@@ -34,7 +34,7 @@
 	);
 
 	const attentionItems = $derived(buildAttentionInbox(missionStore.snapshot));
-	const activeRuns = $derived(buildSidebarActiveRuns(missionStore.snapshot, 12));
+	const activeRuns = $derived(buildSidebarActiveRuns(missionStore.snapshot));
 	const openFeedbackCount = $derived(
 		missionStore.snapshot.feedback_items.filter(
 			(f) => f.status !== 'done' && f.status !== 'dismissed'
@@ -172,13 +172,14 @@
 						<div class="px-2.5 py-1 text-[11px] italic text-ctp-overlay1">No active runs</div>
 					{:else}
 						{#each activeRuns.slice(0, 8) as r (r.runId)}
-							{@const isCurrent = currentRunParam === r.runId}
+							{@const isRouteMatch = currentPath === `/runs/${encodeURIComponent(r.runId)}`}
+							{@const isHighlighted = isRouteMatch || currentRunParam === r.runId}
 							<a
 								href="/runs/{encodeURIComponent(r.runId)}"
-								aria-current={isCurrent ? 'page' : undefined}
+								aria-current={isRouteMatch ? 'page' : undefined}
 								onclick={() => isMobile && closeMobile()}
 								title={`${r.title} (${r.projectName} · ${r.stageLabel})`}
-								class="flex items-center gap-2 rounded-md px-2 py-1.5 transition {isCurrent
+								class="flex items-center gap-2 rounded-md px-2 py-1.5 transition {isHighlighted
 									? 'bg-ctp-surface0 text-ctp-text font-medium'
 									: 'text-ctp-subtext1 hover:bg-ctp-base hover:text-ctp-text'}"
 							>
@@ -195,6 +196,18 @@
 								{/if}
 							</a>
 						{/each}
+						{#if activeRuns.length > 8}
+							<button
+								type="button"
+								onclick={() => {
+									if (isMobile) closeMobile();
+									activeRunsDialogOpen = true;
+								}}
+								class="w-full text-left rounded-md px-2 py-1 text-[10.5px] text-ctp-lavender hover:bg-ctp-base cursor-pointer"
+							>
+								View all {activeRuns.length} active runs…
+							</button>
+						{/if}
 					{/if}
 				</div>
 			{/if}

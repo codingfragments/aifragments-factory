@@ -10,7 +10,25 @@ import type {
 	Repository,
 	WorkflowSpecV2
 } from './generated';
-import { nodeProvidesHarness, resolveModelsForPersonaOnHarness } from './harnesses';
+import {
+	isWorkflowExecutableHarness,
+	nodeProvidesHarness,
+	resolveModelsForPersonaOnHarness
+} from './harnesses';
+
+/** Canonical personas referenced by the built-in 6-stage `default-sdlc-v1` workflow (`workflow.rs:605–638`). */
+const LEGACY_V1_PERSONA_IDS = new Set([
+	'staff-explorer',
+	'staff-architect',
+	'careful-implementer',
+	'test-verifier',
+	'adversarial-reviewer',
+	'release-operator'
+]);
+
+function ordinalCompare(a: string, b: string): number {
+	return a < b ? -1 : a > b ? 1 : 0;
+}
 
 export interface ExplorerWorkflowStage {
 	id: string;
@@ -160,7 +178,7 @@ function mergeEffectiveMcpServers(
 			origin: 'persona'
 		});
 	}
-	return [...byName.values()];
+	return [...byName.values()].sort((a, b) => ordinalCompare(a.name, b.name));
 }
 
 /**
@@ -211,10 +229,10 @@ export function buildProjectConfigExplorerModel(
 			g.node_ids.some((nid) => onlineEligibleNodeIds.has(nid))
 	);
 
-	// P1 #3: Filter fallback rules to this effective source harness with Rust's exact (priority, id) tie-breaker!
+	// P1 #3 & P2: Filter fallback rules to this effective source harness with Rust's exact ordinal (priority, id) order!
 	const applicableFallbackRules = (snapshot.harness_fallback_rules ?? [])
 		.filter((r) => r.enabled && (!r.from_harness_id || r.from_harness_id === effectiveHarnessId))
-		.sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id));
+		.sort((a, b) => a.priority - b.priority || ordinalCompare(a.id, b.id));
 
 	// P1 #1: Compute base harness MCP servers (`harness_type.mcp_allowlist - declined + profile.mcp_allowlist`)!
 	const typeMcp = harnessTypeCfg?.mcp_allowlist?.servers ?? [];
@@ -222,6 +240,7 @@ export function buildProjectConfigExplorerModel(
 	const profileExtraMcp = harnessProfile?.mcp_allowlist?.servers ?? [];
 	const baseMcpServers = mergeEffectiveMcpServers(typeMcp, declinedMcp, profileExtraMcp, []);
 
+	const profilesById = new Map((snapshot.harness_profiles ?? []).map((h) => [h.id, h]));
 	const declinedPersonas = new Set(harnessProfile?.declined_personas ?? []);
 	const personas: ExplorerPersonaResolution[] = snapshot.personas.map((persona) => {
 		const res = resolveModelsForPersonaOnHarness(harnessProfile ?? undefined, persona);
@@ -242,13 +261,20 @@ export function buildProjectConfigExplorerModel(
 				? 'missing_models'
 				: 'eligible';
 
+		// P1 #3: Filter fallback candidate targets by exact Rust compatibility (profile exists,
+		// workflow-executable Pi kind, does not decline persona, and resolves >= 1 model)!
 		const fallbackTargets: string[] = [];
 		if (eligibilityStatus !== 'eligible') {
 			for (const rule of applicableFallbackRules) {
 				if (rule.persona_id !== '*' && rule.persona_id !== persona.id) continue;
-				for (const target of rule.target_harness_ids) {
-					if (!fallbackTargets.includes(target)) {
-						fallbackTargets.push(target);
+				for (const targetId of rule.target_harness_ids) {
+					const targetProfile = profilesById.get(targetId);
+					if (!targetProfile || !isWorkflowExecutableHarness(targetProfile)) continue;
+					if ((targetProfile.declined_personas ?? []).includes(persona.id)) continue;
+					const targetModels = resolveModelsForPersonaOnHarness(targetProfile, persona);
+					if (targetModels.models.length === 0) continue;
+					if (!fallbackTargets.includes(targetId)) {
+						fallbackTargets.push(targetId);
 					}
 				}
 			}
@@ -286,11 +312,12 @@ export function buildProjectConfigExplorerModel(
 		snapshot.runs.filter((r) => projectReqIds.has(r.requirement_id)).map((r) => r.id)
 	);
 	const activeWorkflowFamily = workflowSpec?.workflow_family ?? (isLegacyV1 ? 'feature-sdlc' : null);
-	const workflowPersonaIds = workflowSpec
-		? new Set(
-				flattenedStages.map((s) => s.persona).filter((p): p is string => Boolean(p))
-			)
-		: null;
+	// P1 #4: Resolve exact workflow persona scope (v2 stages, legacy 6-stage set, or empty when unknown/unloaded).
+	const workflowPersonaIds: Set<string> = workflowSpec
+		? new Set(flattenedStages.map((s) => s.persona).filter((p): p is string => Boolean(p)))
+		: isLegacyV1
+			? LEGACY_V1_PERSONA_IDS
+			: new Set<string>();
 
 	const countsByLayer: Record<string, number> = {
 		global: 0,
@@ -327,10 +354,7 @@ export function buildProjectConfigExplorerModel(
 			doc.scope_id === activeWorkflowFamily
 		) {
 			countsByLayer.workflow_type += 1;
-		} else if (
-			doc.layer === 'persona' &&
-			(workflowPersonaIds === null || workflowPersonaIds.has(doc.scope_id))
-		) {
+		} else if (doc.layer === 'persona' && workflowPersonaIds.has(doc.scope_id)) {
 			countsByLayer.persona += 1;
 		} else if (
 			doc.layer === 'task' &&
@@ -348,7 +372,7 @@ export function buildProjectConfigExplorerModel(
 			id: workflowId,
 			isLegacyV1,
 			catalogLoading,
-			catalogError: workflowsError,
+			catalogError: isLegacyV1 ? null : workflowsError,
 			missingInCatalog,
 			spec: workflowSpec,
 			stages: flattenedStages

@@ -135,7 +135,7 @@ export function buildAttentionInbox(snapshot: FactorySnapshot): AttentionInboxIt
  */
 export function buildSidebarActiveRuns(
 	snapshot: FactorySnapshot,
-	limit = 8
+	limit = Number.POSITIVE_INFINITY
 ): SidebarRunItem[] {
 	const reqById = new Map(snapshot.requirements.map((r) => [r.id, r]));
 	const projById = new Map(snapshot.projects.map((p) => [p.id, p]));
@@ -184,5 +184,5 @@ export function buildSidebarActiveRuns(
 		return b.updatedAtMs - a.updatedAtMs;
 	});
 
-	return out.slice(0, Math.max(0, limit));
+	return Number.isFinite(limit) ? out.slice(0, Math.max(0, limit)) : out;
 }

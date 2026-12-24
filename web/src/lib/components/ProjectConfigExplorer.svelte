@@ -227,11 +227,11 @@
 								<td class="px-3 py-1.5 whitespace-nowrap">
 									{#if p.eligibilityStatus === 'declined'}
 										<span class="rounded border border-ctp-yellow/50 bg-ctp-yellow/15 px-1.5 py-0.2 text-[10px] text-ctp-status-yellow">
-											declined{p.fallbackTargets.length > 0 ? ` → ${p.fallbackTargets[0]}` : ' (gate)'}
+											declined{p.fallbackTargets.length > 0 ? ` (candidate: ${p.fallbackTargets[0]})` : ' (gate)'}
 										</span>
 									{:else if p.eligibilityStatus === 'missing_models'}
 										<span class="rounded border border-ctp-red/45 bg-ctp-red/12 px-1.5 py-0.2 text-[10px] text-ctp-status-red">
-											no models{p.fallbackTargets.length > 0 ? ` → ${p.fallbackTargets[0]}` : ' (gate)'}
+											no models{p.fallbackTargets.length > 0 ? ` (candidate: ${p.fallbackTargets[0]})` : ' (gate)'}
 										</span>
 									{:else}
 										<span class="rounded border border-ctp-green/40 bg-ctp-green/12 px-1.5 py-0.2 text-[10px] text-ctp-status-green">
