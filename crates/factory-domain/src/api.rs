@@ -310,6 +310,9 @@ pub struct CreateRequirementRequest {
     pub preferred_workflow_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
+    pub preferred_workflow_params: Option<BTreeMap<String, WorkflowParamValue>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub preferred_harness_id: Option<String>,
     #[serde(default)]
     pub external_ref: Option<ExternalRequirementRef>,

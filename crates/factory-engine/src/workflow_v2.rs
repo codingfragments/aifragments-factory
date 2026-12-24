@@ -51,12 +51,6 @@ parameters:
     label: Skip Plan Sign-Off gate
     description: When true, starts Change execution immediately after plan generation without waiting for human sign-off.
     default: false
-  auto_merge_when_green:
-    type: bool
-    label: Auto-merge when green
-    description: Opt-in automatic merge once CI checks and approval policy pass (default off).
-    default: false
-    binds: auto_merge_when_green
 presets:
   wait-per-pr:
     label: Conservative (Wait for Merge)
@@ -64,14 +58,12 @@ presets:
     values:
       branch_strategy: rebase_on_main
       auto_push_pr: false
-      auto_merge_when_green: false
   autopush-stacked:
     label: Autopush & Stack Changes
     description: Skip pre-PR signoff and immediately stack Change N+1 on top of Change N after push_pr.
     values:
       branch_strategy: stacked
       auto_push_pr: true
-      auto_merge_when_green: false
   local-merge:
     label: Local Only (Merge to Default Branch)
     description: Run locally without GitHub and merge verified Changes straight into the local default branch.
@@ -352,12 +344,6 @@ parameters:
     options: [squash, merge, rebase]
     default: squash
     binds: merge_mode
-  auto_merge_when_green:
-    type: bool
-    label: Auto-merge when green
-    description: Opt-in automatic merge once CI checks and approval policy pass (default off).
-    default: false
-    binds: auto_merge_when_green
 presets:
   remote-pr:
     label: Remote PR (Standard)
@@ -2863,7 +2849,163 @@ fn eval_stage_when_expr(
     if expr.negate { !eq } else { eq }
 }
 
+fn validate_when_literal_for_param(
+    workflow_id: &str,
+    stage_id: &str,
+    key: &str,
+    pspec: &WorkflowParamSpec,
+    literal: &str,
+) -> EngineResult<()> {
+    match pspec.param_type {
+        WorkflowParamType::Bool => {
+            if literal != "true" && literal != "false" {
+                return Err(EngineError::InvalidWorkflow {
+                    workflow_id: workflow_id.into(),
+                    reason: format!(
+                        "stage `{stage_id}` `when:` compares bool parameter `{key}` against invalid literal `{literal}` (expected `true` or `false`)"
+                    ),
+                });
+            }
+        }
+        WorkflowParamType::Int => {
+            if literal.parse::<i64>().is_err() {
+                return Err(EngineError::InvalidWorkflow {
+                    workflow_id: workflow_id.into(),
+                    reason: format!(
+                        "stage `{stage_id}` `when:` compares int parameter `{key}` against non-integer literal `{literal}`"
+                    ),
+                });
+            }
+        }
+        WorkflowParamType::Enum => {
+            if !pspec.options.iter().any(|opt| opt == literal) {
+                return Err(EngineError::InvalidWorkflow {
+                    workflow_id: workflow_id.into(),
+                    reason: format!(
+                        "stage `{stage_id}` `when:` compares enum parameter `{key}` against unknown option `{literal}` (allowed: {:?})",
+                        pspec.options
+                    ),
+                });
+            }
+        }
+        WorkflowParamType::String => {}
+    }
+    Ok(())
+}
+
+fn validate_param_binding_compatibility(
+    workflow_id: &str,
+    key: &str,
+    pspec: &WorkflowParamSpec,
+    bind: &str,
+) -> EngineResult<()> {
+    match bind {
+        "auto_merge_when_green" => {
+            if pspec.param_type != WorkflowParamType::Bool {
+                return Err(EngineError::InvalidWorkflow {
+                    workflow_id: workflow_id.into(),
+                    reason: format!(
+                        "parameter `{key}` bound to `auto_merge_when_green` must have type `bool` (got `{:?}`)",
+                        pspec.param_type
+                    ),
+                });
+            }
+        }
+        "branch_strategy" => {
+            if !matches!(
+                pspec.param_type,
+                WorkflowParamType::Enum | WorkflowParamType::String
+            ) {
+                return Err(EngineError::InvalidWorkflow {
+                    workflow_id: workflow_id.into(),
+                    reason: format!(
+                        "parameter `{key}` bound to `branch_strategy` must be enum/string"
+                    ),
+                });
+            }
+            for opt in &pspec.options {
+                if serde_json::from_str::<BranchStrategy>(&format!("\"{opt}\"")).is_err() {
+                    return Err(EngineError::InvalidWorkflow {
+                        workflow_id: workflow_id.into(),
+                        reason: format!(
+                            "parameter `{key}` option `{opt}` is not a valid `branch_strategy`"
+                        ),
+                    });
+                }
+            }
+        }
+        "merge_mode" => {
+            if !matches!(
+                pspec.param_type,
+                WorkflowParamType::Enum | WorkflowParamType::String
+            ) {
+                return Err(EngineError::InvalidWorkflow {
+                    workflow_id: workflow_id.into(),
+                    reason: format!("parameter `{key}` bound to `merge_mode` must be enum/string"),
+                });
+            }
+            for opt in &pspec.options {
+                if serde_json::from_str::<MergeMode>(&format!("\"{opt}\"")).is_err() {
+                    return Err(EngineError::InvalidWorkflow {
+                        workflow_id: workflow_id.into(),
+                        reason: format!(
+                            "parameter `{key}` option `{opt}` is not a valid `merge_mode`"
+                        ),
+                    });
+                }
+            }
+        }
+        "delivery_mode" => {
+            if !matches!(
+                pspec.param_type,
+                WorkflowParamType::Enum | WorkflowParamType::String
+            ) {
+                return Err(EngineError::InvalidWorkflow {
+                    workflow_id: workflow_id.into(),
+                    reason: format!(
+                        "parameter `{key}` bound to `delivery_mode` must be enum/string"
+                    ),
+                });
+            }
+            for opt in &pspec.options {
+                if serde_json::from_str::<RepositoryDeliveryMode>(&format!("\"{opt}\"")).is_err() {
+                    return Err(EngineError::InvalidWorkflow {
+                        workflow_id: workflow_id.into(),
+                        reason: format!(
+                            "parameter `{key}` option `{opt}` is not a valid `delivery_mode`"
+                        ),
+                    });
+                }
+            }
+        }
+        "start_next_after" => {
+            if !matches!(
+                pspec.param_type,
+                WorkflowParamType::Enum | WorkflowParamType::String
+            ) {
+                return Err(EngineError::InvalidWorkflow {
+                    workflow_id: workflow_id.into(),
+                    reason: format!(
+                        "parameter `{key}` bound to `start_next_after` must be enum/string"
+                    ),
+                });
+            }
+        }
+        _ => {
+            return Err(EngineError::InvalidWorkflow {
+                workflow_id: workflow_id.into(),
+                reason: format!(
+                    "parameter `{key}` has unknown binding `{bind}` (allowed: {})",
+                    VALID_PARAM_BINDINGS.join(", ")
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn validate_workflow_parameters_and_presets(spec: &WorkflowSpecV2) -> EngineResult<()> {
+    let mut seen_bindings = BTreeSet::new();
     for (key, pspec) in &spec.parameters {
         if !is_valid_param_key(key) {
             return Err(EngineError::InvalidWorkflow {
@@ -2884,16 +3026,14 @@ fn validate_workflow_parameters_and_presets(spec: &WorkflowSpecV2) -> EngineResu
             });
         }
         validate_param_value(&spec.id, key, pspec, &pspec.default)?;
-        if let Some(ref bind) = pspec.binds
-            && !VALID_PARAM_BINDINGS.contains(&bind.as_str())
-        {
-            return Err(EngineError::InvalidWorkflow {
-                workflow_id: spec.id.clone(),
-                reason: format!(
-                    "parameter `{key}` has unknown binding `{bind}` (allowed: {})",
-                    VALID_PARAM_BINDINGS.join(", ")
-                ),
-            });
+        if let Some(ref bind) = pspec.binds {
+            if !seen_bindings.insert(bind.clone()) {
+                return Err(EngineError::InvalidWorkflow {
+                    workflow_id: spec.id.clone(),
+                    reason: format!("duplicate parameter binding `{bind}` on parameter `{key}`"),
+                });
+            }
+            validate_param_binding_compatibility(&spec.id, key, pspec, bind)?;
         }
     }
 
@@ -2935,7 +3075,7 @@ fn validate_workflow_parameters_and_presets(spec: &WorkflowSpecV2) -> EngineResu
                         reason: format!("stage `{}` invalid `when`: {reason}", st.id),
                     }
                 })?;
-                if !spec.parameters.contains_key(&parsed.param_key) {
+                let Some(pspec) = spec.parameters.get(&parsed.param_key) else {
                     return Err(EngineError::InvalidWorkflow {
                         workflow_id: spec.id.clone(),
                         reason: format!(
@@ -2943,7 +3083,14 @@ fn validate_workflow_parameters_and_presets(spec: &WorkflowSpecV2) -> EngineResu
                             st.id, parsed.param_key
                         ),
                     });
-                }
+                };
+                validate_when_literal_for_param(
+                    &spec.id,
+                    &st.id,
+                    &parsed.param_key,
+                    pspec,
+                    &parsed.literal,
+                )?;
             }
         }
         Ok(())
@@ -2979,6 +3126,7 @@ fn prune_stages_by_when(
     resolved: &BTreeMap<String, WorkflowParamValue>,
     skipped_out: &mut Vec<String>,
 ) -> EngineResult<()> {
+    let original_entry_id = stages.first().map(|s| s.id.clone());
     let mut bypass: BTreeMap<String, String> = BTreeMap::new();
     for st in stages.iter() {
         if let Some(ref expr_s) = st.when {
@@ -3010,24 +3158,49 @@ fn prune_stages_by_when(
         return Ok(());
     }
 
-    let resolve_target = |initial: &str| -> String {
+    let resolve_target = |initial: &str| -> EngineResult<String> {
         let mut cur = initial.to_string();
-        let mut hops = 0usize;
+        let mut seen = BTreeSet::new();
         while let Some(next) = bypass.get(&cur) {
-            if hops >= 32 {
-                break;
+            if !seen.insert(cur.clone()) {
+                return Err(EngineError::InvalidWorkflow {
+                    workflow_id: workflow_id.into(),
+                    reason: format!("circular stage `when:` bypass cycle detected at `{cur}`"),
+                });
             }
             cur = next.clone();
-            hops += 1;
         }
-        cur
+        Ok(cur)
+    };
+
+    for start in bypass.keys() {
+        let _ = resolve_target(start)?;
+    }
+
+    let resolved_entry_id = if let Some(ref orig) = original_entry_id {
+        Some(resolve_target(orig)?)
+    } else {
+        None
     };
 
     stages.retain(|st| !bypass.contains_key(&st.id));
+    if let Some(ref entry_id) = resolved_entry_id {
+        let Some(pos) = stages.iter().position(|s| s.id == *entry_id) else {
+            return Err(EngineError::InvalidWorkflow {
+                workflow_id: workflow_id.into(),
+                reason: format!("skipping entry stage resolved to non-stage target `{entry_id}`"),
+            });
+        };
+        if pos > 0 {
+            let entry_stage = stages.remove(pos);
+            stages.insert(0, entry_stage);
+        }
+    }
+
     for st in stages.iter_mut() {
         st.when = None;
         for target in st.transitions.values_mut() {
-            *target = resolve_target(target);
+            *target = resolve_target(target)?;
         }
     }
     Ok(())
@@ -3296,6 +3469,67 @@ mod tests {
             )
             .is_err()
         );
+
+        let entry_yaml = r#"id: entry-test-v2
+version: 2
+workflow_family: feature-sdlc
+parameters:
+  skip_a:
+    type: bool
+    label: Skip A
+    default: true
+  note_tag:
+    type: string
+    label: Note Tag
+    default: alpha
+stages:
+  - id: stage_a
+    kind: harness
+    board_column: discover
+    persona: staff-explorer
+    max_retries: 1
+    when: "param.skip_a == false"
+    transitions:
+      pass: stage_c
+  - id: stage_b
+    kind: harness
+    board_column: plan
+    persona: staff-architect
+    max_retries: 1
+    transitions:
+      pass: stage_c
+  - id: stage_c
+    kind: harness
+    board_column: implement
+    persona: careful-implementer
+    max_retries: 1
+    prompt: "Run tag={{param.note_tag}}"
+    transitions:
+      pass: $completed
+"#;
+        let entry_spec = parse_and_validate_workflow_v2(entry_yaml).unwrap();
+        let entry_compiled = compile_workflow_with_params(
+            &entry_spec,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            None,
+            &BTreeMap::from([("note_tag".into(), WorkflowParamValue::String("beta".into()))]),
+        )
+        .unwrap();
+        assert_eq!(entry_compiled.spec.stages[0].id, "stage_c");
+        assert_eq!(
+            entry_compiled.spec.stages[0].prompt.as_deref(),
+            Some("Run tag=beta")
+        );
+
+        let bad_bool_literal = entry_yaml.replace("param.skip_a == false", "param.skip_a == flase");
+        assert!(parse_and_validate_workflow_v2(&bad_bool_literal).is_err());
+
+        let bad_binding_type = entry_yaml.replace(
+            "label: Note Tag\n    default: alpha",
+            "label: Note Tag\n    default: alpha\n    binds: auto_merge_when_green",
+        );
+        assert!(parse_and_validate_workflow_v2(&bad_binding_type).is_err());
     }
 
     #[test]

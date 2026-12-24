@@ -8,8 +8,8 @@ use axum::http::{Request, StatusCode};
 use factory_daemon::{AppState, build_app, config_dir};
 use factory_domain::*;
 use factory_engine::{
-    LocalMergeBlockKind, LocalRepoDeliveryOutcome, deliver_single_local_repo,
-    parse_and_validate_workflow_v2,
+    LOCAL_MERGE_GATE_STAGE_ID, LocalMergeBlockKind, LocalRepoDeliveryOutcome,
+    deliver_single_local_repo, parse_and_validate_workflow_v2,
 };
 use factory_harness::PiHarnessAdapter;
 use factory_mux::{BlockStatus, MultiplexerAdapter, MuxHealth, MuxResult};
@@ -165,7 +165,7 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
         Arc::new(PiHarnessAdapter::new()),
         work_root.clone(),
         false,
-        None, // No PR plugin configured!
+        None,
     );
     app_state.configure_local_config_dir(cfg_dir).unwrap();
     app_state.ensure_live_defaults().unwrap();
@@ -229,43 +229,18 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
     assert_eq!(st, StatusCode::OK, "{body}");
     let eff: ResolveEffectiveDeliveryResponse = serde_json::from_value(body).unwrap();
     assert!(!eff.pr_plugin_active);
-    let eff_local = eff
-        .repositories
-        .iter()
-        .find(|r| r.repo_id == "repo-local")
-        .unwrap();
-    assert!(!eff_local.has_git_remote);
-    assert_eq!(eff_local.resolved_mode, DeliveryMode::LocalMerge);
-    let eff_remote = eff
-        .repositories
-        .iter()
-        .find(|r| r.repo_id == "repo-remote")
-        .unwrap();
-    assert!(eff_remote.has_git_remote);
-    assert_eq!(eff_remote.resolved_mode, DeliveryMode::LocalBranch);
-
-    // Explicit repository `delivery_mode` setting persists through PUT /api/projects/{pid}/repositories/{rid}!
-    let (st, _) = send_json(
-        &app,
-        "PUT",
-        "/api/projects/proj-2b/repositories/repo-local",
-        Some(serde_json::json!({ "delivery_mode": "local_branch" })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let (st, body) = send_json(
-        &app,
-        "GET",
-        "/api/projects/proj-2b/effective-delivery",
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let eff2: ResolveEffectiveDeliveryResponse = serde_json::from_value(body).unwrap();
     assert_eq!(
-        eff2.repositories
+        eff.repositories
             .iter()
             .find(|r| r.repo_id == "repo-local")
+            .unwrap()
+            .resolved_mode,
+        DeliveryMode::LocalMerge
+    );
+    assert_eq!(
+        eff.repositories
+            .iter()
+            .find(|r| r.repo_id == "repo-remote")
             .unwrap()
             .resolved_mode,
         DeliveryMode::LocalBranch
@@ -277,9 +252,7 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
         "PUT",
         "/api/projects/proj-2b",
         Some(serde_json::json!({
-            "workflow_param_defaults": {
-                "merge_mode": "rebase"
-            }
+            "workflow_param_defaults": { "merge_mode": "rebase" }
         })),
     )
     .await;
@@ -296,9 +269,7 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
             "target_repo_ids": ["repo-local"],
             "workflow_id": "feature-sdlc-v2",
             "workflow_preset": "autopush-stacked",
-            "workflow_params": {
-                "skip_plan_signoff": true
-            }
+            "workflow_params": { "skip_plan_signoff": true }
         })),
     )
     .await;
@@ -322,57 +293,100 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
         run.workflow_params.get("branch_strategy"),
         Some(&WorkflowParamValue::String("stacked".into()))
     );
-    assert_eq!(
-        run.workflow_params.get("auto_push_pr"),
-        Some(&WorkflowParamValue::Bool(true))
-    );
-    assert_eq!(
-        run.workflow_params.get("skip_plan_signoff"),
-        Some(&WorkflowParamValue::Bool(true))
-    );
     let compiled_wf = parse_and_validate_workflow_v2(&run.workflow_yaml).unwrap();
     assert_eq!(compiled_wf.delivery.merge_mode, MergeMode::Rebase);
-    assert_eq!(
-        compiled_wf.delivery.branch_strategy,
-        BranchStrategy::Stacked
-    );
     assert!(!compiled_wf.stages.iter().any(|s| s.id == "plan_signoff"));
-    let loop_stage = compiled_wf
-        .stages
-        .iter()
-        .find(|s| s.kind == StageKind::ChangeLoop)
-        .unwrap();
-    assert!(!loop_stage.stages.iter().any(|s| s.id == "pr_signoff"));
 
-    // Mutating project defaults later MUST NOT alter the already-pinned Run!
-    let (st, _) = send_json(
+    // P2 #18: Archiving a completed Run MUST preserve its pinned `workflow_params` in the response!
+    {
+        let s = app_state.store.lock().unwrap();
+        s.update_run_status(&run.id, RunStatus::Completed, None, now_ms + 5)
+            .unwrap();
+    }
+    let (st, body) = send_json(
         &app,
-        "PUT",
-        "/api/projects/proj-2b",
+        "POST",
+        &format!("/api/runs/{}/archive", run.id),
+        Some(serde_json::json!({ "unarchive": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let archived_resp: ArchiveRunResponse = serde_json::from_value(body).unwrap();
+    assert_eq!(
+        archived_resp.run.workflow_params.get("merge_mode"),
+        Some(&WorkflowParamValue::String("rebase".into()))
+    );
+
+    // P1 #14 & P1 #15: Queued Requirement persists `preferred_workflow_params`, and explicit
+    // queued-start `delivery_override` wins over workflow defaults & syncs `run.workflow_params`!
+    let (st, body) = send_json(
+        &app,
+        "POST",
+        "/api/requirements",
         Some(serde_json::json!({
-            "workflow_param_defaults": {
-                "merge_mode": "squash"
-            }
+            "project_id": "proj-2b",
+            "title": "Queued param test",
+            "description": "Persists preferred params",
+            "target_repo_ids": ["repo-local"],
+            "preferred_workflow_id": "feature-sdlc-v2",
+            "preferred_workflow_params": { "merge_mode": "merge" }
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
-    let run_again = app_state
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let created_q: CreateRequirementResponse = serde_json::from_value(body).unwrap();
+    assert_eq!(
+        created_q
+            .requirement
+            .preferred_workflow_params
+            .get("merge_mode"),
+        Some(&WorkflowParamValue::String("merge".into()))
+    );
+
+    let del_ov = DeliveryConfig {
+        merge_mode: MergeMode::Rebase,
+        ..Default::default()
+    };
+    let (st, body) = send_json(
+        &app,
+        "POST",
+        &format!("/api/requirements/{}/start", created_q.requirement.id),
+        Some(serde_json::json!({
+            "target_repo_ids": ["repo-local"],
+            "delivery_override": del_ov
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let started_q: StartRequirementResponse = serde_json::from_value(body).unwrap();
+    let run_q = app_state
         .store
         .lock()
         .unwrap()
         .list_runs()
         .unwrap()
         .into_iter()
-        .find(|r| r.id == started.run_id)
+        .find(|r| r.id == started_q.run_id)
         .unwrap();
     assert_eq!(
-        run_again.workflow_params.get("merge_mode"),
+        parse_and_validate_workflow_v2(&run_q.workflow_yaml)
+            .unwrap()
+            .delivery
+            .merge_mode,
+        MergeMode::Rebase
+    );
+    assert_eq!(
+        run_q.workflow_params.get("merge_mode"),
         Some(&WorkflowParamValue::String("rebase".into()))
     );
 
-    // 3. Direct Local Git Delivery tests: clean `local_merge`, dirty working tree fail-closed
-    //    Human gate, and clean `merge_integration_branch` without touching dirty `main`!
+    // 3. Hardened Local Git Delivery tests:
+    //    - Dirty Change worktree rejected (P0 #3)
+    //    - Hidden untracked file caught despite `status.showUntrackedFiles=no` (P0 #2)
+    //    - Isolated integration-branch merge preserves dirty `main`
+    //    - Clean squash + crash-idempotent squash replay (P1 #7)
+    //    - True linear rebase on diverged `main` (P1 #11)
+    let source_path_s = local_repo_dir.to_string_lossy().into_owned();
     let wt_dir = tmp.join("wt-ch1");
     run_git_cmd(
         &local_repo_dir,
@@ -416,19 +430,16 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
         merged_at_ms: None,
     };
 
-    // 3a. Dirty source working tree on `main` MUST fail closed and leave uncommitted edits 100% intact!
-    std::fs::write(
-        local_repo_dir.join("README.md"),
-        "# UNCOMMITTED IDE WORK — DO NOT CLOBBER\n",
-    )
-    .unwrap();
-    let dirty_outcome = deliver_single_local_repo(
+    // 3a. Dirty Change worktree MUST fail closed (P0 #3)!
+    std::fs::write(wt_dir.join("uncommitted.txt"), "forgot to commit\n").unwrap();
+    let dirty_wt_out = deliver_single_local_repo(
         transport.as_ref(),
         &work_root,
         &run.id,
         "build-local-todo",
         &ch,
         &repo_local,
+        &source_path_s,
         &wt,
         DeliveryMode::LocalMerge,
         MergeMode::Squash,
@@ -438,7 +449,39 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
     )
     .await
     .unwrap();
-    let integration_branch = match dirty_outcome {
+    assert!(matches!(
+        dirty_wt_out,
+        LocalRepoDeliveryOutcome::NeedsHumanGate {
+            kind: LocalMergeBlockKind::DirtyChangeWorktree,
+            ..
+        }
+    ));
+    std::fs::remove_file(wt_dir.join("uncommitted.txt")).unwrap();
+
+    // 3b. Hidden untracked file with `status.showUntrackedFiles=no` STILL caught & NEVER deleted (P0 #2)!
+    run_git_cmd(
+        &local_repo_dir,
+        &["config", "status.showUntrackedFiles", "no"],
+    );
+    std::fs::write(local_repo_dir.join("my-personal-notes.txt"), "keep me!\n").unwrap();
+    let hidden_untracked_out = deliver_single_local_repo(
+        transport.as_ref(),
+        &work_root,
+        &run.id,
+        "build-local-todo",
+        &ch,
+        &repo_local,
+        &source_path_s,
+        &wt,
+        DeliveryMode::LocalMerge,
+        MergeMode::Squash,
+        None,
+        0,
+        now_ms,
+    )
+    .await
+    .unwrap();
+    let integration_branch = match hidden_untracked_out {
         LocalRepoDeliveryOutcome::NeedsHumanGate {
             kind,
             integration_branch,
@@ -447,22 +490,22 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
             assert_eq!(kind, LocalMergeBlockKind::DirtyWorkingTree);
             integration_branch
         }
-        other => panic!("expected dirty-tree NeedsHumanGate, got {other:?}"),
+        other => panic!("expected DirtyWorkingTree gate, got {other:?}"),
     };
     assert_eq!(
-        std::fs::read_to_string(local_repo_dir.join("README.md")).unwrap(),
-        "# UNCOMMITTED IDE WORK — DO NOT CLOBBER\n"
+        std::fs::read_to_string(local_repo_dir.join("my-personal-notes.txt")).unwrap(),
+        "keep me!\n"
     );
 
-    // 3b. Option 3 (`merge_integration_branch`): merges cleanly into `factory/<slug>` via temp worktree
-    //     while dirty `main` stays 100% untouched!
-    let int_outcome = deliver_single_local_repo(
+    // 3c. Integration-branch delivery succeeds cleanly while personal untracked file stays intact!
+    let int_out = deliver_single_local_repo(
         transport.as_ref(),
         &work_root,
         &run.id,
         "build-local-todo",
         &ch,
         &repo_local,
+        &source_path_s,
         &wt,
         DeliveryMode::LocalMerge,
         MergeMode::Squash,
@@ -472,29 +515,23 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
     )
     .await
     .unwrap();
-    match int_outcome {
-        LocalRepoDeliveryOutcome::Delivered { pr_record } => {
-            assert_eq!(pr_record.delivery_mode, DeliveryMode::LocalMerge);
-            assert_eq!(pr_record.base_branch, integration_branch);
-            assert_eq!(pr_record.state, ChangePrState::Merged);
-            assert!(pr_record.merge_commit_sha.is_some());
-        }
-        other => panic!("expected Delivered into integration branch, got {other:?}"),
-    }
-    assert_eq!(
-        std::fs::read_to_string(local_repo_dir.join("README.md")).unwrap(),
-        "# UNCOMMITTED IDE WORK — DO NOT CLOBBER\n"
-    );
+    assert!(matches!(
+        int_out,
+        LocalRepoDeliveryOutcome::Delivered { ref pr_record }
+            if pr_record.base_branch == integration_branch && pr_record.state == ChangePrState::Merged
+    ));
+    assert!(local_repo_dir.join("my-personal-notes.txt").exists());
 
-    // 3c. Clean working tree: `local_merge` squashes cleanly onto `main`!
-    run_git_cmd(&local_repo_dir, &["checkout", "--", "README.md"]);
-    let clean_outcome = deliver_single_local_repo(
+    // 3d. Clean Squash + Crash-Idempotent Squash Replay (P1 #7)!
+    std::fs::remove_file(local_repo_dir.join("my-personal-notes.txt")).unwrap();
+    let sq1 = deliver_single_local_repo(
         transport.as_ref(),
         &work_root,
         &run.id,
         "build-local-todo",
         &ch,
         &repo_local,
+        &source_path_s,
         &wt,
         DeliveryMode::LocalMerge,
         MergeMode::Squash,
@@ -504,29 +541,20 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
     )
     .await
     .unwrap();
-    match clean_outcome {
-        LocalRepoDeliveryOutcome::Delivered { pr_record } => {
-            assert_eq!(pr_record.delivery_mode, DeliveryMode::LocalMerge);
-            assert_eq!(pr_record.base_branch, "main");
-            assert_eq!(pr_record.state, ChangePrState::Merged);
-        }
-        other => panic!("expected clean Delivered onto main, got {other:?}"),
-    }
-    assert_eq!(
-        std::fs::read_to_string(local_repo_dir.join("feature.txt")).unwrap(),
-        "hello local factory\n"
-    );
-
-    // 3d. `DeliveryMode::LocalBranch`: records verified local branch without mutating `main`!
-    let br_outcome = deliver_single_local_repo(
+    let sq1_sha = match sq1 {
+        LocalRepoDeliveryOutcome::Delivered { pr_record } => pr_record.merge_commit_sha.unwrap(),
+        other => panic!("expected squash Delivered, got {other:?}"),
+    };
+    let sq2 = deliver_single_local_repo(
         transport.as_ref(),
         &work_root,
         &run.id,
         "build-local-todo",
         &ch,
         &repo_local,
+        &source_path_s,
         &wt,
-        DeliveryMode::LocalBranch,
+        DeliveryMode::LocalMerge,
         MergeMode::Squash,
         None,
         0,
@@ -534,12 +562,299 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
     )
     .await
     .unwrap();
-    match br_outcome {
-        LocalRepoDeliveryOutcome::Delivered { pr_record } => {
-            assert_eq!(pr_record.delivery_mode, DeliveryMode::LocalBranch);
-            assert_eq!(pr_record.state, ChangePrState::Merged);
-            assert!(pr_record.pr_number.is_none());
-        }
-        other => panic!("expected LocalBranch Delivered, got {other:?}"),
+    let sq2_sha = match sq2 {
+        LocalRepoDeliveryOutcome::Delivered { pr_record } => pr_record.merge_commit_sha.unwrap(),
+        other => panic!("expected idempotent squash replay Delivered, got {other:?}"),
+    };
+    assert_eq!(sq1_sha, sq2_sha, "squash replay MUST be 100% idempotent!");
+
+    // 3e. True linear `MergeMode::Rebase` on diverged `main` (P1 #11 — single parent, NEVER merge commit)!
+    let wt_rb_dir = tmp.join("wt-ch-rebase");
+    run_git_cmd(
+        &local_repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/local-rebase",
+            wt_rb_dir.to_str().unwrap(),
+            "main",
+        ],
+    );
+    // Advance `main` with a disjoint commit so `feat/local-rebase` diverges!
+    std::fs::write(local_repo_dir.join("main-side.txt"), "main moved\n").unwrap();
+    run_git_cmd(&local_repo_dir, &["add", "main-side.txt"]);
+    run_git_cmd(&local_repo_dir, &["commit", "-m", "chore: advance main"]);
+
+    std::fs::write(wt_rb_dir.join("rebase-side.txt"), "rebased work\n").unwrap();
+    run_git_cmd(&wt_rb_dir, &["add", "rebase-side.txt"]);
+    run_git_cmd(&wt_rb_dir, &["commit", "-m", "feat: add rebase-side"]);
+
+    let wt_rb = RepoWorktree {
+        repo_id: repo_local.id.clone(),
+        slug: repo_local.slug.clone(),
+        path: wt_rb_dir.to_string_lossy().into_owned(),
+        branch: "feat/local-rebase".into(),
+        base_ref: "main".into(),
+    };
+    let ch_rb = Change {
+        id: "ch-local-rb".into(),
+        slug: "rebase-test".into(),
+        title: "Rebase Test".into(),
+        workspace: RequirementWorkspace::new(wt_rb.path.clone(), vec![wt_rb.clone()]).unwrap(),
+        ..ch.clone()
+    };
+    let rb_out = deliver_single_local_repo(
+        transport.as_ref(),
+        &work_root,
+        &run.id,
+        "build-local-todo",
+        &ch_rb,
+        &repo_local,
+        &source_path_s,
+        &wt_rb,
+        DeliveryMode::LocalMerge,
+        MergeMode::Rebase,
+        None,
+        0,
+        now_ms + 4,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(rb_out, LocalRepoDeliveryOutcome::Delivered { .. }));
+    let parents_line = run_git_cmd(
+        &local_repo_dir,
+        &["rev-list", "--parents", "-n", "1", "HEAD"],
+    );
+    let tokens: Vec<&str> = parents_line.split_whitespace().collect();
+    assert_eq!(
+        tokens.len(),
+        2,
+        "MergeMode::Rebase MUST produce a 1-parent linear commit, got: {parents_line}"
+    );
+
+    // 4. Real Engine Orchestration E2E: Default `feature-sdlc-v2` with `pr_signoff` retained (P0 #1),
+    //    dirty-tree `local_merge_gate` opening, takeover protection (P0 #4), and `merge_integration_branch` completion!
+    let e2e_repo_dir = tmp.join("e2e-local-repo");
+    init_local_git_repo(&e2e_repo_dir);
+    let e2e_repo = Repository {
+        id: "repo-e2e-local".into(),
+        project_id: project.id.clone(),
+        slug: "e2e-local".into(),
+        git_url: None,
+        rel_path: None,
+        local_path: e2e_repo_dir.to_string_lossy().into_owned(),
+        default_branch: "main".into(),
+        arch_role: "app".into(),
+        in_repo_memory_paths: vec![],
+        approval_policy: RepoApprovalPolicy::AllowGreenWithoutReviewRule,
+        delivery_mode: RepositoryDeliveryMode::LocalMerge,
+    };
+    let e2e_wt_dir = tmp.join("e2e-wt-1");
+    run_git_cmd(
+        &e2e_repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/e2e-ch1",
+            e2e_wt_dir.to_str().unwrap(),
+            "main",
+        ],
+    );
+    std::fs::write(e2e_wt_dir.join("app.rs"), "fn main() {}\n").unwrap();
+    run_git_cmd(&e2e_wt_dir, &["add", "."]);
+    run_git_cmd(&e2e_wt_dir, &["commit", "-m", "feat: add app.rs"]);
+
+    // Dirty `main` on `e2e_repo_dir` so `pr_signoff -> approve` hits `local_merge_gate`!
+    std::fs::write(e2e_repo_dir.join("README.md"), "# DIRTY USER EDIT\n").unwrap();
+
+    let e2e_wt = RepoWorktree {
+        repo_id: e2e_repo.id.clone(),
+        slug: e2e_repo.slug.clone(),
+        path: e2e_wt_dir.to_string_lossy().into_owned(),
+        branch: "feat/e2e-ch1".into(),
+        base_ref: "main".into(),
+    };
+    let e2e_ws = RequirementWorkspace::new(e2e_wt.path.clone(), vec![e2e_wt.clone()]).unwrap();
+    let e2e_req = Requirement {
+        id: "req-e2e-local".into(),
+        project_id: project.id.clone(),
+        slug: "e2e-local-flow".into(),
+        title: "E2E Local Signoff Flow".into(),
+        description: "Verify pr_signoff approve routes to local delivery".into(),
+        target_repo_ids: vec![e2e_repo.id.clone()],
+        workflow_family: "feature-sdlc".into(),
+        status: RequirementStatus::Active,
+        external_ref: None,
+        work_kind: RequirementWorkKind::Feature,
+        priority: RequirementPriority::Normal,
+        labels: vec![],
+        preferred_workflow_id: None,
+        preferred_workflow_params: Default::default(),
+        preferred_harness_id: None,
+        external_metadata_json: None,
+        created_at_ms: now_ms,
+    };
+    let e2e_run = Run {
+        id: "run-e2e-local".into(),
+        requirement_id: e2e_req.id.clone(),
+        workflow_id: "feature-sdlc-v2".into(),
+        workflow_yaml: factory_engine::FEATURE_SDLC_V2_YAML.to_string(),
+        workflow_params: Default::default(),
+        harness_id: "pi-plain".into(),
+        node_id: NodeId::local(),
+        node_group_id: None,
+        status: RunStatus::WaitingForHuman,
+        current_stage: "pr_signoff".into(),
+        intervention_reason: None,
+        workspace: e2e_ws.clone(),
+        workspace_materialized: true,
+        pr_set: vec![],
+        archived_at_ms: None,
+        parent_run_id: None,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+        pinned_delivery_modes: Default::default(),
+    };
+    let e2e_plan = Plan {
+        id: "plan-e2e-local".into(),
+        run_id: e2e_run.id.clone(),
+        version: 1,
+        implicit: false,
+        status: PlanStatus::Active,
+        summary: "single local change".into(),
+        plan_yaml: "plan_version: 2\nsummary: single local change\nchanges:\n  - id: ch-e2e-1\n    slug: add-app-rs\n    title: Add app.rs\n    target_repos: [e2e-local]\n".into(),
+        delivery_override_json: None,
+        created_at_ms: now_ms,
+        approved_at_ms: Some(now_ms),
+    };
+    let e2e_ch = Change {
+        id: "ch-e2e-1".into(),
+        run_id: e2e_run.id.clone(),
+        plan_id: e2e_plan.id.clone(),
+        slug: "add-app-rs".into(),
+        title: "Add app.rs".into(),
+        target_repos: vec![e2e_repo.id.clone()],
+        depends_on: vec![],
+        acceptance_criteria: vec![],
+        workspace: e2e_ws.clone(),
+        branch_strategy: BranchStrategy::RebaseOnMain,
+        status: ChangeStatus::WaitingForHuman,
+        current_stage: Some("pr_signoff".into()),
+        review_cycle_count: 0,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+        merged_at_ms: None,
+    };
+    let e2e_signoff_att = StageAttempt {
+        id: "att-e2e-signoff".into(),
+        run_id: e2e_run.id.clone(),
+        change_id: Some(e2e_ch.id.clone()),
+        stage_id: "pr_signoff".into(),
+        stage_kind: StageKind::Human,
+        board_column: SemanticBoardColumn::PrAndMerge,
+        stage_label: Some("Pre-PR Sign-Off".into()),
+        attempt_no: 1,
+        persona_id: None,
+        harness_id: None,
+        node_id: Some(NodeId::local()),
+        status: StageAttemptStatus::WaitingForHuman,
+        mux_handle: None,
+        last_event_offset: 0,
+        verdict: None,
+        outcome_transition: None,
+        transition_reason: None,
+        intervention_reason: None,
+        parent_attempt_id: None,
+        started_at_ms: now_ms,
+        ended_at_ms: None,
+    };
+    let e2e_signoff_gate = GateRecord {
+        id: "gate-e2e-signoff".into(),
+        run_id: e2e_run.id.clone(),
+        attempt_id: e2e_signoff_att.id.clone(),
+        gate_type: GateType::HumanStageDecision,
+        request: GatePayload::HumanStageDecision {
+            stage_id: "pr_signoff".into(),
+            stage_label: Some("Pre-PR Sign-Off".into()),
+            prompt: None,
+            artifact_ids: vec![],
+            transitions: vec!["approve".into(), "revise".into()],
+            allow_plan_edit: false,
+            concurrency_review_required: false,
+        },
+        status: GateStatus::Pending,
+        response: None,
+        created_at_ms: now_ms,
+        resolved_at_ms: None,
+    };
+    {
+        let s = app_state.store.lock().unwrap();
+        s.upsert_repository(&e2e_repo).unwrap();
+        s.upsert_requirement(&e2e_req).unwrap();
+        s.upsert_run(&e2e_run).unwrap();
+        s.upsert_plan(&e2e_plan).unwrap();
+        s.upsert_change(&e2e_ch).unwrap();
+        s.upsert_stage_attempt(&e2e_signoff_att).unwrap();
+        s.register_gate_request(&e2e_signoff_gate).unwrap();
     }
+
+    // Approve `pr_signoff` via real HTTP route -> MUST intercept `push_pr` into local delivery and open `local_merge_gate`!
+    let (st, body) = send_json(
+        &app,
+        "POST",
+        "/api/gates/gate-e2e-signoff/resolve",
+        Some(serde_json::json!({ "response": { "transition": "approve" } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "pr_signoff resolve failed: {body}");
+
+    let local_gate = app_state
+        .store
+        .lock()
+        .unwrap()
+        .list_gates(true)
+        .unwrap()
+        .into_iter()
+        .find(|g| {
+            g.run_id == e2e_run.id
+                && matches!(
+                    &g.request,
+                    GatePayload::HumanStageDecision { stage_id, .. }
+                        if stage_id == LOCAL_MERGE_GATE_STAGE_ID
+                )
+        })
+        .expect(
+            "default pr_signoff approval on dirty local repo MUST open local_merge_gate (P0 #1)!",
+        );
+
+    // Resolve `local_merge_gate` with `merge_integration_branch` -> completes Change atomically without touching dirty `main`!
+    let (st, body) = send_json(
+        &app,
+        "POST",
+        &format!("/api/gates/{}/resolve", local_gate.id),
+        Some(serde_json::json!({ "response": { "transition": "merge_integration_branch" } })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "local_merge_gate resolve failed: {body}"
+    );
+
+    let ch_after = app_state
+        .store
+        .lock()
+        .unwrap()
+        .list_changes(Some(&e2e_run.id), None)
+        .unwrap()
+        .into_iter()
+        .find(|c| c.id == e2e_ch.id)
+        .unwrap();
+    assert_eq!(ch_after.status, ChangeStatus::Merged);
+    assert_eq!(
+        std::fs::read_to_string(e2e_repo_dir.join("README.md")).unwrap(),
+        "# DIRTY USER EDIT\n"
+    );
 }

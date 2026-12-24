@@ -611,6 +611,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         created_at_ms: 101,
         updated_at_ms: 102,
         workflow_params: Default::default(),
+        pinned_delivery_modes: Default::default(),
     })
     .unwrap();
     src.upsert_plan(&Plan {
@@ -1133,6 +1134,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         created_at_ms: 706,
         updated_at_ms: 706,
         workflow_params: Default::default(),
+        pinned_delivery_modes: Default::default(),
     })
     .unwrap();
 
@@ -1190,6 +1192,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         created_at_ms: 708,
         updated_at_ms: 708,
         workflow_params: Default::default(),
+        pinned_delivery_modes: Default::default(),
     });
     let mut bad_ov_bundle = cfg_only_bundle.clone();
     bad_ov_bundle
@@ -1220,6 +1223,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         created_at_ms: 709,
         updated_at_ms: 709,
         workflow_params: Default::default(),
+        pinned_delivery_modes: Default::default(),
     });
     for dry_run in [true, false] {
         for bad_b in [
@@ -1274,6 +1278,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         created_at_ms: 710,
         updated_at_ms: 710,
         workflow_params: Default::default(),
+        pinned_delivery_modes: Default::default(),
     });
     for dry_run in [true, false] {
         assert!(matches!(

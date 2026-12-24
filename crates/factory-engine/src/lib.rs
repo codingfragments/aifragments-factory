@@ -25,9 +25,9 @@ pub use dag::{
 };
 pub use error::{EngineError, EngineResult};
 pub use local_delivery::{
-    LOCAL_MERGE_GATE_STAGE_ID, LocalMergeBlockKind, LocalRepoDeliveryOutcome,
+    LOCAL_MERGE_GATE_STAGE_ID, LocalMergeBlockKind, LocalRepoDeliveryOutcome, RemoteProbeResult,
     deliver_single_local_repo, detect_repo_has_git_remote, integration_branch_for_run,
-    resolve_effective_repo_delivery_mode,
+    probe_repo_git_remote, resolve_effective_repo_delivery_mode,
 };
 pub use orchestrator::{
     FactoryEngine, GateAdvanceFailure, PrResultEntryJson, StageAdvanceOutcome,

@@ -1910,6 +1910,7 @@ mod tests {
                     created_at_ms: 1,
                     updated_at_ms: 1,
                     workflow_params: Default::default(),
+                    pinned_delivery_modes: Default::default(),
                 })
                 .unwrap();
             store

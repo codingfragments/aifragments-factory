@@ -78,6 +78,7 @@ function pruneStageList(
 	resolved: Record<string, WorkflowParamValue>,
 	skippedOut: string[]
 ): WorkflowStageSpecV2[] {
+	const originalEntryId = stages[0]?.id ?? null;
 	const bypass = new Map<string, string>();
 	for (const st of stages) {
 		if (st.when && !evalWhenExpr(st.when, resolved)) {
@@ -91,16 +92,19 @@ function pruneStageList(
 	if (bypass.size === 0) {
 		return stages.map((s) => ({ ...s, transitions: { ...s.transitions } }));
 	}
+	// P1 #12: Explicit cycle detection + entry-stage reordering matching Rust `prune_stages_by_when` 1:1!
 	const resolveTarget = (initial: string): string => {
 		let cur = initial;
-		let hops = 0;
-		while (bypass.has(cur) && hops < 32) {
+		const seen = new Set<string>();
+		while (bypass.has(cur)) {
+			if (seen.has(cur)) return cur;
+			seen.add(cur);
 			cur = bypass.get(cur)!;
-			hops += 1;
 		}
 		return cur;
 	};
-	return stages
+	const resolvedEntryId = originalEntryId ? resolveTarget(originalEntryId) : null;
+	const remaining = stages
 		.filter((st) => !bypass.has(st.id))
 		.map((st) => {
 			const nextTransitions: Record<string, string | undefined> = {};
@@ -115,6 +119,14 @@ function pruneStageList(
 				transitions: nextTransitions
 			};
 		});
+	if (resolvedEntryId) {
+		const idx = remaining.findIndex((s) => s.id === resolvedEntryId);
+		if (idx > 0) {
+			const [entryStage] = remaining.splice(idx, 1);
+			remaining.unshift(entryStage);
+		}
+	}
+	return remaining;
 }
 
 /**

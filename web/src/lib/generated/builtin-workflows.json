@@ -7,14 +7,6 @@
     "description": "End-to-end feature delivery playbook spanning triage, codebase discovery, interactive architecture discussion (ask/brief/grill), versioned multi-Change planning with human plan sign-off, sequential per-Change implementation, adversarial test/cross-architecture/living-docs verification, pre-PR human approval, zero-token external PR review polling, head-bound merge confirmation, conflict resolution with semantic merge-verifier auditing, and closing documentation plus memory distillation.",
     "best_use": "Standard single- or multi-repo product features that benefit from upfront architectural alignment and clean sequential rebase-on-main PRs.",
     "parameters": {
-      "auto_merge_when_green": {
-        "type": "bool",
-        "label": "Auto-merge when green",
-        "description": "Opt-in automatic merge once CI checks and approval policy pass (default off).",
-        "options": [],
-        "default": false,
-        "binds": "auto_merge_when_green"
-      },
       "auto_push_pr": {
         "type": "bool",
         "label": "Auto-push PR (skip Pre-PR Sign-Off gate)",
@@ -71,7 +63,6 @@
         "label": "Autopush & Stack Changes",
         "description": "Skip pre-PR signoff and immediately stack Change N+1 on top of Change N after push_pr.",
         "values": {
-          "auto_merge_when_green": false,
           "auto_push_pr": true,
           "branch_strategy": "stacked"
         }
@@ -96,7 +87,6 @@
         "label": "Conservative (Wait for Merge)",
         "description": "Rebase each Change on main, confirm pre-PR signoff, and wait for merge before starting the next Change.",
         "values": {
-          "auto_merge_when_green": false,
           "auto_push_pr": false,
           "branch_strategy": "rebase_on_main"
         }
@@ -901,14 +891,6 @@
     "description": "Low-ceremony bugfix playbook running as an implicit singleton Change without upfront multi-PR planning or pre-PR gate friction. Reproduces the defect, implements a minimal fix with a regression test, verifies with automated tests and cross-architecture checks, opens the PR, polls external review/CI at zero token cost, and confirms merge against the exact reviewed head SHA.",
     "best_use": "Urgent production bugs, regressions, and narrow well-scoped defects that need a single fast PR.",
     "parameters": {
-      "auto_merge_when_green": {
-        "type": "bool",
-        "label": "Auto-merge when green",
-        "description": "Opt-in automatic merge once CI checks and approval policy pass (default off).",
-        "options": [],
-        "default": false,
-        "binds": "auto_merge_when_green"
-      },
       "delivery_mode": {
         "type": "enum",
         "label": "Delivery Mode",

@@ -288,7 +288,7 @@ fn setup_env(tag: &str) -> TestEnv {
             arch_role: "api-service".into(),
             in_repo_memory_paths: vec![],
             approval_policy: Default::default(),
-            delivery_mode: Default::default(),
+            delivery_mode: RepositoryDeliveryMode::RemotePr,
         })
         .unwrap();
 

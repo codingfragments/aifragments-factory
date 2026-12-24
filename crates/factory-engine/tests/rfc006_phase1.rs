@@ -702,6 +702,7 @@ stages:
             created_at_ms: 71,
             updated_at_ms: 71,
             workflow_params: Default::default(),
+            pinned_delivery_modes: Default::default(),
         };
         let cas_att = StageAttempt {
             id: "att-cas-5".into(),

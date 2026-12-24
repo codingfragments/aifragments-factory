@@ -389,6 +389,7 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
         created_at_ms: now_ms,
         updated_at_ms: now_ms,
         workflow_params: Default::default(),
+        pinned_delivery_modes: Default::default(),
     };
     // Superseded Plan v1 + Active Plan v2
     let plan_old = Plan {

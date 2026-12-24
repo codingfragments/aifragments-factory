@@ -3332,6 +3332,7 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                             preferred_harness_id: None,
                             external_ref,
                             external_metadata_json: None,
+                            preferred_workflow_params: None,
                         })
                         .await?;
                     if json {

@@ -372,6 +372,7 @@ stages:
             created_at_ms: 1,
             updated_at_ms: 1,
             workflow_params: Default::default(),
+            pinned_delivery_modes: Default::default(),
         })
         .unwrap();
         let overlapping_plan_yaml = r#"plan_version: 1
@@ -570,6 +571,7 @@ changes:
             created_at_ms: 40,
             updated_at_ms: 40,
             workflow_params: Default::default(),
+            pinned_delivery_modes: Default::default(),
         })
         .unwrap();
         s.upsert_stage_attempt(&StageAttempt {
@@ -1355,6 +1357,7 @@ stages:
             created_at_ms: 1,
             updated_at_ms: 1,
             workflow_params: Default::default(),
+            pinned_delivery_modes: Default::default(),
         })
         .unwrap();
         s.upsert_plan(&Plan {
@@ -1480,6 +1483,7 @@ stages:
             created_at_ms: 5,
             updated_at_ms: 5,
             workflow_params: Default::default(),
+            pinned_delivery_modes: Default::default(),
         })
         .unwrap();
         s.upsert_stage_attempt(&StageAttempt {
@@ -1761,6 +1765,7 @@ stages:
                 created_at_ms: started,
                 updated_at_ms: started,
                 workflow_params: Default::default(),
+                pinned_delivery_modes: Default::default(),
             })
             .unwrap();
             s.upsert_stage_attempt(&StageAttempt {
@@ -2201,6 +2206,7 @@ stages:
                 created_at_ms: 10,
                 updated_at_ms: 10,
                 workflow_params: Default::default(),
+                pinned_delivery_modes: Default::default(),
             })
             .unwrap();
             s.upsert_stage_attempt(&StageAttempt {
@@ -2428,6 +2434,7 @@ stages:
                 created_at_ms: 100,
                 updated_at_ms: 100,
                 workflow_params: Default::default(),
+                pinned_delivery_modes: Default::default(),
             })
             .unwrap();
             s.upsert_plan(&Plan {
@@ -2788,6 +2795,7 @@ stages:
             created_at_ms: 1,
             updated_at_ms: 1,
             workflow_params: Default::default(),
+            pinned_delivery_modes: Default::default(),
         })
         .unwrap();
         s.upsert_plan(&Plan {
@@ -3135,6 +3143,7 @@ stages:
                 created_at_ms: started,
                 updated_at_ms: started,
                 workflow_params: Default::default(),
+                pinned_delivery_modes: Default::default(),
             })
             .unwrap();
             s.upsert_stage_attempt(&StageAttempt {
@@ -3418,6 +3427,7 @@ stages:
             created_at_ms: 1,
             updated_at_ms: 1,
             workflow_params: Default::default(),
+            pinned_delivery_modes: Default::default(),
         })
         .unwrap();
         s.upsert_stage_attempt(&StageAttempt {
@@ -4043,6 +4053,7 @@ stages:
             created_at_ms: 100,
             updated_at_ms: 100,
             workflow_params: Default::default(),
+            pinned_delivery_modes: Default::default(),
         })
         .unwrap();
         s.upsert_plan(&Plan {
@@ -4214,6 +4225,7 @@ changes:
             created_at_ms: 200,
             updated_at_ms: 200,
             workflow_params: Default::default(),
+            pinned_delivery_modes: Default::default(),
         })
         .unwrap();
         s.upsert_plan(&Plan {
@@ -4458,6 +4470,7 @@ stages:
             created_at_ms: 300,
             updated_at_ms: 300,
             workflow_params: Default::default(),
+            pinned_delivery_modes: Default::default(),
         })
         .unwrap();
         // Existing Active Plan has overlapping migrations (previously acknowledged)

@@ -12,5 +12,8 @@ ALTER TABLE requirements
 ALTER TABLE runs
     ADD COLUMN workflow_params_json TEXT NOT NULL DEFAULT '{}';
 
+ALTER TABLE runs
+    ADD COLUMN pinned_delivery_modes_json TEXT NOT NULL DEFAULT '{}';
+
 ALTER TABLE change_repo_prs
     ADD COLUMN delivery_mode TEXT NOT NULL DEFAULT 'remote_pr';

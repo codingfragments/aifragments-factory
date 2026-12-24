@@ -614,6 +614,9 @@ pub struct Run {
     /// Resolved workflow parameter values pinned immutably on this Run at start time (Track 2B).
     #[serde(default)]
     pub workflow_params: BTreeMap<String, WorkflowParamValue>,
+    /// Per-repository `DeliveryMode` decisions resolved and pinned immutably at Run start (Track 2B).
+    #[serde(default)]
+    pub pinned_delivery_modes: BTreeMap<String, DeliveryMode>,
     /// Harness profile pinned to this workflow instance (Run) at instantiation.
     #[serde(default = "default_run_harness_id")]
     pub harness_id: String,

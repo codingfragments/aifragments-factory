@@ -634,6 +634,7 @@ async fn post_launch_stage(
         created_at_ms: now_ms,
         updated_at_ms: now_ms,
         workflow_params: Default::default(),
+        pinned_delivery_modes: Default::default(),
     };
     let attempt_record = StageAttempt {
         id: attempt_id.clone(),
@@ -2375,10 +2376,10 @@ fn build_queued_requirement_from_request(
             priority: req.priority,
             labels,
             preferred_workflow_id,
+            preferred_workflow_params: req.preferred_workflow_params.unwrap_or_default(),
             preferred_harness_id,
             external_metadata_json,
             created_at_ms: now_ms,
-            preferred_workflow_params: Default::default(),
         },
         has_work_kind,
     ))
@@ -2705,6 +2706,7 @@ async fn post_sync_tracker_requirements(
                     external_url: issue.external_url,
                 }),
                 external_metadata_json: issue.metadata_json.map(|v| v.to_string()),
+                preferred_workflow_params: None,
             }
         })
         .collect();
@@ -3844,6 +3846,7 @@ async fn post_promote_feedback(
                 external_url: None,
             }),
             external_metadata_json: None,
+            preferred_workflow_params: None,
         };
         let (candidate, _has_work_kind) =
             build_queued_requirement_from_request(&store, create_req, now_ms)?;

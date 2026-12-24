@@ -868,6 +868,7 @@ async fn phase_b_declined_persona_and_missing_models_inject_harness_selection_ga
             created_at_ms: 5100,
             updated_at_ms: 5100,
             workflow_params: Default::default(),
+            pinned_delivery_modes: Default::default(),
         };
         let plan_yaml = "plan_version: 1\nsummary: 3 independent changes\nchanges:\n  - id: ch-a\n    title: Change A\n    target_repos: [repo]\n    depends_on: []\n    touched_paths: [\"repo:a.txt\"]\n  - id: ch-b\n    title: Change B\n    target_repos: [repo]\n    depends_on: []\n    touched_paths: [\"repo:b.txt\"]\n  - id: ch-c\n    title: Change C\n    target_repos: [repo]\n    depends_on: []\n    touched_paths: [\"repo:c.txt\"]\n";
         let plan_dag = Plan {

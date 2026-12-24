@@ -887,6 +887,7 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
             created_at_ms: 9000,
             updated_at_ms: 9000,
             workflow_params: Default::default(),
+            pinned_delivery_modes: Default::default(),
         };
         let att_g = StageAttempt {
             id: "att-deleted-ng".into(),

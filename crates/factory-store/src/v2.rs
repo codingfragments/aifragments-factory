@@ -1754,9 +1754,12 @@ impl FactoryStore {
     /// Atomically consume a completed parent attempt AND open a `StageKind::Human` attempt +
     /// `HumanStageDecision` gate (plus optional durable `control/pending_action/schedule_loop`
     /// intent when entering a ChangeLoop-scoped Human stage frees a Change harness slot — P0 #4 & P1 #3).
-    /// Atomically persist all locally-delivered `ChangeRepoPr` rows, consume the triggering
-    /// attempt or `local_merge_gate`, mark `Change::Merged`, and record a crash-safe durable
-    /// `control/pending_action` (`post_merge`) intent in ONE `BEGIN IMMEDIATE` transaction (Track 2B).
+    /// Atomically persist all locally-delivered `ChangeRepoPr` rows, verify Run/Plan/Change/Takeover
+    /// & gate/attempt invariants, consume the triggering attempt or resolved human gate, mark
+    /// `Change::Merged`, and either finalize a flat singleton (`runs` + `requirements` -> `completed`)
+    /// OR commit a crash-safe durable `control/pending_action` (`post_merge`) intent in ONE `BEGIN IMMEDIATE`
+    /// transaction (Track 2B P0 #4 & P1 #8).
+    #[allow(clippy::too_many_arguments)]
     pub fn complete_change_local_delivery_atomic(
         &self,
         run_id: &str,
@@ -1764,30 +1767,116 @@ impl FactoryStore {
         parent_attempt_id: Option<&str>,
         consuming_gate_id: Option<&str>,
         pr_records: &[ChangeRepoPr],
+        complete_flat_singleton: bool,
         now_ms: i64,
     ) -> StoreResult<()> {
         self.with_write_tx(|tx| {
+            // 1. Verify Run is advanceable & NOT PausedForTakeover!
+            let (run_status_s, req_id): (String, String) = tx
+                .query_row(
+                    "SELECT status, requirement_id FROM runs WHERE id = ?1",
+                    params![run_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .ok_or_else(|| StoreError::NotFound {
+                    entity: "run",
+                    id: run_id.to_string(),
+                })?;
+            let run_status: RunStatus = decode_enum("runs.status", &run_status_s)?;
+            if matches!(
+                run_status,
+                RunStatus::PausedForTakeover
+                    | RunStatus::Completed
+                    | RunStatus::Failed
+                    | RunStatus::Cancelled
+            ) {
+                return Err(StoreError::TransitionConflict(format!(
+                    "cannot complete local delivery on run `{run_id}` in status `{run_status:?}`"
+                )));
+            }
+
+            // 2. Verify Change belongs to Active Plan and neither Change nor any of its attempts is in takeover!
+            let active_plan_id = self.get_active_plan(run_id)?.map(|p| p.id);
+            let change = self
+                .list_changes(Some(run_id), None)?
+                .into_iter()
+                .find(|c| c.id == change_id)
+                .ok_or_else(|| StoreError::NotFound {
+                    entity: "change",
+                    id: change_id.to_string(),
+                })?;
+            if active_plan_id.as_deref() != Some(change.plan_id.as_str()) {
+                return Err(StoreError::TransitionConflict(format!(
+                    "change `{change_id}` belongs to non-active plan `{}`",
+                    change.plan_id
+                )));
+            }
+            if matches!(
+                change.status,
+                ChangeStatus::PausedForTakeover
+                    | ChangeStatus::Superseded
+                    | ChangeStatus::Cancelled
+            ) {
+                return Err(StoreError::TransitionConflict(format!(
+                    "cannot complete local delivery for change `{change_id}` in status `{:?}`",
+                    change.status
+                )));
+            }
+            let any_paused_att = self.list_stage_attempts(Some(run_id))?.into_iter().any(|a| {
+                a.status == StageAttemptStatus::PausedForTakeover
+                    && (a.change_id.is_none() || a.change_id.as_deref() == Some(change_id))
+            });
+            if any_paused_att {
+                return Err(StoreError::TransitionConflict(
+                    "local delivery blocked while an attempt is PausedForTakeover".into(),
+                ));
+            }
+
+            // 3. Strictly validate and consume the originating gate OR parent attempt!
             if let Some(gid) = consuming_gate_id {
-                let att_id: String = tx
+                let (att_id, gate_status_s, gate_consumed): (String, String, Option<i64>) = tx
                     .query_row(
-                        "SELECT attempt_id FROM gates WHERE id = ?1 AND run_id = ?2",
+                        "SELECT attempt_id, status, consumed_at_ms FROM gates WHERE id = ?1 AND run_id = ?2",
                         params![gid, run_id],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()?
                     .ok_or_else(|| StoreError::NotFound {
                         entity: "gate",
                         id: gid.to_string(),
                     })?;
+                let gate_status: GateStatus = decode_enum("gates.status", &gate_status_s)?;
+                if gate_status != GateStatus::Resolved || gate_consumed.is_some() {
+                    return Err(StoreError::TransitionConflict(format!(
+                        "gate `{gid}` is not resolved and unconsumed (status={gate_status:?}, consumed={gate_consumed:?})"
+                    )));
+                }
+                let att = self
+                    .list_stage_attempts(Some(run_id))?
+                    .into_iter()
+                    .find(|a| a.id == att_id)
+                    .ok_or_else(|| StoreError::NotFound {
+                        entity: "stage_attempt",
+                        id: att_id.clone(),
+                    })?;
+                if att.stage_kind != StageKind::Human
+                    || att.status != StageAttemptStatus::WaitingForHuman
+                    || att.change_id.as_deref() != Some(change_id)
+                    || !self.is_attempt_current_and_unconsumed(run_id, &att_id)?
+                {
+                    return Err(StoreError::TransitionConflict(format!(
+                        "gate `{gid}` attempt `{att_id}` is stale, consumed, or not bound to change `{change_id}`"
+                    )));
+                }
                 tx.execute(
-                    "UPDATE gates SET consumed_at_ms = COALESCE(consumed_at_ms, ?1)
-                     WHERE id = ?2 AND run_id = ?3",
+                    "UPDATE gates SET consumed_at_ms = ?1 WHERE id = ?2 AND run_id = ?3 AND consumed_at_ms IS NULL",
                     params![now_ms, gid, run_id],
                 )?;
                 tx.execute(
-                    "UPDATE stage_attempts SET consumed_at_ms = COALESCE(consumed_at_ms, ?1),
-                            status = 'succeeded', ended_at_ms = COALESCE(ended_at_ms, ?1)
-                     WHERE id = ?2 AND run_id = ?3",
+                    "UPDATE stage_attempts
+                     SET consumed_at_ms = ?1, status = 'succeeded', ended_at_ms = COALESCE(ended_at_ms, ?1)
+                     WHERE id = ?2 AND run_id = ?3 AND consumed_at_ms IS NULL",
                     params![now_ms, att_id, run_id],
                 )?;
             } else if let Some(pid) = parent_attempt_id {
@@ -1798,6 +1887,7 @@ impl FactoryStore {
                 )?;
             }
 
+            // 4. Upsert all locally delivered repo records & mark Change::Merged!
             for pr in pr_records {
                 self.upsert_change_repo_pr(pr)?;
             }
@@ -1810,23 +1900,38 @@ impl FactoryStore {
                 params![merged_s, now_ms, change_id, run_id],
             )?;
 
-            let intent_content = serde_json::json!({
-                "kind": "post_merge",
-                "change_id": change_id
-            })
-            .to_string();
-            let intent_sha = format!("local-post-merge-{change_id}-{now_ms}");
-            self.upsert_task_memory_entry(&TaskMemoryEntry {
-                id: format!("tm-pm-{}", uuid::Uuid::new_v4().simple()),
-                run_id: run_id.to_string(),
-                change_id: None,
-                scope_kind: TaskMemoryScopeKind::Initiative,
-                mem_key: format!("control/pending_action/post_merge_{change_id}"),
-                content: intent_content,
-                content_sha256: intent_sha,
-                revision: 1,
-                updated_at_ms: now_ms,
-            })?;
+            // 5. Flat singleton -> atomically mark BOTH Run AND Requirement Completed (P1 #8);
+            //    ChangeLoop -> commit durable `post_merge` control intent for crash-safe advancement!
+            if complete_flat_singleton {
+                let completed_run_s = encode_enum(&RunStatus::Completed)?;
+                let completed_req_s = encode_enum(&RequirementStatus::Completed)?;
+                tx.execute(
+                    "UPDATE runs SET status = ?1, intervention_reason = NULL, updated_at_ms = ?2 WHERE id = ?3",
+                    params![completed_run_s, now_ms, run_id],
+                )?;
+                tx.execute(
+                    "UPDATE requirements SET status = ?1 WHERE id = ?2",
+                    params![completed_req_s, req_id],
+                )?;
+            } else {
+                let intent_content = serde_json::json!({
+                    "kind": "post_merge",
+                    "change_id": change_id
+                })
+                .to_string();
+                let intent_sha = format!("local-post-merge-{change_id}-{now_ms}");
+                self.upsert_task_memory_entry(&TaskMemoryEntry {
+                    id: format!("tm-pm-{}", uuid::Uuid::new_v4().simple()),
+                    run_id: run_id.to_string(),
+                    change_id: None,
+                    scope_kind: TaskMemoryScopeKind::Initiative,
+                    mem_key: format!("control/pending_action/post_merge_{change_id}"),
+                    content: intent_content,
+                    content_sha256: intent_sha,
+                    revision: 1,
+                    updated_at_ms: now_ms,
+                })?;
+            }
             Ok(())
         })
     }

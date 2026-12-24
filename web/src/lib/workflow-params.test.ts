@@ -36,6 +36,21 @@ describe('workflow-params & local delivery helpers (Track 2B)', () => {
 		const loopStage = compiled.spec.stages.find((s) => s.kind === 'change_loop')!;
 		expect(loopStage.stages.some((s) => s.id === 'pr_signoff')).toBe(false);
 		expect(loopStage.stages.find((s) => s.id === 'test_review')!.transitions.pass).toBe('push_pr');
+
+		// P1 #12: Stage-zero entry pruning (`[A, B, C]` skipping `A -> C` promotes `C` to stages[0]!)
+		const customEntry = structuredClone(featureWf);
+		customEntry.stages = [
+			{
+				...customEntry.stages[0],
+				id: 'stage_a',
+				when: 'param.skip_plan_signoff == false',
+				transitions: { pass: 'stage_c' }
+			},
+			{ ...customEntry.stages[0], id: 'stage_b', when: undefined, transitions: { pass: 'stage_c' } },
+			{ ...customEntry.stages[0], id: 'stage_c', when: undefined, transitions: { pass: '$completed' } }
+		];
+		const entryPreview = previewCompiledWorkflow(customEntry, { skip_plan_signoff: true });
+		expect(entryPreview.spec.stages[0].id).toBe('stage_c');
 	});
 
 	it('resolves effective per-repository DeliveryMode across auto, workflow override, and repo override', () => {

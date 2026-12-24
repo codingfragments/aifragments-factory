@@ -731,6 +731,7 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
             created_at_ms: 1,
             updated_at_ms: 1,
             workflow_params: Default::default(),
+            pinned_delivery_modes: Default::default(),
         };
         let att_ghost = StageAttempt {
             id: "att-ghost".into(),

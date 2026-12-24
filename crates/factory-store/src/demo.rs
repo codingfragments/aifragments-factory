@@ -609,6 +609,7 @@ fn seed_requirements_and_runs(store: &FactoryStore) -> StoreResult<()> {
         created_at_ms: BASE_TS + 2_100,
         updated_at_ms: BASE_TS + 48_000,
         workflow_params: Default::default(),
+        pinned_delivery_modes: Default::default(),
     })?;
 
     let atlas_attempts = vec![
@@ -1283,6 +1284,7 @@ stages:
         created_at_ms: BASE_TS + 30_100,
         updated_at_ms: BASE_TS + 62_000,
         workflow_params: Default::default(),
+        pinned_delivery_modes: Default::default(),
     })?;
 
     store.upsert_plan(&Plan {
@@ -1938,6 +1940,7 @@ fn seed_simple_run(
         created_at_ms,
         updated_at_ms: created_at_ms + 5_000,
         workflow_params: Default::default(),
+        pinned_delivery_modes: Default::default(),
     })?;
 
     store.upsert_stage_attempt(&StageAttempt {

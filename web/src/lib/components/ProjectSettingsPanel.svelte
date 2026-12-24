@@ -3,10 +3,13 @@
 		Project,
 		RepoApprovalPolicy,
 		Repository,
-		RepositoryDeliveryMode
+		RepositoryDeliveryMode,
+		WorkflowParamValue
 	} from '$lib/generated';
 	import { isWorkflowExecutableHarness } from '$lib/harnesses';
 	import ProjectConfigExplorer from './ProjectConfigExplorer.svelte';
+	import WorkflowParamsPicker from './WorkflowParamsPicker.svelte';
+	import { resolveWorkflowParams } from '$lib/workflow-params';
 	import {
 		applyLocalFieldEdit,
 		buildDirtyProjectPatch,
@@ -211,6 +214,51 @@
 	let editingRepo = $state<Repository | null>(null);
 	let editingRepoProjectId = $state<string>('');
 	let repoDialogSessionId = $state(0);
+	let projectParamDefaultsDraft = $state<Record<string, WorkflowParamValue>>({});
+	let savingProjectParams = $state(false);
+
+	const selectedProjectWorkflowSpec = $derived(
+		selectedProject
+			? (missionStore.workflows.find((w) => w.id === selectedProject.workflow_id) ?? null)
+			: null
+	);
+	const resolvedProjectParamDefaults = $derived(
+		selectedProjectWorkflowSpec
+			? resolveWorkflowParams(
+					selectedProjectWorkflowSpec,
+					projectParamDefaultsDraft,
+					{},
+					null,
+					{}
+				)
+			: {}
+	);
+
+	let lastParamProjectId = $state<string>('');
+	$effect(() => {
+		const p = selectedProject;
+		if (p && p.id !== lastParamProjectId) {
+			lastParamProjectId = p.id;
+			const clean: Record<string, WorkflowParamValue> = {};
+			for (const [k, v] of Object.entries(p.workflow_param_defaults ?? {})) {
+				if (v !== undefined) clean[k] = v;
+			}
+			projectParamDefaultsDraft = clean;
+		}
+	});
+
+	async function saveProjectParamDefaults() {
+		if (!selectedProject || savingProjectParams || !missionStore.canMutate) return;
+		savingProjectParams = true;
+		try {
+			await missionStore.updateProjectSettings(selectedProject.id, {
+				workflow_param_defaults: { ...projectParamDefaultsDraft }
+			});
+		} finally {
+			savingProjectParams = false;
+		}
+	}
+
 	let repoBranchDraft = $state('');
 	let repoRoleDraft = $state('');
 	let repoMemoryPathsText = $state('');
@@ -560,6 +608,46 @@
 						</div>
 						</fieldset>
 					</form>
+
+					<!-- P2 #17: Project-level Default Workflow Parameters (`fb-0960371b`) -->
+					{#if selectedProjectWorkflowSpec && Object.keys(selectedProjectWorkflowSpec.parameters ?? {}).length > 0}
+						<div class="border-t border-ctp-surface0 pt-4 space-y-2.5">
+							<div class="flex flex-wrap items-center justify-between gap-2">
+								<div>
+									<h4 class="text-xs font-semibold uppercase tracking-wider text-ctp-subtext0">
+										Default Workflow Parameters ({selectedProjectWorkflowSpec.id})
+									</h4>
+									<p class="text-[11px] text-ctp-subtext0">
+										Project defaults applied automatically to new Runs (overridable at Run start; never mutates already-running Runs).
+									</p>
+								</div>
+								<button
+									type="button"
+									disabled={!missionStore.canMutate || savingProjectParams}
+									onclick={() => void saveProjectParamDefaults()}
+									class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3 py-1.5 text-xs font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-45"
+								>
+									{savingProjectParams ? 'Saving…' : 'Save Parameter Defaults'}
+								</button>
+							</div>
+							<WorkflowParamsPicker
+								workflow={selectedProjectWorkflowSpec}
+								values={resolvedProjectParamDefaults}
+								disabled={!missionStore.canMutate || savingProjectParams}
+								onSelectPreset={(pid) => {
+									const presetVals = selectedProjectWorkflowSpec?.presets?.[pid]?.values ?? {};
+									const next = { ...projectParamDefaultsDraft };
+									for (const [k, v] of Object.entries(presetVals)) {
+										if (v !== undefined) next[k] = v;
+									}
+									projectParamDefaultsDraft = next;
+								}}
+								onChangeParam={(k, v) => {
+									projectParamDefaultsDraft = { ...projectParamDefaultsDraft, [k]: v };
+								}}
+							/>
+						</div>
+					{/if}
 
 					<!-- Repositories Table -->
 					<div class="space-y-2.5 pt-1 border-t border-ctp-surface0">

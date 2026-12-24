@@ -3343,19 +3343,22 @@ impl FactoryStore {
         run.workspace.validate()?;
         let status = encode_enum(&run.status)?;
         let workflow_params_json = serde_json::to_string(&run.workflow_params)?;
+        let pinned_delivery_modes_json = serde_json::to_string(&run.pinned_delivery_modes)?;
         let workspace_json = serde_json::to_string(&run.workspace)?;
         let pr_set_json = serde_json::to_string(&run.pr_set)?;
         self.conn.execute(
             "INSERT INTO runs (
-                id, requirement_id, workflow_id, workflow_yaml, workflow_params_json, harness_id, node_id, node_group_id, status, current_stage,
+                id, requirement_id, workflow_id, workflow_yaml, workflow_params_json, pinned_delivery_modes_json,
+                harness_id, node_id, node_group_id, status, current_stage,
                 intervention_reason, workspace_json, workspace_materialized, pr_set_json, archived_at_ms, parent_run_id,
                 created_at_ms, updated_at_ms
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
              ON CONFLICT(id) DO UPDATE SET
                workflow_id = excluded.workflow_id,
                workflow_yaml = excluded.workflow_yaml,
                workflow_params_json = excluded.workflow_params_json,
+               pinned_delivery_modes_json = excluded.pinned_delivery_modes_json,
                harness_id = excluded.harness_id,
                node_id = excluded.node_id,
                node_group_id = excluded.node_group_id,
@@ -3374,6 +3377,7 @@ impl FactoryStore {
                 run.workflow_id,
                 run.workflow_yaml,
                 workflow_params_json,
+                pinned_delivery_modes_json,
                 run.harness_id,
                 run.node_id.as_str(),
                 run.node_group_id,
@@ -3435,39 +3439,44 @@ impl FactoryStore {
                 )?;
             }
             let run = tx.query_row(
-                "SELECT id, requirement_id, workflow_id, workflow_yaml, harness_id, node_id, node_group_id, status, current_stage,
+                "SELECT id, requirement_id, workflow_id, workflow_yaml, workflow_params_json, pinned_delivery_modes_json,
+                        harness_id, node_id, node_group_id, status, current_stage,
                         intervention_reason, workspace_json, workspace_materialized, pr_set_json, archived_at_ms, parent_run_id,
                         created_at_ms, updated_at_ms
                  FROM runs WHERE id = ?1",
                 params![run_id],
                 |row| {
-                    let node_s: String = row.get(5)?;
-                    let node_group_id: Option<String> = row.get(6)?;
-                    let status_s: String = row.get(7)?;
-                    let intervention_reason: Option<String> = row.get(9)?;
-                    let workspace_s: String = row.get(10)?;
-                    let materialized_i: i64 = row.get(11)?;
-                    let pr_set_s: String = row.get(12)?;
-                    let archived_at_ms: Option<i64> = row.get(13)?;
-                    let parent_run_id: Option<String> = row.get(14)?;
+                    let wf_params_s: String = row.get(4)?;
+                    let pinned_del_s: String = row.get(5)?;
+                    let node_s: String = row.get(7)?;
+                    let node_group_id: Option<String> = row.get(8)?;
+                    let status_s: String = row.get(9)?;
+                    let intervention_reason: Option<String> = row.get(11)?;
+                    let workspace_s: String = row.get(12)?;
+                    let materialized_i: i64 = row.get(13)?;
+                    let pr_set_s: String = row.get(14)?;
+                    let archived_at_ms: Option<i64> = row.get(15)?;
+                    let parent_run_id: Option<String> = row.get(16)?;
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
+                        wf_params_s,
+                        pinned_del_s,
+                        row.get::<_, String>(6)?,
                         node_s,
                         node_group_id,
                         status_s,
-                        row.get::<_, String>(8)?,
+                        row.get::<_, String>(10)?,
                         intervention_reason,
                         workspace_s,
                         materialized_i,
                         pr_set_s,
                         archived_at_ms,
                         parent_run_id,
-                        row.get::<_, i64>(15)?,
-                        row.get::<_, i64>(16)?,
+                        row.get::<_, i64>(17)?,
+                        row.get::<_, i64>(18)?,
                     ))
                 },
             )?;
@@ -3476,20 +3485,21 @@ impl FactoryStore {
                 requirement_id: run.1,
                 workflow_id: run.2,
                 workflow_yaml: run.3,
-                harness_id: run.4,
-                node_id: NodeId(run.5),
-                node_group_id: run.6,
-                status: decode_enum("runs.status", &run.7)?,
-                current_stage: run.8,
-                intervention_reason: run.9,
-                workspace: serde_json::from_str(&run.10)?,
-                workspace_materialized: run.11 != 0,
-                pr_set: serde_json::from_str(&run.12)?,
-                archived_at_ms: run.13,
-                parent_run_id: run.14,
-                created_at_ms: run.15,
-                updated_at_ms: run.16,
-                workflow_params: Default::default(),
+                workflow_params: serde_json::from_str(&run.4)?,
+                pinned_delivery_modes: serde_json::from_str(&run.5)?,
+                harness_id: run.6,
+                node_id: NodeId(run.7),
+                node_group_id: run.8,
+                status: decode_enum("runs.status", &run.9)?,
+                current_stage: run.10,
+                intervention_reason: run.11,
+                workspace: serde_json::from_str(&run.12)?,
+                workspace_materialized: run.13 != 0,
+                pr_set: serde_json::from_str(&run.14)?,
+                archived_at_ms: run.15,
+                parent_run_id: run.16,
+                created_at_ms: run.17,
+                updated_at_ms: run.18,
             })))
         })
     }
@@ -4646,7 +4656,8 @@ impl FactoryStore {
 
     pub fn list_runs(&self) -> StoreResult<Vec<Run>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, requirement_id, workflow_id, workflow_yaml, workflow_params_json, harness_id, node_id, node_group_id, status, current_stage,
+            "SELECT id, requirement_id, workflow_id, workflow_yaml, workflow_params_json, pinned_delivery_modes_json,
+                    harness_id, node_id, node_group_id, status, current_stage,
                     intervention_reason, workspace_json, workspace_materialized, pr_set_json, archived_at_ms, parent_run_id,
                     created_at_ms, updated_at_ms
              FROM runs ORDER BY updated_at_ms DESC, id ASC",
@@ -4655,34 +4666,36 @@ impl FactoryStore {
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
             let workflow_params_s: String = row.get(4)?;
-            let node_s: String = row.get(6)?;
-            let node_group_id: Option<String> = row.get(7)?;
-            let status_s: String = row.get(8)?;
-            let intervention_reason: Option<String> = row.get(10)?;
-            let workspace_s: String = row.get(11)?;
-            let materialized_i: i64 = row.get(12)?;
-            let pr_set_s: String = row.get(13)?;
-            let archived_at_ms: Option<i64> = row.get(14)?;
-            let parent_run_id: Option<String> = row.get(15)?;
+            let pinned_del_s: String = row.get(5)?;
+            let node_s: String = row.get(7)?;
+            let node_group_id: Option<String> = row.get(8)?;
+            let status_s: String = row.get(9)?;
+            let intervention_reason: Option<String> = row.get(11)?;
+            let workspace_s: String = row.get(12)?;
+            let materialized_i: i64 = row.get(13)?;
+            let pr_set_s: String = row.get(14)?;
+            let archived_at_ms: Option<i64> = row.get(15)?;
+            let parent_run_id: Option<String> = row.get(16)?;
             out.push(Run {
                 id: row.get(0)?,
                 requirement_id: row.get(1)?,
                 workflow_id: row.get(2)?,
                 workflow_yaml: row.get(3)?,
                 workflow_params: serde_json::from_str(&workflow_params_s)?,
-                harness_id: row.get(5)?,
+                pinned_delivery_modes: serde_json::from_str(&pinned_del_s)?,
+                harness_id: row.get(6)?,
                 node_id: NodeId(node_s),
                 node_group_id,
                 status: decode_enum("runs.status", &status_s)?,
-                current_stage: row.get(9)?,
+                current_stage: row.get(10)?,
                 intervention_reason,
                 workspace: serde_json::from_str(&workspace_s)?,
                 workspace_materialized: materialized_i != 0,
                 pr_set: serde_json::from_str(&pr_set_s)?,
                 archived_at_ms,
                 parent_run_id,
-                created_at_ms: row.get(16)?,
-                updated_at_ms: row.get(17)?,
+                created_at_ms: row.get(17)?,
+                updated_at_ms: row.get(18)?,
             });
         }
         Ok(out)
@@ -5656,6 +5669,7 @@ impl FactoryStore {
             self.verify_run_workflow_harnesses_exist(run, initial_attempt)?;
             let req_pref_params = serde_json::to_string(&requirement.preferred_workflow_params)?;
             let run_wf_params = serde_json::to_string(&run.workflow_params)?;
+            let run_pinned_del = serde_json::to_string(&run.pinned_delivery_modes)?;
             tx.execute(
                 "INSERT INTO requirements (id, project_id, slug, title, description, target_repos_json, status, preferred_workflow_params_json, preferred_harness_id, created_at_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
@@ -5673,14 +5687,15 @@ impl FactoryStore {
                 ],
             )?;
             tx.execute(
-                "INSERT INTO runs (id, requirement_id, workflow_id, workflow_yaml, workflow_params_json, harness_id, node_id, node_group_id, status, current_stage, workspace_json, pr_set_json, archived_at_ms, parent_run_id, created_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                "INSERT INTO runs (id, requirement_id, workflow_id, workflow_yaml, workflow_params_json, pinned_delivery_modes_json, harness_id, node_id, node_group_id, status, current_stage, workspace_json, pr_set_json, archived_at_ms, parent_run_id, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 params![
                     run.id,
                     run.requirement_id,
                     run.workflow_id,
                     run.workflow_yaml,
                     run_wf_params,
+                    run_pinned_del,
                     run.harness_id,
                     run.node_id.as_str(),
                     run.node_group_id,
@@ -8137,6 +8152,7 @@ mod tests {
             created_at_ms: 1,
             updated_at_ms: 1,
             workflow_params: Default::default(),
+            pinned_delivery_modes: Default::default(),
         };
         store.upsert_run(&run).unwrap();
         let attempt = StageAttempt {
@@ -8828,6 +8844,7 @@ mod tests {
             created_at_ms: 1,
             updated_at_ms: 1,
             workflow_params: Default::default(),
+            pinned_delivery_modes: Default::default(),
         };
         assert!(matches!(
             store.upsert_run(&bad_run),
@@ -9727,6 +9744,7 @@ mod tests {
             created_at_ms: 1,
             updated_at_ms: 1,
             workflow_params: Default::default(),
+            pinned_delivery_modes: Default::default(),
         };
         store.upsert_run(&run).unwrap();
         store

@@ -359,6 +359,7 @@ async fn execute_mcp_tool(
                     preferred_harness_id: None,
                     external_ref,
                     external_metadata_json: None,
+                    preferred_workflow_params: None,
                 })
                 .await
                 .map_err(|e| e.to_string())?;

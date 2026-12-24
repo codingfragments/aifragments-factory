@@ -887,6 +887,7 @@ mod tests {
             created_at_ms: 2,
             updated_at_ms: 2,
             workflow_params: Default::default(),
+            pinned_delivery_modes: Default::default(),
         };
         let att = StageAttempt {
             id: "att-pr-deploy-1".into(),
@@ -10642,6 +10643,7 @@ if (req.method === 'pr.poll') {{
                 created_at_ms: 1,
                 updated_at_ms: 1,
                 workflow_params: Default::default(),
+                pinned_delivery_modes: Default::default(),
             };
             let race_att = StageAttempt {
                 id: "att-race-dangling".into(),
@@ -12870,6 +12872,7 @@ stages:
                     created_at_ms: 100,
                     updated_at_ms: 100,
                     workflow_params: Default::default(),
+                    pinned_delivery_modes: Default::default(),
                 })
                 .unwrap();
             store

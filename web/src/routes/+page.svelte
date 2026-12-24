@@ -533,6 +533,8 @@
 				priority: 'normal',
 				labels: [],
 				preferred_workflow_id: selectedWorkflowId,
+				preferred_workflow_params:
+					Object.keys(newResolvedParams).length > 0 ? newResolvedParams : undefined,
 				preferred_harness_id: selectedHarnessOverrideId || undefined,
 				external_ref: null,
 				external_metadata_json: null
@@ -540,6 +542,8 @@
 			newReqOpen = false;
 			newReqTitle = '';
 			newReqDescription = '';
+			newWorkflowPresetId = null;
+			newWorkflowParamOverrides = {};
 			await missionStore.refreshState();
 		} catch (err) {
 			newReqError = err instanceof Error ? err.message : 'Failed to queue requirement.';
@@ -567,7 +571,7 @@
 		selectedWorkflowSpec ? previewCompiledWorkflow(selectedWorkflowSpec, newResolvedParams) : null
 	);
 
-	// Reset param overrides cleanly whenever the active workflow ID changes in the New Task modal
+	// P1 #15: Reset parameter overrides cleanly whenever the active workflow ID changes in EITHER modal!
 	let lastNewWfId = $state<string>('');
 	$effect(() => {
 		const id = selectedWorkflowId;
@@ -577,25 +581,39 @@
 			newWorkflowParamOverrides = {};
 		}
 	});
+	let lastQueuedWfId = $state<string>('');
+	$effect(() => {
+		const id = queuedSelection?.effectiveId ?? '';
+		if (id !== lastQueuedWfId) {
+			lastQueuedWfId = id;
+			queuedWorkflowPresetId = null;
+			queuedWorkflowParamOverrides = {};
+		}
+	});
 
-	// Fetch live per-repository effective DeliveryMode whenever Start New Task / Start Queued modal is open!
+	// P2 #16: Fetch live per-repository effective DeliveryMode, immediately clearing stale cached
+	// badges whenever project or workflow delivery mode changes!
 	$effect(() => {
 		const pid = startQueuedReq?.project_id ?? (newReqOpen ? selectedProjectId : '');
-		if (!pid || missionStore.staticMode || !missionStore.connected) return;
 		const wfDelRaw = startQueuedReq
 			? queuedCompiledPreview?.spec.delivery.delivery_mode
 			: newCompiledPreview?.spec.delivery.delivery_mode;
 		const wfDel = (wfDelRaw ?? 'auto') as RepositoryDeliveryMode;
+		liveEffectiveDeliveryByRepo = {};
+		if (!pid || missionStore.staticMode || !missionStore.connected) return;
 		const ac = new AbortController();
 		void factoryApi
 			.getProjectEffectiveDelivery(pid, wfDel, undefined, ac.signal)
 			.then((resp) => {
+				if (ac.signal.aborted) return;
 				const map: Record<string, EffectiveRepoDeliveryInfo> = {};
 				for (const item of resp.repositories) map[item.repo_id] = item;
 				liveEffectiveDeliveryByRepo = map;
 			})
 			.catch(() => {
-				// fallback badges stay active
+				if (!ac.signal.aborted) {
+					liveEffectiveDeliveryByRepo = {};
+				}
 			});
 		return () => ac.abort();
 	});
@@ -637,6 +655,8 @@
 
 	function closeNewRequirementModal() {
 		newReqOpen = false;
+		newWorkflowPresetId = null;
+		newWorkflowParamOverrides = {};
 		if (resubmitParentRunId) {
 			newReqTitle = '';
 			newReqDescription = '';
@@ -657,6 +677,8 @@
 			.map((r) => r.id);
 		selectedWorkKind = 'story';
 		newWorkflowOverrideId = null;
+		newWorkflowPresetId = null;
+		newWorkflowParamOverrides = {};
 		selectedHarnessOverrideId = '';
 		selectedTargetNodeRef = '';
 		newReqTitle = '';
@@ -713,6 +735,8 @@
 
 	function selectProjectForReq(projectId: string) {
 		selectedProjectId = projectId;
+		newWorkflowPresetId = null;
+		newWorkflowParamOverrides = {};
 		selectedRepoIds = missionStore.snapshot.repositories
 			.filter((r) => r.project_id === projectId)
 			.map((r) => r.id);
@@ -1425,6 +1449,10 @@
 					<div class="grid sm:grid-cols-2 gap-1.5">
 						{#each projectRepos as repo (repo.id)}
 							{@const checked = selectedRepoIds.includes(repo.id)}
+							{@const delLabel = effectiveDeliveryLabelForRepo(
+								repo,
+								newCompiledPreview?.spec.delivery.delivery_mode
+							)}
 							<button
 								type="button"
 								onclick={() => toggleRepoSelection(repo.id)}
@@ -1432,7 +1460,12 @@
 									? 'border-ctp-lavender bg-ctp-lavender/18 text-ctp-text'
 									: 'border-ctp-surface1 bg-ctp-base text-ctp-subtext0'}"
 							>
-								<div class="font-mono font-medium">{checked ? '☑' : '☐'} {repo.slug}</div>
+								<div class="flex items-center justify-between gap-1 font-mono font-medium">
+									<span>{checked ? '☑' : '☐'} {repo.slug}</span>
+									<span class="rounded bg-ctp-mantle/80 px-1.5 py-0.2 text-[9px] text-ctp-sky">
+										{delLabel}
+									</span>
+								</div>
 								<div class="text-[10px] text-ctp-overlay1 truncate">{repo.local_path}</div>
 							</button>
 						{/each}
